@@ -127,6 +127,7 @@ inline bool create_d3d_context(D3DContext& out, HMONITOR targetHmon = nullptr) {
 
     winrt::com_ptr<IDXGIDevice> dxgiDevice;
     if (FAILED(out.device->QueryInterface(IID_PPV_ARGS(dxgiDevice.put())))) return false;
+    dxgiDevice->SetGPUThreadPriority(7);
 
     winrt::com_ptr<IInspectable> insp;
     if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.get(), insp.put()))) return false;
@@ -239,99 +240,106 @@ public:
 
 private:
     bool start_item(const D3DContext& d3d, const winrt::Windows::Graphics::Capture::GraphicsCaptureItem& item) {
-        stop();
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_stopped = false;
-            m_closed = false;
-            m_seq = 0;
-            m_width = 0;
-            m_height = 0;
-            m_dstW = 0;
-            m_dstH = 0;
-            m_latestTex = nullptr;
+        try {
+            stop();
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stopped = false;
+                m_closed = false;
+                m_seq = 0;
+                m_width = 0;
+                m_height = 0;
+                m_dstW = 0;
+                m_dstH = 0;
+                m_latestTex = nullptr;
+            }
+            m_d3d = d3d;
+            m_item = item;
+            auto size = item.Size();
+            if (size.Width <= 0 || size.Height <= 0) return false;
+            m_poolW = static_cast<uint32_t>(size.Width);
+            m_poolH = static_cast<uint32_t>(size.Height);
+
+            m_item.Closed([this](auto&&, auto&&) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_closed = true;
+                m_cv.notify_all();
+            });
+
+            m_framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                m_d3d.winrtDevice,
+                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size
+            );
+            m_token = m_framePool.FrameArrived({ this, &WgcCapture::on_frame_arrived });
+            m_session = m_framePool.CreateCaptureSession(m_item);
+            try { m_session.IsCursorCaptureEnabled(true); } catch (...) {}
+            try { m_session.IsBorderRequired(false); } catch (...) {}
+            m_session.StartCapture();
+            return true;
+        } catch (...) {
+            stop();
+            return false;
         }
-        m_d3d = d3d;
-        m_item = item;
-        auto size = item.Size();
-        if (size.Width <= 0 || size.Height <= 0) return false;
-        m_poolW = static_cast<uint32_t>(size.Width);
-        m_poolH = static_cast<uint32_t>(size.Height);
-
-        m_item.Closed([this](auto&&, auto&&) {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_closed = true;
-            m_cv.notify_all();
-        });
-
-        m_framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            m_d3d.winrtDevice,
-            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size
-        );
-        m_token = m_framePool.FrameArrived({ this, &WgcCapture::on_frame_arrived });
-        m_session = m_framePool.CreateCaptureSession(m_item);
-        try { m_session.IsCursorCaptureEnabled(true); } catch (...) {}
-        try { m_session.IsBorderRequired(false); } catch (...) {}
-        m_session.StartCapture();
-        return true;
     }
 
     void on_frame_arrived(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& sender,
                           winrt::Windows::Foundation::IInspectable const&) {
-        auto frame = sender.TryGetNextFrame();
-        if (!frame) return;
+        try {
+            auto frame = sender.TryGetNextFrame();
+            if (!frame) return;
 
-        auto contentSize = frame.ContentSize();
-        if (contentSize.Width <= 0 || contentSize.Height <= 0) return;
+            auto contentSize = frame.ContentSize();
+            if (contentSize.Width <= 0 || contentSize.Height <= 0) return;
 
-        auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-        winrt::com_ptr<ID3D11Texture2D> frameTex;
-        if (FAILED(access->GetInterface(IID_PPV_ARGS(frameTex.put())))) return;
+            auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            winrt::com_ptr<ID3D11Texture2D> frameTex;
+            if (FAILED(access->GetInterface(IID_PPV_ARGS(frameTex.put())))) return;
 
-        uint32_t cw = static_cast<uint32_t>(contentSize.Width);
-        uint32_t ch = static_cast<uint32_t>(contentSize.Height);
+            uint32_t cw = static_cast<uint32_t>(contentSize.Width);
+            uint32_t ch = static_cast<uint32_t>(contentSize.Height);
 
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_stopped) return;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stopped) return;
 
-        if (!m_latestTex || m_width != cw || m_height != ch) {
-            D3D11_TEXTURE2D_DESC desc{};
-            frameTex->GetDesc(&desc);
-            desc.Width = cw;
-            desc.Height = ch;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.SampleDesc.Count = 1;
-            desc.SampleDesc.Quality = 0;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-            m_latestTex = nullptr;
-            if (FAILED(m_d3d.device->CreateTexture2D(&desc, nullptr, m_latestTex.put()))) return;
-            m_width = cw;
-            m_height = ch;
-        }
+            if (!m_latestTex || m_width != cw || m_height != ch) {
+                D3D11_TEXTURE2D_DESC desc{};
+                frameTex->GetDesc(&desc);
+                desc.Width = cw;
+                desc.Height = ch;
+                desc.MipLevels = 1;
+                desc.ArraySize = 1;
+                desc.SampleDesc.Count = 1;
+                desc.SampleDesc.Quality = 0;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = 0;
+                m_latestTex = nullptr;
+                if (FAILED(m_d3d.device->CreateTexture2D(&desc, nullptr, m_latestTex.put()))) return;
+                m_width = cw;
+                m_height = ch;
+            }
 
-        D3D11_BOX box{ 0, 0, 0, cw, ch, 1 };
-        m_d3d.context->CopySubresourceRegion(m_latestTex.get(), 0, 0, 0, 0, frameTex.get(), 0, &box);
-        m_seq++;
-        m_cv.notify_all();
+            D3D11_BOX box{ 0, 0, 0, cw, ch, 1 };
+            m_d3d.context->CopySubresourceRegion(m_latestTex.get(), 0, 0, 0, 0, frameTex.get(), 0, &box);
+            m_seq++;
+            m_cv.notify_all();
 
-        if (cw != m_poolW || ch != m_poolH) {
-            m_poolW = cw;
-            m_poolH = ch;
-            try {
-                sender.Recreate(
-                    m_d3d.winrtDevice,
-                    winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
-                    contentSize
-                );
-            } catch (...) {}
-        }
+            if (cw != m_poolW || ch != m_poolH) {
+                m_poolW = cw;
+                m_poolH = ch;
+                try {
+                    sender.Recreate(
+                        m_d3d.winrtDevice,
+                        winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        contentSize
+                    );
+                } catch (...) {}
+            }
+        } catch (...) {}
     }
 
     D3DContext m_d3d;

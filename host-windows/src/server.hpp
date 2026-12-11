@@ -370,6 +370,17 @@ private:
     }
 
     void handle_client(SOCKET s, std::string clientIp) {
+        struct SocketAutoClose {
+            SOCKET sock;
+            ~SocketAutoClose() {
+                if (sock != INVALID_SOCKET) {
+                    closesocket(sock);
+                    sock = INVALID_SOCKET;
+                }
+            }
+        } sockGuard{ s };
+
+        try {
         int nodelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
@@ -379,7 +390,6 @@ private:
         while (req.size() < 32768) {
             int n = recv(s, chBuf, sizeof(chBuf), 0);
             if (n <= 0) {
-                closesocket(s);
                 return;
             }
             req.append(chBuf, n);
@@ -387,7 +397,6 @@ private:
             if (headerEnd != std::string::npos) break;
         }
         if (headerEnd == std::string::npos) {
-            closesocket(s);
             return;
         }
 
@@ -426,7 +435,6 @@ private:
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
                 << "\"requires_pair\":true}";
             send_http_json(s, 200, "OK", oss.str());
-            closesocket(s);
             return;
         }
 
@@ -435,7 +443,6 @@ private:
             std::lock_guard<std::mutex> lock(m_cfgMutex);
             if (pin != m_cfg.pairing_pin) {
                 send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
-                closesocket(s);
                 return;
             }
             std::string token = random_hex(24);
@@ -449,13 +456,11 @@ private:
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
             send_http_json(s, 200, "OK", oss.str());
-            closesocket(s);
             return;
         }
 
         if (!is_authorized(headerBlock, target)) {
             send_http_json(s, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
-            closesocket(s);
             return;
         }
         m_displayMgr.touch_activity();
@@ -464,13 +469,11 @@ private:
             std::string json = std::string("{\"ok\":true,\"ar_only_mode\":") +
                 (m_displayMgr.is_ar_only_mode() ? "true}" : "false}");
             send_http_json(s, 200, "OK", json);
-            closesocket(s);
             return;
         }
 
         if (method == "GET" && path == "/api/display/state") {
             send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            closesocket(s);
             return;
         }
 
@@ -483,7 +486,6 @@ private:
             } else {
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
-            closesocket(s);
             return;
         }
 
@@ -495,7 +497,6 @@ private:
             } else {
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
-            closesocket(s);
             return;
         }
 
@@ -510,7 +511,6 @@ private:
             } else {
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
-            closesocket(s);
             return;
         }
 
@@ -518,7 +518,6 @@ private:
             auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
             auto wins = enumerate_windows();
             send_http_json(s, 200, "OK", sources_to_json(mons, wins));
-            closesocket(s);
             return;
         }
 
@@ -536,34 +535,30 @@ private:
             }
             if (!found) {
                 send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"monitor_not_found\"}");
-                closesocket(s);
                 return;
             }
             std::vector<uint8_t> jpeg;
             if (!m_thumbMgr.get_thumbnail_jpeg(*found, 60, jpeg)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"thumbnail_capture_failed\"}");
-                closesocket(s);
                 return;
             }
             send_http_binary(s, "image/jpeg", jpeg.data(), jpeg.size());
-            closesocket(s);
             return;
         }
 
         if (method == "GET" && path == "/stream") {
             handle_stream_session(s, target, clientIp);
-            closesocket(s);
             return;
         }
 
         if (method == "GET" && path == "/audio") {
             handle_audio_session(s, target, clientIp);
-            closesocket(s);
             return;
         }
 
         send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
-        closesocket(s);
+        } catch (...) {
+        }
     }
 
     void handle_stream_session(SOCKET s, const std::string& target, const std::string& clientIp) {
@@ -674,6 +669,29 @@ private:
         };
 
         std::string streamKey = clientIp + "|" + type + "|" + id;
+        struct StreamSessionGuard {
+            std::mutex& mtx;
+            std::vector<ActiveStream>& list;
+            std::atomic<bool>& alive;
+            SOCKET sock;
+            std::thread* readerThread = nullptr;
+            bool registered = false;
+            ~StreamSessionGuard() {
+                alive.store(false);
+                if (registered) {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    list.erase(
+                        std::remove_if(list.begin(), list.end(),
+                                       [&](const ActiveStream& a) { return a.alive == &alive; }),
+                        list.end()
+                    );
+                }
+                shutdown(sock, SD_BOTH);
+                if (readerThread && readerThread->joinable()) {
+                    readerThread->join();
+                }
+            }
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -683,6 +701,7 @@ private:
                 }
             }
             m_activeStreams.push_back({ streamKey, &sessionAlive, s });
+            sessionGuard.registered = true;
         }
 
         std::thread inputReader([&]() {
@@ -706,6 +725,7 @@ private:
                 }
             }
         });
+        sessionGuard.readerThread = &inputReader;
 
         uint64_t lastSeq = 0;
         bool encoderReady = true;
@@ -923,16 +943,6 @@ private:
         }
 
         sessionAlive.store(false);
-        {
-            std::lock_guard<std::mutex> lock(m_sessionsMutex);
-            m_activeStreams.erase(
-                std::remove_if(m_activeStreams.begin(), m_activeStreams.end(),
-                               [&](const ActiveStream& a) { return a.alive == &sessionAlive; }),
-                m_activeStreams.end()
-            );
-        }
-        shutdown(s, SD_BOTH);
-        if (inputReader.joinable()) inputReader.join();
         cap.stop();
         enc.shutdown();
     }
@@ -947,6 +957,25 @@ private:
 
         std::atomic<bool> sessionAlive{ true };
         std::string audioKey = clientIp + "|audio";
+        struct AudioSessionGuard {
+            std::mutex& mtx;
+            std::vector<ActiveStream>& list;
+            std::atomic<bool>& alive;
+            SOCKET sock;
+            bool registered = false;
+            ~AudioSessionGuard() {
+                alive.store(false);
+                if (registered) {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    list.erase(
+                        std::remove_if(list.begin(), list.end(),
+                                       [&](const ActiveStream& a) { return a.alive == &alive; }),
+                        list.end()
+                    );
+                }
+                shutdown(sock, SD_BOTH);
+            }
+        } audioGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -956,6 +985,7 @@ private:
                 }
             }
             m_activeStreams.push_back({ audioKey, &sessionAlive, s });
+            audioGuard.registered = true;
         }
 
         std::printf("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d\n",
@@ -964,16 +994,6 @@ private:
 
         AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
 
-        sessionAlive.store(false);
-        {
-            std::lock_guard<std::mutex> lock(m_sessionsMutex);
-            m_activeStreams.erase(
-                std::remove_if(m_activeStreams.begin(), m_activeStreams.end(),
-                               [&](const ActiveStream& a) { return a.alive == &sessionAlive; }),
-                m_activeStreams.end()
-            );
-        }
-        shutdown(s, SD_BOTH);
         std::printf("[audio] Session ended (%s)\n", clientIp.c_str());
         std::fflush(stdout);
     }

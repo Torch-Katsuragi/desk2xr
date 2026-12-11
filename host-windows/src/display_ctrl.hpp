@@ -718,7 +718,6 @@ private:
 
     bool restore_all_displays_locked(std::string& errOut) {
         bool ok = false;
-        SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1);
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
