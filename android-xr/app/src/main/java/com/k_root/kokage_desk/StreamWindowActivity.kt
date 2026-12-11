@@ -568,7 +568,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 setByteBuffer("csd-0", ByteBuffer.wrap(sps))
                 setByteBuffer("csd-1", ByteBuffer.wrap(pps))
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, reqFps)
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)

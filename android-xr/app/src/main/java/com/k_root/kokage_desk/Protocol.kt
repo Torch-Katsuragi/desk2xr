@@ -121,12 +121,14 @@ object KokageProtocol {
     }
 
     fun fetchHostInfo(ip: String, port: Int = DEFAULT_TCP_PORT, timeoutMs: Int = 600, via: String? = null): DiscoveredHost? {
+        var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://$ip:$port/api/info")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
+                setRequestProperty("Connection", "close")
             }
             if (conn.responseCode !in 200..299) return null
             val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
@@ -156,6 +158,8 @@ object KokageProtocol {
             )
         } catch (_: Exception) {
             null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -167,34 +171,39 @@ object KokageProtocol {
             readTimeout = 4000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
         }
-        val body = JSONObject().apply {
-            put("pin", pin)
-            put("device_name", deviceName)
-        }.toString().toByteArray(Charsets.UTF_8)
-        conn.outputStream.use { it.write(body) }
-        val code = conn.responseCode
-        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
-        if (code !in 200..299) {
-            throw IllegalStateException("Pair failed ($code): $text")
-        }
-        val json = JSONObject(text)
-        val token = json.getString("token")
-        val hostId = json.optString("id", "").ifEmpty { "ip:$ip" }
-        val name = json.optString("name", ip).ifEmpty { ip }
-        val addrs = ArrayList<String>()
-        addrs.add(ip)
-        val arr = json.optJSONArray("addresses")
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val a = arr.optString(i, "")
-                if (a.isNotEmpty() && a !in addrs) {
-                    addrs.add(a)
+        try {
+            val body = JSONObject().apply {
+                put("pin", pin)
+                put("device_name", deviceName)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code !in 200..299) {
+                throw IllegalStateException("Pair failed ($code): $text")
+            }
+            val json = JSONObject(text)
+            val token = json.getString("token")
+            val hostId = json.optString("id", "").ifEmpty { "ip:$ip" }
+            val name = json.optString("name", ip).ifEmpty { ip }
+            val addrs = ArrayList<String>()
+            addrs.add(ip)
+            val arr = json.optJSONArray("addresses")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val a = arr.optString(i, "")
+                    if (a.isNotEmpty() && a !in addrs) {
+                        addrs.add(a)
+                    }
                 }
             }
+            return PairResult(token = token, hostId = hostId, name = name, addresses = addrs)
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
         }
-        return PairResult(token = token, hostId = hostId, name = name, addresses = addrs)
     }
 
     fun fetchSources(ip: String, port: Int, token: String): SourcesResult {
@@ -204,48 +213,53 @@ object KokageProtocol {
             connectTimeout = 4000
             readTimeout = 4000
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
         }
-        val code = conn.responseCode
-        if (code == 401) throw SecurityException("Unauthorized")
-        if (code !in 200..299) throw IllegalStateException("HTTP $code")
-        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        val root = JSONObject(text)
+        try {
+            val code = conn.responseCode
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val root = JSONObject(text)
 
-        val mons = mutableListOf<MonitorItem>()
-        val mArr = root.getJSONArray("monitors")
-        for (i in 0 until mArr.length()) {
-            val o = mArr.getJSONObject(i)
-            mons.add(
-                MonitorItem(
-                    id = o.getString("id"),
-                    name = o.getString("name"),
-                    device = o.optString("device", ""),
-                    x = o.optInt("x", 0),
-                    y = o.optInt("y", 0),
-                    width = o.getInt("width"),
-                    height = o.getInt("height"),
-                    refreshHz = o.optInt("refresh_hz", 60),
-                    isPrimary = o.optBoolean("is_primary", false),
-                    isVirtual = o.optBoolean("is_virtual", false),
+            val mons = mutableListOf<MonitorItem>()
+            val mArr = root.getJSONArray("monitors")
+            for (i in 0 until mArr.length()) {
+                val o = mArr.getJSONObject(i)
+                mons.add(
+                    MonitorItem(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        device = o.optString("device", ""),
+                        x = o.optInt("x", 0),
+                        y = o.optInt("y", 0),
+                        width = o.getInt("width"),
+                        height = o.getInt("height"),
+                        refreshHz = o.optInt("refresh_hz", 60),
+                        isPrimary = o.optBoolean("is_primary", false),
+                        isVirtual = o.optBoolean("is_virtual", false),
+                    )
                 )
-            )
-        }
+            }
 
-        val wins = mutableListOf<WindowItem>()
-        val wArr = root.getJSONArray("windows")
-        for (i in 0 until wArr.length()) {
-            val o = wArr.getJSONObject(i)
-            wins.add(
-                WindowItem(
-                    id = o.getString("id"),
-                    title = o.getString("title"),
-                    process = o.optString("process", ""),
-                    width = o.getInt("width"),
-                    height = o.getInt("height"),
+            val wins = mutableListOf<WindowItem>()
+            val wArr = root.getJSONArray("windows")
+            for (i in 0 until wArr.length()) {
+                val o = wArr.getJSONObject(i)
+                wins.add(
+                    WindowItem(
+                        id = o.getString("id"),
+                        title = o.getString("title"),
+                        process = o.optString("process", ""),
+                        width = o.getInt("width"),
+                        height = o.getInt("height"),
+                    )
                 )
-            )
+            }
+            return SourcesResult(mons, wins)
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
         }
-        return SourcesResult(mons, wins)
     }
 
     private fun parseDisplayState(text: String): DisplayState {
@@ -265,10 +279,15 @@ object KokageProtocol {
             connectTimeout = 2500
             readTimeout = 2500
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
         }
-        val code = conn.responseCode
-        if (code == 401) throw SecurityException("Unauthorized")
-        conn.inputStream?.close()
+        try {
+            val code = conn.responseCode
+            if (code == 401) throw SecurityException("Unauthorized")
+            conn.inputStream?.close()
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
     }
 
     fun fetchDisplayState(ip: String, port: Int, token: String): DisplayState {
@@ -278,11 +297,16 @@ object KokageProtocol {
             connectTimeout = 4000
             readTimeout = 4000
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
         }
-        val code = conn.responseCode
-        if (code == 401) throw SecurityException("Unauthorized")
-        if (code !in 200..299) throw IllegalStateException("HTTP $code")
-        return parseDisplayState(conn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+        try {
+            val code = conn.responseCode
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            return parseDisplayState(conn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
     }
 
     private fun postDisplayJson(ip: String, port: Int, token: String, path: String, bodyObj: JSONObject): DisplayState {
@@ -294,25 +318,32 @@ object KokageProtocol {
             doOutput = true
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
         }
-        conn.outputStream.use { it.write(bodyObj.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
-        if (code == 401) throw SecurityException("Unauthorized")
-        if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
-        return parseDisplayState(text)
+        try {
+            conn.outputStream.use { it.write(bodyObj.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+            return parseDisplayState(text)
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
     }
 
-    fun fetchMonitorThumbnail(ip: String, port: Int, token: String, id: String, maxW: Int = 384): ByteArray? {
+    fun fetchMonitorThumbnail(ip: String, port: Int, token: String, id: String, maxW: Int = 256): ByteArray? {
+        var conn: HttpURLConnection? = null
         return try {
             val encId = java.net.URLEncoder.encode(id, "UTF-8")
             val url = URL("http://$ip:$port/api/thumbnail?id=$encId&w=$maxW")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 2000
                 readTimeout = 2500
                 setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Connection", "close")
             }
             if (conn.responseCode == 200) {
                 conn.inputStream.use { it.readBytes() }
@@ -321,6 +352,8 @@ object KokageProtocol {
             }
         } catch (_: Exception) {
             null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 

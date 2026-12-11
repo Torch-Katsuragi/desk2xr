@@ -10,36 +10,62 @@ $ErrorActionPreference = "Stop"
 $env:Path = "C:\Android\Sdk\platform-tools;" + $env:Path
 
 adb connect $Serial | Out-Null
-
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class CursorJitter {
-    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-    public struct POINT { public int X; public int Y; }
-}
-"@
-
-$orig = New-Object CursorJitter+POINT
-[void][CursorJitter]::GetCursorPos([ref]$orig)
-
-$baseX = if ($CenterX -ne [int]::MinValue) { $CenterX } else { $orig.X }
-$baseY = if ($CenterY -ne [int]::MinValue) { $CenterY } else { $orig.Y }
-
 adb -s $Serial logcat -c
 
-# Animate subtle cursor motion across target monitor for DurationSec so DWM emits live 60Hz frames
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$step = 0
-while ($sw.Elapsed.TotalSeconds -lt $DurationSec) {
-    $dx = [int]([Math]::Round(24 * [Math]::Sin($step * 0.35)))
-    $dy = [int]([Math]::Round(12 * [Math]::Cos($step * 0.35)))
-    [void][CursorJitter]::SetCursorPos($baseX + $dx, $baseY + $dy)
-    $step++
-    Start-Sleep -Milliseconds 15
+# Launch an Interactive Session-1 WinForms animator across ALL active screens so DWM emits genuine 60Hz updates
+# simultaneously on every physical and virtual monitor without hijacking the user's cursor.
+$stimScript = Join-Path $env:TEMP "kokage_fps_stimulus.ps1"
+$runMs = ($DurationSec + 1) * 1000
+@"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+`$forms = @()
+`$phase = 0
+foreach (`$scr in [System.Windows.Forms.Screen]::AllScreens) {
+    `$f = New-Object System.Windows.Forms.Form
+    `$f.FormBorderStyle = 'None'
+    `$f.ShowInTaskbar = `$false
+    `$f.TopMost = `$true
+    `$f.StartPosition = 'Manual'
+    `$f.Location = New-Object System.Drawing.Point((`$scr.Bounds.Left + 80), (`$scr.Bounds.Top + 80))
+    `$f.Size = New-Object System.Drawing.Size(220, 80)
+    `$f.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+    `$prop = `$f.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic,Instance')
+    `$prop.SetValue(`$f, `$true, `$null)
+    `$f.Add_Paint({
+        param(`$sender, `$e)
+        `$x = (`$script:phase * 11) % 180
+        `$brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(56, 189, 248))
+        `$e.Graphics.FillRectangle(`$brush, `$x, 12, 36, 56)
+        `$brush.Dispose()
+    })
+    `$f.Show()
+    `$forms += `$f
 }
-[void][CursorJitter]::SetCursorPos($orig.X, $orig.Y)
+`$sw = [System.Diagnostics.Stopwatch]::StartNew()
+`$timer = New-Object System.Windows.Forms.Timer
+`$timer.Interval = 15
+`$timer.Add_Tick({
+    `$script:phase++
+    foreach (`$f in `$forms) { `$f.Invalidate() }
+    if (`$sw.ElapsedMilliseconds -ge $runMs) {
+        `$timer.Stop()
+        foreach (`$f in `$forms) { `$f.Close() }
+        [System.Windows.Forms.Application]::ExitThread()
+    }
+})
+`$timer.Start()
+[System.Windows.Forms.Application]::Run()
+"@ | Set-Content -Path $stimScript -Encoding UTF8
+
+$taskName = "KokageFpsStimulus"
+$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$stimScript`""
+Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+Start-ScheduledTask -TaskName $taskName
+Start-Sleep -Seconds ($DurationSec + 1)
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+Remove-Item $stimScript -Force -ErrorAction SilentlyContinue
 
 Write-Host "=== 1. KokageDesk Decoder Render Telemetry (logcat) ==="
 $stats = adb -s $Serial logcat -d -s KokageDesk:I | Select-String -Pattern "STATS "

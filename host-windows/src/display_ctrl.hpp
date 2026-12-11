@@ -74,9 +74,10 @@ public:
     };
 
     struct VirtualModeSpec {
-        int width = 2560;
-        int height = 1440;
+        int width = 1920;
+        int height = 1080;
         int hz = 60;
+        bool customized = false;
     };
 
     DisplayTopologyManager(std::string exeDir, std::function<size_t()> activeStreamsFn)
@@ -91,17 +92,25 @@ public:
         std::ifstream ifs(m_flagPath, std::ios::binary);
         if (ifs.good()) {
             ifs.close();
+            load_saved_state_from_disk();
             std::printf("[display] Found stale ar_only_active.json on startup; restoring physical displays...\n");
             std::fflush(stdout);
             std::string err;
             set_ar_only_mode(false, 0, err);
         }
 
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ensure_physical_primary_locked();
+        }
+
+        auto initMons = enumerate_monitors();
+        sync_virtual_slots_from_active(initMons);
         int curVirt = 0;
-        for (const auto& m : enumerate_monitors()) {
+        for (const auto& m : initMons) {
             if (m.is_virtual) curVirt++;
         }
-        m_desiredVirtualCount = (curVirt > 0 && curVirt <= 4) ? curVirt : 1;
+        m_desiredVirtualCount = (curVirt >= 0 && curVirt <= 4) ? curVirt : 0;
 
         m_watchdogThread = std::thread(&DisplayTopologyManager::watchdog_loop, this);
         m_hotkeyThread = std::thread(&DisplayTopologyManager::hotkey_loop, this);
@@ -199,7 +208,7 @@ public:
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
             if (idx >= 0 && idx < 4) {
-                m_virtualSlots[idx] = { width, height, hz };
+                m_virtualSlots[idx] = { width, height, hz, true };
             }
         }
         std::printf("[display] Resolution changed: %s (%s) -> %dx%d @ %dHz\n",
@@ -218,6 +227,10 @@ public:
                 if (m.is_virtual) curVirt++;
                 else curPhys++;
             }
+            if (curPhys > 0) {
+                m_preArVirtualCount = curVirt;
+                snapshot_physical_locked(mons);
+            }
             int targetVirt = std::max(1, std::max(curVirt, requestedVirtualCount));
             if (curVirt < targetVirt) {
                 if (!set_virtual_count_locked(targetVirt, errOut)) {
@@ -232,10 +245,6 @@ public:
             if (curVirt < 1) {
                 errOut = "no_active_virtual_monitor";
                 return false;
-            }
-
-            if (curPhys > 0) {
-                snapshot_physical_locked(mons);
             }
 
             if (!apply_virtual_only_ccd_locked(errOut)) {
@@ -372,10 +381,31 @@ private:
         return true;
     }
 
+    void sync_virtual_slots_from_active(const std::vector<MonitorSource>& mons) {
+        for (const auto& m : mons) {
+            if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
+                int idx = std::atoi(m.id.c_str() + 7) - 1;
+                if (idx >= 0 && idx < 4) {
+                    m_virtualSlots[idx] = { m.width, m.height, m.refresh_hz, true };
+                }
+            }
+        }
+        if (m_virtualSlots[0].customized) {
+            for (int k = 1; k < 4; ++k) {
+                if (!m_virtualSlots[k].customized) {
+                    m_virtualSlots[k].width = m_virtualSlots[0].width;
+                    m_virtualSlots[k].height = m_virtualSlots[0].height;
+                    m_virtualSlots[k].hz = m_virtualSlots[0].hz;
+                }
+            }
+        }
+    }
+
     bool set_virtual_count_locked(int count, std::string& errOut) {
         if (count < 0) count = 0;
         if (count > 4) count = 4;
         if (m_arOnlyMode.load() && count < 1) count = 1;
+        sync_virtual_slots_from_active(enumerate_monitors());
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
@@ -516,7 +546,7 @@ private:
 
         std::ofstream ofs(m_flagPath, std::ios::trunc | std::ios::binary);
         if (ofs) {
-            ofs << "{\"ar_only\":true,\"physical\":[";
+            ofs << "{\"ar_only\":true,\"prev_virtual_count\":" << m_preArVirtualCount << ",\"physical\":[";
             for (size_t i = 0; i < m_savedPhys.size(); ++i) {
                 const auto& p = m_savedPhys[i];
                 if (i > 0) ofs << ",";
@@ -526,6 +556,147 @@ private:
                     << "\"hz\":" << p.hz << ",\"primary\":" << (p.is_primary ? "true" : "false") << "}";
             }
             ofs << "]}\n";
+        }
+    }
+
+    void load_saved_state_from_disk() {
+        std::ifstream ifs(m_flagPath, std::ios::binary);
+        if (!ifs) return;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        std::string content = ss.str();
+
+        m_preArVirtualCount = std::max(0, std::min(4, extract_json_int(content, "prev_virtual_count", 0)));
+        m_savedPhys.clear();
+
+        size_t arrPos = content.find("\"physical\"");
+        if (arrPos == std::string::npos) return;
+        size_t lb = content.find('[', arrPos);
+        size_t rb = content.find(']', lb == std::string::npos ? arrPos : lb);
+        if (lb == std::string::npos || rb == std::string::npos || rb <= lb) return;
+
+        size_t p = lb + 1;
+        while (p < rb) {
+            size_t ob = content.find('{', p);
+            if (ob == std::string::npos || ob >= rb) break;
+            size_t cb = content.find('}', ob);
+            if (cb == std::string::npos || cb > rb) break;
+            std::string obj = content.substr(ob, cb - ob + 1);
+
+            SavedPhysMonitor sp;
+            size_t dPos = obj.find("\"device\"");
+            if (dPos != std::string::npos) {
+                size_t col = obj.find(':', dPos);
+                size_t q1 = obj.find('"', col == std::string::npos ? dPos : col + 1);
+                size_t q2 = obj.find('"', q1 == std::string::npos ? dPos : q1 + 1);
+                if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
+                    std::string raw = obj.substr(q1 + 1, q2 - q1 - 1);
+                    for (size_t i = 0; i < raw.size(); ++i) {
+                        if (raw[i] == '\\' && i + 1 < raw.size()) {
+                            sp.device_name.push_back(raw[++i]);
+                        } else {
+                            sp.device_name.push_back(raw[i]);
+                        }
+                    }
+                }
+            }
+            sp.x = extract_json_int(obj, "x", 0);
+            sp.y = extract_json_int(obj, "y", 0);
+            sp.width = extract_json_int(obj, "w", 0);
+            sp.height = extract_json_int(obj, "h", 0);
+            sp.hz = extract_json_int(obj, "hz", 60);
+            sp.is_primary = extract_json_bool(obj, "primary", false);
+            if (!sp.device_name.empty()) {
+                m_savedPhys.push_back(std::move(sp));
+            }
+            p = cb + 1;
+        }
+    }
+
+    void ensure_physical_primary_locked() {
+        auto mons = enumerate_monitors();
+        std::vector<MonitorSource> phys;
+        std::vector<MonitorSource> virt;
+        bool anyPhysPrimary = false;
+        for (const auto& m : mons) {
+            if (m.is_virtual) {
+                virt.push_back(m);
+            } else {
+                phys.push_back(m);
+                if (m.is_primary) anyPhysPrimary = true;
+            }
+        }
+        if (phys.empty() || anyPhysPrimary) return;
+
+        // Pick primary physical monitor: match m_savedPhys primary, else highest-resolution physical monitor
+        const MonitorSource* primaryPhys = &phys[0];
+        for (const auto& m : phys) {
+            bool savedPrim = false;
+            for (const auto& sp : m_savedPhys) {
+                if (sp.is_primary && sp.device_name == m.device_name) {
+                    savedPrim = true;
+                    break;
+                }
+            }
+            if (savedPrim) {
+                primaryPhys = &m;
+                break;
+            }
+            if ((m.width * m.height) > (primaryPhys->width * primaryPhys->height)) {
+                primaryPhys = &m;
+            }
+        }
+
+        bool anyApplied = false;
+        LONG nextX = primaryPhys->width;
+        {
+            std::wstring devW = utf8_to_wide(primaryPhys->device_name);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmPosition.x = 0;
+                dm.dmPosition.y = 0;
+                dm.dmFields = DM_POSITION;
+                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                    anyApplied = true;
+                }
+            }
+        }
+        for (const auto& m : phys) {
+            if (m.device_name == primaryPhys->device_name) continue;
+            std::wstring devW = utf8_to_wide(m.device_name);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmPosition.x = nextX;
+                dm.dmPosition.y = 0;
+                dm.dmFields = DM_POSITION;
+                nextX += m.width;
+                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                    anyApplied = true;
+                }
+            }
+        }
+        for (const auto& m : virt) {
+            std::wstring devW = utf8_to_wide(m.device_name);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmPosition.x = nextX;
+                dm.dmPosition.y = 0;
+                dm.dmFields = DM_POSITION;
+                nextX += m.width;
+                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                    anyApplied = true;
+                }
+            }
+        }
+        if (anyApplied) {
+            ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+            bump_topology_epoch();
+            std::printf("[display] Restored physical monitor %s (%s) as Primary (0,0)\n",
+                        primaryPhys->id.c_str(), primaryPhys->friendly_name.c_str());
+            std::fflush(stdout);
         }
     }
 
@@ -544,11 +715,12 @@ private:
                 std::set<std::pair<AdapterKey, UINT32>> activeTargets;
                 std::vector<DISPLAYCONFIG_PATH_INFO> desired;
 
-                // Keep up to m_desiredVirtualCount virtual paths
+                // Keep up to m_preArVirtualCount virtual paths
+                int targetRestoreVirt = std::max(0, std::min(4, m_preArVirtualCount));
                 int keptVirt = 0;
                 for (auto p : paths) {
                     if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
-                        if (keptVirt >= m_desiredVirtualCount) continue;
+                        if (keptVirt >= targetRestoreVirt) continue;
                         AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
                         AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
                         if (!activeTargets.count({ tak, p.targetInfo.id }) && !usedSources[sak].count(p.sourceInfo.id)) {
@@ -637,6 +809,10 @@ private:
             if (anyApplied) {
                 ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
             }
+        }
+        if (ok) {
+            ensure_physical_primary_locked();
+            m_desiredVirtualCount = m_preArVirtualCount;
         }
 
         if (!ok) {
@@ -737,7 +913,8 @@ private:
     std::vector<DISPLAYCONFIG_MODE_INFO> m_savedModes;
     std::vector<SavedPhysMonitor> m_savedPhys;
     VirtualModeSpec m_virtualSlots[4]{};
-    int m_desiredVirtualCount = 1;
+    int m_desiredVirtualCount = 0;
+    int m_preArVirtualCount = 0;
 };
 
 } // namespace kokage

@@ -217,6 +217,7 @@ public:
     void stop() {
         m_stop.store(true);
         m_mdns.stop();
+        m_thumbMgr.stop();
         m_displayMgr.stop();
         if (m_listenSock != INVALID_SOCKET) {
             closesocket(m_listenSock);
@@ -514,7 +515,7 @@ private:
         }
 
         if (method == "GET" && path == "/api/sources") {
-            auto mons = enumerate_monitors();
+            auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
             auto wins = enumerate_windows();
             send_http_json(s, 200, "OK", sources_to_json(mons, wins));
             closesocket(s);
@@ -524,8 +525,8 @@ private:
         if (method == "GET" && path == "/api/thumbnail") {
             std::string id = get_query_param(target, "id");
             int reqW = std::atoi(get_query_param(target, "w").c_str());
-            if (reqW <= 0) reqW = 384;
-            auto mons = enumerate_monitors();
+            if (reqW <= 0) reqW = 256;
+            auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000);
             const MonitorSource* found = nullptr;
             for (const auto& m : mons) {
                 if (m.id == id || m.device_name == id) {
@@ -539,7 +540,7 @@ private:
                 return;
             }
             std::vector<uint8_t> jpeg;
-            if (!capture_monitor_jpeg(*found, reqW, 70, jpeg)) {
+            if (!m_thumbMgr.get_thumbnail_jpeg(*found, 60, jpeg)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"thumbnail_capture_failed\"}");
                 closesocket(s);
                 return;
@@ -622,7 +623,7 @@ private:
         }
 
         D3DContext d3d;
-        if (!create_d3d_context(d3d)) {
+        if (!create_d3d_context(d3d, isWindow ? nullptr : targetHmon)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"d3d_init_failed\"}");
             return;
         }
@@ -634,12 +635,13 @@ private:
             return;
         }
 
+        uint32_t effectiveBitrate = (enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
         VideoEncoderMF enc;
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
         uint64_t initSeq = 0;
         if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq) ||
-            !enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, bitrate,
+            !enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
                       d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
@@ -650,7 +652,7 @@ private:
                     enc.is_hevc() ? "HEVC" : "H264",
                     enc.is_hardware() ? 1 : 0,
                     enc.encoder_name().c_str(),
-                    enc.enc_width(), enc.enc_height(), bitrate);
+                    enc.enc_width(), enc.enc_height(), effectiveBitrate);
         std::fflush(stdout);
 
         int sndBuf = 524288;
@@ -708,38 +710,36 @@ private:
         uint64_t lastSeq = 0;
         bool encoderReady = true;
         uint64_t framesSent = 0;
+        int tailRepeats = 0;
         uint64_t seenEpoch = m_displayMgr.topology_epoch();
         auto lastTopologyProbe = std::chrono::steady_clock::now();
+        GpuThumbResources streamThumbRes;
+        auto lastThumbPush = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
         auto tStart = std::chrono::steady_clock::now();
         auto lastEncode = tStart - std::chrono::seconds(1);
         const auto minInterval = std::chrono::microseconds(1000000 / fps - 1200);
-        const auto staticInterval = std::chrono::milliseconds(33);
+        const auto tailInterval = std::chrono::milliseconds(35);
+        const auto idleInterval = std::chrono::milliseconds(250);
 
         while (sessionAlive.load() && !m_stop.load()) {
             uint64_t curEpoch = m_displayMgr.topology_epoch();
             bool epochChanged = (!isWindow && curEpoch != seenEpoch);
             bool needRebind = false;
             auto probeNow = std::chrono::steady_clock::now();
-            if (!isWindow && !epochChanged && (probeNow - lastTopologyProbe) >= std::chrono::milliseconds(500)) {
+            if (!isWindow && !epochChanged && (probeNow - lastTopologyProbe) >= std::chrono::milliseconds(1000)) {
                 lastTopologyProbe = probeNow;
-                auto mons = enumerate_monitors();
-                bool foundMon = false;
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
                 RECT curRect = getLiveRect();
-                for (const auto& m : mons) {
-                    bool match = !targetLogicalId.empty()
-                        ? (m.id == targetLogicalId)
-                        : (!targetDeviceName.empty() && m.device_name == targetDeviceName);
-                    if (match) {
-                        foundMon = true;
-                        if (m.hmon != targetHmon || !EqualRect(&m.rect, &curRect)) {
-                            needRebind = true;
-                        }
-                        break;
-                    }
-                }
-                if (!foundMon) {
+                if (!GetMonitorInfoW(targetHmon, &mi)) {
                     needRebind = true;
+                } else if (!EqualRect(&mi.rcMonitor, &curRect)) {
+                    setLiveRect(mi.rcMonitor);
+                    if ((mi.rcMonitor.right - mi.rcMonitor.left) != (curRect.right - curRect.left) ||
+                        (mi.rcMonitor.bottom - mi.rcMonitor.top) != (curRect.bottom - curRect.top)) {
+                        needRebind = true;
+                    }
                 }
             }
 
@@ -778,7 +778,7 @@ private:
                             }
                             if (!ok) {
                                 D3DContext freshD3d;
-                                if (create_d3d_context(freshD3d)) {
+                                if (create_d3d_context(freshD3d, newHmon)) {
                                     enc.shutdown();
                                     frameCopy = nullptr;
                                     d3d = std::move(freshD3d);
@@ -817,11 +817,13 @@ private:
             }
             uint64_t curSeq = cap.latest_seq();
             auto now = std::chrono::steady_clock::now();
-            bool needInitialBurst = (framesSent < 2);
-            bool hasNewFrame = (curSeq != lastSeq) && ((now - lastEncode) >= minInterval);
-            bool needStaticRepeat = ((now - lastEncode) >= staticInterval);
+            bool needInitialBurst = (framesSent < 3);
+            bool seqAdvanced = (curSeq != lastSeq);
+            bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= minInterval);
+            bool needTailFlush = (!seqAdvanced && tailRepeats < 1 && (now - lastEncode) >= tailInterval);
+            bool needIdleKeepalive = (!seqAdvanced && tailRepeats >= 1 && (now - lastEncode) >= idleInterval);
 
-            if (!needInitialBurst && !hasNewFrame && !needStaticRepeat) {
+            if (!needInitialBurst && !hasNewFrame && !needTailFlush && !needIdleKeepalive) {
                 cap.wait_for_frame(lastSeq, 16);
                 continue;
             }
@@ -832,10 +834,16 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
+            if (!isWindow && !targetLogicalId.empty() && (now - lastThumbPush) >= std::chrono::milliseconds(1600)) {
+                lastThumbPush = now;
+                m_thumbMgr.update_from_stream(targetLogicalId, d3d.device.get(), d3d.context.get(),
+                                              frameCopy.get(), w, h, streamThumbRes);
+            }
 
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
-                if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, bitrate,
+                effectiveBitrate = (enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
+                if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
                               d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
                     break;
                 }
@@ -844,7 +852,7 @@ private:
                             enc.is_hevc() ? "HEVC" : "H264",
                             enc.is_hardware() ? 1 : 0,
                             enc.encoder_name().c_str(),
-                            enc.enc_width(), enc.enc_height(), bitrate);
+                            enc.enc_width(), enc.enc_height(), effectiveBitrate);
                 std::fflush(stdout);
                 resChanged = encoderReady;
                 encoderReady = true;
@@ -877,6 +885,11 @@ private:
                     break;
                 }
                 framesSent++;
+                if (seq != lastSeq) {
+                    tailRepeats = 0;
+                } else if (tailRepeats < 1) {
+                    tailRepeats++;
+                }
                 lastSeq = seq;
                 lastEncode = now;
             } else {
@@ -953,6 +966,7 @@ private:
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;
     MdnsAdvertiser m_mdns;
+    WgcThumbnailManager m_thumbMgr;
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;

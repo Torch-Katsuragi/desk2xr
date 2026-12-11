@@ -825,7 +825,7 @@ class LauncherActivity : AppCompatActivity() {
     private fun startThumbnailLoop() {
         scope.launch {
             while (isActive) {
-                delay(800)
+                delay(3000)
                 if (!isActivityVisible) continue
                 val ip = lastConnectedIp
                 val mons = lastMonitors
@@ -836,7 +836,7 @@ class LauncherActivity : AppCompatActivity() {
                     val map = HashMap<String, Bitmap>()
                     for (m in mons) {
                         val bytes = KokageProtocol.fetchMonitorThumbnail(
-                            ip, KokageProtocol.DEFAULT_TCP_PORT, token, m.id, 384
+                            ip, KokageProtocol.DEFAULT_TCP_PORT, token, m.id, 256
                         ) ?: continue
                         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         if (bmp != null) {

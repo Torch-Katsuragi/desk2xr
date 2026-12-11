@@ -336,8 +336,13 @@ private:
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = m_fps * 2;
+        v.ulVal = m_fps * 4;
         m_codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = 1;
+        m_codecApi->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v);
 
         VariantInit(&v);
         v.vt = VT_UI4;
@@ -384,7 +389,23 @@ private:
 
         IMFActivate** activates = nullptr;
         UINT32 count = 0;
-        HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, &activates, &count);
+        HRESULT hr = E_FAIL;
+        if (tryHardware && m_hasAdapterLuid) {
+            winrt::com_ptr<IMFAttributes> enumAttrs;
+            if (SUCCEEDED(MFCreateAttributes(enumAttrs.put(), 1))) {
+                enumAttrs->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&m_adapterLuid), sizeof(LUID));
+                hr = MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, enumAttrs.get(), &activates, &count);
+            }
+        }
+        if (FAILED(hr) || count == 0) {
+            if (activates) {
+                for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+                CoTaskMemFree(activates);
+                activates = nullptr;
+                count = 0;
+            }
+            hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, &activates, &count);
+        }
         if (FAILED(hr) || count == 0) {
             if (activates) CoTaskMemFree(activates);
             return false;
@@ -420,7 +441,8 @@ private:
             IMFActivate* act = activates[c.index];
             winrt::com_ptr<IMFTransform> candidate;
             if (SUCCEEDED(act->ActivateObject(IID_PPV_ARGS(candidate.put()))) && candidate) {
-                if (configure_mft(candidate.get(), tryHardware, useHevc)) {
+                bool isNvidiaLegacyMft = (c.name.find("NVIDIA") != std::string::npos);
+                if (configure_mft(candidate.get(), tryHardware, useHevc, isNvidiaLegacyMft)) {
                     m_mft = candidate;
                     m_encoderName = c.name.empty() ? (tryHardware ? "HardwareMFT" : "SoftwareMFT") : c.name;
                     ok = true;
@@ -437,7 +459,7 @@ private:
         return ok;
     }
 
-    bool configure_mft(IMFTransform* mft, bool tryHardware, bool useHevc) {
+    bool configure_mft(IMFTransform* mft, bool tryHardware, bool useHevc, bool isNvidiaLegacyMft = false) {
         m_isHevc = useHevc;
         m_useD3DManager = false;
         m_isAsync = false;
@@ -495,9 +517,11 @@ private:
                 }
             }
         } else {
-            const UINT32 profiles[] = { eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH264VProfile_Base };
-            for (UINT32 prof : profiles) {
-                outType->SetUINT32(MF_MT_MPEG2_PROFILE, prof);
+            const UINT32 dx12Profiles[] = { eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH264VProfile_Base };
+            const UINT32 nvProfiles[] = { eAVEncH264VProfile_Base, eAVEncH264VProfile_Main, eAVEncH264VProfile_High };
+            const UINT32* profiles = isNvidiaLegacyMft ? nvProfiles : dx12Profiles;
+            for (int pi = 0; pi < 3; ++pi) {
+                outType->SetUINT32(MF_MT_MPEG2_PROFILE, profiles[pi]);
                 if (SUCCEEDED(mft->SetOutputType(0, outType.get(), 0))) {
                     outSet = true;
                     break;
@@ -583,9 +607,13 @@ private:
             winrt::com_ptr<IMFMediaEvent> ev;
             HRESULT hr = m_eventGen->GetEvent(flags, ev.put());
             if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                if (noEventWaits >= 8) break;
+                if (noEventWaits >= 10) break;
                 noEventWaits++;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (noEventWaits <= 3) {
+                    SwitchToThread();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 continue;
             }
             if (FAILED(hr) || !ev) break;

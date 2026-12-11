@@ -13,6 +13,8 @@
 #include <sstream>
 #include <iomanip>
 #include <cstdint>
+#include <mutex>
+#include <chrono>
 
 namespace kokage {
 
@@ -201,6 +203,31 @@ inline std::vector<MonitorSource> enumerate_monitors() {
     }
 
     return list;
+}
+
+inline std::vector<MonitorSource> enumerate_monitors_cached(uint64_t topologyEpoch, uint32_t maxAgeMs = 1000) {
+    static std::mutex cacheMutex;
+    static uint64_t cachedEpoch = 0;
+    static std::chrono::steady_clock::time_point cachedAt{};
+    static std::vector<MonitorSource> cachedMons;
+
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cachedEpoch == topologyEpoch && !cachedMons.empty() &&
+            (now - cachedAt) < std::chrono::milliseconds(maxAgeMs)) {
+            return cachedMons;
+        }
+    }
+
+    auto fresh = enumerate_monitors();
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cachedEpoch = topologyEpoch;
+        cachedAt = std::chrono::steady_clock::now();
+        cachedMons = fresh;
+    }
+    return fresh;
 }
 
 inline std::string get_process_basename(HWND hwnd) {

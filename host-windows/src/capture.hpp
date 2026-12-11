@@ -30,9 +30,13 @@ struct D3DContext {
     bool hasAdapterLuid = false;
 };
 
-inline bool create_d3d_context(D3DContext& out) {
+inline bool create_d3d_context(D3DContext& out, HMONITOR targetHmon = nullptr) {
     winrt::com_ptr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())))) return false;
+
+    winrt::com_ptr<IDXGIAdapter1> matchedAdapter;
+    LUID matchedLuid{};
+    std::wstring matchedDescW;
 
     winrt::com_ptr<IDXGIAdapter1> bestAdapter;
     SIZE_T bestVram = 0;
@@ -47,6 +51,21 @@ inline bool create_d3d_context(D3DContext& out) {
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(adapter->GetDesc1(&desc))) continue;
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+
+        if (targetHmon && !matchedAdapter) {
+            for (UINT j = 0; ; ++j) {
+                winrt::com_ptr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(j, output.put()) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(output->GetDesc(&od)) && od.Monitor == targetHmon) {
+                    matchedAdapter = adapter;
+                    matchedLuid = desc.AdapterLuid;
+                    matchedDescW = desc.Description;
+                    break;
+                }
+            }
+        }
+
         bool isNvidia = (desc.VendorId == 0x10DE);
         if (!bestAdapter || (isNvidia && !bestIsNvidia) || (isNvidia == bestIsNvidia && desc.DedicatedVideoMemory > bestVram)) {
             bestAdapter = adapter;
@@ -57,16 +76,24 @@ inline bool create_d3d_context(D3DContext& out) {
             hasBestLuid = true;
         }
     }
-    out.adapterLuid = bestLuid;
-    out.hasAdapterLuid = hasBestLuid;
+
+    winrt::com_ptr<IDXGIAdapter1> chosenAdapter = matchedAdapter ? matchedAdapter : bestAdapter;
+    if (matchedAdapter) {
+        out.adapterLuid = matchedLuid;
+        out.hasAdapterLuid = true;
+        bestDescW = matchedDescW;
+    } else {
+        out.adapterLuid = bestLuid;
+        out.hasAdapterLuid = hasBestLuid;
+    }
 
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL chosenLevel{};
 
     HRESULT hr = D3D11CreateDevice(
-        bestAdapter.get(),
-        bestAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+        chosenAdapter.get(),
+        chosenAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
         nullptr,
         flags,
         levels,
@@ -79,8 +106,8 @@ inline bool create_d3d_context(D3DContext& out) {
     if (FAILED(hr)) {
         // Fallback without VIDEO_SUPPORT flag if needed
         hr = D3D11CreateDevice(
-            bestAdapter.get(),
-            bestAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+            chosenAdapter.get(),
+            chosenAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
             nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels,
