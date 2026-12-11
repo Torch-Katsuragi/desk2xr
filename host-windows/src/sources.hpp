@@ -53,7 +53,9 @@ struct MonitorSource {
     RECT rect{};
     int width = 0;
     int height = 0;
+    int refresh_hz = 60;
     bool is_primary = false;
+    bool is_virtual = false;
 };
 
 struct WindowSource {
@@ -66,11 +68,52 @@ struct WindowSource {
     int height = 0;
 };
 
+inline std::string make_stable_monitor_id(const std::wstring& devName) {
+    std::string s = wide_to_utf8(devName);
+    const std::string prefix = "\\\\.\\";
+    if (s.rfind(prefix, 0) == 0) {
+        s = s.substr(prefix.size());
+    }
+    return s;
+}
+
 inline std::vector<MonitorSource> enumerate_monitors() {
+    struct CcdInfo {
+        std::wstring gdiName;
+        std::wstring friendlyName;
+        std::wstring monitorPath;
+    };
+    std::vector<CcdInfo> ccdList;
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < numPaths; ++i) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sname{};
+                sname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                sname.header.size = sizeof(sname);
+                sname.header.adapterId = paths[i].sourceInfo.adapterId;
+                sname.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&sname.header) != ERROR_SUCCESS) continue;
+
+                DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+                tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                tname.header.size = sizeof(tname);
+                tname.header.adapterId = paths[i].targetInfo.adapterId;
+                tname.header.id = paths[i].targetInfo.id;
+                DisplayConfigGetDeviceInfo(&tname.header);
+
+                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath });
+            }
+        }
+    }
+
     std::vector<MonitorSource> list;
     struct Ctx {
         std::vector<MonitorSource>* out;
-    } ctx{ &list };
+        const std::vector<CcdInfo>* ccdList;
+    } ctx{ &list, &ccdList };
 
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hmon, HDC, LPRECT, LPARAM lparam) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lparam);
@@ -79,7 +122,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         if (!GetMonitorInfoW(hmon, &mi)) return TRUE;
 
         MonitorSource m;
-        m.id = std::to_string(c->out->size());
+        m.id = make_stable_monitor_id(mi.szDevice);
         m.device_name = wide_to_utf8(mi.szDevice);
         m.hmon = hmon;
         m.rect = mi.rcMonitor;
@@ -87,10 +130,46 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         m.height = mi.rcMonitor.bottom - mi.rcMonitor.top;
         m.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
 
-        DISPLAY_DEVICEW dd{};
-        dd.cb = sizeof(dd);
-        if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) {
-            m.friendly_name = wide_to_utf8(dd.DeviceString);
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0) && dm.dmDisplayFrequency > 0) {
+            m.refresh_hz = static_cast<int>(dm.dmDisplayFrequency);
+        }
+
+        for (DWORD idx = 0;; ++idx) {
+            DISPLAY_DEVICEW adapterDd{};
+            adapterDd.cb = sizeof(adapterDd);
+            if (!EnumDisplayDevicesW(nullptr, idx, &adapterDd, 0)) break;
+            if (_wcsicmp(adapterDd.DeviceName, mi.szDevice) == 0) {
+                if (wcsstr(adapterDd.DeviceID, L"MttVDD") != nullptr ||
+                    wcsstr(adapterDd.DeviceString, L"Virtual Display Driver") != nullptr) {
+                    m.is_virtual = true;
+                }
+                if (adapterDd.DeviceString[0] != L'\0') {
+                    m.friendly_name = wide_to_utf8(adapterDd.DeviceString);
+                }
+                break;
+            }
+        }
+
+        for (const auto& ccd : *c->ccdList) {
+            if (_wcsicmp(ccd.gdiName.c_str(), mi.szDevice) == 0) {
+                if (ccd.monitorPath.find(L"MTT1337") != std::wstring::npos) {
+                    m.is_virtual = true;
+                }
+                if (!ccd.friendlyName.empty()) {
+                    m.friendly_name = wide_to_utf8(ccd.friendlyName);
+                }
+                break;
+            }
+        }
+
+        if (m.friendly_name.empty()) {
+            DISPLAY_DEVICEW dd{};
+            dd.cb = sizeof(dd);
+            if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0) && dd.DeviceString[0] != L'\0') {
+                m.friendly_name = wide_to_utf8(dd.DeviceString);
+            }
         }
         if (m.friendly_name.empty()) {
             m.friendly_name = m.device_name;
@@ -190,7 +269,9 @@ inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const
             << "\"y\":" << m.rect.top << ","
             << "\"width\":" << m.width << ","
             << "\"height\":" << m.height << ","
-            << "\"is_primary\":" << (m.is_primary ? "true" : "false")
+            << "\"refresh_hz\":" << m.refresh_hz << ","
+            << "\"is_primary\":" << (m.is_primary ? "true" : "false") << ","
+            << "\"is_virtual\":" << (m.is_virtual ? "true" : "false")
             << "}";
     }
     oss << "],\"windows\":[";

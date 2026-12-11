@@ -23,6 +23,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -38,6 +40,8 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var fpsBtn: Button
     private lateinit var codecBtn: Button
     private lateinit var btnAllMons: Button
+    private lateinit var modeBtn: Button
+    private lateinit var virtCountBtn: Button
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -45,6 +49,8 @@ class LauncherActivity : AppCompatActivity() {
     private var lastMonitors: List<MonitorItem> = emptyList()
     private var lastSources: SourcesResult? = null
     private var lastConnectedIp: String = ""
+    private var lastDisplayState: DisplayState? = null
+    private var isBusyTopology = false
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -55,6 +61,7 @@ class LauncherActivity : AppCompatActivity() {
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
+        startHeartbeatLoop()
         autoDiscoverAndLoad()
     }
 
@@ -159,6 +166,41 @@ class LauncherActivity : AppCompatActivity() {
         optRow.addView(btnAllMons)
         root.addView(optRow)
 
+        // Virtual Display & AR-Only Mode bar
+        val vddRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(10))
+        }
+        modeBtn = makeButton("表示モード: 物理＋仮想 (通常)", "#334155") {
+            toggleDisplayMode()
+        }
+        val virtLabel = TextView(this).apply {
+            text = "  仮想画面:"
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(dp(8), 0, dp(6), 0)
+        }
+        val btnVirtMinus = makeButton("-", "#1E293B") {
+            val cur = lastDisplayState?.virtualCount ?: 1
+            changeVirtualCount(cur - 1)
+        }
+        virtCountBtn = makeButton("1枚", "#1E293B") {
+            promptVirtualCount()
+        }
+        val btnVirtPlus = makeButton("+", "#1E293B") {
+            val cur = lastDisplayState?.virtualCount ?: 1
+            changeVirtualCount(cur + 1)
+        }
+        vddRow.addView(modeBtn)
+        vddRow.addView(virtLabel)
+        vddRow.addView(btnVirtMinus)
+        vddRow.addView(spacer(4))
+        vddRow.addView(virtCountBtn)
+        vddRow.addView(spacer(4))
+        vddRow.addView(btnVirtPlus)
+        root.addView(vddRow)
+
         statusText = TextView(this).apply {
             text = "ホストを検索中..."
             textSize = 13f
@@ -229,15 +271,26 @@ class LauncherActivity : AppCompatActivity() {
         statusText.text = "$ip から画面一覧を取得中..."
         scope.launch {
             try {
-                val res = withContext(Dispatchers.IO) {
-                    KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                val (res, st) = withContext(Dispatchers.IO) {
+                    val s = KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                    val d = try {
+                        KokageProtocol.fetchDisplayState(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    s to d
                 }
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                if (st != null) {
+                    lastDisplayState = st
+                    updateDisplayControlUi(st)
+                }
                 renderSources(ip, res)
                 updateBulkMonitorButton()
-                statusText.text = "接続中 ($ip) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
+                val modeStr = if (st?.arOnlyMode == true) "AR専用" else "通常"
+                statusText.text = "接続中 ($ip | $modeStr) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
             } catch (_: SecurityException) {
                 prefs.edit().remove("token_$ip").apply()
                 promptForPin(ip)
@@ -275,6 +328,177 @@ class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun startHeartbeatLoop() {
+        scope.launch {
+            while (isActive) {
+                delay(5000)
+                val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+                val token = if (ip.isNotEmpty()) prefs.getString("token_$ip", null) else null
+                if (!token.isNullOrEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            KokageProtocol.pingHost(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateDisplayControlUi(st: DisplayState) {
+        if (st.arOnlyMode) {
+            modeBtn.text = "表示モード: AR専用 (物理消灯中)"
+            modeBtn.setBackgroundColor(Color.parseColor("#7C3AED"))
+            modeBtn.setTextColor(Color.WHITE)
+        } else {
+            modeBtn.text = "表示モード: 物理＋仮想 (通常)"
+            modeBtn.setBackgroundColor(Color.parseColor("#334155"))
+            modeBtn.setTextColor(Color.WHITE)
+        }
+        virtCountBtn.text = "${st.virtualCount}枚"
+        modeBtn.isEnabled = st.vddAvailable
+    }
+
+    private fun toggleDisplayMode() {
+        if (isBusyTopology) return
+        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val token = prefs.getString("token_$ip", null) ?: return
+        val cur = lastDisplayState
+        val targetArOnly = !(cur?.arOnlyMode ?: false)
+        val targetVirtCount = maxOf(1, cur?.virtualCount ?: 1)
+
+        isBusyTopology = true
+        statusText.text = if (targetArOnly) {
+            "AR専用モードへ切替中 (物理モニター消灯・仮想画面準備)..."
+        } else {
+            "通常モードへ復元中 (物理モニター再点灯)..."
+        }
+        scope.launch {
+            try {
+                val oldPhysicalIds = lastMonitors.filter { !it.isVirtual }.map { it.id }
+                val st = withContext(Dispatchers.IO) {
+                    KokageProtocol.setDisplayMode(ip, KokageProtocol.DEFAULT_TCP_PORT, token, targetArOnly, targetVirtCount)
+                }
+                lastDisplayState = st
+                updateDisplayControlUi(st)
+                if (targetArOnly) {
+                    for (pid in oldPhysicalIds) {
+                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", pid))
+                    }
+                }
+                val res = withContext(Dispatchers.IO) {
+                    KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                }
+                lastMonitors = res.monitors
+                lastSources = res
+                lastConnectedIp = ip
+                if (targetArOnly) {
+                    for (m in res.monitors.filter { it.isVirtual }) {
+                        val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
+                        if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
+                            openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
+                        }
+                    }
+                }
+                renderSources(ip, res)
+                updateBulkMonitorButton()
+                statusText.text = if (st.arOnlyMode) {
+                    "AR専用モード稼働中 ($ip) | 仮想 ${st.virtualCount}枚 (15秒無通信/Ctrl+Alt+Shift+Rで自動復元)"
+                } else {
+                    "通常モード稼働中 ($ip) | 物理 ${st.physicalActiveCount}台 + 仮想 ${st.virtualCount}台"
+                }
+            } catch (e: Exception) {
+                statusText.text = "モード切替エラー: ${e.message}"
+            } finally {
+                isBusyTopology = false
+            }
+        }
+    }
+
+    private fun promptVirtualCount() {
+        val options = arrayOf("0枚 (仮想なし)", "1枚", "2枚", "3枚", "4枚")
+        AlertDialog.Builder(this)
+            .setTitle("仮想モニター枚数")
+            .setItems(options) { _, which ->
+                changeVirtualCount(which)
+            }
+            .show()
+    }
+
+    private fun changeVirtualCount(newCountRaw: Int) {
+        if (isBusyTopology) return
+        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val token = prefs.getString("token_$ip", null) ?: return
+        val arOnly = lastDisplayState?.arOnlyMode == true
+        val minCount = if (arOnly) 1 else 0
+        val count = newCountRaw.coerceIn(minCount, 4)
+
+        isBusyTopology = true
+        statusText.text = "仮想モニター数を ${count}枚 に変更中..."
+        scope.launch {
+            try {
+                val st = withContext(Dispatchers.IO) {
+                    KokageProtocol.setVirtualCount(ip, KokageProtocol.DEFAULT_TCP_PORT, token, count)
+                }
+                lastDisplayState = st
+                updateDisplayControlUi(st)
+                val res = withContext(Dispatchers.IO) {
+                    KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                }
+                lastMonitors = res.monitors
+                lastSources = res
+                lastConnectedIp = ip
+                renderSources(ip, res)
+                updateBulkMonitorButton()
+                statusText.text = "接続中 ($ip) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
+            } catch (e: Exception) {
+                statusText.text = "仮想画面数変更エラー: ${e.message}"
+            } finally {
+                isBusyTopology = false
+            }
+        }
+    }
+
+    private fun promptVirtualResolution(ip: String, monitor: MonitorItem) {
+        val token = prefs.getString("token_$ip", null) ?: return
+        val presets = listOf(
+            DisplayModeOption(2560, 1440, 60, "2560 x 1440 @ 60 Hz (WQHD)"),
+            DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72 Hz (WQHD 72fps)"),
+            DisplayModeOption(1920, 1080, 60, "1920 x 1080 @ 60 Hz (FHD)"),
+            DisplayModeOption(1920, 1080, 72, "1920 x 1080 @ 72 Hz (FHD 72fps)"),
+            DisplayModeOption(1920, 1200, 72, "1920 x 1200 @ 72 Hz (16:10 72fps)"),
+            DisplayModeOption(2880, 1920, 60, "2880 x 1920 @ 60 Hz (3K 3:2)"),
+            DisplayModeOption(2880, 1920, 72, "2880 x 1920 @ 72 Hz (3K 3:2 72fps)"),
+        )
+        AlertDialog.Builder(this)
+            .setTitle("仮想画面 解像度変更 (${monitor.id})")
+            .setItems(presets.map { it.label }.toTypedArray()) { _, idx ->
+                val opt = presets[idx]
+                statusText.text = "${monitor.id} を ${opt.width}x${opt.height}@${opt.hz}Hz へ変更中..."
+                scope.launch {
+                    try {
+                        val st = withContext(Dispatchers.IO) {
+                            KokageProtocol.setMonitorResolution(
+                                ip, KokageProtocol.DEFAULT_TCP_PORT, token,
+                                monitor.id, opt.width, opt.height, opt.hz
+                            )
+                        }
+                        if (opt.hz == 72) {
+                            selectedFps = 72
+                            fpsBtn.text = "FPS: 72"
+                        }
+                        lastDisplayState = st
+                        updateDisplayControlUi(st)
+                        connectAndLoadSources()
+                    } catch (e: Exception) {
+                        statusText.text = "解像度変更エラー: ${e.message}"
+                    }
+                }
+            }
+            .show()
+    }
+
     private fun refreshToggleStates() {
         val src = lastSources ?: return
         if (lastConnectedIp.isEmpty()) return
@@ -286,13 +510,18 @@ class LauncherActivity : AppCompatActivity() {
         sourcesContainer.removeAllViews()
         addSectionTitle("ディスプレイ (${res.monitors.size})")
         for (m in res.monitors) {
+            val kindTag = if (m.isVirtual) "[仮想] " else "[物理] "
             val primaryTag = if (m.isPrimary) " [メイン]" else ""
             val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
             val isOpen = StreamWindowRegistry.isOpen(this, uri)
             addSourceCard(
-                title = "Monitor ${m.id}: ${m.name}$primaryTag",
-                sub = "${m.width} x ${m.height}",
+                title = "$kindTag${m.name}$primaryTag",
+                sub = "${m.id}  |  ${m.width} x ${m.height} @ ${m.refreshHz}Hz",
                 isOpen = isOpen,
+                extraBtnLabel = if (m.isVirtual) "解像度" else null,
+                onExtraClick = if (m.isVirtual) {
+                    { promptVirtualResolution(ip, m) }
+                } else null,
             ) {
                 toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
             }
@@ -323,7 +552,14 @@ class LauncherActivity : AppCompatActivity() {
         sourcesContainer.addView(tv)
     }
 
-    private fun addSourceCard(title: String, sub: String, isOpen: Boolean, onClick: () -> Unit) {
+    private fun addSourceCard(
+        title: String,
+        sub: String,
+        isOpen: Boolean,
+        extraBtnLabel: String? = null,
+        onExtraClick: (() -> Unit)? = null,
+        onClick: () -> Unit
+    ) {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -360,6 +596,10 @@ class LauncherActivity : AppCompatActivity() {
             makeButton("表示 OFF", "#334155", Color.parseColor("#E2E8F0")) { onClick() }
         }
         card.addView(textCol)
+        if (extraBtnLabel != null && onExtraClick != null) {
+            card.addView(spacer(8))
+            card.addView(makeButton(extraBtnLabel, "#475569") { onExtraClick() })
+        }
         card.addView(spacer(8))
         card.addView(btnToggle)
         sourcesContainer.addView(card)

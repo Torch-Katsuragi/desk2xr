@@ -13,11 +13,21 @@
 #include "server.hpp"
 
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <string>
 #include <thread>
 
 namespace {
+
+kokage::KokageHostServer* g_server = nullptr;
+
+BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
+    if (g_server) {
+        g_server->stop();
+    }
+    return TRUE;
+}
 
 int run_self_test() {
     using namespace kokage;
@@ -135,24 +145,37 @@ int main(int argc, char** argv) {
     }
 
     bool selfTest = false;
+    bool restoreDisplays = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--self-test") {
             selfTest = true;
+        } else if (arg == "--restore-displays") {
+            restoreDisplays = true;
         } else if (arg == "--pin" && i + 1 < argc) {
             pinOverride = argv[++i];
         }
     }
 
     int rc = 0;
-    if (selfTest) {
+    if (restoreDisplays) {
+        kokage::DisplayTopologyManager mgr(get_exe_dir(), nullptr);
+        std::string err;
+        bool ok = mgr.set_ar_only_mode(false, 0, err);
+        std::printf("Restore displays: %s (%s)\n", ok ? "OK" : "FAILED", err.c_str());
+        rc = ok ? 0 : 1;
+    } else if (selfTest) {
         rc = run_self_test();
     } else {
-        std::string cfgPath = get_exe_dir() + "\\host_config.json";
+        std::string exeDir = get_exe_dir();
+        std::string cfgPath = exeDir + "\\host_config.json";
         kokage::HostConfig cfg = kokage::load_or_init_config(cfgPath, pinOverride);
-        kokage::KokageHostServer srv(cfg, 49152, 49153);
+        kokage::KokageHostServer srv(cfg, exeDir, 49152, 49153);
+        g_server = &srv;
+        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
         if (!srv.run()) rc = 1;
+        g_server = nullptr;
     }
 
     MFShutdown();

@@ -1,0 +1,667 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "sources.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace kokage {
+
+inline std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+inline int extract_json_int(const std::string& json, const std::string& key, int defVal) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return defVal;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return defVal;
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '"')) pos++;
+    if (pos >= json.size()) return defVal;
+    char* endPtr = nullptr;
+    long v = std::strtol(json.c_str() + pos, &endPtr, 10);
+    if (endPtr == json.c_str() + pos) return defVal;
+    return static_cast<int>(v);
+}
+
+inline bool extract_json_bool(const std::string& json, const std::string& key, bool defVal) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return defVal;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return defVal;
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
+    if (json.compare(pos, 4, "true") == 0) return true;
+    if (json.compare(pos, 5, "false") == 0) return false;
+    return defVal;
+}
+
+class DisplayTopologyManager {
+public:
+    struct SavedPhysMonitor {
+        std::string device_name;
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+        int hz = 60;
+        bool is_primary = false;
+    };
+
+    DisplayTopologyManager(std::string exeDir, std::function<size_t()> activeStreamsFn)
+        : m_flagPath(exeDir + "\\ar_only_active.json"),
+          m_activeStreamsFn(std::move(activeStreamsFn)),
+          m_lastClientActivity(std::chrono::steady_clock::now()) {}
+
+    ~DisplayTopologyManager() { stop(); }
+
+    void start() {
+        m_stop.store(false);
+        std::ifstream ifs(m_flagPath, std::ios::binary);
+        if (ifs.good()) {
+            ifs.close();
+            std::printf("[display] Found stale ar_only_active.json on startup; restoring physical displays...\n");
+            std::fflush(stdout);
+            std::string err;
+            set_ar_only_mode(false, 0, err);
+        }
+
+        m_watchdogThread = std::thread(&DisplayTopologyManager::watchdog_loop, this);
+        m_hotkeyThread = std::thread(&DisplayTopologyManager::hotkey_loop, this);
+    }
+
+    void stop() {
+        if (m_stop.exchange(true)) return;
+        if (m_arOnlyMode.load()) {
+            std::string err;
+            set_ar_only_mode(false, 0, err);
+        }
+        DWORD hkTid = m_hotkeyTid.load();
+        if (hkTid != 0) {
+            PostThreadMessageW(hkTid, WM_QUIT, 0, 0);
+        }
+        if (m_watchdogThread.joinable()) m_watchdogThread.join();
+        if (m_hotkeyThread.joinable()) m_hotkeyThread.join();
+    }
+
+    void touch_activity() {
+        std::lock_guard<std::mutex> lock(m_activityMutex);
+        m_lastClientActivity = std::chrono::steady_clock::now();
+    }
+
+    bool is_ar_only_mode() const { return m_arOnlyMode.load(); }
+
+    bool is_vdd_available() const {
+        if (WaitNamedPipeW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", 200)) {
+            return true;
+        }
+        for (DWORD i = 0;; ++i) {
+            DISPLAY_DEVICEW dd{};
+            dd.cb = sizeof(dd);
+            if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) break;
+            if (wcsstr(dd.DeviceID, L"MttVDD") != nullptr ||
+                wcsstr(dd.DeviceString, L"Virtual Display Driver") != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::string get_state_json() {
+        auto mons = enumerate_monitors();
+        int virt = 0, phys = 0;
+        for (const auto& m : mons) {
+            if (m.is_virtual) virt++;
+            else phys++;
+        }
+        bool arOnly = m_arOnlyMode.load() || (phys == 0 && virt > 0);
+        std::ostringstream oss;
+        oss << "{\"ok\":true"
+            << ",\"vdd_available\":" << (is_vdd_available() ? "true" : "false")
+            << ",\"ar_only_mode\":" << (arOnly ? "true" : "false")
+            << ",\"virtual_count\":" << virt
+            << ",\"physical_active_count\":" << phys
+            << "}";
+        return oss.str();
+    }
+
+    bool set_virtual_count(int count, std::string& errOut) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return set_virtual_count_locked(count, errOut);
+    }
+
+    bool set_monitor_resolution(const std::string& id, int width, int height, int hz, std::string& errOut) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (width < 640 || height < 480 || hz < 30 || hz > 240) {
+            errOut = "invalid_resolution";
+            return false;
+        }
+        auto mons = enumerate_monitors();
+        const MonitorSource* target = nullptr;
+        for (const auto& m : mons) {
+            if (m.id == id || m.device_name == id) {
+                target = &m;
+                break;
+            }
+        }
+        if (!target) {
+            errOut = "monitor_not_found";
+            return false;
+        }
+        if (!target->is_virtual) {
+            errOut = "not_virtual_monitor";
+            return false;
+        }
+
+        std::wstring devW = utf8_to_wide(target->device_name);
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+            errOut = "enum_display_settings_failed";
+            return false;
+        }
+        dm.dmPelsWidth = static_cast<DWORD>(width);
+        dm.dmPelsHeight = static_cast<DWORD>(height);
+        dm.dmDisplayFrequency = static_cast<DWORD>(hz);
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+        LONG rc = ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        if (rc != DISP_CHANGE_SUCCESSFUL) {
+            rc = ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, 0, nullptr);
+        }
+        if (rc != DISP_CHANGE_SUCCESSFUL) {
+            errOut = "change_display_settings_failed_" + std::to_string(rc);
+            return false;
+        }
+        std::printf("[display] Resolution changed: %s -> %dx%d @ %dHz\n",
+                    target->id.c_str(), width, height, hz);
+        std::fflush(stdout);
+        return true;
+    }
+
+    bool set_ar_only_mode(bool enable, int requestedVirtualCount, std::string& errOut) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (enable) {
+            auto mons = enumerate_monitors();
+            int curVirt = 0;
+            int curPhys = 0;
+            for (const auto& m : mons) {
+                if (m.is_virtual) curVirt++;
+                else curPhys++;
+            }
+            int targetVirt = std::max(1, std::max(curVirt, requestedVirtualCount));
+            if (curVirt < targetVirt) {
+                if (!set_virtual_count_locked(targetVirt, errOut)) {
+                    return false;
+                }
+            }
+            mons = enumerate_monitors();
+            curVirt = 0;
+            for (const auto& m : mons) {
+                if (m.is_virtual) curVirt++;
+            }
+            if (curVirt < 1) {
+                errOut = "no_active_virtual_monitor";
+                return false;
+            }
+
+            if (curPhys > 0) {
+                snapshot_physical_locked(mons);
+            }
+
+            UINT32 numPaths = 0, numModes = 0;
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+                errOut = "query_display_config_size_failed";
+                return false;
+            }
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+                errOut = "query_display_config_failed";
+                return false;
+            }
+            paths.resize(numPaths);
+            modes.resize(numModes);
+
+            std::vector<DISPLAYCONFIG_PATH_INFO> keptPaths;
+            for (const auto& p : paths) {
+                if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+                    keptPaths.push_back(p);
+                }
+            }
+            if (keptPaths.empty()) {
+                errOut = "no_vdd_paths_found";
+                return false;
+            }
+
+            LONG nextX = 0;
+            for (auto& p : keptPaths) {
+                UINT32 sIdx = p.sourceInfo.modeInfoIdx;
+                if (sIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && sIdx < modes.size() &&
+                    modes[sIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                    modes[sIdx].sourceMode.position.x = nextX;
+                    modes[sIdx].sourceMode.position.y = 0;
+                    nextX += static_cast<LONG>(modes[sIdx].sourceMode.width);
+                }
+            }
+
+            LONG rc = SetDisplayConfig(
+                static_cast<UINT32>(keptPaths.size()), keptPaths.data(),
+                static_cast<UINT32>(modes.size()), modes.data(),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+            );
+            if (rc != ERROR_SUCCESS) {
+                rc = SetDisplayConfig(
+                    static_cast<UINT32>(keptPaths.size()), keptPaths.data(),
+                    static_cast<UINT32>(modes.size()), modes.data(),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+                );
+            }
+            if (rc != ERROR_SUCCESS) {
+                errOut = "set_display_config_ar_only_failed_" + std::to_string(rc);
+                return false;
+            }
+
+            m_arOnlyMode.store(true);
+            touch_activity();
+            std::printf("[display] Entered AR-Only Mode (physical monitors OFF, virtual=%d)\n", curVirt);
+            std::fflush(stdout);
+            return true;
+        } else {
+            bool restored = restore_all_displays_locked(errOut);
+            m_arOnlyMode.store(false);
+            DeleteFileA(m_flagPath.c_str());
+            m_savedPaths.clear();
+            m_savedModes.clear();
+            m_savedPhys.clear();
+            std::printf("[display] Exited AR-Only Mode (restored=%d)\n", restored ? 1 : 0);
+            std::fflush(stdout);
+            return restored;
+        }
+    }
+
+private:
+    static bool is_vdd_target(LUID adapterId, UINT32 targetId) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+        tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tname.header.size = sizeof(tname);
+        tname.header.adapterId = adapterId;
+        tname.header.id = targetId;
+        if (DisplayConfigGetDeviceInfo(&tname.header) == ERROR_SUCCESS) {
+            if (wcsstr(tname.monitorDevicePath, L"MTT1337") != nullptr ||
+                wcsstr(tname.monitorFriendlyDeviceName, L"VDD") != nullptr) {
+                return true;
+            }
+        }
+        DISPLAYCONFIG_ADAPTER_NAME aname{};
+        aname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+        aname.header.size = sizeof(aname);
+        aname.header.adapterId = adapterId;
+        if (DisplayConfigGetDeviceInfo(&aname.header) == ERROR_SUCCESS) {
+            if (wcsstr(aname.adapterDevicePath, L"MttVDD") != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool send_vdd_pipe_command(const std::wstring& cmd) {
+        HANDLE hPipe = CreateFileW(
+            L"\\\\.\\pipe\\MTTVirtualDisplayPipe",
+            GENERIC_READ | GENERIC_WRITE,
+            0, nullptr, OPEN_EXISTING, 0, nullptr
+        );
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            hPipe = CreateFileW(
+                L"\\\\.\\pipe\\MTTVirtualDisplayPipe",
+                GENERIC_WRITE,
+                0, nullptr, OPEN_EXISTING, 0, nullptr
+            );
+        }
+        if (hPipe == INVALID_HANDLE_VALUE) return false;
+
+        DWORD bytesToWrite = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        DWORD written = 0;
+        BOOL ok = WriteFile(hPipe, cmd.c_str(), bytesToWrite, &written, nullptr);
+        FlushFileBuffers(hPipe);
+        CloseHandle(hPipe);
+        return ok != FALSE && written == bytesToWrite;
+    }
+
+    static bool ensure_available_vdd_targets_active() {
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(numPaths);
+
+        using AdapterKey = std::pair<LONG, DWORD>;
+        std::map<AdapterKey, std::set<UINT32>> usedSources;
+        std::set<std::pair<AdapterKey, UINT32>> activeTargets;
+        std::vector<DISPLAYCONFIG_PATH_INFO> activeList;
+
+        for (auto p : paths) {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) {
+                AdapterKey ak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+                usedSources[ak].insert(p.sourceInfo.id);
+                activeTargets.insert({ { p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart }, p.targetInfo.id });
+                p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                activeList.push_back(p);
+            }
+        }
+
+        bool added = false;
+        for (auto p : paths) {
+            if (!p.targetInfo.targetAvailable) continue;
+            if (!is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+            AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+            if (activeTargets.count({ tak, p.targetInfo.id })) continue;
+
+            AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+            if (usedSources[sak].count(p.sourceInfo.id)) continue;
+
+            usedSources[sak].insert(p.sourceInfo.id);
+            activeTargets.insert({ tak, p.targetInfo.id });
+            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            activeList.push_back(p);
+            added = true;
+        }
+
+        if (!added) return false;
+        LONG rc = SetDisplayConfig(
+            static_cast<UINT32>(activeList.size()), activeList.data(),
+            0, nullptr,
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+        );
+        return rc == ERROR_SUCCESS;
+    }
+
+    bool set_virtual_count_locked(int count, std::string& errOut) {
+        if (count < 0) count = 0;
+        if (count > 4) count = 4;
+        if (m_arOnlyMode.load() && count < 1) count = 1;
+
+        std::wstring cmd = L"SETDISPLAYCOUNT " + std::to_wstring(count);
+        if (!send_vdd_pipe_command(cmd)) {
+            errOut = "vdd_pipe_write_failed";
+            return false;
+        }
+
+        bool nudged = false;
+        for (int elapsed = 0; elapsed <= 4500; elapsed += 200) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            auto mons = enumerate_monitors();
+            int virt = 0;
+            for (const auto& m : mons) {
+                if (m.is_virtual) virt++;
+            }
+            if (virt == count) {
+                std::printf("[display] Virtual monitor count set to %d\n", count);
+                std::fflush(stdout);
+                return true;
+            }
+            if (elapsed >= 1000 && !nudged && virt < count) {
+                ensure_available_vdd_targets_active();
+                nudged = true;
+            }
+        }
+        errOut = "vdd_count_timeout";
+        return false;
+    }
+
+    void snapshot_physical_locked(const std::vector<MonitorSource>& mons) {
+        m_savedPhys.clear();
+        for (const auto& m : mons) {
+            if (!m.is_virtual) {
+                m_savedPhys.push_back({
+                    m.device_name, m.rect.left, m.rect.top,
+                    m.width, m.height, m.refresh_hz, m.is_primary
+                });
+            }
+        }
+
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
+            m_savedPaths.resize(numPaths);
+            m_savedModes.resize(numModes);
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, m_savedPaths.data(), &numModes, m_savedModes.data(), nullptr) == ERROR_SUCCESS) {
+                m_savedPaths.resize(numPaths);
+                m_savedModes.resize(numModes);
+            } else {
+                m_savedPaths.clear();
+                m_savedModes.clear();
+            }
+        }
+
+        std::ofstream ofs(m_flagPath, std::ios::trunc | std::ios::binary);
+        if (ofs) {
+            ofs << "{\"ar_only\":true,\"physical\":[";
+            for (size_t i = 0; i < m_savedPhys.size(); ++i) {
+                const auto& p = m_savedPhys[i];
+                if (i > 0) ofs << ",";
+                ofs << "{\"device\":\"" << json_escape(p.device_name) << "\","
+                    << "\"x\":" << p.x << ",\"y\":" << p.y << ","
+                    << "\"w\":" << p.width << ",\"h\":" << p.height << ","
+                    << "\"hz\":" << p.hz << ",\"primary\":" << (p.is_primary ? "true" : "false") << "}";
+            }
+            ofs << "]}\n";
+        }
+    }
+
+    bool restore_all_displays_locked(std::string& errOut) {
+        bool ok = false;
+
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+            if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                paths.resize(numPaths);
+
+                using AdapterKey = std::pair<LONG, DWORD>;
+                std::map<AdapterKey, std::set<UINT32>> usedSources;
+                std::set<std::pair<AdapterKey, UINT32>> activeTargets;
+                std::vector<DISPLAYCONFIG_PATH_INFO> desired;
+
+                // Keep currently active virtual paths first
+                for (auto p : paths) {
+                    if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+                        AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+                        AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+                        if (!activeTargets.count({ tak, p.targetInfo.id }) && !usedSources[sak].count(p.sourceInfo.id)) {
+                            usedSources[sak].insert(p.sourceInfo.id);
+                            activeTargets.insert({ tak, p.targetInfo.id });
+                            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                            p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                            p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                            desired.push_back(p);
+                        }
+                    }
+                }
+
+                // Add every available physical monitor target
+                for (auto p : paths) {
+                    if (!p.targetInfo.targetAvailable) continue;
+                    if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                    AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+                    if (activeTargets.count({ tak, p.targetInfo.id })) continue;
+
+                    AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+                    if (usedSources[sak].count(p.sourceInfo.id)) continue;
+
+                    usedSources[sak].insert(p.sourceInfo.id);
+                    activeTargets.insert({ tak, p.targetInfo.id });
+                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                    p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    desired.push_back(p);
+                }
+
+                if (!desired.empty()) {
+                    LONG rc = SetDisplayConfig(
+                        static_cast<UINT32>(desired.size()), desired.data(),
+                        0, nullptr,
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+                    );
+                    if (rc == ERROR_SUCCESS) {
+                        ok = true;
+                    }
+                }
+            }
+        }
+
+        // Check if physical monitors came back; fallback to saved snapshot or Extend
+        auto check_phys_count = []() {
+            int pc = 0;
+            for (const auto& m : enumerate_monitors()) {
+                if (!m.is_virtual) pc++;
+            }
+            return pc;
+        };
+
+        if ((!ok || check_phys_count() == 0) && !m_savedPaths.empty()) {
+            LONG rc = SetDisplayConfig(
+                static_cast<UINT32>(m_savedPaths.size()), m_savedPaths.data(),
+                static_cast<UINT32>(m_savedModes.size()), m_savedModes.data(),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+            );
+            if (rc == ERROR_SUCCESS) ok = true;
+        }
+
+        if (!ok || check_phys_count() == 0) {
+            LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+            if (rc == ERROR_SUCCESS) ok = true;
+        }
+
+        // Restore saved physical positions and primary monitor
+        if (ok && !m_savedPhys.empty()) {
+            bool anyApplied = false;
+            for (const auto& sp : m_savedPhys) {
+                std::wstring devW = utf8_to_wide(sp.device_name);
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                    dm.dmPosition.x = sp.x;
+                    dm.dmPosition.y = sp.y;
+                    dm.dmFields = DM_POSITION;
+                    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (sp.is_primary ? CDS_SET_PRIMARY : 0);
+                    if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, flags, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                        anyApplied = true;
+                    }
+                }
+            }
+            if (anyApplied) {
+                ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+            }
+        }
+
+        if (!ok) {
+            errOut = "restore_displays_failed";
+        }
+        return ok;
+    }
+
+    void watchdog_loop() {
+        while (!m_stop.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (m_stop.load()) break;
+            if (!m_arOnlyMode.load()) continue;
+
+            if (m_activeStreamsFn && m_activeStreamsFn() > 0) {
+                touch_activity();
+                continue;
+            }
+            auto now = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point lastAct;
+            {
+                std::lock_guard<std::mutex> lock(m_activityMutex);
+                lastAct = m_lastClientActivity;
+            }
+            if ((now - lastAct) > std::chrono::seconds(15)) {
+                std::printf("[display] Watchdog: no AURA activity for 15s in AR-Only Mode -> restoring physical displays!\n");
+                std::fflush(stdout);
+                std::string err;
+                set_ar_only_mode(false, 0, err);
+            }
+        }
+    }
+
+    void hotkey_loop() {
+        m_hotkeyTid.store(GetCurrentThreadId());
+        BOOL regOk = RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'R');
+        if (regOk) {
+            std::printf("[display] Emergency display restore hotkey registered: Ctrl+Alt+Shift+R\n");
+        } else {
+            std::printf("[display] Warning: RegisterHotKey(Ctrl+Alt+Shift+R) failed (err=%lu)\n", GetLastError());
+        }
+        std::fflush(stdout);
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_HOTKEY && msg.wParam == 1) {
+                std::printf("[display] Emergency hotkey Ctrl+Alt+Shift+R pressed -> restoring physical displays!\n");
+                std::fflush(stdout);
+                std::string err;
+                set_ar_only_mode(false, 0, err);
+                MessageBeep(MB_OK);
+            }
+        }
+        if (regOk) {
+            UnregisterHotKey(nullptr, 1);
+        }
+        m_hotkeyTid.store(0);
+    }
+
+    std::string m_flagPath;
+    std::function<size_t()> m_activeStreamsFn;
+
+    std::mutex m_mutex;
+    std::mutex m_activityMutex;
+    std::chrono::steady_clock::time_point m_lastClientActivity;
+
+    std::atomic<bool> m_arOnlyMode{ false };
+    std::atomic<bool> m_stop{ false };
+    std::atomic<DWORD> m_hotkeyTid{ 0 };
+
+    std::thread m_watchdogThread;
+    std::thread m_hotkeyThread;
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> m_savedPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> m_savedModes;
+    std::vector<SavedPhysMonitor> m_savedPhys;
+};
+
+} // namespace kokage

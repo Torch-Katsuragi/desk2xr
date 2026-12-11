@@ -412,6 +412,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 mainHandler.post { statsText.text = "切断: ${e.message}" }
             } finally {
                 try { streamSocket?.close() } catch (_: Exception) {}
+                if (!stopFlag.get() && srcType == "monitor" && token.isNotEmpty() && hostIp.isNotEmpty()) {
+                    try {
+                        val src = KokageProtocol.fetchSources(hostIp, hostPort, token)
+                        val stillPresent = src.monitors.any { it.id == srcId || it.device == srcId }
+                        if (!stillPresent) {
+                            mainHandler.post { finishAndRemoveTask() }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }.apply { isDaemon = true; start() }
     }

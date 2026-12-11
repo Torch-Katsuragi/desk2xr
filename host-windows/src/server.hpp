@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "sources.hpp"
+#include "display_ctrl.hpp"
 #include "capture.hpp"
 #include "encoder_mf.hpp"
 #include "input.hpp"
@@ -194,13 +195,20 @@ inline std::string get_query_param(const std::string& target, const std::string&
 
 class KokageHostServer {
 public:
-    KokageHostServer(HostConfig cfg, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
-        : m_cfg(std::move(cfg)), m_tcpPort(tcpPort), m_udpPort(udpPort) {}
+    KokageHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
+        : m_cfg(std::move(cfg)),
+          m_tcpPort(tcpPort),
+          m_udpPort(udpPort),
+          m_displayMgr(std::move(exeDir), [this]() -> size_t {
+              std::lock_guard<std::mutex> l(m_sessionsMutex);
+              return m_activeStreams.size();
+          }) {}
 
     ~KokageHostServer() { stop(); }
 
     void stop() {
         m_stop.store(true);
+        m_displayMgr.stop();
         if (m_listenSock != INVALID_SOCKET) {
             closesocket(m_listenSock);
             m_listenSock = INVALID_SOCKET;
@@ -213,6 +221,7 @@ public:
     }
 
     bool run() {
+        m_displayMgr.start();
         m_udpThread = std::thread(&KokageHostServer::udp_discovery_loop, this);
 
         m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -398,6 +407,61 @@ private:
             closesocket(s);
             return;
         }
+        m_displayMgr.touch_activity();
+
+        if (method == "GET" && path == "/api/ping") {
+            std::string json = std::string("{\"ok\":true,\"ar_only_mode\":") +
+                (m_displayMgr.is_ar_only_mode() ? "true}" : "false}");
+            send_http_json(s, 200, "OK", json);
+            closesocket(s);
+            return;
+        }
+
+        if (method == "GET" && path == "/api/display/state") {
+            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            closesocket(s);
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/mode") {
+            bool arOnly = extract_json_bool(body, "ar_only", false);
+            int virtCount = extract_json_int(body, "virtual_count", 1);
+            std::string err;
+            if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            closesocket(s);
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/virtual_count") {
+            int count = extract_json_int(body, "count", 1);
+            std::string err;
+            if (!m_displayMgr.set_virtual_count(count, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            closesocket(s);
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/resolution") {
+            std::string id = extract_json_string(body, "id");
+            int w = extract_json_int(body, "width", 1920);
+            int h = extract_json_int(body, "height", 1080);
+            int hz = extract_json_int(body, "hz", 60);
+            std::string err;
+            if (!m_displayMgr.set_monitor_resolution(id, w, h, hz, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            closesocket(s);
+            return;
+        }
 
         if (method == "GET" && path == "/api/sources") {
             auto mons = enumerate_monitors();
@@ -431,14 +495,24 @@ private:
         HMONITOR targetHmon = nullptr;
         HWND targetHwnd = nullptr;
         RECT targetRect{};
+        std::string targetDeviceName;
 
         if (!isWindow) {
             auto mons = enumerate_monitors();
             for (const auto& m : mons) {
-                if (m.id == id) {
+                if (m.id == id || m.device_name == id) {
                     targetHmon = m.hmon;
                     targetRect = m.rect;
+                    targetDeviceName = m.device_name;
                     break;
+                }
+            }
+            if (!targetHmon && !id.empty() && std::isdigit(static_cast<unsigned char>(id[0]))) {
+                size_t idx = static_cast<size_t>(std::atoi(id.c_str()));
+                if (idx < mons.size()) {
+                    targetHmon = mons[idx].hmon;
+                    targetRect = mons[idx].rect;
+                    targetDeviceName = mons[idx].device_name;
                 }
             }
             if (!targetHmon) {
@@ -544,7 +618,28 @@ private:
         const auto minInterval = std::chrono::microseconds(1000000 / fps - 1200);
         const auto staticInterval = std::chrono::milliseconds(33);
 
-        while (sessionAlive.load() && !m_stop.load() && !cap.is_closed()) {
+        while (sessionAlive.load() && !m_stop.load()) {
+            if (cap.is_closed()) {
+                if (!isWindow && !targetDeviceName.empty()) {
+                    HMONITOR newHmon = nullptr;
+                    auto mons = enumerate_monitors();
+                    for (const auto& m : mons) {
+                        if (m.device_name == targetDeviceName) {
+                            newHmon = m.hmon;
+                            targetRect = m.rect;
+                            break;
+                        }
+                    }
+                    if (newHmon) {
+                        cap.stop();
+                        if (cap.start_monitor(d3d, newHmon) && cap.wait_first_frame(2000)) {
+                            lastSeq = 0;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
             uint64_t curSeq = cap.latest_seq();
             auto now = std::chrono::steady_clock::now();
             bool needInitialBurst = (framesSent < 2);
@@ -640,6 +735,7 @@ private:
     std::vector<ActiveStream> m_activeStreams;
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
+    DisplayTopologyManager m_displayMgr;
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;

@@ -21,9 +21,26 @@ data class DiscoveredHost(
 data class MonitorItem(
     val id: String,
     val name: String,
+    val device: String,
     val width: Int,
     val height: Int,
+    val refreshHz: Int,
     val isPrimary: Boolean,
+    val isVirtual: Boolean,
+)
+
+data class DisplayModeOption(
+    val width: Int,
+    val height: Int,
+    val hz: Int,
+    val label: String,
+)
+
+data class DisplayState(
+    val vddAvailable: Boolean,
+    val arOnlyMode: Boolean,
+    val virtualCount: Int,
+    val physicalActiveCount: Int,
 )
 
 data class WindowItem(
@@ -136,9 +153,12 @@ object KokageProtocol {
                 MonitorItem(
                     id = o.getString("id"),
                     name = o.getString("name"),
+                    device = o.optString("device", ""),
                     width = o.getInt("width"),
                     height = o.getInt("height"),
+                    refreshHz = o.optInt("refresh_hz", 60),
                     isPrimary = o.optBoolean("is_primary", false),
+                    isVirtual = o.optBoolean("is_virtual", false),
                 )
             )
         }
@@ -158,6 +178,87 @@ object KokageProtocol {
             )
         }
         return SourcesResult(mons, wins)
+    }
+
+    private fun parseDisplayState(text: String): DisplayState {
+        val o = JSONObject(text)
+        return DisplayState(
+            vddAvailable = o.optBoolean("vdd_available", false),
+            arOnlyMode = o.optBoolean("ar_only_mode", false),
+            virtualCount = o.optInt("virtual_count", 0),
+            physicalActiveCount = o.optInt("physical_active_count", 0),
+        )
+    }
+
+    fun pingHost(ip: String, port: Int, token: String) {
+        val url = URL("http://$ip:$port/api/ping")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 2500
+            readTimeout = 2500
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+        val code = conn.responseCode
+        if (code == 401) throw SecurityException("Unauthorized")
+        conn.inputStream?.close()
+    }
+
+    fun fetchDisplayState(ip: String, port: Int, token: String): DisplayState {
+        val url = URL("http://$ip:$port/api/display/state")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+        val code = conn.responseCode
+        if (code == 401) throw SecurityException("Unauthorized")
+        if (code !in 200..299) throw IllegalStateException("HTTP $code")
+        return parseDisplayState(conn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+    }
+
+    private fun postDisplayJson(ip: String, port: Int, token: String, path: String, bodyObj: JSONObject): DisplayState {
+        val url = URL("http://$ip:$port$path")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 10000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+        }
+        conn.outputStream.use { it.write(bodyObj.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+        if (code == 401) throw SecurityException("Unauthorized")
+        if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+        return parseDisplayState(text)
+    }
+
+    fun setDisplayMode(ip: String, port: Int, token: String, arOnly: Boolean, virtualCount: Int): DisplayState {
+        val body = JSONObject().apply {
+            put("ar_only", arOnly)
+            put("virtual_count", virtualCount)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/mode", body)
+    }
+
+    fun setVirtualCount(ip: String, port: Int, token: String, count: Int): DisplayState {
+        val body = JSONObject().apply {
+            put("count", count)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/virtual_count", body)
+    }
+
+    fun setMonitorResolution(ip: String, port: Int, token: String, id: String, width: Int, height: Int, hz: Int): DisplayState {
+        val body = JSONObject().apply {
+            put("id", id)
+            put("width", width)
+            put("height", height)
+            put("hz", hz)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/resolution", body)
     }
 
     fun buildKdiPacket(cmd: Short, btnOrDelta: Short, normX: Float, normY: Float): ByteArray {
