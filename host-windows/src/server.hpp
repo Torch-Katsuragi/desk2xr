@@ -710,7 +710,6 @@ private:
         uint64_t lastSeq = 0;
         bool encoderReady = true;
         uint64_t framesSent = 0;
-        int tailRepeats = 0;
         uint64_t seenEpoch = m_displayMgr.topology_epoch();
         auto lastTopologyProbe = std::chrono::steady_clock::now();
         GpuThumbResources streamThumbRes;
@@ -719,8 +718,13 @@ private:
         auto tStart = std::chrono::steady_clock::now();
         auto lastEncode = tStart - std::chrono::seconds(1);
         const auto minInterval = std::chrono::microseconds(1000000 / fps - 1200);
-        const auto tailInterval = std::chrono::milliseconds(35);
-        const auto idleInterval = std::chrono::milliseconds(250);
+        const auto staticInterval = std::chrono::milliseconds(33);
+
+        auto perfWinStart = tStart;
+        uint64_t perfLastSeq = 0;
+        uint32_t perfFrames = 0;
+        uint64_t perfEncUs = 0;
+        uint64_t perfSendUs = 0;
 
         while (sessionAlive.load() && !m_stop.load()) {
             uint64_t curEpoch = m_displayMgr.topology_epoch();
@@ -820,10 +824,9 @@ private:
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq);
             bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= minInterval);
-            bool needTailFlush = (!seqAdvanced && tailRepeats < 1 && (now - lastEncode) >= tailInterval);
-            bool needIdleKeepalive = (!seqAdvanced && tailRepeats >= 1 && (now - lastEncode) >= idleInterval);
+            bool needStaticFrame = (!seqAdvanced && (now - lastEncode) >= staticInterval);
 
-            if (!needInitialBurst && !hasNewFrame && !needTailFlush && !needIdleKeepalive) {
+            if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
                 cap.wait_for_frame(lastSeq, 16);
                 continue;
             }
@@ -870,7 +873,9 @@ private:
             );
 
             EncodedFrame ef;
+            auto tEnc0 = std::chrono::steady_clock::now();
             if (enc.encode_bgra(frameCopy.get(), w, h, ptsUs, ef)) {
+                auto tEnc1 = std::chrono::steady_clock::now();
                 KdvHeader hdr{};
                 hdr.magic = KDV1_MAGIC;
                 hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0) | (ef.is_hevc ? 4 : 0));
@@ -880,18 +885,38 @@ private:
                 hdr.pts_us = ef.pts_us;
                 hdr.payload_len = static_cast<uint32_t>(ef.data.size());
 
+                auto tSend0 = std::chrono::steady_clock::now();
                 if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
                     sessionAlive.store(false);
                     break;
                 }
+                auto tSend1 = std::chrono::steady_clock::now();
+
                 framesSent++;
-                if (seq != lastSeq) {
-                    tailRepeats = 0;
-                } else if (tailRepeats < 1) {
-                    tailRepeats++;
-                }
                 lastSeq = seq;
                 lastEncode = now;
+
+                perfFrames++;
+                perfEncUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(tEnc1 - tEnc0).count());
+                perfSendUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(tSend1 - tSend0).count());
+                auto perfDtMs = std::chrono::duration_cast<std::chrono::milliseconds>(tSend1 - perfWinStart).count();
+                if (perfDtMs >= 3000) {
+                    double sec = perfDtMs / 1000.0;
+                    double encFps = perfFrames / sec;
+                    double wgcFps = (seq >= perfLastSeq) ? ((seq - perfLastSeq) / sec) : 0.0;
+                    double avgEncMs = perfFrames ? (perfEncUs / 1000.0 / perfFrames) : 0.0;
+                    double avgSendMs = perfFrames ? (perfSendUs / 1000.0 / perfFrames) : 0.0;
+                    std::printf("[perf] %s:%s (%s) enc_fps=%.1f wgc_fps=%.1f avg_enc_ms=%.2f avg_send_ms=%.2f\n",
+                                type.c_str(), id.c_str(),
+                                enc.encoder_name().c_str(),
+                                encFps, wgcFps, avgEncMs, avgSendMs);
+                    std::fflush(stdout);
+                    perfWinStart = tSend1;
+                    perfLastSeq = seq;
+                    perfFrames = 0;
+                    perfEncUs = 0;
+                    perfSendUs = 0;
+                }
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }

@@ -10,44 +10,63 @@ $ErrorActionPreference = "Stop"
 $env:Path = "C:\Android\Sdk\platform-tools;" + $env:Path
 
 adb connect $Serial | Out-Null
-adb -s $Serial logcat -c
 
 # Launch an Interactive Session-1 WinForms animator across ALL active screens so DWM emits genuine 60Hz updates
 # simultaneously on every physical and virtual monitor without hijacking the user's cursor.
 $stimScript = Join-Path $env:TEMP "kokage_fps_stimulus.ps1"
-$runMs = ($DurationSec + 1) * 1000
+$readyFile = Join-Path $env:TEMP "kokage_fps_ready.flag"
+Remove-Item $readyFile -Force -ErrorAction SilentlyContinue
+$runMs = ($DurationSec + 3) * 1000
 @"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public static class KokageWin32 {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+public class KokageNoActivateForm : Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+}
+'@ -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Point].Assembly.Location)
+[KokageWin32]::SetProcessDPIAware() | Out-Null
+`$con = [KokageWin32]::GetConsoleWindow()
+if (`$con -ne [IntPtr]::Zero) { [KokageWin32]::ShowWindow(`$con, 0) | Out-Null }
+
 `$forms = @()
 `$phase = 0
 foreach (`$scr in [System.Windows.Forms.Screen]::AllScreens) {
-    `$f = New-Object System.Windows.Forms.Form
+    `$f = New-Object KokageNoActivateForm
     `$f.FormBorderStyle = 'None'
     `$f.ShowInTaskbar = `$false
     `$f.TopMost = `$true
     `$f.StartPosition = 'Manual'
     `$f.Location = New-Object System.Drawing.Point((`$scr.Bounds.Left + 80), (`$scr.Bounds.Top + 80))
-    `$f.Size = New-Object System.Drawing.Size(220, 80)
+    `$f.Size = New-Object System.Drawing.Size(260, 100)
     `$f.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
     `$prop = `$f.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic,Instance')
     `$prop.SetValue(`$f, `$true, `$null)
     `$f.Add_Paint({
         param(`$sender, `$e)
-        `$x = (`$script:phase * 11) % 180
+        `$x = (`$script:phase * 13) % 210
         `$brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(56, 189, 248))
-        `$e.Graphics.FillRectangle(`$brush, `$x, 12, 36, 56)
+        `$e.Graphics.FillRectangle(`$brush, `$x, 16, 42, 68)
         `$brush.Dispose()
     })
     `$f.Show()
     `$forms += `$f
 }
+Set-Content -Path '$readyFile' -Value 'READY' -Encoding ASCII
 `$sw = [System.Diagnostics.Stopwatch]::StartNew()
 `$timer = New-Object System.Windows.Forms.Timer
 `$timer.Interval = 15
 `$timer.Add_Tick({
     `$script:phase++
-    foreach (`$f in `$forms) { `$f.Invalidate() }
+    foreach (`$f in `$forms) { `$f.Invalidate(); `$f.Update() }
     if (`$sw.ElapsedMilliseconds -ge $runMs) {
         `$timer.Stop()
         foreach (`$f in `$forms) { `$f.Close() }
@@ -60,12 +79,22 @@ foreach (`$scr in [System.Windows.Forms.Screen]::AllScreens) {
 
 $taskName = "KokageFpsStimulus"
 $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$stimScript`""
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$stimScript`""
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
-Start-Sleep -Seconds ($DurationSec + 1)
+
+$waitStart = [System.Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path $readyFile) -and $waitStart.ElapsedMilliseconds -lt 5000) {
+    Start-Sleep -Milliseconds 100
+}
+if (-not (Test-Path $readyFile)) {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    throw "KokageFpsStimulus failed to signal READY within 5s"
+}
+adb -s $Serial logcat -c
+Start-Sleep -Seconds $DurationSec
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-Remove-Item $stimScript -Force -ErrorAction SilentlyContinue
+Remove-Item $stimScript, $readyFile -Force -ErrorAction SilentlyContinue
 
 Write-Host "=== 1. KokageDesk Decoder Render Telemetry (logcat) ==="
 $stats = adb -s $Serial logcat -d -s KokageDesk:I | Select-String -Pattern "STATS "

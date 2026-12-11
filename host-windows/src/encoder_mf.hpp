@@ -240,6 +240,7 @@ private:
         m_vps.clear();
         m_sps.clear();
         m_pps.clear();
+        m_stashedOutput.clear();
     }
 
     bool init_video_processor() {
@@ -426,10 +427,11 @@ private:
                 candName = wstr_to_utf8(nameW);
                 CoTaskMemFree(nameW);
             }
-            int prio = 3;
-            if (candName.find("DX12") != std::string::npos) prio = 0;
-            else if (candName.find("NVIDIA") != std::string::npos) prio = 1;
-            else if (candName.find("Intel") != std::string::npos || candName.find("AMD") != std::string::npos) prio = 2;
+            int prio = 2;
+            if (candName.find("NVIDIA") != std::string::npos ||
+                candName.find("Intel") != std::string::npos ||
+                candName.find("AMD") != std::string::npos) prio = 0;
+            else if (candName.find("DX12") != std::string::npos) prio = 1;
             cands.push_back({ i, prio, std::move(candName) });
         }
         std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
@@ -565,6 +567,9 @@ private:
             if (FAILED(mft->SetInputType(0, inType.get(), 0))) return false;
         }
 
+        // Re-apply codec tuning after input/output types are locked in (vendor MFTs may reset on SetInputType).
+        apply_codec_tuning();
+
         MFT_OUTPUT_STREAM_INFO osi{};
         if (SUCCEEDED(mft->GetOutputStreamInfo(0, &osi))) {
             m_mftProvidesOutput = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
@@ -592,14 +597,22 @@ private:
                 return true;
             }
             if (met == METransformHaveOutput) {
-                std::vector<uint8_t> discard;
-                pull_one_output(discard);
+                if (!m_stashedOutput.empty()) {
+                    force_keyframe();
+                    m_stashedOutput.clear();
+                }
+                pull_one_output(m_stashedOutput);
             }
         }
         return false;
     }
 
     bool drain_async_output(std::vector<uint8_t>& out) {
+        if (!m_stashedOutput.empty()) {
+            out.insert(out.end(), m_stashedOutput.begin(), m_stashedOutput.end());
+            m_stashedOutput.clear();
+            return true;
+        }
         if (!m_eventGen) return false;
         int noEventWaits = 0;
         for (int tries = 0; tries < 64; ++tries) {
@@ -607,7 +620,7 @@ private:
             winrt::com_ptr<IMFMediaEvent> ev;
             HRESULT hr = m_eventGen->GetEvent(flags, ev.put());
             if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                if (noEventWaits >= 10) break;
+                if (noEventWaits >= 25) break;
                 noEventWaits++;
                 if (noEventWaits <= 3) {
                     SwitchToThread();
@@ -823,6 +836,7 @@ private:
     std::vector<uint8_t> m_vps;
     std::vector<uint8_t> m_sps;
     std::vector<uint8_t> m_pps;
+    std::vector<uint8_t> m_stashedOutput;
 };
 
 } // namespace kokage

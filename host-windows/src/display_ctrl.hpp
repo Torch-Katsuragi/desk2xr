@@ -486,7 +486,23 @@ private:
         }
 
         if (desired.empty()) {
-            return restore_all_displays_locked(errOut);
+            if (!availVddTargets.empty()) {
+                // No physical monitors are currently targetAvailable (headless or powered off); keep 1 virtual display alive.
+                const auto& vTarget = availVddTargets[0];
+                for (auto p : paths) {
+                    AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+                    if (tak != vTarget.first || p.targetInfo.id != vTarget.second) continue;
+                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                    p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    desired.push_back(p);
+                    count = 1;
+                    break;
+                }
+            }
+            if (desired.empty()) {
+                return restore_all_displays_locked(errOut);
+            }
         }
 
         LONG rc = SetDisplayConfig(
@@ -702,6 +718,7 @@ private:
 
     bool restore_all_displays_locked(std::string& errOut) {
         bool ok = false;
+        SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1);
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
@@ -787,6 +804,11 @@ private:
         if (!ok || check_phys_count() == 0) {
             LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
             if (rc == ERROR_SUCCESS) ok = true;
+        }
+        if (ok && check_phys_count() == 0) {
+            int headlessKeep = std::max(1, std::min(4, m_preArVirtualCount));
+            std::string clampErr;
+            set_virtual_count_locked(headlessKeep, clampErr);
         }
 
         // Restore saved physical positions and primary monitor
