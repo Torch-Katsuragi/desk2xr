@@ -674,7 +674,7 @@ private:
             std::vector<ActiveStream>& list;
             std::atomic<bool>& alive;
             SOCKET sock;
-            std::thread* readerThread = nullptr;
+            std::thread readerThread;
             bool registered = false;
             ~StreamSessionGuard() {
                 alive.store(false);
@@ -687,8 +687,8 @@ private:
                     );
                 }
                 shutdown(sock, SD_BOTH);
-                if (readerThread && readerThread->joinable()) {
-                    readerThread->join();
+                if (readerThread.joinable()) {
+                    readerThread.join();
                 }
             }
         } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s };
@@ -704,7 +704,7 @@ private:
             sessionGuard.registered = true;
         }
 
-        std::thread inputReader([&]() {
+        sessionGuard.readerThread = std::thread([&]() {
             KdiPacket pkt{};
             while (sessionAlive.load()) {
                 if (!recv_exact(s, &pkt, sizeof(pkt))) {
@@ -725,7 +725,6 @@ private:
                 }
             }
         });
-        sessionGuard.readerThread = &inputReader;
 
         uint64_t lastSeq = 0;
         bool encoderReady = true;

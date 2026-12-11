@@ -3,10 +3,14 @@ package com.k_root.kokage_desk
 import android.annotation.SuppressLint
 import android.graphics.Color
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -58,6 +62,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     private var needKeyframe = true
     private val renderedFrames = AtomicInteger(0)
+    private val submitPtsUs = LongArray(64)
+    private val submitNano = LongArray(64)
+    private var submitIdx = 0
+    private val decTimeLock = Any()
+    private var decAccumNs = 0L
+    private var decCount = 0
     private var codecWidth = 0
     private var codecHeight = 0
     private var codecIsHevc = false
@@ -309,6 +319,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun startStreamLoop() {
         netThread = Thread {
+            try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
+            var payloadBuf = ByteArray(524288)
             var consecutiveFailures = 0
             while (!stopFlag.get() && surfaceReady) {
                 val connAlive = AtomicBoolean(true)
@@ -391,27 +403,31 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val payloadLen = bb.getInt()
                             if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) break
 
-                            val payload = ByteArray(payloadLen)
-                            if (!KokageProtocol.readExact(input, payload, payloadLen)) break
+                            if (payloadLen > payloadBuf.size) {
+                                var nextSz = payloadBuf.size
+                                while (nextSz < payloadLen) nextSz *= 2
+                                payloadBuf = ByteArray(nextSz)
+                            }
+                            if (!KokageProtocol.readExact(input, payloadBuf, payloadLen)) break
 
                             val isKey = (flags and KokageProtocol.FLAG_KEYFRAME) != 0
                             val resChanged = (flags and KokageProtocol.FLAG_RES_CHANGED) != 0
                             val isHevc = (flags and KokageProtocol.FLAG_HEVC) != 0
                             if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc) && isKey) {
                                 if (isHevc) {
-                                    val csd0 = KokageProtocol.extractHevcCsd0(payload)
+                                    val csd0 = KokageProtocol.extractHevcCsd0(payloadBuf, payloadLen)
                                     if (csd0 != null) {
                                         configureHevcCodec(w, h, csd0)
                                     }
                                 } else {
-                                    val (sps, pps) = KokageProtocol.extractSpsPps(payload)
+                                    val (sps, pps) = KokageProtocol.extractSpsPps(payloadBuf, payloadLen)
                                     if (sps != null && pps != null) {
                                         configureAvcCodec(w, h, sps, pps)
                                     }
                                 }
                             }
 
-                            feedDecoder(payload, ptsUs, isKey)
+                            feedDecoder(payloadBuf, payloadLen, ptsUs, isKey)
 
                             statBytes += payloadLen
                             val nowMs = System.currentTimeMillis()
@@ -420,8 +436,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 val rendered = renderedFrames.getAndSet(0)
                                 val fpsVal = rendered * 1000.0 / elapsedMs
                                 val mbpsVal = (statBytes * 8.0) / (elapsedMs * 1000.0)
+                                val avgDecMs: Double
+                                synchronized(decTimeLock) {
+                                    avgDecMs = if (decCount > 0) (decAccumNs / 1_000_000.0) / decCount else 0.0
+                                    decAccumNs = 0L
+                                    decCount = 0
+                                }
                                 val codecTag = if (codecIsHevc) "HEVC" else "H264"
-                                val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal)
+                                val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
                                 android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
                                 mainHandler.post { statsText.text = msg }
                                 statBytes = 0
@@ -531,19 +553,68 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun selectLowLatencyDecoder(mime: String): Pair<MediaCodec, String> {
+        val list = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+        var bestInfo: MediaCodecInfo? = null
+        var bestScore = -1
+        for (info in list) {
+            if (info.isEncoder) continue
+            if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+            val isHw = if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else !info.name.startsWith("OMX.google.", true) && !info.name.startsWith("c2.android.", true)
+            if (!isHw) continue
+            var score = 10
+            val caps = try { info.getCapabilitiesForType(mime) } catch (_: Exception) { null }
+            val hasLowLat = caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+            if (hasLowLat) score += 100
+            if (info.name.startsWith("c2.qti.", true)) score += 40
+            if (info.name.contains("low_latency", true)) score += 20
+            if (score > bestScore) {
+                bestScore = score
+                bestInfo = info
+            }
+        }
+        if (bestInfo != null) {
+            val mc = MediaCodec.createByCodecName(bestInfo.name)
+            android.util.Log.i("KokageDesk", "Selected decoder: ${bestInfo.name} ($mime)")
+            return mc to bestInfo.name
+        }
+        val mc = MediaCodec.createDecoderByType(mime)
+        android.util.Log.i("KokageDesk", "Selected decoder: ${mc.name} ($mime)")
+        return mc to mc.name
+    }
+
+    private fun applyLowLatencyFormat(fmt: MediaFormat, decoderName: String) {
+        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        if (decoderName.contains("qti", ignoreCase = true) || decoderName.contains("qcom", ignoreCase = true)) {
+            fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", if (decoderName.startsWith("c2.", ignoreCase = true)) 1 else 0)
+            fmt.setInteger("vendor.qti-ext-dec-frame-drop.enable", 1)
+            fmt.setInteger("vendor.qti-ext-output-sw-fence-enable.value", 1)
+            fmt.setInteger("vendor.qti-ext-output-fence.enable", 1)
+            fmt.setInteger("vendor.qti-ext-output-fence.fence_type", 1)
+        }
+    }
+
     private fun configureHevcCodec(w: Int, h: Int, csd0: ByteArray) {
         val surf = currentSurface ?: return
         releaseCodec()
         try {
-            val mc = MediaCodec.createDecoderByType("video/hevc")
+            val (mc, decName) = selectLowLatencyDecoder("video/hevc")
             val fmt = MediaFormat.createVideoFormat("video/hevc", w, h).apply {
                 setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, reqFps)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                applyLowLatencyFormat(this, decName)
             }
             mc.configure(fmt, surf, null, 0)
             mc.start()
+            try {
+                mc.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, 1)
+                    putInt("priority", 0)
+                })
+            } catch (_: Exception) {}
             synchronized(codecLock) {
                 codec = mc
                 codecWidth = w
@@ -563,17 +634,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val surf = currentSurface ?: return
         releaseCodec()
         try {
-            val mc = MediaCodec.createDecoderByType("video/avc")
+            val (mc, decName) = selectLowLatencyDecoder("video/avc")
             val fmt = MediaFormat.createVideoFormat("video/avc", w, h).apply {
                 setByteBuffer("csd-0", ByteBuffer.wrap(sps))
                 setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, reqFps)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                applyLowLatencyFormat(this, decName)
             }
             mc.configure(fmt, surf, null, 0)
             mc.start()
+            try {
+                mc.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, 1)
+                    putInt("priority", 0)
+                })
+            } catch (_: Exception) {}
             synchronized(codecLock) {
                 codec = mc
                 codecWidth = w
@@ -604,11 +678,24 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun startDrainThreadLocked(mc: MediaCodec) {
         codecRunning.set(true)
         drainThread = Thread {
+            try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
             val info = MediaCodec.BufferInfo()
             while (codecRunning.get() && !stopFlag.get()) {
                 try {
                     var outIdx = mc.dequeueOutputBuffer(info, 16_000)
                     while (outIdx >= 0) {
+                        val outNow = System.nanoTime()
+                        val outPts = info.presentationTimeUs
+                        synchronized(decTimeLock) {
+                            for (k in 0 until 64) {
+                                if (submitPtsUs[k] == outPts && submitNano[k] > 0L) {
+                                    decAccumNs += (outNow - submitNano[k]).coerceAtLeast(0L)
+                                    decCount++
+                                    submitNano[k] = 0L
+                                    break
+                                }
+                            }
+                        }
                         mc.releaseOutputBuffer(outIdx, true)
                         renderedFrames.incrementAndGet()
                         outIdx = mc.dequeueOutputBuffer(info, 0)
@@ -626,7 +713,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun feedDecoder(payload: ByteArray, ptsUs: Long, isKey: Boolean) {
+    private fun feedDecoder(payload: ByteArray, length: Int, ptsUs: Long, isKey: Boolean) {
         val mc = synchronized(codecLock) { codec } ?: return
         if (needKeyframe) {
             if (!isKey) return
@@ -643,9 +730,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (inIdx >= 0) {
                 val buf = mc.getInputBuffer(inIdx)
                 buf?.clear()
-                buf?.put(payload)
+                buf?.put(payload, 0, length)
+                synchronized(decTimeLock) {
+                    val slot = (submitIdx++) and 63
+                    submitPtsUs[slot] = ptsUs
+                    submitNano[slot] = System.nanoTime()
+                }
                 val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                mc.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
+                mc.queueInputBuffer(inIdx, 0, length, ptsUs, flags)
             } else {
                 needKeyframe = true
                 enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)

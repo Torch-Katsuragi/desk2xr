@@ -402,16 +402,17 @@ object KokageProtocol {
         return true
     }
 
-    fun extractSpsPps(annexB: ByteArray): Pair<ByteArray?, ByteArray?> {
+    fun extractSpsPps(annexB: ByteArray, length: Int = annexB.size): Pair<ByteArray?, ByteArray?> {
+        val len = length.coerceAtMost(annexB.size)
         val starts = ArrayList<Int>()
         var i = 0
-        while (i + 3 < annexB.size) {
+        while (i + 3 < len) {
             if (annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0) {
                 if (annexB[i + 2].toInt() == 1) {
                     starts.add(i)
                     i += 3
                     continue
-                } else if (i + 3 < annexB.size && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
+                } else if (i + 3 < len && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
                     starts.add(i)
                     i += 4
                     continue
@@ -424,7 +425,7 @@ object KokageProtocol {
         for (idx in starts.indices) {
             val s = starts[idx]
             val scLen = if (annexB[s + 2].toInt() == 1) 3 else 4
-            val e = if (idx + 1 < starts.size) starts[idx + 1] else annexB.size
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else len
             if (s + scLen >= e) continue
             val nalType = annexB[s + scLen].toInt() and 0x1F
             if (nalType == 7) {
@@ -436,16 +437,17 @@ object KokageProtocol {
         return sps to pps
     }
 
-    fun extractHevcCsd0(annexB: ByteArray): ByteArray? {
+    fun extractHevcCsd0(annexB: ByteArray, length: Int = annexB.size): ByteArray? {
+        val len = length.coerceAtMost(annexB.size)
         val starts = ArrayList<Int>()
         var i = 0
-        while (i + 3 < annexB.size) {
+        while (i + 3 < len) {
             if (annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0) {
                 if (annexB[i + 2].toInt() == 1) {
                     starts.add(i)
                     i += 3
                     continue
-                } else if (i + 3 < annexB.size && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
+                } else if (i + 3 < len && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
                     starts.add(i)
                     i += 4
                     continue
@@ -459,7 +461,7 @@ object KokageProtocol {
         for (idx in starts.indices) {
             val s = starts[idx]
             val scLen = if (annexB[s + 2].toInt() == 1) 3 else 4
-            val e = if (idx + 1 < starts.size) starts[idx + 1] else annexB.size
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else len
             if (s + scLen >= e) continue
             val nalType = (annexB[s + scLen].toInt() ushr 1) and 0x3F
             when (nalType) {
