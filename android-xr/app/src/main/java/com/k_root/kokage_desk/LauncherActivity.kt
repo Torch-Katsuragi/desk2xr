@@ -37,21 +37,35 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var bitrateBtn: Button
     private lateinit var fpsBtn: Button
     private lateinit var codecBtn: Button
+    private lateinit var btnAllMons: Button
 
-    private var selectedBitrateMbps = 80
+    private var selectedBitrateMbps = 40
     private var selectedFps = 60
     private var selectedCodec = "hevc"
     private var lastMonitors: List<MonitorItem> = emptyList()
+    private var lastSources: SourcesResult? = null
+    private var lastConnectedIp: String = ""
+
+    private val registryListener: () -> Unit = {
+        refreshToggleStates()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
         buildUi()
+        StreamWindowRegistry.addListener(registryListener)
         autoDiscoverAndLoad()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshToggleStates()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        StreamWindowRegistry.removeListener(registryListener)
         scope.cancel()
     }
 
@@ -116,12 +130,12 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, dp(10))
         }
-        bitrateBtn = makeButton("画質: 80 Mbps", "#1E293B") {
+        bitrateBtn = makeButton("画質: 40 Mbps", "#1E293B") {
             selectedBitrateMbps = when (selectedBitrateMbps) {
-                40 -> 80
-                80 -> 120
-                120 -> 160
-                else -> 40
+                25 -> 40
+                40 -> 60
+                60 -> 100
+                else -> 25
             }
             bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
         }
@@ -133,8 +147,8 @@ class LauncherActivity : AppCompatActivity() {
             selectedCodec = if (selectedCodec == "hevc") "h264" else "hevc"
             codecBtn.text = "コーデック: ${selectedCodec.uppercase()}"
         }
-        val btnAllMons = makeButton("全モニターを別ウィンドウ展開", "#0EA5E9", Color.parseColor("#0B1120")) {
-            launchAllMonitors()
+        btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {
+            toggleAllMonitors()
         }
         optRow.addView(bitrateBtn)
         optRow.addView(spacer(8))
@@ -219,7 +233,10 @@ class LauncherActivity : AppCompatActivity() {
                     KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
                 }
                 lastMonitors = res.monitors
+                lastSources = res
+                lastConnectedIp = ip
                 renderSources(ip, res)
+                updateBulkMonitorButton()
                 statusText.text = "接続中 ($ip) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
             } catch (_: SecurityException) {
                 prefs.edit().remove("token_$ip").apply()
@@ -258,26 +275,39 @@ class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun refreshToggleStates() {
+        val src = lastSources ?: return
+        if (lastConnectedIp.isEmpty()) return
+        renderSources(lastConnectedIp, src)
+        updateBulkMonitorButton()
+    }
+
     private fun renderSources(ip: String, res: SourcesResult) {
         sourcesContainer.removeAllViews()
         addSectionTitle("ディスプレイ (${res.monitors.size})")
         for (m in res.monitors) {
             val primaryTag = if (m.isPrimary) " [メイン]" else ""
+            val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
+            val isOpen = StreamWindowRegistry.isOpen(this, uri)
             addSourceCard(
                 title = "Monitor ${m.id}: ${m.name}$primaryTag",
                 sub = "${m.width} x ${m.height}",
+                isOpen = isOpen,
             ) {
-                openStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
+                toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
             }
         }
 
         addSectionTitle("アプリウィンドウ (${res.windows.size})")
         for (w in res.windows) {
+            val uri = StreamWindowRegistry.buildUri(ip, "window", w.id)
+            val isOpen = StreamWindowRegistry.isOpen(this, uri)
             addSourceCard(
                 title = w.title,
                 sub = "${w.process}  |  ${w.width} x ${w.height}",
+                isOpen = isOpen,
             ) {
-                openStreamWindow(ip, "window", w.id, w.title, w.width, w.height)
+                toggleStreamWindow(ip, "window", w.id, w.title, w.width, w.height)
             }
         }
     }
@@ -293,11 +323,11 @@ class LauncherActivity : AppCompatActivity() {
         sourcesContainer.addView(tv)
     }
 
-    private fun addSourceCard(title: String, sub: String, onClick: () -> Unit) {
+    private fun addSourceCard(title: String, sub: String, isOpen: Boolean, onClick: () -> Unit) {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#1E293B"))
+            setBackgroundColor(Color.parseColor(if (isOpen) "#162B4D" else "#1E293B"))
             setPadding(dp(14), dp(10), dp(14), dp(10))
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -324,22 +354,66 @@ class LauncherActivity : AppCompatActivity() {
         textCol.addView(tvTitle)
         textCol.addView(tvSub)
 
-        val btnOpen = makeButton("別窓で開く", "#0284C7") { onClick() }
+        val btnToggle = if (isOpen) {
+            makeButton("表示中 ON", "#0EA5E9", Color.parseColor("#0B1120")) { onClick() }
+        } else {
+            makeButton("表示 OFF", "#334155", Color.parseColor("#E2E8F0")) { onClick() }
+        }
         card.addView(textCol)
         card.addView(spacer(8))
-        card.addView(btnOpen)
+        card.addView(btnToggle)
         sourcesContainer.addView(card)
     }
 
-    private fun launchAllMonitors() {
-        val ip = hostInput.text.toString().trim()
+    private fun areAllMonitorsOpen(ip: String): Boolean {
+        if (lastMonitors.isEmpty() || ip.isEmpty()) return false
+        return lastMonitors.all { m ->
+            StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(ip, "monitor", m.id))
+        }
+    }
+
+    private fun updateBulkMonitorButton() {
+        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        if (areAllMonitorsOpen(ip)) {
+            btnAllMons.text = "全モニターを閉じる"
+            btnAllMons.setBackgroundColor(Color.parseColor("#0284C7"))
+            btnAllMons.setTextColor(Color.WHITE)
+        } else {
+            btnAllMons.text = "全モニターを一括展開"
+            btnAllMons.setBackgroundColor(Color.parseColor("#0EA5E9"))
+            btnAllMons.setTextColor(Color.parseColor("#0B1120"))
+        }
+    }
+
+    private fun toggleAllMonitors() {
+        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
         if (lastMonitors.isEmpty()) {
             Toast.makeText(this, "先にホストへ接続してモニター一覧を取得してください", Toast.LENGTH_SHORT).show()
             return
         }
-        for (m in lastMonitors) {
-            openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
+        if (areAllMonitorsOpen(ip)) {
+            for (m in lastMonitors) {
+                StreamWindowRegistry.close(this, StreamWindowRegistry.buildUri(ip, "monitor", m.id))
+            }
+        } else {
+            for (m in lastMonitors) {
+                val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
+                if (!StreamWindowRegistry.isOpen(this, uri)) {
+                    openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
+                }
+            }
         }
+        refreshToggleStates()
+    }
+
+    private fun toggleStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
+        val uri = StreamWindowRegistry.buildUri(ip, type, id)
+        if (StreamWindowRegistry.isOpen(this, uri)) {
+            StreamWindowRegistry.close(this, uri)
+        } else {
+            openStreamWindow(ip, type, id, label, srcW, srcH)
+        }
+        refreshToggleStates()
     }
 
     private fun clampNativeBounds(srcW: Int, srcH: Int): Pair<Int, Int> {
@@ -357,11 +431,12 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun openStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
         val token = prefs.getString("token_$ip", null) ?: return
-        val uri = Uri.parse("kokagedesk://stream/$ip/$type/${Uri.encode(id)}")
+        val uri = StreamWindowRegistry.buildUri(ip, type, id)
+        if (StreamWindowRegistry.isOpen(this, uri)) return
         val (boundW, boundH) = clampNativeBounds(srcW, srcH)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
             data = uri
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("ip", ip)
             putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)

@@ -28,6 +28,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
@@ -50,6 +51,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var sendThread: Thread? = null
 
     private var codec: MediaCodec? = null
+    private val codecLock = Any()
+    private val codecRunning = AtomicBoolean(false)
+    private var drainThread: Thread? = null
+    @Volatile
+    private var needKeyframe = true
+    private val renderedFrames = AtomicInteger(0)
     private var codecWidth = 0
     private var codecHeight = 0
     private var codecIsHevc = false
@@ -57,6 +64,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastAppliedXrH = 0
 
     private var touchInputEnabled = false
+    private var streamUriStr = ""
     private var hostIp = ""
     private var hostPort = KokageProtocol.DEFAULT_TCP_PORT
     private var token = ""
@@ -64,7 +72,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var srcId = "0"
     private var srcLabel = "Kokage Desk"
     private var reqFps = 60
-    private var reqBitrate = 80_000_000
+    private var reqBitrate = 40_000_000
     private var reqCodec = "hevc"
     private var initSrcW = 1920
     private var initSrcH = 1080
@@ -82,12 +90,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         srcId = intent.getStringExtra("id") ?: "0"
         srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
         reqFps = intent.getIntExtra("fps", 60)
-        reqBitrate = intent.getIntExtra("bitrate", 80_000_000)
+        reqBitrate = intent.getIntExtra("bitrate", 40_000_000)
         reqCodec = intent.getStringExtra("codec") ?: "hevc"
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
+        streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostIp, srcType, srcId).toString()
         title = srcLabel
 
+        StreamWindowRegistry.register(streamUriStr, this)
         buildUi()
         scheduleHudHide()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
@@ -96,6 +106,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        StreamWindowRegistry.unregister(streamUriStr, this)
         mainHandler.removeCallbacks(hideHudRunnable)
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
@@ -180,7 +191,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             scheduleHudHide()
         }
         val closeBtn = makeHudBtn("閉じる", "#991B1B") {
-            finish()
+            finishAndRemoveTask()
         }
 
         hudBar.addView(titleText)
@@ -384,8 +395,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     statBytes += payloadLen
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - statLastMs >= 1000) {
-                        val fpsVal = statFrames * 1000.0 / (nowMs - statLastMs)
-                        val mbpsVal = (statBytes * 8.0) / ((nowMs - statLastMs) * 1000.0)
+                        val elapsedMs = (nowMs - statLastMs).coerceAtLeast(1L)
+                        val rendered = renderedFrames.getAndSet(0)
+                        val fpsVal = rendered * 1000.0 / elapsedMs
+                        val mbpsVal = (statBytes * 8.0) / (elapsedMs * 1000.0)
                         val codecTag = if (codecIsHevc) "HEVC" else "H264"
                         val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal)
                         mainHandler.post { statsText.text = msg }
@@ -452,10 +465,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             mc.configure(fmt, surf, null, 0)
             mc.start()
-            codec = mc
-            codecWidth = w
-            codecHeight = h
-            codecIsHevc = true
+            synchronized(codecLock) {
+                codec = mc
+                codecWidth = w
+                codecHeight = h
+                codecIsHevc = true
+                needKeyframe = true
+                startDrainThreadLocked(mc)
+            }
             onCodecConfigured(w, h)
         } catch (e: Exception) {
             android.util.Log.e("KokageDesk", "HEVC configure failed: ${e.message}")
@@ -477,10 +494,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             mc.configure(fmt, surf, null, 0)
             mc.start()
-            codec = mc
-            codecWidth = w
-            codecHeight = h
-            codecIsHevc = false
+            synchronized(codecLock) {
+                codec = mc
+                codecWidth = w
+                codecHeight = h
+                codecIsHevc = false
+                needKeyframe = true
+                startDrainThreadLocked(mc)
+            }
             onCodecConfigured(w, h)
         } catch (e: Exception) {
             android.util.Log.e("KokageDesk", "AVC configure failed: ${e.message}")
@@ -500,34 +521,73 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun startDrainThreadLocked(mc: MediaCodec) {
+        codecRunning.set(true)
+        drainThread = Thread {
+            val info = MediaCodec.BufferInfo()
+            while (codecRunning.get() && !stopFlag.get()) {
+                try {
+                    var outIdx = mc.dequeueOutputBuffer(info, 16_000)
+                    while (outIdx >= 0) {
+                        mc.releaseOutputBuffer(outIdx, true)
+                        renderedFrames.incrementAndGet()
+                        outIdx = mc.dequeueOutputBuffer(info, 0)
+                    }
+                } catch (_: IllegalStateException) {
+                    break
+                } catch (_: Exception) {
+                    if (!codecRunning.get() || stopFlag.get()) break
+                }
+            }
+        }.apply {
+            name = "KokageCodecDrain"
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun feedDecoder(payload: ByteArray, ptsUs: Long, isKey: Boolean) {
-        val mc = codec ?: return
+        val mc = synchronized(codecLock) { codec } ?: return
+        if (needKeyframe) {
+            if (!isKey) return
+            needKeyframe = false
+        }
         try {
-            val inIdx = mc.dequeueInputBuffer(10_000)
+            var inIdx = -1
+            var tries = 0
+            while (tries < 20 && !stopFlag.get() && codecRunning.get()) {
+                inIdx = mc.dequeueInputBuffer(10_000)
+                if (inIdx >= 0) break
+                tries++
+            }
             if (inIdx >= 0) {
                 val buf = mc.getInputBuffer(inIdx)
                 buf?.clear()
                 buf?.put(payload)
                 val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 mc.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
-            }
-            val info = MediaCodec.BufferInfo()
-            while (true) {
-                val outIdx = mc.dequeueOutputBuffer(info, 0)
-                if (outIdx >= 0) {
-                    mc.releaseOutputBuffer(outIdx, true)
-                } else {
-                    break
-                }
+            } else {
+                needKeyframe = true
+                enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
             }
         } catch (_: Exception) {
+            needKeyframe = true
             enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
         }
     }
 
     private fun releaseCodec() {
-        try { codec?.stop() } catch (_: Exception) {}
-        try { codec?.release() } catch (_: Exception) {}
-        codec = null
+        codecRunning.set(false)
+        val dt = drainThread
+        drainThread = null
+        if (dt != null && dt !== Thread.currentThread()) {
+            try { dt.join(200) } catch (_: Exception) {}
+        }
+        synchronized(codecLock) {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            codec = null
+            needKeyframe = true
+        }
     }
 }

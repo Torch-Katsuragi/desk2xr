@@ -244,7 +244,10 @@ public:
                 if (m_stop.load()) break;
                 continue;
             }
-            std::thread(&KokageHostServer::handle_client, this, clientSock).detach();
+            char ipBuf[INET_ADDRSTRLEN]{};
+            inet_ntop(AF_INET, &clientAddr.sin_addr, ipBuf, sizeof(ipBuf));
+            std::string clientIp(ipBuf[0] ? ipBuf : "unknown");
+            std::thread(&KokageHostServer::handle_client, this, clientSock, std::move(clientIp)).detach();
         }
         return true;
     }
@@ -316,7 +319,7 @@ private:
         send_all(s, resp.data(), resp.size());
     }
 
-    void handle_client(SOCKET s) {
+    void handle_client(SOCKET s, std::string clientIp) {
         int nodelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
@@ -405,7 +408,7 @@ private:
         }
 
         if (method == "GET" && path == "/stream") {
-            handle_stream_session(s, target);
+            handle_stream_session(s, target, clientIp);
             closesocket(s);
             return;
         }
@@ -414,7 +417,7 @@ private:
         closesocket(s);
     }
 
-    void handle_stream_session(SOCKET s, const std::string& target) {
+    void handle_stream_session(SOCKET s, const std::string& target, const std::string& clientIp) {
         std::string type = get_query_param(target, "type");
         std::string id = get_query_param(target, "id");
         std::string codecReq = get_query_param(target, "codec");
@@ -422,7 +425,7 @@ private:
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         uint32_t fps = (fpsReq == 72) ? 72u : 60u;
-        uint32_t bitrate = (brReq >= 2000000 && brReq <= 250000000) ? static_cast<uint32_t>(brReq) : 80000000u;
+        uint32_t bitrate = (brReq >= 2000000 && brReq <= 250000000) ? static_cast<uint32_t>(brReq) : 40000000u;
 
         bool isWindow = (type == "window");
         HMONITOR targetHmon = nullptr;
@@ -470,11 +473,45 @@ private:
             return;
         }
 
+        VideoEncoderMF enc;
+        winrt::com_ptr<ID3D11Texture2D> frameCopy;
+        uint32_t curW = 0, curH = 0;
+        uint64_t initSeq = 0;
+        if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq) ||
+            !enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, bitrate,
+                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
+            send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
+            return;
+        }
+        enc.force_keyframe();
+        std::printf("[stream] %s:%s (%s) codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
+                    type.c_str(), id.c_str(), clientIp.c_str(),
+                    enc.is_hevc() ? "HEVC" : "H264",
+                    enc.is_hardware() ? 1 : 0,
+                    enc.encoder_name().c_str(),
+                    enc.enc_width(), enc.enc_height(), bitrate);
+        std::fflush(stdout);
+
+        int sndBuf = 524288;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+
         const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-kokage-h264\r\nCache-Control: no-cache\r\n\r\n";
         if (!send_all(s, okHdr, std::strlen(okHdr))) return;
 
         std::atomic<bool> sessionAlive{ true };
         std::atomic<bool> forceIdrFlag{ false };
+
+        std::string streamKey = clientIp + "|" + type + "|" + id;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (auto& existing : m_activeStreams) {
+                if (existing.key == streamKey) {
+                    existing.alive->store(false);
+                    shutdown(existing.sock, SD_BOTH);
+                }
+            }
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s });
+        }
 
         std::thread inputReader([&]() {
             KdiPacket pkt{};
@@ -498,34 +535,31 @@ private:
             }
         });
 
-        VideoEncoderMF enc;
-        winrt::com_ptr<ID3D11Texture2D> frameCopy;
-        uint32_t curW = 0, curH = 0;
         uint64_t lastSeq = 0;
-        bool encoderReady = false;
+        bool encoderReady = true;
         uint64_t framesSent = 0;
 
         auto tStart = std::chrono::steady_clock::now();
         auto lastEncode = tStart - std::chrono::seconds(1);
-        const auto minInterval = std::chrono::microseconds(1000000 / fps);
-        const auto staticInterval = std::chrono::milliseconds(200); // 5Hz keep-alive for static screens
+        const auto minInterval = std::chrono::microseconds(1000000 / fps - 1200);
+        const auto staticInterval = std::chrono::milliseconds(33);
 
         while (sessionAlive.load() && !m_stop.load() && !cap.is_closed()) {
             uint64_t curSeq = cap.latest_seq();
             auto now = std::chrono::steady_clock::now();
-            bool needInitialBurst = (framesSent < 4);
+            bool needInitialBurst = (framesSent < 2);
             bool hasNewFrame = (curSeq != lastSeq) && ((now - lastEncode) >= minInterval);
             bool needStaticRepeat = ((now - lastEncode) >= staticInterval);
 
             if (!needInitialBurst && !hasNewFrame && !needStaticRepeat) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                cap.wait_for_frame(lastSeq, 16);
                 continue;
             }
 
             uint32_t w = 0, h = 0;
             uint64_t seq = 0;
             if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, w, h, seq)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
 
@@ -535,7 +569,7 @@ private:
                               d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
                     break;
                 }
-                std::printf("[stream] %s:%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
+                std::printf("[stream] %s:%s reinit codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
                             type.c_str(), id.c_str(),
                             enc.is_hevc() ? "HEVC" : "H264",
                             enc.is_hardware() ? 1 : 0,
@@ -575,15 +609,20 @@ private:
                 framesSent++;
                 lastSeq = seq;
                 lastEncode = now;
-                if (needInitialBurst) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                }
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
 
         sessionAlive.store(false);
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            m_activeStreams.erase(
+                std::remove_if(m_activeStreams.begin(), m_activeStreams.end(),
+                               [&](const ActiveStream& a) { return a.alive == &sessionAlive; }),
+                m_activeStreams.end()
+            );
+        }
         shutdown(s, SD_BOTH);
         if (inputReader.joinable()) inputReader.join();
         cap.stop();
@@ -592,6 +631,13 @@ private:
 
     HostConfig m_cfg;
     std::mutex m_cfgMutex;
+    struct ActiveStream {
+        std::string key;
+        std::atomic<bool>* alive;
+        SOCKET sock;
+    };
+    std::mutex m_sessionsMutex;
+    std::vector<ActiveStream> m_activeStreams;
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     SOCKET m_listenSock = INVALID_SOCKET;

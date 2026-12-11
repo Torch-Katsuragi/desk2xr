@@ -332,27 +332,32 @@ private:
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = m_fps * 4;
+        v.ulVal = m_fps * 2;
         m_codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = 85;
+        v.ulVal = 50;
         m_codecApi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = eAVEncCommonRateControlMode_CBR;
-        m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+        v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+        if (FAILED(m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = eAVEncCommonRateControlMode_CBR;
+            m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+        }
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = m_bitrate;
+        v.ulVal = static_cast<ULONG>(std::max<uint64_t>(1000000ULL, static_cast<uint64_t>(m_bitrate) * 3ULL / 4ULL));
         m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = static_cast<ULONG>(std::min<uint64_t>(250000000ULL, static_cast<uint64_t>(m_bitrate) * 3ULL / 2ULL));
+        v.ulVal = m_bitrate;
         m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
@@ -381,7 +386,13 @@ private:
             return false;
         }
 
-        bool ok = false;
+        struct Cand {
+            UINT32 index;
+            int priority;
+            std::string name;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(count);
         for (UINT32 i = 0; i < count; ++i) {
             std::string candName;
             wchar_t* nameW = nullptr;
@@ -390,17 +401,28 @@ private:
                 candName = wstr_to_utf8(nameW);
                 CoTaskMemFree(nameW);
             }
+            int prio = 2;
+            if (candName.find("NVIDIA") != std::string::npos) prio = 0;
+            else if (candName.find("Intel") != std::string::npos || candName.find("AMD") != std::string::npos) prio = 1;
+            cands.push_back({ i, prio, std::move(candName) });
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return a.priority < b.priority;
+        });
 
+        bool ok = false;
+        for (const auto& c : cands) {
+            IMFActivate* act = activates[c.index];
             winrt::com_ptr<IMFTransform> candidate;
-            if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(candidate.put()))) && candidate) {
+            if (SUCCEEDED(act->ActivateObject(IID_PPV_ARGS(candidate.put()))) && candidate) {
                 if (configure_mft(candidate.get(), tryHardware, useHevc)) {
                     m_mft = candidate;
-                    m_encoderName = candName.empty() ? (tryHardware ? "HardwareMFT" : "SoftwareMFT") : candName;
+                    m_encoderName = c.name.empty() ? (tryHardware ? "HardwareMFT" : "SoftwareMFT") : c.name;
                     ok = true;
                     break;
                 }
             }
-            activates[i]->ShutdownObject();
+            act->ShutdownObject();
         }
 
         for (UINT32 i = 0; i < count; ++i) {
@@ -551,12 +573,12 @@ private:
     bool drain_async_output(std::vector<uint8_t>& out) {
         if (!m_eventGen) return false;
         int noEventWaits = 0;
-        for (int tries = 0; tries < 128; ++tries) {
+        for (int tries = 0; tries < 64; ++tries) {
             DWORD flags = (m_pendingNeedInput > 0) ? MF_EVENT_FLAG_NO_WAIT : 0;
             winrt::com_ptr<IMFMediaEvent> ev;
             HRESULT hr = m_eventGen->GetEvent(flags, ev.put());
             if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                if (noEventWaits >= 40) break;
+                if (noEventWaits >= 8) break;
                 noEventWaits++;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;

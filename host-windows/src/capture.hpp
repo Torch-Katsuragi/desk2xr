@@ -159,6 +159,13 @@ public:
         }) && m_seq > 0;
     }
 
+    bool wait_for_frame(uint64_t lastSeq, uint32_t timeoutMs) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+            return m_seq != lastSeq || m_stopped || m_closed;
+        });
+    }
+
     // Copies the latest captured GPU texture into dstTex (recreating dstTex if size differs).
     bool copy_latest_frame(ID3D11Device* device, ID3D11DeviceContext* ctx,
                            winrt::com_ptr<ID3D11Texture2D>& dstTex,

@@ -3,6 +3,7 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <mfapi.h>
 #include <winrt/base.h>
 
@@ -118,6 +119,7 @@ std::string get_exe_dir() {
 } // namespace
 
 int main(int argc, char** argv) {
+    timeBeginPeriod(1);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetConsoleOutputCP(CP_UTF8);
 
@@ -155,5 +157,6 @@ int main(int argc, char** argv) {
 
     MFShutdown();
     WSACleanup();
+    timeEndPeriod(1);
     return rc;
 }
