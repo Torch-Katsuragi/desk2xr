@@ -76,6 +76,8 @@ class LauncherActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+        StreamWindowRegistry.purgeZombieTasks(this)
+        handleControlIntent(intent)
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
         AudioBridge.addListener(audioListener)
@@ -83,11 +85,29 @@ class LauncherActivity : AppCompatActivity() {
         startHeartbeatLoop()
         startThumbnailLoop()
         autoDiscoverAndLoad()
+        scope.launch {
+            delay(1500)
+            StreamWindowRegistry.purgeZombieTasks(this@LauncherActivity)
+            refreshToggleStates()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleControlIntent(intent)
+    }
+
+    private fun handleControlIntent(ctrlIntent: Intent?) {
+        if (ctrlIntent?.getBooleanExtra("close_all_streams", false) == true) {
+            StreamWindowRegistry.closeAll(this)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         isActivityVisible = true
+        StreamWindowRegistry.purgeZombieTasks(this)
         refreshToggleStates()
         updateAudioControlUi()
     }
@@ -358,6 +378,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, ip, res)
                 if (st != null) {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
@@ -533,6 +554,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, ip, res)
                 if (targetArOnly) {
                     for (m in res.monitors.filter { it.isVirtual }) {
                         val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
@@ -590,6 +612,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, ip, res)
                 val activeIds = res.monitors.map { it.id }.toSet()
                 for (prevM in oldMonitors) {
                     if (prevM.id !in activeIds) {
@@ -858,6 +881,7 @@ class LauncherActivity : AppCompatActivity() {
         val opts = android.app.ActivityOptions.makeBasic().apply {
             launchBounds = android.graphics.Rect(0, 0, boundW, boundH)
         }
+        StreamWindowRegistry.markLaunching(uri)
         startActivity(intent, opts.toBundle())
     }
 }

@@ -626,6 +626,15 @@ private:
 
         std::atomic<bool> sessionAlive{ true };
         std::atomic<bool> forceIdrFlag{ false };
+        std::mutex rectMutex;
+        auto getLiveRect = [&]() -> RECT {
+            std::lock_guard<std::mutex> lk(rectMutex);
+            return targetRect;
+        };
+        auto setLiveRect = [&](const RECT& r) {
+            std::lock_guard<std::mutex> lk(rectMutex);
+            targetRect = r;
+        };
 
         std::string streamKey = clientIp + "|" + type + "|" + id;
         {
@@ -650,7 +659,7 @@ private:
                 if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
                     forceIdrFlag.store(true);
                 } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE && pkt.cmd <= KDI_CMD_MOUSE_WHEEL) {
-                    RECT liveRect = targetRect;
+                    RECT liveRect = getLiveRect();
                     if (isWindow && IsWindow(targetHwnd)) {
                         if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
                             GetWindowRect(targetHwnd, &liveRect);
@@ -664,6 +673,8 @@ private:
         uint64_t lastSeq = 0;
         bool encoderReady = true;
         uint64_t framesSent = 0;
+        uint64_t seenEpoch = m_displayMgr.topology_epoch();
+        auto lastTopologyProbe = std::chrono::steady_clock::now();
 
         auto tStart = std::chrono::steady_clock::now();
         auto lastEncode = tStart - std::chrono::seconds(1);
@@ -671,33 +682,99 @@ private:
         const auto staticInterval = std::chrono::milliseconds(33);
 
         while (sessionAlive.load() && !m_stop.load()) {
-            if (cap.is_closed()) {
+            uint64_t curEpoch = m_displayMgr.topology_epoch();
+            bool epochChanged = (!isWindow && curEpoch != seenEpoch);
+            bool needRebind = false;
+            auto probeNow = std::chrono::steady_clock::now();
+            if (!isWindow && !epochChanged && (probeNow - lastTopologyProbe) >= std::chrono::milliseconds(500)) {
+                lastTopologyProbe = probeNow;
+                auto mons = enumerate_monitors();
+                bool foundMon = false;
+                RECT curRect = getLiveRect();
+                for (const auto& m : mons) {
+                    bool match = !targetLogicalId.empty()
+                        ? (m.id == targetLogicalId)
+                        : (!targetDeviceName.empty() && m.device_name == targetDeviceName);
+                    if (match) {
+                        foundMon = true;
+                        if (m.hmon != targetHmon || !EqualRect(&m.rect, &curRect)) {
+                            needRebind = true;
+                        }
+                        break;
+                    }
+                }
+                if (!foundMon) {
+                    needRebind = true;
+                }
+            }
+
+            if (cap.is_closed() || epochChanged || needRebind) {
                 if (!isWindow && (!targetLogicalId.empty() || !targetDeviceName.empty())) {
+                    if (m_displayMgr.is_ar_only_mode() && targetLogicalId.rfind("PHYSICAL", 0) == 0) {
+                        break;
+                    }
+                    if (epochChanged) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                    }
                     bool reconnected = false;
                     for (int retry = 0; retry < 16 && sessionAlive.load() && !m_stop.load(); ++retry) {
+                        uint64_t attemptEpoch = m_displayMgr.topology_epoch();
                         HMONITOR newHmon = nullptr;
+                        RECT foundRect{};
                         std::string newDev;
                         auto mons = enumerate_monitors();
                         for (const auto& m : mons) {
-                            if ((!targetLogicalId.empty() && m.id == targetLogicalId) ||
-                                (!targetDeviceName.empty() && m.device_name == targetDeviceName)) {
+                            bool match = !targetLogicalId.empty()
+                                ? (m.id == targetLogicalId)
+                                : (!targetDeviceName.empty() && m.device_name == targetDeviceName);
+                            if (match) {
                                 newHmon = m.hmon;
-                                targetRect = m.rect;
+                                foundRect = m.rect;
                                 newDev = m.device_name;
                                 break;
                             }
                         }
                         if (newHmon) {
                             cap.stop();
-                            if (cap.start_monitor(d3d, newHmon) && cap.wait_first_frame(2000)) {
+                            bool ok = cap.start_monitor(d3d, newHmon);
+                            if (ok) {
+                                InvalidateRect(nullptr, nullptr, FALSE);
+                                ok = cap.wait_first_frame(1500);
+                            }
+                            if (!ok) {
+                                D3DContext freshD3d;
+                                if (create_d3d_context(freshD3d)) {
+                                    enc.shutdown();
+                                    frameCopy = nullptr;
+                                    d3d = std::move(freshD3d);
+                                    encoderReady = false;
+                                    ok = cap.start_monitor(d3d, newHmon);
+                                    if (ok) {
+                                        InvalidateRect(nullptr, nullptr, FALSE);
+                                        ok = cap.wait_first_frame(1500);
+                                    }
+                                }
+                            }
+                            if (ok) {
+                                targetHmon = newHmon;
+                                setLiveRect(foundRect);
                                 targetDeviceName = newDev;
+                                seenEpoch = attemptEpoch;
+                                lastTopologyProbe = std::chrono::steady_clock::now();
                                 lastSeq = 0;
                                 enc.force_keyframe();
+                                forceIdrFlag.store(true);
+                                std::printf("[stream] monitor:%s rebound after topology change (%ldx%ld at %ld,%ld)\n",
+                                            targetLogicalId.c_str(),
+                                            foundRect.right - foundRect.left,
+                                            foundRect.bottom - foundRect.top,
+                                            foundRect.left, foundRect.top);
+                                std::fflush(stdout);
                                 reconnected = true;
                                 break;
                             }
                         }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
                     }
                     if (reconnected) continue;
                 }

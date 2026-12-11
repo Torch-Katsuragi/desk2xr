@@ -27,6 +27,7 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -76,6 +77,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var reqCodec = "h264"
     private var initSrcW = 1920
     private var initSrcH = 1080
+    private var wasRestoredFromKill = false
 
     private val hideHudRunnable = Runnable {
         hudBar.visibility = View.GONE
@@ -83,6 +85,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        wasRestoredFromKill = (savedInstanceState != null)
         hostIp = intent.getStringExtra("ip") ?: ""
         hostPort = intent.getIntExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
         token = intent.getStringExtra("token") ?: ""
@@ -95,12 +98,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostIp, srcType, srcId).toString()
+        if (hostIp.isEmpty() || token.isEmpty()) {
+            finishAndRemoveTask()
+            return
+        }
         title = srcLabel
 
         StreamWindowRegistry.register(streamUriStr, this)
         buildUi()
         scheduleHudHide()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
+        mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
 
     override fun onDestroy() {
@@ -301,128 +309,188 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun startStreamLoop() {
         netThread = Thread {
-            try {
-                val sock = Socket()
-                sock.connect(InetSocketAddress(hostIp, hostPort), 5000)
-                sock.tcpNoDelay = true
-                streamSocket = sock
+            var consecutiveFailures = 0
+            while (!stopFlag.get() && surfaceReady) {
+                val connAlive = AtomicBoolean(true)
+                var sock: Socket? = null
+                var localSendThread: Thread? = null
+                var shouldCloseWindow = false
+                try {
+                    val s = Socket()
+                    s.connect(InetSocketAddress(hostIp, hostPort), 5000)
+                    s.tcpNoDelay = true
+                    s.soTimeout = 3000
+                    sock = s
+                    streamSocket = s
 
-                val encId = URLEncoder.encode(srcId, "UTF-8")
-                val encTok = URLEncoder.encode(token, "UTF-8")
-                val req = (
-                    "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$reqBitrate&codec=$reqCodec&token=$encTok HTTP/1.1\r\n" +
-                        "Host: $hostIp:$hostPort\r\n\r\n"
-                    ).toByteArray(Charsets.US_ASCII)
-                val out: OutputStream = sock.getOutputStream()
-                out.write(req)
-                out.flush()
+                    val encId = URLEncoder.encode(srcId, "UTF-8")
+                    val encTok = URLEncoder.encode(token, "UTF-8")
+                    val req = (
+                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$reqBitrate&codec=$reqCodec&token=$encTok HTTP/1.1\r\n" +
+                            "Host: $hostIp:$hostPort\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII)
+                    val out: OutputStream = s.getOutputStream()
+                    out.write(req)
+                    out.flush()
 
-                sendThread = Thread {
-                    try {
-                        while (!stopFlag.get() && !sock.isClosed) {
-                            val pkt = sendQueue.take()
-                            out.write(pkt)
-                            out.flush()
-                        }
-                    } catch (_: Exception) {
-                    }
-                }.apply { isDaemon = true; start() }
-
-                val input = BufferedInputStream(sock.getInputStream(), 65536)
-                val httpBuf = ByteArray(4096)
-                var httpLen = 0
-                var headerDone = false
-                while (!headerDone && httpLen < httpBuf.size) {
-                    val b = input.read()
-                    if (b < 0) break
-                    httpBuf[httpLen++] = b.toByte()
-                    if (httpLen >= 4 &&
-                        httpBuf[httpLen - 4] == '\r'.code.toByte() &&
-                        httpBuf[httpLen - 3] == '\n'.code.toByte() &&
-                        httpBuf[httpLen - 2] == '\r'.code.toByte() &&
-                        httpBuf[httpLen - 1] == '\n'.code.toByte()
-                    ) {
-                        headerDone = true
-                    }
-                }
-                val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
-                if (!headerDone || !httpResp.contains("200 OK")) {
-                    mainHandler.post { statsText.text = "接続失敗" }
-                    return@Thread
-                }
-
-                val hdrBytes = ByteArray(24)
-                var statFrames = 0
-                var statBytes = 0L
-                var statLastMs = System.currentTimeMillis()
-
-                while (!stopFlag.get()) {
-                    if (!KokageProtocol.readExact(input, hdrBytes, 24)) break
-                    val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
-                    val magic = bb.getInt()
-                    if (magic != KokageProtocol.KDV1_MAGIC) break
-                    val flags = bb.getShort().toInt() and 0xFFFF
-                    val w = bb.getShort().toInt() and 0xFFFF
-                    val h = bb.getShort().toInt() and 0xFFFF
-                    bb.getShort() // reserved
-                    val ptsUs = bb.getLong()
-                    val payloadLen = bb.getInt()
-                    if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) break
-
-                    val payload = ByteArray(payloadLen)
-                    if (!KokageProtocol.readExact(input, payload, payloadLen)) break
-
-                    val isKey = (flags and KokageProtocol.FLAG_KEYFRAME) != 0
-                    val resChanged = (flags and KokageProtocol.FLAG_RES_CHANGED) != 0
-                    val isHevc = (flags and KokageProtocol.FLAG_HEVC) != 0
-                    if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc) && isKey) {
-                        if (isHevc) {
-                            val csd0 = KokageProtocol.extractHevcCsd0(payload)
-                            if (csd0 != null) {
-                                configureHevcCodec(w, h, csd0)
+                    localSendThread = Thread {
+                        try {
+                            while (!stopFlag.get() && connAlive.get() && !s.isClosed) {
+                                val pkt = sendQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                                out.write(pkt)
+                                out.flush()
                             }
+                        } catch (_: Exception) {
+                        }
+                    }.apply { isDaemon = true; start() }
+                    sendThread = localSendThread
+
+                    val input = BufferedInputStream(s.getInputStream(), 65536)
+                    val httpBuf = ByteArray(4096)
+                    var httpLen = 0
+                    var headerDone = false
+                    while (!headerDone && httpLen < httpBuf.size) {
+                        val b = input.read()
+                        if (b < 0) break
+                        httpBuf[httpLen++] = b.toByte()
+                        if (httpLen >= 4 &&
+                            httpBuf[httpLen - 4] == '\r'.code.toByte() &&
+                            httpBuf[httpLen - 3] == '\n'.code.toByte() &&
+                            httpBuf[httpLen - 2] == '\r'.code.toByte() &&
+                            httpBuf[httpLen - 1] == '\n'.code.toByte()
+                        ) {
+                            headerDone = true
+                        }
+                    }
+                    val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
+                    if (!headerDone || !httpResp.contains("200 OK")) {
+                        if (httpResp.contains("404") || httpResp.contains("401") || httpResp.contains("403")) {
+                            shouldCloseWindow = true
                         } else {
-                            val (sps, pps) = KokageProtocol.extractSpsPps(payload)
-                            if (sps != null && pps != null) {
-                                configureAvcCodec(w, h, sps, pps)
+                            mainHandler.post { statsText.text = "接続失敗 (再試行中...)" }
+                        }
+                    } else {
+                        consecutiveFailures = 0
+                        needKeyframe = true
+                        enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+
+                        val hdrBytes = ByteArray(24)
+                        var statBytes = 0L
+                        var statLastMs = System.currentTimeMillis()
+
+                        while (!stopFlag.get() && surfaceReady) {
+                            if (!KokageProtocol.readExact(input, hdrBytes, 24)) break
+                            val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+                            val magic = bb.getInt()
+                            if (magic != KokageProtocol.KDV1_MAGIC) break
+                            val flags = bb.getShort().toInt() and 0xFFFF
+                            val w = bb.getShort().toInt() and 0xFFFF
+                            val h = bb.getShort().toInt() and 0xFFFF
+                            bb.getShort() // reserved
+                            val ptsUs = bb.getLong()
+                            val payloadLen = bb.getInt()
+                            if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) break
+
+                            val payload = ByteArray(payloadLen)
+                            if (!KokageProtocol.readExact(input, payload, payloadLen)) break
+
+                            val isKey = (flags and KokageProtocol.FLAG_KEYFRAME) != 0
+                            val resChanged = (flags and KokageProtocol.FLAG_RES_CHANGED) != 0
+                            val isHevc = (flags and KokageProtocol.FLAG_HEVC) != 0
+                            if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc) && isKey) {
+                                if (isHevc) {
+                                    val csd0 = KokageProtocol.extractHevcCsd0(payload)
+                                    if (csd0 != null) {
+                                        configureHevcCodec(w, h, csd0)
+                                    }
+                                } else {
+                                    val (sps, pps) = KokageProtocol.extractSpsPps(payload)
+                                    if (sps != null && pps != null) {
+                                        configureAvcCodec(w, h, sps, pps)
+                                    }
+                                }
+                            }
+
+                            feedDecoder(payload, ptsUs, isKey)
+
+                            statBytes += payloadLen
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - statLastMs >= 1000) {
+                                val elapsedMs = (nowMs - statLastMs).coerceAtLeast(1L)
+                                val rendered = renderedFrames.getAndSet(0)
+                                val fpsVal = rendered * 1000.0 / elapsedMs
+                                val mbpsVal = (statBytes * 8.0) / (elapsedMs * 1000.0)
+                                val codecTag = if (codecIsHevc) "HEVC" else "H264"
+                                val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal)
+                                android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
+                                mainHandler.post { statsText.text = msg }
+                                statBytes = 0
+                                statLastMs = nowMs
                             }
                         }
                     }
-
-                    feedDecoder(payload, ptsUs, isKey)
-
-                    statFrames++
-                    statBytes += payloadLen
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - statLastMs >= 1000) {
-                        val elapsedMs = (nowMs - statLastMs).coerceAtLeast(1L)
-                        val rendered = renderedFrames.getAndSet(0)
-                        val fpsVal = rendered * 1000.0 / elapsedMs
-                        val mbpsVal = (statBytes * 8.0) / (elapsedMs * 1000.0)
-                        val codecTag = if (codecIsHevc) "HEVC" else "H264"
-                        val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal)
-                        android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
-                        mainHandler.post { statsText.text = msg }
-                        statFrames = 0
-                        statBytes = 0
-                        statLastMs = nowMs
+                } catch (e: Exception) {
+                    if (!stopFlag.get()) {
+                        mainHandler.post { statsText.text = "再接続中..." }
                     }
+                } finally {
+                    connAlive.set(false)
+                    try { sock?.close() } catch (_: Exception) {}
+                    if (streamSocket === sock) {
+                        streamSocket = null
+                    }
+                    try { localSendThread?.join(300) } catch (_: Exception) {}
                 }
-            } catch (e: Exception) {
-                mainHandler.post { statsText.text = "切断: ${e.message}" }
-            } finally {
-                try { streamSocket?.close() } catch (_: Exception) {}
-                if (!stopFlag.get() && srcType == "monitor" && token.isNotEmpty() && hostIp.isNotEmpty()) {
+
+                if (stopFlag.get() || !surfaceReady) break
+                if (shouldCloseWindow) {
+                    mainHandler.post { finishAndRemoveTask() }
+                    break
+                }
+
+                var sourceMissing = false
+                var hostReachable = false
+                if (token.isNotEmpty() && hostIp.isNotEmpty()) {
                     try {
                         val src = KokageProtocol.fetchSources(hostIp, hostPort, token)
-                        val stillPresent = src.monitors.any { it.id == srcId || it.device == srcId }
+                        hostReachable = true
+                        val stillPresent = if (srcType == "monitor") {
+                            src.monitors.any { it.id == srcId || it.device == srcId }
+                        } else {
+                            src.windows.any { it.id == srcId }
+                        }
                         if (!stillPresent) {
-                            mainHandler.post { finishAndRemoveTask() }
+                            sourceMissing = true
                         }
                     } catch (_: Exception) {
                     }
                 }
+
+                if (sourceMissing) {
+                    mainHandler.post { finishAndRemoveTask() }
+                    break
+                }
+
+                if (!hostReachable) {
+                    consecutiveFailures++
+                    if (wasRestoredFromKill && consecutiveFailures >= 2) {
+                        mainHandler.post { finishAndRemoveTask() }
+                        break
+                    }
+                    if (consecutiveFailures > 15) {
+                        mainHandler.post { statsText.text = "ホスト未応答 (再試行中...)" }
+                    }
+                } else {
+                    consecutiveFailures = 0
+                }
+
+                try {
+                    Thread.sleep(if (hostReachable) 350L else 800L)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
+            netThread = null
         }.apply { isDaemon = true; start() }
     }
 

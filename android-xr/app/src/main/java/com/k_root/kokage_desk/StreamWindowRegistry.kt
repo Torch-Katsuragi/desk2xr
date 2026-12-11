@@ -11,8 +11,10 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 object StreamWindowRegistry {
     private val active = ConcurrentHashMap<String, WeakReference<StreamWindowActivity>>()
+    private val pendingLaunches = ConcurrentHashMap<String, Long>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private const val LAUNCH_GRACE_MS = 4000L
 
     fun buildUri(ip: String, type: String, id: String): Uri =
         Uri.parse("kokagedesk://stream/$ip/$type/${Uri.encode(id)}")
@@ -33,8 +35,13 @@ object StreamWindowRegistry {
         }
     }
 
+    fun markLaunching(uri: Uri) {
+        pendingLaunches[uri.toString()] = System.currentTimeMillis()
+    }
+
     fun register(uriStr: String, activity: StreamWindowActivity) {
         if (uriStr.isEmpty()) return
+        pendingLaunches.remove(uriStr)
         val prev = active.put(uriStr, WeakReference(activity))?.get()
         if (prev != null && prev !== activity && !prev.isFinishing && !prev.isDestroyed) {
             prev.runOnUiThread {
@@ -49,6 +56,7 @@ object StreamWindowRegistry {
 
     fun unregister(uriStr: String, activity: StreamWindowActivity) {
         if (uriStr.isEmpty()) return
+        pendingLaunches.remove(uriStr)
         val cur = active[uriStr]?.get()
         if (cur == null || cur === activity) {
             active.remove(uriStr)
@@ -56,21 +64,48 @@ object StreamWindowRegistry {
         notifyListeners()
     }
 
+    private fun isAlive(activity: StreamWindowActivity?): Boolean {
+        return activity != null && !activity.isFinishing && !activity.isDestroyed
+    }
+
+    private fun isPendingLaunch(key: String, now: Long = System.currentTimeMillis()): Boolean {
+        val ts = pendingLaunches[key] ?: return false
+        if (now - ts <= LAUNCH_GRACE_MS) return true
+        pendingLaunches.remove(key, ts)
+        return false
+    }
+
+    private fun isStreamTask(info: ActivityManager.RecentTaskInfo): Boolean {
+        val cls = StreamWindowActivity::class.java.name
+        if (info.baseIntent?.component?.className == cls) return true
+        if (info.topActivity?.className == cls) return true
+        if (info.baseIntent?.data?.scheme == "kokagedesk") return true
+        return false
+    }
+
     fun isOpen(context: Context, uri: Uri): Boolean {
         val key = uri.toString()
         val ref = active[key]?.get()
-        if (ref != null && !ref.isFinishing && !ref.isDestroyed) {
+        if (isAlive(ref)) {
             return true
         }
-        val am = context.getSystemService(ActivityManager::class.java) ?: return false
-        for (task in am.appTasks) {
-            val info = try {
-                task.taskInfo
-            } catch (_: Exception) {
-                null
-            } ?: continue
-            if (info.numActivities > 0 && info.baseIntent?.data == uri) {
-                return true
+        if (isPendingLaunch(key)) {
+            return true
+        }
+        val am = context.getSystemService(ActivityManager::class.java)
+        if (am != null) {
+            for (task in am.appTasks) {
+                val info = try {
+                    task.taskInfo
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (isStreamTask(info) && info.baseIntent?.data == uri) {
+                    try {
+                        task.finishAndRemoveTask()
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
         return false
@@ -78,11 +113,12 @@ object StreamWindowRegistry {
 
     fun close(context: Context, uri: Uri): Boolean {
         val key = uri.toString()
+        pendingLaunches.remove(key)
         var closed = false
         val ref = active.remove(key)?.get()
-        if (ref != null && !ref.isFinishing && !ref.isDestroyed) {
+        if (isAlive(ref)) {
             closed = true
-            ref.runOnUiThread {
+            ref?.runOnUiThread {
                 try {
                     ref.finishAndRemoveTask()
                 } catch (_: Exception) {
@@ -108,5 +144,114 @@ object StreamWindowRegistry {
         }
         notifyListeners()
         return closed
+    }
+
+    fun purgeZombieTasks(context: Context) {
+        val now = System.currentTimeMillis()
+        for (entry in active.entries) {
+            if (!isAlive(entry.value.get())) {
+                active.remove(entry.key, entry.value)
+            }
+        }
+        for (entry in pendingLaunches.entries) {
+            if (now - entry.value > LAUNCH_GRACE_MS + 500L) {
+                pendingLaunches.remove(entry.key, entry.value)
+            }
+        }
+        val am = context.getSystemService(ActivityManager::class.java) ?: return
+        var removedAny = false
+        for (task in am.appTasks) {
+            val info = try {
+                task.taskInfo
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!isStreamTask(info)) continue
+            val uriStr = info.baseIntent?.dataString ?: ""
+            val hasLive = uriStr.isNotEmpty() && isAlive(active[uriStr]?.get())
+            val launching = uriStr.isNotEmpty() && isPendingLaunch(uriStr, now)
+            if (!hasLive && !launching) {
+                try {
+                    task.finishAndRemoveTask()
+                    removedAny = true
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (removedAny) {
+            notifyListeners()
+        }
+    }
+
+    fun reconcileWithSources(context: Context, currentIp: String, res: SourcesResult) {
+        purgeZombieTasks(context)
+        val validUris = HashSet<String>()
+        for (m in res.monitors) {
+            validUris.add(buildUri(currentIp, "monitor", m.id).toString())
+        }
+        for (w in res.windows) {
+            validUris.add(buildUri(currentIp, "window", w.id).toString())
+        }
+
+        val toClose = HashSet<String>()
+        for (uriStr in active.keys) {
+            if (uriStr !in validUris) {
+                toClose.add(uriStr)
+            }
+        }
+        for (uriStr in toClose) {
+            close(context, Uri.parse(uriStr))
+        }
+
+        val am = context.getSystemService(ActivityManager::class.java) ?: return
+        val now = System.currentTimeMillis()
+        for (task in am.appTasks) {
+            val info = try {
+                task.taskInfo
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (!isStreamTask(info)) continue
+            val uriStr = info.baseIntent?.dataString ?: ""
+            if (uriStr.isEmpty() || (uriStr !in validUris && !isPendingLaunch(uriStr, now))) {
+                try {
+                    task.finishAndRemoveTask()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun closeAll(context: Context) {
+        pendingLaunches.clear()
+        val snapshot = active.values.mapNotNull { it.get() }
+        active.clear()
+        for (act in snapshot) {
+            if (isAlive(act)) {
+                act.runOnUiThread {
+                    try {
+                        act.finishAndRemoveTask()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        val am = context.getSystemService(ActivityManager::class.java)
+        if (am != null) {
+            for (task in am.appTasks) {
+                val info = try {
+                    task.taskInfo
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (isStreamTask(info)) {
+                    try {
+                        task.finishAndRemoveTask()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        notifyListeners()
     }
 }

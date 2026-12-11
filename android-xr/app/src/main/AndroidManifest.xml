@@ -21,6 +21,7 @@
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density">
             <intent-filter>
@@ -34,6 +35,7 @@
             android:exported="false"
             android:launchMode="standard"
             android:documentLaunchMode="intoExisting"
+            android:autoRemoveFromRecents="true"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|uiMode">
             <layout

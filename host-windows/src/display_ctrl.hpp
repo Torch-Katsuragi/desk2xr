@@ -128,6 +128,8 @@ public:
 
     bool is_ar_only_mode() const { return m_arOnlyMode.load(); }
 
+    uint64_t topology_epoch() const { return m_topologyEpoch.load(); }
+
     bool is_vdd_available() const {
         if (WaitNamedPipeW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", 200)) {
             return true;
@@ -193,6 +195,7 @@ public:
         if (!apply_monitor_resolution_raw(*target, width, height, hz, errOut)) {
             return false;
         }
+        bump_topology_epoch();
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
             if (idx >= 0 && idx < 4) {
@@ -240,6 +243,7 @@ public:
             }
 
             m_arOnlyMode.store(true);
+            bump_topology_epoch();
             touch_activity();
             std::printf("[display] Entered AR-Only Mode (physical monitors OFF, virtual=%d)\n", curVirt);
             std::fflush(stdout);
@@ -247,6 +251,7 @@ public:
         } else {
             bool restored = restore_all_displays_locked(errOut);
             m_arOnlyMode.store(false);
+            bump_topology_epoch();
             DeleteFileA(m_flagPath.c_str());
             m_savedPaths.clear();
             m_savedModes.clear();
@@ -479,6 +484,7 @@ private:
             }
         }
         m_desiredVirtualCount = count;
+        bump_topology_epoch();
         std::printf("[display] Virtual monitor count set to %d via CCD\n", count);
         std::fflush(stdout);
         return true;
@@ -675,6 +681,7 @@ private:
                 if (m_arOnlyMode.load()) {
                     std::string err;
                     if (apply_virtual_only_ccd_locked(err)) {
+                        bump_topology_epoch();
                         std::printf("[display] HPD hotplug woke %d physical monitor(s) during AR-Only Mode -> re-detached\n", phys);
                         std::fflush(stdout);
                     }
@@ -709,6 +716,8 @@ private:
         m_hotkeyTid.store(0);
     }
 
+    void bump_topology_epoch() { m_topologyEpoch.fetch_add(1); }
+
     std::string m_flagPath;
     std::function<size_t()> m_activeStreamsFn;
 
@@ -719,6 +728,7 @@ private:
     std::atomic<bool> m_arOnlyMode{ false };
     std::atomic<bool> m_stop{ false };
     std::atomic<DWORD> m_hotkeyTid{ 0 };
+    std::atomic<uint64_t> m_topologyEpoch{ 1 };
 
     std::thread m_watchdogThread;
     std::thread m_hotkeyThread;

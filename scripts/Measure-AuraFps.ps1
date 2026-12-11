@@ -1,7 +1,9 @@
 param(
     [string]$Serial = "198.51.100.2:44333",
     [int]$DurationSec = 3,
-    [double]$MinFps = 25.0
+    [double]$MinFps = 25.0,
+    [int]$CenterX = [int]::MinValue,
+    [int]$CenterY = [int]::MinValue
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,15 +24,18 @@ public static class CursorJitter {
 $orig = New-Object CursorJitter+POINT
 [void][CursorJitter]::GetCursorPos([ref]$orig)
 
+$baseX = if ($CenterX -ne [int]::MinValue) { $CenterX } else { $orig.X }
+$baseY = if ($CenterY -ne [int]::MinValue) { $CenterY } else { $orig.Y }
+
 adb -s $Serial logcat -c
 
-# Animate subtle cursor motion across desktop for DurationSec so DWM emits live 60Hz frames
+# Animate subtle cursor motion across target monitor for DurationSec so DWM emits live 60Hz frames
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $step = 0
 while ($sw.Elapsed.TotalSeconds -lt $DurationSec) {
     $dx = [int]([Math]::Round(24 * [Math]::Sin($step * 0.35)))
     $dy = [int]([Math]::Round(12 * [Math]::Cos($step * 0.35)))
-    [void][CursorJitter]::SetCursorPos($orig.X + $dx, $orig.Y + $dy)
+    [void][CursorJitter]::SetCursorPos($baseX + $dx, $baseY + $dy)
     $step++
     Start-Sleep -Milliseconds 15
 }

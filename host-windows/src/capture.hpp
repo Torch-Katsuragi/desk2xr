@@ -120,19 +120,27 @@ public:
     ~WgcCapture() { stop(); }
 
     bool start_monitor(const D3DContext& d3d, HMONITOR hmon) {
-        auto interop = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-        winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{ nullptr };
-        HRESULT hr = interop->CreateForMonitor(hmon, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item));
-        if (FAILED(hr) || !item) return false;
-        return start_item(d3d, item);
+        try {
+            auto interop = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+            winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{ nullptr };
+            HRESULT hr = interop->CreateForMonitor(hmon, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item));
+            if (FAILED(hr) || !item) return false;
+            return start_item(d3d, item);
+        } catch (...) {
+            return false;
+        }
     }
 
     bool start_window(const D3DContext& d3d, HWND hwnd) {
-        auto interop = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-        winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{ nullptr };
-        HRESULT hr = interop->CreateForWindow(hwnd, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item));
-        if (FAILED(hr) || !item) return false;
-        return start_item(d3d, item);
+        try {
+            auto interop = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+            winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{ nullptr };
+            HRESULT hr = interop->CreateForWindow(hwnd, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item));
+            if (FAILED(hr) || !item) return false;
+            return start_item(d3d, item);
+        } catch (...) {
+            return false;
+        }
     }
 
     void stop() {
@@ -204,6 +212,18 @@ public:
 
 private:
     bool start_item(const D3DContext& d3d, const winrt::Windows::Graphics::Capture::GraphicsCaptureItem& item) {
+        stop();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopped = false;
+            m_closed = false;
+            m_seq = 0;
+            m_width = 0;
+            m_height = 0;
+            m_dstW = 0;
+            m_dstH = 0;
+            m_latestTex = nullptr;
+        }
         m_d3d = d3d;
         m_item = item;
         auto size = item.Size();
