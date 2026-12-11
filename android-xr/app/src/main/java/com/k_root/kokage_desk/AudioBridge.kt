@@ -1,0 +1,244 @@
+package com.k_root.kokage_desk
+
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import java.io.BufferedInputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+
+object AudioBridge {
+    private const val KDA1_MAGIC = 0x4B444131
+    private const val SAMPLE_RATE = 48000
+
+    @Volatile var speakerOn: Boolean = false
+        private set
+    @Volatile var micOn: Boolean = false
+        private set
+    @Volatile var mutePcOn: Boolean = true
+        private set
+
+    private var activeSock: Socket? = null
+    private val stopFlag = AtomicBoolean(true)
+    private var netThread: Thread? = null
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun addListener(l: () -> Unit) {
+        listeners.add(l)
+    }
+
+    fun removeListener(l: () -> Unit) {
+        listeners.remove(l)
+    }
+
+    private fun notifyListeners() {
+        mainHandler.post {
+            for (l in listeners) l.invoke()
+        }
+    }
+
+    @Synchronized
+    fun updateConfig(ip: String, port: Int, token: String, spk: Boolean, mic: Boolean, mutePc: Boolean) {
+        speakerOn = spk
+        micOn = mic
+        mutePcOn = mutePc
+        stopSessionLocked()
+        if ((spk || mic) && ip.isNotEmpty() && token.isNotEmpty()) {
+            startSessionLocked(ip, port, token, spk, mic, mutePc)
+        }
+        notifyListeners()
+    }
+
+    @Synchronized
+    fun stopAll() {
+        speakerOn = false
+        micOn = false
+        stopSessionLocked()
+        notifyListeners()
+    }
+
+    private fun stopSessionLocked() {
+        stopFlag.set(true)
+        try { activeSock?.close() } catch (_: Exception) {}
+        activeSock = null
+        val t = netThread
+        netThread = null
+        if (t != null && t !== Thread.currentThread()) {
+            try { t.join(300) } catch (_: Exception) {}
+        }
+    }
+
+    private fun startSessionLocked(
+        ip: String,
+        port: Int,
+        token: String,
+        spk: Boolean,
+        mic: Boolean,
+        mutePc: Boolean
+    ) {
+        stopFlag.set(false)
+        netThread = Thread {
+            var track: AudioTrack? = null
+            var rec: AudioRecord? = null
+            var micThread: Thread? = null
+            try {
+                val sock = Socket()
+                sock.connect(InetSocketAddress(ip, port), 5000)
+                sock.tcpNoDelay = true
+                activeSock = sock
+
+                val encTok = URLEncoder.encode(token, "UTF-8")
+                val req = (
+                    "GET /audio?spk=${if (spk) 1 else 0}&mic=${if (mic) 1 else 0}&mute_pc=${if (mutePc) 1 else 0}&token=$encTok HTTP/1.1\r\n" +
+                        "Host: $ip:$port\r\n\r\n"
+                    ).toByteArray(Charsets.US_ASCII)
+                val out = sock.getOutputStream()
+                out.write(req)
+                out.flush()
+
+                val input = BufferedInputStream(sock.getInputStream(), 16384)
+                val httpBuf = ByteArray(2048)
+                var httpLen = 0
+                var headerDone = false
+                while (!headerDone && httpLen < httpBuf.size) {
+                    val b = input.read()
+                    if (b < 0) break
+                    httpBuf[httpLen++] = b.toByte()
+                    if (httpLen >= 4 &&
+                        httpBuf[httpLen - 4] == '\r'.code.toByte() &&
+                        httpBuf[httpLen - 3] == '\n'.code.toByte() &&
+                        httpBuf[httpLen - 2] == '\r'.code.toByte() &&
+                        httpBuf[httpLen - 1] == '\n'.code.toByte()
+                    ) {
+                        headerDone = true
+                    }
+                }
+                val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
+                if (!headerDone || !httpResp.contains("200 OK")) {
+                    Log.w("KokageDesk", "Audio HTTP connect failed: $httpResp")
+                    return@Thread
+                }
+
+                if (spk) {
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(3840 * 3)
+                    track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(SAMPLE_RATE)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .build()
+                        )
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setBufferSizeInBytes(minBuf)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .build()
+                    track.play()
+                }
+
+                if (mic) {
+                    @SuppressLint("MissingPermission")
+                    fun createRec(): AudioRecord? {
+                        val minRec = AudioRecord.getMinBufferSize(
+                            SAMPLE_RATE,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT
+                        ).coerceAtLeast(1920 * 3)
+                        val r = AudioRecord(
+                            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                            SAMPLE_RATE,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            minRec
+                        )
+                        return if (r.state == AudioRecord.STATE_INITIALIZED) r else {
+                            r.release()
+                            null
+                        }
+                    }
+                    rec = createRec()
+                    if (rec != null) {
+                        rec.startRecording()
+                        val recRef = rec
+                        micThread = Thread {
+                            val pcm = ByteArray(1920) // 20ms @ 48kHz mono 16-bit
+                            val hdr = ByteArray(8)
+                            val hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                            try {
+                                while (!stopFlag.get() && !sock.isClosed) {
+                                    var off = 0
+                                    while (off < pcm.size && !stopFlag.get()) {
+                                        val n = recRef.read(pcm, off, pcm.size - off)
+                                        if (n <= 0) break
+                                        off += n
+                                    }
+                                    if (off <= 0 || stopFlag.get()) break
+                                    hb.clear()
+                                    hb.putInt(KDA1_MAGIC)
+                                    hb.putShort(2)
+                                    hb.putShort(off.toShort())
+                                    synchronized(out) {
+                                        out.write(hdr)
+                                        out.write(pcm, 0, off)
+                                        out.flush()
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }.apply { name = "KokageMicUp"; isDaemon = true; start() }
+                    }
+                }
+
+                val hdrBytes = ByteArray(8)
+                while (!stopFlag.get() && !sock.isClosed) {
+                    if (!KokageProtocol.readExact(input, hdrBytes, 8)) break
+                    val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    val magic = bb.getInt()
+                    val type = bb.getShort().toInt() and 0xFFFF
+                    val plen = bb.getShort().toInt() and 0xFFFF
+                    if (magic != KDA1_MAGIC || plen > 32768) break
+                    val payload = ByteArray(plen)
+                    if (plen > 0 && !KokageProtocol.readExact(input, payload, plen)) break
+                    if (type == 1 && track != null && plen > 0) {
+                        track.write(payload, 0, plen)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.i("KokageDesk", "AudioBridge stopped: ${e.message}")
+            } finally {
+                try { activeSock?.close() } catch (_: Exception) {}
+                try { micThread?.join(200) } catch (_: Exception) {}
+                try { rec?.stop() } catch (_: Exception) {}
+                try { rec?.release() } catch (_: Exception) {}
+                try { track?.stop() } catch (_: Exception) {}
+                try { track?.release() } catch (_: Exception) {}
+            }
+        }.apply {
+            name = "KokageAudioBridge"
+            isDaemon = true
+            start()
+        }
+    }
+}

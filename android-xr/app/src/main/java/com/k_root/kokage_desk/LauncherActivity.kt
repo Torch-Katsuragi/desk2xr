@@ -1,6 +1,8 @@
 package com.k_root.kokage_desk
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -21,6 +23,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -42,6 +45,9 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var virtCountBtn: Button
+    private lateinit var spkBtn: Button
+    private lateinit var mutePcBtn: Button
+    private lateinit var micBtn: Button
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -51,9 +57,14 @@ class LauncherActivity : AppCompatActivity() {
     private var lastConnectedIp: String = ""
     private var lastDisplayState: DisplayState? = null
     private var isBusyTopology = false
+    private var pendingVirtCount: Int? = null
+    private var pendingVirtCountJob: Job? = null
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
+    }
+    private val audioListener: () -> Unit = {
+        updateAudioControlUi()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,6 +72,8 @@ class LauncherActivity : AppCompatActivity() {
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
+        AudioBridge.addListener(audioListener)
+        updateAudioControlUi()
         startHeartbeatLoop()
         autoDiscoverAndLoad()
     }
@@ -68,11 +81,13 @@ class LauncherActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshToggleStates()
+        updateAudioControlUi()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         StreamWindowRegistry.removeListener(registryListener)
+        AudioBridge.removeListener(audioListener)
         scope.cancel()
     }
 
@@ -182,15 +197,13 @@ class LauncherActivity : AppCompatActivity() {
             setPadding(dp(8), 0, dp(6), 0)
         }
         val btnVirtMinus = makeButton("-", "#1E293B") {
-            val cur = lastDisplayState?.virtualCount ?: 1
-            changeVirtualCount(cur - 1)
+            scheduleVirtualCountDelta(-1)
         }
         virtCountBtn = makeButton("1枚", "#1E293B") {
             promptVirtualCount()
         }
         val btnVirtPlus = makeButton("+", "#1E293B") {
-            val cur = lastDisplayState?.virtualCount ?: 1
-            changeVirtualCount(cur + 1)
+            scheduleVirtualCountDelta(+1)
         }
         vddRow.addView(modeBtn)
         vddRow.addView(virtLabel)
@@ -200,6 +213,32 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(spacer(4))
         vddRow.addView(btnVirtPlus)
         root.addView(vddRow)
+
+        // Audio Bridge row
+        val audioRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        spkBtn = makeButton("PC音声: OFF", "#334155") {
+            applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+        }
+        mutePcBtn = makeButton("PC本体消音: ON", "#0284C7") {
+            applyAudioToggle(AudioBridge.speakerOn, AudioBridge.micOn, !AudioBridge.mutePcOn)
+        }
+        micBtn = makeButton("AURAマイク: OFF", "#334155") {
+            if (!AudioBridge.micOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+            } else {
+                applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
+            }
+        }
+        audioRow.addView(spkBtn)
+        audioRow.addView(spacer(8))
+        audioRow.addView(mutePcBtn)
+        audioRow.addView(spacer(8))
+        audioRow.addView(micBtn)
+        root.addView(audioRow)
 
         statusText = TextView(this).apply {
             text = "ホストを検索中..."
@@ -328,6 +367,68 @@ class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            applyAudioToggle(AudioBridge.speakerOn, true, AudioBridge.mutePcOn)
+        } else if (requestCode == 1001) {
+            Toast.makeText(this, "マイク権限が許可されませんでした", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun updateAudioControlUi() {
+        if (!::spkBtn.isInitialized) return
+        if (AudioBridge.speakerOn) {
+            spkBtn.text = "PC音声: AURA再生 ON"
+            spkBtn.setBackgroundColor(Color.parseColor("#0EA5E9"))
+            spkBtn.setTextColor(Color.parseColor("#0B1120"))
+        } else {
+            spkBtn.text = "PC音声: OFF"
+            spkBtn.setBackgroundColor(Color.parseColor("#334155"))
+            spkBtn.setTextColor(Color.WHITE)
+        }
+        if (AudioBridge.mutePcOn) {
+            mutePcBtn.text = "PC本体消音: ON"
+            mutePcBtn.setBackgroundColor(Color.parseColor("#0284C7"))
+            mutePcBtn.setTextColor(Color.WHITE)
+        } else {
+            mutePcBtn.text = "PC本体消音: OFF"
+            mutePcBtn.setBackgroundColor(Color.parseColor("#334155"))
+            mutePcBtn.setTextColor(Color.parseColor("#CBD5E1"))
+        }
+        if (AudioBridge.micOn) {
+            micBtn.text = "AURAマイク: PC入力 ON"
+            micBtn.setBackgroundColor(Color.parseColor("#10B981"))
+            micBtn.setTextColor(Color.parseColor("#0B1120"))
+        } else {
+            micBtn.text = "AURAマイク: OFF"
+            micBtn.setBackgroundColor(Color.parseColor("#334155"))
+            micBtn.setTextColor(Color.WHITE)
+        }
+    }
+
+    private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
+        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val token = prefs.getString("token_$ip", null) ?: ""
+        AudioBridge.updateConfig(ip, KokageProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc)
+    }
+
+    private fun scheduleVirtualCountDelta(delta: Int) {
+        val arOnly = lastDisplayState?.arOnlyMode == true
+        val minCount = if (arOnly) 1 else 0
+        val base = pendingVirtCount ?: lastDisplayState?.virtualCount ?: 1
+        val next = (base + delta).coerceIn(minCount, 4)
+        pendingVirtCount = next
+        virtCountBtn.text = "${next}枚"
+        pendingVirtCountJob?.cancel()
+        pendingVirtCountJob = scope.launch {
+            delay(600)
+            val target = pendingVirtCount ?: return@launch
+            pendingVirtCount = null
+            changeVirtualCount(target)
+        }
+    }
+
     private fun startHeartbeatLoop() {
         scope.launch {
             while (isActive) {
@@ -386,6 +487,9 @@ class LauncherActivity : AppCompatActivity() {
                     for (pid in oldPhysicalIds) {
                         StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", pid))
                     }
+                    if (!AudioBridge.speakerOn) {
+                        AudioBridge.updateConfig(ip, KokageProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true)
+                    }
                 }
                 val res = withContext(Dispatchers.IO) {
                     KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
@@ -438,6 +542,7 @@ class LauncherActivity : AppCompatActivity() {
         statusText.text = "仮想モニター数を ${count}枚 に変更中..."
         scope.launch {
             try {
+                val oldMonitors = lastMonitors
                 val st = withContext(Dispatchers.IO) {
                     KokageProtocol.setVirtualCount(ip, KokageProtocol.DEFAULT_TCP_PORT, token, count)
                 }
@@ -449,6 +554,12 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                val activeIds = res.monitors.map { it.id }.toSet()
+                for (prevM in oldMonitors) {
+                    if (prevM.id !in activeIds) {
+                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", prevM.id))
+                    }
+                }
                 renderSources(ip, res)
                 updateBulkMonitorButton()
                 statusText.text = "接続中 ($ip) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"

@@ -12,6 +12,7 @@
 #include "capture.hpp"
 #include "encoder_mf.hpp"
 #include "input.hpp"
+#include "audio.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -477,6 +478,12 @@ private:
             return;
         }
 
+        if (method == "GET" && path == "/audio") {
+            handle_audio_session(s, target, clientIp);
+            closesocket(s);
+            return;
+        }
+
         send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
         closesocket(s);
     }
@@ -496,6 +503,7 @@ private:
         HWND targetHwnd = nullptr;
         RECT targetRect{};
         std::string targetDeviceName;
+        std::string targetLogicalId;
 
         if (!isWindow) {
             auto mons = enumerate_monitors();
@@ -504,6 +512,7 @@ private:
                     targetHmon = m.hmon;
                     targetRect = m.rect;
                     targetDeviceName = m.device_name;
+                    targetLogicalId = m.id;
                     break;
                 }
             }
@@ -513,6 +522,7 @@ private:
                     targetHmon = mons[idx].hmon;
                     targetRect = mons[idx].rect;
                     targetDeviceName = mons[idx].device_name;
+                    targetLogicalId = mons[idx].id;
                 }
             }
             if (!targetHmon) {
@@ -620,23 +630,34 @@ private:
 
         while (sessionAlive.load() && !m_stop.load()) {
             if (cap.is_closed()) {
-                if (!isWindow && !targetDeviceName.empty()) {
-                    HMONITOR newHmon = nullptr;
-                    auto mons = enumerate_monitors();
-                    for (const auto& m : mons) {
-                        if (m.device_name == targetDeviceName) {
-                            newHmon = m.hmon;
-                            targetRect = m.rect;
-                            break;
+                if (!isWindow && (!targetLogicalId.empty() || !targetDeviceName.empty())) {
+                    bool reconnected = false;
+                    for (int retry = 0; retry < 16 && sessionAlive.load() && !m_stop.load(); ++retry) {
+                        HMONITOR newHmon = nullptr;
+                        std::string newDev;
+                        auto mons = enumerate_monitors();
+                        for (const auto& m : mons) {
+                            if ((!targetLogicalId.empty() && m.id == targetLogicalId) ||
+                                (!targetDeviceName.empty() && m.device_name == targetDeviceName)) {
+                                newHmon = m.hmon;
+                                targetRect = m.rect;
+                                newDev = m.device_name;
+                                break;
+                            }
                         }
-                    }
-                    if (newHmon) {
-                        cap.stop();
-                        if (cap.start_monitor(d3d, newHmon) && cap.wait_first_frame(2000)) {
-                            lastSeq = 0;
-                            continue;
+                        if (newHmon) {
+                            cap.stop();
+                            if (cap.start_monitor(d3d, newHmon) && cap.wait_first_frame(2000)) {
+                                targetDeviceName = newDev;
+                                lastSeq = 0;
+                                enc.force_keyframe();
+                                reconnected = true;
+                                break;
+                            }
                         }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
                     }
+                    if (reconnected) continue;
                 }
                 break;
             }
@@ -722,6 +743,47 @@ private:
         if (inputReader.joinable()) inputReader.join();
         cap.stop();
         enc.shutdown();
+    }
+
+    void handle_audio_session(SOCKET s, const std::string& target, const std::string& clientIp) {
+        bool enableSpk = (get_query_param(target, "spk") != "0");
+        bool enableMic = (get_query_param(target, "mic") == "1");
+        bool mutePc = (get_query_param(target, "mute_pc") != "0");
+
+        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-kokage-audio\r\nCache-Control: no-cache\r\n\r\n";
+        if (!send_all(s, okHdr, std::strlen(okHdr))) return;
+
+        std::atomic<bool> sessionAlive{ true };
+        std::string audioKey = clientIp + "|audio";
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (auto& existing : m_activeStreams) {
+                if (existing.key == audioKey) {
+                    existing.alive->store(false);
+                    shutdown(existing.sock, SD_BOTH);
+                }
+            }
+            m_activeStreams.push_back({ audioKey, &sessionAlive, s });
+        }
+
+        std::printf("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d\n",
+                    clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
+        std::fflush(stdout);
+
+        AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
+
+        sessionAlive.store(false);
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            m_activeStreams.erase(
+                std::remove_if(m_activeStreams.begin(), m_activeStreams.end(),
+                               [&](const ActiveStream& a) { return a.alive == &sessionAlive; }),
+                m_activeStreams.end()
+            );
+        }
+        shutdown(s, SD_BOTH);
+        std::printf("[audio] Session ended (%s)\n", clientIp.c_str());
+        std::fflush(stdout);
     }
 
     HostConfig m_cfg;

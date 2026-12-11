@@ -65,23 +65,27 @@ public:
             return false;
         }
 
-        if (preferHevc && init_mft(true, true)) {
-            m_isHardware = true;
-            m_isHevc = true;
-            return true;
-        }
-        if (preferHevc) {
-            std::fprintf(stderr, "[encoder] Hardware HEVC MFT unavailable, trying Hardware H.264 MFT\n");
-            shutdown_mft();
-        }
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (preferHevc && init_mft(true, true)) {
+                m_isHardware = true;
+                m_isHevc = true;
+                return true;
+            }
+            if (preferHevc) {
+                shutdown_mft();
+            }
 
-        if (init_mft(true, false)) {
-            m_isHardware = true;
-            m_isHevc = false;
-            return true;
+            if (init_mft(true, false)) {
+                m_isHardware = true;
+                m_isHevc = false;
+                return true;
+            }
+            shutdown_mft();
+            if (attempt < 3) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
         }
-        std::fprintf(stderr, "[encoder] Hardware H.264 MFT failed, falling back to software H.264 MFT\n");
-        shutdown_mft();
+        std::fprintf(stderr, "[encoder] Hardware MFT failed after retries, falling back to software H.264 MFT\n");
 
         if (init_mft(false, false)) {
             m_isHardware = false;
@@ -401,9 +405,10 @@ private:
                 candName = wstr_to_utf8(nameW);
                 CoTaskMemFree(nameW);
             }
-            int prio = 2;
-            if (candName.find("NVIDIA") != std::string::npos) prio = 0;
-            else if (candName.find("Intel") != std::string::npos || candName.find("AMD") != std::string::npos) prio = 1;
+            int prio = 3;
+            if (candName.find("DX12") != std::string::npos) prio = 0;
+            else if (candName.find("NVIDIA") != std::string::npos) prio = 1;
+            else if (candName.find("Intel") != std::string::npos || candName.find("AMD") != std::string::npos) prio = 2;
             cands.push_back({ i, prio, std::move(candName) });
         }
         std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {

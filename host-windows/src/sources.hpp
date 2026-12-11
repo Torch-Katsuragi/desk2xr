@@ -5,6 +5,9 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -68,13 +71,10 @@ struct WindowSource {
     int height = 0;
 };
 
-inline std::string make_stable_monitor_id(const std::wstring& devName) {
-    std::string s = wide_to_utf8(devName);
-    const std::string prefix = "\\\\.\\";
-    if (s.rfind(prefix, 0) == 0) {
-        s = s.substr(prefix.size());
-    }
-    return s;
+inline int extract_display_num(const std::string& devName) {
+    size_t pos = devName.find_last_not_of("0123456789");
+    if (pos == std::string::npos || pos + 1 >= devName.size()) return 9999;
+    return std::atoi(devName.substr(pos + 1).c_str());
 }
 
 inline std::vector<MonitorSource> enumerate_monitors() {
@@ -122,7 +122,6 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         if (!GetMonitorInfoW(hmon, &mi)) return TRUE;
 
         MonitorSource m;
-        m.id = make_stable_monitor_id(mi.szDevice);
         m.device_name = wide_to_utf8(mi.szDevice);
         m.hmon = hmon;
         m.rect = mi.rcMonitor;
@@ -177,6 +176,29 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         c->out->push_back(std::move(m));
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
+
+    std::vector<MonitorSource*> physList;
+    std::vector<MonitorSource*> virtList;
+    for (auto& m : list) {
+        if (m.is_virtual) virtList.push_back(&m);
+        else physList.push_back(&m);
+    }
+    std::sort(physList.begin(), physList.end(), [](const MonitorSource* a, const MonitorSource* b) {
+        if (a->friendly_name != b->friendly_name) return a->friendly_name < b->friendly_name;
+        return a->device_name < b->device_name;
+    });
+    std::sort(virtList.begin(), virtList.end(), [](const MonitorSource* a, const MonitorSource* b) {
+        int na = extract_display_num(a->device_name);
+        int nb = extract_display_num(b->device_name);
+        if (na != nb) return na < nb;
+        return a->device_name < b->device_name;
+    });
+    for (size_t i = 0; i < physList.size(); ++i) {
+        physList[i]->id = "PHYSICAL" + std::to_string(i + 1);
+    }
+    for (size_t i = 0; i < virtList.size(); ++i) {
+        virtList[i]->id = "VIRTUAL" + std::to_string(i + 1);
+    }
 
     return list;
 }
