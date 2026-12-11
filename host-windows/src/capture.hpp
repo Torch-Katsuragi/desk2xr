@@ -26,6 +26,8 @@ struct D3DContext {
     winrt::com_ptr<ID3D11DeviceContext> context;
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice winrtDevice{ nullptr };
     std::string adapterName;
+    LUID adapterLuid{};
+    bool hasAdapterLuid = false;
 };
 
 inline bool create_d3d_context(D3DContext& out) {
@@ -36,6 +38,8 @@ inline bool create_d3d_context(D3DContext& out) {
     SIZE_T bestVram = 0;
     bool bestIsNvidia = false;
     std::wstring bestDescW;
+    LUID bestLuid{};
+    bool hasBestLuid = false;
 
     for (UINT i = 0; ; ++i) {
         winrt::com_ptr<IDXGIAdapter1> adapter;
@@ -49,8 +53,12 @@ inline bool create_d3d_context(D3DContext& out) {
             bestVram = desc.DedicatedVideoMemory;
             bestIsNvidia = isNvidia;
             bestDescW = desc.Description;
+            bestLuid = desc.AdapterLuid;
+            hasBestLuid = true;
         }
     }
+    out.adapterLuid = bestLuid;
+    out.hasAdapterLuid = hasBestLuid;
 
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };

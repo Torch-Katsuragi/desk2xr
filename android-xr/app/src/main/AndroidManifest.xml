@@ -12,6 +12,10 @@
         android:theme="@style/Theme.KokageDesk"
         android:usesCleartextTraffic="true">
 
+        <uses-library
+            android:name="com.android.extensions.xr"
+            android:required="false" />
+
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
@@ -29,7 +33,13 @@
             android:launchMode="standard"
             android:documentLaunchMode="always"
             android:resizeableActivity="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|uiMode" />
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|uiMode">
+            <layout
+                android:defaultWidth="1920dp"
+                android:defaultHeight="1080dp"
+                android:minWidth="480dp"
+                android:minHeight="270dp" />
+        </activity>
 
     </application>
 </manifest>

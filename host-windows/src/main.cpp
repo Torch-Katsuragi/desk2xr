@@ -63,7 +63,8 @@ int run_self_test() {
         }
 
         VideoEncoderMF enc;
-        if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, 60, 40000000)) {
+        if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, 60, 80000000,
+                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, true)) {
             std::fprintf(stderr, "FAIL [%s]: VideoEncoderMF init failed (%ux%u)\n", label, w, h);
             return false;
         }
@@ -84,8 +85,10 @@ int run_self_test() {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
 
-        std::printf("PASS [%s]: %ux%u -> enc %ux%u | hw=%s | frames=%d/20 | keyframes=%d | avg=%.2f ms/frame\n",
+        std::printf("PASS [%s]: %ux%u -> enc %ux%u | codec=%s | encoder=%s | hw=%s | frames=%d/20 | keyframes=%d | avg=%.2f ms/frame\n",
                     label, w, h, enc.enc_width(), enc.enc_height(),
+                    enc.is_hevc() ? "HEVC" : "H264",
+                    enc.encoder_name().c_str(),
                     enc.is_hardware() ? "true" : "false",
                     totalFrames, keyCount, totalFrames > 0 ? totalMs / totalFrames : 0.0);
         return totalFrames >= 10 && keyCount >= 1;

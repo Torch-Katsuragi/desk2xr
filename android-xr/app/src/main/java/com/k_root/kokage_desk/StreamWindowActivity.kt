@@ -52,6 +52,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var codec: MediaCodec? = null
     private var codecWidth = 0
     private var codecHeight = 0
+    private var codecIsHevc = false
+    private var lastAppliedXrW = 0
+    private var lastAppliedXrH = 0
 
     private var touchInputEnabled = false
     private var hostIp = ""
@@ -61,7 +64,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var srcId = "0"
     private var srcLabel = "Kokage Desk"
     private var reqFps = 60
-    private var reqBitrate = 40_000_000
+    private var reqBitrate = 80_000_000
+    private var reqCodec = "hevc"
+    private var initSrcW = 1920
+    private var initSrcH = 1080
 
     private val hideHudRunnable = Runnable {
         hudBar.visibility = View.GONE
@@ -76,11 +82,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         srcId = intent.getStringExtra("id") ?: "0"
         srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
         reqFps = intent.getIntExtra("fps", 60)
-        reqBitrate = intent.getIntExtra("bitrate", 40_000_000)
+        reqBitrate = intent.getIntExtra("bitrate", 80_000_000)
+        reqCodec = intent.getStringExtra("codec") ?: "hevc"
+        initSrcW = intent.getIntExtra("srcWidth", 1920)
+        initSrcH = intent.getIntExtra("srcHeight", 1080)
         title = srcLabel
 
         buildUi()
         scheduleHudHide()
+        requestXrSpatialPixelSize(initSrcW, initSrcH)
     }
 
     override fun onDestroy() {
@@ -157,6 +167,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
             scheduleHudHide()
         }
+        val nativeSizeBtn = makeHudBtn("等倍1:1", "#334155") {
+            if (codecWidth > 0 && codecHeight > 0) {
+                requestXrSpatialPixelSize(codecWidth, codecHeight)
+            } else {
+                requestXrSpatialPixelSize(initSrcW, initSrcH)
+            }
+            scheduleHudHide()
+        }
         val resyncBtn = makeHudBtn("再同期", "#334155") {
             enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
             scheduleHudHide()
@@ -168,6 +186,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hudBar.addView(titleText)
         hudBar.addView(statsText)
         hudBar.addView(touchToggleBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(nativeSizeBtn)
         hudBar.addView(spacer(6))
         hudBar.addView(resyncBtn)
         hudBar.addView(spacer(6))
@@ -279,7 +299,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val encId = URLEncoder.encode(srcId, "UTF-8")
                 val encTok = URLEncoder.encode(token, "UTF-8")
                 val req = (
-                    "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$reqBitrate&token=$encTok HTTP/1.1\r\n" +
+                    "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$reqBitrate&codec=$reqCodec&token=$encTok HTTP/1.1\r\n" +
                         "Host: $hostIp:$hostPort\r\n\r\n"
                     ).toByteArray(Charsets.US_ASCII)
                 val out: OutputStream = sock.getOutputStream()
@@ -341,12 +361,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val payload = ByteArray(payloadLen)
                     if (!KokageProtocol.readExact(input, payload, payloadLen)) break
 
-                    val isKey = (flags and 1) != 0
-                    val resChanged = (flags and 2) != 0
-                    if ((codec == null || resChanged || w != codecWidth || h != codecHeight) && isKey) {
-                        val (sps, pps) = KokageProtocol.extractSpsPps(payload)
-                        if (sps != null && pps != null) {
-                            configureCodec(w, h, sps, pps)
+                    val isKey = (flags and KokageProtocol.FLAG_KEYFRAME) != 0
+                    val resChanged = (flags and KokageProtocol.FLAG_RES_CHANGED) != 0
+                    val isHevc = (flags and KokageProtocol.FLAG_HEVC) != 0
+                    if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc) && isKey) {
+                        if (isHevc) {
+                            val csd0 = KokageProtocol.extractHevcCsd0(payload)
+                            if (csd0 != null) {
+                                configureHevcCodec(w, h, csd0)
+                            }
+                        } else {
+                            val (sps, pps) = KokageProtocol.extractSpsPps(payload)
+                            if (sps != null && pps != null) {
+                                configureAvcCodec(w, h, sps, pps)
+                            }
                         }
                     }
 
@@ -358,7 +386,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     if (nowMs - statLastMs >= 1000) {
                         val fpsVal = statFrames * 1000.0 / (nowMs - statLastMs)
                         val mbpsVal = (statBytes * 8.0) / ((nowMs - statLastMs) * 1000.0)
-                        val msg = String.format("%dx%d | %.0f fps | %.1f Mbps", codecWidth, codecHeight, fpsVal, mbpsVal)
+                        val codecTag = if (codecIsHevc) "HEVC" else "H264"
+                        val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal)
                         mainHandler.post { statsText.text = msg }
                         statFrames = 0
                         statBytes = 0
@@ -373,7 +402,68 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.apply { isDaemon = true; start() }
     }
 
-    private fun configureCodec(w: Int, h: Int, sps: ByteArray, pps: ByteArray) {
+    private fun requestXrSpatialPixelSize(rawW: Int, rawH: Int) {
+        if (rawW <= 0 || rawH <= 0) return
+        var targetW = rawW.coerceAtLeast(800)
+        var targetH = rawH.coerceAtLeast(480)
+        val maxW = 3408
+        val maxH = 2396
+        if (targetW > maxW || targetH > maxH) {
+            val scale = minOf(maxW.toFloat() / targetW.toFloat(), maxH.toFloat() / targetH.toFloat())
+            targetW = (targetW * scale).toInt().coerceAtLeast(800)
+            targetH = (targetH * scale).toInt().coerceAtLeast(480)
+        }
+        try {
+            val extClass = try {
+                Class.forName("android.extensions.xr.XrExtensions")
+            } catch (_: Throwable) {
+                Class.forName("com.android.extensions.xr.XrExtensions")
+            }
+            val ext = extClass.getDeclaredConstructor().newInstance()
+            val setMethod = extClass.methods.firstOrNull {
+                it.name == "setMainWindowSize" && it.parameterTypes.size == 5
+            } ?: return
+            val consumerIface = setMethod.parameterTypes[4]
+            val consumerProxy = java.lang.reflect.Proxy.newProxyInstance(
+                consumerIface.classLoader,
+                arrayOf(consumerIface)
+            ) { _, method, args ->
+                if (method.name == "accept") {
+                    android.util.Log.i("KokageDesk", "XrExtensions.setMainWindowSize($targetW x $targetH) -> ${args?.firstOrNull()}")
+                }
+                null
+            }
+            setMethod.invoke(ext, this, targetW, targetH, mainExecutor, consumerProxy)
+        } catch (t: Throwable) {
+            android.util.Log.w("KokageDesk", "XrExtensions.setMainWindowSize unavailable: ${t.message}")
+        }
+    }
+
+    private fun configureHevcCodec(w: Int, h: Int, csd0: ByteArray) {
+        val surf = currentSurface ?: return
+        releaseCodec()
+        try {
+            val mc = MediaCodec.createDecoderByType("video/hevc")
+            val fmt = MediaFormat.createVideoFormat("video/hevc", w, h).apply {
+                setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            }
+            mc.configure(fmt, surf, null, 0)
+            mc.start()
+            codec = mc
+            codecWidth = w
+            codecHeight = h
+            codecIsHevc = true
+            onCodecConfigured(w, h)
+        } catch (e: Exception) {
+            android.util.Log.e("KokageDesk", "HEVC configure failed: ${e.message}")
+            releaseCodec()
+        }
+    }
+
+    private fun configureAvcCodec(w: Int, h: Int, sps: ByteArray, pps: ByteArray) {
         val surf = currentSurface ?: return
         releaseCodec()
         try {
@@ -383,15 +473,30 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 setByteBuffer("csd-1", ByteBuffer.wrap(pps))
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             }
             mc.configure(fmt, surf, null, 0)
             mc.start()
             codec = mc
             codecWidth = w
             codecHeight = h
-            mainHandler.post { updateSurfaceAspectRatio() }
-        } catch (_: Exception) {
+            codecIsHevc = false
+            onCodecConfigured(w, h)
+        } catch (e: Exception) {
+            android.util.Log.e("KokageDesk", "AVC configure failed: ${e.message}")
             releaseCodec()
+        }
+    }
+
+    private fun onCodecConfigured(w: Int, h: Int) {
+        mainHandler.post {
+            surfaceView.holder.setFixedSize(w, h)
+            updateSurfaceAspectRatio()
+            if (w != lastAppliedXrW || h != lastAppliedXrH) {
+                lastAppliedXrW = w
+                lastAppliedXrH = h
+                requestXrSpatialPixelSize(w, h)
+            }
         }
     }
 

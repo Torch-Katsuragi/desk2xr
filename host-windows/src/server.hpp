@@ -417,10 +417,12 @@ private:
     void handle_stream_session(SOCKET s, const std::string& target) {
         std::string type = get_query_param(target, "type");
         std::string id = get_query_param(target, "id");
+        std::string codecReq = get_query_param(target, "codec");
+        bool preferHevc = (codecReq != "h264");
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         uint32_t fps = (fpsReq == 72) ? 72u : 60u;
-        uint32_t bitrate = (brReq >= 2000000 && brReq <= 120000000) ? static_cast<uint32_t>(brReq) : 40000000u;
+        uint32_t bitrate = (brReq >= 2000000 && brReq <= 250000000) ? static_cast<uint32_t>(brReq) : 80000000u;
 
         bool isWindow = (type == "window");
         HMONITOR targetHmon = nullptr;
@@ -529,9 +531,17 @@ private:
 
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
-                if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, bitrate)) {
+                if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, bitrate,
+                              d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
                     break;
                 }
+                std::printf("[stream] %s:%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
+                            type.c_str(), id.c_str(),
+                            enc.is_hevc() ? "HEVC" : "H264",
+                            enc.is_hardware() ? 1 : 0,
+                            enc.encoder_name().c_str(),
+                            enc.enc_width(), enc.enc_height(), bitrate);
+                std::fflush(stdout);
                 resChanged = encoderReady;
                 encoderReady = true;
                 curW = w;
@@ -551,7 +561,7 @@ private:
             if (enc.encode_bgra(frameCopy.get(), w, h, ptsUs, ef)) {
                 KdvHeader hdr{};
                 hdr.magic = KDV1_MAGIC;
-                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0));
+                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0) | (ef.is_hevc ? 4 : 0));
                 hdr.width = ef.width;
                 hdr.height = ef.height;
                 hdr.reserved = 0;

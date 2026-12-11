@@ -45,6 +45,10 @@ object KokageProtocol {
     const val KDV1_MAGIC = 0x4B445631
     const val KDI1_MAGIC = 0x4B444931
 
+    const val FLAG_KEYFRAME = 1
+    const val FLAG_RES_CHANGED = 2
+    const val FLAG_HEVC = 4
+
     const val CMD_REQUEST_IDR: Short = 1
     const val CMD_MOUSE_MOVE: Short = 2
     const val CMD_MOUSE_DOWN: Short = 3
@@ -208,5 +212,45 @@ object KokageProtocol {
             }
         }
         return sps to pps
+    }
+
+    fun extractHevcCsd0(annexB: ByteArray): ByteArray? {
+        val starts = ArrayList<Int>()
+        var i = 0
+        while (i + 3 < annexB.size) {
+            if (annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0) {
+                if (annexB[i + 2].toInt() == 1) {
+                    starts.add(i)
+                    i += 3
+                    continue
+                } else if (i + 3 < annexB.size && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
+                    starts.add(i)
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        var vps: ByteArray? = null
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            val scLen = if (annexB[s + 2].toInt() == 1) 3 else 4
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else annexB.size
+            if (s + scLen >= e) continue
+            val nalType = (annexB[s + scLen].toInt() ushr 1) and 0x3F
+            when (nalType) {
+                32 -> vps = annexB.copyOfRange(s, e)
+                33 -> sps = annexB.copyOfRange(s, e)
+                34 -> pps = annexB.copyOfRange(s, e)
+            }
+        }
+        if (vps == null || sps == null || pps == null) return null
+        return ByteArrayOutputStream(vps.size + sps.size + pps.size).apply {
+            write(vps)
+            write(sps)
+            write(pps)
+        }.toByteArray()
     }
 }

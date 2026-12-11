@@ -36,9 +36,11 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var sourcesContainer: LinearLayout
     private lateinit var bitrateBtn: Button
     private lateinit var fpsBtn: Button
+    private lateinit var codecBtn: Button
 
-    private var selectedBitrateMbps = 40
+    private var selectedBitrateMbps = 80
     private var selectedFps = 60
+    private var selectedCodec = "hevc"
     private var lastMonitors: List<MonitorItem> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,11 +116,12 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, dp(10))
         }
-        bitrateBtn = makeButton("画質: 40 Mbps", "#1E293B") {
+        bitrateBtn = makeButton("画質: 80 Mbps", "#1E293B") {
             selectedBitrateMbps = when (selectedBitrateMbps) {
-                20 -> 40
-                40 -> 60
-                else -> 20
+                40 -> 80
+                80 -> 120
+                120 -> 160
+                else -> 40
             }
             bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
         }
@@ -126,12 +129,18 @@ class LauncherActivity : AppCompatActivity() {
             selectedFps = if (selectedFps == 60) 72 else 60
             fpsBtn.text = "FPS: $selectedFps"
         }
+        codecBtn = makeButton("コーデック: HEVC", "#1E293B") {
+            selectedCodec = if (selectedCodec == "hevc") "h264" else "hevc"
+            codecBtn.text = "コーデック: ${selectedCodec.uppercase()}"
+        }
         val btnAllMons = makeButton("全モニターを別ウィンドウ展開", "#0EA5E9", Color.parseColor("#0B1120")) {
             launchAllMonitors()
         }
         optRow.addView(bitrateBtn)
         optRow.addView(spacer(8))
         optRow.addView(fpsBtn)
+        optRow.addView(spacer(8))
+        optRow.addView(codecBtn)
         optRow.addView(spacer(12))
         optRow.addView(btnAllMons)
         root.addView(optRow)
@@ -258,7 +267,7 @@ class LauncherActivity : AppCompatActivity() {
                 title = "Monitor ${m.id}: ${m.name}$primaryTag",
                 sub = "${m.width} x ${m.height}",
             ) {
-                openStreamWindow(ip, "monitor", m.id, m.name)
+                openStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
             }
         }
 
@@ -268,7 +277,7 @@ class LauncherActivity : AppCompatActivity() {
                 title = w.title,
                 sub = "${w.process}  |  ${w.width} x ${w.height}",
             ) {
-                openStreamWindow(ip, "window", w.id, w.title)
+                openStreamWindow(ip, "window", w.id, w.title, w.width, w.height)
             }
         }
     }
@@ -329,13 +338,27 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
         for (m in lastMonitors) {
-            openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}")
+            openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
         }
     }
 
-    private fun openStreamWindow(ip: String, type: String, id: String, label: String) {
+    private fun clampNativeBounds(srcW: Int, srcH: Int): Pair<Int, Int> {
+        var w = srcW.coerceAtLeast(800)
+        var h = srcH.coerceAtLeast(480)
+        val maxW = 3408
+        val maxH = 2396
+        if (w > maxW || h > maxH) {
+            val scale = minOf(maxW.toFloat() / w.toFloat(), maxH.toFloat() / h.toFloat())
+            w = (w * scale).toInt().coerceAtLeast(800)
+            h = (h * scale).toInt().coerceAtLeast(480)
+        }
+        return w to h
+    }
+
+    private fun openStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
         val token = prefs.getString("token_$ip", null) ?: return
         val uri = Uri.parse("kokagedesk://stream/$ip/$type/${Uri.encode(id)}")
+        val (boundW, boundH) = clampNativeBounds(srcW, srcH)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
             data = uri
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
@@ -347,7 +370,13 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("label", label)
             putExtra("fps", selectedFps)
             putExtra("bitrate", selectedBitrateMbps * 1_000_000)
+            putExtra("codec", selectedCodec)
+            putExtra("srcWidth", srcW)
+            putExtra("srcHeight", srcH)
         }
-        startActivity(intent)
+        val opts = android.app.ActivityOptions.makeBasic().apply {
+            launchBounds = android.graphics.Rect(0, 0, boundW, boundH)
+        }
+        startActivity(intent, opts.toBundle())
     }
 }
