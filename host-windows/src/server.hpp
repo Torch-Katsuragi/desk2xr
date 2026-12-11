@@ -13,6 +13,7 @@
 #include "encoder_mf.hpp"
 #include "input.hpp"
 #include "audio.hpp"
+#include "thumbnail.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -329,6 +330,19 @@ private:
         send_all(s, resp.data(), resp.size());
     }
 
+    void send_http_binary(SOCKET s, const char* contentType, const void* data, size_t len) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 200 OK\r\n"
+            << "Content-Type: " << contentType << "\r\n"
+            << "Content-Length: " << len << "\r\n"
+            << "Cache-Control: no-cache\r\n"
+            << "Connection: close\r\n\r\n";
+        std::string hdr = oss.str();
+        if (send_all(s, hdr.data(), hdr.size()) && len > 0) {
+            send_all(s, data, len);
+        }
+    }
+
     void handle_client(SOCKET s, std::string clientIp) {
         int nodelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
@@ -468,6 +482,34 @@ private:
             auto mons = enumerate_monitors();
             auto wins = enumerate_windows();
             send_http_json(s, 200, "OK", sources_to_json(mons, wins));
+            closesocket(s);
+            return;
+        }
+
+        if (method == "GET" && path == "/api/thumbnail") {
+            std::string id = get_query_param(target, "id");
+            int reqW = std::atoi(get_query_param(target, "w").c_str());
+            if (reqW <= 0) reqW = 384;
+            auto mons = enumerate_monitors();
+            const MonitorSource* found = nullptr;
+            for (const auto& m : mons) {
+                if (m.id == id || m.device_name == id) {
+                    found = &m;
+                    break;
+                }
+            }
+            if (!found) {
+                send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"monitor_not_found\"}");
+                closesocket(s);
+                return;
+            }
+            std::vector<uint8_t> jpeg;
+            if (!capture_monitor_jpeg(*found, reqW, 70, jpeg)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"thumbnail_capture_failed\"}");
+                closesocket(s);
+                return;
+            }
+            send_http_binary(s, "image/jpeg", jpeg.data(), jpeg.size());
             closesocket(s);
             return;
         }

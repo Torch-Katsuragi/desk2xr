@@ -3,6 +3,8 @@ package com.k_root.kokage_desk
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -38,9 +40,11 @@ class LauncherActivity : AppCompatActivity() {
 
     private lateinit var hostInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var displayCanvas: DisplayCanvasView
+    private lateinit var appWindowsToggleBtn: Button
+    private lateinit var appWindowsScroll: ScrollView
     private lateinit var sourcesContainer: LinearLayout
     private lateinit var bitrateBtn: Button
-    private lateinit var fpsBtn: Button
     private lateinit var codecBtn: Button
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
@@ -57,6 +61,8 @@ class LauncherActivity : AppCompatActivity() {
     private var lastConnectedIp: String = ""
     private var lastDisplayState: DisplayState? = null
     private var isBusyTopology = false
+    private var isAppWindowsExpanded = false
+    private var isActivityVisible = false
     private var pendingVirtCount: Int? = null
     private var pendingVirtCountJob: Job? = null
 
@@ -75,13 +81,20 @@ class LauncherActivity : AppCompatActivity() {
         AudioBridge.addListener(audioListener)
         updateAudioControlUi()
         startHeartbeatLoop()
+        startThumbnailLoop()
         autoDiscoverAndLoad()
     }
 
     override fun onResume() {
         super.onResume()
+        isActivityVisible = true
         refreshToggleStates()
         updateAudioControlUi()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isActivityVisible = false
     }
 
     override fun onDestroy() {
@@ -146,46 +159,11 @@ class LauncherActivity : AppCompatActivity() {
         connRow.addView(btnConnect)
         root.addView(connRow)
 
-        // Options & All-Monitors row
-        val optRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        bitrateBtn = makeButton("画質: 50 Mbps", "#1E293B") {
-            selectedBitrateMbps = when (selectedBitrateMbps) {
-                30 -> 50
-                50 -> 80
-                80 -> 120
-                else -> 30
-            }
-            bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
-        }
-        fpsBtn = makeButton("FPS: 60", "#1E293B") {
-            selectedFps = if (selectedFps == 60) 72 else 60
-            fpsBtn.text = "FPS: $selectedFps"
-        }
-        codecBtn = makeButton("コーデック: H264", "#1E293B") {
-            selectedCodec = if (selectedCodec == "h264") "hevc" else "h264"
-            codecBtn.text = "コーデック: ${selectedCodec.uppercase()}"
-        }
-        btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {
-            toggleAllMonitors()
-        }
-        optRow.addView(bitrateBtn)
-        optRow.addView(spacer(8))
-        optRow.addView(fpsBtn)
-        optRow.addView(spacer(8))
-        optRow.addView(codecBtn)
-        optRow.addView(spacer(12))
-        optRow.addView(btnAllMons)
-        root.addView(optRow)
-
-        // Virtual Display & AR-Only Mode bar
+        // Row 1: Display mode, virtual monitor count, bulk toggle
         val vddRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(10))
+            setPadding(0, dp(2), 0, dp(8))
         }
         modeBtn = makeButton("表示モード: 物理＋仮想 (通常)", "#334155") {
             toggleDisplayMode()
@@ -205,6 +183,9 @@ class LauncherActivity : AppCompatActivity() {
         val btnVirtPlus = makeButton("+", "#1E293B") {
             scheduleVirtualCountDelta(+1)
         }
+        btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {
+            toggleAllMonitors()
+        }
         vddRow.addView(modeBtn)
         vddRow.addView(virtLabel)
         vddRow.addView(btnVirtMinus)
@@ -212,13 +193,15 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(virtCountBtn)
         vddRow.addView(spacer(4))
         vddRow.addView(btnVirtPlus)
+        vddRow.addView(spacer(10))
+        vddRow.addView(btnAllMons)
         root.addView(vddRow)
 
-        // Audio Bridge row
+        // Row 2: Audio & Stream quality controls
         val audioRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         spkBtn = makeButton("PC音声: OFF", "#334155") {
             applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
@@ -233,11 +216,28 @@ class LauncherActivity : AppCompatActivity() {
                 applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
             }
         }
+        bitrateBtn = makeButton("画質: 50 Mbps", "#1E293B") {
+            selectedBitrateMbps = when (selectedBitrateMbps) {
+                30 -> 50
+                50 -> 80
+                80 -> 120
+                else -> 30
+            }
+            bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
+        }
+        codecBtn = makeButton("コーデック: H264", "#1E293B") {
+            selectedCodec = if (selectedCodec == "h264") "hevc" else "h264"
+            codecBtn.text = "コーデック: ${selectedCodec.uppercase()}"
+        }
         audioRow.addView(spkBtn)
-        audioRow.addView(spacer(8))
+        audioRow.addView(spacer(6))
         audioRow.addView(mutePcBtn)
-        audioRow.addView(spacer(8))
+        audioRow.addView(spacer(6))
         audioRow.addView(micBtn)
+        audioRow.addView(spacer(10))
+        audioRow.addView(bitrateBtn)
+        audioRow.addView(spacer(6))
+        audioRow.addView(codecBtn)
         root.addView(audioRow)
 
         statusText = TextView(this).apply {
@@ -248,16 +248,52 @@ class LauncherActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
-        val scroll = ScrollView(this).apply {
+        // Main Centerpiece: 2D Spatial Display Topology Canvas
+        displayCanvas = DisplayCanvasView(this).apply {
+            minimumHeight = dp(260)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
+            onMonitorTap = { m ->
+                val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+                if (ip.isNotEmpty()) {
+                    toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
+                }
+            }
+            onVirtualMonitorLongPress = { m ->
+                val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+                if (ip.isNotEmpty() && m.isVirtual) {
+                    promptVirtualResolution(ip, m)
+                }
+            }
+        }
+        root.addView(displayCanvas)
+
+        // Collapsible bottom strip for individual App Windows
+        appWindowsToggleBtn = makeButton("個別アプリウィンドウ (0) ▾", "#1E293B", Color.parseColor("#CBD5E1")) {
+            isAppWindowsExpanded = !isAppWindowsExpanded
+            appWindowsScroll.visibility = if (isAppWindowsExpanded) View.VISIBLE else View.GONE
+            val cnt = lastSources?.windows?.size ?: 0
+            appWindowsToggleBtn.text = "個別アプリウィンドウ ($cnt) " + if (isAppWindowsExpanded) "▴" else "▾"
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        root.addView(appWindowsToggleBtn)
+
+        appWindowsScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(150)
+            ).apply { topMargin = dp(6) }
         }
         sourcesContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        scroll.addView(sourcesContainer)
-        root.addView(scroll)
+        appWindowsScroll.addView(sourcesContainer)
+        root.addView(appWindowsScroll)
 
         setContentView(root)
     }
@@ -597,7 +633,8 @@ class LauncherActivity : AppCompatActivity() {
                         }
                         if (opt.hz == 72) {
                             selectedFps = 72
-                            fpsBtn.text = "FPS: 72"
+                        } else {
+                            selectedFps = 60
                         }
                         lastDisplayState = st
                         updateDisplayControlUi(st)
@@ -610,6 +647,36 @@ class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun startThumbnailLoop() {
+        scope.launch {
+            while (isActive) {
+                delay(800)
+                if (!isActivityVisible) continue
+                val ip = lastConnectedIp
+                val mons = lastMonitors
+                val token = if (ip.isNotEmpty()) prefs.getString("token_$ip", null) else null
+                if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) continue
+
+                val fetched = withContext(Dispatchers.IO) {
+                    val map = HashMap<String, Bitmap>()
+                    for (m in mons) {
+                        val bytes = KokageProtocol.fetchMonitorThumbnail(
+                            ip, KokageProtocol.DEFAULT_TCP_PORT, token, m.id, 384
+                        ) ?: continue
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bmp != null) {
+                            map[m.id] = bmp
+                        }
+                    }
+                    map
+                }
+                if (fetched.isNotEmpty() && isActivityVisible) {
+                    displayCanvas.updateThumbnails(fetched)
+                }
+            }
+        }
+    }
+
     private fun refreshToggleStates() {
         val src = lastSources ?: return
         if (lastConnectedIp.isEmpty()) return
@@ -618,33 +685,21 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun renderSources(ip: String, res: SourcesResult) {
-        sourcesContainer.removeAllViews()
-        addSectionTitle("ディスプレイ (${res.monitors.size})")
-        for (m in res.monitors) {
-            val kindTag = if (m.isVirtual) "[仮想] " else "[物理] "
-            val primaryTag = if (m.isPrimary) " [メイン]" else ""
-            val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
-            val isOpen = StreamWindowRegistry.isOpen(this, uri)
-            addSourceCard(
-                title = "$kindTag${m.name}$primaryTag",
-                sub = "${m.id}  |  ${m.width} x ${m.height} @ ${m.refreshHz}Hz",
-                isOpen = isOpen,
-                extraBtnLabel = if (m.isVirtual) "解像度" else null,
-                onExtraClick = if (m.isVirtual) {
-                    { promptVirtualResolution(ip, m) }
-                } else null,
-            ) {
-                toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
-            }
-        }
+        val openMonIds = res.monitors
+            .filter { StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(ip, "monitor", it.id)) }
+            .map { it.id }
+            .toSet()
+        displayCanvas.setState(res.monitors, openMonIds)
 
-        addSectionTitle("アプリウィンドウ (${res.windows.size})")
+        appWindowsToggleBtn.text = "個別アプリウィンドウ (${res.windows.size}) " + if (isAppWindowsExpanded) "▴" else "▾"
+
+        sourcesContainer.removeAllViews()
         for (w in res.windows) {
             val uri = StreamWindowRegistry.buildUri(ip, "window", w.id)
             val isOpen = StreamWindowRegistry.isOpen(this, uri)
             addSourceCard(
                 title = w.title,
-                sub = "${w.process}  |  ${w.width} x ${w.height}",
+                sub = w.process,
                 isOpen = isOpen,
             ) {
                 toggleStreamWindow(ip, "window", w.id, w.title, w.width, w.height)

@@ -22,6 +22,8 @@ data class MonitorItem(
     val id: String,
     val name: String,
     val device: String,
+    val x: Int,
+    val y: Int,
     val width: Int,
     val height: Int,
     val refreshHz: Int,
@@ -154,6 +156,8 @@ object KokageProtocol {
                     id = o.getString("id"),
                     name = o.getString("name"),
                     device = o.optString("device", ""),
+                    x = o.optInt("x", 0),
+                    y = o.optInt("y", 0),
                     width = o.getInt("width"),
                     height = o.getInt("height"),
                     refreshHz = o.optInt("refresh_hz", 60),
@@ -234,6 +238,26 @@ object KokageProtocol {
         if (code == 401) throw SecurityException("Unauthorized")
         if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
         return parseDisplayState(text)
+    }
+
+    fun fetchMonitorThumbnail(ip: String, port: Int, token: String, id: String, maxW: Int = 384): ByteArray? {
+        return try {
+            val encId = java.net.URLEncoder.encode(id, "UTF-8")
+            val url = URL("http://$ip:$port/api/thumbnail?id=$encId&w=$maxW")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2500
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            if (conn.responseCode == 200) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun setDisplayMode(ip: String, port: Int, token: String, arOnly: Boolean, virtualCount: Int): DisplayState {

@@ -1,0 +1,247 @@
+package com.k_root.kokage_desk
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.util.TypedValue
+import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+
+class DisplayCanvasView(context: Context) : View(context) {
+
+    private data class MonitorBox(
+        val monitor: MonitorItem,
+        val rect: RectF
+    )
+
+    private var monitors: List<MonitorItem> = emptyList()
+    private var openIds: Set<String> = emptySet()
+    private val thumbnails = HashMap<String, Bitmap>()
+    private var boxes: List<MonitorBox> = emptyList()
+
+    var onMonitorTap: ((MonitorItem) -> Unit)? = null
+    var onVirtualMonitorLongPress: ((MonitorItem) -> Unit)? = null
+
+    private fun dp(v: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics
+    )
+
+    private fun sp(v: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics
+    )
+
+    private val stageBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#161E2E")
+        style = Paint.Style.FILL
+    }
+    private val stageBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#26334D")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.2f)
+    }
+    private val thumbPlaceholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#1E293B")
+        style = Paint.Style.FILL
+    }
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val dimVeilPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#A60B101B")
+        style = Paint.Style.FILL
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(7f)
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val legendTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#94A3B8")
+        textSize = sp(11f)
+    }
+    private val legendSwatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val emptyTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#64748B")
+        textSize = sp(14f)
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            val hit = findHit(e.x, e.y) ?: return false
+            onMonitorTap?.invoke(hit.monitor)
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            val hit = findHit(e.x, e.y) ?: return
+            if (hit.monitor.isVirtual) {
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onVirtualMonitorLongPress?.invoke(hit.monitor)
+            }
+        }
+    })
+
+    fun setState(newMonitors: List<MonitorItem>, newOpenIds: Set<String>) {
+        monitors = newMonitors
+        openIds = newOpenIds
+        computeRects()
+        invalidate()
+    }
+
+    fun updateThumbnails(updated: Map<String, Bitmap>) {
+        thumbnails.putAll(updated)
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        computeRects()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        return gestureDetector.onTouchEvent(event) || super.onTouchEvent(event)
+    }
+
+    private fun findHit(x: Float, y: Float): MonitorBox? {
+        for (i in boxes.indices.reversed()) {
+            if (boxes[i].rect.contains(x, y)) return boxes[i]
+        }
+        return null
+    }
+
+    private fun computeRects() {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f || monitors.isEmpty()) {
+            boxes = emptyList()
+            return
+        }
+
+        val topLegendH = dp(26f)
+        val pad = dp(20f)
+        val availW = (vw - pad * 2f).coerceAtLeast(10f)
+        val availH = (vh - topLegendH - pad * 2f).coerceAtLeast(10f)
+
+        val minX = monitors.minOf { it.x }.toFloat()
+        val minY = monitors.minOf { it.y }.toFloat()
+        val maxX = monitors.maxOf { it.x + it.width }.toFloat()
+        val maxY = monitors.maxOf { it.y + it.height }.toFloat()
+        val spanW = (maxX - minX).coerceAtLeast(1f)
+        val spanH = (maxY - minY).coerceAtLeast(1f)
+
+        val scale = minOf(availW / spanW, availH / spanH)
+        val drawW = spanW * scale
+        val drawH = spanH * scale
+        val offsetX = pad + (availW - drawW) / 2f
+        val offsetY = topLegendH + pad + (availH - drawH) / 2f
+        val gap = dp(3.5f)
+
+        boxes = monitors.map { m ->
+            val l = offsetX + (m.x - minX) * scale + gap
+            val t = offsetY + (m.y - minY) * scale + gap
+            val r = offsetX + (m.x + m.width - minX) * scale - gap
+            val b = offsetY + (m.y + m.height - minY) * scale - gap
+            MonitorBox(m, RectF(l, t, maxOf(l + dp(16f), r), maxOf(t + dp(12f), b)))
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val stageRect = RectF(dp(1f), dp(1f), w - dp(1f), h - dp(1f))
+        val stageRadius = dp(14f)
+        canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBgPaint)
+        canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBorderPaint)
+
+        drawLegend(canvas, w)
+
+        if (boxes.isEmpty()) {
+            canvas.drawText("ディスプレイ情報を取得中...", w / 2f, h / 2f, emptyTextPaint)
+            return
+        }
+
+        val cardRadius = dp(10f)
+        val clipPath = Path()
+        val srcRect = Rect()
+
+        for (box in boxes) {
+            val m = box.monitor
+            val r = box.rect
+            val isActive = m.id in openIds
+
+            if (isActive) {
+                glowPaint.color = Color.parseColor(if (m.isVirtual) "#4438BDF8" else "#44FBBF24")
+                canvas.drawRoundRect(r, cardRadius, cardRadius, glowPaint)
+            }
+
+            canvas.save()
+            clipPath.reset()
+            clipPath.addRoundRect(r, cardRadius, cardRadius, Path.Direction.CW)
+            canvas.clipPath(clipPath)
+
+            val bmp = thumbnails[m.id]
+            if (bmp != null && !bmp.isRecycled) {
+                srcRect.set(0, 0, bmp.width, bmp.height)
+                canvas.drawBitmap(bmp, srcRect, r, bmpPaint)
+            } else {
+                canvas.drawRect(r, thumbPlaceholderPaint)
+            }
+
+            if (!isActive) {
+                canvas.drawRect(r, dimVeilPaint)
+            }
+            canvas.restore()
+
+            if (m.isVirtual) {
+                strokePaint.color = Color.parseColor(if (isActive) "#38BDF8" else "#1E4E68")
+            } else {
+                strokePaint.color = Color.parseColor(if (isActive) "#FBBF24" else "#6B4C1B")
+            }
+            strokePaint.strokeWidth = dp(if (isActive) 3.8f else 1.6f)
+            canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
+        }
+    }
+
+    private fun drawLegend(canvas: Canvas, viewWidth: Float) {
+        val yText = dp(18f)
+        val swSize = dp(9f)
+        val ySw = yText - swSize + dp(1f)
+
+        val hint = "濃枠=表示中 (仮想長押しでサイズ変更)"
+        val hintW = legendTextPaint.measureText(hint)
+        val virtText = "仮想"
+        val virtW = legendTextPaint.measureText(virtText)
+        val physText = "物理"
+        val physW = legendTextPaint.measureText(physText)
+
+        var x = viewWidth - dp(14f) - hintW
+        canvas.drawText(hint, x, yText, legendTextPaint)
+
+        x -= dp(12f) + virtW
+        canvas.drawText(virtText, x, yText, legendTextPaint)
+        x -= dp(4f) + swSize
+        legendSwatchPaint.color = Color.parseColor("#38BDF8")
+        canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
+
+        x -= dp(10f) + physW
+        canvas.drawText(physText, x, yText, legendTextPaint)
+        x -= dp(4f) + swSize
+        legendSwatchPaint.color = Color.parseColor("#FBBF24")
+        canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
+    }
+}

@@ -11,6 +11,7 @@
 #include "capture.hpp"
 #include "encoder_mf.hpp"
 #include "server.hpp"
+#include "thumbnail.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -143,6 +144,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "MFStartup failed\n");
         return 1;
     }
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
 
     bool selfTest = false;
     bool restoreDisplays = false;
@@ -178,6 +182,7 @@ int main(int argc, char** argv) {
         g_server = nullptr;
     }
 
+    Gdiplus::GdiplusShutdown(gdiplusToken);
     MFShutdown();
     WSACleanup();
     timeEndPeriod(1);
