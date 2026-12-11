@@ -1,6 +1,8 @@
 package com.k_root.kokage_desk
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -29,6 +31,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import java.io.BufferedInputStream
 import java.io.OutputStream
@@ -318,6 +322,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
             scheduleHudHide()
         }
+        val clipBtn = makeHudBtn("クリップ", "#334155") {
+            showClipboardDialog()
+            scheduleHudHide()
+        }
         val nativeSizeBtn = makeHudBtn("等倍1:1", "#334155") {
             if (codecWidth > 0 && codecHeight > 0) {
                 requestXrSpatialPixelSize(codecWidth, codecHeight)
@@ -341,6 +349,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hudBar.addView(rightClickBtn)
         hudBar.addView(spacer(6))
         hudBar.addView(kbBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(clipBtn)
         hudBar.addView(spacer(6))
         hudBar.addView(nativeSizeBtn)
         hudBar.addView(spacer(6))
@@ -437,6 +447,45 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surfaceReady = false
         currentSurface = null
         releaseCodec()
+    }
+
+    private fun showClipboardDialog() {
+        val options = arrayOf("AURA → PC へ貼り付け (Ctrl+V)", "PC → AURA へコピー取得")
+        AlertDialog.Builder(this)
+            .setTitle("双方向クリップボード同期")
+            .setItems(options) { _, which ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                if (which == 0) {
+                    val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                    if (clipText.isNullOrEmpty()) {
+                        Toast.makeText(this, "AURA側のクリップボードが空です", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Thread {
+                            val ok = try {
+                                KokageProtocol.pushHostClipboard(hostIp, hostPort, token, clipText, paste = true)
+                            } catch (_: Exception) { false }
+                            mainHandler.post {
+                                Toast.makeText(this, if (ok) "PCへ貼り付けました" else "PCへの送信に失敗しました", Toast.LENGTH_SHORT).show()
+                            }
+                        }.start()
+                    }
+                } else {
+                    Thread {
+                        val txt = try {
+                            KokageProtocol.fetchHostClipboard(hostIp, hostPort, token)
+                        } catch (_: Exception) { null }
+                        mainHandler.post {
+                            if (txt == null) {
+                                Toast.makeText(this, "PCからの取得に失敗しました", Toast.LENGTH_SHORT).show()
+                            } else {
+                                cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk", txt))
+                                Toast.makeText(this, "AURAへコピーしました (${txt.length}文字)", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }.start()
+                }
+            }
+            .show()
     }
 
     private fun updateRightClickBtnUi() {

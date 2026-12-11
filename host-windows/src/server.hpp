@@ -546,6 +546,26 @@ private:
             return;
         }
 
+        if (method == "GET" && path == "/api/clipboard") {
+            std::string txt;
+            if (!get_clipboard_utf8(txt)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
+            } else {
+                send_http_binary(s, "text/plain; charset=utf-8", txt.data(), txt.size());
+            }
+            return;
+        }
+
+        if (method == "POST" && path == "/api/clipboard") {
+            bool doPaste = (get_query_param(target, "paste") == "1");
+            if (!set_clipboard_utf8(body, doPaste)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_set_failed\"}");
+            } else {
+                send_http_json(s, 200, "OK", "{\"ok\":true}");
+            }
+            return;
+        }
+
         if (method == "GET" && path == "/stream") {
             handle_stream_session(s, target, clientIp);
             return;

@@ -196,4 +196,17 @@ Write-Host ("INPUT_RESULT: left=" + $res.left + " right=" + $res.right + " wheel
 if ($res.left -lt 1 -or $res.right -lt 1 -or $res.wheel -lt 120 -or $res.shiftStuck -or ($res.text -notmatch "B") -or ($res.text.Length -lt 4)) {
     throw "Input verification failed!"
 }
+
+# 4. Bidirectional clipboard UTF-8 round-trip check
+$clipSample = "こかげClipboard`nLine2 `"quote`""
+$clipHeaders = @{ "Authorization" = "Bearer $token" }
+$postBytes = [Text.Encoding]::UTF8.GetBytes($clipSample)
+$postResp = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/clipboard?paste=0" -Method Post -Headers $clipHeaders -ContentType "text/plain; charset=utf-8" -Body $postBytes
+if (-not $postResp.ok) { throw "Clipboard POST failed" }
+$getBytes = (Invoke-WebRequest -Uri "http://${HostIp}:${Port}/api/clipboard" -Headers $clipHeaders -UseBasicParsing).Content
+$gotClip = if ($getBytes -is [byte[]]) { [Text.Encoding]::UTF8.GetString($getBytes) } else { [string]$getBytes }
+if ($gotClip -ne $clipSample) {
+    throw "Clipboard round-trip mismatch! expected=[$clipSample] got=[$gotClip]"
+}
+Write-Host "CLIPBOARD_ROUNDTRIP_PASS"
 Write-Host "INPUT_TEST_PASS"

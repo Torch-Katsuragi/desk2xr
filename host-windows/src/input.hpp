@@ -7,7 +7,9 @@
 #include <dwmapi.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace kokage {
@@ -81,6 +83,86 @@ inline void inject_unicode_unit(uint16_t utf16Unit) {
     inps[1].ki.wScan = utf16Unit;
     inps[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
     SendInput(2, inps, sizeof(INPUT));
+}
+
+inline bool open_clipboard_retry() {
+    for (int i = 0; i < 5; ++i) {
+        if (OpenClipboard(nullptr)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+inline bool get_clipboard_utf8(std::string& outText) {
+    outText.clear();
+    if (!open_clipboard_retry()) return false;
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (hData) {
+        const wchar_t* ws = static_cast<const wchar_t*>(GlobalLock(hData));
+        if (ws) {
+            int wlen = static_cast<int>(std::wcslen(ws));
+            if (wlen > 0) {
+                int ulen = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
+                if (ulen > 0) {
+                    outText.resize(static_cast<size_t>(ulen));
+                    WideCharToMultiByte(CP_UTF8, 0, ws, wlen, outText.data(), ulen, nullptr, nullptr);
+                }
+            }
+            GlobalUnlock(hData);
+        }
+    }
+    CloseClipboard();
+    return true;
+}
+
+inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV) {
+    int wlen = utf8Text.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
+    if (!utf8Text.empty() && wlen <= 0) return false;
+
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(wlen + 1) * sizeof(wchar_t));
+    if (!hMem) return false;
+    wchar_t* dst = static_cast<wchar_t*>(GlobalLock(hMem));
+    if (!dst) {
+        GlobalFree(hMem);
+        return false;
+    }
+    if (wlen > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), dst, wlen);
+    }
+    dst[wlen] = L'\0';
+    GlobalUnlock(hMem);
+
+    if (!open_clipboard_retry()) {
+        GlobalFree(hMem);
+        return false;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        return false;
+    }
+    CloseClipboard();
+
+    if (sendCtrlV) {
+        Sleep(15);
+        INPUT inps[4]{};
+        inps[0].type = INPUT_KEYBOARD;
+        inps[0].ki.wVk = VK_LCONTROL;
+        inps[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC));
+
+        inps[1].type = INPUT_KEYBOARD;
+        inps[1].ki.wVk = 'V';
+        inps[1].ki.wScan = static_cast<WORD>(MapVirtualKeyW('V', MAPVK_VK_TO_VSC));
+
+        inps[2] = inps[1];
+        inps[2].ki.dwFlags = KEYEVENTF_KEYUP;
+
+        inps[3] = inps[0];
+        inps[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(4, inps, sizeof(INPUT));
+    }
+    return true;
 }
 
 inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX, float normY, const RECT& targetRect) {

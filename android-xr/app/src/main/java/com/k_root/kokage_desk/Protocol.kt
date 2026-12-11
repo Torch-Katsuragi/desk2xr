@@ -386,6 +386,43 @@ object KokageProtocol {
         return postDisplayJson(ip, port, token, "/api/display/resolution", body)
     }
 
+    fun fetchHostClipboard(ip: String, port: Int, token: String): String {
+        val url = URL("http://$ip:$port/api/clipboard")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 3000
+            readTimeout = 3000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            return conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun pushHostClipboard(ip: String, port: Int, token: String, text: String, paste: Boolean): Boolean {
+        val url = URL("http://$ip:$port/api/clipboard?paste=${if (paste) 1 else 0}")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 3000
+            readTimeout = 3000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            conn.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            return conn.responseCode in 200..299
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     fun buildKdiPacket(cmd: Short, btnOrDelta: Short, normX: Float, normY: Float): ByteArray {
         val bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
         bb.putInt(KDI1_MAGIC)
