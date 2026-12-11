@@ -83,6 +83,7 @@ object KokageProtocol {
     const val CMD_MOUSE_DOWN: Short = 3
     const val CMD_MOUSE_UP: Short = 4
     const val CMD_MOUSE_WHEEL: Short = 5
+    const val CMD_WINDOW_FOCUS: Short = 6
 
     fun discoverHosts(timeoutMs: Int = 1500): List<DiscoveredHost> {
         val found = LinkedHashMap<String, DiscoveredHost>()

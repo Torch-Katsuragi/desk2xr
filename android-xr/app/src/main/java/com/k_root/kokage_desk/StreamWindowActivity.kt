@@ -130,6 +130,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         releaseCodec()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        enqueueKdi(KokageProtocol.CMD_WINDOW_FOCUS, if (hasFocus) 1 else 0, 0f, 0f)
+    }
+
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
@@ -385,6 +390,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         consecutiveFailures = 0
                         needKeyframe = true
                         enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+                        enqueueKdi(KokageProtocol.CMD_WINDOW_FOCUS, if (hasWindowFocus()) 1 else 0, 0f, 0f)
 
                         val hdrBytes = ByteArray(24)
                         var statBytes = 0L

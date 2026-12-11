@@ -10,11 +10,12 @@
 
 namespace kokage {
 
-constexpr uint16_t KDI_CMD_REQUEST_IDR = 1;
-constexpr uint16_t KDI_CMD_MOUSE_MOVE  = 2;
-constexpr uint16_t KDI_CMD_MOUSE_DOWN  = 3;
-constexpr uint16_t KDI_CMD_MOUSE_UP    = 4;
-constexpr uint16_t KDI_CMD_MOUSE_WHEEL = 5;
+constexpr uint16_t KDI_CMD_REQUEST_IDR  = 1;
+constexpr uint16_t KDI_CMD_MOUSE_MOVE   = 2;
+constexpr uint16_t KDI_CMD_MOUSE_DOWN   = 3;
+constexpr uint16_t KDI_CMD_MOUSE_UP     = 4;
+constexpr uint16_t KDI_CMD_MOUSE_WHEEL  = 5;
+constexpr uint16_t KDI_CMD_WINDOW_FOCUS = 6;
 
 inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX, float normY, const RECT& targetRect) {
     float cx = std::clamp(normX, 0.0f, 1.0f);

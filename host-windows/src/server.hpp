@@ -669,6 +669,14 @@ private:
         };
 
         std::string streamKey = clientIp + "|" + type + "|" + id;
+        auto now_steady_ms = []() -> int64_t {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        };
+        std::atomic<bool> clientWindowFocused{ true };
+        std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
+
         struct StreamSessionGuard {
             std::mutex& mtx;
             std::vector<ActiveStream>& list;
@@ -700,7 +708,7 @@ private:
                     shutdown(existing.sock, SD_BOTH);
                 }
             }
-            m_activeStreams.push_back({ streamKey, &sessionAlive, s });
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused });
             sessionGuard.registered = true;
         }
 
@@ -714,14 +722,32 @@ private:
                 if (pkt.magic != KDI1_MAGIC) continue;
                 if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
                     forceIdrFlag.store(true);
-                } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE && pkt.cmd <= KDI_CMD_MOUSE_WHEEL) {
-                    RECT liveRect = getLiveRect();
-                    if (isWindow && IsWindow(targetHwnd)) {
-                        if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
-                            GetWindowRect(targetHwnd, &liveRect);
+                } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
+                    bool focusedNow = (pkt.button_or_delta != 0);
+                    clientWindowFocused.store(focusedNow);
+                    if (focusedNow) {
+                        lastStreamInputMs.store(now_steady_ms());
+                        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                        std::string prefix = clientIp + "|";
+                        for (auto& other : m_activeStreams) {
+                            if (other.isVideo && other.isFocused && other.alive != &sessionAlive &&
+                                other.key.rfind(prefix, 0) == 0) {
+                                other.isFocused->store(false);
+                            }
                         }
                     }
-                    inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
+                    lastStreamInputMs.store(now_steady_ms());
+                    clientWindowFocused.store(true);
+                    if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL) {
+                        RECT liveRect = getLiveRect();
+                        if (isWindow && IsWindow(targetHwnd)) {
+                            if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
+                                GetWindowRect(targetHwnd, &liveRect);
+                            }
+                        }
+                        inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                    }
                 }
             }
         });
@@ -736,8 +762,11 @@ private:
 
         auto tStart = std::chrono::steady_clock::now();
         auto lastEncode = tStart - std::chrono::seconds(1);
+        auto lastTierEval = tStart - std::chrono::seconds(1);
         const auto minInterval = std::chrono::microseconds(1000000 / fps - 1200);
-        const auto staticInterval = std::chrono::milliseconds(33);
+        auto curMinInterval = minInterval;
+        auto curStaticInterval = std::chrono::milliseconds(33);
+        bool curIsFg = true;
 
         auto perfWinStart = tStart;
         uint64_t perfLastSeq = 0;
@@ -840,10 +869,59 @@ private:
             }
             uint64_t curSeq = cap.latest_seq();
             auto now = std::chrono::steady_clock::now();
+            if ((now - lastTierEval) >= std::chrono::milliseconds(500)) {
+                lastTierEval = now;
+                size_t videoStreams = 0;
+                size_t fgStreams = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                    for (const auto& a : m_activeStreams) {
+                        if (a.isVideo && a.alive && a.alive->load()) {
+                            videoStreams++;
+                            if (a.isFocused && a.isFocused->load()) fgStreams++;
+                        }
+                    }
+                }
+                bool isFg = true;
+                if (videoStreams >= 2) {
+                    POINT pt{};
+                    RECT curLiveRect = getLiveRect();
+                    if (isWindow && IsWindow(targetHwnd)) {
+                        if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &curLiveRect, sizeof(curLiveRect)))) {
+                            GetWindowRect(targetHwnd, &curLiveRect);
+                        }
+                    }
+                    bool cursorHit = GetCursorPos(&pt) && PtInRect(&curLiveRect, pt) &&
+                        (!isWindow || GetForegroundWindow() == targetHwnd);
+                    int64_t inputAgeMs = now_steady_ms() - lastStreamInputMs.load();
+                    isFg = clientWindowFocused.load() || (inputAgeMs < 3000) || cursorHit || (fgStreams == 0);
+                }
+                if (isFg) {
+                    curMinInterval = minInterval;
+                    curStaticInterval = std::chrono::milliseconds(33);
+                } else {
+                    curMinInterval = std::chrono::milliseconds(33);
+                    curStaticInterval = std::chrono::milliseconds(50);
+                }
+                uint32_t pool = std::max<uint32_t>(bitrate, 90000000u);
+                uint32_t desiredBr = (videoStreams <= 1) ? bitrate
+                    : std::clamp<uint32_t>(
+                        static_cast<uint32_t>(static_cast<uint64_t>(pool) * (isFg ? 2ULL : 1ULL) /
+                            std::max<size_t>(2, fgStreams * 2 + (videoStreams - fgStreams))),
+                        8000000u, bitrate);
+                if (encoderReady && (isFg != curIsFg ||
+                    std::abs(static_cast<int64_t>(desiredBr) - static_cast<int64_t>(effectiveBitrate)) >
+                        static_cast<int64_t>(effectiveBitrate / 7))) {
+                    enc.reconfigure_bitrate_fps(desiredBr, isFg ? fps : 30u);
+                    effectiveBitrate = desiredBr;
+                }
+                curIsFg = isFg;
+            }
+
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq);
-            bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= minInterval);
-            bool needStaticFrame = (!seqAdvanced && (now - lastEncode) >= staticInterval);
+            bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= curMinInterval);
+            bool needStaticFrame = (!seqAdvanced && (now - lastEncode) >= curStaticInterval);
 
             if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
                 cap.wait_for_frame(lastSeq, 16);
@@ -925,9 +1003,11 @@ private:
                     double wgcFps = (seq >= perfLastSeq) ? ((seq - perfLastSeq) / sec) : 0.0;
                     double avgEncMs = perfFrames ? (perfEncUs / 1000.0 / perfFrames) : 0.0;
                     double avgSendMs = perfFrames ? (perfSendUs / 1000.0 / perfFrames) : 0.0;
-                    std::printf("[perf] %s:%s (%s) enc_fps=%.1f wgc_fps=%.1f avg_enc_ms=%.2f avg_send_ms=%.2f\n",
+                    std::printf("[perf] %s:%s (%s) tier=%s target_mbps=%.1f enc_fps=%.1f wgc_fps=%.1f avg_enc_ms=%.2f avg_send_ms=%.2f\n",
                                 type.c_str(), id.c_str(),
                                 enc.encoder_name().c_str(),
+                                curIsFg ? "FG" : "BG",
+                                effectiveBitrate / 1000000.0,
                                 encFps, wgcFps, avgEncMs, avgSendMs);
                     std::fflush(stdout);
                     perfWinStart = tSend1;
@@ -983,7 +1063,7 @@ private:
                     shutdown(existing.sock, SD_BOTH);
                 }
             }
-            m_activeStreams.push_back({ audioKey, &sessionAlive, s });
+            m_activeStreams.push_back({ audioKey, &sessionAlive, s, false, nullptr });
             audioGuard.registered = true;
         }
 
@@ -1003,6 +1083,8 @@ private:
         std::string key;
         std::atomic<bool>* alive;
         SOCKET sock;
+        bool isVideo = false;
+        std::atomic<bool>* isFocused = nullptr;
     };
     std::mutex m_sessionsMutex;
     std::vector<ActiveStream> m_activeStreams;
