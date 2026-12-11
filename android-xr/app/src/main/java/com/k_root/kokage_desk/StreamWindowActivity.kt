@@ -11,14 +11,21 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -44,6 +51,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var titleText: TextView
     private lateinit var statsText: TextView
     private lateinit var touchToggleBtn: Button
+    private lateinit var rightClickBtn: Button
+    private lateinit var imeCatcher: EditText
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stopFlag = AtomicBoolean(false)
@@ -74,7 +83,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastAppliedXrW = 0
     private var lastAppliedXrH = 0
 
-    private var touchInputEnabled = false
+    private var touchInputEnabled = true
+    private var rightClickArmed = false
+    private var activeTouchBtn: Short = 1
+    private var twoFingerRightArmed = false
+    private var isResettingIme = false
     private var streamUriStr = ""
     private var hostIp = ""
     private var hostPort = KokageProtocol.DEFAULT_TCP_PORT
@@ -159,14 +172,107 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val nx = (ev.x / w).coerceIn(0f, 1f)
                 val ny = (ev.y / h).coerceIn(0f, 1f)
                 when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, 1, nx, ny)
+                    MotionEvent.ACTION_DOWN -> {
+                        twoFingerRightArmed = false
+                        activeTouchBtn = when {
+                            rightClickArmed -> {
+                                rightClickArmed = false
+                                updateRightClickBtnUi()
+                                2
+                            }
+                            (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
+                            (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
+                            else -> 1
+                        }
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, activeTouchBtn, nx, ny)
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
+                            twoFingerRightArmed = true
+                        }
+                    }
                     MotionEvent.ACTION_MOVE -> enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 1, nx, ny)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_UP, activeTouchBtn, nx, ny)
+                        if (twoFingerRightArmed) {
+                            twoFingerRightArmed = false
+                            enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
+                            enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 2, nx, ny)
+                        }
+                        activeTouchBtn = 1
+                    }
                 }
                 true
             }
+            setOnGenericMotionListener { v, ev ->
+                if (!touchInputEnabled) return@setOnGenericMotionListener false
+                val w = v.width.coerceAtLeast(1).toFloat()
+                val h = v.height.coerceAtLeast(1).toFloat()
+                val nx = (ev.x / w).coerceIn(0f, 1f)
+                val ny = (ev.y / h).coerceIn(0f, 1f)
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                        true
+                    }
+                    MotionEvent.ACTION_SCROLL -> {
+                        val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                        val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                        if (vScroll != 0f) {
+                            val delta = (vScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
+                            enqueueKdi(KokageProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
+                        }
+                        if (hScroll != 0f) {
+                            val delta = (hScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
+                            enqueueKdi(KokageProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
         rootFrame.addView(surfaceView)
+
+        imeCatcher = EditText(this).apply {
+            layoutParams = FrameLayout.LayoutParams(1, 1)
+            alpha = 0f
+            setBackgroundColor(Color.TRANSPARENT)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
+            isFocusable = true
+            isFocusableInTouchMode = true
+            isResettingIme = true
+            setText(" ")
+            setSelection(1)
+            isResettingIme = false
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (isResettingIme || s == null) return
+                    val str = s.toString()
+                    if (str.isEmpty()) {
+                        sendVkEvent(0x08, true, false)
+                        sendVkEvent(0x08, false, false)
+                        resetImeSentinel(s)
+                    } else if (str != " ") {
+                        val committed = if (str.startsWith(" ")) str.substring(1) else str
+                        for (i in committed.indices) {
+                            val ch = committed[i]
+                            if (ch == '\n') {
+                                sendVkEvent(0x0D, true, false)
+                                sendVkEvent(0x0D, false, false)
+                            } else {
+                                enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                            }
+                        }
+                        resetImeSentinel(s)
+                    }
+                }
+            })
+        }
+        rootFrame.addView(imeCatcher)
 
         hudBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -193,12 +299,23 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(dp(8), 0, dp(8), 0)
         }
-        touchToggleBtn = makeHudBtn("閲覧のみ", "#334155") {
+        touchToggleBtn = makeHudBtn("操作 ON", "#0284C7") {
             touchInputEnabled = !touchInputEnabled
-            touchToggleBtn.text = if (touchInputEnabled) "タッチ操作 ON" else "閲覧のみ"
+            touchToggleBtn.text = if (touchInputEnabled) "操作 ON" else "閲覧のみ"
             touchToggleBtn.setBackgroundColor(
                 Color.parseColor(if (touchInputEnabled) "#0284C7" else "#334155")
             )
+            scheduleHudHide()
+        }
+        rightClickBtn = makeHudBtn("右クリック", "#334155") {
+            rightClickArmed = !rightClickArmed
+            updateRightClickBtnUi()
+            scheduleHudHide()
+        }
+        val kbBtn = makeHudBtn("KB", "#334155") {
+            imeCatcher.requestFocus()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
             scheduleHudHide()
         }
         val nativeSizeBtn = makeHudBtn("等倍1:1", "#334155") {
@@ -220,6 +337,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hudBar.addView(titleText)
         hudBar.addView(statsText)
         hudBar.addView(touchToggleBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(rightClickBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(kbBtn)
         hudBar.addView(spacer(6))
         hudBar.addView(nativeSizeBtn)
         hudBar.addView(spacer(6))
@@ -316,6 +437,102 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surfaceReady = false
         currentSurface = null
         releaseCodec()
+    }
+
+    private fun updateRightClickBtnUi() {
+        if (!::rightClickBtn.isInitialized) return
+        rightClickBtn.setBackgroundColor(
+            Color.parseColor(if (rightClickArmed) "#D97706" else "#334155")
+        )
+    }
+
+    private fun resetImeSentinel(s: Editable) {
+        isResettingIme = true
+        s.replace(0, s.length, " ")
+        imeCatcher.setSelection(1)
+        isResettingIme = false
+    }
+
+    private fun sendVkEvent(vk: Int, isDown: Boolean, isExtended: Boolean) {
+        val packed = (vk and 0xFF) or (if (isDown) 0x0100 else 0) or (if (isExtended) 0x0200 else 0)
+        enqueueKdi(KokageProtocol.CMD_KEY_EVENT, packed.toShort(), 0f, 0f)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val isDown = event.action == KeyEvent.ACTION_DOWN
+            val isUp = event.action == KeyEvent.ACTION_UP
+            if (isDown || isUp) {
+                val mapped = mapAndroidKeyToVk(event.keyCode)
+                if (mapped != null) {
+                    sendVkEvent(mapped.first, isDown, mapped.second)
+                    return true
+                }
+                if (isDown && event.unicodeChar > 0) {
+                    val ch = event.unicodeChar
+                    if (ch <= 0xFFFF) {
+                        enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, ch.toShort(), 0f, 0f)
+                    } else {
+                        val chars = Character.toChars(ch)
+                        for (c in chars) {
+                            enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, c.code.toShort(), 0f, 0f)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun mapAndroidKeyToVk(keyCode: Int): Pair<Int, Boolean>? {
+        if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
+            return (0x41 + (keyCode - KeyEvent.KEYCODE_A)) to false
+        }
+        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+            return (0x30 + (keyCode - KeyEvent.KEYCODE_0)) to false
+        }
+        if (keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) {
+            return (0x70 + (keyCode - KeyEvent.KEYCODE_F1)) to false
+        }
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DEL -> 0x08 to false
+            KeyEvent.KEYCODE_TAB -> 0x09 to false
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D to (keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+            KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0 to false
+            KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1 to false
+            KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2 to false
+            KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3 to true
+            KeyEvent.KEYCODE_ALT_LEFT -> 0xA4 to false
+            KeyEvent.KEYCODE_ALT_RIGHT -> 0xA5 to true
+            KeyEvent.KEYCODE_META_LEFT -> 0x5B to true
+            KeyEvent.KEYCODE_META_RIGHT -> 0x5C to true
+            KeyEvent.KEYCODE_CAPS_LOCK -> 0x14 to false
+            KeyEvent.KEYCODE_ESCAPE -> 0x1B to false
+            KeyEvent.KEYCODE_SPACE -> 0x20 to false
+            KeyEvent.KEYCODE_PAGE_UP -> 0x21 to true
+            KeyEvent.KEYCODE_PAGE_DOWN -> 0x22 to true
+            KeyEvent.KEYCODE_MOVE_END -> 0x23 to true
+            KeyEvent.KEYCODE_MOVE_HOME -> 0x24 to true
+            KeyEvent.KEYCODE_DPAD_LEFT -> 0x25 to true
+            KeyEvent.KEYCODE_DPAD_UP -> 0x26 to true
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27 to true
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0x28 to true
+            KeyEvent.KEYCODE_INSERT -> 0x2D to true
+            KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E to true
+            KeyEvent.KEYCODE_SEMICOLON -> 0xBA to false
+            KeyEvent.KEYCODE_EQUALS -> 0xBB to false
+            KeyEvent.KEYCODE_COMMA -> 0xBC to false
+            KeyEvent.KEYCODE_MINUS -> 0xBD to false
+            KeyEvent.KEYCODE_PERIOD -> 0xBE to false
+            KeyEvent.KEYCODE_SLASH -> 0xBF to false
+            KeyEvent.KEYCODE_GRAVE -> 0xC0 to false
+            KeyEvent.KEYCODE_LEFT_BRACKET -> 0xDB to false
+            KeyEvent.KEYCODE_BACKSLASH -> 0xDC to false
+            KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD to false
+            KeyEvent.KEYCODE_APOSTROPHE -> 0xDE to false
+            else -> null
+        }
     }
 
     private fun enqueueKdi(cmd: Short, btn: Short, nx: Float, ny: Float) {

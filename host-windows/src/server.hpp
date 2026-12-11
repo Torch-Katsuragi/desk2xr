@@ -676,12 +676,14 @@ private:
         };
         std::atomic<bool> clientWindowFocused{ true };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
+        HeldKeysTracker heldKeys;
 
         struct StreamSessionGuard {
             std::mutex& mtx;
             std::vector<ActiveStream>& list;
             std::atomic<bool>& alive;
             SOCKET sock;
+            HeldKeysTracker& keys;
             std::thread readerThread;
             bool registered = false;
             ~StreamSessionGuard() {
@@ -698,8 +700,9 @@ private:
                 if (readerThread.joinable()) {
                     readerThread.join();
                 }
+                keys.release_all();
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s, heldKeys };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -739,14 +742,26 @@ private:
                 } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
                     lastStreamInputMs.store(now_steady_ms());
                     clientWindowFocused.store(true);
-                    if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL) {
+                    if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
                         RECT liveRect = getLiveRect();
                         if (isWindow && IsWindow(targetHwnd)) {
+                            if (pkt.cmd == KDI_CMD_MOUSE_DOWN) {
+                                if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                                if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
+                            }
                             if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
                                 GetWindowRect(targetHwnd, &liveRect);
                             }
                         }
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                    } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
+                        uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
+                        uint16_t vk = raw & 0xFFu;
+                        bool isDown = (raw & 0x0100u) != 0;
+                        bool isExt = (raw & 0x0200u) != 0;
+                        inject_key_event(vk, isDown, isExt, heldKeys);
+                    } else if (pkt.cmd == KDI_CMD_UNICODE_CHAR) {
+                        inject_unicode_unit(static_cast<uint16_t>(pkt.button_or_delta));
                     }
                 }
             }
