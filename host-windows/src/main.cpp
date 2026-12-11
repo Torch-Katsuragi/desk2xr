@@ -9,7 +9,7 @@
 
 #include "sources.hpp"
 #include "capture.hpp"
-#include "encoder_mf.hpp"
+#include "encoder_nvenc.hpp"
 #include "server.hpp"
 #include "thumbnail.hpp"
 
@@ -74,7 +74,7 @@ int run_self_test() {
             return false;
         }
 
-        VideoEncoderMF enc;
+        VideoEncoder enc;
         if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, 60, 80000000,
                       d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, true)) {
             std::fprintf(stderr, "FAIL [%s]: VideoEncoderMF init failed (%ux%u)\n", label, w, h);

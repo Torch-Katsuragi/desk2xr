@@ -10,7 +10,7 @@
 #include "sources.hpp"
 #include "display_ctrl.hpp"
 #include "capture.hpp"
-#include "encoder_mf.hpp"
+#include "encoder_nvenc.hpp"
 #include "input.hpp"
 #include "audio.hpp"
 #include "thumbnail.hpp"
@@ -631,7 +631,7 @@ private:
         }
 
         uint32_t effectiveBitrate = (enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
-        VideoEncoderMF enc;
+        VideoEncoder enc;
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
         uint64_t initSeq = 0;

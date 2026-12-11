@@ -134,6 +134,21 @@ public:
         m_codecApi->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
     }
 
+    bool reconfigure_bitrate_fps(uint32_t newBitrate, uint32_t newFps) {
+        m_bitrate = std::max<uint32_t>(1000000u, newBitrate);
+        m_fps = std::max<uint32_t>(1u, newFps);
+        if (!m_codecApi) return false;
+        VARIANT v{};
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = static_cast<ULONG>(std::max<uint64_t>(1000000ULL, static_cast<uint64_t>(m_bitrate) * 3ULL / 4ULL));
+        m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = m_bitrate;
+        return SUCCEEDED(m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v));
+    }
+
     bool encode_bgra(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH,
                      uint64_t ptsUs, EncodedFrame& outFrame) {
         if (!m_mft || !bgraTex) return false;
