@@ -1,0 +1,593 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "sources.hpp"
+#include "capture.hpp"
+#include "encoder_mf.hpp"
+#include "input.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include <algorithm>
+
+namespace kokage {
+
+#pragma pack(push, 1)
+struct KdvHeader {
+    uint32_t magic;       // 0x4B445631 ("KDV1")
+    uint16_t flags;       // bit0: keyframe, bit1: resolution changed
+    uint16_t width;
+    uint16_t height;
+    uint16_t reserved;
+    uint64_t pts_us;
+    uint32_t payload_len;
+};
+static_assert(sizeof(KdvHeader) == 24, "KdvHeader must be 24 bytes");
+
+struct KdiPacket {
+    uint32_t magic;       // 0x4B444931 ("KDI1")
+    uint16_t cmd;
+    int16_t button_or_delta;
+    float norm_x;
+    float norm_y;
+};
+static_assert(sizeof(KdiPacket) == 16, "KdiPacket must be 16 bytes");
+#pragma pack(pop)
+
+constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
+constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
+
+struct HostConfig {
+    std::string server_name;
+    std::string pairing_pin;
+    std::vector<std::string> paired_tokens;
+    std::string config_path;
+};
+
+inline std::string random_hex(size_t bytes) {
+    static std::random_device rd;
+    static std::mt19937_64 gen(rd());
+    std::ostringstream oss;
+    for (size_t i = 0; i < bytes; ++i) {
+        uint8_t b = static_cast<uint8_t>(gen() & 0xFF);
+        oss << std::hex << std::setw(2) << std::setfill('0') << (int)b;
+    }
+    return oss.str();
+}
+
+inline std::string random_pin_6() {
+    static std::random_device rd;
+    static std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> dist(100000, 999999);
+    return std::to_string(dist(gen));
+}
+
+inline std::string get_computer_name_utf8() {
+    wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD sz = MAX_COMPUTERNAME_LENGTH + 1;
+    if (GetComputerNameW(buf, &sz)) {
+        return wide_to_utf8(std::wstring(buf, sz));
+    }
+    return "KokageDeskHost";
+}
+
+inline std::string extract_json_string(const std::string& json, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return {};
+    pos = json.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    size_t end = json.find('"', pos + 1);
+    if (end == std::string::npos) return {};
+    return json.substr(pos + 1, end - pos - 1);
+}
+
+inline void save_host_config(const HostConfig& cfg) {
+    std::ofstream ofs(cfg.config_path, std::ios::trunc | std::ios::binary);
+    if (!ofs) return;
+    ofs << "{\n"
+        << "  \"server_name\": \"" << json_escape(cfg.server_name) << "\",\n"
+        << "  \"pairing_pin\": \"" << json_escape(cfg.pairing_pin) << "\",\n"
+        << "  \"paired_tokens\": [";
+    for (size_t i = 0; i < cfg.paired_tokens.size(); ++i) {
+        if (i > 0) ofs << ", ";
+        ofs << "\"" << json_escape(cfg.paired_tokens[i]) << "\"";
+    }
+    ofs << "]\n}\n";
+}
+
+inline HostConfig load_or_init_config(const std::string& path, const std::string& pinOverride) {
+    HostConfig cfg;
+    cfg.config_path = path;
+    cfg.server_name = get_computer_name_utf8();
+    cfg.pairing_pin = pinOverride.empty() ? random_pin_6() : pinOverride;
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (ifs) {
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        std::string content = ss.str();
+        std::string name = extract_json_string(content, "server_name");
+        if (!name.empty()) cfg.server_name = name;
+        if (pinOverride.empty()) {
+            std::string pin = extract_json_string(content, "pairing_pin");
+            if (pin.size() == 6) cfg.pairing_pin = pin;
+        }
+        size_t arrPos = content.find("\"paired_tokens\"");
+        if (arrPos != std::string::npos) {
+            size_t lb = content.find('[', arrPos);
+            size_t rb = content.find(']', lb == std::string::npos ? arrPos : lb);
+            if (lb != std::string::npos && rb != std::string::npos) {
+                std::string arr = content.substr(lb + 1, rb - lb - 1);
+                size_t p = 0;
+                while (true) {
+                    size_t q1 = arr.find('"', p);
+                    if (q1 == std::string::npos) break;
+                    size_t q2 = arr.find('"', q1 + 1);
+                    if (q2 == std::string::npos) break;
+                    std::string tok = arr.substr(q1 + 1, q2 - q1 - 1);
+                    if (!tok.empty()) cfg.paired_tokens.push_back(tok);
+                    p = q2 + 1;
+                }
+            }
+        }
+    }
+    save_host_config(cfg);
+    return cfg;
+}
+
+inline bool send_all(SOCKET s, const void* data, size_t len) {
+    const char* p = static_cast<const char*>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, p + sent, static_cast<int>(len - sent), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline bool recv_exact(SOCKET s, void* dst, size_t len) {
+    char* p = static_cast<char*>(dst);
+    size_t got = 0;
+    while (got < len) {
+        int n = recv(s, p + got, static_cast<int>(len - got), 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline std::string get_query_param(const std::string& target, const std::string& key) {
+    size_t q = target.find('?');
+    if (q == std::string::npos) return {};
+    std::string qs = target.substr(q + 1);
+    std::istringstream iss(qs);
+    std::string kv;
+    while (std::getline(iss, kv, '&')) {
+        size_t eq = kv.find('=');
+        if (eq != std::string::npos) {
+            if (kv.substr(0, eq) == key) {
+                return kv.substr(eq + 1);
+            }
+        }
+    }
+    return {};
+}
+
+class KokageHostServer {
+public:
+    KokageHostServer(HostConfig cfg, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
+        : m_cfg(std::move(cfg)), m_tcpPort(tcpPort), m_udpPort(udpPort) {}
+
+    ~KokageHostServer() { stop(); }
+
+    void stop() {
+        m_stop.store(true);
+        if (m_listenSock != INVALID_SOCKET) {
+            closesocket(m_listenSock);
+            m_listenSock = INVALID_SOCKET;
+        }
+        if (m_udpSock != INVALID_SOCKET) {
+            closesocket(m_udpSock);
+            m_udpSock = INVALID_SOCKET;
+        }
+        if (m_udpThread.joinable()) m_udpThread.join();
+    }
+
+    bool run() {
+        m_udpThread = std::thread(&KokageHostServer::udp_discovery_loop, this);
+
+        m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (m_listenSock == INVALID_SOCKET) return false;
+
+        int yes = 1;
+        setsockopt(m_listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(m_tcpPort);
+
+        if (bind(m_listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            std::fprintf(stderr, "[server] TCP bind port %u failed (err=%d)\n", m_tcpPort, WSAGetLastError());
+            return false;
+        }
+        if (listen(m_listenSock, SOMAXCONN) == SOCKET_ERROR) return false;
+
+        std::printf("[kokage-desk-host] Listening TCP %u / UDP %u | Name=%s | PIN=%s\n",
+                    m_tcpPort, m_udpPort, m_cfg.server_name.c_str(), m_cfg.pairing_pin.c_str());
+        std::fflush(stdout);
+
+        while (!m_stop.load()) {
+            sockaddr_in clientAddr{};
+            int addrLen = sizeof(clientAddr);
+            SOCKET clientSock = accept(m_listenSock, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
+            if (clientSock == INVALID_SOCKET) {
+                if (m_stop.load()) break;
+                continue;
+            }
+            std::thread(&KokageHostServer::handle_client, this, clientSock).detach();
+        }
+        return true;
+    }
+
+private:
+    void udp_discovery_loop() {
+        m_udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (m_udpSock == INVALID_SOCKET) return;
+
+        int yes = 1;
+        setsockopt(m_udpSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        setsockopt(m_udpSock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(m_udpPort);
+
+        if (bind(m_udpSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            std::fprintf(stderr, "[udp] bind port %u failed\n", m_udpPort);
+            return;
+        }
+
+        char buf[512];
+        while (!m_stop.load()) {
+            sockaddr_in from{};
+            int fromLen = sizeof(from);
+            int n = recvfrom(m_udpSock, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+            if (n <= 0) {
+                if (m_stop.load()) break;
+                continue;
+            }
+            buf[n] = '\0';
+            if (std::string(buf).find("KOKAGE_DESK_DISCOVER") != std::string::npos) {
+                std::ostringstream oss;
+                oss << "{\"name\":\"" << json_escape(m_cfg.server_name) << "\",\"port\":" << m_tcpPort << ",\"version\":\"0.1.0\"}";
+                std::string reply = oss.str();
+                sendto(m_udpSock, reply.data(), static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+            }
+        }
+    }
+
+    bool is_authorized(const std::string& headers, const std::string& target) {
+        std::string tok = get_query_param(target, "token");
+        if (tok.empty()) {
+            size_t pos = headers.find("Authorization:");
+            if (pos == std::string::npos) pos = headers.find("authorization:");
+            if (pos != std::string::npos) {
+                size_t b = headers.find("Bearer ", pos);
+                if (b != std::string::npos) {
+                    size_t e = headers.find_first_of("\r\n", b + 7);
+                    tok = headers.substr(b + 7, e - (b + 7));
+                }
+            }
+        }
+        if (tok.empty()) return false;
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return std::find(m_cfg.paired_tokens.begin(), m_cfg.paired_tokens.end(), tok) != m_cfg.paired_tokens.end();
+    }
+
+    void send_http_json(SOCKET s, int code, const std::string& status, const std::string& json) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << code << " " << status << "\r\n"
+            << "Content-Type: application/json; charset=utf-8\r\n"
+            << "Content-Length: " << json.size() << "\r\n"
+            << "Connection: close\r\n\r\n"
+            << json;
+        std::string resp = oss.str();
+        send_all(s, resp.data(), resp.size());
+    }
+
+    void handle_client(SOCKET s) {
+        int nodelay = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+        std::string req;
+        char chBuf[2048];
+        size_t headerEnd = std::string::npos;
+        while (req.size() < 32768) {
+            int n = recv(s, chBuf, sizeof(chBuf), 0);
+            if (n <= 0) {
+                closesocket(s);
+                return;
+            }
+            req.append(chBuf, n);
+            headerEnd = req.find("\r\n\r\n");
+            if (headerEnd != std::string::npos) break;
+        }
+        if (headerEnd == std::string::npos) {
+            closesocket(s);
+            return;
+        }
+
+        std::string headerBlock = req.substr(0, headerEnd);
+        std::string body = req.substr(headerEnd + 4);
+
+        size_t firstLineEnd = headerBlock.find("\r\n");
+        std::string firstLine = (firstLineEnd == std::string::npos) ? headerBlock : headerBlock.substr(0, firstLineEnd);
+        std::istringstream lineIss(firstLine);
+        std::string method, target;
+        lineIss >> method >> target;
+
+        size_t clPos = headerBlock.find("Content-Length:");
+        if (clPos == std::string::npos) clPos = headerBlock.find("content-length:");
+        if (clPos != std::string::npos) {
+            size_t eol = headerBlock.find("\r\n", clPos);
+            int contentLen = std::atoi(headerBlock.substr(clPos + 15, eol - (clPos + 15)).c_str());
+            while (static_cast<int>(body.size()) < contentLen && body.size() < 65536) {
+                int n = recv(s, chBuf, sizeof(chBuf), 0);
+                if (n <= 0) break;
+                body.append(chBuf, n);
+            }
+        }
+
+        std::string path = target;
+        size_t qPos = path.find('?');
+        if (qPos != std::string::npos) path = path.substr(0, qPos);
+
+        if (method == "GET" && path == "/api/info") {
+            std::ostringstream oss;
+            oss << "{\"name\":\"" << json_escape(m_cfg.server_name) << "\","
+                << "\"version\":\"0.1.0\","
+                << "\"port\":" << m_tcpPort << ","
+                << "\"requires_pair\":true}";
+            send_http_json(s, 200, "OK", oss.str());
+            closesocket(s);
+            return;
+        }
+
+        if (method == "POST" && path == "/api/pair") {
+            std::string pin = extract_json_string(body, "pin");
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            if (pin != m_cfg.pairing_pin) {
+                send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
+                closesocket(s);
+                return;
+            }
+            std::string token = random_hex(24);
+            m_cfg.paired_tokens.push_back(token);
+            save_host_config(m_cfg);
+            send_http_json(s, 200, "OK", "{\"ok\":true,\"token\":\"" + token + "\"}");
+            closesocket(s);
+            return;
+        }
+
+        if (!is_authorized(headerBlock, target)) {
+            send_http_json(s, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
+            closesocket(s);
+            return;
+        }
+
+        if (method == "GET" && path == "/api/sources") {
+            auto mons = enumerate_monitors();
+            auto wins = enumerate_windows();
+            send_http_json(s, 200, "OK", sources_to_json(mons, wins));
+            closesocket(s);
+            return;
+        }
+
+        if (method == "GET" && path == "/stream") {
+            handle_stream_session(s, target);
+            closesocket(s);
+            return;
+        }
+
+        send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        closesocket(s);
+    }
+
+    void handle_stream_session(SOCKET s, const std::string& target) {
+        std::string type = get_query_param(target, "type");
+        std::string id = get_query_param(target, "id");
+        int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
+        int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
+        uint32_t fps = (fpsReq == 72) ? 72u : 60u;
+        uint32_t bitrate = (brReq >= 2000000 && brReq <= 120000000) ? static_cast<uint32_t>(brReq) : 40000000u;
+
+        bool isWindow = (type == "window");
+        HMONITOR targetHmon = nullptr;
+        HWND targetHwnd = nullptr;
+        RECT targetRect{};
+
+        if (!isWindow) {
+            auto mons = enumerate_monitors();
+            for (const auto& m : mons) {
+                if (m.id == id) {
+                    targetHmon = m.hmon;
+                    targetRect = m.rect;
+                    break;
+                }
+            }
+            if (!targetHmon) {
+                send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"monitor_not_found\"}");
+                return;
+            }
+        } else {
+            auto wins = enumerate_windows();
+            for (const auto& w : wins) {
+                if (w.id == id) {
+                    targetHwnd = w.hwnd;
+                    targetRect = w.rect;
+                    break;
+                }
+            }
+            if (!targetHwnd) {
+                send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"window_not_found\"}");
+                return;
+            }
+        }
+
+        D3DContext d3d;
+        if (!create_d3d_context(d3d)) {
+            send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"d3d_init_failed\"}");
+            return;
+        }
+
+        WgcCapture cap;
+        bool started = isWindow ? cap.start_window(d3d, targetHwnd) : cap.start_monitor(d3d, targetHmon);
+        if (!started || !cap.wait_first_frame(3000)) {
+            send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"capture_start_failed\"}");
+            return;
+        }
+
+        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-kokage-h264\r\nCache-Control: no-cache\r\n\r\n";
+        if (!send_all(s, okHdr, std::strlen(okHdr))) return;
+
+        std::atomic<bool> sessionAlive{ true };
+        std::atomic<bool> forceIdrFlag{ false };
+
+        std::thread inputReader([&]() {
+            KdiPacket pkt{};
+            while (sessionAlive.load()) {
+                if (!recv_exact(s, &pkt, sizeof(pkt))) {
+                    sessionAlive.store(false);
+                    break;
+                }
+                if (pkt.magic != KDI1_MAGIC) continue;
+                if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
+                    forceIdrFlag.store(true);
+                } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE && pkt.cmd <= KDI_CMD_MOUSE_WHEEL) {
+                    RECT liveRect = targetRect;
+                    if (isWindow && IsWindow(targetHwnd)) {
+                        if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
+                            GetWindowRect(targetHwnd, &liveRect);
+                        }
+                    }
+                    inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                }
+            }
+        });
+
+        VideoEncoderMF enc;
+        winrt::com_ptr<ID3D11Texture2D> frameCopy;
+        uint32_t curW = 0, curH = 0;
+        uint64_t lastSeq = 0;
+        bool encoderReady = false;
+        uint64_t framesSent = 0;
+
+        auto tStart = std::chrono::steady_clock::now();
+        auto lastEncode = tStart - std::chrono::seconds(1);
+        const auto minInterval = std::chrono::microseconds(1000000 / fps);
+        const auto staticInterval = std::chrono::milliseconds(200); // 5Hz keep-alive for static screens
+
+        while (sessionAlive.load() && !m_stop.load() && !cap.is_closed()) {
+            uint64_t curSeq = cap.latest_seq();
+            auto now = std::chrono::steady_clock::now();
+            bool needInitialBurst = (framesSent < 4);
+            bool hasNewFrame = (curSeq != lastSeq) && ((now - lastEncode) >= minInterval);
+            bool needStaticRepeat = ((now - lastEncode) >= staticInterval);
+
+            if (!needInitialBurst && !hasNewFrame && !needStaticRepeat) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+
+            uint32_t w = 0, h = 0;
+            uint64_t seq = 0;
+            if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, w, h, seq)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+
+            bool resChanged = false;
+            if (!encoderReady || w != curW || h != curH) {
+                if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, bitrate)) {
+                    break;
+                }
+                resChanged = encoderReady;
+                encoderReady = true;
+                curW = w;
+                curH = h;
+                enc.force_keyframe();
+            }
+
+            if (forceIdrFlag.exchange(false)) {
+                enc.force_keyframe();
+            }
+
+            uint64_t ptsUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - tStart).count()
+            );
+
+            EncodedFrame ef;
+            if (enc.encode_bgra(frameCopy.get(), w, h, ptsUs, ef)) {
+                KdvHeader hdr{};
+                hdr.magic = KDV1_MAGIC;
+                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0));
+                hdr.width = ef.width;
+                hdr.height = ef.height;
+                hdr.reserved = 0;
+                hdr.pts_us = ef.pts_us;
+                hdr.payload_len = static_cast<uint32_t>(ef.data.size());
+
+                if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
+                    sessionAlive.store(false);
+                    break;
+                }
+                framesSent++;
+                lastSeq = seq;
+                lastEncode = now;
+                if (needInitialBurst) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+
+        sessionAlive.store(false);
+        shutdown(s, SD_BOTH);
+        if (inputReader.joinable()) inputReader.join();
+        cap.stop();
+        enc.shutdown();
+    }
+
+    HostConfig m_cfg;
+    std::mutex m_cfgMutex;
+    uint16_t m_tcpPort;
+    uint16_t m_udpPort;
+    SOCKET m_listenSock = INVALID_SOCKET;
+    SOCKET m_udpSock = INVALID_SOCKET;
+    std::thread m_udpThread;
+    std::atomic<bool> m_stop{ false };
+};
+
+} // namespace kokage

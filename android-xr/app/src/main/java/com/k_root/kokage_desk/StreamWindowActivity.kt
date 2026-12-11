@@ -1,0 +1,428 @@
+package com.k_root.kokage_desk
+
+import android.annotation.SuppressLint
+import android.graphics.Color
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import java.io.BufferedInputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+
+class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
+
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var hudBar: LinearLayout
+    private lateinit var hudToggleBtn: Button
+    private lateinit var titleText: TextView
+    private lateinit var statsText: TextView
+    private lateinit var touchToggleBtn: Button
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stopFlag = AtomicBoolean(false)
+    private var surfaceReady = false
+    private var currentSurface: Surface? = null
+
+    private var streamSocket: Socket? = null
+    private val sendQueue = LinkedBlockingQueue<ByteArray>()
+    private var netThread: Thread? = null
+    private var sendThread: Thread? = null
+
+    private var codec: MediaCodec? = null
+    private var codecWidth = 0
+    private var codecHeight = 0
+
+    private var touchInputEnabled = false
+    private var hostIp = ""
+    private var hostPort = KokageProtocol.DEFAULT_TCP_PORT
+    private var token = ""
+    private var srcType = "monitor"
+    private var srcId = "0"
+    private var srcLabel = "Kokage Desk"
+    private var reqFps = 60
+    private var reqBitrate = 40_000_000
+
+    private val hideHudRunnable = Runnable {
+        hudBar.visibility = View.GONE
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        hostIp = intent.getStringExtra("ip") ?: ""
+        hostPort = intent.getIntExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
+        token = intent.getStringExtra("token") ?: ""
+        srcType = intent.getStringExtra("type") ?: "monitor"
+        srcId = intent.getStringExtra("id") ?: "0"
+        srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
+        reqFps = intent.getIntExtra("fps", 60)
+        reqBitrate = intent.getIntExtra("bitrate", 40_000_000)
+        title = srcLabel
+
+        buildUi()
+        scheduleHudHide()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopFlag.set(true)
+        mainHandler.removeCallbacks(hideHudRunnable)
+        try { streamSocket?.close() } catch (_: Exception) {}
+        releaseCodec()
+    }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildUi() {
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+
+        surfaceView = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            holder.addCallback(this@StreamWindowActivity)
+            setOnTouchListener { v, ev ->
+                if (!touchInputEnabled) return@setOnTouchListener false
+                val w = v.width.coerceAtLeast(1).toFloat()
+                val h = v.height.coerceAtLeast(1).toFloat()
+                val nx = (ev.x / w).coerceIn(0f, 1f)
+                val ny = (ev.y / h).coerceIn(0f, 1f)
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, 1, nx, ny)
+                    MotionEvent.ACTION_MOVE -> enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 1, nx, ny)
+                }
+                true
+            }
+        }
+        rootFrame.addView(surfaceView)
+
+        hudBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#CC0F172A"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+
+        titleText = TextView(this).apply {
+            text = srcLabel
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statsText = TextView(this).apply {
+            text = "接続中..."
+            textSize = 12f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        touchToggleBtn = makeHudBtn("閲覧のみ", "#334155") {
+            touchInputEnabled = !touchInputEnabled
+            touchToggleBtn.text = if (touchInputEnabled) "タッチ操作 ON" else "閲覧のみ"
+            touchToggleBtn.setBackgroundColor(
+                Color.parseColor(if (touchInputEnabled) "#0284C7" else "#334155")
+            )
+            scheduleHudHide()
+        }
+        val resyncBtn = makeHudBtn("再同期", "#334155") {
+            enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+            scheduleHudHide()
+        }
+        val closeBtn = makeHudBtn("閉じる", "#991B1B") {
+            finish()
+        }
+
+        hudBar.addView(titleText)
+        hudBar.addView(statsText)
+        hudBar.addView(touchToggleBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(resyncBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(closeBtn)
+        rootFrame.addView(hudBar)
+
+        hudToggleBtn = makeHudBtn("HUD", "#881E293B") {
+            if (hudBar.visibility == View.VISIBLE) {
+                hudBar.visibility = View.GONE
+            } else {
+                hudBar.visibility = View.VISIBLE
+                scheduleHudHide()
+            }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(48)
+                rightMargin = dp(8)
+            }
+        }
+        rootFrame.addView(hudToggleBtn)
+
+        rootFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateSurfaceAspectRatio()
+        }
+
+        setContentView(rootFrame)
+    }
+
+    private fun makeHudBtn(label: String, bgHex: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 11f
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        setBackgroundColor(Color.parseColor(bgHex))
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        minimumHeight = dp(32)
+        minHeight = dp(32)
+        setOnClickListener { onClick() }
+    }
+
+    private fun spacer(wDp: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(wDp), 1)
+    }
+
+    private fun scheduleHudHide() {
+        mainHandler.removeCallbacks(hideHudRunnable)
+        mainHandler.postDelayed(hideHudRunnable, 3500)
+    }
+
+    private fun updateSurfaceAspectRatio() {
+        val pw = rootFrame.width
+        val ph = rootFrame.height
+        if (pw <= 0 || ph <= 0 || codecWidth <= 0 || codecHeight <= 0) return
+
+        val videoRatio = codecWidth.toFloat() / codecHeight.toFloat()
+        val parentRatio = pw.toFloat() / ph.toFloat()
+        val targetW: Int
+        val targetH: Int
+        if (videoRatio > parentRatio) {
+            targetW = pw
+            targetH = (pw / videoRatio).toInt().coerceAtLeast(1)
+        } else {
+            targetH = ph
+            targetW = (ph * videoRatio).toInt().coerceAtLeast(1)
+        }
+        val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            surfaceView.layoutParams = lp
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        currentSurface = holder.surface
+        surfaceReady = true
+        if (netThread == null && !stopFlag.get()) {
+            startStreamLoop()
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        currentSurface = holder.surface
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceReady = false
+        currentSurface = null
+        releaseCodec()
+    }
+
+    private fun enqueueKdi(cmd: Short, btn: Short, nx: Float, ny: Float) {
+        sendQueue.offer(KokageProtocol.buildKdiPacket(cmd, btn, nx, ny))
+    }
+
+    private fun startStreamLoop() {
+        netThread = Thread {
+            try {
+                val sock = Socket()
+                sock.connect(InetSocketAddress(hostIp, hostPort), 5000)
+                sock.tcpNoDelay = true
+                streamSocket = sock
+
+                val encId = URLEncoder.encode(srcId, "UTF-8")
+                val encTok = URLEncoder.encode(token, "UTF-8")
+                val req = (
+                    "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$reqBitrate&token=$encTok HTTP/1.1\r\n" +
+                        "Host: $hostIp:$hostPort\r\n\r\n"
+                    ).toByteArray(Charsets.US_ASCII)
+                val out: OutputStream = sock.getOutputStream()
+                out.write(req)
+                out.flush()
+
+                sendThread = Thread {
+                    try {
+                        while (!stopFlag.get() && !sock.isClosed) {
+                            val pkt = sendQueue.take()
+                            out.write(pkt)
+                            out.flush()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }.apply { isDaemon = true; start() }
+
+                val input = BufferedInputStream(sock.getInputStream(), 65536)
+                val httpBuf = ByteArray(4096)
+                var httpLen = 0
+                var headerDone = false
+                while (!headerDone && httpLen < httpBuf.size) {
+                    val b = input.read()
+                    if (b < 0) break
+                    httpBuf[httpLen++] = b.toByte()
+                    if (httpLen >= 4 &&
+                        httpBuf[httpLen - 4] == '\r'.code.toByte() &&
+                        httpBuf[httpLen - 3] == '\n'.code.toByte() &&
+                        httpBuf[httpLen - 2] == '\r'.code.toByte() &&
+                        httpBuf[httpLen - 1] == '\n'.code.toByte()
+                    ) {
+                        headerDone = true
+                    }
+                }
+                val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
+                if (!headerDone || !httpResp.contains("200 OK")) {
+                    mainHandler.post { statsText.text = "接続失敗" }
+                    return@Thread
+                }
+
+                val hdrBytes = ByteArray(24)
+                var statFrames = 0
+                var statBytes = 0L
+                var statLastMs = System.currentTimeMillis()
+
+                while (!stopFlag.get()) {
+                    if (!KokageProtocol.readExact(input, hdrBytes, 24)) break
+                    val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    val magic = bb.getInt()
+                    if (magic != KokageProtocol.KDV1_MAGIC) break
+                    val flags = bb.getShort().toInt() and 0xFFFF
+                    val w = bb.getShort().toInt() and 0xFFFF
+                    val h = bb.getShort().toInt() and 0xFFFF
+                    bb.getShort() // reserved
+                    val ptsUs = bb.getLong()
+                    val payloadLen = bb.getInt()
+                    if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) break
+
+                    val payload = ByteArray(payloadLen)
+                    if (!KokageProtocol.readExact(input, payload, payloadLen)) break
+
+                    val isKey = (flags and 1) != 0
+                    val resChanged = (flags and 2) != 0
+                    if ((codec == null || resChanged || w != codecWidth || h != codecHeight) && isKey) {
+                        val (sps, pps) = KokageProtocol.extractSpsPps(payload)
+                        if (sps != null && pps != null) {
+                            configureCodec(w, h, sps, pps)
+                        }
+                    }
+
+                    feedDecoder(payload, ptsUs, isKey)
+
+                    statFrames++
+                    statBytes += payloadLen
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - statLastMs >= 1000) {
+                        val fpsVal = statFrames * 1000.0 / (nowMs - statLastMs)
+                        val mbpsVal = (statBytes * 8.0) / ((nowMs - statLastMs) * 1000.0)
+                        val msg = String.format("%dx%d | %.0f fps | %.1f Mbps", codecWidth, codecHeight, fpsVal, mbpsVal)
+                        mainHandler.post { statsText.text = msg }
+                        statFrames = 0
+                        statBytes = 0
+                        statLastMs = nowMs
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { statsText.text = "切断: ${e.message}" }
+            } finally {
+                try { streamSocket?.close() } catch (_: Exception) {}
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun configureCodec(w: Int, h: Int, sps: ByteArray, pps: ByteArray) {
+        val surf = currentSurface ?: return
+        releaseCodec()
+        try {
+            val mc = MediaCodec.createDecoderByType("video/avc")
+            val fmt = MediaFormat.createVideoFormat("video/avc", w, h).apply {
+                setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            }
+            mc.configure(fmt, surf, null, 0)
+            mc.start()
+            codec = mc
+            codecWidth = w
+            codecHeight = h
+            mainHandler.post { updateSurfaceAspectRatio() }
+        } catch (_: Exception) {
+            releaseCodec()
+        }
+    }
+
+    private fun feedDecoder(payload: ByteArray, ptsUs: Long, isKey: Boolean) {
+        val mc = codec ?: return
+        try {
+            val inIdx = mc.dequeueInputBuffer(10_000)
+            if (inIdx >= 0) {
+                val buf = mc.getInputBuffer(inIdx)
+                buf?.clear()
+                buf?.put(payload)
+                val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                mc.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
+            }
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val outIdx = mc.dequeueOutputBuffer(info, 0)
+                if (outIdx >= 0) {
+                    mc.releaseOutputBuffer(outIdx, true)
+                } else {
+                    break
+                }
+            }
+        } catch (_: Exception) {
+            enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+        }
+    }
+
+    private fun releaseCodec() {
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+        codec = null
+    }
+}

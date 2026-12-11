@@ -1,0 +1,156 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <mfapi.h>
+#include <winrt/base.h>
+
+#include "sources.hpp"
+#include "capture.hpp"
+#include "encoder_mf.hpp"
+#include "server.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <thread>
+
+namespace {
+
+int run_self_test() {
+    using namespace kokage;
+    std::printf("=== Kokage Desk Host Self-Test ===\n");
+
+    D3DContext d3d;
+    if (!create_d3d_context(d3d)) {
+        std::fprintf(stderr, "FAIL: create_d3d_context failed\n");
+        return 1;
+    }
+    std::printf("D3D11 Adapter: %s\n", d3d.adapterName.c_str());
+
+    auto mons = enumerate_monitors();
+    auto wins = enumerate_windows();
+    std::printf("Monitors found: %zu | Windows found: %zu\n", mons.size(), wins.size());
+    for (const auto& m : mons) {
+        std::printf("  [Monitor %s] %s (%dx%d)%s\n",
+                    m.id.c_str(), m.friendly_name.c_str(), m.width, m.height, m.is_primary ? " [PRIMARY]" : "");
+    }
+    for (size_t i = 0; i < wins.size() && i < 8; ++i) {
+        std::printf("  [Window %s] %s (%s, %dx%d)\n",
+                    wins[i].id.c_str(), wins[i].title.c_str(), wins[i].process_name.c_str(),
+                    wins[i].width, wins[i].height);
+    }
+
+    if (mons.empty()) {
+        std::fprintf(stderr, "FAIL: no monitors enumerated\n");
+        return 2;
+    }
+
+    auto test_target = [&](const char* label, bool isWin, HMONITOR hmon, HWND hwnd) -> bool {
+        WgcCapture cap;
+        bool ok = isWin ? cap.start_window(d3d, hwnd) : cap.start_monitor(d3d, hmon);
+        if (!ok || !cap.wait_first_frame(3000)) {
+            std::fprintf(stderr, "FAIL [%s]: capture failed\n", label);
+            return false;
+        }
+        winrt::com_ptr<ID3D11Texture2D> tex;
+        uint32_t w = 0, h = 0;
+        uint64_t seq = 0;
+        if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), tex, w, h, seq)) {
+            std::fprintf(stderr, "FAIL [%s]: copy_latest_frame failed\n", label);
+            return false;
+        }
+
+        VideoEncoderMF enc;
+        if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, 60, 40000000)) {
+            std::fprintf(stderr, "FAIL [%s]: VideoEncoderMF init failed (%ux%u)\n", label, w, h);
+            return false;
+        }
+
+        int keyCount = 0;
+        int totalFrames = 0;
+        double totalMs = 0.0;
+        for (int i = 0; i < 20; ++i) {
+            cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), tex, w, h, seq);
+            auto t0 = std::chrono::steady_clock::now();
+            EncodedFrame ef;
+            if (enc.encode_bgra(tex.get(), w, h, static_cast<uint64_t>(i) * 16666ULL, ef)) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                totalMs += ms;
+                totalFrames++;
+                if (ef.is_keyframe) keyCount++;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+
+        std::printf("PASS [%s]: %ux%u -> enc %ux%u | hw=%s | frames=%d/20 | keyframes=%d | avg=%.2f ms/frame\n",
+                    label, w, h, enc.enc_width(), enc.enc_height(),
+                    enc.is_hardware() ? "true" : "false",
+                    totalFrames, keyCount, totalFrames > 0 ? totalMs / totalFrames : 0.0);
+        return totalFrames >= 10 && keyCount >= 1;
+    };
+
+    if (!test_target("PrimaryMonitor", false, mons[0].hmon, nullptr)) return 3;
+
+    if (!wins.empty()) {
+        if (!test_target("AppWindow", true, nullptr, wins[0].hwnd)) return 4;
+    } else {
+        std::printf("WARN: no eligible app windows visible for window test\n");
+    }
+
+    std::printf("ALL SELF-TESTS PASSED\n");
+    return 0;
+}
+
+std::string get_exe_dir() {
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring w(buf, n);
+    size_t pos = w.find_last_of(L"\\/");
+    if (pos != std::wstring::npos) w.resize(pos);
+    return kokage::wide_to_utf8(w);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetConsoleOutputCP(CP_UTF8);
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::fprintf(stderr, "WSAStartup failed\n");
+        return 1;
+    }
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    if (FAILED(MFStartup(MF_VERSION))) {
+        std::fprintf(stderr, "MFStartup failed\n");
+        return 1;
+    }
+
+    bool selfTest = false;
+    std::string pinOverride;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--self-test") {
+            selfTest = true;
+        } else if (arg == "--pin" && i + 1 < argc) {
+            pinOverride = argv[++i];
+        }
+    }
+
+    int rc = 0;
+    if (selfTest) {
+        rc = run_self_test();
+    } else {
+        std::string cfgPath = get_exe_dir() + "\\host_config.json";
+        kokage::HostConfig cfg = kokage::load_or_init_config(cfgPath, pinOverride);
+        kokage::KokageHostServer srv(cfg, 49152, 49153);
+        if (!srv.run()) rc = 1;
+    }
+
+    MFShutdown();
+    WSACleanup();
+    return rc;
+}

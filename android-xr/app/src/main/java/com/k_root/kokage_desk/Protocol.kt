@@ -1,0 +1,212 @@
+package com.k_root.kokage_desk
+
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class DiscoveredHost(
+    val ip: String,
+    val name: String,
+    val port: Int,
+)
+
+data class MonitorItem(
+    val id: String,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val isPrimary: Boolean,
+)
+
+data class WindowItem(
+    val id: String,
+    val title: String,
+    val process: String,
+    val width: Int,
+    val height: Int,
+)
+
+data class SourcesResult(
+    val monitors: List<MonitorItem>,
+    val windows: List<WindowItem>,
+)
+
+object KokageProtocol {
+    const val DEFAULT_TCP_PORT = 49152
+    const val DEFAULT_UDP_PORT = 49153
+    const val KDV1_MAGIC = 0x4B445631
+    const val KDI1_MAGIC = 0x4B444931
+
+    const val CMD_REQUEST_IDR: Short = 1
+    const val CMD_MOUSE_MOVE: Short = 2
+    const val CMD_MOUSE_DOWN: Short = 3
+    const val CMD_MOUSE_UP: Short = 4
+    const val CMD_MOUSE_WHEEL: Short = 5
+
+    fun discoverHosts(timeoutMs: Int = 1500): List<DiscoveredHost> {
+        val found = LinkedHashMap<String, DiscoveredHost>()
+        var sock: DatagramSocket? = null
+        try {
+            sock = DatagramSocket()
+            sock.broadcast = true
+            sock.soTimeout = timeoutMs
+            val msg = "KOKAGE_DESK_DISCOVER".toByteArray(Charsets.UTF_8)
+            val bcast = InetAddress.getByName("255.255.255.255")
+            sock.send(DatagramPacket(msg, msg.size, bcast, DEFAULT_UDP_PORT))
+
+            val buf = ByteArray(1024)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    sock.receive(pkt)
+                    val ip = pkt.address.hostAddress ?: continue
+                    val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
+                    found[ip] = DiscoveredHost(
+                        ip = ip,
+                        name = json.optString("name", ip),
+                        port = json.optInt("port", DEFAULT_TCP_PORT),
+                    )
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            sock?.close()
+        }
+        return found.values.toList()
+    }
+
+    fun pair(ip: String, port: Int, pin: String, deviceName: String): String {
+        val url = URL("http://$ip:$port/api/pair")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 4000
+            readTimeout = 4000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+        }
+        val body = JSONObject().apply {
+            put("pin", pin)
+            put("device_name", deviceName)
+        }.toString().toByteArray(Charsets.UTF_8)
+        conn.outputStream.use { it.write(body) }
+        val code = conn.responseCode
+        val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+        if (code !in 200..299) {
+            throw IllegalStateException("Pair failed ($code): $text")
+        }
+        val json = JSONObject(text)
+        return json.getString("token")
+    }
+
+    fun fetchSources(ip: String, port: Int, token: String): SourcesResult {
+        val url = URL("http://$ip:$port/api/sources")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+        val code = conn.responseCode
+        if (code == 401) throw SecurityException("Unauthorized")
+        if (code !in 200..299) throw IllegalStateException("HTTP $code")
+        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        val root = JSONObject(text)
+
+        val mons = mutableListOf<MonitorItem>()
+        val mArr = root.getJSONArray("monitors")
+        for (i in 0 until mArr.length()) {
+            val o = mArr.getJSONObject(i)
+            mons.add(
+                MonitorItem(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    width = o.getInt("width"),
+                    height = o.getInt("height"),
+                    isPrimary = o.optBoolean("is_primary", false),
+                )
+            )
+        }
+
+        val wins = mutableListOf<WindowItem>()
+        val wArr = root.getJSONArray("windows")
+        for (i in 0 until wArr.length()) {
+            val o = wArr.getJSONObject(i)
+            wins.add(
+                WindowItem(
+                    id = o.getString("id"),
+                    title = o.getString("title"),
+                    process = o.optString("process", ""),
+                    width = o.getInt("width"),
+                    height = o.getInt("height"),
+                )
+            )
+        }
+        return SourcesResult(mons, wins)
+    }
+
+    fun buildKdiPacket(cmd: Short, btnOrDelta: Short, normX: Float, normY: Float): ByteArray {
+        val bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(KDI1_MAGIC)
+        bb.putShort(cmd)
+        bb.putShort(btnOrDelta)
+        bb.putFloat(normX)
+        bb.putFloat(normY)
+        return bb.array()
+    }
+
+    fun readExact(input: BufferedInputStream, dst: ByteArray, len: Int = dst.size): Boolean {
+        var off = 0
+        while (off < len) {
+            val n = input.read(dst, off, len - off)
+            if (n <= 0) return false
+            off += n
+        }
+        return true
+    }
+
+    fun extractSpsPps(annexB: ByteArray): Pair<ByteArray?, ByteArray?> {
+        val starts = ArrayList<Int>()
+        var i = 0
+        while (i + 3 < annexB.size) {
+            if (annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0) {
+                if (annexB[i + 2].toInt() == 1) {
+                    starts.add(i)
+                    i += 3
+                    continue
+                } else if (i + 3 < annexB.size && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
+                    starts.add(i)
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            val scLen = if (annexB[s + 2].toInt() == 1) 3 else 4
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else annexB.size
+            if (s + scLen >= e) continue
+            val nalType = annexB[s + scLen].toInt() and 0x1F
+            if (nalType == 7) {
+                sps = annexB.copyOfRange(s, e)
+            } else if (nalType == 8) {
+                pps = annexB.copyOfRange(s, e)
+            }
+        }
+        return sps to pps
+    }
+}

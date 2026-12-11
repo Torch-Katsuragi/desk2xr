@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.KokageDesk" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">#12161F</item>
+        <item name="colorPrimary">#38BDF8</item>
+        <item name="colorOnPrimary">#0B1120</item>
+        <item name="colorSurface">#1E293B</item>
+        <item name="colorOnSurface">#F8FAFC</item>
+    </style>
+</resources>

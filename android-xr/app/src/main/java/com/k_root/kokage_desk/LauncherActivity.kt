@@ -1,0 +1,353 @@
+package com.k_root.kokage_desk
+
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class LauncherActivity : AppCompatActivity() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var prefs: android.content.SharedPreferences
+
+    private lateinit var hostInput: EditText
+    private lateinit var statusText: TextView
+    private lateinit var sourcesContainer: LinearLayout
+    private lateinit var bitrateBtn: Button
+    private lateinit var fpsBtn: Button
+
+    private var selectedBitrateMbps = 40
+    private var selectedFps = 60
+    private var lastMonitors: List<MonitorItem> = emptyList()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+        buildUi()
+        autoDiscoverAndLoad()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
+    }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#12161F"))
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+        }
+
+        // Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "Kokage Desk"
+            textSize = 22f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+        }
+        val subtitle = TextView(this).apply {
+            text = "  Android XR マルチウィンドウPC配信"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        header.addView(title)
+        header.addView(subtitle)
+        root.addView(header)
+
+        // Connection bar
+        val connRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, dp(8))
+        }
+        hostInput = EditText(this).apply {
+            hint = "ホストIP (例: 198.51.100.10)"
+            setText(prefs.getString("last_ip", "198.51.100.10"))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnScan = makeButton("自動検索", "#334155") { autoDiscoverAndLoad() }
+        val btnConnect = makeButton("接続 / 更新", "#0284C7") { connectAndLoadSources() }
+        connRow.addView(hostInput)
+        connRow.addView(spacer(8))
+        connRow.addView(btnScan)
+        connRow.addView(spacer(8))
+        connRow.addView(btnConnect)
+        root.addView(connRow)
+
+        // Options & All-Monitors row
+        val optRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        bitrateBtn = makeButton("画質: 40 Mbps", "#1E293B") {
+            selectedBitrateMbps = when (selectedBitrateMbps) {
+                20 -> 40
+                40 -> 60
+                else -> 20
+            }
+            bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
+        }
+        fpsBtn = makeButton("FPS: 60", "#1E293B") {
+            selectedFps = if (selectedFps == 60) 72 else 60
+            fpsBtn.text = "FPS: $selectedFps"
+        }
+        val btnAllMons = makeButton("全モニターを別ウィンドウ展開", "#0EA5E9", Color.parseColor("#0B1120")) {
+            launchAllMonitors()
+        }
+        optRow.addView(bitrateBtn)
+        optRow.addView(spacer(8))
+        optRow.addView(fpsBtn)
+        optRow.addView(spacer(12))
+        optRow.addView(btnAllMons)
+        root.addView(optRow)
+
+        statusText = TextView(this).apply {
+            text = "ホストを検索中..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        root.addView(statusText)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        sourcesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(sourcesContainer)
+        root.addView(scroll)
+
+        setContentView(root)
+    }
+
+    private fun makeButton(
+        label: String,
+        bgHex: String,
+        fgColor: Int = Color.WHITE,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        text = label
+        textSize = 13f
+        isAllCaps = false
+        setTextColor(fgColor)
+        setBackgroundColor(Color.parseColor(bgHex))
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setOnClickListener { onClick() }
+    }
+
+    private fun spacer(widthDp: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1)
+    }
+
+    private fun autoDiscoverAndLoad() {
+        statusText.text = "LAN内の Kokage Desk Host を検索中..."
+        scope.launch {
+            val hosts = withContext(Dispatchers.IO) { KokageProtocol.discoverHosts(1500) }
+            if (hosts.isNotEmpty()) {
+                val h = hosts.first()
+                hostInput.setText(h.ip)
+                prefs.edit().putString("last_ip", h.ip).apply()
+                statusText.text = "ホスト検出: ${h.name} (${h.ip}:${h.port})"
+            } else {
+                statusText.text = "自動検出なし。入力済みIP (${hostInput.text}) に接続します..."
+            }
+            connectAndLoadSources()
+        }
+    }
+
+    private fun connectAndLoadSources() {
+        val ip = hostInput.text.toString().trim()
+        if (ip.isEmpty()) return
+        prefs.edit().putString("last_ip", ip).apply()
+        val token = prefs.getString("token_$ip", null)
+        if (token.isNullOrEmpty()) {
+            promptForPin(ip)
+            return
+        }
+
+        statusText.text = "$ip から画面一覧を取得中..."
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                }
+                lastMonitors = res.monitors
+                renderSources(ip, res)
+                statusText.text = "接続中 ($ip) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
+            } catch (_: SecurityException) {
+                prefs.edit().remove("token_$ip").apply()
+                promptForPin(ip)
+            } catch (e: Exception) {
+                statusText.text = "接続エラー ($ip): ${e.message}"
+            }
+        }
+    }
+
+    private fun promptForPin(ip: String) {
+        val pinInput = EditText(this).apply {
+            hint = "ホストの6桁PINコード"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(6))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("ホストとペアリング ($ip)")
+            .setMessage("PC側の Kokage Desk Host に表示されている6桁のPINを入力してください。")
+            .setView(pinInput)
+            .setPositiveButton("ペアリング") { _, _ ->
+                val pin = pinInput.text.toString().trim()
+                scope.launch {
+                    try {
+                        val tok = withContext(Dispatchers.IO) {
+                            KokageProtocol.pair(ip, KokageProtocol.DEFAULT_TCP_PORT, pin, Build.MODEL ?: "AndroidXR")
+                        }
+                        prefs.edit().putString("token_$ip", tok).apply()
+                        connectAndLoadSources()
+                    } catch (e: Exception) {
+                        statusText.text = "ペアリング失敗: ${e.message}"
+                    }
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun renderSources(ip: String, res: SourcesResult) {
+        sourcesContainer.removeAllViews()
+        addSectionTitle("ディスプレイ (${res.monitors.size})")
+        for (m in res.monitors) {
+            val primaryTag = if (m.isPrimary) " [メイン]" else ""
+            addSourceCard(
+                title = "Monitor ${m.id}: ${m.name}$primaryTag",
+                sub = "${m.width} x ${m.height}",
+            ) {
+                openStreamWindow(ip, "monitor", m.id, m.name)
+            }
+        }
+
+        addSectionTitle("アプリウィンドウ (${res.windows.size})")
+        for (w in res.windows) {
+            addSourceCard(
+                title = w.title,
+                sub = "${w.process}  |  ${w.width} x ${w.height}",
+            ) {
+                openStreamWindow(ip, "window", w.id, w.title)
+            }
+        }
+    }
+
+    private fun addSectionTitle(textStr: String) {
+        val tv = TextView(this).apply {
+            text = textStr
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(10), 0, dp(6))
+        }
+        sourcesContainer.addView(tv)
+    }
+
+    private fun addSourceCard(title: String, sub: String, onClick: () -> Unit) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tvTitle = TextView(this).apply {
+            text = title
+            textSize = 15f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            maxLines = 1
+        }
+        val tvSub = TextView(this).apply {
+            text = sub
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+        }
+        textCol.addView(tvTitle)
+        textCol.addView(tvSub)
+
+        val btnOpen = makeButton("別窓で開く", "#0284C7") { onClick() }
+        card.addView(textCol)
+        card.addView(spacer(8))
+        card.addView(btnOpen)
+        sourcesContainer.addView(card)
+    }
+
+    private fun launchAllMonitors() {
+        val ip = hostInput.text.toString().trim()
+        if (lastMonitors.isEmpty()) {
+            Toast.makeText(this, "先にホストへ接続してモニター一覧を取得してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        for (m in lastMonitors) {
+            openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}")
+        }
+    }
+
+    private fun openStreamWindow(ip: String, type: String, id: String, label: String) {
+        val token = prefs.getString("token_$ip", null) ?: return
+        val uri = Uri.parse("kokagedesk://stream/$ip/$type/${Uri.encode(id)}")
+        val intent = Intent(this, StreamWindowActivity::class.java).apply {
+            data = uri
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            putExtra("ip", ip)
+            putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
+            putExtra("token", token)
+            putExtra("type", type)
+            putExtra("id", id)
+            putExtra("label", label)
+            putExtra("fps", selectedFps)
+            putExtra("bitrate", selectedBitrateMbps * 1_000_000)
+        }
+        startActivity(intent)
+    }
+}

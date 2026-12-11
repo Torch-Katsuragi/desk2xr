@@ -1,0 +1,26 @@
+# Build outputs
+host-windows/build/
+android-xr/.gradle/
+android-xr/build/
+android-xr/app/build/
+android-xr/local.properties
+*.apk
+*.aab
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Local runtime state & credentials
+paired_devices.json
+host_config.json
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

@@ -1,0 +1,20 @@
+@echo off
+setlocal
+set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" (
+    set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+)
+if not exist "%VCVARS%" (
+    echo ERROR: vcvars64.bat not found
+    exit /b 1
+)
+call "%VCVARS%" >nul
+if errorlevel 1 exit /b 1
+
+if not exist "%~dp0build" mkdir "%~dp0build"
+pushd "%~dp0build"
+cl /nologo /std:c++20 /EHsc /O2 /utf-8 /DWIN32_LEAN_AND_MEAN /I"%~dp0src" "%~dp0src\main.cpp" /Fe:"kokage-desk-host.exe" ^
+    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib
+set "ERR=%errorlevel%"
+popd
+exit /b %ERR%
