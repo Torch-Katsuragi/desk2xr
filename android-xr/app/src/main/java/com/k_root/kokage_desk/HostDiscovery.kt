@@ -1,0 +1,480 @@
+package com.k_root.kokage_desk
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
+
+data class SavedHost(
+    val hostId: String,
+    val name: String,
+    val port: Int,
+    val addresses: List<String>,
+    val token: String?,
+)
+
+object HostStore {
+    private const val KEY_SAVED_HOSTS = "saved_hosts_v1"
+    private const val KEY_LAST_HOST_ID = "last_host_id"
+
+    fun loadAll(prefs: SharedPreferences): List<SavedHost> {
+        val raw = prefs.getString(KEY_SAVED_HOSTS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<SavedHost>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val addrs = ArrayList<String>()
+                val aArr = o.optJSONArray("addresses")
+                if (aArr != null) {
+                    for (j in 0 until aArr.length()) {
+                        val a = aArr.optString(j, "")
+                        if (a.isNotEmpty() && a !in addrs) addrs.add(a)
+                    }
+                }
+                val hid = o.optString("hostId", "")
+                if (hid.isNotEmpty()) {
+                    list.add(
+                        SavedHost(
+                            hostId = hid,
+                            name = o.optString("name", hid),
+                            port = o.optInt("port", KokageProtocol.DEFAULT_TCP_PORT),
+                            addresses = addrs,
+                            token = o.optString("token", "").ifEmpty { null },
+                        )
+                    )
+                }
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveAll(prefs: SharedPreferences, hosts: List<SavedHost>) {
+        val arr = JSONArray()
+        for (h in hosts) {
+            val o = JSONObject().apply {
+                put("hostId", h.hostId)
+                put("name", h.name)
+                put("port", h.port)
+                put("addresses", JSONArray(h.addresses))
+                if (!h.token.isNullOrEmpty()) put("token", h.token)
+            }
+            arr.put(o)
+        }
+        prefs.edit().putString(KEY_SAVED_HOSTS, arr.toString()).apply()
+    }
+
+    fun migrateLegacyPrefs(prefs: SharedPreferences) {
+        val list = loadAll(prefs).toMutableList()
+        var changed = false
+        for ((k, v) in prefs.all) {
+            if (!k.startsWith("token_") || v !is String || v.isEmpty()) continue
+            val ip = k.removePrefix("token_")
+            if (ip.isEmpty()) continue
+            val alreadyKnown = list.any { ip in it.addresses }
+            if (!alreadyKnown) {
+                list.add(
+                    SavedHost(
+                        hostId = "ip:$ip",
+                        name = ip,
+                        port = KokageProtocol.DEFAULT_TCP_PORT,
+                        addresses = listOf(ip),
+                        token = v,
+                    )
+                )
+                changed = true
+            }
+        }
+        val legacyLastIp = prefs.getString("last_ip", null)
+        if (!legacyLastIp.isNullOrEmpty() && prefs.getString(KEY_LAST_HOST_ID, null).isNullOrEmpty()) {
+            val matched = list.firstOrNull { legacyLastIp in it.addresses }
+            if (matched != null) {
+                prefs.edit().putString(KEY_LAST_HOST_ID, matched.hostId).apply()
+            }
+        }
+        if (changed) {
+            saveAll(prefs, list)
+        }
+    }
+
+    fun getLastHost(prefs: SharedPreferences): SavedHost? {
+        val all = loadAll(prefs)
+        val lastId = prefs.getString(KEY_LAST_HOST_ID, null)
+        if (!lastId.isNullOrEmpty()) {
+            all.firstOrNull { it.hostId == lastId }?.let { return it }
+        }
+        return all.firstOrNull { !it.token.isNullOrEmpty() }
+    }
+
+    fun findToken(prefs: SharedPreferences, host: DiscoveredHost): String? {
+        val all = loadAll(prefs)
+        all.firstOrNull { it.hostId == host.hostId && !it.token.isNullOrEmpty() }?.token?.let { return it }
+        for (addr in listOf(host.ip) + host.addresses) {
+            all.firstOrNull { addr in it.addresses && !it.token.isNullOrEmpty() }?.token?.let { return it }
+            val legacy = prefs.getString("token_$addr", null)
+            if (!legacy.isNullOrEmpty()) return legacy
+        }
+        return null
+    }
+
+    fun upsertHost(prefs: SharedPreferences, host: DiscoveredHost, token: String?, setAsLast: Boolean = true) {
+        val list = loadAll(prefs).toMutableList()
+        val allNewAddrs = (listOf(host.ip) + host.addresses).distinct()
+
+        // Absorb legacy "ip:<addr>" entries if we now have the real hostId
+        var inheritedToken: String? = token
+        val iterator = list.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next()
+            val isSameId = existing.hostId == host.hostId
+            val isLegacyMatch = existing.hostId.startsWith("ip:") && existing.addresses.any { it in allNewAddrs }
+            if (isSameId || isLegacyMatch) {
+                if (inheritedToken.isNullOrEmpty() && !existing.token.isNullOrEmpty()) {
+                    inheritedToken = existing.token
+                }
+                iterator.remove()
+            }
+        }
+
+        val mergedAddrs = allNewAddrs.sortedBy { if (it.startsWith("100.")) 1 else 0 }
+        list.add(
+            0,
+            SavedHost(
+                hostId = host.hostId,
+                name = host.name,
+                port = host.port,
+                addresses = mergedAddrs,
+                token = inheritedToken,
+            )
+        )
+        saveAll(prefs, list)
+
+        val ed = prefs.edit()
+        if (setAsLast) {
+            ed.putString(KEY_LAST_HOST_ID, host.hostId)
+            ed.putString("last_ip", host.ip)
+        }
+        if (!inheritedToken.isNullOrEmpty()) {
+            for (addr in mergedAddrs) {
+                ed.putString("token_$addr", inheritedToken)
+            }
+        }
+        ed.apply()
+    }
+
+    fun clearToken(prefs: SharedPreferences, host: DiscoveredHost) {
+        val list = loadAll(prefs).map { h ->
+            if (h.hostId == host.hostId || h.addresses.any { it in host.addresses || it == host.ip }) {
+                h.copy(token = null)
+            } else {
+                h
+            }
+        }
+        saveAll(prefs, list)
+        val ed = prefs.edit()
+        for (addr in (listOf(host.ip) + host.addresses).distinct()) {
+            ed.remove("token_$addr")
+        }
+        ed.apply()
+    }
+}
+
+object HostDiscovery {
+    private const val MDNS_SERVICE_TYPE = "_kokagedesk._tcp."
+    private const val MULTICAST_GROUP = "239.255.75.68"
+
+    suspend fun probeSavedHostFast(host: SavedHost, timeoutMs: Int = 650): DiscoveredHost? = withContext(Dispatchers.IO) {
+        val candidates = host.addresses.distinct()
+        if (candidates.isEmpty()) return@withContext null
+        coroutineScope {
+            val results = candidates.map { addr ->
+                async {
+                    KokageProtocol.fetchHostInfo(addr, host.port, timeoutMs)
+                }
+            }.awaitAll().filterNotNull()
+
+            results.firstOrNull { !it.ip.startsWith("100.") } ?: results.firstOrNull()
+        }
+    }
+
+    suspend fun discoverAll(
+        context: Context,
+        savedHosts: List<SavedHost>,
+        includeSubnetSweepFallback: Boolean = true,
+    ): List<DiscoveredHost> = withContext(Dispatchers.IO) {
+        val found = ConcurrentHashMap<String, DiscoveredHost>()
+        fun record(h: DiscoveredHost) {
+            found.compute(h.hostId) { _, prev ->
+                if (prev == null) {
+                    h
+                } else {
+                    val preferNewIp = prev.ip.startsWith("100.") && !h.ip.startsWith("100.")
+                    val bestIp = if (preferNewIp) h.ip else prev.ip
+                    val bestVia = if (preferNewIp) h.via else prev.via
+                    val mergedAddrs = (listOf(bestIp) + prev.addresses + h.addresses).distinct()
+                    prev.copy(
+                        ip = bestIp,
+                        name = if (h.name.isNotEmpty() && !h.name.startsWith("192.") && !h.name.startsWith("100.")) h.name else prev.name,
+                        addresses = mergedAddrs,
+                        via = bestVia,
+                    )
+                }
+            }
+        }
+
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+        val lock = try {
+            wifi?.createMulticastLock("kokage_mdns")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        try {
+            coroutineScope {
+                // 1. Saved host address probe (handles DHCP + Tailscale)
+                val savedJob = launch {
+                    val addrsToProbe = savedHosts.flatMap { sh ->
+                        sh.addresses.map { it to sh.port }
+                    }.distinct()
+                    addrsToProbe.map { (addr, port) ->
+                        async {
+                            KokageProtocol.fetchHostInfo(addr, port, 700)?.let { record(it) }
+                        }
+                    }.awaitAll()
+                }
+
+                // 2. Android NsdManager mDNS discovery (_kokagedesk._tcp.)
+                val mdnsJob = launch {
+                    discoverViaMdns(context, 1100) { h -> record(h) }
+                }
+
+                // 3. Directed Subnet Broadcast + Multicast + Limited Broadcast UDP
+                val udpJob = launch {
+                    discoverViaUdpBurst(1100) { h -> record(h) }
+                }
+
+                savedJob.join()
+                mdnsJob.join()
+                udpJob.join()
+            }
+
+            // 4. Fast /24 TCP sweep fallback if multicast/broadcast were isolated by AP/router
+            if (found.isEmpty() && includeSubnetSweepFallback) {
+                val swept = sweepLocalSubnets(KokageProtocol.DEFAULT_TCP_PORT, 220)
+                for (h in swept) {
+                    record(h)
+                }
+            }
+        } finally {
+            try {
+                if (lock?.isHeld == true) lock.release()
+            } catch (_: Exception) {
+            }
+        }
+
+        found.values.sortedWith(
+            compareBy<DiscoveredHost> { if (it.ip.startsWith("100.")) 1 else 0 }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    private suspend fun discoverViaMdns(
+        context: Context,
+        durationMs: Long,
+        onFound: (DiscoveredHost) -> Unit,
+    ) {
+        val nsd = try {
+            context.applicationContext.getSystemService(NsdManager::class.java)
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                try {
+                    @Suppress("DEPRECATION")
+                    nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {}
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            @Suppress("DEPRECATION")
+                            val ip = resolved.host?.hostAddress ?: return
+                            val port = if (resolved.port > 0) resolved.port else KokageProtocol.DEFAULT_TCP_PORT
+                            val info = KokageProtocol.fetchHostInfo(ip, port, 600, via = "mDNS")
+                            if (info != null) {
+                                onFound(info)
+                            }
+                        }
+                    })
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        var started = false
+        try {
+            nsd.discoverServices(MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            started = true
+            delay(durationMs)
+        } catch (_: Exception) {
+        } finally {
+            if (started) {
+                try {
+                    nsd.stopServiceDiscovery(listener)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun discoverViaUdpBurst(timeoutMs: Long, onFound: (DiscoveredHost) -> Unit) {
+        var sock: DatagramSocket? = null
+        try {
+            sock = DatagramSocket()
+            sock.broadcast = true
+            sock.soTimeout = 250
+
+            val targets = LinkedHashSet<InetAddress>()
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces()
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    val ni = ifaces.nextElement()
+                    if (!ni.isUp || ni.isLoopback) continue
+                    for (ia in ni.interfaceAddresses) {
+                        val bcast = ia.broadcast
+                        if (bcast is Inet4Address) {
+                            targets.add(bcast)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            targets.add(InetAddress.getByName(MULTICAST_GROUP))
+            targets.add(InetAddress.getByName("255.255.255.255"))
+
+            val msg = "KOKAGE_DESK_DISCOVER".toByteArray(Charsets.UTF_8)
+            fun sendBurst() {
+                for (t in targets) {
+                    try {
+                        sock.send(DatagramPacket(msg, msg.size, t, KokageProtocol.DEFAULT_UDP_PORT))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            sendBurst()
+            var secondBurstSent = false
+            val start = System.currentTimeMillis()
+            val buf = ByteArray(2048)
+            while (System.currentTimeMillis() - start < timeoutMs) {
+                if (!secondBurstSent && System.currentTimeMillis() - start >= 250) {
+                    sendBurst()
+                    secondBurstSent = true
+                }
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    sock.receive(pkt)
+                    val ip = pkt.address.hostAddress ?: continue
+                    val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
+                    val hid = json.optString("id", "").ifEmpty { "ip:$ip" }
+                    val name = json.optString("name", ip).ifEmpty { ip }
+                    val port = json.optInt("port", KokageProtocol.DEFAULT_TCP_PORT)
+                    val addrs = ArrayList<String>()
+                    addrs.add(ip)
+                    val arr = json.optJSONArray("addresses")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val a = arr.optString(i, "")
+                            if (a.isNotEmpty() && a !in addrs) addrs.add(a)
+                        }
+                    }
+                    onFound(
+                        DiscoveredHost(
+                            hostId = hid,
+                            ip = ip,
+                            name = name,
+                            port = port,
+                            addresses = addrs,
+                            via = if (ip.startsWith("100.")) "Tailscale" else "LAN",
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            sock?.close()
+        }
+    }
+
+    private suspend fun sweepLocalSubnets(port: Int, timeoutMs: Int): List<DiscoveredHost> = coroutineScope {
+        val prefixes = LinkedHashSet<String>()
+        val selfIps = HashSet<String>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        selfIps.add(ip)
+                        if (ip.startsWith("100.") || ip.startsWith("169.254.")) continue
+                        val parts = ip.split('.')
+                        if (parts.size == 4) {
+                            prefixes.add("${parts[0]}.${parts[1]}.${parts[2]}.")
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        if (prefixes.isEmpty()) return@coroutineScope emptyList()
+
+        val sem = Semaphore(32)
+        val jobs = ArrayList<kotlinx.coroutines.Deferred<DiscoveredHost?>>()
+        for (prefix in prefixes.take(2)) {
+            for (last in 1..254) {
+                val candidate = "$prefix$last"
+                if (candidate in selfIps) continue
+                jobs.add(
+                    async(Dispatchers.IO) {
+                        sem.withPermit {
+                            KokageProtocol.fetchHostInfo(candidate, port, timeoutMs, via = "LANスキャン")
+                        }
+                    }
+                )
+            }
+        }
+        jobs.awaitAll().filterNotNull()
+    }
+}

@@ -14,7 +14,7 @@ if errorlevel 1 exit /b 1
 if not exist "%~dp0build" mkdir "%~dp0build"
 pushd "%~dp0build"
 cl /nologo /std:c++20 /EHsc /O2 /utf-8 /DWIN32_LEAN_AND_MEAN /I"%~dp0src" "%~dp0src\main.cpp" /Fe:"kokage-desk-host.exe" ^
-    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib
+    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib
 set "ERR=%errorlevel%"
 popd
 exit /b %ERR%

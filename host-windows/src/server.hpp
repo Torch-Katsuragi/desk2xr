@@ -14,6 +14,7 @@
 #include "input.hpp"
 #include "audio.hpp"
 #include "thumbnail.hpp"
+#include "discovery.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -56,6 +57,7 @@ constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
 constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
 
 struct HostConfig {
+    std::string host_id;
     std::string server_name;
     std::string pairing_pin;
     std::vector<std::string> paired_tokens;
@@ -106,6 +108,7 @@ inline void save_host_config(const HostConfig& cfg) {
     std::ofstream ofs(cfg.config_path, std::ios::trunc | std::ios::binary);
     if (!ofs) return;
     ofs << "{\n"
+        << "  \"host_id\": \"" << json_escape(cfg.host_id) << "\",\n"
         << "  \"server_name\": \"" << json_escape(cfg.server_name) << "\",\n"
         << "  \"pairing_pin\": \"" << json_escape(cfg.pairing_pin) << "\",\n"
         << "  \"paired_tokens\": [";
@@ -119,6 +122,7 @@ inline void save_host_config(const HostConfig& cfg) {
 inline HostConfig load_or_init_config(const std::string& path, const std::string& pinOverride) {
     HostConfig cfg;
     cfg.config_path = path;
+    cfg.host_id = random_hex(16);
     cfg.server_name = get_computer_name_utf8();
     cfg.pairing_pin = pinOverride.empty() ? random_pin_6() : pinOverride;
 
@@ -127,6 +131,8 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
         std::ostringstream ss;
         ss << ifs.rdbuf();
         std::string content = ss.str();
+        std::string hid = extract_json_string(content, "host_id");
+        if (!hid.empty()) cfg.host_id = hid;
         std::string name = extract_json_string(content, "server_name");
         if (!name.empty()) cfg.server_name = name;
         if (pinOverride.empty()) {
@@ -210,6 +216,7 @@ public:
 
     void stop() {
         m_stop.store(true);
+        m_mdns.stop();
         m_displayMgr.stop();
         if (m_listenSock != INVALID_SOCKET) {
             closesocket(m_listenSock);
@@ -224,6 +231,7 @@ public:
 
     bool run() {
         m_displayMgr.start();
+        m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
         m_udpThread = std::thread(&KokageHostServer::udp_discovery_loop, this);
 
         m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -282,6 +290,18 @@ private:
             return;
         }
 
+        ip_mreq mreqAny{};
+        inet_pton(AF_INET, "239.255.75.68", &mreqAny.imr_multiaddr);
+        mreqAny.imr_interface.s_addr = INADDR_ANY;
+        setsockopt(m_udpSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreqAny), sizeof(mreqAny));
+        for (const auto& localIp : get_local_ipv4_addresses()) {
+            ip_mreq mreqIf{};
+            inet_pton(AF_INET, "239.255.75.68", &mreqIf.imr_multiaddr);
+            if (inet_pton(AF_INET, localIp.c_str(), &mreqIf.imr_interface) == 1) {
+                setsockopt(m_udpSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreqIf), sizeof(mreqIf));
+            }
+        }
+
         char buf[512];
         while (!m_stop.load()) {
             sockaddr_in from{};
@@ -293,8 +313,13 @@ private:
             }
             buf[n] = '\0';
             if (std::string(buf).find("KOKAGE_DESK_DISCOVER") != std::string::npos) {
+                auto addrs = get_local_ipv4_addresses();
                 std::ostringstream oss;
-                oss << "{\"name\":\"" << json_escape(m_cfg.server_name) << "\",\"port\":" << m_tcpPort << ",\"version\":\"0.1.0\"}";
+                oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
+                    << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
+                    << "\"port\":" << m_tcpPort << ","
+                    << "\"version\":\"0.1.0\","
+                    << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 std::string reply = oss.str();
                 sendto(m_udpSock, reply.data(), static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
             }
@@ -391,10 +416,13 @@ private:
         if (qPos != std::string::npos) path = path.substr(0, qPos);
 
         if (method == "GET" && path == "/api/info") {
+            auto addrs = get_local_ipv4_addresses();
             std::ostringstream oss;
-            oss << "{\"name\":\"" << json_escape(m_cfg.server_name) << "\","
+            oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
+                << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                 << "\"version\":\"0.1.0\","
                 << "\"port\":" << m_tcpPort << ","
+                << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
                 << "\"requires_pair\":true}";
             send_http_json(s, 200, "OK", oss.str());
             closesocket(s);
@@ -412,7 +440,14 @@ private:
             std::string token = random_hex(24);
             m_cfg.paired_tokens.push_back(token);
             save_host_config(m_cfg);
-            send_http_json(s, 200, "OK", "{\"ok\":true,\"token\":\"" + token + "\"}");
+            auto addrs = get_local_ipv4_addresses();
+            std::ostringstream oss;
+            oss << "{\"ok\":true,"
+                << "\"token\":\"" << token << "\","
+                << "\"id\":\"" << json_escape(m_cfg.host_id) << "\","
+                << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
+                << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
+            send_http_json(s, 200, "OK", oss.str());
             closesocket(s);
             return;
         }
@@ -917,6 +952,7 @@ private:
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;
+    MdnsAdvertiser m_mdns;
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;

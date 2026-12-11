@@ -38,7 +38,7 @@ class LauncherActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: android.content.SharedPreferences
 
-    private lateinit var hostInput: EditText
+    private lateinit var hostSelectorBtn: Button
     private lateinit var statusText: TextView
     private lateinit var displayCanvas: DisplayCanvasView
     private lateinit var appWindowsToggleBtn: Button
@@ -58,6 +58,8 @@ class LauncherActivity : AppCompatActivity() {
     private var selectedCodec = "h264"
     private var lastMonitors: List<MonitorItem> = emptyList()
     private var lastSources: SourcesResult? = null
+    private var currentHost: DiscoveredHost? = null
+    private var discoveredHosts: List<DiscoveredHost> = emptyList()
     private var lastConnectedIp: String = ""
     private var lastDisplayState: DisplayState? = null
     private var isBusyTopology = false
@@ -155,24 +157,22 @@ class LauncherActivity : AppCompatActivity() {
         header.addView(subtitle)
         root.addView(header)
 
-        // Connection bar
+        // Connection bar (PC Selector - no manual IP entry required)
         val connRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(12), 0, dp(8))
         }
-        hostInput = EditText(this).apply {
-            hint = "ホストIP (例: 198.51.100.10)"
-            setText(prefs.getString("last_ip", "198.51.100.10"))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            setBackgroundColor(Color.parseColor("#1E293B"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+        hostSelectorBtn = makeButton("PC: 自動検索中...", "#1E293B", Color.parseColor("#F8FAFC")) {
+            showHostPickerDialog()
+        }.apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnScan = makeButton("自動検索", "#334155") { autoDiscoverAndLoad() }
-        val btnConnect = makeButton("接続 / 更新", "#0284C7") { connectAndLoadSources() }
-        connRow.addView(hostInput)
+        val btnScan = makeButton("PC切替", "#334155") { showHostPickerDialog(autoRescan = true) }
+        val btnConnect = makeButton("再読込", "#0284C7") { refreshOrAutoConnect() }
+        connRow.addView(hostSelectorBtn)
         connRow.addView(spacer(8))
         connRow.addView(btnScan)
         connRow.addView(spacer(8))
@@ -275,13 +275,13 @@ class LauncherActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
             onMonitorTap = { m ->
-                val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+                val ip = currentHost?.ip ?: lastConnectedIp
                 if (ip.isNotEmpty()) {
                     toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
                 }
             }
             onVirtualMonitorLongPress = { m ->
-                val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+                val ip = currentHost?.ip ?: lastConnectedIp
                 if (ip.isNotEmpty() && m.isVirtual) {
                     promptVirtualResolution(ip, m)
                 }
@@ -337,84 +337,233 @@ class LauncherActivity : AppCompatActivity() {
         layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1)
     }
 
-    private fun autoDiscoverAndLoad() {
-        statusText.text = "LAN内の Kokage Desk Host を検索中..."
-        scope.launch {
-            val hosts = withContext(Dispatchers.IO) { KokageProtocol.discoverHosts(1500) }
-            if (hosts.isNotEmpty()) {
-                val h = hosts.first()
-                hostInput.setText(h.ip)
-                prefs.edit().putString("last_ip", h.ip).apply()
-                statusText.text = "ホスト検出: ${h.name} (${h.ip}:${h.port})"
-            } else {
-                statusText.text = "自動検出なし。入力済みIP (${hostInput.text}) に接続します..."
-            }
-            connectAndLoadSources()
+    private fun updateHostSelectorUi(connected: Boolean) {
+        val h = currentHost
+        hostSelectorBtn.text = when {
+            h != null && connected -> "PC: ${h.name}  •  接続中 (${h.via})  ▾"
+            h != null -> "PC: ${h.name}  •  未接続 (${h.via})  ▾"
+            else -> "PC: タップして接続先PCを選択  ▾"
         }
     }
 
-    private fun connectAndLoadSources() {
-        val ip = hostInput.text.toString().trim()
-        if (ip.isEmpty()) return
-        prefs.edit().putString("last_ip", ip).apply()
-        val token = prefs.getString("token_$ip", null)
+    private fun refreshOrAutoConnect() {
+        val h = currentHost
+        if (h != null) {
+            connectToHost(h)
+        } else {
+            autoDiscoverAndLoad()
+        }
+    }
+
+    private fun autoDiscoverAndLoad() {
+        HostStore.migrateLegacyPrefs(prefs)
+        hostSelectorBtn.text = "PC: 自動検索中..."
+        statusText.text = "PCを自動検索中..."
+        scope.launch {
+            val lastSaved = HostStore.getLastHost(prefs)
+            if (lastSaved != null && !lastSaved.token.isNullOrEmpty()) {
+                val fastHost = HostDiscovery.probeSavedHostFast(lastSaved, 650)
+                if (fastHost != null) {
+                    HostStore.upsertHost(prefs, fastHost, lastSaved.token, setAsLast = true)
+                    connectToHost(fastHost)
+                    // Quietly refresh nearby hosts cache for picker
+                    launch {
+                        val allSaved = HostStore.loadAll(prefs)
+                        val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = false)
+                        if (found.isNotEmpty()) {
+                            discoveredHosts = found
+                        }
+                    }
+                    return@launch
+                }
+            }
+
+            val allSaved = HostStore.loadAll(prefs)
+            val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = true)
+            discoveredHosts = found
+
+            if (found.isEmpty()) {
+                updateHostSelectorUi(connected = false)
+                statusText.text = "PCが見つかりません (「PC切替」から再スキャンまたはIP追加)"
+                return@launch
+            }
+
+            val pairedMatch = found.firstOrNull { !HostStore.findToken(prefs, it).isNullOrEmpty() }
+            if (pairedMatch != null) {
+                connectToHost(pairedMatch)
+                return@launch
+            }
+
+            if (found.size == 1) {
+                val only = found.first()
+                currentHost = only
+                updateHostSelectorUi(connected = false)
+                statusText.text = "PC検出: ${only.name} (${only.via}) — 初回PINペアリングが必要です"
+                promptForPin(only)
+            } else {
+                updateHostSelectorUi(connected = false)
+                statusText.text = "${found.size}台のPCを検出しました。接続先を選択してください"
+                showHostPickerDialog(autoRescan = false)
+            }
+        }
+    }
+
+    private fun connectToHost(host: DiscoveredHost) {
+        currentHost = host
+        val token = HostStore.findToken(prefs, host)
         if (token.isNullOrEmpty()) {
-            promptForPin(ip)
+            updateHostSelectorUi(connected = false)
+            promptForPin(host)
             return
         }
 
-        statusText.text = "$ip から画面一覧を取得中..."
+        statusText.text = "${host.name} に接続中..."
         scope.launch {
             try {
                 val (res, st) = withContext(Dispatchers.IO) {
-                    val s = KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                    val s = KokageProtocol.fetchSources(host.ip, host.port, token)
                     val d = try {
-                        KokageProtocol.fetchDisplayState(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                        KokageProtocol.fetchDisplayState(host.ip, host.port, token)
                     } catch (_: Exception) {
                         null
                     }
                     s to d
                 }
+                HostStore.upsertHost(prefs, host, token, setAsLast = true)
                 lastMonitors = res.monitors
                 lastSources = res
-                lastConnectedIp = ip
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, ip, res)
+                lastConnectedIp = host.ip
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, host.ip, res)
                 if (st != null) {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
                 }
-                renderSources(ip, res)
+                renderSources(host.ip, res)
                 updateBulkMonitorButton()
+                updateHostSelectorUi(connected = true)
                 val modeStr = if (st?.arOnlyMode == true) "AR専用" else "通常"
-                statusText.text = "接続中 ($ip | $modeStr) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
+                statusText.text = "接続中 (${host.name} | ${host.via} | $modeStr) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
             } catch (_: SecurityException) {
-                prefs.edit().remove("token_$ip").apply()
-                promptForPin(ip)
+                HostStore.clearToken(prefs, host)
+                updateHostSelectorUi(connected = false)
+                promptForPin(host)
             } catch (e: Exception) {
-                statusText.text = "接続エラー ($ip): ${e.message}"
+                updateHostSelectorUi(connected = false)
+                statusText.text = "接続エラー (${host.name}): ${e.message}"
             }
         }
     }
 
-    private fun promptForPin(ip: String) {
+    private fun showHostPickerDialog(autoRescan: Boolean = false) {
+        if (autoRescan) {
+            statusText.text = "PCを再スキャン中..."
+            scope.launch {
+                val saved = HostStore.loadAll(prefs)
+                discoveredHosts = HostDiscovery.discoverAll(this@LauncherActivity, saved, includeSubnetSweepFallback = true)
+                showHostPickerDialog(autoRescan = false)
+            }
+            return
+        }
+
+        val saved = HostStore.loadAll(prefs)
+        val onlineIds = discoveredHosts.map { it.hostId }.toSet()
+        val offlineSaved = saved.filter { sh ->
+            sh.hostId !in onlineIds && discoveredHosts.none { d -> sh.addresses.any { it in d.addresses } }
+        }
+
+        val entries = ArrayList<Pair<String, () -> Unit>>()
+        for (h in discoveredHosts) {
+            val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
+            val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip
+            val badge = when {
+                isCur -> "接続中 • ${h.via}"
+                paired -> "ペアリング済 • ${h.via}"
+                else -> "未ペアリング • ${h.via}"
+            }
+            entries.add("${h.name}  [$badge]" to { connectToHost(h) })
+        }
+        for (sh in offlineSaved) {
+            entries.add("${sh.name}  [保存済 • 応答確認]" to {
+                scope.launch {
+                    statusText.text = "${sh.name} に接続を試行中..."
+                    val probed = HostDiscovery.probeSavedHostFast(sh, 1000)
+                    if (probed != null) {
+                        connectToHost(probed)
+                    } else {
+                        statusText.text = "${sh.name} に接続できませんでした"
+                    }
+                }
+            })
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("接続先PCを選択")
+            .setNeutralButton("再スキャン") { _, _ -> showHostPickerDialog(autoRescan = true) }
+            .setNegativeButton("IP手動追加...") { _, _ -> promptManualIpDialog() }
+            .setPositiveButton("閉じる", null)
+
+        if (entries.isEmpty()) {
+            builder.setMessage("同一ネットワーク上に Kokage Desk Host が見つかりませんでした。\nPC側でホストを起動するか、「IP手動追加...」で接続してください。")
+        } else {
+            builder.setItems(entries.map { it.first }.toTypedArray()) { _, idx ->
+                entries[idx].second.invoke()
+            }
+        }
+        builder.show()
+    }
+
+    private fun promptManualIpDialog() {
+        val ipInput = EditText(this).apply {
+            hint = "例: 192.168.x.x または Tailscale IP"
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        AlertDialog.Builder(this)
+            .setTitle("IPアドレスでPCを追加")
+            .setMessage("自動検出できない別サブネットやTailscale上のPC IPを入力してください。")
+            .setView(ipInput)
+            .setPositiveButton("接続") { _, _ ->
+                val ip = ipInput.text.toString().trim()
+                if (ip.isEmpty()) return@setPositiveButton
+                statusText.text = "$ip を確認中..."
+                scope.launch {
+                    val info = withContext(Dispatchers.IO) {
+                        KokageProtocol.fetchHostInfo(ip, KokageProtocol.DEFAULT_TCP_PORT, 2500)
+                    }
+                    if (info != null) {
+                        connectToHost(info)
+                    } else {
+                        statusText.text = "$ip から応答がありませんでした"
+                    }
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun promptForPin(host: DiscoveredHost) {
         val pinInput = EditText(this).apply {
             hint = "ホストの6桁PINコード"
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
         }
         AlertDialog.Builder(this)
-            .setTitle("ホストとペアリング ($ip)")
-            .setMessage("PC側の Kokage Desk Host に表示されている6桁のPINを入力してください。")
+            .setTitle("PCとペアリング (${host.name})")
+            .setMessage("PC側の Kokage Desk Host に表示されている6桁のPINを入力してください。\n(一度ペアリングすると次回から自動接続します)")
             .setView(pinInput)
             .setPositiveButton("ペアリング") { _, _ ->
                 val pin = pinInput.text.toString().trim()
                 scope.launch {
                     try {
-                        val tok = withContext(Dispatchers.IO) {
-                            KokageProtocol.pair(ip, KokageProtocol.DEFAULT_TCP_PORT, pin, Build.MODEL ?: "AndroidXR")
+                        val pr = withContext(Dispatchers.IO) {
+                            KokageProtocol.pair(host.ip, host.port, pin, Build.MODEL ?: "AndroidXR")
                         }
-                        prefs.edit().putString("token_$ip", tok).apply()
-                        connectAndLoadSources()
+                        val updatedHost = host.copy(
+                            hostId = pr.hostId,
+                            name = pr.name,
+                            addresses = (listOf(host.ip) + pr.addresses).distinct(),
+                        )
+                        HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
+                        connectToHost(updatedHost)
                     } catch (e: Exception) {
                         statusText.text = "ペアリング失敗: ${e.message}"
                     }
@@ -465,7 +614,8 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
-        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val ip = currentHost?.ip ?: lastConnectedIp
+        if (ip.isEmpty()) return
         val token = prefs.getString("token_$ip", null) ?: ""
         AudioBridge.updateConfig(ip, KokageProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc)
     }
@@ -490,7 +640,7 @@ class LauncherActivity : AppCompatActivity() {
         scope.launch {
             while (isActive) {
                 delay(5000)
-                val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+                val ip = currentHost?.ip ?: lastConnectedIp
                 val token = if (ip.isNotEmpty()) prefs.getString("token_$ip", null) else null
                 if (!token.isNullOrEmpty()) {
                     withContext(Dispatchers.IO) {
@@ -520,7 +670,8 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun toggleDisplayMode() {
         if (isBusyTopology) return
-        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val ip = currentHost?.ip ?: lastConnectedIp
+        if (ip.isEmpty()) return
         val token = prefs.getString("token_$ip", null) ?: return
         val cur = lastDisplayState
         val targetArOnly = !(cur?.arOnlyMode ?: false)
@@ -590,7 +741,8 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun changeVirtualCount(newCountRaw: Int) {
         if (isBusyTopology) return
-        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val ip = currentHost?.ip ?: lastConnectedIp
+        if (ip.isEmpty()) return
         val token = prefs.getString("token_$ip", null) ?: return
         val arOnly = lastDisplayState?.arOnlyMode == true
         val minCount = if (arOnly) 1 else 0
@@ -661,7 +813,7 @@ class LauncherActivity : AppCompatActivity() {
                         }
                         lastDisplayState = st
                         updateDisplayControlUi(st)
-                        connectAndLoadSources()
+                        refreshOrAutoConnect()
                     } catch (e: Exception) {
                         statusText.text = "解像度変更エラー: ${e.message}"
                     }
@@ -802,7 +954,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun updateBulkMonitorButton() {
-        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
+        val ip = currentHost?.ip ?: lastConnectedIp
         if (areAllMonitorsOpen(ip)) {
             btnAllMons.text = "全モニターを閉じる"
             btnAllMons.setBackgroundColor(Color.parseColor("#0284C7"))
@@ -815,8 +967,8 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun toggleAllMonitors() {
-        val ip = if (lastConnectedIp.isNotEmpty()) lastConnectedIp else hostInput.text.toString().trim()
-        if (lastMonitors.isEmpty()) {
+        val ip = currentHost?.ip ?: lastConnectedIp
+        if (lastMonitors.isEmpty() || ip.isEmpty()) {
             Toast.makeText(this, "先にホストへ接続してモニター一覧を取得してください", Toast.LENGTH_SHORT).show()
             return
         }

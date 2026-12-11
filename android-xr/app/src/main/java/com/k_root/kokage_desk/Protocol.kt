@@ -13,9 +13,19 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 data class DiscoveredHost(
+    val hostId: String,
     val ip: String,
     val name: String,
     val port: Int,
+    val addresses: List<String> = listOf(ip),
+    val via: String = "LAN",
+)
+
+data class PairResult(
+    val token: String,
+    val hostId: String,
+    val name: String,
+    val addresses: List<String>,
 )
 
 data class MonitorItem(
@@ -94,6 +104,7 @@ object KokageProtocol {
                     val ip = pkt.address.hostAddress ?: continue
                     val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
                     found[ip] = DiscoveredHost(
+                        hostId = json.optString("id", "").ifEmpty { "ip:$ip" },
                         ip = ip,
                         name = json.optString("name", ip),
                         port = json.optInt("port", DEFAULT_TCP_PORT),
@@ -109,7 +120,46 @@ object KokageProtocol {
         return found.values.toList()
     }
 
-    fun pair(ip: String, port: Int, pin: String, deviceName: String): String {
+    fun fetchHostInfo(ip: String, port: Int = DEFAULT_TCP_PORT, timeoutMs: Int = 600, via: String? = null): DiscoveredHost? {
+        return try {
+            val url = URL("http://$ip:$port/api/info")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+            }
+            if (conn.responseCode !in 200..299) return null
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val json = JSONObject(text)
+            val id = json.optString("id", "").ifEmpty { "ip:$ip" }
+            val name = json.optString("name", ip).ifEmpty { ip }
+            val p = json.optInt("port", port)
+            val addrs = ArrayList<String>()
+            addrs.add(ip)
+            val arr = json.optJSONArray("addresses")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val a = arr.optString(i, "")
+                    if (a.isNotEmpty() && a !in addrs) {
+                        addrs.add(a)
+                    }
+                }
+            }
+            val detectedVia = via ?: if (ip.startsWith("100.")) "Tailscale" else "LAN"
+            DiscoveredHost(
+                hostId = id,
+                ip = ip,
+                name = name,
+                port = p,
+                addresses = addrs,
+                via = detectedVia,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun pair(ip: String, port: Int, pin: String, deviceName: String): PairResult {
         val url = URL("http://$ip:$port/api/pair")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -130,7 +180,21 @@ object KokageProtocol {
             throw IllegalStateException("Pair failed ($code): $text")
         }
         val json = JSONObject(text)
-        return json.getString("token")
+        val token = json.getString("token")
+        val hostId = json.optString("id", "").ifEmpty { "ip:$ip" }
+        val name = json.optString("name", ip).ifEmpty { ip }
+        val addrs = ArrayList<String>()
+        addrs.add(ip)
+        val arr = json.optJSONArray("addresses")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val a = arr.optString(i, "")
+                if (a.isNotEmpty() && a !in addrs) {
+                    addrs.add(a)
+                }
+            }
+        }
+        return PairResult(token = token, hostId = hostId, name = name, addresses = addrs)
     }
 
     fun fetchSources(ip: String, port: Int, token: String): SourcesResult {
