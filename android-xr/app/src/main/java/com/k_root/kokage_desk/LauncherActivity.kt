@@ -39,9 +39,9 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var codecBtn: Button
     private lateinit var btnAllMons: Button
 
-    private var selectedBitrateMbps = 40
+    private var selectedBitrateMbps = 50
     private var selectedFps = 60
-    private var selectedCodec = "hevc"
+    private var selectedCodec = "h264"
     private var lastMonitors: List<MonitorItem> = emptyList()
     private var lastSources: SourcesResult? = null
     private var lastConnectedIp: String = ""
@@ -130,12 +130,12 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(4), 0, dp(10))
         }
-        bitrateBtn = makeButton("画質: 40 Mbps", "#1E293B") {
+        bitrateBtn = makeButton("画質: 50 Mbps", "#1E293B") {
             selectedBitrateMbps = when (selectedBitrateMbps) {
-                25 -> 40
-                40 -> 60
-                60 -> 100
-                else -> 25
+                30 -> 50
+                50 -> 80
+                80 -> 120
+                else -> 30
             }
             bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
         }
@@ -143,8 +143,8 @@ class LauncherActivity : AppCompatActivity() {
             selectedFps = if (selectedFps == 60) 72 else 60
             fpsBtn.text = "FPS: $selectedFps"
         }
-        codecBtn = makeButton("コーデック: HEVC", "#1E293B") {
-            selectedCodec = if (selectedCodec == "hevc") "h264" else "hevc"
+        codecBtn = makeButton("コーデック: H264", "#1E293B") {
+            selectedCodec = if (selectedCodec == "h264") "hevc" else "h264"
             codecBtn.text = "コーデック: ${selectedCodec.uppercase()}"
         }
         btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {

@@ -421,11 +421,11 @@ private:
         std::string type = get_query_param(target, "type");
         std::string id = get_query_param(target, "id");
         std::string codecReq = get_query_param(target, "codec");
-        bool preferHevc = (codecReq != "h264");
+        bool preferHevc = (codecReq == "hevc");
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         uint32_t fps = (fpsReq == 72) ? 72u : 60u;
-        uint32_t bitrate = (brReq >= 2000000 && brReq <= 250000000) ? static_cast<uint32_t>(brReq) : 40000000u;
+        uint32_t bitrate = (brReq >= 2000000 && brReq <= 250000000) ? static_cast<uint32_t>(brReq) : 50000000u;
 
         bool isWindow = (type == "window");
         HMONITOR targetHmon = nullptr;

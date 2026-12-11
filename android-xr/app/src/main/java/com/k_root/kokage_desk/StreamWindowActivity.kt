@@ -72,8 +72,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var srcId = "0"
     private var srcLabel = "Kokage Desk"
     private var reqFps = 60
-    private var reqBitrate = 40_000_000
-    private var reqCodec = "hevc"
+    private var reqBitrate = 50_000_000
+    private var reqCodec = "h264"
     private var initSrcW = 1920
     private var initSrcH = 1080
 
@@ -90,8 +90,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         srcId = intent.getStringExtra("id") ?: "0"
         srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
         reqFps = intent.getIntExtra("fps", 60)
-        reqBitrate = intent.getIntExtra("bitrate", 40_000_000)
-        reqCodec = intent.getStringExtra("codec") ?: "hevc"
+        reqBitrate = intent.getIntExtra("bitrate", 50_000_000)
+        reqCodec = intent.getStringExtra("codec") ?: "h264"
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostIp, srcType, srcId).toString()
@@ -401,6 +401,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         val mbpsVal = (statBytes * 8.0) / (elapsedMs * 1000.0)
                         val codecTag = if (codecIsHevc) "HEVC" else "H264"
                         val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal)
+                        android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
                         mainHandler.post { statsText.text = msg }
                         statFrames = 0
                         statBytes = 0
@@ -459,8 +460,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val mc = MediaCodec.createDecoderByType("video/hevc")
             val fmt = MediaFormat.createVideoFormat("video/hevc", w, h).apply {
                 setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, reqFps)
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             }
             mc.configure(fmt, surf, null, 0)
@@ -490,6 +491,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 setByteBuffer("csd-1", ByteBuffer.wrap(pps))
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, reqFps)
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             }
             mc.configure(fmt, surf, null, 0)
