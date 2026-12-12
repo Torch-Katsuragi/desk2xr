@@ -45,6 +45,8 @@ object XrSpatialSceneController {
         val reformOptions: Any,
         var panelWidthM: Float,
         var panelHeightM: Float,
+        var baseWidthM: Float,
+        var baseHeightM: Float,
         var posX: Float,
         var posY: Float,
         var posZ: Float,
@@ -90,6 +92,7 @@ object XrSpatialSceneController {
         val mTxSetParent: Method
         val mTxSetPosition: Method
         val mTxSetOrientation: Method
+        val mTxSetScale: Method
         val mTxSetPassthroughState: Method
         val mTxEnableReform: Method
         val mTxSetCornerRadius: Method
@@ -213,6 +216,13 @@ object XrSpatialSceneController {
                 Float::class.javaPrimitiveType,
                 Float::class.javaPrimitiveType
             )
+            mTxSetScale = txClass.getMethod(
+                "setScale",
+                nodeClass,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType
+            )
             mTxSetPassthroughState = txClass.getMethod(
                 "setPassthroughState",
                 nodeClass,
@@ -299,6 +309,8 @@ object XrSpatialSceneController {
 
     private var hostRef: WeakReference<LauncherActivity>? = null
     @Volatile
+    private var spatialModeActive = false
+    @Volatile
     private var sceneAttached = false
     private var sceneNode: Any? = null
     private var windowLeashNode: Any? = null
@@ -309,21 +321,40 @@ object XrSpatialSceneController {
 
     fun isAvailable(): Boolean = api != null
 
+    fun isSpatialModeActive(): Boolean = api != null && spatialModeActive
+
     fun hasPanel(uriStr: String): Boolean = panels.containsKey(uriStr)
 
-    fun defaultPixelsPerMeter(): Float {
-        val a = api ?: return 1331.25f
-        return try {
-            val cfg = a.mGetConfig.invoke(a.extObj)
-            val ppm = if (a.mDefaultPpm.parameterCount == 1) {
-                val density = hostRef?.get()?.resources?.displayMetrics?.density ?: 1.33125f
-                a.mDefaultPpm.invoke(cfg, density) as Float
+    fun defaultPixelsPerMeter(): Float = 1331.25f
+
+    fun enableSpatialMode(activity: LauncherActivity, onReady: (() -> Unit)? = null) {
+        if (api == null) return
+        spatialModeActive = true
+        if (onReady != null) {
+            if (sceneAttached) {
+                mainHandler.post(onReady)
             } else {
-                a.mDefaultPpm.invoke(cfg) as Float
+                synchronized(pendingActions) {
+                    pendingActions.add(onReady)
+                }
             }
-            if (ppm > 100f) ppm else 1331.25f
-        } catch (_: Throwable) {
-            1331.25f
+        }
+        attachToLauncher(activity)
+    }
+
+    fun disableSpatialMode(activity: LauncherActivity) {
+        val a = api ?: return
+        spatialModeActive = false
+        synchronized(pendingActions) {
+            pendingActions.clear()
+        }
+        detachFromLauncher(activity)
+        try {
+            a.mRequestFullSpace.invoke(a.extObj, activity, false, activity.mainExecutor, a.makeConsumer { res ->
+                Log.i(TAG, "requestFullSpaceMode(false) -> $res")
+            })
+        } catch (t: Throwable) {
+            Log.w(TAG, "requestFullSpaceMode(false) failed: ${t.message}")
         }
     }
 
@@ -377,7 +408,7 @@ object XrSpatialSceneController {
             val caps = a.mStateGetCaps.invoke(stateObj) ?: return
             val hasUi = (a.mCapsGet.invoke(caps, CAP_SPATIAL_UI) as? Boolean) == true
             val hasEmbed = (a.mCapsGet.invoke(caps, CAP_ACTIVITY_EMBEDDING) as? Boolean) == true
-            if ((hasUi || hasEmbed) && !sceneAttached) {
+            if (spatialModeActive && (hasUi || hasEmbed) && !sceneAttached) {
                 attachSceneNow(activity)
             }
         } catch (t: Throwable) {
@@ -411,7 +442,7 @@ object XrSpatialSceneController {
                 try {
                     val evState = a.mEvGetState.invoke(ev) as Int
                     val evType = a.mEvGetType.invoke(ev) as Int
-                    if (evState == REFORM_STATE_END && evType == REFORM_TYPE_MOVE) {
+                    if (evType == REFORM_TYPE_MOVE) {
                         val p = a.mEvGetPos.invoke(ev)
                         val o = a.mEvGetOri.invoke(ev)
                         val tx = a.mCreateNodeTx.invoke(a.extObj)
@@ -425,12 +456,29 @@ object XrSpatialSceneController {
                         )
                         a.mTxApply.invoke(tx)
                         a.mTxClose.invoke(tx)
+                    } else if (evType == REFORM_TYPE_RESIZE) {
+                        val sz = a.mEvGetSize.invoke(ev)
+                        val nw = a.fVec3X.getFloat(sz).coerceIn(0.45f, 2.20f)
+                        val nh = a.fVec3Y.getFloat(sz).coerceIn(0.30f, 1.40f)
+                        val opts = launcherReformOpts
+                        if (opts != null) {
+                            a.mRefSetCurrentSize.invoke(opts, a.newVec3(nw, nh, 0.01f))
+                            val tx = a.mCreateNodeTx.invoke(a.extObj)
+                            a.mTxEnableReform.invoke(tx, leash, opts)
+                            a.mTxApply.invoke(tx)
+                            a.mTxClose.invoke(tx)
+                        }
+                        if (evState == REFORM_STATE_END) {
+                            val pxW = (nw * ppm).roundToInt().coerceIn(640, 2600)
+                            val pxH = (nh * ppm).roundToInt().coerceIn(400, 1800)
+                            a.mSetMainWindowSize.invoke(a.extObj, activity, pxW, pxH, activity.mainExecutor, a.makeConsumer {})
+                        }
                     }
                 } catch (_: Throwable) {}
             }
             val refOpts = a.mCreateReformOptions.invoke(a.extObj, activity.mainExecutor, refCb)!!
             a.mRefSetEnabled.invoke(refOpts, ALLOW_MOVE or ALLOW_RESIZE)
-            a.mRefSetFlags.invoke(refOpts, FLAG_ALLOW_SYSTEM_MOVEMENT or FLAG_POSE_RELATIVE_TO_PARENT)
+            a.mRefSetFlags.invoke(refOpts, FLAG_POSE_RELATIVE_TO_PARENT)
             a.mRefSetCurrentSize.invoke(refOpts, a.newVec3(winW / ppm, winH / ppm, 0.01f))
             launcherReformOpts = refOpts
 
@@ -508,6 +556,8 @@ object XrSpatialSceneController {
                 reformOptions = Any(),
                 panelWidthM = pose.widthM,
                 panelHeightM = pose.heightM,
+                baseWidthM = pose.widthM,
+                baseHeightM = pose.heightM,
                 posX = pose.posX,
                 posY = pose.posY,
                 posZ = pose.posZ,
@@ -524,7 +574,7 @@ object XrSpatialSceneController {
             }
             val refOpts = a.mCreateReformOptions.invoke(a.extObj, activity.mainExecutor, refCb)!!
             a.mRefSetEnabled.invoke(refOpts, ALLOW_MOVE or ALLOW_RESIZE)
-            a.mRefSetFlags.invoke(refOpts, FLAG_ALLOW_SYSTEM_MOVEMENT or FLAG_POSE_RELATIVE_TO_PARENT)
+            a.mRefSetFlags.invoke(refOpts, FLAG_POSE_RELATIVE_TO_PARENT)
             a.mRefSetFixedAspect.invoke(refOpts, aspect)
             a.mRefSetCurrentSize.invoke(refOpts, a.newVec3(pose.widthM, pose.heightM, 0.01f))
             a.mRefSetMinSize.invoke(refOpts, a.newVec3(0.40f, 0.24f, 0.01f))
@@ -584,26 +634,35 @@ object XrSpatialSceneController {
                 live.quatZ = a.fQuatZ.getFloat(o)
                 live.quatW = a.fQuatW.getFloat(o)
                 live.lastMovedAtMs = System.currentTimeMillis()
-                if (evState == REFORM_STATE_END) {
-                    val tx = a.mCreateNodeTx.invoke(a.extObj)
-                    a.mTxSetPosition.invoke(tx, live.node, live.posX, live.posY, live.posZ)
-                    a.mTxSetOrientation.invoke(tx, live.node, live.quatX, live.quatY, live.quatZ, live.quatW)
-                    a.mTxApply.invoke(tx)
-                    a.mTxClose.invoke(tx)
-                }
+                val tx = a.mCreateNodeTx.invoke(a.extObj)
+                a.mTxSetPosition.invoke(tx, live.node, live.posX, live.posY, live.posZ)
+                a.mTxSetOrientation.invoke(tx, live.node, live.quatX, live.quatY, live.quatZ, live.quatW)
+                a.mTxApply.invoke(tx)
+                a.mTxClose.invoke(tx)
             } else if (evType == REFORM_TYPE_RESIZE) {
                 val sz = a.mEvGetSize.invoke(ev)
                 val aspect = live.srcW.toFloat() / live.srcH.toFloat()
-                live.panelWidthM = a.fVec3X.getFloat(sz).coerceIn(0.40f, 3.40f)
-                live.panelHeightM = (live.panelWidthM / aspect).coerceIn(0.24f, 2.20f)
-                a.mRefSetCurrentSize.invoke(live.reformOptions, a.newVec3(live.panelWidthM, live.panelHeightM, 0.01f))
+                val newW = a.fVec3X.getFloat(sz).coerceIn(0.40f, 3.40f)
+                val newH = (newW / aspect).coerceIn(0.24f, 2.20f)
+                live.panelWidthM = newW
+                live.panelHeightM = newH
+                a.mRefSetCurrentSize.invoke(live.reformOptions, a.newVec3(newW, newH, 0.01f))
                 val tx = a.mCreateNodeTx.invoke(a.extObj)
+                if (evState == REFORM_STATE_END) {
+                    live.baseWidthM = newW
+                    live.baseHeightM = newH
+                    a.mTxSetScale.invoke(tx, live.node, 1.0f, 1.0f, 1.0f)
+                } else {
+                    val sx = (newW / live.baseWidthM.coerceAtLeast(0.1f)).coerceIn(0.25f, 4.0f)
+                    val sy = (newH / live.baseHeightM.coerceAtLeast(0.1f)).coerceIn(0.25f, 4.0f)
+                    a.mTxSetScale.invoke(tx, live.node, sx, sy, 1.0f)
+                }
                 a.mTxEnableReform.invoke(tx, live.node, live.reformOptions)
                 a.mTxApply.invoke(tx)
                 a.mTxClose.invoke(tx)
                 if (evState == REFORM_STATE_END) {
-                    val pxW = (live.panelWidthM * ppm).roundToInt().coerceIn(640, 3408)
-                    val pxH = (live.panelHeightM * ppm).roundToInt().coerceIn(360, 2396)
+                    val pxW = (newW * ppm).roundToInt().coerceIn(640, 3408)
+                    val pxH = (newH * ppm).roundToInt().coerceIn(360, 2396)
                     a.mPanelSetBounds.invoke(live.panel, Rect(0, 0, pxW, pxH))
                 }
             }
@@ -620,9 +679,12 @@ object XrSpatialSceneController {
         val pxH = rawH.coerceIn(360, 2396)
         rec.panelWidthM = (pxW / ppm).coerceIn(0.40f, 3.40f)
         rec.panelHeightM = (pxH / ppm).coerceIn(0.24f, 2.20f)
+        rec.baseWidthM = rec.panelWidthM
+        rec.baseHeightM = rec.panelHeightM
         try {
             a.mRefSetCurrentSize.invoke(rec.reformOptions, a.newVec3(rec.panelWidthM, rec.panelHeightM, 0.01f))
             val tx = a.mCreateNodeTx.invoke(a.extObj)
+            a.mTxSetScale.invoke(tx, rec.node, 1.0f, 1.0f, 1.0f)
             a.mTxEnableReform.invoke(tx, rec.node, rec.reformOptions)
             a.mTxApply.invoke(tx)
             a.mTxClose.invoke(tx)
@@ -673,11 +735,14 @@ object XrSpatialSceneController {
             rec.quatW = pose.quatW
             rec.panelWidthM = pose.widthM
             rec.panelHeightM = pose.heightM
+            rec.baseWidthM = pose.widthM
+            rec.baseHeightM = pose.heightM
             try {
                 a.mRefSetCurrentSize.invoke(rec.reformOptions, a.newVec3(pose.widthM, pose.heightM, 0.01f))
                 val tx = a.mCreateNodeTx.invoke(a.extObj)
                 a.mTxSetPosition.invoke(tx, rec.node, pose.posX, pose.posY, pose.posZ)
                 a.mTxSetOrientation.invoke(tx, rec.node, pose.quatX, pose.quatY, pose.quatZ, pose.quatW)
+                a.mTxSetScale.invoke(tx, rec.node, 1.0f, 1.0f, 1.0f)
                 a.mTxEnableReform.invoke(tx, rec.node, rec.reformOptions)
                 a.mTxApply.invoke(tx)
                 a.mTxClose.invoke(tx)

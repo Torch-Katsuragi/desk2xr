@@ -49,6 +49,8 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var virtCountBtn: Button
+    private lateinit var spatialModeBtn: Button
+    private lateinit var realignBtn: Button
     private lateinit var spkBtn: Button
     private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
@@ -79,7 +81,6 @@ class LauncherActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
-        XrSpatialSceneController.attachToLauncher(this)
         StreamWindowRegistry.purgeZombieTasks(this)
         handleControlIntent(intent)
         buildUi()
@@ -226,12 +227,22 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(virtCountBtn)
         vddRow.addView(spacer(4))
         vddRow.addView(btnVirtPlus)
+        spatialModeBtn = makeButton("3D専有配置: OFF", "#334155") {
+            toggleSpatialAutoLayoutMode()
+        }.apply {
+            visibility = if (XrSpatialSceneController.isAvailable()) View.VISIBLE else View.GONE
+        }
+        realignBtn = makeButton("配置整列", "#334155") {
+            XrSpatialSceneController.realignOpenMonitors(lastMonitors)
+        }.apply {
+            visibility = View.GONE
+        }
         vddRow.addView(spacer(10))
         vddRow.addView(btnAllMons)
         vddRow.addView(spacer(8))
-        vddRow.addView(makeButton("配置整列", "#334155") {
-            XrSpatialSceneController.realignOpenMonitors(lastMonitors)
-        })
+        vddRow.addView(spatialModeBtn)
+        vddRow.addView(spacer(6))
+        vddRow.addView(realignBtn)
         root.addView(vddRow)
 
         // Row 2: Audio & Stream quality controls
@@ -1059,6 +1070,36 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun toggleSpatialAutoLayoutMode() {
+        val hostKey = currentHostKey()
+        val prevOpenIds = lastMonitors.filter {
+            StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id))
+        }.map { it.id }
+
+        if (XrSpatialSceneController.isSpatialModeActive()) {
+            XrSpatialSceneController.disableSpatialMode(this)
+            spatialModeBtn.text = "3D専有配置: OFF"
+            spatialModeBtn.setBackgroundColor(Color.parseColor("#334155"))
+            realignBtn.visibility = View.GONE
+            refreshToggleStates()
+        } else {
+            StreamWindowRegistry.closeAll(this)
+            spatialModeBtn.text = "3D専有配置: ON"
+            spatialModeBtn.setBackgroundColor(Color.parseColor("#0284C7"))
+            realignBtn.visibility = View.VISIBLE
+            XrSpatialSceneController.enableSpatialMode(this) {
+                val ip = currentHost?.ip ?: lastConnectedIp
+                if (ip.isNotEmpty() && prevOpenIds.isNotEmpty()) {
+                    val toReopen = lastMonitors.filter { it.id in prevOpenIds }
+                    for (m in toReopen) {
+                        openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height, m)
+                    }
+                    refreshToggleStates()
+                }
+            }
+        }
+    }
+
     private fun toggleAllMonitors() {
         val ip = currentHost?.ip ?: lastConnectedIp
         if (lastMonitors.isEmpty() || ip.isEmpty()) {
@@ -1145,7 +1186,7 @@ class LauncherActivity : AppCompatActivity() {
             intent.putExtra("srcHeight", srcH)
         }
 
-        if (XrSpatialSceneController.isAvailable() &&
+        if (XrSpatialSceneController.isSpatialModeActive() &&
             XrSpatialSceneController.openStreamPanel(this, uri, configureExtras, type, id, srcW, srcH, monItem, lastMonitors)
         ) {
             return
