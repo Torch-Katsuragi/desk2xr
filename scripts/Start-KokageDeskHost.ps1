@@ -3,7 +3,8 @@ param(
     [switch]$Stop,
     [switch]$NoAutoStart,
     [switch]$UnregisterAutoStart,
-    [string]$Pin = "246810"
+    [switch]$ShowUi,
+    [string]$Pin = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,8 +79,11 @@ try {
     Write-Host "host.log is locked by another process; using fallback log: $LogPath"
 }
 
+$pinArg = if ([string]::IsNullOrWhiteSpace($Pin)) { "" } else { "--pin $Pin " }
+$uiArg = if ($ShowUi) { "--show-ui" } else { "--minimized" }
+
 if (-not $NoAutoStart) {
-    $runCmd = "conhost.exe --headless cmd.exe /c `"`"$ExePath`" --pin $Pin > `"$LogPath`" 2>&1`""
+    $runCmd = "`"$ExePath`" --minimized"
     if (-not (Test-Path $RunRegPath)) {
         New-Item -Path $RunRegPath -Force | Out-Null
     }
@@ -87,7 +91,7 @@ if (-not $NoAutoStart) {
 }
 
 $taskName = "KokageDeskHost"
-$arg = "/c start `"`" conhost.exe --headless cmd.exe /c `"`"$ExePath`" --pin $Pin > `"$LogPath`" 2>&1`""
+$arg = "/c start `"`" `"$ExePath`" $pinArg$uiArg"
 $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $arg
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName

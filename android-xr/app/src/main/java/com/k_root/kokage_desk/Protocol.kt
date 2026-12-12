@@ -27,6 +27,19 @@ data class PairResult(
     val hostId: String,
     val name: String,
     val addresses: List<String>,
+    val vddAvailable: Boolean? = null,
+    val recommendedCodec: String? = null,
+)
+
+data class QrPairPayload(
+    val hostId: String,
+    val name: String,
+    val port: Int,
+    val ips: List<String>,
+    val otk: String,
+    val pin: String,
+    val recommendedCodec: String?,
+    val vddAvailable: Boolean?,
 )
 
 data class MonitorItem(
@@ -77,6 +90,8 @@ data class SourcesResult(
 )
 
 object KokageProtocol {
+    const val PC_HOST_DOWNLOAD_URL = "https://github.com/Torch-Katsuragi/kokage-desk/releases/latest"
+    const val PC_HOST_DISPLAY_URL = "github.com/Torch-Katsuragi/kokage-desk/releases"
     const val DEFAULT_TCP_PORT = 49152
     const val DEFAULT_UDP_PORT = 49153
     const val KDV1_MAGIC = 0x4B445631
@@ -189,7 +204,41 @@ object KokageProtocol {
         }
     }
 
-    fun pair(ip: String, port: Int, pin: String, deviceName: String): PairResult {
+    fun parsePairingQr(raw: String): QrPairPayload? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("kokagedesk://pair", ignoreCase = true)) return null
+        return try {
+            val uri = android.net.Uri.parse(trimmed)
+            val hostId = uri.getQueryParameter("id")?.trim() ?: ""
+            val name = uri.getQueryParameter("n")?.trim().orEmpty().ifEmpty { "Windows PC" }
+            val port = uri.getQueryParameter("p")?.toIntOrNull() ?: DEFAULT_TCP_PORT
+            val ipCsv = uri.getQueryParameter("ip") ?: ""
+            val ips = ipCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val otk = uri.getQueryParameter("otk")?.trim() ?: ""
+            val pin = uri.getQueryParameter("pin")?.trim() ?: ""
+            if (otk.isEmpty() && pin.isEmpty()) return null
+            val codec = uri.getQueryParameter("c")?.trim()?.takeIf { it.isNotEmpty() }
+            val vdd = when (uri.getQueryParameter("vdd")) {
+                "1", "true" -> true
+                "0", "false" -> false
+                else -> null
+            }
+            QrPairPayload(
+                hostId = hostId,
+                name = name,
+                port = port,
+                ips = ips,
+                otk = otk,
+                pin = pin,
+                recommendedCodec = codec,
+                vddAvailable = vdd,
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun pair(ip: String, port: Int, secret: String, deviceName: String, isOneTimeKey: Boolean = false): PairResult {
         val url = URL("http://$ip:$port/api/pair")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -201,7 +250,11 @@ object KokageProtocol {
         }
         try {
             val body = JSONObject().apply {
-                put("pin", pin)
+                if (isOneTimeKey) {
+                    put("otk", secret)
+                } else {
+                    put("pin", secret)
+                }
                 put("device_name", deviceName)
             }.toString().toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(body) }
@@ -226,7 +279,16 @@ object KokageProtocol {
                     }
                 }
             }
-            return PairResult(token = token, hostId = hostId, name = name, addresses = addrs)
+            val vddAvail = if (json.has("vdd_available")) json.optBoolean("vdd_available") else null
+            val recCodec = json.optString("recommended_codec", "").ifEmpty { null }
+            return PairResult(
+                token = token,
+                hostId = hostId,
+                name = name,
+                addresses = addrs,
+                vddAvailable = vddAvail,
+                recommendedCodec = recCodec,
+            )
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}
         }

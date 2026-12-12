@@ -1,5 +1,5 @@
 param(
-    [string]$Serial = "198.51.100.2:44333"
+    [string]$Serial = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,7 +12,9 @@ if (-not (Test-Path $ApkPath)) {
     exit 1
 }
 
-try { adb connect $Serial 2>$null | Out-Null } catch {}
+if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+    try { adb connect $Serial 2>$null | Out-Null } catch {}
+}
 
 $devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
 $onlineSerials = @($devLines | ForEach-Object { ($_ -split '\s+')[0] })

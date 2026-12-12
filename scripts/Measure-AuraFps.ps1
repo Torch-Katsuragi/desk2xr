@@ -1,5 +1,5 @@
 param(
-    [string]$Serial = "198.51.100.2:44333",
+    [string]$Serial = "",
     [int]$DurationSec = 3,
     [double]$MinFps = 25.0,
     [int]$CenterX = [int]::MinValue,
@@ -9,7 +9,14 @@ param(
 $ErrorActionPreference = "Stop"
 $env:Path = "C:\Android\Sdk\platform-tools;" + $env:Path
 
-adb connect $Serial | Out-Null
+if ([string]::IsNullOrWhiteSpace($Serial)) {
+    $devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
+    if (-not $devLines) { throw "No ADB device connected" }
+    $Serial = (($devLines | Select-Object -First 1) -split '\s+')[0]
+}
+if ($Serial -match '^\d+\.\d+\.\d+\.\d+:\d+$') {
+    adb connect $Serial | Out-Null
+}
 
 # Launch an Interactive Session-1 WinForms animator across ALL active screens so DWM emits genuine 60Hz updates
 # simultaneously on every physical and virtual monitor without hijacking the user's cursor.

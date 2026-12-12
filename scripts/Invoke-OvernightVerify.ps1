@@ -1,6 +1,6 @@
 ﻿param(
-    [string]$Serial = "198.51.100.2:44333",
-    [string]$Pin = "246810"
+    [string]$Serial = "",
+    [string]$Pin = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +12,20 @@ $startScript = Join-Path $PSScriptRoot "Start-KokageDeskHost.ps1"
 $fpsScript = Join-Path $PSScriptRoot "Measure-AuraFps.ps1"
 $inputScript = Join-Path $PSScriptRoot "Test-KokageInput.ps1"
 
+if ([string]::IsNullOrWhiteSpace($Pin)) {
+    $cfgPath = Join-Path $root "host-windows\build\host_config.json"
+    if (Test-Path $cfgPath) {
+        $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+        $Pin = $cfg.pairing_pin
+    }
+    if ([string]::IsNullOrWhiteSpace($Pin)) {
+        $Pin = "246810"
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Serial)) {
+    $devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
+    if ($devLines) { $Serial = (($devLines | Select-Object -First 1) -split '\s+')[0] }
+}
 Write-Host "=== 1. Host Self-Test ==="
 Stop-Process -Name "kokage-desk-host" -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300

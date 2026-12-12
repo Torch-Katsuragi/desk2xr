@@ -1,0 +1,119 @@
+﻿param(
+    [switch]$IncludeHistory
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$findings = New-Object System.Collections.Generic.List[string]
+
+function Add-Finding([string]$msg) {
+    $findings.Add($msg)
+}
+
+# 1. Dynamic machine-specific identifiers gathered only at runtime (never hardcoded in repo)
+$dynTerms = New-Object System.Collections.Generic.List[string]
+if ($env:USERNAME -and $env:USERNAME.Length -ge 3) { $dynTerms.Add($env:USERNAME) }
+if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 4) { $dynTerms.Add($env:COMPUTERNAME) }
+
+try {
+    $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } |
+        Select-Object -ExpandProperty IPAddress
+    foreach ($ip in $ips) {
+        if ($ip -and $ip.Length -ge 7) { $dynTerms.Add($ip) }
+    }
+} catch {}
+
+try {
+    $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
+    if ($adbCmd) {
+        $devLines = & adb devices 2>$null | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+(device|offline|unauthorized)\b' }
+        foreach ($ln in $devLines) {
+            $serial = ($ln -split '\s+')[0]
+            if ($serial -and $serial -notmatch '^127\.0\.0\.1:' -and $serial.Length -ge 6) {
+                $dynTerms.Add($serial)
+            }
+        }
+    }
+} catch {}
+
+$localTermsPath = Join-Path $RepoRoot ".privacy-terms.local"
+if (Test-Path $localTermsPath) {
+    foreach ($line in (Get-Content $localTermsPath -Encoding UTF8)) {
+        $t = $line.Trim()
+        if ($t.Length -ge 3 -and -not $t.StartsWith("#")) {
+            $dynTerms.Add($t)
+        }
+    }
+}
+$dynTerms = @($dynTerms | Select-Object -Unique)
+
+# 2. Generic sensitive patterns
+$genericPatterns = @(
+    @{ Name = "WindowsUserPath"; Pattern = 'C:\\Users\\[A-Za-z0-9_.-]{2,}' },
+    @{ Name = "MacUserPath"; Pattern = '/Users/[A-Za-z0-9_.-]{2,}' },
+    @{ Name = "JpPhone"; Pattern = '\b0[5789]0-\d{4}-\d{4}\b' },
+    @{ Name = "JpPostal"; Pattern = '〒\s*\d{3}-\d{4}' },
+    @{ Name = "PrivateKey"; Pattern = '-----BEGIN [A-Z ]*PRIVATE KEY-----' },
+    @{ Name = "PairedTokens"; Pattern = '"paired_tokens"\s*:\s*\[\s*"[0-9a-f]{16,}"' },
+    @{ Name = "HardcodedLanIp"; Pattern = '\b192\.168\.\d{1,3}\.\d{1,3}\b' }
+)
+
+# 3. Scan all tracked files
+$tracked = & git -C $RepoRoot ls-files
+foreach ($rel in $tracked) {
+    $full = Join-Path $RepoRoot $rel
+    if (-not (Test-Path $full -PathType Leaf)) { continue }
+    $ext = [IO.Path]::GetExtension($rel).ToLowerInvariant()
+    if ($ext -in @('.png', '.jpg', '.jpeg', '.webp', '.ico', '.exe', '.dll', '.lib', '.jar', '.zip', '.apk', '.aab')) { continue }
+
+    $lines = Get-Content $full -Encoding UTF8 -ErrorAction SilentlyContinue
+    if (-not $lines) { continue }
+    for ($idx = 0; $idx -lt $lines.Count; $idx++) {
+        $ln = $lines[$idx]
+        $lineNo = $idx + 1
+        foreach ($term in $dynTerms) {
+            if ($ln.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                Add-Finding "${rel}:${lineNo} matched dynamic local identifier ($($term.Substring(0, [Math]::Min(3, $term.Length)))...)"
+            }
+        }
+        foreach ($gp in $genericPatterns) {
+            if ($ln -match $gp.Pattern) {
+                if ($gp.Name -eq "HardcodedLanIp" -and ($ln -match '192\.168\.x\.x')) { continue }
+                Add-Finding "${rel}:${lineNo} matched $($gp.Name)"
+            }
+        }
+    }
+}
+
+# 4. Check git commit authors
+$commits = & git -C $RepoRoot log --all --format="%h|%an|%ae|%s"
+foreach ($c in $commits) {
+    $parts = $c -split '\|', 4
+    if ($parts.Count -lt 3) { continue }
+    $hash = $parts[0]
+    $email = $parts[2]
+    if ($email -notmatch '@users\.noreply\.github\.com$') {
+        Add-Finding "git commit $hash has non-noreply author email: $email"
+    }
+}
+
+if ($IncludeHistory) {
+    foreach ($term in $dynTerms) {
+        $histMatches = & git -C $RepoRoot log --all -S $term --oneline 2>$null
+        foreach ($hm in $histMatches) {
+            Add-Finding "git history matched dynamic term in commit: $hm"
+        }
+    }
+}
+
+if ($findings.Count -gt 0) {
+    Write-Host "PRIVACY_CHECK_FAILED ($($findings.Count) issue(s)):"
+    foreach ($f in $findings) {
+        Write-Host "  - $f"
+    }
+    exit 1
+}
+
+Write-Host "PRIVACY_CHECK_PASSED (tracked files=$($tracked.Count), commits=$($commits.Count))"
+exit 0

@@ -202,10 +202,45 @@ inline std::string get_query_param(const std::string& target, const std::string&
     return {};
 }
 
+inline std::string url_encode_utf8(const std::string& s) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+inline std::string detect_recommended_codec() {
+    winrt::com_ptr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void())) && factory) {
+        for (UINT i = 0;; ++i) {
+            winrt::com_ptr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(i, adapter.put()) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && desc.VendorId == 0x10DE) {
+                    return "hevc10";
+                }
+            }
+        }
+    }
+    return "hevc";
+}
+
 class KokageHostServer {
 public:
     KokageHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
         : m_cfg(std::move(cfg)),
+          m_oneTimeKey(random_hex(8)),
           m_tcpPort(tcpPort),
           m_udpPort(udpPort),
           m_displayMgr(std::move(exeDir), [this]() -> size_t {
@@ -214,6 +249,81 @@ public:
           }) {}
 
     ~KokageHostServer() { stop(); }
+
+    void set_on_paired_callback(std::function<void(const std::string&)> cb) {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        m_onPairedCallback = std::move(cb);
+    }
+
+    std::string server_name() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_cfg.server_name;
+    }
+
+    std::string pairing_pin() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_cfg.pairing_pin;
+    }
+
+    uint16_t tcp_port() const { return m_tcpPort; }
+
+    bool has_paired_clients() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return !m_cfg.paired_tokens.empty();
+    }
+
+    std::string last_paired_device() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_lastPairedDevice;
+    }
+
+    size_t active_stream_count() {
+        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+        return m_activeStreams.size();
+    }
+
+    bool is_ar_only() const { return m_displayMgr.is_ar_only_mode(); }
+    bool is_vdd_installed() const { return m_displayMgr.is_vdd_available(); }
+
+    void force_restore_displays() {
+        std::string err;
+        m_displayMgr.set_ar_only_mode(false, 0, err);
+    }
+
+    std::string regenerate_one_time_key() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        m_oneTimeKey = random_hex(8);
+        return m_oneTimeKey;
+    }
+
+    std::string build_pairing_qr_uri() {
+        std::string hid, name, otk;
+        {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            hid = m_cfg.host_id;
+            name = m_cfg.server_name;
+            otk = m_oneTimeKey;
+        }
+        auto addrs = get_local_ipv4_addresses();
+        std::string ipCsv;
+        size_t maxIps = std::min<size_t>(4, addrs.size());
+        for (size_t i = 0; i < maxIps; ++i) {
+            if (i > 0) ipCsv.push_back(',');
+            ipCsv += addrs[i];
+        }
+        std::string codec = detect_recommended_codec();
+        bool vdd = m_displayMgr.is_vdd_available();
+        std::ostringstream oss;
+        oss << "kokagedesk://pair?v=1"
+            << "&id=" << url_encode_utf8(hid)
+            << "&n=" << url_encode_utf8(name)
+            << "&p=" << m_tcpPort
+            << "&ip=" << url_encode_utf8(ipCsv)
+            << "&otk=" << url_encode_utf8(otk)
+            << "&c=" << codec
+            << "&vdd=" << (vdd ? "1" : "0");
+        return oss.str();
+    }
 
     void stop() {
         m_stop.store(true);
@@ -457,24 +567,46 @@ private:
 
         if (method == "POST" && path == "/api/pair") {
             std::string pin = extract_json_string(body, "pin");
-            std::lock_guard<std::mutex> lock(m_cfgMutex);
-            if (pin != m_cfg.pairing_pin) {
-                send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
-                return;
+            std::string otk = extract_json_string(body, "otk");
+            std::string devName = extract_json_string(body, "device_name");
+            std::function<void(const std::string&)> onPairedCb;
+            std::string respJson;
+            {
+                std::lock_guard<std::mutex> lock(m_cfgMutex);
+                bool otkValid = (!otk.empty() && otk == m_oneTimeKey);
+                bool pinValid = (!pin.empty() && pin == m_cfg.pairing_pin);
+                if (!otkValid && !pinValid) {
+                    send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
+                    return;
+                }
+                if (otkValid) {
+                    m_oneTimeKey = random_hex(8);
+                }
+                std::string token = random_hex(24);
+                m_cfg.paired_tokens.push_back(token);
+                save_host_config(m_cfg);
+                m_lastPairedDevice = devName.empty() ? "Android XR" : devName;
+                onPairedCb = m_onPairedCallback;
+
+                auto addrs = get_local_ipv4_addresses();
+                bool usbWired = is_wired_usb_client_ip(clientIp);
+                bool vdd = m_displayMgr.is_vdd_available();
+                std::string codec = detect_recommended_codec();
+                std::ostringstream oss;
+                oss << "{\"ok\":true,"
+                    << "\"token\":\"" << token << "\","
+                    << "\"id\":\"" << json_escape(m_cfg.host_id) << "\","
+                    << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
+                    << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
+                    << "\"vdd_available\":" << (vdd ? "true" : "false") << ","
+                    << "\"recommended_codec\":\"" << codec << "\","
+                    << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
+                respJson = oss.str();
             }
-            std::string token = random_hex(24);
-            m_cfg.paired_tokens.push_back(token);
-            save_host_config(m_cfg);
-            auto addrs = get_local_ipv4_addresses();
-            bool usbWired = is_wired_usb_client_ip(clientIp);
-            std::ostringstream oss;
-            oss << "{\"ok\":true,"
-                << "\"token\":\"" << token << "\","
-                << "\"id\":\"" << json_escape(m_cfg.host_id) << "\","
-                << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
-                << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
-                << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
-            send_http_json(s, 200, "OK", oss.str());
+            send_http_json(s, 200, "OK", respJson);
+            if (onPairedCb) {
+                onPairedCb(devName.empty() ? "Android XR" : devName);
+            }
             return;
         }
 
@@ -1185,6 +1317,9 @@ private:
     }
 
     HostConfig m_cfg;
+    std::string m_oneTimeKey;
+    std::string m_lastPairedDevice;
+    std::function<void(const std::string&)> m_onPairedCallback;
     std::mutex m_cfgMutex;
     struct ActiveStream {
         std::string key;

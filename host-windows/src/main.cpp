@@ -18,6 +18,8 @@
 #include "encoder_nvenc.hpp"
 #include "server.hpp"
 #include "thumbnail.hpp"
+#include "qr_encode.hpp"
+#include "gui_win.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -120,6 +122,14 @@ int run_self_test() {
         std::printf("WARN: no eligible app windows visible for window test\n");
     }
 
+    QrMatrix qr;
+    std::string sampleUri = "kokagedesk://pair?v=1&id=0123456789abcdef0123456789abcdef&n=TestPC&p=49152&ip=192.0.2.10&otk=0123456789abcdef&c=hevc10&vdd=1";
+    if (!encode_qr_byte_mode(sampleUri, qr) || qr.size < 21 || !qr.get(0, 0) || !qr.get(qr.size - 1, 0) || !qr.get(0, qr.size - 1)) {
+        std::fprintf(stderr, "FAIL: QR encoder self-test failed\n");
+        return 5;
+    }
+    std::printf("PASS [QR]: encoded %zu bytes into %dx%d matrix\n", sampleUri.size(), qr.size, qr.size);
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }
@@ -136,6 +146,7 @@ std::string get_exe_dir() {
 } // namespace
 
 int main(int argc, char** argv) {
+    AttachConsole(ATTACH_PARENT_PROCESS);
     timeBeginPeriod(1);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetConsoleOutputCP(CP_UTF8);
@@ -156,6 +167,11 @@ int main(int argc, char** argv) {
 
     bool selfTest = false;
     bool restoreDisplays = false;
+    bool installFlag = false;
+    bool uninstallFlag = false;
+    bool headlessFlag = false;
+    bool minimizedFlag = false;
+    bool showUiFlag = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -163,13 +179,32 @@ int main(int argc, char** argv) {
             selfTest = true;
         } else if (arg == "--restore-displays") {
             restoreDisplays = true;
+        } else if (arg == "--install") {
+            installFlag = true;
+        } else if (arg == "--uninstall") {
+            uninstallFlag = true;
+        } else if (arg == "--headless") {
+            headlessFlag = true;
+        } else if (arg == "--minimized") {
+            minimizedFlag = true;
+        } else if (arg == "--show-ui") {
+            showUiFlag = true;
         } else if (arg == "--pin" && i + 1 < argc) {
             pinOverride = argv[++i];
         }
     }
 
     int rc = 0;
-    if (restoreDisplays) {
+    if (installFlag) {
+        std::wstring msg;
+        bool ok = kokage::install_host_to_local_appdata(true, msg);
+        std::printf("Install: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
+    } else if (uninstallFlag) {
+        kokage::uninstall_host_from_local_appdata();
+        std::printf("Uninstall: OK\n");
+        rc = 0;
+    } else if (restoreDisplays) {
         kokage::DisplayTopologyManager mgr(get_exe_dir(), nullptr);
         std::string err;
         bool ok = mgr.set_ar_only_mode(false, 0, err);
@@ -180,6 +215,12 @@ int main(int argc, char** argv) {
     } else {
         HANDLE singletonMutex = CreateMutexW(nullptr, FALSE, L"Local\\KokageDeskHostSingleton");
         if (singletonMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (!minimizedFlag && !headlessFlag) {
+                HWND existing = FindWindowW(kokage::KOKAGE_GUI_WND_CLASS, nullptr);
+                if (existing) {
+                    PostMessageW(existing, kokage::WM_KOKAGE_SHOW_EXIST, 0, 0);
+                }
+            }
             std::printf("[kokage-desk-host] Already running; exiting duplicate instance.\n");
             CloseHandle(singletonMutex);
             rc = 0;
@@ -187,10 +228,16 @@ int main(int argc, char** argv) {
             std::string exeDir = get_exe_dir();
             std::string cfgPath = exeDir + "\\host_config.json";
             kokage::HostConfig cfg = kokage::load_or_init_config(cfgPath, pinOverride);
+            bool startMin = minimizedFlag && !showUiFlag && !cfg.paired_tokens.empty();
             kokage::KokageHostServer srv(cfg, exeDir, 49152, 49153);
             g_server = &srv;
             SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-            if (!srv.run()) rc = 1;
+            if (headlessFlag) {
+                if (!srv.run()) rc = 1;
+            } else {
+                kokage::KokageHostGui gui(srv, startMin);
+                rc = gui.run();
+            }
             g_server = nullptr;
             if (singletonMutex) CloseHandle(singletonMutex);
         }

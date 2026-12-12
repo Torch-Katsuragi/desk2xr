@@ -53,6 +53,7 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var displayStageFrame: FrameLayout
     private lateinit var displayCanvas: DisplayCanvasView
+    private lateinit var onboardingCard: LinearLayout
     private lateinit var gearOverlayCard: LinearLayout
     private lateinit var gearHeaderTitle: TextView
     private lateinit var gearScrollView: ScrollView
@@ -126,6 +127,15 @@ class LauncherActivity : AppCompatActivity() {
         if (ctrlIntent?.getBooleanExtra("close_all_streams", false) == true) {
             StreamWindowRegistry.closeAll(this)
         }
+        val uri = ctrlIntent?.data
+        if (ctrlIntent?.action == Intent.ACTION_VIEW && uri != null &&
+            uri.scheme.equals("kokagedesk", ignoreCase = true) &&
+            uri.host.equals("pair", ignoreCase = true)
+        ) {
+            KokageProtocol.parsePairingQr(uri.toString())?.let { payload ->
+                pairWithQrPayload(payload)
+            }
+        }
     }
 
     override fun onResume() {
@@ -194,9 +204,12 @@ class LauncherActivity : AppCompatActivity() {
             maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val btnQr = makeButton("QRペアリング", "#0284C7") { launchQrScanner() }
         val btnScan = makeButton("PC切替", "#334155") { showHostPickerDialog(autoRescan = true) }
         val btnConnect = makeButton("再読込", "#0284C7") { refreshOrAutoConnect() }
         connRow.addView(hostSelectorBtn)
+        connRow.addView(spacer(8))
+        connRow.addView(btnQr)
         connRow.addView(spacer(8))
         connRow.addView(btnScan)
         connRow.addView(spacer(8))
@@ -356,6 +369,78 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
         displayStageFrame.addView(displayCanvas)
+
+        onboardingCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E60F172A"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ).apply {
+                leftMargin = dp(24)
+                rightMargin = dp(24)
+            }
+
+            addView(TextView(this@LauncherActivity).apply {
+                text = "はじめてのPC接続セットアップ"
+                textSize = 17f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F8FAFC"))
+                setPadding(0, 0, 0, dp(8))
+            })
+
+            addView(TextView(this@LauncherActivity).apply {
+                text = "1. Windows PC に Kokage Desk Host をダウンロードして起動してください\n" +
+                    "   配布ページ: ${KokageProtocol.PC_HOST_DISPLAY_URL}\n" +
+                    "2. PC側を起動するとペアリング用の QR コードが表示されます\n" +
+                    "3. 下のボタンを押して AURA のカメラで PC 画面の QR を読み取ります"
+                textSize = 13f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setLineSpacing(dp(4).toFloat(), 1.0f)
+                setPadding(0, 0, 0, dp(12))
+            })
+
+            val linkRow = LinearLayout(this@LauncherActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, 0, 0, dp(10))
+            }
+            linkRow.addView(makeButton("配布URLをコピー", "#334155") {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk Host URL", KokageProtocol.PC_HOST_DOWNLOAD_URL))
+                Toast.makeText(this@LauncherActivity, "PC向け配布URLをコピーしました", Toast.LENGTH_SHORT).show()
+            })
+            linkRow.addView(spacer(8))
+            linkRow.addView(makeButton("配布ページを開く", "#334155") {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(KokageProtocol.PC_HOST_DOWNLOAD_URL)))
+                } catch (_: Exception) {
+                    Toast.makeText(this@LauncherActivity, "ブラウザを開けませんでした。URLをコピーしてPCで開いてください", Toast.LENGTH_SHORT).show()
+                }
+            })
+            addView(linkRow)
+
+            val ctaRow = LinearLayout(this@LauncherActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            ctaRow.addView(makeButton("カメラでQRコードを読み取ってペアリング", "#0EA5E9", Color.parseColor("#0B1120")) {
+                launchQrScanner()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            ctaRow.addView(spacer(8))
+            ctaRow.addView(makeButton("自動検索 / IP接続", "#334155") {
+                showHostPickerDialog(autoRescan = true)
+            })
+            addView(ctaRow)
+        }
+        displayStageFrame.addView(onboardingCard)
 
         gearOverlayCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -532,7 +617,8 @@ class LauncherActivity : AppCompatActivity() {
 
             if (found.isEmpty()) {
                 updateHostSelectorUi(connected = false)
-                statusText.text = "PCが見つかりません (「PC切替」から再スキャンまたはIP追加)"
+                showOnboardingCard(true)
+                statusText.text = "PCが見つかりません。PCで Kokage Desk Host を起動して QRペアリング してください"
                 return@launch
             }
 
@@ -581,6 +667,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = host.ip
+                showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
                 if (st != null) {
                     lastDisplayState = st
@@ -597,6 +684,7 @@ class LauncherActivity : AppCompatActivity() {
                 promptForPin(host)
             } catch (e: Exception) {
                 updateHostSelectorUi(connected = false)
+                if (lastMonitors.isEmpty()) showOnboardingCard(true)
                 statusText.text = "接続エラー (${host.name}): ${e.message}"
             }
         }
@@ -727,6 +815,97 @@ class LauncherActivity : AppCompatActivity() {
             applyAudioToggle(AudioBridge.speakerOn, true, AudioBridge.mutePcOn)
         } else if (requestCode == 1001) {
             Toast.makeText(this, "マイク権限が許可されませんでした", Toast.LENGTH_SHORT).show()
+        } else if (requestCode == 1002 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            QrScannerDialog(this) { payload -> pairWithQrPayload(payload) }.show()
+        } else if (requestCode == 1002) {
+            Toast.makeText(this, "QR読み取りにはカメラ権限が必要です", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showOnboardingCard(show: Boolean) {
+        if (::onboardingCard.isInitialized) {
+            onboardingCard.visibility = if (show) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun launchQrScanner() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1002)
+            return
+        }
+        QrScannerDialog(this) { payload ->
+            pairWithQrPayload(payload)
+        }.show()
+    }
+
+    private fun pairWithQrPayload(payload: QrPairPayload) {
+        if (payload.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
+            selectedCodec = payload.recommendedCodec!!
+            prefs.edit().putString("selected_codec", selectedCodec).apply()
+            if (::codecBtn.isInitialized) {
+                codecBtn.text = formatCodecLabel(selectedCodec)
+            }
+        }
+
+        statusText.text = "QRコードから ${payload.name} へ接続試行中..."
+        scope.launch {
+            try {
+                val cands = (listOf("127.0.0.1") + payload.ips).distinct()
+                val reached = withContext(Dispatchers.IO) {
+                    val found = ArrayList<DiscoveredHost>()
+                    for (cand in cands) {
+                        val info = KokageProtocol.fetchHostInfo(cand, payload.port, 900)
+                        if (info != null && (payload.hostId.isEmpty() || info.hostId == payload.hostId)) {
+                            found.add(info)
+                        }
+                    }
+                    found.minByOrNull { HostDiscovery.transportRank(it) }
+                }
+
+                val targetHost = reached ?: run {
+                    val fallbackIp = payload.ips.firstOrNull()
+                    if (fallbackIp.isNullOrEmpty()) {
+                        statusText.text = "QR内のIPへ到達できませんでした (同じWi-FiまたはUSB接続を確認してください)"
+                        return@launch
+                    }
+                    DiscoveredHost(
+                        hostId = payload.hostId.ifEmpty { "ip:$fallbackIp" },
+                        ip = fallbackIp,
+                        name = payload.name,
+                        port = payload.port,
+                        addresses = payload.ips,
+                    )
+                }
+
+                val useOtk = payload.otk.isNotEmpty()
+                val secret = if (useOtk) payload.otk else payload.pin
+                val pr = withContext(Dispatchers.IO) {
+                    KokageProtocol.pair(
+                        targetHost.ip,
+                        targetHost.port,
+                        secret,
+                        Build.MODEL ?: "AndroidXR",
+                        isOneTimeKey = useOtk
+                    )
+                }
+                val mergedAddrs = (listOf(targetHost.ip) + payload.ips + pr.addresses).distinct()
+                val updatedHost = targetHost.copy(
+                    hostId = pr.hostId,
+                    name = pr.name,
+                    addresses = mergedAddrs,
+                )
+                HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
+                if (pr.vddAvailable == false) {
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        "ペアリング完了 (仮想画面を使う場合はPC側でVDDを導入してください)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                connectToHost(updatedHost)
+            } catch (e: Exception) {
+                statusText.text = "QRペアリング失敗: ${e.message}"
+            }
         }
     }
 

@@ -1,11 +1,15 @@
 # Build outputs
 host-windows/build/
+dist/
+release/
 android-xr/.gradle/
 android-xr/build/
 android-xr/app/build/
 android-xr/local.properties
 *.apk
 *.aab
+*.jks
+*.keystore
 *.exe
 *.obj
 *.pdb
@@ -16,6 +20,8 @@ android-xr/local.properties
 # Local runtime state & credentials
 paired_devices.json
 host_config.json
+ar_only_active.json
+.privacy-terms.local
 *.log
 
 # IDE / OS

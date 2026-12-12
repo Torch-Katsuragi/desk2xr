@@ -1,43 +1,57 @@
-# こかげデスク (Kokage Desk)
+# Kokage Desk
 
-Android XR（XREAL AURA 等）の `Home Space` 上に、Windows PC の全物理ディスプレイ・仮想ディスプレイおよび個別アプリケーションウィンドウ（`HWND`）を独立した複数の空間ウィンドウとして並列表示する低遅延ストリーミングシステム。
+Android XR（XREAL AURA 等）の Home Space 上に、Windows PC の物理ディスプレイ・仮想ディスプレイおよび個別アプリウィンドウを独立した空間ウィンドウとして並べて表示する低遅延マルチモニター配信システム。
 
-## 特徴
+Full Space に閉じこもらず、YouTube XR やブラウザ等の Android XR アプリと同居しながらマルチモニター作業・PC ゲームプレイが行えます。
 
-- Home Space マルチウィンドウ対応: `StreamWindowActivity`（`documentLaunchMode="always"` + 固有URI）により、モニターごと・ウィンドウごとに独立した空間ウィンドウを生成し、YouTube XR や Chrome 等のネイティブ XR アプリと同居配置可能
-- マウス非専有設計: PC 側の物理マウスを空間端で奪わないため、PC 本体と全空間ウィンドウを自然なマルチモニター感覚で運用可能（必要なときだけ HUD の「タッチ操作 ON」で XR 側から逆操作可能）
-- モニター単位 & 個別ウィンドウ単位（`HWND`）の二重キャプチャ: `Windows.Graphics.Capture` + D3D11 VideoProcessor による GPU BGRA->NV12 変換と Media Foundation H.264 低遅延エンコード
-- 静的画面ペーサー: 画面変化がない静止デスクトップでも初回バースト送信および 5Hz キープアライブにより Android `MediaCodec` の初回フレーム停滞を防止
-- クリーンルーム OSS 構成: Apache-2.0（Windows SDK / Android SDK 標準 API のみ使用）
+## 主な特徴
 
-## ディレクトリ構成
+- Home Space マルチウィンドウ共存: 他の XR アプリを隠さず、PC の各モニターを独立パネルとして空間に並列配置可能
+- QR コード一発ペアリング: PC 側に表示される QR コードを XREAL AURA のカメラで読み取るだけで、IP・ポート・推奨コーデック・ワンタイム鍵を自動設定して接続
+- USB 有線 ＆ Wi-Fi シームレス切替: `adb reverse` による USB 有線ブリッジと LAN / Tailscale 接続を自動判別・自動復帰
+- 10-bit HEVC (`Main10`) 低遅延配信: NVIDIA NVENC D3D11 ゼロコピー（および Media Foundation フォールバック）対応
+- 仮想モニター・AR専用モード: Virtual Display Driver (MttVDD) 連携により、物理モニターを消灯したまま最大 4 枚の仮想モニターを展開・解像度/DPI 変更可能
+- 双方向音声・マルチタッチ入力: PC 音声の AURA 再生（ソフトリミッター付き音量ブースト・空間オーディオ共通 UI 連動）、AURA マイクの PC 転送、10点マルチタッチ・Bluetooth キーボード対応
 
-- `host-windows/`: Windows ネイティブホスト（C++20 / Win32 / D3D11 / WGC / Media Foundation）
-- `android-xr/`: Android XR クライアント（Kotlin / `MediaCodec` 低遅延ハードウェアデコード）
-- `scripts/`: 対話デスクトップ起動スクリプト（`Start-KokageDeskHost.ps1`）および結合テスト（`test_stream_client.py`）
+## かんたんセットアップ（6ステップ）
 
-## 通信プロトコル（TCP 49152 / UDP 49153）
+1. XREAL AURA に Kokage Desk アプリをインストールして起動します
+2. アプリ内の案内から Windows PC 向け配布ページ（Releases）を確認します
+3. Windows PC に `KokageDeskHost-Windows-x64.zip` を展開し、`kokage-desk-host.exe` を起動します（初回は「PCへインストール」ボタンでスタートメニューと自動起動を登録できます）
+4. PC 画面にペアリング用の QR コードが表示されます
+5. AURA アプリ側で「QRペアリング」を押し、PC 画面の QR コードをカメラで読み取ります
+6. 接続先 IP や推奨コーデックが自動設定され、そのまま PC 画面の配信が始まります
 
-- UDP `49153`: `"KOKAGE_DESK_DISCOVER"` に対してホスト名・ポート JSON を応答
-- HTTP REST (`TCP 49152`):
-  - `GET /api/info`: ホスト情報
-  - `POST /api/pair`: 6桁 PIN 認証 → Bearer トークン発行
-  - `GET /api/sources`: モニター一覧と表示中ウィンドウ（`HWND`）一覧を返却
-  - `GET /stream?type=monitor|window&id=<id>&fps=60&bitrate=40000000&token=<token>`: 24バイト Little-Endian `KDV1` ヘッダ + Annex-B H.264 フレームストリーム（双方向ソケット上でクライアントから 16バイト `KDI1` ヘッダで IDR 要求・マウス入力を送信）
+## プライバシーとセキュリティ
 
-## ビルドと起動
+- すべての映像・音声・入力・クリップボードデータは、ローカルネットワークまたは USB ケーブル経由でユーザー自身の PC と XREAL AURA の間でのみ直接送受信されます
+- 外部サーバーへのテレメトリ送信、音声録音データの保存・アップロード、アカウント登録は一切ありません
+- `RECORD_AUDIO` 権限はマイク入力を自分の PC へ転送する目的のみに、`CAMERA` 権限はペアリング用 QR コードを読み取る目的のみに使用します
+
+## リポジトリ構成
+
+- `host-windows/`: Windows ネイティブホスト（C++20 / Win32 / GDI+ / D3D11 / WGC / NVENC / Media Foundation）
+- `android-xr/`: Android XR クライアント（Kotlin / MediaCodec / Camera2 + ZXing / AudioTrack）
+- `scripts/`: 起動スクリプト、リリース梱包（`Package-Release.ps1`）、個人情報混入チェック（`Test-PrivacyCheck.ps1`）
+
+## ソースからのビルド
 
 ```powershell
-# 1. Windows ホストのビルド
+# 1. Windows ホストのビルドとセルフテスト
 .\host-windows\build.bat
+.\host-windows\build\kokage-desk-host.exe --self-test
 
-# 2. 対話デスクトップセッションでのセルフテスト
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-KokageDeskHost.ps1 -SelfTest
+# 2. リリース用 ZIP の作成 (dist/KokageDeskHost-Windows-x64.zip)
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
 
-# 3. ホスト起動（既定 PIN: 246810）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-KokageDeskHost.ps1 -Pin 246810
-
-# 4. Android XR APK ビルド
+# 3. Android XR APK のビルド
 cd android-xr
-C:\Android\gradle-8.11.1\bin\gradle.bat assembleDebug
+gradle assembleDebug
+
+# 4. 公開前プライバシーチェック
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 ```
+
+## ライセンス
+
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`) — 詳細は [LICENSE](LICENSE) を参照してください。
