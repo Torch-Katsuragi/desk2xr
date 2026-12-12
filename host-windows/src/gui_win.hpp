@@ -346,7 +346,7 @@ private:
 
         m_btnRegen   = mkBtn(L"QR再発行", ID_BTN_REGEN_QR);
         m_btnInstall = mkBtn(is_running_from_install_dir() ? L"自動起動: 切替" : L"PCへインストール", ID_BTN_INSTALL);
-        m_btnVdd     = mkBtn(m_srv.is_vdd_installed() ? L"仮想画面(VDD): 導入済" : L"仮想画面(VDD)を導入", ID_BTN_VDD);
+        m_btnVdd     = mkBtn(m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入", ID_BTN_VDD);
         m_btnHide    = mkBtn(L"トレイに隠す", ID_BTN_HIDE);
         m_btnExit    = mkBtn(L"終了", ID_BTN_EXIT);
         layout_controls();
@@ -569,7 +569,7 @@ private:
             case WM_TIMER:
                 if (wParam == 1) {
                     if (self->m_btnVdd) {
-                        SetWindowTextW(self->m_btnVdd, self->m_srv.is_vdd_installed() ? L"仮想画面(VDD): 導入済" : L"仮想画面(VDD)を導入");
+                        SetWindowTextW(self->m_btnVdd, self->m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入");
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
