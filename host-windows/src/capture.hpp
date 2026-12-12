@@ -19,7 +19,7 @@
 #include <cstdio>
 #include <string>
 
-namespace kokage {
+namespace desk2xr {
 
 struct D3DContext {
     winrt::com_ptr<ID3D11Device> device;
@@ -362,4 +362,4 @@ private:
     bool m_closed = false;
 };
 
-} // namespace kokage
+} // namespace desk2xr

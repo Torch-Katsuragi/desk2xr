@@ -153,18 +153,18 @@ function Test-ByteBuffer([byte[]]$bytes, [string]$label) {
 }
 
 $binTargets = New-Object System.Collections.Generic.List[string]
-$builtExe = Join-Path $RepoRoot "host-windows\build\kokage-desk-host.exe"
+$builtExe = Join-Path $RepoRoot "host-windows\build\desk2xr-host.exe"
 if (Test-Path $builtExe) { $binTargets.Add($builtExe) }
 $distDir = Join-Path $RepoRoot "dist"
 if (Test-Path $distDir) {
-    Get-ChildItem $distDir -File | Where-Object { $_.Extension -in @('.exe', '.apk', '.zip') } | ForEach-Object {
+    Get-ChildItem $distDir -File | Where-Object { $_.Extension -in @('.exe', '.apk', '.aab', '.zip') } | ForEach-Object {
         $binTargets.Add($_.FullName)
     }
 }
 foreach ($target in $binTargets) {
     $ext = [IO.Path]::GetExtension($target).ToLowerInvariant()
     $relName = Split-Path $target -Leaf
-    if ($ext -in @('.zip', '.apk')) {
+    if ($ext -in @('.zip', '.apk', '.aab')) {
         try {
             $zip = [System.IO.Compression.ZipFile]::OpenRead($target)
             foreach ($entry in $zip.Entries) {

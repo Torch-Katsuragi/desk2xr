@@ -29,7 +29,7 @@
 
 namespace {
 
-kokage::KokageHostServer* g_server = nullptr;
+desk2xr::Desk2XRHostServer* g_server = nullptr;
 
 BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
     if (g_server) {
@@ -39,8 +39,8 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
 }
 
 int run_self_test() {
-    using namespace kokage;
-    std::printf("=== Kokage Desk Host Self-Test ===\n");
+    using namespace desk2xr;
+    std::printf("=== Desk2XR Host Self-Test ===\n");
 
     D3DContext d3d;
     if (!create_d3d_context(d3d)) {
@@ -123,7 +123,7 @@ int run_self_test() {
     }
 
     QrMatrix qr;
-    std::string sampleUri = "kokagedesk://pair?v=1&id=0123456789abcdef0123456789abcdef&n=TestPC&p=49152&ip=192.0.2.10&otk=0123456789abcdef&c=hevc10&vdd=1";
+    std::string sampleUri = "desk2xr://pair?v=1&id=0123456789abcdef0123456789abcdef&n=TestPC&p=49152&ip=192.0.2.10&otk=0123456789abcdef&c=hevc10&vdd=1";
     if (!encode_qr_byte_mode(sampleUri, qr) || qr.size < 21 || !qr.get(0, 0) || !qr.get(qr.size - 1, 0) || !qr.get(0, qr.size - 1)) {
         std::fprintf(stderr, "FAIL: QR encoder self-test failed\n");
         return 5;
@@ -151,7 +151,7 @@ std::string get_exe_dir() {
     std::wstring w(buf, n);
     size_t pos = w.find_last_of(L"\\/");
     if (pos != std::wstring::npos) w.resize(pos);
-    return kokage::wide_to_utf8(w);
+    return desk2xr::wide_to_utf8(w);
 }
 
 } // namespace
@@ -208,15 +208,15 @@ int main(int argc, char** argv) {
     int rc = 0;
     if (installFlag) {
         std::wstring msg;
-        bool ok = kokage::install_host_to_local_appdata(true, msg);
+        bool ok = desk2xr::install_host_to_local_appdata(true, msg);
         std::printf("Install: %s\n", ok ? "OK" : "FAILED");
         rc = ok ? 0 : 1;
     } else if (uninstallFlag) {
-        kokage::uninstall_host_from_local_appdata();
+        desk2xr::uninstall_host_from_local_appdata();
         std::printf("Uninstall: OK\n");
         rc = 0;
     } else if (restoreDisplays) {
-        kokage::DisplayTopologyManager mgr(get_exe_dir(), nullptr);
+        desk2xr::DisplayTopologyManager mgr(get_exe_dir(), nullptr);
         std::string err;
         bool ok = mgr.set_ar_only_mode(false, 0, err);
         std::printf("Restore displays: %s (%s)\n", ok ? "OK" : "FAILED", err.c_str());
@@ -224,29 +224,29 @@ int main(int argc, char** argv) {
     } else if (selfTest) {
         rc = run_self_test();
     } else {
-        HANDLE singletonMutex = CreateMutexW(nullptr, FALSE, L"Local\\KokageDeskHostSingleton");
+        HANDLE singletonMutex = CreateMutexW(nullptr, FALSE, L"Local\\Desk2XRHostSingleton");
         if (singletonMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             if (!minimizedFlag && !headlessFlag) {
-                HWND existing = FindWindowW(kokage::KOKAGE_GUI_WND_CLASS, nullptr);
+                HWND existing = FindWindowW(desk2xr::DESK2XR_GUI_WND_CLASS, nullptr);
                 if (existing) {
-                    PostMessageW(existing, kokage::WM_KOKAGE_SHOW_EXIST, 0, 0);
+                    PostMessageW(existing, desk2xr::WM_DESK2XR_SHOW_EXIST, 0, 0);
                 }
             }
-            std::printf("[kokage-desk-host] Already running; exiting duplicate instance.\n");
+            std::printf("[desk2xr-host] Already running; exiting duplicate instance.\n");
             CloseHandle(singletonMutex);
             rc = 0;
         } else {
             std::string exeDir = get_exe_dir();
             std::string cfgPath = exeDir + "\\host_config.json";
-            kokage::HostConfig cfg = kokage::load_or_init_config(cfgPath, pinOverride);
+            desk2xr::HostConfig cfg = desk2xr::load_or_init_config(cfgPath, pinOverride);
             bool startMin = minimizedFlag && !showUiFlag && !cfg.paired_tokens.empty();
-            kokage::KokageHostServer srv(cfg, exeDir, 49152, 49153);
+            desk2xr::Desk2XRHostServer srv(cfg, exeDir, 49152, 49153);
             g_server = &srv;
             SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
             if (headlessFlag) {
                 if (!srv.run()) rc = 1;
             } else {
-                kokage::KokageHostGui gui(srv, startMin);
+                desk2xr::Desk2XRHostGui gui(srv, startMin);
                 rc = gui.run();
             }
             g_server = nullptr;

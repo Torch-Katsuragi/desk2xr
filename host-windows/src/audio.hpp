@@ -21,7 +21,7 @@
 #include <thread>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 #pragma pack(push, 1)
 struct KdaHeader {
@@ -505,4 +505,4 @@ private:
     }
 };
 
-} // namespace kokage
+} // namespace desk2xr

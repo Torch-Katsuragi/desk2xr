@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 class VideoEncoderNVENC {
 public:
@@ -565,4 +565,4 @@ private:
     bool m_useNvenc = false;
 };
 
-} // namespace kokage
+} // namespace desk2xr

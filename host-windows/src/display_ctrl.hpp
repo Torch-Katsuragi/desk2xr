@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 inline std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -1482,10 +1482,10 @@ private:
         WNDCLASSW wc{};
         wc.lpfnWndProc = &DisplayTopologyManager::guard_wnd_proc;
         wc.hInstance = hInst;
-        wc.lpszClassName = L"KokageDeskDisplayGuardClass";
+        wc.lpszClassName = L"Desk2XRDisplayGuardClass";
         RegisterClassW(&wc);
         HWND guardHwnd = CreateWindowExW(
-            0, L"KokageDeskDisplayGuardClass", L"KokageDeskDisplayGuard",
+            0, L"Desk2XRDisplayGuardClass", L"Desk2XRDisplayGuard",
             WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, this
         );
 
@@ -1549,4 +1549,4 @@ private:
     bool m_vddReloadedOnce = false;
 };
 
-} // namespace kokage
+} // namespace desk2xr

@@ -30,7 +30,7 @@
 #include <vector>
 #include <algorithm>
 
-namespace kokage {
+namespace desk2xr {
 
 #pragma pack(push, 1)
 struct KdvHeader {
@@ -90,7 +90,7 @@ inline std::string get_computer_name_utf8() {
     if (GetComputerNameW(buf, &sz)) {
         return wide_to_utf8(std::wstring(buf, sz));
     }
-    return "KokageDeskHost";
+    return "Desk2XRHost";
 }
 
 inline std::string extract_json_string(const std::string& json, const std::string& key) {
@@ -240,9 +240,9 @@ inline std::string detect_recommended_codec() {
     return "hevc";
 }
 
-class KokageHostServer {
+class Desk2XRHostServer {
 public:
-    KokageHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
+    Desk2XRHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
         : m_cfg(std::move(cfg)),
           m_oneTimeKey(random_hex(6)),
           m_tcpPort(tcpPort),
@@ -252,7 +252,7 @@ public:
               return m_activeStreams.size();
           }) {}
 
-    ~KokageHostServer() { stop(); }
+    ~Desk2XRHostServer() { stop(); }
 
     void set_on_paired_callback(std::function<void(const std::string&)> cb) {
         std::lock_guard<std::mutex> lock(m_cfgMutex);
@@ -325,7 +325,7 @@ public:
             ipCsv += addrs[i];
         }
         std::ostringstream oss;
-        oss << "kokagedesk://pair?ip=" << url_encode_utf8(ipCsv)
+        oss << "desk2xr://pair?ip=" << url_encode_utf8(ipCsv)
             << "&k=" << url_encode_utf8(otk);
         if (m_tcpPort != 49152) {
             oss << "&p=" << m_tcpPort;
@@ -354,7 +354,7 @@ public:
         m_displayMgr.start();
         m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
         m_usbBridge.start(m_tcpPort);
-        m_udpThread = std::thread(&KokageHostServer::udp_discovery_loop, this);
+        m_udpThread = std::thread(&Desk2XRHostServer::udp_discovery_loop, this);
 
         m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (m_listenSock == INVALID_SOCKET) return false;
@@ -373,7 +373,7 @@ public:
         }
         if (listen(m_listenSock, SOMAXCONN) == SOCKET_ERROR) return false;
 
-        std::printf("[kokage-desk-host] Listening TCP %u / UDP %u | Name=%s | PIN=%s\n",
+        std::printf("[desk2xr-host] Listening TCP %u / UDP %u | Name=%s | PIN=%s\n",
                     m_tcpPort, m_udpPort, m_cfg.server_name.c_str(), m_cfg.pairing_pin.c_str());
         std::fflush(stdout);
 
@@ -388,7 +388,7 @@ public:
             char ipBuf[INET_ADDRSTRLEN]{};
             inet_ntop(AF_INET, &clientAddr.sin_addr, ipBuf, sizeof(ipBuf));
             std::string clientIp(ipBuf[0] ? ipBuf : "unknown");
-            std::thread(&KokageHostServer::handle_client, this, clientSock, std::move(clientIp)).detach();
+            std::thread(&Desk2XRHostServer::handle_client, this, clientSock, std::move(clientIp)).detach();
         }
         return true;
     }
@@ -446,7 +446,7 @@ private:
                 continue;
             }
             buf[n] = '\0';
-            if (std::string(buf).find("KOKAGE_DESK_DISCOVER") != std::string::npos) {
+            if (std::string(buf).find("DESK2XR_DISCOVER") != std::string::npos) {
                 auto addrs = get_local_ipv4_addresses();
                 std::ostringstream oss;
                 oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
@@ -869,7 +869,7 @@ private:
         int sndBuf = 524288;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
 
-        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-kokage-h264\r\nCache-Control: no-cache\r\n\r\n";
+        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-h264\r\nCache-Control: no-cache\r\n\r\n";
         if (!send_all(s, okHdr, std::strlen(okHdr))) return;
 
         std::atomic<bool> sessionAlive{ true };
@@ -1278,7 +1278,7 @@ private:
         bool enableMic = (get_query_param(target, "mic") == "1");
         bool mutePc = (get_query_param(target, "mute_pc") != "0");
 
-        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-kokage-audio\r\nCache-Control: no-cache\r\n\r\n";
+        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-audio\r\nCache-Control: no-cache\r\n\r\n";
         if (!send_all(s, okHdr, std::strlen(okHdr))) return;
 
         std::atomic<bool> sessionAlive{ true };
@@ -1350,4 +1350,4 @@ private:
     std::atomic<bool> m_stop{ false };
 };
 
-} // namespace kokage
+} // namespace desk2xr

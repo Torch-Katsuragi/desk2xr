@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.Manifest
 import android.content.ClipData
@@ -99,7 +99,7 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+        prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
         AppI18n.init(this)
         AudioBridge.setBoostDb(prefs.getInt("audio_boost_db", 6))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
@@ -132,10 +132,10 @@ class LauncherActivity : AppCompatActivity() {
         }
         val uri = ctrlIntent?.data
         if (ctrlIntent?.action == Intent.ACTION_VIEW && uri != null &&
-            uri.scheme.equals("kokagedesk", ignoreCase = true) &&
+            uri.scheme.equals("desk2xr", ignoreCase = true) &&
             uri.host.equals("pair", ignoreCase = true)
         ) {
-            KokageProtocol.parsePairingQr(uri.toString())?.let { payload ->
+            Desk2XRProtocol.parsePairingQr(uri.toString())?.let { payload ->
                 pairWithQrPayload(payload)
             }
         }
@@ -181,7 +181,7 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = "Kokage Desk"
+            text = "Desk2XR"
             textSize = 22f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#F8FAFC"))
@@ -412,7 +412,7 @@ class LauncherActivity : AppCompatActivity() {
             })
 
             addView(TextView(this@LauncherActivity).apply {
-                text = AppI18n.fmt(s.onboardingStepsFmt, KokageProtocol.PC_HOST_DISPLAY_URL)
+                text = AppI18n.fmt(s.onboardingStepsFmt, Desk2XRProtocol.PC_HOST_DISPLAY_URL)
                 textSize = 13f
                 setTextColor(Color.parseColor("#CBD5E1"))
                 setLineSpacing(dp(4).toFloat(), 1.0f)
@@ -425,13 +425,13 @@ class LauncherActivity : AppCompatActivity() {
             }
             linkRow.addView(makeButton(s.copyUrlBtn, "#334155") {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk Host URL", KokageProtocol.PC_HOST_DOWNLOAD_URL))
+                cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR Host URL", Desk2XRProtocol.PC_HOST_DOWNLOAD_URL))
                 Toast.makeText(this@LauncherActivity, s.urlCopiedToast, Toast.LENGTH_SHORT).show()
             })
             linkRow.addView(spacer(8))
             linkRow.addView(makeButton(s.openPageBtn, "#334155") {
                 try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(KokageProtocol.PC_HOST_DOWNLOAD_URL)))
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Desk2XRProtocol.PC_HOST_DOWNLOAD_URL)))
                 } catch (_: Exception) {
                     Toast.makeText(this@LauncherActivity, s.browserOpenFailedToast, Toast.LENGTH_SHORT).show()
                 }
@@ -726,9 +726,9 @@ class LauncherActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val (res, st) = withContext(Dispatchers.IO) {
-                    val s = KokageProtocol.fetchSources(host.ip, host.port, token)
+                    val s = Desk2XRProtocol.fetchSources(host.ip, host.port, token)
                     val d = try {
-                        KokageProtocol.fetchDisplayState(host.ip, host.port, token)
+                        Desk2XRProtocol.fetchDisplayState(host.ip, host.port, token)
                     } catch (_: Exception) {
                         null
                     }
@@ -846,7 +846,7 @@ class LauncherActivity : AppCompatActivity() {
                 statusText.text = AppI18n.fmt(AppI18n.s(this).checkingIpFmt, ip)
                 scope.launch {
                     val info = withContext(Dispatchers.IO) {
-                        KokageProtocol.fetchHostInfo(ip, KokageProtocol.DEFAULT_TCP_PORT, 2500)
+                        Desk2XRProtocol.fetchHostInfo(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, 2500)
                     }
                     if (info != null) {
                         connectToHost(info)
@@ -875,7 +875,7 @@ class LauncherActivity : AppCompatActivity() {
                 scope.launch {
                     try {
                         val pr = withContext(Dispatchers.IO) {
-                            KokageProtocol.pair(host.ip, host.port, pin, Build.MODEL ?: "AndroidXR")
+                            Desk2XRProtocol.pair(host.ip, host.port, pin, Build.MODEL ?: "AndroidXR")
                         }
                         val updatedHost = host.copy(
                             hostId = pr.hostId,
@@ -945,7 +945,7 @@ class LauncherActivity : AppCompatActivity() {
                 val reached = withContext(Dispatchers.IO) {
                     val found = ArrayList<DiscoveredHost>()
                     for (cand in cands) {
-                        val info = KokageProtocol.fetchHostInfo(cand, payload.port, 900)
+                        val info = Desk2XRProtocol.fetchHostInfo(cand, payload.port, 900)
                         if (info != null && (payload.hostId.isEmpty() || info.hostId == payload.hostId)) {
                             found.add(info)
                         }
@@ -971,7 +971,7 @@ class LauncherActivity : AppCompatActivity() {
                 val useOtk = payload.otk.isNotEmpty()
                 val secret = if (useOtk) payload.otk else payload.pin
                 val pr = withContext(Dispatchers.IO) {
-                    KokageProtocol.pair(
+                    Desk2XRProtocol.pair(
                         targetHost.ip,
                         targetHost.port,
                         secret,
@@ -1073,7 +1073,7 @@ class LauncherActivity : AppCompatActivity() {
         if (ip.isEmpty()) return
         val token = currentToken() ?: ""
         AudioBridge.updateConfig(
-            ip, KokageProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
+            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
             context = this, hostId = currentHost?.hostId ?: ""
         )
     }
@@ -1124,7 +1124,7 @@ class LauncherActivity : AppCompatActivity() {
 
                 val pingOk = withContext(Dispatchers.IO) {
                     try {
-                        KokageProtocol.pingHost(ip, h?.port ?: KokageProtocol.DEFAULT_TCP_PORT, token)
+                        Desk2XRProtocol.pingHost(ip, h?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                         true
                     } catch (_: Exception) {
                         false
@@ -1204,7 +1204,7 @@ class LauncherActivity : AppCompatActivity() {
             try {
                 val oldPhysicalIds = lastMonitors.filter { !it.isVirtual }.map { it.id }
                 val st = withContext(Dispatchers.IO) {
-                    KokageProtocol.setDisplayMode(ip, KokageProtocol.DEFAULT_TCP_PORT, token, targetArOnly, targetVirtCount)
+                    Desk2XRProtocol.setDisplayMode(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, targetArOnly, targetVirtCount)
                 }
                 lastDisplayState = st
                 updateDisplayControlUi(st)
@@ -1214,13 +1214,13 @@ class LauncherActivity : AppCompatActivity() {
                     }
                     if (!AudioBridge.speakerOn) {
                         AudioBridge.updateConfig(
-                            ip, KokageProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true,
+                            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true,
                             context = this@LauncherActivity, hostId = currentHost?.hostId ?: ""
                         )
                     }
                 }
                 val res = withContext(Dispatchers.IO) {
-                    KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
                 lastMonitors = res.monitors
                 lastSources = res
@@ -1282,12 +1282,12 @@ class LauncherActivity : AppCompatActivity() {
             try {
                 val oldMonitors = lastMonitors
                 val st = withContext(Dispatchers.IO) {
-                    KokageProtocol.setVirtualCount(ip, KokageProtocol.DEFAULT_TCP_PORT, token, count)
+                    Desk2XRProtocol.setVirtualCount(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, count)
                 }
                 lastDisplayState = st
                 updateDisplayControlUi(st)
                 val res = withContext(Dispatchers.IO) {
-                    KokageProtocol.fetchSources(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
                 lastMonitors = res.monitors
                 lastSources = res
@@ -1348,8 +1348,8 @@ class LauncherActivity : AppCompatActivity() {
                         var lastSt: DisplayState? = null
                         withContext(Dispatchers.IO) {
                             for (m in targets) {
-                                lastSt = KokageProtocol.setMonitorResolution(
-                                    ip, KokageProtocol.DEFAULT_TCP_PORT, token,
+                                lastSt = Desk2XRProtocol.setMonitorResolution(
+                                    ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
                                     m.id, opt.width, opt.height, opt.hz, opt.dpi
                                 )
                             }
@@ -1386,8 +1386,8 @@ class LauncherActivity : AppCompatActivity() {
                 scope.launch {
                     try {
                         val st = withContext(Dispatchers.IO) {
-                            KokageProtocol.setMonitorDpi(
-                                ip, KokageProtocol.DEFAULT_TCP_PORT, token,
+                            Desk2XRProtocol.setMonitorDpi(
+                                ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
                                 monitor.id, selectedDpi
                             )
                         }
@@ -1407,8 +1407,8 @@ class LauncherActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
-                    KokageProtocol.fitMonitorWindows(
-                        ip, KokageProtocol.DEFAULT_TCP_PORT, token, monitor.id
+                    Desk2XRProtocol.fitMonitorWindows(
+                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitor.id
                     )
                 }
                 val uiS = AppI18n.s(this@LauncherActivity)
@@ -1445,8 +1445,8 @@ class LauncherActivity : AppCompatActivity() {
                 val fetched = withContext(Dispatchers.IO) {
                     val map = HashMap<String, Bitmap>()
                     for (m in mons) {
-                        val bytes = KokageProtocol.fetchMonitorThumbnail(
-                            ip, KokageProtocol.DEFAULT_TCP_PORT, token, m.id, 256
+                        val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
+                            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
                         ) ?: continue
                         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         if (bmp != null) {
@@ -1709,7 +1709,7 @@ class LauncherActivity : AppCompatActivity() {
                     } else {
                         scope.launch(Dispatchers.IO) {
                             val ok = try {
-                                KokageProtocol.pushHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token, clipText, paste = true)
+                                Desk2XRProtocol.pushHostClipboard(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, clipText, paste = true)
                             } catch (_: Exception) { false }
                             withContext(Dispatchers.Main) {
                                 val uiS = AppI18n.s(this@LauncherActivity)
@@ -1720,14 +1720,14 @@ class LauncherActivity : AppCompatActivity() {
                 } else {
                     scope.launch(Dispatchers.IO) {
                         val txt = try {
-                            KokageProtocol.fetchHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                            Desk2XRProtocol.fetchHostClipboard(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                         } catch (_: Exception) { null }
                         withContext(Dispatchers.Main) {
                             val uiS = AppI18n.s(this@LauncherActivity)
                             if (txt == null) {
                                 Toast.makeText(this@LauncherActivity, uiS.fetchFromPcFailedToast, Toast.LENGTH_SHORT).show()
                             } else {
-                                cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk", txt))
+                                cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR", txt))
                                 Toast.makeText(this@LauncherActivity, AppI18n.fmt(uiS.copiedToAuraFmt, txt.length), Toast.LENGTH_SHORT).show()
                             }
                         }
@@ -1961,7 +1961,7 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("ip", ip)
             putExtra("hostId", currentHost?.hostId ?: "")
             putExtra("isUsbWired", currentHost?.isUsbWired == true || ip == "127.0.0.1")
-            putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
+            putExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)
             putExtra("type", type)
             putExtra("id", id)

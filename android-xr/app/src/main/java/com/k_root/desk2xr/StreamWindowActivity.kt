@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
 import android.content.Intent
@@ -112,7 +112,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var hostIp = ""
     private var hostId = ""
     private var hostKey = ""
-    private var hostPort = KokageProtocol.DEFAULT_TCP_PORT
+    private var hostPort = Desk2XRProtocol.DEFAULT_TCP_PORT
     @Volatile
     private var token = ""
     @Volatile
@@ -121,7 +121,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var currentIsUsb = false
     private var srcType = "monitor"
     private var srcId = "0"
-    private var srcLabel = "Kokage Desk"
+    private var srcLabel = "Desk2XR"
     private var reqFps = 60
     private var reqBitrate = 50_000_000
     private var reqCodec = "h264"
@@ -135,7 +135,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hostIp = intent.getStringExtra("ip") ?: ""
         hostId = intent.getStringExtra("hostId") ?: ""
         hostKey = hostId.ifEmpty { hostIp }
-        hostPort = intent.getIntExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
+        hostPort = intent.getIntExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
         token = intent.getStringExtra("token") ?: ""
         srcType = intent.getStringExtra("type") ?: "monitor"
         srcId = intent.getStringExtra("id") ?: "0"
@@ -204,7 +204,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             MonitorControlPrefs.setTouchEnabled(this, srcType, srcId, enabled)
             if (!enabled) {
                 clearTouchSlots()
-                enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+                enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
             }
             notifyStateChanged()
         }
@@ -217,7 +217,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             preferTouchMode = preferTouch
             MonitorControlPrefs.setPreferTouchMode(this, srcType, srcId, preferTouch)
             clearTouchSlots()
-            enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
             notifyStateChanged()
         }
     }
@@ -255,7 +255,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     fun requestIdrFromControl() {
-        enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+        enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
     }
 
     fun openSoftKeyboardFromControl() {
@@ -271,7 +271,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        enqueueKdi(KokageProtocol.CMD_WINDOW_FOCUS, if (hasFocus) 1 else 0, 0f, 0f)
+        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (hasFocus) 1 else 0, 0f, 0f)
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -330,7 +330,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     sendVkEvent(0x0D, true, false)
                                     sendVkEvent(0x0D, false, false)
                                 } else {
-                                    enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                                    enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
                                 }
                             }
                         }
@@ -414,7 +414,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (text.isEmpty() || hostIp.isEmpty() || token.isEmpty()) return
         Thread {
             try {
-                KokageProtocol.pushHostClipboard(hostIp, hostPort, token, text, paste = true, preserve = true)
+                Desk2XRProtocol.pushHostClipboard(hostIp, hostPort, token, text, paste = true, preserve = true)
             } catch (_: Exception) {}
         }.start()
     }
@@ -445,7 +445,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     clearTouchSlots()
                     val slot = allocTouchSlot(ev.getPointerId(0))
                     if (slot >= 0) {
-                        enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), stabNx, stabNy)
+                        enqueueKdi(Desk2XRProtocol.CMD_TOUCH_DOWN, (slot or Desk2XRProtocol.TOUCH_FLAG_FLUSH).toShort(), stabNx, stabNy)
                     }
                     return@setOnTouchListener true
                 }
@@ -460,7 +460,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
                     else -> 1
                 }
-                enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, activeTouchBtn, stabNx, stabNy)
+                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, activeTouchBtn, stabNx, stabNy)
                 return@setOnTouchListener true
             }
 
@@ -487,7 +487,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (slot >= 0) {
                             val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
                             val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
-                            enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_DOWN, (slot or Desk2XRProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
                         }
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -505,8 +505,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                         for (k in moves.indices) {
                             val (slot, nx, ny) = moves[k]
-                            val flag = if (k == moves.lastIndex) KokageProtocol.TOUCH_FLAG_FLUSH else 0
-                            enqueueKdi(KokageProtocol.CMD_TOUCH_MOVE, (slot or flag).toShort(), nx, ny)
+                            val flag = if (k == moves.lastIndex) Desk2XRProtocol.TOUCH_FLAG_FLUSH else 0
+                            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_MOVE, (slot or flag).toShort(), nx, ny)
                         }
                     }
                     MotionEvent.ACTION_POINTER_UP -> {
@@ -515,7 +515,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (slot >= 0) {
                             val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
                             val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
-                            enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_UP, (slot or Desk2XRProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
                         }
                     }
                     MotionEvent.ACTION_UP -> {
@@ -523,13 +523,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         val slot = freeTouchSlot(ev.getPointerId(idx))
                         if (slot >= 0) {
                             val (nx, ny) = stabilizeSinglePointer(ev.getX(idx), ev.getY(idx))
-                            enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_UP, (slot or Desk2XRProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
                         }
                         clearTouchSlots()
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         clearTouchSlots()
-                        enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+                        enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
                     }
                 }
                 return@setOnTouchListener true
@@ -542,13 +542,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         twoFingerRightArmed = true
                     }
                 }
-                MotionEvent.ACTION_MOVE -> enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                MotionEvent.ACTION_MOVE -> enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    enqueueKdi(KokageProtocol.CMD_MOUSE_UP, activeTouchBtn, nx, ny)
+                    enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, nx, ny)
                     if (twoFingerRightArmed) {
                         twoFingerRightArmed = false
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 2, nx, ny)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, nx, ny)
                     }
                     activeTouchBtn = 1
                 }
@@ -569,7 +569,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         recordHoverSample(ev.eventTime, nx, ny)
                     }
                     if (!preferTouchMode || isMouseTool) {
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
                         return@setOnGenericMotionListener true
                     }
                     false
@@ -579,11 +579,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
                     if (vScroll != 0f) {
                         val delta = (vScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
                     }
                     if (hScroll != 0f) {
                         val delta = (hScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
                     }
                     true
                 }
@@ -645,7 +645,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun sendVkEvent(vk: Int, isDown: Boolean, isExtended: Boolean) {
         val packed = (vk and 0xFF) or (if (isDown) 0x0100 else 0) or (if (isExtended) 0x0200 else 0)
-        enqueueKdi(KokageProtocol.CMD_KEY_EVENT, packed.toShort(), 0f, 0f)
+        enqueueKdi(Desk2XRProtocol.CMD_KEY_EVENT, packed.toShort(), 0f, 0f)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -668,11 +668,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (isDown && event.unicodeChar > 0) {
                     val ch = event.unicodeChar
                     if (ch <= 0xFFFF) {
-                        enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, ch.toShort(), 0f, 0f)
+                        enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.toShort(), 0f, 0f)
                     } else {
                         val chars = Character.toChars(ch)
                         for (c in chars) {
-                            enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, c.code.toShort(), 0f, 0f)
+                            enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, c.code.toShort(), 0f, 0f)
                         }
                     }
                     return true
@@ -740,7 +740,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun enqueueKdi(cmd: Short, btn: Short, nx: Float, ny: Float) {
-        sendQueue.offer(KokageProtocol.buildKdiPacket(cmd, btn, nx, ny))
+        sendQueue.offer(Desk2XRProtocol.buildKdiPacket(cmd, btn, nx, ny))
     }
 
     private fun startStreamLoop() {
@@ -812,18 +812,18 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     } else {
                         consecutiveFailures = 0
                         needKeyframe = true
-                        enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
-                        enqueueKdi(KokageProtocol.CMD_WINDOW_FOCUS, if (hasWindowFocus()) 1 else 0, 0f, 0f)
+                        enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+                        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (hasWindowFocus()) 1 else 0, 0f, 0f)
 
                         val hdrBytes = ByteArray(24)
                         var statBytes = 0L
                         var statLastMs = System.currentTimeMillis()
 
                         while (!stopFlag.get() && surfaceReady) {
-                            if (!KokageProtocol.readExact(input, hdrBytes, 24)) break
+                            if (!Desk2XRProtocol.readExact(input, hdrBytes, 24)) break
                             val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
                             val magic = bb.getInt()
-                            if (magic != KokageProtocol.KDV1_MAGIC) break
+                            if (magic != Desk2XRProtocol.KDV1_MAGIC) break
                             val flags = bb.getShort().toInt() and 0xFFFF
                             val w = bb.getShort().toInt() and 0xFFFF
                             val h = bb.getShort().toInt() and 0xFFFF
@@ -837,20 +837,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 while (nextSz < payloadLen) nextSz *= 2
                                 payloadBuf = ByteArray(nextSz)
                             }
-                            if (!KokageProtocol.readExact(input, payloadBuf, payloadLen)) break
+                            if (!Desk2XRProtocol.readExact(input, payloadBuf, payloadLen)) break
 
-                            val isKey = (flags and KokageProtocol.FLAG_KEYFRAME) != 0
-                            val resChanged = (flags and KokageProtocol.FLAG_RES_CHANGED) != 0
-                            val isHevc = (flags and KokageProtocol.FLAG_HEVC) != 0
-                            val is10Bit = (flags and KokageProtocol.FLAG_10BIT) != 0
+                            val isKey = (flags and Desk2XRProtocol.FLAG_KEYFRAME) != 0
+                            val resChanged = (flags and Desk2XRProtocol.FLAG_RES_CHANGED) != 0
+                            val isHevc = (flags and Desk2XRProtocol.FLAG_HEVC) != 0
+                            val is10Bit = (flags and Desk2XRProtocol.FLAG_10BIT) != 0
                             if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
                                 if (isHevc) {
-                                    val csd0 = KokageProtocol.extractHevcCsd0(payloadBuf, payloadLen)
+                                    val csd0 = Desk2XRProtocol.extractHevcCsd0(payloadBuf, payloadLen)
                                     if (csd0 != null) {
                                         configureHevcCodec(w, h, csd0, is10Bit)
                                     }
                                 } else {
-                                    val (sps, pps) = KokageProtocol.extractSpsPps(payloadBuf, payloadLen)
+                                    val (sps, pps) = Desk2XRProtocol.extractSpsPps(payloadBuf, payloadLen)
                                     if (sps != null && pps != null) {
                                         configureAvcCodec(w, h, sps, pps)
                                     }
@@ -879,7 +879,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 }
                                 val linkTag = if (currentIsUsb || hostIp == "127.0.0.1") "USB" else "Wi-Fi"
                                 val msg = String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
-                                android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
+                                android.util.Log.i("Desk2XR", "STATS [$srcType:$srcId] $msg")
                                 notifyStatsChanged(msg)
                                 statBytes = 0
                                 statLastMs = nowMs
@@ -892,9 +892,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 ) {
                                     Thread({
                                         try {
-                                            val usbHost = KokageProtocol.fetchHostInfo("127.0.0.1", KokageProtocol.DEFAULT_TCP_PORT, 200, "usb")
+                                            val usbHost = Desk2XRProtocol.fetchHostInfo("127.0.0.1", Desk2XRProtocol.DEFAULT_TCP_PORT, 200, "usb")
                                             if (usbHost != null && !stopFlag.get() && !(currentIsUsb || hostIp == "127.0.0.1")) {
-                                                android.util.Log.i("KokageDesk", "USB bridge detected while streaming on Wi-Fi, upgrading to 127.0.0.1")
+                                                android.util.Log.i("Desk2XR", "USB bridge detected while streaming on Wi-Fi, upgrading to 127.0.0.1")
                                                 AudioBridge.notifyTransportSwitched("127.0.0.1", token, applicationContext, usbHost.hostId)
                                                 onTransportUpdated("127.0.0.1", token, true)
                                             }
@@ -936,7 +936,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 pendingHandover = false
                 if (token.isNotEmpty() && hostIp.isNotEmpty()) {
                     try {
-                        val src = KokageProtocol.fetchSources(hostIp, hostPort, token)
+                        val src = Desk2XRProtocol.fetchSources(hostIp, hostPort, token)
                         hostReachable = true
                         val stillPresent = if (srcType == "monitor") {
                             src.monitors.any { it.id == srcId || it.device == srcId }
@@ -948,14 +948,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                     } catch (_: Exception) {
                         if (hostId.isNotEmpty()) {
-                            val prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+                            val prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
                             val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hostId }
                             val probeList = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
                                 .filter { it.isNotEmpty() }
                                 .distinct()
                             val matches = ArrayList<DiscoveredHost>()
                             for (candIp in probeList) {
-                                val info = KokageProtocol.fetchHostInfo(candIp, hostPort, 450)
+                                val info = Desk2XRProtocol.fetchHostInfo(candIp, hostPort, 450)
                                 if (info != null && (hostId.startsWith("ip:") || info.hostId == hostId)) {
                                     matches.add(info)
                                 }
@@ -971,7 +971,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     AudioBridge.notifyTransportSwitched(best.ip, newTok, applicationContext, hostId)
                                 }
                                 try {
-                                    val src2 = KokageProtocol.fetchSources(hostIp, hostPort, token)
+                                    val src2 = Desk2XRProtocol.fetchSources(hostIp, hostPort, token)
                                     hostReachable = true
                                     val stillPresent = if (srcType == "monitor") {
                                         src2.monitors.any { it.id == srcId || it.device == srcId }
@@ -1040,13 +1040,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 arrayOf(consumerIface)
             ) { _, method, args ->
                 if (method.name == "accept") {
-                    android.util.Log.i("KokageDesk", "XrExtensions.setMainWindowSize($targetW x $targetH) -> ${args?.firstOrNull()}")
+                    android.util.Log.i("Desk2XR", "XrExtensions.setMainWindowSize($targetW x $targetH) -> ${args?.firstOrNull()}")
                 }
                 null
             }
             setMethod.invoke(ext, this, targetW, targetH, mainExecutor, consumerProxy)
         } catch (t: Throwable) {
-            android.util.Log.w("KokageDesk", "XrExtensions.setMainWindowSize unavailable: ${t.message}")
+            android.util.Log.w("Desk2XR", "XrExtensions.setMainWindowSize unavailable: ${t.message}")
         }
     }
 
@@ -1072,13 +1072,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 arrayOf(consumerIface)
             ) { _, method, args ->
                 if (method.name == "accept") {
-                    android.util.Log.i("KokageDesk", "XrExtensions.setPreferredAspectRatio($ratio) -> ${args?.firstOrNull()}")
+                    android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatio($ratio) -> ${args?.firstOrNull()}")
                 }
                 null
             }
             setMethod.invoke(ext, this, ratio, mainExecutor, consumerProxy)
         } catch (t: Throwable) {
-            android.util.Log.w("KokageDesk", "XrExtensions.setPreferredAspectRatio unavailable: ${t.message}")
+            android.util.Log.w("Desk2XR", "XrExtensions.setPreferredAspectRatio unavailable: ${t.message}")
         }
     }
 
@@ -1104,11 +1104,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         if (bestInfo != null) {
             val mc = MediaCodec.createByCodecName(bestInfo.name)
-            android.util.Log.i("KokageDesk", "Selected decoder: ${bestInfo.name} ($mime)")
+            android.util.Log.i("Desk2XR", "Selected decoder: ${bestInfo.name} ($mime)")
             return mc to bestInfo.name
         }
         val mc = MediaCodec.createDecoderByType(mime)
-        android.util.Log.i("KokageDesk", "Selected decoder: ${mc.name} ($mime)")
+        android.util.Log.i("Desk2XR", "Selected decoder: ${mc.name} ($mime)")
         return mc to mc.name
     }
 
@@ -1155,7 +1155,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             onCodecConfigured(w, h)
         } catch (e: Exception) {
-            android.util.Log.e("KokageDesk", "HEVC configure failed (10bit=$is10Bit): ${e.message}")
+            android.util.Log.e("Desk2XR", "HEVC configure failed (10bit=$is10Bit): ${e.message}")
             releaseCodec()
             if (is10Bit && reqCodec == "hevc10") {
                 reqCodec = "hevc"
@@ -1194,7 +1194,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             onCodecConfigured(w, h)
         } catch (e: Exception) {
-            android.util.Log.e("KokageDesk", "AVC configure failed: ${e.message}")
+            android.util.Log.e("Desk2XR", "AVC configure failed: ${e.message}")
             releaseCodec()
         }
     }
@@ -1244,7 +1244,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
         }.apply {
-            name = "KokageCodecDrain"
+            name = "Desk2XRCodecDrain"
             isDaemon = true
             start()
         }
@@ -1277,11 +1277,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 mc.queueInputBuffer(inIdx, 0, length, ptsUs, flags)
             } else {
                 needKeyframe = true
-                enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+                enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
             }
         } catch (_: Exception) {
             needKeyframe = true
-            enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+            enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
         }
     }
 

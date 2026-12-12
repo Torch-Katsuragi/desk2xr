@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk2XR Beta Test</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI",Roboto,"Noto Sans JP","Hiragino Sans","Microsoft YaHei","Malgun Gothic",sans-serif;max-width:780px;margin:0 auto;padding:24px 20px 64px;line-height:1.7;color:#1e293b;background:#ffffff}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:1.2em;font-size:.95rem}
+  .navlinks{display:flex;gap:14px;flex-wrap:wrap}
+  .navlinks a{color:#0284c7;text-decoration:none}
+  .navlinks a:hover{text-decoration:underline}
+  .langbox{display:flex;align-items:center;gap:8px;font-size:.9rem;color:#475569}
+  .langbox select{padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;color:#0f172a;font-size:.9rem}
+  h1{font-size:1.7rem;border-bottom:2px solid #0284c7;padding-bottom:.3em;margin-top:.2em}
+  h2{font-size:1.2rem;margin-top:2em;border-left:4px solid #0284c7;padding-left:.55em}
+  ol.steps{padding-left:1.4em}
+  ol.steps li{margin:.9em 0}
+  ul.asks{padding-left:1.3em}
+  ul.asks li{margin:.5em 0}
+  .btn{display:inline-block;margin:.4em 0 .2em;padding:.55em 1.15em;border-radius:6px;background:#0284c7;color:#fff;text-decoration:none;font-weight:600}
+  .btn:hover{background:#0369a1}
+  .btn-sub{display:inline-block;margin:.4em 0 .2em;padding:.45em .95em;border-radius:6px;background:#334155;color:#fff;text-decoration:none;font-weight:600;font-size:.92rem}
+  .btn-sub:hover{background:#1e293b}
+  .note{background:#f0f9ff;border-left:4px solid #38bdf8;padding:.7em 1em;margin:1em 0}
+  dt{font-weight:600;margin-top:1em}
+  dd{margin:.2em 0 0 1em;color:#334155}
+  code{background:#f1f5f9;padding:.05em .35em;border-radius:3px}
+  a{color:#0284c7}
+  footer{margin-top:3em;padding-top:1em;border-top:1px solid #e2e8f0;font-size:.9rem;color:#64748b}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="navlinks">
+    <a id="nav-repo" href="https://github.com/Torch-Katsuragi/desk2xr">GitHub</a>
+    <a id="nav-releases" href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">Windows Host</a>
+    <a id="nav-privacy" href="../privacy/">Privacy Policy</a>
+  </div>
+  <div class="langbox">
+    <label for="lang-select" id="lang-label">Language</label>
+    <select id="lang-select"></select>
+  </div>
+</div>
+
+<h1 id="t-title">Desk2XR Beta Test</h1>
+<p id="t-intro"></p>
+<div class="note" id="t-notice"></div>
+
+<h2 id="t-asks-h">What We Ask</h2>
+<ul class="asks">
+  <li id="t-ask-14d"></li>
+  <li id="t-ask-pc"></li>
+  <li id="t-ask-bug"></li>
+</ul>
+
+<h2 id="t-steps-h">How to Join (2 Steps)</h2>
+<p id="t-acct-note"></p>
+<ol class="steps">
+  <li>
+    <span id="t-step1"></span><br>
+    <a class="btn" id="t-btn-group" href="https://groups.google.com/g/desk2xr-testers" target="_blank" rel="noopener">Join Tester Group</a>
+  </li>
+  <li>
+    <span id="t-step2"></span><br>
+    <a class="btn" id="t-btn-play" href="https://play.google.com/apps/testing/com.k_root.desk2xr" target="_blank" rel="noopener">Become a Tester (Google Play)</a>
+  </li>
+  <li>
+    <span id="t-step3"></span><br>
+    <a class="btn-sub" id="t-btn-host" href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest" target="_blank" rel="noopener">Download Desk2XR Host (Windows)</a>
+  </li>
+</ol>
+<p id="t-group-privacy"></p>
+
+<h2 id="t-faq-h">Troubleshooting</h2>
+<dl>
+  <dt id="t-q1"></dt><dd id="t-a1"></dd>
+  <dt id="t-q2"></dt><dd id="t-a2"></dd>
+  <dt id="t-q3"></dt><dd id="t-a3"></dd>
+</dl>
+
+<h2 id="t-fb-h">Bug Reports &amp; Feedback</h2>
+<p><span id="t-fb-p"></span> <a id="t-fb-link" href="https://github.com/Torch-Katsuragi/desk2xr/issues" target="_blank" rel="noopener">GitHub Issues</a></p>
+
+<h2 id="t-priv-h">Data &amp; Privacy</h2>
+<p><span id="t-priv-p"></span> <a id="t-priv-link" href="../privacy/">Privacy Policy</a></p>
+
+<footer>Desk2XR Contributors (GPL-3.0-or-later)</footer>
+
+<script>
+const LANGS = [
+  ["ja", "日本語"], ["en", "English"], ["zh-CN", "简体中文"], ["zh-TW", "繁體中文"],
+  ["ko", "한국어"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"],
+  ["it", "Italiano"], ["pt", "Português"], ["nl", "Nederlands"], ["ru", "Русский"],
+  ["uk", "Українська"], ["pl", "Polski"], ["cs", "Čeština"], ["sk", "Slovenčina"],
+  ["hu", "Magyar"], ["ro", "Română"], ["bg", "Български"], ["hr", "Hrvatski"],
+  ["sl", "Slovenščina"], ["el", "Ελληνικά"], ["sv", "Svenska"], ["da", "Dansk"],
+  ["fi", "Suomi"], ["nb", "Norsk bokmål"], ["et", "Eesti"], ["lt", "Lietuvių"],
+  ["lv", "Latviešu"], ["tr", "Türkçe"], ["ar", "العربية"], ["hi", "हिन्दी"],
+  ["th", "ไทย"], ["vi", "Tiếng Việt"], ["id", "Bahasa Indonesia"]
+];
+
+const EN = {
+  langLabel: "Language",
+  navRepo: "GitHub Repository",
+  navReleases: "Windows Host (Releases)",
+  navPrivacy: "Privacy Policy",
+  title: "Desk2XR Beta Test",
+  intro: "Thank you for helping test Desk2XR (Android XR client for Home Space multi-monitor Windows PC streaming, e.g. XREAL AURA). Joining the test lets you install and update directly from Google Play.",
+  notice: "Tester registration is being prepared on Google Play. If the Play link shows \"App not available\" right now, please join the Google Group first and check back shortly.",
+  asksH: "What We Ask",
+  ask14d: "Once installed, please keep the app installed for at least 14 consecutive days (required for Google Play's 12-tester x 14-day review requirement).",
+  askPc: "Install Desk2XR Host on your Windows 10/11 PC, scan the QR code with AURA, and try both USB wired and Wi-Fi multi-monitor streaming in Home Space.",
+  askBug: "If you encounter bugs, layout issues, or crashes, please share your device model and steps to reproduce.",
+  stepsH: "How to Join (2 Steps + PC Host)",
+  acctNote: "Open both links with the same Google account you use in the Google Play Store app.",
+  step1: "1. Join the tester Google Group (just click \"Join group\").",
+  btnGroup: "Join Google Group",
+  step2: "2. After joining, open the Google Play testing link and tap \"Become a tester\" -> \"Download it on Google Play\".",
+  btnPlay: "Become a Tester (Google Play)",
+  step3: "3. On your Windows PC, download and launch Desk2XR Host (open-source companion server), then scan its QR code.",
+  btnHost: "Download Windows Host (GitHub Releases)",
+  groupPrivacy: "Only the group owner can see the member list; your email address is hidden from other testers.",
+  faqH: "Troubleshooting",
+  q1: "The Play link says \"App not available\"",
+  a1: "Your Google Play Store account differs from the account that joined the Google Group. Switch accounts in the Play Store app, or wait a few minutes.",
+  q2: "\"Become a tester\" worked, but the app does not appear in Play Store",
+  a2: "Propagation can take a few minutes. Force-close and reopen the Google Play Store app.",
+  q3: "I use a work profile or Family Link account",
+  a3: "Managed accounts may be excluded from closed tests. Please use a standard personal Google account.",
+  fbH: "Bug Reports & Feedback",
+  fbP: "Please report issues or feature requests on:",
+  fbLink: "GitHub Issues",
+  privH: "Data & Privacy",
+  privP: "All video, audio, input, and clipboard data travels directly between your own PC and Android XR device on your local network or USB cable. Zero telemetry is collected. See:",
+  privLink: "Privacy Policy"
+};
+
+const T = {
+  ja: {
+    langLabel: "言語",
+    navRepo: "GitHub リポジトリ",
+    navReleases: "PC版ダウンロード",
+    navPrivacy: "プライバシーポリシー",
+    title: "Desk2XR ベータテストのご案内",
+    intro: "Android XR（XREAL AURA 等）の Home Space に Windows PC の複数画面を並べて操作できる「Desk2XR」のテスト版にご協力ください。参加すると Google Play ストアから直接インストール・自動更新できます。",
+    notice: "現在 Google Play 側の公開準備と並行してテスターを募集しています。Play 側で「このアプリは利用できません」と表示される場合は、先に下の Google グループへ参加のうえ少し時間をおいてお試しください。",
+    asksH: "お願いしたいこと",
+    ask14d: "インストール後、14日間はアンインストールせずに置いたままにしてください（Google Play 本番公開審査の「12人以上が14日間連続参加」条件のため）。",
+    askPc: "Windows PC に「Desk2XR Host」を入れて起動し、AURA のカメラで QR コードを読み取って USB 有線・Wi-Fi 両方で動作を試していただけると助かります。",
+    askBug: "不具合・表示崩れ・分かりにくい点があれば、ご利用機種名と再現手順をお知らせください。",
+    stepsH: "参加の手順（2ステップ ＋ PCホスト導入）",
+    acctNote: "どちらも Play ストアアプリでログインしているものと同じ Google アカウントで開いてください。",
+    step1: "1. テスター用 Google グループに参加します（「グループに参加」を押すだけです）。",
+    btnGroup: "Google グループに参加する",
+    step2: "2. 参加できたら、下のリンクから「テスターになる」→「Google Play からダウンロード」を押します。",
+    btnPlay: "テスターになる (Google Play)",
+    step3: "3. Windows PC 側にコンパニオンホスト（Desk2XR Host）をダウンロードして起動し、表示された QR コードを AURA で読み取ります。",
+    btnHost: "Windows PC ホストを入手 (Releases)",
+    groupPrivacy: "グループのメンバー一覧はオーナーのみ閲覧でき、参加者同士でメールアドレスが見えることはありません。",
+    faqH: "つまずきやすいところ",
+    q1: "リンクを開いたのに「このアプリは利用できません」と出る",
+    a1: "Play ストアにログインしているアカウントと、Google グループに参加したアカウントが異なっています。Play ストア右上のアイコンからアカウントを切り替えてください。",
+    q2: "「テスターになる」を押したのに Play ストアに出てこない",
+    a2: "反映に数分かかる場合があります。Play ストアアプリを一度閉じて開き直してください。",
+    q3: "ファミリーリンクや仕事用プロファイルのアカウントを使っている",
+    a3: "制限付きアカウントはクローズドテストの対象外になる場合があります。個人の通常 Google アカウントでお試しください。",
+    fbH: "不具合・ご要望の報告",
+    fbP: "バグ報告やご意見は以下までお寄せください:",
+    fbLink: "GitHub Issues",
+    privH: "データの扱いとプライバシー",
+    privP: "映像・音声・入力・クリップボードデータはすべてご自身の PC と Android XR 端末の間で直接通信され、外部サーバーへの送信や収集は一切行いません。詳細は:",
+    privLink: "プライバシーポリシー"
+  },
+  en: EN,
+  "zh-CN": {
+    langLabel: "语言",
+    navRepo: "GitHub 仓库",
+    navReleases: "Windows 宿主端",
+    navPrivacy: "隐私政策",
+    title: "Desk2XR 测试版招募",
+    intro: "感谢参与 Desk2XR（适用于 XREAL AURA 等 Android XR Home Space 的多窗口电脑串流客户端）的测试。加入后即可直接通过 Google Play 安装与更新。",
+    notice: "Google Play 正在准备发布中。如果暂时显示“应用不可用”，请先加入下方的 Google 群组并稍候重试。",
+    asksH: "测试说明",
+    ask14d: "安装后请至少保留 14 天不要卸载（Google Play 正式发布审核需要 12 名以上测试者连续参与 14 天）。",
+    askPc: "请在 Windows 10/11 电脑上运行 Desk2XR Host，用 AURA 相机扫描二维码，在 Home Space 中体验 USB 有线与 Wi-Fi 多屏串流。",
+    askBug: "如遇问题或显示异常，请反馈您的设备型号与复现步骤。",
+    stepsH: "参与步骤（2 步 + 电脑端）",
+    acctNote: "请使用与 Google Play 商店相同的 Google 账号打开以下两个链接。",
+    step1: "1. 加入测试者 Google 群组（点击“加入群组”即可）。",
+    btnGroup: "加入 Google 群组",
+    step2: "2. 加入后打开 Google Play 测试链接，点击“成为测试人员”并下载。",
+    btnPlay: "成为测试人员 (Google Play)",
+    step3: "3. 在 Windows 电脑下载并启动 Desk2XR Host，扫描屏幕上显示的二维码。",
+    btnHost: "下载 Windows 宿主端 (Releases)",
+    groupPrivacy: "仅群组管理员可查看成员列表，测试者之间不会互相看到邮箱地址。",
+    faqH: "常见问题",
+    q1: "打开链接提示“此应用不可用”",
+    a1: "Play 商店登录的账号与加入群组的账号不一致，请在 Play 商店切换账号或等待几分钟。",
+    q2: "已点击“成为测试人员”，但商店找不到应用",
+    a2: "权限同步可能需要几分钟，请重启 Google Play 商店应用后再试。",
+    q3: "使用工作资料或家庭共享账号",
+    a3: "受限账号可能无法参与封闭测试，请使用个人标准 Google 账号。",
+    fbH: "问题反馈与建议",
+    fbP: "欢迎在此提交问题或建议：",
+    fbLink: "GitHub Issues",
+    privH: "数据与隐私",
+    privP: "所有画面、音频、输入与剪贴板数据仅在您自己的电脑与 XR 设备间通过局域网或 USB 直连传输，不收集任何遥测数据。详情：",
+    privLink: "隐私政策"
+  },
+  "zh-TW": {
+    langLabel: "語言",
+    navRepo: "GitHub 儲存庫",
+    navReleases: "Windows 主機端",
+    navPrivacy: "隱私權政策",
+    title: "Desk2XR 測試版招募",
+    intro: "感謝協助測試 Desk2XR（適用於 XREAL AURA 等 Android XR Home Space 的多視窗電腦串流用戶端）。加入測試後即可直接從 Google Play 安裝與更新。",
+    notice: "Google Play 測試通道準備中。若目前顯示「無法使用此應用程式」，請先加入下方 Google 群組並稍候再試。",
+    asksH: "測試說明",
+    ask14d: "安裝後請至少保留 14 天不要解除安裝（Google Play 正式上架審查需滿 12 位測試者連續參與 14 天）。",
+    askPc: "請在 Windows 10/11 電腦啟動 Desk2XR Host，使用 AURA 相機掃描 QR Code，在 Home Space 體驗 USB 有線與 Wi-Fi 多螢幕串流。",
+    askBug: "若遇到錯誤或畫面異常，請提供您的裝置型號與重現步驟。",
+    stepsH: "參加步驟（2 步驟 + 電腦端）",
+    acctNote: "請務必使用與 Google Play 商店相同的 Google 帳號開啟以下連結。",
+    step1: "1. 加入測試者 Google 群組（按下「加入群組」即可）。",
+    btnGroup: "加入 Google 群組",
+    step2: "2. 加入後開啟 Google Play 測試連結，點擊「成為測試人員」並下載。",
+    btnPlay: "成為測試人員 (Google Play)",
+    step3: "3. 在 Windows 電腦下載並啟動 Desk2XR Host，掃描螢幕上的 QR Code。",
+    btnHost: "下載 Windows 主機端 (Releases)",
+    groupPrivacy: "僅群組擁有者可檢視成員名單，測試者彼此不會看到電子郵件。",
+    faqH: "常見問題",
+    q1: "開啟連結顯示「無法使用此應用程式」",
+    a1: "Play 商店登入的帳號與加入群組的帳號不同，請在 Play 商店切換帳號或稍候幾分鐘。",
+    q2: "已成為測試人員但找不到應用程式",
+    a2: "權限同步可能需要幾分鐘，請關閉並重新開啟 Google Play 商店。",
+    q3: "使用工作設定檔或家庭群組帳號",
+    a3: "受管理帳號可能無法參加封閉測試，請改用個人標準 Google 帳號。",
+    fbH: "問題回報與建議",
+    fbP: "歡迎前往回報問題或提出建議：",
+    fbLink: "GitHub Issues",
+    privH: "資料與隱私權",
+    privP: "所有影像、音訊、輸入與剪貼簿資料僅在您的電腦與 XR 裝置間透過區網或 USB 直接傳輸，不收集任何遙測資料。詳情請見：",
+    privLink: "隱私權政策"
+  },
+  ko: {
+    langLabel: "언어",
+    navRepo: "GitHub 저장소",
+    navReleases: "Windows 호스트",
+    navPrivacy: "개인정보처리방침",
+    title: "Desk2XR 베타 테스트 안내",
+    intro: "XREAL AURA 등 Android XR의 Home Space에서 Windows PC 다중 모니터를 스트리밍하는 Desk2XR 베타 테스트에 참여해 주세요. 참여 시 Google Play에서 바로 설치 및 업데이트할 수 있습니다.",
+    notice: "Google Play 테스트 등록이 준비 중입니다. 앱을 사용할 수 없다고 표시되면 먼저 아래 Google 그룹에 가입한 뒤 잠시 후 다시 시도해 주세요.",
+    asksH: "부탁드리는 사항",
+    ask14d: "설치 후 최소 14일 동안 삭제하지 말고 유지해 주세요 (Google Play 정식 출시 심사 요건: 테스터 12명 이상 14일 연속 유지).",
+    askPc: "Windows PC에서 Desk2XR Host를 실행하고 AURA 카메라로 QR 코드를 스캔해 USB 유선 및 Wi-Fi 멀티 모니터 스트리밍을 테스트해 주세요.",
+    askBug: "버그나 화면 깨짐이 있으면 기기 모델명과 재현 방법을 알려주세요.",
+    stepsH: "참여 방법 (2단계 + PC 호스트)",
+    acctNote: "두 링크 모두 Google Play 스토어에서 사용 중인 동일한 Google 계정으로 열어 주세요.",
+    step1: "1. 테스터용 Google 그룹에 가입합니다 ('그룹 가입' 클릭).",
+    btnGroup: "Google 그룹 가입하기",
+    step2: "2. 가입 후 아래 링크에서 '테스터 되기' -> 'Google Play에서 다운로드'를 눌러 설치합니다.",
+    btnPlay: "테스터 되기 (Google Play)",
+    step3: "3. Windows PC에 Desk2XR Host를 다운로드해 실행한 뒤, 표시된 QR 코드를 AURA로 스캔합니다.",
+    btnHost: "Windows 호스트 다운로드 (Releases)",
+    groupPrivacy: "그룹 멤버 목록은 소유자만 볼 수 있으며 참여자 간 이메일은 공개되지 않습니다.",
+    faqH: "자주 겪는 문제",
+    q1: "'이 앱을 사용할 수 없습니다'라고 표시됩니다",
+    a1: "Play 스토어 로그인 계정과 그룹에 가입한 계정이 다릅니다. Play 스토어에서 계정을 전환해 주세요.",
+    q2: "테스터가 되었는데 Play 스토어에 앱이 안 보입니다",
+    a2: "반영까지 몇 분 걸릴 수 있습니다. Play 스토어 앱을 완전히 닫았다가 다시 열어 주세요.",
+    q3: "직장 프로필 또는 가족 공유 계정을 사용 중입니다",
+    a3: "관리되는 계정은 비공개 테스트 대상에서 제외될 수 있습니다. 개인 Google 계정을 사용해 주세요.",
+    fbH: "버그 제보 및 피드백",
+    fbP: "오류 제보나 개선 제안은 아래에 남겨주세요:",
+    fbLink: "GitHub Issues",
+    privH: "데이터 및 개인정보",
+    privP: "모든 영상, 오디오, 입력, 클립보드 데이터는 로컬 네트워크 또는 USB를 통해 내 PC와 XR 기기 간에만 직접 전송됩니다. 자세한 내용:",
+    privLink: "개인정보처리방침"
+  }
+};
+
+// Concise native translations for the remaining 30 XREAL AURA supported languages
+const EXTRA = {
+  de: ["Sprache", "Desk2XR Betatest", "Vielen Dank für Ihre Unterstützung beim Testen von Desk2XR (Android XR Home Space PC-Streaming). Über Google Play erhalten Sie direkte Updates.", "Bitte lassen Sie die App mindestens 14 Tage installiert (Google Play-Anforderung).", "1. Google-Gruppe beitreten", "Google-Gruppe beitreten", "2. Tester werden & installieren", "Tester werden (Google Play)", "3. Desk2XR Host auf Windows starten & QR scannen", "Windows Host laden", "Datenschutz"],
+  fr: ["Langue", "Test bêta Desk2XR", "Merci de tester Desk2XR (streaming PC multi-fenêtres dans Android XR Home Space). L'installation et les mises à jour passent par Google Play.", "Veuillez garder l'application installée pendant au moins 14 jours consécutifs.", "1. Rejoindre le groupe Google", "Rejoindre le groupe", "2. Devenir testeur sur Google Play", "Devenir testeur (Google Play)", "3. Lancer Desk2XR Host sur Windows et scanner le QR", "Télécharger Windows Host", "Confidentialité"],
+  es: ["Idioma", "Prueba beta de Desk2XR", "Gracias por probar Desk2XR (streaming PC multiventana en Android XR Home Space). Podrás instalar y actualizar desde Google Play.", "Mantén la app instalada al menos 14 días seguidos (requisito de Google Play).", "1. Únete al grupo de Google", "Unirse al grupo", "2. Hazte tester e instala en Google Play", "Ser tester (Google Play)", "3. Inicia Desk2XR Host en Windows y escanea el QR", "Descargar Windows Host", "Privacidad"],
+  it: ["Lingua", "Beta test di Desk2XR", "Grazie per aver testato Desk2XR (streaming PC multi-finestra in Android XR Home Space). Installazione e aggiornamenti tramite Google Play.", "Mantieni l'app installata per almeno 14 giorni consecutivi.", "1. Unisciti al gruppo Google", "Unisciti al gruppo", "2. Diventa tester su Google Play", "Diventa tester (Google Play)", "3. Avvia Desk2XR Host su Windows e scansiona il QR", "Scarica Windows Host", "Privacy"],
+  pt: ["Idioma", "Teste beta do Desk2XR", "Obrigado por testar o Desk2XR (streaming PC multi-janela no Android XR Home Space). Instale e atualize pelo Google Play.", "Mantenha o app instalado por pelo menos 14 dias seguidos.", "1. Entre no grupo do Google", "Entrar no grupo", "2. Torne-se testador no Google Play", "Ser testador (Google Play)", "3. Abra o Desk2XR Host no Windows e leia o QR", "Baixar Windows Host", "Privacidade"],
+  nl: ["Taal", "Desk2XR bètatest", "Bedankt voor het testen van Desk2XR (multi-venster PC-streaming in Android XR Home Space).", "Laat de app minstens 14 dagen geïnstalleerd staan.", "1. Word lid van de Google-groep", "Lid worden", "2. Word tester via Google Play", "Tester worden (Google Play)", "3. Start Desk2XR Host op Windows en scan de QR-code", "Windows Host downloaden", "Privacybeleid"],
+  ru: ["Язык", "Бета-тест Desk2XR", "Спасибо за участие в тестировании Desk2XR (многооконный стриминг ПК в Android XR Home Space).", "Не удаляйте приложение минимум 14 дней подряд (требование Google Play).", "1. Вступите в группу Google", "Вступить в группу", "2. Станьте тестировщиком в Google Play", "Стать тестировщиком", "3. Запустите Desk2XR Host на Windows и отсканируйте QR", "Скачать Windows Host", "Конфиденциальность"],
+  uk: ["Мова", "Бета-тест Desk2XR", "Дякуємо за участь у тестуванні Desk2XR (багатовіконний стрімінг ПК в Android XR Home Space).", "Не видаляйте додаток щонайменше 14 днів поспіль.", "1. Приєднайтесь до групи Google", "Приєднатися до групи", "2. Станьте тестувальником у Google Play", "Стати тестувальником", "3. Запустіть Desk2XR Host на Windows і відскануйте QR", "Завантажити Windows Host", "Конфіденційність"],
+  pl: ["Język", "Testy beta Desk2XR", "Dziękujemy za testowanie Desk2XR (wielooknowy streaming PC w Android XR Home Space).", "Pozostaw aplikację zainstalowaną przez co najmniej 14 dni.", "1. Dołącz do grupy Google", "Dołącz do grupy", "2. Zostań testerem w Google Play", "Zostań testerem", "3. Uruchom Desk2XR Host na Windows i zeskanuj QR", "Pobierz Windows Host", "Prywatność"],
+  cs: ["Jazyk", "Beta test Desk2XR", "Děkujeme za testování Desk2XR (streamování PC do Android XR Home Space).", "Ponechte aplikaci nainstalovanou alespoň 14 dní.", "1. Připojte se ke skupině Google", "Připojit se", "2. Staňte se testerem na Google Play", "Stát se testerem", "3. Spusťte Desk2XR Host ve Windows a naskenujte QR", "Stáhnout Windows Host", "Soukromí"],
+  sk: ["Jazyk", "Beta test Desk2XR", "Ďakujeme za testovanie Desk2XR (streamovanie PC do Android XR Home Space).", "Ponechajte aplikáciu nainštalovanú aspoň 14 dní.", "1. Pripojte sa do skupiny Google", "Pripojiť sa", "2. Staňte sa testerom na Google Play", "Stať sa testerom", "3. Spustite Desk2XR Host vo Windows a naskenujte QR", "Stiahnuť Windows Host", "Súkromie"],
+  hu: ["Nyelv", "Desk2XR bétateszt", "Köszönjük, hogy teszteli a Desk2XR alkalmazást (Android XR Home Space PC-streamelés).", "Tartsa telepítve az alkalmazást legalább 14 napig.", "1. Csatlakozzon a Google-csoporthoz", "Csatlakozás", "2. Legyen tesztelő a Google Play-en", "Tesztelő leszek", "3. Indítsa el a Desk2XR Hostot Windowson és olvassa be a QR-t", "Windows Host letöltése", "Adatvédelem"],
+  ro: ["Limbă", "Test beta Desk2XR", "Vă mulțumim că testați Desk2XR (streaming PC în Android XR Home Space).", "Păstrați aplicația instalată cel puțin 14 zile.", "1. Alăturați-vă grupului Google", "Alăturare grup", "2. Deveniți tester pe Google Play", "Deveniți tester", "3. Porniți Desk2XR Host pe Windows și scanați QR", "Descărcați Windows Host", "Confidențialitate"],
+  bg: ["Език", "Бета тест на Desk2XR", "Благодарим ви, че тествате Desk2XR (PC стрийминг в Android XR Home Space).", "Оставете приложението инсталирано поне 14 дни.", "1. Присъединете се към Google групата", "Присъединяване", "2. Станете тестер в Google Play", "Станете тестер", "3. Стартирайте Desk2XR Host на Windows и сканирайте QR", "Изтеглете Windows Host", "Поверителност"],
+  hr: ["Jezik", "Desk2XR beta test", "Hvala što testirate Desk2XR (PC prijenos u Android XR Home Space).", "Zadržite aplikaciju instaliranom najmanje 14 dana.", "1. Pridružite se Google grupi", "Pridruži se", "2. Postanite tester na Google Playu", "Postani tester", "3. Pokrenite Desk2XR Host na Windowsu i skenirajte QR", "Preuzmi Windows Host", "Privatnost"],
+  sl: ["Jezik", "Beta test Desk2XR", "Hvala, ker preizkušate Desk2XR (prenos PC v Android XR Home Space).", "Aplikacijo imejte nameščeno najmanj 14 dni.", "1. Pridružite se Google skupini", "Pridruži se", "2. Postanite preizkuševalec v Google Play", "Postani preizkuševalec", "3. Zaženite Desk2XR Host v sistemu Windows in skenirajte QR", "Prenesi Windows Host", "Zasebnost"],
+  el: ["Γλώσσα", "Δοκιμή Beta Desk2XR", "Ευχαριστούμε που δοκιμάζετε το Desk2XR (ροή PC στο Android XR Home Space).", "Διατηρήστε την εφαρμογή εγκατεστημένη για τουλάχιστον 14 ημέρες.", "1. Εγγραφείτε στην ομάδα Google", "Εγγραφή στην ομάδα", "2. Γίνετε δοκιμαστής στο Google Play", "Γίνετε δοκιμαστής", "3. Εκκινήστε το Desk2XR Host στα Windows και σαρώστε το QR", "Λήψη Windows Host", "Απόρρητο"],
+  sv: ["Språk", "Desk2XR betatest", "Tack för att du testar Desk2XR (PC-strömning i Android XR Home Space).", "Behåll appen installerad i minst 14 dagar.", "1. Gå med i Google-gruppen", "Gå med i grupp", "2. Bli testare på Google Play", "Bli testare", "3. Starta Desk2XR Host på Windows och skanna QR", "Ladda ner Windows Host", "Integritet"],
+  da: ["Sprog", "Desk2XR betatest", "Tak fordi du tester Desk2XR (PC-streaming i Android XR Home Space).", "Behold appen installeret i mindst 14 dage.", "1. Tilmeld dig Google-gruppen", "Tilmeld gruppe", "2. Bliv tester på Google Play", "Bliv tester", "3. Start Desk2XR Host på Windows og scan QR", "Hent Windows Host", "Privatliv"],
+  fi: ["Kieli", "Desk2XR -betatesti", "Kiitos kun testaat Desk2XRiä (PC-suoratoisto Android XR Home Spaceen).", "Pidä sovellus asennettuna vähintään 14 päivää.", "1. Liity Google-ryhmään", "Liity ryhmään", "2. Ryhdy testaajaksi Google Playssa", "Ryhdy testaajaksi", "3. Käynnistä Desk2XR Host Windowsissa ja lue QR", "Lataa Windows Host", "Tietosuoja"],
+  nb: ["Språk", "Desk2XR betatest", "Takk for at du tester Desk2XR (PC-strømming i Android XR Home Space).", "Behold appen installert i minst 14 dager.", "1. Bli med i Google-gruppen", "Bli med i gruppe", "2. Bli tester på Google Play", "Bli tester", "3. Start Desk2XR Host på Windows og skann QR", "Last ned Windows Host", "Personvern"],
+  et: ["Keel", "Desk2XR beetatest", "Täname, et testite Desk2XRi (PC voogedastus Android XR Home Space'is).", "Hoidke rakendus installituna vähemalt 14 päeva.", "1. Liituge Google'i grupiga", "Liitu grupiga", "2. Hakake testijaks Google Plays", "Hakka testijaks", "3. Käivitage Desk2XR Host Windowsis ja skannige QR", "Laadi Windows Host", "Privaatsus"],
+  lt: ["Kalba", "Desk2XR beta testas", "Ačiū, kad testuojate Desk2XR (PC transliacija į Android XR Home Space).", "Palikite programą įdiegtą bent 14 dienų.", "1. Prisijunkite prie Google grupės", "Prisijungti", "2. Tapkite testuotoju Google Play", "Tapti testuotoju", "3. Paleiskite Desk2XR Host sistemoje Windows ir nuskaitykite QR", "Atsisiųsti Windows Host", "Privatumas"],
+  lv: ["Valoda", "Desk2XR beta tests", "Paldies, ka testējat Desk2XR (PC straumēšana Android XR Home Space).", "Atstājiet lietotni instalētu vismaz 14 dienas.", "1. Pievienojieties Google grupai", "Pievienoties", "2. Kļūstiet par testētāju Google Play", "Kļūt par testētāju", "3. Palaidiet Desk2XR Host Windows un skenējiet QR", "Lejupielādēt Windows Host", "Privātums"],
+  tr: ["Dil", "Desk2XR Beta Testi", "Desk2XR'i (Android XR Home Space çoklu pencere PC akışı) test ettiğiniz için teşekkürler.", "Uygulamayı en az 14 gün boyunca cihazınızda yüklü tutun.", "1. Google Grubuna katılın", "Gruba Katıl", "2. Google Play'de test kullanıcısı olun", "Test Kullanıcısı Ol", "3. Windows'ta Desk2XR Host'u başlatıp QR kodunu tarayın", "Windows Host İndir", "Gizlilik"],
+  ar: ["اللغة", "الاختبار التجريبي Desk2XR", "شكراً لمشاركتك في اختبار Desk2XR (بث الكمبيوتر متعدد النوافذ في Android XR Home Space).", "يرجى إبقاء التطبيق مثبتاً لمدة 14 يوماً متتالية على الأقل.", "1. انضم إلى مجموعة Google", "انضم للمجموعة", "2. كن مختبراً على Google Play", "انضم للاختبار", "3. شغّل Desk2XR Host على Windows وامسح رمز QR", "تنزيل Windows Host", "الخصوصية"],
+  hi: ["भाषा", "Desk2XR बीटा टेस्ट", "Desk2XR (Android XR Home Space PC स्ट्रीमिंग) का परीक्षण करने के लिए धन्यवाद।", "कृपया ऐप को कम से कम 14 दिनों तक इंस्टॉल रखें।", "1. Google समूह से जुड़ें", "समूह से जुड़ें", "2. Google Play पर टेस्टर बनें", "टेस्टर बनें", "3. Windows पर Desk2XR Host चलाएँ और QR स्कैन करें", "Windows Host डाउनलोड करें", "गोपनीयता"],
+  th: ["ภาษา", "ทดสอบเบต้า Desk2XR", "ขอบคุณที่ร่วมทดสอบ Desk2XR (สตรีม PC หลายหน้าต่างใน Android XR Home Space)", "กรุณาติดตั้งแอปค้างไว้อย่างน้อย 14 วันติดต่อกัน", "1. เข้าร่วม Google Group", "เข้าร่วมกลุ่ม", "2. สมัครเป็นผู้ทดสอบบน Google Play", "เป็นผู้ทดสอบ", "3. เปิด Desk2XR Host บน Windows แล้วสแกน QR", "ดาวน์โหลด Windows Host", "ความเป็นส่วนตัว"],
+  vi: ["Ngôn ngữ", "Thử nghiệm Beta Desk2XR", "Cảm ơn bạn đã thử nghiệm Desk2XR (truyền PC đa cửa sổ trong Android XR Home Space).", "Vui lòng giữ ứng dụng được cài đặt ít nhất 14 ngày liên tục.", "1. Tham gia Google Group", "Tham gia nhóm", "2. Đăng ký làm người thử nghiệm trên Google Play", "Tham gia thử nghiệm", "3. Mở Desk2XR Host trên Windows và quét mã QR", "Tải Windows Host", "Quyền riêng tư"],
+  id: ["Bahasa", "Uji Beta Desk2XR", "Terima kasih telah menguji Desk2XR (streaming PC multi-jendela di Android XR Home Space).", "Biarkan aplikasi terpasang selama minimal 14 hari berturut-turut.", "1. Gabung ke Google Group", "Gabung Grup", "2. Jadi penguji di Google Play", "Jadi Penguji", "3. Jalankan Desk2XR Host di Windows lalu pindai kode QR", "Unduh Windows Host", "Privasi"]
+};
+
+for (const [code, arr] of Object.entries(EXTRA)) {
+  T[code] = Object.assign({}, EN, {
+    langLabel: arr[0], title: arr[1], intro: arr[2], ask14d: arr[3],
+    step1: arr[4], btnGroup: arr[5], step2: arr[6], btnPlay: arr[7],
+    step3: arr[8], btnHost: arr[9], navPrivacy: arr[10], privLink: arr[10]
+  });
+}
+
+function normLang(raw) {
+  if (!raw) return "en";
+  const s = raw.toLowerCase();
+  if (s.startsWith("zh")) {
+    return (s.includes("hant") || s.includes("-tw") || s.includes("-hk") || s.includes("-mo")) ? "zh-TW" : "zh-CN";
+  }
+  const base = s.split("-")[0];
+  if (base === "in" || base === "id") return "id";
+  if (base === "nb" || base === "nn" || base === "no") return "nb";
+  return T[base] ? base : "en";
+}
+
+function detectInitialLang() {
+  const q = new URLSearchParams(location.search).get("lang");
+  if (q && T[q]) return q;
+  const saved = localStorage.getItem("desk2xr_beta_lang");
+  if (saved && T[saved]) return saved;
+  const list = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language];
+  for (const item of list) {
+    const c = normLang(item);
+    if (T[c]) return c;
+  }
+  return "en";
+}
+
+function applyLang(code) {
+  const c = T[code] ? code : "en";
+  const d = T[c];
+  document.documentElement.lang = c;
+  document.documentElement.dir = (c === "ar") ? "rtl" : "ltr";
+  document.title = d.title;
+  const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  set("lang-label", d.langLabel);
+  set("nav-repo", d.navRepo);
+  set("nav-releases", d.navReleases);
+  set("nav-privacy", d.navPrivacy);
+  set("t-title", d.title);
+  set("t-intro", d.intro);
+  set("t-notice", d.notice);
+  set("t-asks-h", d.asksH);
+  set("t-ask-14d", d.ask14d);
+  set("t-ask-pc", d.askPc);
+  set("t-ask-bug", d.askBug);
+  set("t-steps-h", d.stepsH);
+  set("t-acct-note", d.acctNote);
+  set("t-step1", d.step1);
+  set("t-btn-group", d.btnGroup);
+  set("t-step2", d.step2);
+  set("t-btn-play", d.btnPlay);
+  set("t-step3", d.step3);
+  set("t-btn-host", d.btnHost);
+  set("t-group-privacy", d.groupPrivacy);
+  set("t-faq-h", d.faqH);
+  set("t-q1", d.q1); set("t-a1", d.a1);
+  set("t-q2", d.q2); set("t-a2", d.a2);
+  set("t-q3", d.q3); set("t-a3", d.a3);
+  set("t-fb-h", d.fbH); set("t-fb-p", d.fbP); set("t-fb-link", d.fbLink);
+  set("t-priv-h", d.privH); set("t-priv-p", d.privP); set("t-priv-link", d.privLink);
+  localStorage.setItem("desk2xr_beta_lang", c);
+}
+
+const sel = document.getElementById("lang-select");
+for (const [code, autonym] of LANGS) {
+  const opt = document.createElement("option");
+  opt.value = code;
+  opt.textContent = autonym;
+  sel.appendChild(opt);
+}
+const initCode = detectInitialLang();
+sel.value = initCode;
+applyLang(initCode);
+sel.addEventListener("change", () => applyLang(sel.value));
+</script>
+</body>
+</html>

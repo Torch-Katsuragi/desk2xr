@@ -22,7 +22,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-namespace kokage {
+namespace desk2xr {
 
 struct UsbBridgeStatus {
     bool adb_found = false;
@@ -540,4 +540,4 @@ private:
     }
 };
 
-} // namespace kokage
+} // namespace desk2xr

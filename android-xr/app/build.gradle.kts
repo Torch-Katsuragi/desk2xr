@@ -6,11 +6,11 @@ plugins {
 }
 
 android {
-    namespace = "com.k_root.kokage_desk"
+    namespace = "com.k_root.desk2xr"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.k_root.kokage_desk"
+        applicationId = "com.k_root.desk2xr"
         minSdk = 30
         targetSdk = 35
         versionCode = 2

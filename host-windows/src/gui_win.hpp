@@ -19,12 +19,12 @@
 #include <thread>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
-constexpr wchar_t KOKAGE_GUI_WND_CLASS[] = L"KokageDeskHostWindowClass";
-constexpr UINT WM_KOKAGE_PAIRED     = WM_APP + 1;
-constexpr UINT WM_KOKAGE_SHOW_EXIST = WM_APP + 2;
-constexpr UINT WM_KOKAGE_TRAY       = WM_APP + 3;
+constexpr wchar_t DESK2XR_GUI_WND_CLASS[] = L"Desk2XRHostWindowClass";
+constexpr UINT WM_DESK2XR_PAIRED     = WM_APP + 1;
+constexpr UINT WM_DESK2XR_SHOW_EXIST = WM_APP + 2;
+constexpr UINT WM_DESK2XR_TRAY       = WM_APP + 3;
 
 constexpr UINT ID_TRAY_OPEN        = 1001;
 constexpr UINT ID_TRAY_REGEN_QR    = 1002;
@@ -48,7 +48,7 @@ inline std::wstring get_local_appdata_install_dir() {
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)) && p) {
         std::wstring dir(p);
         CoTaskMemFree(p);
-        return dir + L"\\KokageDeskHost";
+        return dir + L"\\Desk2XRHost";
     }
     return {};
 }
@@ -58,7 +58,7 @@ inline std::wstring get_start_menu_shortcut_path() {
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p)) && p) {
         std::wstring dir(p);
         CoTaskMemFree(p);
-        return dir + L"\\Kokage Desk Host.lnk";
+        return dir + L"\\Desk2XR Host.lnk";
     }
     return {};
 }
@@ -82,7 +82,7 @@ inline bool is_autostart_enabled() {
         return false;
     }
     DWORD type = 0, cb = 0;
-    bool exists = (RegQueryValueExW(hKey, L"KokageDeskHost", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS);
+    bool exists = (RegQueryValueExW(hKey, L"Desk2XRHost", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS);
     RegCloseKey(hKey);
     return exists;
 }
@@ -97,9 +97,9 @@ inline bool set_autostart_enabled(bool enable, const std::wstring& exePath = L""
         std::wstring target = exePath.empty() ? get_current_exe_path_w() : exePath;
         std::wstring cmd = L"\"" + target + L"\" --minimized";
         DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-        ok = (RegSetValueExW(hKey, L"KokageDeskHost", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS);
+        ok = (RegSetValueExW(hKey, L"Desk2XRHost", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS);
     } else {
-        LSTATUS st = RegDeleteValueW(hKey, L"KokageDeskHost");
+        LSTATUS st = RegDeleteValueW(hKey, L"Desk2XRHost");
         ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
     }
     RegCloseKey(hKey);
@@ -115,7 +115,7 @@ inline bool create_shortcut_w(const std::wstring& lnkPath, const std::wstring& t
     psl->SetPath(targetExe.c_str());
     psl->SetArguments(args.c_str());
     psl->SetWorkingDirectory(workDir.c_str());
-    psl->SetDescription(L"Kokage Desk Host");
+    psl->SetDescription(L"Desk2XR Host");
     winrt::com_ptr<IPersistFile> ppf;
     if (FAILED(psl->QueryInterface(IID_PPV_ARGS(ppf.put()))) || !ppf) {
         return false;
@@ -133,7 +133,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     CreateDirectoryW(instDir.c_str(), nullptr);
 
     std::wstring curExe = get_current_exe_path_w();
-    std::wstring dstExe = instDir + L"\\kokage-desk-host.exe";
+    std::wstring dstExe = instDir + L"\\desk2xr-host.exe";
     if (_wcsicmp(curExe.c_str(), dstExe.c_str()) != 0) {
         if (!CopyFileW(curExe.c_str(), dstExe.c_str(), FALSE)) {
             msgOut = s.errCopyExe;
@@ -159,10 +159,10 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     create_shortcut_w(lnk, dstExe, L"--show-ui", instDir);
 
     if (registerFirewallWithUac) {
-        std::wstring fwArgs = L"/c netsh advfirewall firewall delete rule name=\"Kokage Desk Host TCP\" >nul 2>&1 & "
-                              L"netsh advfirewall firewall delete rule name=\"Kokage Desk Host UDP\" >nul 2>&1 & "
-                              L"netsh advfirewall firewall add rule name=\"Kokage Desk Host TCP\" dir=in action=allow protocol=TCP localport=49152 & "
-                              L"netsh advfirewall firewall add rule name=\"Kokage Desk Host UDP\" dir=in action=allow protocol=UDP localport=49153";
+        std::wstring fwArgs = L"/c netsh advfirewall firewall delete rule name=\"Desk2XR Host TCP\" >nul 2>&1 & "
+                              L"netsh advfirewall firewall delete rule name=\"Desk2XR Host UDP\" >nul 2>&1 & "
+                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host TCP\" dir=in action=allow protocol=TCP localport=49152 & "
+                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host UDP\" dir=in action=allow protocol=UDP localport=49153";
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -189,7 +189,7 @@ inline bool uninstall_host_from_local_appdata() {
     return true;
 }
 
-inline HICON create_kokage_app_icon(int sizePx) {
+inline HICON create_desk2xr_app_icon(int sizePx) {
     Gdiplus::Bitmap bmp(sizePx, sizePx, PixelFormat32bppARGB);
     Gdiplus::Graphics g(&bmp);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -214,12 +214,12 @@ inline HICON create_kokage_app_icon(int sizePx) {
     return hIcon;
 }
 
-class KokageHostGui {
+class Desk2XRHostGui {
 public:
-    KokageHostGui(KokageHostServer& srv, bool startMinimized)
+    Desk2XRHostGui(Desk2XRHostServer& srv, bool startMinimized)
         : m_srv(srv), m_startMinimized(startMinimized) {}
 
-    ~KokageHostGui() {
+    ~Desk2XRHostGui() {
         cleanup_tray();
         if (m_hIconSmall) DestroyIcon(m_hIconSmall);
         if (m_hIconLarge) DestroyIcon(m_hIconLarge);
@@ -230,15 +230,15 @@ public:
 
     int run() {
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        m_hIconSmall = create_kokage_app_icon(16);
-        m_hIconLarge = create_kokage_app_icon(32);
+        m_hIconSmall = create_desk2xr_app_icon(16);
+        m_hIconLarge = create_desk2xr_app_icon(32);
         m_hBrushBg = CreateSolidBrush(RGB(15, 23, 42));
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = &KokageHostGui::wnd_proc;
+        wc.lpfnWndProc = &Desk2XRHostGui::wnd_proc;
         wc.hInstance = hInst;
-        wc.lpszClassName = KOKAGE_GUI_WND_CLASS;
+        wc.lpszClassName = DESK2XR_GUI_WND_CLASS;
         wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(32512));
         wc.hbrBackground = m_hBrushBg;
         wc.hIcon = m_hIconLarge;
@@ -248,7 +248,7 @@ public:
         int baseW = 500;
         int baseH = 630;
         m_hwnd = CreateWindowExW(
-            0, KOKAGE_GUI_WND_CLASS, L"Kokage Desk Host",
+            0, DESK2XR_GUI_WND_CLASS, L"Desk2XR Host",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT, CW_USEDEFAULT, baseW, baseH,
             nullptr, nullptr, hInst, this
@@ -257,7 +257,7 @@ public:
 
         m_srv.set_on_paired_callback([hwnd = m_hwnd](const std::string&) {
             if (hwnd && IsWindow(hwnd)) {
-                PostMessageW(hwnd, WM_KOKAGE_PAIRED, 0, 0);
+                PostMessageW(hwnd, WM_DESK2XR_PAIRED, 0, 0);
             }
         });
 
@@ -299,9 +299,9 @@ private:
         m_nid.hWnd = m_hwnd;
         m_nid.uID = 1;
         m_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        m_nid.uCallbackMessage = WM_KOKAGE_TRAY;
+        m_nid.uCallbackMessage = WM_DESK2XR_TRAY;
         m_nid.hIcon = m_hIconSmall;
-        wcscpy_s(m_nid.szTip, L"Kokage Desk Host");
+        wcscpy_s(m_nid.szTip, L"Desk2XR Host");
         Shell_NotifyIconW(NIM_ADD, &m_nid);
     }
 
@@ -486,7 +486,7 @@ private:
         Gdiplus::SolidBrush cyanBrush(Gdiplus::Color(255, 56, 189, 248));
 
         int pad = scale_px(18);
-        g.DrawString(L"Kokage Desk Host", -1, &titleFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(scale_px(12))), &whiteBrush);
+        g.DrawString(L"Desk2XR Host", -1, &titleFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(scale_px(12))), &whiteBrush);
 
         bool paired = m_srv.has_paired_clients();
         size_t streams = m_srv.active_stream_count();
@@ -705,14 +705,14 @@ private:
     }
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        KokageHostGui* self = nullptr;
+        Desk2XRHostGui* self = nullptr;
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-            self = reinterpret_cast<KokageHostGui*>(cs->lpCreateParams);
+            self = reinterpret_cast<Desk2XRHostGui*>(cs->lpCreateParams);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
             self->m_hwnd = hwnd;
         } else {
-            self = reinterpret_cast<KokageHostGui*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            self = reinterpret_cast<Desk2XRHostGui*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
         if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
@@ -742,7 +742,7 @@ private:
             case WM_COMMAND:
                 self->handle_command(LOWORD(wParam));
                 return 0;
-            case WM_KOKAGE_PAIRED: {
+            case WM_DESK2XR_PAIRED: {
                 const HostStrings& s = self->active_strings();
                 self->m_justPairedNotice = true;
                 self->m_forceShowQr = false;
@@ -752,11 +752,11 @@ private:
                 self->rebuild_qr();
                 return 0;
             }
-            case WM_KOKAGE_SHOW_EXIST:
+            case WM_DESK2XR_SHOW_EXIST:
                 ShowWindow(hwnd, SW_SHOWNORMAL);
                 SetForegroundWindow(hwnd);
                 return 0;
-            case WM_KOKAGE_TRAY:
+            case WM_DESK2XR_TRAY:
                 if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
                     ShowWindow(hwnd, SW_SHOWNORMAL);
                     SetForegroundWindow(hwnd);
@@ -774,7 +774,7 @@ private:
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    KokageHostServer& m_srv;
+    Desk2XRHostServer& m_srv;
     bool m_startMinimized = false;
     HWND m_hwnd = nullptr;
     HWND m_btnLang = nullptr;
@@ -799,4 +799,4 @@ private:
     std::wstring m_toastMsg;
 };
 
-} // namespace kokage
+} // namespace desk2xr

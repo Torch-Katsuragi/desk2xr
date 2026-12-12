@@ -1,8 +1,8 @@
-[日本語](#kokage-desk-日本語) | [English](#kokage-desk-english)
+[日本語](#desk2xr-日本語) | [English](#desk2xr-english)
 
 ---
 
-# Kokage Desk (日本語)
+# Desk2XR (日本語)
 
 Android XR（XREAL AURA 等）の Home Space 上に、Windows PC の物理ディスプレイ・仮想ディスプレイおよび個別アプリウィンドウを独立した空間ウィンドウとして並べて表示する低遅延マルチモニター配信システム。
 
@@ -15,14 +15,20 @@ Full Space に閉じこもらず、YouTube XR やブラウザ等の Android XR �
 - **USB 有線 ＆ Wi-Fi / Tailscale シームレス切替**: `adb reverse` による USB 有線ブリッジと LAN / Tailscale 接続を自動判別・自動復帰
 - **10-bit HEVC (`Main10`) 低遅延配信**: NVIDIA NVENC D3D11 ゼロコピー（および Media Foundation フォールバック）対応
 - **仮想モニター・AR専用モード**: Virtual Display Driver (MttVDD) 連携により、物理モニターを消灯したまま最大 4 枚の仮想モニターを展開・解像度/DPI 変更・はみ出しウィンドウ枠合わせが可能
-- **双方向音声・マルチタッチ入力**: PC 音声の AURA 再生（ソフトリミッター付き音量ブースト・Android XR 空間オーディオ共通 UI 連動）、AURA マイクの PC 転送、10 点マルチタッチ／マウス切替・Bluetooth キーボード・双方向クリップボード対応
+- **双方向音声・マルチタッチ入力**: PC 音声の AURA 再生（ソフトリミッター付き音量ブースト）、AURA マイクの PC 転送、10 点マルチタッチ／マウス切替・Bluetooth キーボード・双方向クリップボード対応
 - **35 言語対応**: PC ホスト側・Android XR 側ともに OS 言語を自動検出し、XREAL AURA が対応する全 35 言語の切り替えに対応
+
+## Google Play ベータテスター募集
+
+Google Play のクローズド／内部テストに参加して自動アップデートを受け取る場合は、以下の多言語テスター案内ページ（35言語対応）をご覧ください。
+
+- テスター募集ページ: https://torch-katsuragi.github.io/desk2xr/beta/
 
 ## かんたんセットアップ（6ステップ）
 
-1. [Releases](https://github.com/Torch-Katsuragi/kokage-desk/releases/latest) から `KokageDesk-AndroidXR-v0.2.0.apk` をダウンロードし、XREAL AURA にインストールして起動します
-2. アプリ内の案内（または上記 Releases ページ）から Windows PC 向け配布アーカイブ `KokageDeskHost-Windows-x64.zip` をダウンロードします
-3. Windows PC に ZIP を展開し、`KokageDeskHost.exe`（または初回登録用の `Install-KokageDeskHost.cmd`）を起動します
+1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.2.0.apk` をダウンロードし、XREAL AURA にインストールして起動します
+2. アプリ内の案内（または上記 Releases ページ）から Windows PC 向け配布アーカイブ `Desk2XRHost-Windows-x64.zip` をダウンロードします
+3. Windows PC に ZIP を展開し、`Desk2XRHost.exe`（または初回登録用の `Install-Desk2XRHost.cmd`）を起動します
 4. PC 画面にペアリング用の QR コードが表示されます
 5. AURA アプリ側で「QRペアリング」を押し、PC 画面の QR コードをカメラで読み取ります
 6. 接続先 IP や推奨コーデックが自動設定され、サムネイルをタップすると PC 画面が Home Space に開きます
@@ -37,7 +43,7 @@ Full Space に閉じこもらず、YouTube XR やブラウザ等の Android XR �
 ```powershell
 # 1. Windows ホストのビルドとセルフテスト
 .\host-windows\build.bat
-.\host-windows\build\kokage-desk-host.exe --self-test
+.\host-windows\build\desk2xr-host.exe --self-test
 
 # 2. Android XR APK のビルド
 cd android-xr
@@ -62,11 +68,11 @@ GNU General Public License v3.0 or later (`GPL-3.0-or-later`) — 詳細は [LIC
 
 ---
 
-# Kokage Desk (English)
+# Desk2XR (English)
 
 A low-latency multi-monitor and multi-window Windows PC streaming system for Android XR (such as XREAL AURA) running directly inside **Home Space**.
 
-Instead of locking you inside an isolated Full Space environment, Kokage Desk lets you place your Windows physical displays, virtual displays, and individual app windows side-by-side with YouTube XR, browsers, and any other Android XR apps.
+Instead of locking you inside an isolated Full Space environment, Desk2XR lets you place your Windows physical displays, virtual displays, and individual app windows side-by-side with YouTube XR, browsers, and any other Android XR apps.
 
 ## Key Features
 
@@ -75,14 +81,20 @@ Instead of locking you inside an isolated Full Space environment, Kokage Desk le
 - **Seamless USB Wired & Wi-Fi / Tailscale Handover**: Automatically detects and switches between `adb reverse` USB wired bridge and LAN / Tailscale
 - **10-bit HEVC (`Main10`) Low-Latency Streaming**: NVIDIA NVENC D3D11 zero-copy encoding with Media Foundation fallback
 - **Virtual Displays & AR-Only Mode**: Integrates with Virtual Display Driver (MttVDD) to turn off physical monitors while running up to 4 virtual displays with per-monitor resolution, DPI scaling, and overflowing window fit
-- **Two-Way Audio & Multi-Touch Input**: Low-latency PC audio playback on AURA (with soft-knee limiter boost and native Android XR Spatial Audio UI compatibility), AURA mic forwarding to PC, 10-point multi-touch / mouse toggle, Bluetooth keyboard, and two-way clipboard sync
+- **Two-Way Audio & Multi-Touch Input**: Low-latency PC audio playback on AURA (with soft-knee limiter boost), AURA mic forwarding to PC, 10-point multi-touch / mouse toggle, Bluetooth keyboard, and two-way clipboard sync
 - **35-Language Support**: Automatically follows the OS language on both Windows Host and Android XR, with manual switching across all 35 languages supported by XREAL AURA
+
+## Join the Google Play Beta Test
+
+Want to install and receive automatic updates directly through Google Play? Visit our multi-language tester page (35 languages supported):
+
+- Beta Tester Page: https://torch-katsuragi.github.io/desk2xr/beta/
 
 ## Quick Start (6 Steps)
 
-1. Download `KokageDesk-AndroidXR-v0.2.0.apk` from [Releases](https://github.com/Torch-Katsuragi/kokage-desk/releases/latest), install it on your XREAL AURA, and launch it.
-2. Download `KokageDeskHost-Windows-x64.zip` from the same [Releases](https://github.com/Torch-Katsuragi/kokage-desk/releases/latest) page on your Windows PC.
-3. Extract the ZIP and run `KokageDeskHost.exe` (or `Install-KokageDeskHost.cmd` to register Start Menu shortcut, auto-start, and firewall rules).
+1. Download `Desk2XR-AndroidXR-v0.2.0.apk` from [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest), install it on your XREAL AURA, and launch it.
+2. Download `Desk2XRHost-Windows-x64.zip` from the same [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) page on your Windows PC.
+3. Extract the ZIP and run `Desk2XRHost.exe` (or `Install-Desk2XRHost.cmd` to register Start Menu shortcut, auto-start, and firewall rules).
 4. A pairing QR code appears on your Windows PC screen.
 5. Tap **QR Pair** in the AURA app and point the camera at the QR code on your PC.
 6. Connection settings are configured automatically; tap any monitor thumbnail to open it in Home Space.
@@ -97,7 +109,7 @@ Instead of locking you inside an isolated Full Space environment, Kokage Desk le
 ```powershell
 # 1. Build and self-test the Windows Host
 .\host-windows\build.bat
-.\host-windows\build\kokage-desk-host.exe --self-test
+.\host-windows\build\desk2xr-host.exe --self-test
 
 # 2. Build the Android XR APK
 cd android-xr

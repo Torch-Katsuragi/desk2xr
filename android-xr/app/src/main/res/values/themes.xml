@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.KokageDesk" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.Desk2XR" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">#12161F</item>
         <item name="colorPrimary">#38BDF8</item>
         <item name="colorOnPrimary">#0B1120</item>

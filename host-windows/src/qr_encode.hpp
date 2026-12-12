@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 struct QrMatrix {
     int size = 0;
@@ -423,4 +423,4 @@ inline bool encode_qr_byte_mode(const std::string& data, QrMatrix& out) {
     return true;
 }
 
-} // namespace kokage
+} // namespace desk2xr

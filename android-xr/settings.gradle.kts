@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "KokageDesk"
+rootProject.name = "Desk2XR"
 include(":app")

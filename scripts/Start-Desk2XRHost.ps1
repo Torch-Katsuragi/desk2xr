@@ -9,12 +9,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ExePath = Join-Path $RepoRoot "host-windows\build\kokage-desk-host.exe"
+$ExePath = Join-Path $RepoRoot "host-windows\build\desk2xr-host.exe"
 $LogDir = Join-Path $RepoRoot "host-windows\build"
 $LogPath = Join-Path $LogDir "host.log"
 $SelfTestLogPath = Join-Path $LogDir "selftest.log"
 $RunRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$RunValueName = "KokageDeskHost"
+$RunValueName = "Desk2XRHost"
 
 if ($UnregisterAutoStart) {
     Remove-ItemProperty -Path $RunRegPath -Name $RunValueName -ErrorAction SilentlyContinue
@@ -25,8 +25,8 @@ if ($UnregisterAutoStart) {
 }
 
 if ($Stop) {
-    Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue | Stop-Process -Force
-    Write-Host "Stopped kokage-desk-host.exe"
+    Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Write-Host "Stopped desk2xr-host.exe"
     exit 0
 }
 
@@ -39,7 +39,7 @@ $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIden
 
 if ($SelfTest) {
     Remove-Item $SelfTestLogPath -Force -ErrorAction SilentlyContinue
-    $taskName = "KokageDeskSelfTest"
+    $taskName = "Desk2XRSelfTest"
     $arg = "/c start `"`" /wait conhost.exe --headless cmd.exe /c `"`"$ExePath`" --self-test > `"$SelfTestLogPath`" 2>&1`""
     $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $arg
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
@@ -62,7 +62,7 @@ if ($SelfTest) {
     exit 0
 }
 
-Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 try {
     $fs = [IO.File]::Open($LogPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
@@ -90,7 +90,7 @@ if (-not $NoAutoStart) {
     Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value $runCmd -Type String
 }
 
-$taskName = "KokageDeskHost"
+$taskName = "Desk2XRHost"
 $arg = "/c start `"`" `"$ExePath`" $pinArg$uiArg"
 $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $arg
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
@@ -99,17 +99,17 @@ Start-ScheduledTask -TaskName $taskName
 $proc = $null
 for ($i = 0; $i -lt 10; $i++) {
     Start-Sleep -Milliseconds 500
-    $proc = Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue
+    $proc = Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue
     if ($proc) { break }
 }
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 
 if (-not $proc) {
-    Write-Error "kokage-desk-host.exe failed to stay running."
+    Write-Error "desk2xr-host.exe failed to stay running."
     if (Test-Path $LogPath) { Get-Content $LogPath -Encoding UTF8 }
     exit 1
 }
-Write-Host ("Started kokage-desk-host.exe (PID: " + ($proc.Id -join ",") + ")")
+Write-Host ("Started desk2xr-host.exe (PID: " + ($proc.Id -join ",") + ")")
 if (Test-Path $LogPath) {
     Get-Content $LogPath -Encoding UTF8
 }

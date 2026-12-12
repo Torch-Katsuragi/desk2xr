@@ -16,7 +16,7 @@
 #include <mutex>
 #include <chrono>
 
-namespace kokage {
+namespace desk2xr {
 
 inline std::string wide_to_utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -372,4 +372,4 @@ inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const
     return oss.str();
 }
 
-} // namespace kokage
+} // namespace desk2xr

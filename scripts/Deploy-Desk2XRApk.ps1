@@ -46,7 +46,7 @@ if ($Serial -notin $onlineSerials) {
 
 # Cleanly close open StreamWindowActivity tasks before replacing the package so Android XR Home Space does not retain stale snapshots
 try {
-    adb -s $Serial shell "am start -n com.k_root.kokage_desk/.LauncherActivity --ez close_all_streams true" 2>$null | Out-Null
+    adb -s $Serial shell "am start -n com.k_root.desk2xr/.LauncherActivity --ez close_all_streams true" 2>$null | Out-Null
     Start-Sleep -Milliseconds 600
 } catch {
 }
@@ -57,5 +57,5 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-adb -s $Serial shell "am start -n com.k_root.kokage_desk/.LauncherActivity" | Out-Null
-Write-Host "Deployed and launched Kokage Desk on $Serial"
+adb -s $Serial shell "am start -n com.k_root.desk2xr/.LauncherActivity" | Out-Null
+Write-Host "Deployed and launched Desk2XR on $Serial"

@@ -1,10 +1,10 @@
-# Privacy Policy — Kokage Desk
+# Privacy Policy — Desk2XR
 
 Last updated: 2026-12-13
 
 ## English
 
-Kokage Desk ("the App") is open-source software licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
+Desk2XR ("the App") is open-source software licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
 
 ### 1. Data Collection and Transmission
 - **Zero personal data collection**: The App does not collect, store, sell, or transmit any personal information, usage analytics, crash reports, or telemetry to the developer or any third party.
@@ -12,19 +12,19 @@ Kokage Desk ("the App") is open-source software licensed under the GNU General P
 - **Local storage only**: Pairing tokens, host IP addresses, and UI preferences (selected language, bitrate, codec, audio boost) are stored solely in local app preferences (`SharedPreferences` on Android / `host_config.json` on Windows) on your own devices.
 
 ### 2. Permissions Used on Android
-- `android.permission.INTERNET` / `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE`: Used solely to discover and connect to your Kokage Desk Host on your local network or USB `adb reverse` bridge.
+- `android.permission.INTERNET` / `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE`: Used solely to discover and connect to your Desk2XR Host on your local network or USB `adb reverse` bridge.
 - `android.permission.CAMERA` (optional, requested on demand): Used solely on-device to scan the pairing QR code displayed on your Windows PC screen. Camera frames are processed transiently in memory and are never saved or transmitted.
 - `android.permission.RECORD_AUDIO` (optional, requested on demand): Used solely when you explicitly enable microphone forwarding to stream voice input directly to your paired Windows PC. Audio is never written to storage or sent to external servers.
 
 ### 3. Contact
 If you have any questions about this privacy policy, please open an issue at:
-https://github.com/Torch-Katsuragi/kokage-desk/issues
+https://github.com/Torch-Katsuragi/desk2xr/issues
 
 ---
 
 ## 日本語 (プライバシーポリシー)
 
-Kokage Desk（以下「本アプリ」）は GNU General Public License v3.0 or later (`GPL-3.0-or-later`) のもとで公開されているオープンソースソフトウェアです。
+Desk2XR（以下「本アプリ」）は GNU General Public License v3.0 or later (`GPL-3.0-or-later`) のもとで公開されているオープンソースソフトウェアです。
 
 ### 1. データの収集と送信について
 - **個人データの収集なし**: 本アプリは、開発者や第三者サーバーに対して個人情報、利用統計、クラッシュレポート、テレメトリを一切収集・保存・送信しません。
@@ -38,4 +38,4 @@ Kokage Desk（以下「本アプリ」）は GNU General Public License v3.0 or 
 
 ### 3. お問い合わせ
 本プライバシーポリシーに関するお問い合わせは、以下の GitHub Issues までお願いいたします。
-https://github.com/Torch-Katsuragi/kokage-desk/issues
+https://github.com/Torch-Katsuragi/desk2xr/issues

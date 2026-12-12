@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 struct HostLangOption {
     const char* code;
@@ -147,7 +147,7 @@ inline const HostStrings& host_strings_ja() {
         L"ペアリング完了: ",
         L"ペアリング済・接続待機中",
         L"初回ペアリング待機中",
-        L"XREAL AURA の Kokage Desk アプリで「QRペアリング」を押して\nこの QR コードを読み取ると自動で接続します。",
+        L"XREAL AURA の Desk2XR アプリで「QRペアリング」を押して\nこの QR コードを読み取ると自動で接続します。",
         L"XREAL AURA へ画面を配信中",
         L"ペアリング完了・接続準備OK",
         L"ペアリング済みの XR 端末",
@@ -205,7 +205,7 @@ inline const HostStrings& host_strings_en() {
         L"Paired: ",
         L"Paired • Ready for connection",
         L"Waiting for first pairing",
-        L"Tap \"QR Pair\" in Kokage Desk on XREAL AURA and scan\nthis QR code to connect automatically.",
+        L"Tap \"QR Pair\" in Desk2XR on XREAL AURA and scan\nthis QR code to connect automatically.",
         L"Streaming to XREAL AURA",
         L"Paired & Ready",
         L"Paired XR Device",
@@ -317,7 +317,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"添加设备", L"重发QR", L"QR亮度: 暗", L"QR亮度: 极暗", L"QR亮度: 标准", L"安装", L"开机自启", L"自启: 开", L"自启: 关",
             L"VDD: 已安装", L"安装 VDD", L"隐藏到托盘", L"退出",
             L"串流中 (", L" 个流)", L"配对完成: ", L"已配对 • 等待连接", L"等待首次配对",
-            L"在 XREAL AURA 的 Kokage Desk 应用中点击「扫码配对」\n扫描此二维码即可自动连接。",
+            L"在 XREAL AURA 的 Desk2XR 应用中点击「扫码配对」\n扫描此二维码即可自动连接。",
             L"正在向 XREAL AURA 推流", L"配对完成 • 准备就绪", L"已配对 XR 设备", L"设备: ",
             L"1. 在 XREAL AURA 端点击显示器缩略图即可在空间中打开窗口\n"
             L"2. 点击「隐藏到托盘」或右上角 × 后仍会在后台持续运行\n"
@@ -335,7 +335,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"新增裝置", L"重發QR", L"QR亮度: 暗", L"QR亮度: 極暗", L"QR亮度: 標準", L"安裝", L"自動啟動", L"自動啟動: 開", L"自動啟動: 關",
             L"VDD: 已安裝", L"安裝 VDD", L"隱藏至系統匣", L"結束",
             L"串流中 (", L" 個串流)", L"配對完成: ", L"已配對 • 等待連線", L"等待首次配對",
-            L"在 XREAL AURA 的 Kokage Desk 應用程式中點擊「QR配對」\n掃描此 QR Code 即可自動連線。",
+            L"在 XREAL AURA 的 Desk2XR 應用程式中點擊「QR配對」\n掃描此 QR Code 即可自動連線。",
             L"正在向 XREAL AURA 串流畫面", L"配對完成 • 準備就緒", L"已配對 XR 裝置", L"裝置: ",
             L"1. 在 XREAL AURA 端點擊顯示器縮圖即可在空間中開啟視窗\n"
             L"2. 點擊「隱藏至系統匣」或右上角 × 後仍會在背景持續運作\n"
@@ -353,7 +353,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"기기 추가", L"QR 재발급", L"QR 밝기: 어둡게", L"QR 밝기: 매우 어둡게", L"QR 밝기: 표준", L"설치", L"자동 실행", L"자동 실행: 켜짐", L"자동 실행: 꺼짐",
             L"VDD: 설치됨", L"VDD 설치", L"트레이로 숨기기", L"종료",
             L"스트리밍 중 (", L"개 스트림)", L"페어링 완료: ", L"페어링됨 • 연결 대기 중", L"첫 페어링 대기 중",
-            L"XREAL AURA의 Kokage Desk 앱에서 'QR 페어링'을 눌러\n이 QR 코드를 스캔하면 자동으로 연결됩니다.",
+            L"XREAL AURA의 Desk2XR 앱에서 'QR 페어링'을 눌러\n이 QR 코드를 스캔하면 자동으로 연결됩니다.",
             L"XREAL AURA로 화면 스트리밍 중", L"페어링 완료 • 연결 준비 완료", L"페어링된 XR 기기", L"기기: ",
             L"1. XREAL AURA에서 모니터 썸네일을 탭하면 공간에 창이 열립니다\n"
             L"2. '트레이로 숨기기' 또는 오른쪽 위 ×로 닫아도 백그라운드에서 계속 실행됩니다\n"
@@ -371,7 +371,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Gerät hinzufügen", L"Neuer QR", L"QR: Dunkel", L"QR: Sehr dunkel", L"QR: Hell", L"Installieren", L"Autostart", L"Autostart: AN", L"Autostart: AUS",
             L"VDD: Bereit", L"VDD install.", L"In Tray", L"Beenden",
             L"Streaming (", L" aktiv)", L"Gekoppelt: ", L"Gekoppelt • Bereit", L"Warte auf Kopplung",
-            L"Tippen Sie in Kokage Desk auf XREAL AURA auf „QR-Kopplung“\nund scannen Sie diesen QR-Code.",
+            L"Tippen Sie in Desk2XR auf XREAL AURA auf „QR-Kopplung“\nund scannen Sie diesen QR-Code.",
             L"Streaming zu XREAL AURA", L"Gekoppelt & Bereit", L"Gekoppeltes XR-Gerät", L"Gerät: ",
             L"1. Monitor-Vorschau auf XREAL AURA antippen, um sie zu öffnen\n"
             L"2. Fenster lässt sich in den Tray minimieren; Host läuft weiter\n"
@@ -389,7 +389,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Ajouter appareil", L"Nouveau QR", L"QR: Sombre", L"QR: Très sombre", L"QR: Clair", L"Installer", L"Dém. auto", L"Dém. auto: ON", L"Dém. auto: OFF",
             L"VDD: Prêt", L"Installer VDD", L"Réduire", L"Quitter",
             L"Diffusion (", L" actif)", L"Jumelé: ", L"Jumelé • Prêt", L"En attente de jumelage",
-            L"Appuyez sur « Jumelage QR » dans Kokage Desk sur XREAL AURA\net scannez ce code QR.",
+            L"Appuyez sur « Jumelage QR » dans Desk2XR sur XREAL AURA\net scannez ce code QR.",
             L"Diffusion vers XREAL AURA", L"Jumelé et prêt", L"Appareil XR jumelé", L"Appareil: ",
             L"1. Touchez un écran sur XREAL AURA pour l'ouvrir dans l'espace\n"
             L"2. Fermer ou réduire garde l'hôte actif en arrière-plan\n"
@@ -407,7 +407,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Añadir equipo", L"Nuevo QR", L"QR: Tenue", L"QR: Muy tenue", L"QR: Claro", L"Instalar", L"Auto-inicio", L"Auto-inicio: ON", L"Auto-inicio: OFF",
             L"VDD: Listo", L"Instalar VDD", L"Ocultar", L"Salir",
             L"Transmitiendo (", L" activos)", L"Vinculado: ", L"Vinculado • Listo", L"Esperando vinculación",
-            L"Pulsa «Vincular QR» en Kokage Desk en XREAL AURA y escanea\neste código QR para conectar.",
+            L"Pulsa «Vincular QR» en Desk2XR en XREAL AURA y escanea\neste código QR para conectar.",
             L"Transmitiendo a XREAL AURA", L"Vinculado y listo", L"Dispositivo XR", L"Equipo: ",
             L"1. Toca un monitor en XREAL AURA para abrirlo en el espacio\n"
             L"2. Ocultar o cerrar la ventana mantiene el host en segundo plano\n"
@@ -425,7 +425,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Aggiungi disp.", L"Nuovo QR", L"QR: Scuro", L"QR: Molto scuro", L"QR: Chiaro", L"Installa", L"Avvio auto", L"Avvio auto: ON", L"Avvio auto: OFF",
             L"VDD: Pronto", L"Installa VDD", L"Nascondi", L"Esci",
             L"Streaming (", L" attivi)", L"Abbinato: ", L"Abbinato • Pronto", L"In attesa di abbinamento",
-            L"Tocca «Abbina QR» in Kokage Desk su XREAL AURA e inquadra\nquesto codice QR per connetterti.",
+            L"Tocca «Abbina QR» in Desk2XR su XREAL AURA e inquadra\nquesto codice QR per connetterti.",
             L"Streaming verso XREAL AURA", L"Abbinato e pronto", L"Dispositivo XR", L"Dispositivo: ",
             L"1. Tocca un monitor su XREAL AURA per aprirlo nello spazio\n"
             L"2. Chiudendo nella tray il servizio resta attivo in background\n"
@@ -443,7 +443,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Add dispositivo", L"Novo QR", L"QR: Escuro", L"QR: Bem escuro", L"QR: Claro", L"Instalar", L"Auto-início", L"Auto-início: ON", L"Auto-início: OFF",
             L"VDD: Pronto", L"Instalar VDD", L"Ocultar", L"Sair",
             L"Transmitindo (", L" ativos)", L"Pareado: ", L"Pareado • Pronto", L"Aguardando pareamento",
-            L"Toque em «Parear QR» no Kokage Desk no XREAL AURA e leia\neste QR code para conectar.",
+            L"Toque em «Parear QR» no Desk2XR no XREAL AURA e leia\neste QR code para conectar.",
             L"Transmitindo para XREAL AURA", L"Pareado e pronto", L"Dispositivo XR", L"Dispositivo: ",
             L"1. Toque em um monitor no XREAL AURA para abri-lo no espaço\n"
             L"2. Ocultar na bandeja mantém o host ativo em segundo plano\n"
@@ -461,7 +461,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Доб. устройство", L"Новый QR", L"QR: Темнее", L"QR: Оч. тёмн.", L"QR: Яркий", L"Установить", L"Автозапуск", L"Автозапуск: ВКЛ", L"Автозапуск: ВЫКЛ",
             L"VDD: Готов", L"Уст. VDD", L"В трей", L"Выход",
             L"Трансляция (", L" актив.)", L"Подключено: ", L"Связано • Готово", L"Ожидание связывания",
-            L"Нажмите «QR-пара» в Kokage Desk на XREAL AURA и отсканируйте\nэтот QR-код для подключения.",
+            L"Нажмите «QR-пара» в Desk2XR на XREAL AURA и отсканируйте\nэтот QR-код для подключения.",
             L"Трансляция на XREAL AURA", L"Связано и готово", L"Устройство XR", L"Устройство: ",
             L"1. Нажмите на экран в XREAL AURA, чтобы открыть его в пространстве\n"
             L"2. Сворачивание в трей сохраняет работу хоста в фоне\n"
@@ -479,7 +479,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"เพิ่มอุปกรณ์", L"QR ใหม่", L"QR: มืด", L"QR: มืดมาก", L"QR: สว่าง", L"ติดตั้ง", L"เริ่มอัตโนมัติ", L"อัตโนมัติ: เปิด", L"อัตโนมัติ: ปิด",
             L"VDD: พร้อม", L"ติดตั้ง VDD", L"ซ่อน", L"ออก",
             L"กำลังสตรีม (", L" สตรีม)", L"จับคู่แล้ว: ", L"จับคู่แล้ว • พร้อมเชื่อมต่อ", L"รอการจับคู่ครั้งแรก",
-            L"แตะ \"จับคู่ QR\" ในแอป Kokage Desk บน XREAL AURA\nแล้วสแกนรหัส QR นี้เพื่อเชื่อมต่ออัตโนมัติ",
+            L"แตะ \"จับคู่ QR\" ในแอป Desk2XR บน XREAL AURA\nแล้วสแกนรหัส QR นี้เพื่อเชื่อมต่ออัตโนมัติ",
             L"กำลังสตรีมไปยัง XREAL AURA", L"จับคู่แล้ว • พร้อมใช้งาน", L"อุปกรณ์ XR", L"อุปกรณ์: ",
             L"1. แตะหน้าจอบน XREAL AURA เพื่อเปิดหน้าต่างในพื้นที่\n"
             L"2. ซ่อนหน้าต่างนี้ไว้ที่ถาดระบบได้ โฮสต์จะทำงานต่อเบื้องหลัง\n"
@@ -497,7 +497,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Thêm thiết bị", L"QR mới", L"QR: Tối", L"QR: Rất tối", L"QR: Sáng", L"Cài đặt", L"Tự chạy", L"Tự chạy: BẬT", L"Tự chạy: TẮT",
             L"VDD: Sẵn sàng", L"Cài VDD", L"Ẩn khay", L"Thoát",
             L"Đang phát (", L" luồng)", L"Đã ghép: ", L"Đã ghép • Sẵn sàng", L"Chờ ghép nối lần đầu",
-            L"Nhấn «Ghép QR» trong Kokage Desk trên XREAL AURA\nvà quét mã QR này để kết nối tự động.",
+            L"Nhấn «Ghép QR» trong Desk2XR trên XREAL AURA\nvà quét mã QR này để kết nối tự động.",
             L"Đang phát tới XREAL AURA", L"Đã ghép & Sẵn sàng", L"Thiết bị XR", L"Thiết bị: ",
             L"1. Chạm vào màn hình trên XREAL AURA để mở trong không gian\n"
             L"2. Ẩn vào khay hệ thống vẫn giữ host chạy nền\n"
@@ -515,7 +515,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Tambah Perangkat", L"QR Baru", L"QR: Redup", L"QR: Gelap", L"QR: Terang", L"Pasang", L"Otomatis", L"Otomatis: ON", L"Otomatis: OFF",
             L"VDD: Siap", L"Pasang VDD", L"Sembunyikan", L"Keluar",
             L"Streaming (", L" aktif)", L"Terpasang: ", L"Terpasang • Siap terhubung", L"Menunggu pemasangan",
-            L"Ketuk «Pasangkan QR» di Kokage Desk pada XREAL AURA\ndan pindai kode QR ini untuk terhubung.",
+            L"Ketuk «Pasangkan QR» di Desk2XR pada XREAL AURA\ndan pindai kode QR ini untuk terhubung.",
             L"Streaming ke XREAL AURA", L"Terpasang & Siap", L"Perangkat XR", L"Perangkat: ",
             L"1. Ketuk monitor di XREAL AURA untuk membukanya di ruang AR\n"
             L"2. Sembunyikan ke tray agar host tetap berjalan di latar\n"
@@ -533,7 +533,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Cihaz Ekle", L"Yeni QR", L"QR: Kısık", L"QR: Çok Kısık", L"QR: Parlak", L"Kur", L"Oto-Başlat", L"Oto-Başlat: AÇIK", L"Oto-Başlat: KAPALI",
             L"VDD: Hazır", L"VDD Kur", L"Tepsiye Gizle", L"Çıkış",
             L"Yayın (", L" etkin)", L"Eşleşti: ", L"Eşleşti • Bağlantıya hazır", L"İlk eşleştirme bekleniyor",
-            L"XREAL AURA'daki Kokage Desk'te «QR Eşleştir»e dokunun\nve otomatik bağlanmak için bu QR kodu tarayın.",
+            L"XREAL AURA'daki Desk2XR'te «QR Eşleştir»e dokunun\nve otomatik bağlanmak için bu QR kodu tarayın.",
             L"XREAL AURA'ya Yayınlanıyor", L"Eşleşti ve Hazır", L"XR Cihazı", L"Cihaz: ",
             L"1. Açmak için XREAL AURA'da bir monitör önizlemesine dokunun\n"
             L"2. Tepsiye gizleseniz bile sunucu arka planda çalışmaya devam eder\n"
@@ -551,7 +551,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Apparaat toevoegen", L"Nieuwe QR", L"QR: Gedimd", L"QR: Donker", L"QR: Helder", L"Installeren", L"Auto-start", L"Auto-start: AAN", L"Auto-start: UIT",
             L"VDD: Klaar", L"VDD inst.", L"Naar tray", L"Afsluiten",
             L"Streamen (", L" actief)", L"Gekoppeld: ", L"Gekoppeld • Klaar", L"Wachten op koppeling",
-            L"Tik op «QR-koppeling» in Kokage Desk op XREAL AURA\nen scan deze QR-code.",
+            L"Tik op «QR-koppeling» in Desk2XR op XREAL AURA\nen scan deze QR-code.",
             L"Streamen naar XREAL AURA", L"Gekoppeld & Klaar", L"XR-apparaat", L"Apparaat: ",
             L"1. Tik op een monitor op XREAL AURA om te openen\n"
             L"2. Minimaliseren naar tray houdt de host actief\n"
@@ -569,7 +569,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Dodaj urządz.", L"Nowy QR", L"QR: Ciemny", L"QR: B. ciemny", L"QR: Jasny", L"Zainstaluj", L"Autostart", L"Autostart: WŁ.", L"Autostart: WYŁ.",
             L"VDD: Gotowy", L"Zainstaluj VDD", L"Ukryj", L"Zakończ",
             L"Strumień (", L" aktywne)", L"Sparowano: ", L"Sparowano • Gotowy", L"Oczekiwanie na parowanie",
-            L"Dotknij «Paruj QR» w Kokage Desk na XREAL AURA\ni zeskanuj ten kod QR.",
+            L"Dotknij «Paruj QR» w Desk2XR na XREAL AURA\ni zeskanuj ten kod QR.",
             L"Strumieniowanie do XREAL AURA", L"Sparowano i gotowe", L"Urządzenie XR", L"Urządzenie: ",
             L"1. Dotknij miniatury monitora na XREAL AURA, aby go otworzyć\n"
             L"2. Ukrycie w zasobniku utrzymuje działanie w tle\n"
@@ -587,7 +587,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"Дод. пристрій", L"Новий QR", L"QR: Темний", L"QR: Дуже тем.", L"QR: Яскравий", L"Встановити", L"Автозапуск", L"Автозапуск: УВІМК", L"Автозапуск: ВИМК",
             L"VDD: Готово", L"Вст. VDD", L"У трей", L"Вихід",
             L"Трансляція (", L" актив.)", L"Поєднано: ", L"Поєднано • Готово", L"Очікування поєднання",
-            L"Натисніть «QR-пара» у Kokage Desk на XREAL AURA\nта відскануйте цей QR-код.",
+            L"Натисніть «QR-пара» у Desk2XR на XREAL AURA\nта відскануйте цей QR-код.",
             L"Трансляція на XREAL AURA", L"Поєднано та готово", L"Пристрій XR", L"Пристрій: ",
             L"1. Натисніть на екран у XREAL AURA, щоб відкрити його\n"
             L"2. Згортання в трей залишає хост працювати у фоні\n"
@@ -605,7 +605,7 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
             L"إضافة جهاز", L"QR جديد", L"QR: خافت", L"QR: داكن", L"QR: ساطع", L"تثبيت", L"تشغيل تلقائي", L"تلقائي: تشغيل", L"تلقائي: إيقاف",
             L"VDD: جاهز", L"تثبيت VDD", L"إخفاء", L"إنهاء",
             L"بث (", L" نشط)", L"مقترن: ", L"مقترن • جاهز", L"بانتظار الاقتران",
-            L"اضغط «اقتران QR» في Kokage Desk على XREAL AURA\nوامسح رمز QR للاتصال تلقائياً.",
+            L"اضغط «اقتران QR» في Desk2XR على XREAL AURA\nوامسح رمز QR للاتصال تلقائياً.",
             L"البث إلى XREAL AURA", L"مقترن وجاهز", L"جهاز XR", L"الجهاز: ",
             L"1. المس أي شاشة على XREAL AURA لفتحها في الفضاء\n"
             L"2. إخفاء النافذة يبقي الخادم يعمل في الخلفية\n"
@@ -622,4 +622,4 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
     return host_strings_en();
 }
 
-} // namespace kokage
+} // namespace desk2xr

@@ -17,8 +17,8 @@ jobs:
       - name: Verify Binary Exists
         shell: pwsh
         run: |
-          if (-not (Test-Path "host-windows\build\kokage-desk-host.exe")) {
-            throw "kokage-desk-host.exe was not produced"
+          if (-not (Test-Path "host-windows\build\desk2xr-host.exe")) {
+            throw "desk2xr-host.exe was not produced"
           }
 
   build-android-xr:

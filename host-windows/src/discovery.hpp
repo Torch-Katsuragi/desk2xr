@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 inline std::wstring utf8_to_wide_disc(const std::string& s) {
     if (s.empty()) return {};
@@ -169,11 +169,11 @@ public:
     void start(const std::string& serverName, const std::string& hostId, uint16_t tcpPort) {
         stop();
 
-        std::string safeName = serverName.empty() ? "KokageDeskHost" : serverName;
+        std::string safeName = serverName.empty() ? "Desk2XRHost" : serverName;
         for (char& c : safeName) {
             if (c == '.') c = '-';
         }
-        m_serviceNameW = utf8_to_wide_disc(safeName + "._kokagedesk._tcp.local");
+        m_serviceNameW = utf8_to_wide_disc(safeName + "._desk2xr._tcp.local");
         m_hostNameW = utf8_to_wide_disc(safeName + ".local");
         m_idW = utf8_to_wide_disc(hostId);
         m_nameW = utf8_to_wide_disc(serverName);
@@ -211,7 +211,7 @@ public:
         DWORD status = DnsServiceRegister(&m_req, &m_cancel);
         if (status == DNS_REQUEST_PENDING || status == ERROR_SUCCESS) {
             m_registered = true;
-            std::printf("[mdns] Registering _kokagedesk._tcp.local (status=%lu)\n", status);
+            std::printf("[mdns] Registering _desk2xr._tcp.local (status=%lu)\n", status);
         } else {
             std::printf("[mdns] DnsServiceRegister failed (status=%lu)\n", status);
             DnsServiceFreeInstance(m_instance);
@@ -234,7 +234,7 @@ public:
 
 private:
     static VOID WINAPI on_register_complete(DWORD status, PVOID /*pQueryContext*/, PDNS_SERVICE_INSTANCE pInstance) {
-        std::printf("[mdns] Registered _kokagedesk._tcp.local (status=%lu)\n", status);
+        std::printf("[mdns] Registered _desk2xr._tcp.local (status=%lu)\n", status);
         std::fflush(stdout);
         if (pInstance) {
             DnsServiceFreeInstance(pInstance);
@@ -252,4 +252,4 @@ private:
     bool m_registered = false;
 };
 
-} // namespace kokage
+} // namespace desk2xr

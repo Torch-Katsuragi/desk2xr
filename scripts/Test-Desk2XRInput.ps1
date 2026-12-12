@@ -28,9 +28,9 @@ $monH = [math]::Max(1, [int]$mon.height)
 $normX = [single](([double]($mon.x + 300) - $mon.x) / ($monW - 1))
 $normY = [single](([double]($mon.y + 240) - $mon.y) / ($monH - 1))
 
-$recvScript = Join-Path $env:TEMP "kokage_input_recv.ps1"
-$readyFile = Join-Path $env:TEMP "kokage_input_recv.ready"
-$resultFile = Join-Path $env:TEMP "kokage_input_recv.result"
+$recvScript = Join-Path $env:TEMP "desk2xr_input_recv.ps1"
+$readyFile = Join-Path $env:TEMP "desk2xr_input_recv.ready"
+$resultFile = Join-Path $env:TEMP "desk2xr_input_recv.result"
 Remove-Item $readyFile, $resultFile -Force -ErrorAction SilentlyContinue
 
 @"
@@ -40,7 +40,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-public static class KokageKeyState {
+public static class Desk2XRKeyState {
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -49,7 +49,7 @@ public static class KokageKeyState {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder sb, int max);
 }
-public class KokageTouchProbeBox : TextBox {
+public class Desk2XRTouchProbeBox : TextBox {
     public int TouchDownCount = 0;
     public int TouchUpdateCount = 0;
     public int TouchUpCount = 0;
@@ -75,21 +75,21 @@ public class KokageTouchProbeBox : TextBox {
     }
 }
 '@ -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Point].Assembly.Location)
-[KokageKeyState]::SetProcessDPIAware() | Out-Null
-`$con = [KokageKeyState]::GetConsoleWindow()
-if (`$con -ne [IntPtr]::Zero) { [KokageKeyState]::ShowWindow(`$con, 0) | Out-Null }
+[Desk2XRKeyState]::SetProcessDPIAware() | Out-Null
+`$con = [Desk2XRKeyState]::GetConsoleWindow()
+if (`$con -ne [IntPtr]::Zero) { [Desk2XRKeyState]::ShowWindow(`$con, 0) | Out-Null }
 `$leftCnt = 0
 `$rightCnt = 0
 `$wheelSum = 0
 
 `$f = New-Object System.Windows.Forms.Form
-`$f.Text = "KokageInputTarget"
+`$f.Text = "Desk2XRInputTarget"
 `$f.StartPosition = "Manual"
 `$f.Location = New-Object System.Drawing.Point(([int]$($mon.x) + 100), ([int]$($mon.y) + 100))
 `$f.Size = New-Object System.Drawing.Size(500, 340)
 `$f.TopMost = `$true
 
-`$tb = New-Object KokageTouchProbeBox
+`$tb = New-Object Desk2XRTouchProbeBox
 `$tb.Multiline = `$true
 `$tb.Dock = [System.Windows.Forms.DockStyle]::Fill
 `$tb.ContextMenuStrip = New-Object System.Windows.Forms.ContextMenuStrip
@@ -115,12 +115,12 @@ if (`$con -ne [IntPtr]::Zero) { [KokageKeyState]::ShowWindow(`$con, 0) | Out-Nul
 `$t.Add_Tick({
     if (`$sw.ElapsedMilliseconds -ge 7000) {
         `$t.Stop()
-        `$shiftDown = (([KokageKeyState]::GetAsyncKeyState(0x10) -band 0x8000) -ne 0)
+        `$shiftDown = (([Desk2XRKeyState]::GetAsyncKeyState(0x10) -band 0x8000) -ne 0)
         `$pt = [System.Windows.Forms.Cursor]::Position
-        `$hwAt = [KokageKeyState]::WindowFromPoint(`$pt)
-        `$fgHw = [KokageKeyState]::GetForegroundWindow()
-        `$sb1 = New-Object System.Text.StringBuilder 128; [KokageKeyState]::GetWindowText(`$hwAt, `$sb1, 128) | Out-Null
-        `$sb2 = New-Object System.Text.StringBuilder 128; [KokageKeyState]::GetWindowText(`$fgHw, `$sb2, 128) | Out-Null
+        `$hwAt = [Desk2XRKeyState]::WindowFromPoint(`$pt)
+        `$fgHw = [Desk2XRKeyState]::GetForegroundWindow()
+        `$sb1 = New-Object System.Text.StringBuilder 128; [Desk2XRKeyState]::GetWindowText(`$hwAt, `$sb1, 128) | Out-Null
+        `$sb2 = New-Object System.Text.StringBuilder 128; [Desk2XRKeyState]::GetWindowText(`$fgHw, `$sb2, 128) | Out-Null
         @{
             left = `$script:leftCnt
             right = `$script:rightCnt
@@ -145,7 +145,7 @@ if (`$con -ne [IntPtr]::Zero) { [KokageKeyState]::ShowWindow(`$con, 0) | Out-Nul
 [System.Windows.Forms.Application]::Run(`$f)
 "@ | Set-Content -Path $recvScript -Encoding UTF8
 
-$taskName = "KokageInputRecvTest"
+$taskName = "Desk2XRInputRecvTest"
 $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$recvScript`""
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null

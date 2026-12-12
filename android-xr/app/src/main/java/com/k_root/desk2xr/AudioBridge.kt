@@ -1,16 +1,19 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.io.BufferedInputStream
+import java.lang.ref.WeakReference
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLEncoder
@@ -39,9 +42,10 @@ object AudioBridge {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var appCtx: Context? = null
+    @Volatile private var lastActivityRef: WeakReference<Activity>? = null
     @Volatile private var currentHostId: String = ""
     @Volatile private var currentIp: String = ""
-    @Volatile private var currentPort: Int = KokageProtocol.DEFAULT_TCP_PORT
+    @Volatile private var currentPort: Int = Desk2XRProtocol.DEFAULT_TCP_PORT
     @Volatile private var currentToken: String = ""
 
     fun addListener(l: () -> Unit) {
@@ -79,6 +83,7 @@ object AudioBridge {
         hostId: String = "",
     ) {
         if (context != null) appCtx = context.applicationContext
+        if (context is Activity) lastActivityRef = WeakReference(context)
         if (hostId.isNotEmpty()) currentHostId = hostId
         currentIp = ip
         currentPort = port
@@ -100,6 +105,7 @@ object AudioBridge {
         hostId: String = "",
     ) {
         if (context != null) appCtx = context.applicationContext
+        if (context is Activity) lastActivityRef = WeakReference(context)
         if (hostId.isNotEmpty()) currentHostId = hostId
         if (newIp.isNotEmpty() && newIp != currentIp) {
             currentIp = newIp
@@ -193,11 +199,10 @@ object AudioBridge {
                                 AudioFormat.CHANNEL_OUT_STEREO,
                                 AudioFormat.ENCODING_PCM_16BIT
                             ).coerceAtLeast(3840 * 3)
-                            track = AudioTrack.Builder()
+                            val tb = AudioTrack.Builder()
                                 .setAudioAttributes(
                                     AudioAttributes.Builder()
                                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                                         .build()
                                 )
                                 .setAudioFormat(
@@ -209,7 +214,13 @@ object AudioBridge {
                                 )
                                 .setTransferMode(AudioTrack.MODE_STREAM)
                                 .setBufferSizeInBytes(minBuf)
-                                .build()
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                val panelCtx = StreamWindowRegistry.firstAliveActivity() ?: lastActivityRef?.get()
+                                if (panelCtx != null) {
+                                    tb.setContext(panelCtx)
+                                }
+                            }
+                            track = tb.build()
                             track.play()
                         }
 
@@ -262,14 +273,14 @@ object AudioBridge {
                                         }
                                     } catch (_: Exception) {
                                     }
-                                }.apply { name = "KokageMicUp"; isDaemon = true; start() }
+                                }.apply { name = "Desk2XRMicUp"; isDaemon = true; start() }
                             }
                         }
 
                         val hdrBytes = ByteArray(8)
                         val limiterEnv = floatArrayOf(1.0f)
                         while (!stopFlag.get() && !sock.isClosed) {
-                            if (!KokageProtocol.readExact(input, hdrBytes, 8)) break
+                            if (!Desk2XRProtocol.readExact(input, hdrBytes, 8)) break
                             val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
                             val magic = bb.getInt()
                             val type = bb.getShort().toInt() and 0xFFFF
@@ -278,17 +289,17 @@ object AudioBridge {
                             if (plen > pcmBuf.size) {
                                 pcmBuf = ByteArray(plen)
                             }
-                            if (plen > 0 && !KokageProtocol.readExact(input, pcmBuf, plen)) break
+                            if (plen > 0 && !Desk2XRProtocol.readExact(input, pcmBuf, plen)) break
                             if (type == 1 && track != null && plen > 0) {
                                 applyStereoBoostAndLimit(pcmBuf, plen, boostDb, limiterEnv)
                                 track.write(pcmBuf, 0, plen)
                             }
                         }
                     } else {
-                        Log.w("KokageDesk", "Audio HTTP connect failed: $httpResp")
+                        Log.w("Desk2XR", "Audio HTTP connect failed: $httpResp")
                     }
                 } catch (e: Exception) {
-                    Log.i("KokageDesk", "AudioBridge reconnecting: ${e.message}")
+                    Log.i("Desk2XR", "AudioBridge reconnecting: ${e.message}")
                 } finally {
                     try { activeSock?.close() } catch (_: Exception) {}
                     activeSock = null
@@ -304,14 +315,14 @@ object AudioBridge {
                     val hid = currentHostId
                     if (ctx != null && hid.isNotEmpty()) {
                         try {
-                            val prefs = ctx.getSharedPreferences("kokage_desk_prefs", Context.MODE_PRIVATE)
+                            val prefs = ctx.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
                             val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hid }
                             val cands = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
                                 .filter { it.isNotEmpty() }
                                 .distinct()
                             val matches = ArrayList<DiscoveredHost>()
                             for (cand in cands) {
-                                val info = KokageProtocol.fetchHostInfo(cand, currentPort, 400)
+                                val info = Desk2XRProtocol.fetchHostInfo(cand, currentPort, 400)
                                 if (info != null && (hid.startsWith("ip:") || info.hostId == hid)) {
                                     matches.add(info)
                                 }
@@ -338,7 +349,7 @@ object AudioBridge {
                 }
             }
         }.apply {
-            name = "KokageAudioBridge"
+            name = "Desk2XRAudioBridge"
             isDaemon = true
             start()
         }

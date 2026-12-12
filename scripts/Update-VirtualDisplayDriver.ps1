@@ -52,7 +52,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     if (Test-Path $logPath) {
         Get-Content -Path $logPath
     }
-    $startHost = Join-Path $PSScriptRoot "Start-KokageDeskHost.ps1"
+    $startHost = Join-Path $PSScriptRoot "Start-Desk2XRHost.ps1"
     if (Test-Path $startHost) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startHost
     }
@@ -97,7 +97,7 @@ $drv = Get-CimInstance Win32_PnPSignedDriver |
 
 Get-Content -Path $logPath
 if (-not $InstallOnly) {
-    $startHost = Join-Path $PSScriptRoot "Start-KokageDeskHost.ps1"
+    $startHost = Join-Path $PSScriptRoot "Start-Desk2XRHost.ps1"
     if (Test-Path $startHost) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startHost
     }

@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 constexpr uint16_t KDI_CMD_REQUEST_IDR  = 1;
 constexpr uint16_t KDI_CMD_MOUSE_MOVE   = 2;
@@ -387,4 +387,4 @@ private:
     Slot m_slots[MAX_SLOTS]{};
 };
 
-} // namespace kokage
+} // namespace desk2xr

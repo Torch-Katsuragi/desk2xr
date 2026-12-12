@@ -23,7 +23,7 @@
 #include <thread>
 #include <chrono>
 
-namespace kokage {
+namespace desk2xr {
 
 struct EncodedFrame {
     std::vector<uint8_t> data;
@@ -855,4 +855,4 @@ private:
     std::vector<uint8_t> m_stashedOutput;
 };
 
-} // namespace kokage
+} // namespace desk2xr

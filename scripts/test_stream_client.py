@@ -15,7 +15,7 @@ PIN = "246810"
 def test_udp_discovery() -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(3.0)
-    sock.sendto(b"KOKAGE_DESK_DISCOVER", (HOST, UDP_PORT))
+    sock.sendto(b"DESK2XR_DISCOVER", (HOST, UDP_PORT))
     data, addr = sock.recvfrom(1024)
     sock.close()
     info = json.loads(data.decode("utf-8"))

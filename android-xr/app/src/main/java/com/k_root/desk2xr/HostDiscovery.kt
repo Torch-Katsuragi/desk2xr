@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -56,7 +56,7 @@ object HostStore {
                         SavedHost(
                             hostId = hid,
                             name = o.optString("name", hid),
-                            port = o.optInt("port", KokageProtocol.DEFAULT_TCP_PORT),
+                            port = o.optInt("port", Desk2XRProtocol.DEFAULT_TCP_PORT),
                             addresses = addrs,
                             token = o.optString("token", "").ifEmpty { null },
                         )
@@ -97,7 +97,7 @@ object HostStore {
                     SavedHost(
                         hostId = "ip:$ip",
                         name = ip,
-                        port = KokageProtocol.DEFAULT_TCP_PORT,
+                        port = Desk2XRProtocol.DEFAULT_TCP_PORT,
                         addresses = listOf(ip),
                         token = v,
                     )
@@ -227,7 +227,7 @@ object HostStore {
 }
 
 object HostDiscovery {
-    private const val MDNS_SERVICE_TYPE = "_kokagedesk._tcp."
+    private const val MDNS_SERVICE_TYPE = "_desk2xr._tcp."
     private const val MULTICAST_GROUP = "239.255.75.68"
 
     fun transportRank(h: DiscoveredHost): Int {
@@ -287,7 +287,7 @@ object HostDiscovery {
 
     suspend fun probeUsbFast(
         expectedHostId: String? = null,
-        port: Int = KokageProtocol.DEFAULT_TCP_PORT,
+        port: Int = Desk2XRProtocol.DEFAULT_TCP_PORT,
     ): DiscoveredHost? = withContext(Dispatchers.IO) {
         val candidates = LinkedHashMap<String, String>()
         for (arpIp in readUsbArpNeighbors()) {
@@ -303,7 +303,7 @@ object HostDiscovery {
         coroutineScope {
             val found = candidates.entries.map { (addr, viaLabel) ->
                 async {
-                    KokageProtocol.fetchHostInfo(addr, port, 240, via = viaLabel)
+                    Desk2XRProtocol.fetchHostInfo(addr, port, 240, via = viaLabel)
                 }
             }.awaitAll().filterNotNull()
 
@@ -322,7 +322,7 @@ object HostDiscovery {
             val usbJob = async { probeUsbFast(host.hostId, host.port) }
             val addrJobs = candidates.map { addr ->
                 async {
-                    KokageProtocol.fetchHostInfo(addr, host.port, timeoutMs)
+                    Desk2XRProtocol.fetchHostInfo(addr, host.port, timeoutMs)
                 }
             }
             val results = (listOf(usbJob.await()) + addrJobs.awaitAll()).filterNotNull()
@@ -359,7 +359,7 @@ object HostDiscovery {
 
         val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
         val lock = try {
-            wifi?.createMulticastLock("kokage_mdns")?.apply {
+            wifi?.createMulticastLock("desk2xr_mdns")?.apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -382,7 +382,7 @@ object HostDiscovery {
                                 jobs.add(
                                     async(Dispatchers.IO) {
                                         sem.withPermit {
-                                            KokageProtocol.fetchHostInfo(candidate, KokageProtocol.DEFAULT_TCP_PORT, 180, via = "USB有線 (NCM/LAN)")
+                                            Desk2XRProtocol.fetchHostInfo(candidate, Desk2XRProtocol.DEFAULT_TCP_PORT, 180, via = "USB有線 (NCM/LAN)")
                                         }
                                     }
                                 )
@@ -399,12 +399,12 @@ object HostDiscovery {
                     }.distinct()
                     addrsToProbe.map { (addr, port) ->
                         async {
-                            KokageProtocol.fetchHostInfo(addr, port, 700)?.let { record(it) }
+                            Desk2XRProtocol.fetchHostInfo(addr, port, 700)?.let { record(it) }
                         }
                     }.awaitAll()
                 }
 
-                // 2. Android NsdManager mDNS discovery (_kokagedesk._tcp.)
+                // 2. Android NsdManager mDNS discovery (_desk2xr._tcp.)
                 val mdnsJob = launch {
                     discoverViaMdns(context, 1100) { h -> record(h) }
                 }
@@ -422,7 +422,7 @@ object HostDiscovery {
 
             // 4. Fast /24 TCP sweep fallback if multicast/broadcast were isolated by AP/router
             if (found.isEmpty() && includeSubnetSweepFallback) {
-                val swept = sweepLocalSubnets(KokageProtocol.DEFAULT_TCP_PORT, 220)
+                val swept = sweepLocalSubnets(Desk2XRProtocol.DEFAULT_TCP_PORT, 220)
                 for (h in swept) {
                     record(h)
                 }
@@ -465,8 +465,8 @@ object HostDiscovery {
                         override fun onServiceResolved(resolved: NsdServiceInfo) {
                             @Suppress("DEPRECATION")
                             val ip = resolved.host?.hostAddress ?: return
-                            val port = if (resolved.port > 0) resolved.port else KokageProtocol.DEFAULT_TCP_PORT
-                            val info = KokageProtocol.fetchHostInfo(ip, port, 600, via = "mDNS")
+                            val port = if (resolved.port > 0) resolved.port else Desk2XRProtocol.DEFAULT_TCP_PORT
+                            val info = Desk2XRProtocol.fetchHostInfo(ip, port, 600, via = "mDNS")
                             if (info != null) {
                                 onFound(info)
                             }
@@ -518,11 +518,11 @@ object HostDiscovery {
             targets.add(InetAddress.getByName(MULTICAST_GROUP))
             targets.add(InetAddress.getByName("255.255.255.255"))
 
-            val msg = "KOKAGE_DESK_DISCOVER".toByteArray(Charsets.UTF_8)
+            val msg = "DESK2XR_DISCOVER".toByteArray(Charsets.UTF_8)
             fun sendBurst() {
                 for (t in targets) {
                     try {
-                        sock.send(DatagramPacket(msg, msg.size, t, KokageProtocol.DEFAULT_UDP_PORT))
+                        sock.send(DatagramPacket(msg, msg.size, t, Desk2XRProtocol.DEFAULT_UDP_PORT))
                     } catch (_: Exception) {
                     }
                 }
@@ -544,7 +544,7 @@ object HostDiscovery {
                     val json = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
                     val hid = json.optString("id", "").ifEmpty { "ip:$ip" }
                     val name = json.optString("name", ip).ifEmpty { ip }
-                    val port = json.optInt("port", KokageProtocol.DEFAULT_TCP_PORT)
+                    val port = json.optInt("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
                     val addrs = ArrayList<String>()
                     addrs.add(ip)
                     val arr = json.optJSONArray("addresses")
@@ -608,7 +608,7 @@ object HostDiscovery {
                 jobs.add(
                     async(Dispatchers.IO) {
                         sem.withPermit {
-                            KokageProtocol.fetchHostInfo(candidate, port, timeoutMs, via = "LANスキャン")
+                            Desk2XRProtocol.fetchHostInfo(candidate, port, timeoutMs, via = "LANスキャン")
                         }
                     }
                 )

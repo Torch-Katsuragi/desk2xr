@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -209,7 +209,7 @@ class QrScannerDialog(
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
         configureTransform(tv, viewW, viewH)
 
-        bgThread = HandlerThread("KokageQrCam").apply { start() }
+        bgThread = HandlerThread("Desk2XRQrCam").apply { start() }
         bgHandler = Handler(bgThread!!.looper)
 
         val reader = ImageReader.newInstance(analysisSize.width, analysisSize.height, ImageFormat.YUV_420_888, 2)
@@ -308,7 +308,7 @@ class QrScannerDialog(
             try {
                 qrReader.reset()
                 val res = qrReader.decode(bmp, decodeHints)
-                val parsed = KokageProtocol.parsePairingQr(res.text)
+                val parsed = Desk2XRProtocol.parsePairingQr(res.text)
                 if (parsed != null) {
                     if (matched.compareAndSet(false, true)) {
                         mainHandler.post {

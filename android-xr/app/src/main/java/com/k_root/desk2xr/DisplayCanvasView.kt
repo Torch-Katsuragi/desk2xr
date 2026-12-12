@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.content.Context
 import android.graphics.Bitmap

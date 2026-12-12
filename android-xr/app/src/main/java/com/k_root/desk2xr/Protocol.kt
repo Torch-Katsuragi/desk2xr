@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -89,9 +89,9 @@ data class SourcesResult(
     val windows: List<WindowItem>,
 )
 
-object KokageProtocol {
-    const val PC_HOST_DOWNLOAD_URL = "https://github.com/Torch-Katsuragi/kokage-desk/releases/latest"
-    const val PC_HOST_DISPLAY_URL = "github.com/Torch-Katsuragi/kokage-desk/releases"
+object Desk2XRProtocol {
+    const val PC_HOST_DOWNLOAD_URL = "https://github.com/Torch-Katsuragi/desk2xr/releases/latest"
+    const val PC_HOST_DISPLAY_URL = "github.com/Torch-Katsuragi/desk2xr/releases"
     const val DEFAULT_TCP_PORT = 49152
     const val DEFAULT_UDP_PORT = 49153
     const val KDV1_MAGIC = 0x4B445631
@@ -124,7 +124,7 @@ object KokageProtocol {
             sock = DatagramSocket()
             sock.broadcast = true
             sock.soTimeout = timeoutMs
-            val msg = "KOKAGE_DESK_DISCOVER".toByteArray(Charsets.UTF_8)
+            val msg = "DESK2XR_DISCOVER".toByteArray(Charsets.UTF_8)
             val bcast = InetAddress.getByName("255.255.255.255")
             sock.send(DatagramPacket(msg, msg.size, bcast, DEFAULT_UDP_PORT))
 
@@ -206,7 +206,7 @@ object KokageProtocol {
 
     fun parsePairingQr(raw: String): QrPairPayload? {
         val trimmed = raw.trim()
-        if (!trimmed.startsWith("kokagedesk://pair", ignoreCase = true)) return null
+        if (!trimmed.startsWith("desk2xr://pair", ignoreCase = true)) return null
         return try {
             val uri = android.net.Uri.parse(trimmed)
             val hostId = uri.getQueryParameter("id")?.trim() ?: ""
@@ -652,7 +652,7 @@ object KokageProtocol {
 }
 
 object MonitorControlPrefs {
-    private const val PREF_NAME = "kokage_prefs"
+    private const val PREF_NAME = "desk2xr_prefs"
 
     private fun key(type: String, id: String) = "$type:$id"
 

@@ -1,4 +1,4 @@
-package com.k_root.kokage_desk
+package com.k_root.desk2xr
 
 import android.app.ActivityManager
 import android.content.Context
@@ -17,7 +17,7 @@ object StreamWindowRegistry {
     private const val LAUNCH_GRACE_MS = 4000L
 
     fun buildUri(ip: String, type: String, id: String): Uri =
-        Uri.parse("kokagedesk://stream/$ip/$type/${Uri.encode(id)}")
+        Uri.parse("desk2xr://stream/$ip/$type/${Uri.encode(id)}")
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -41,7 +41,7 @@ object StreamWindowRegistry {
 
     fun notifyTransportChanged(hostKey: String, newIp: String, newToken: String, isUsbWired: Boolean = false) {
         if (hostKey.isEmpty() || newIp.isEmpty()) return
-        val prefix = "kokagedesk://stream/${Uri.encode(hostKey)}/"
+        val prefix = "desk2xr://stream/${Uri.encode(hostKey)}/"
         for (entry in active.entries) {
             if (!entry.key.startsWith(prefix)) continue
             val act = entry.value.get() ?: continue
@@ -91,7 +91,7 @@ object StreamWindowRegistry {
         val cls = StreamWindowActivity::class.java.name
         if (info.baseIntent?.component?.className == cls) return true
         if (info.topActivity?.className == cls) return true
-        if (info.baseIntent?.data?.scheme == "kokagedesk") return true
+        if (info.baseIntent?.data?.scheme == "desk2xr") return true
         return false
     }
 
@@ -99,6 +99,9 @@ object StreamWindowRegistry {
         val act = active[uri.toString()]?.get()
         return if (isAlive(act)) act else null
     }
+
+    fun firstAliveActivity(): StreamWindowActivity? =
+        active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) }
 
     fun isOpen(context: Context, uri: Uri): Boolean {
         val key = uri.toString()

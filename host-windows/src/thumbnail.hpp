@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace kokage {
+namespace desk2xr {
 
 inline bool get_jpeg_clsid(CLSID& outClsid) {
     static std::once_flag once;
@@ -330,4 +330,4 @@ private:
     std::atomic<int64_t> m_lastClientThumbReqMs{ 0 };
 };
 
-} // namespace kokage
+} // namespace desk2xr
