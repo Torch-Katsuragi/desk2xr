@@ -132,6 +132,59 @@ if ($IncludeHistory) {
     }
 }
 
+# 5. Scan compiled binaries and release archives in dist/ and host-windows/build/
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$binTerms = New-Object System.Collections.Generic.List[string]
+foreach ($t in $dynTerms) { $binTerms.Add($t) }
+$binTerms.Add("C:\Users\")
+$binTerms.Add("/Users/")
+$binTerms = @($binTerms | Select-Object -Unique)
+
+function Test-ByteBuffer([byte[]]$bytes, [string]$label) {
+    if (-not $bytes -or $bytes.Length -eq 0) { return }
+    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+    foreach ($term in $binTerms) {
+        if ($ascii.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $utf16.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Add-Finding "Binary/archive $label matched sensitive term ($($term.Substring(0, [Math]::Min(4, $term.Length)))...)"
+        }
+    }
+}
+
+$binTargets = New-Object System.Collections.Generic.List[string]
+$builtExe = Join-Path $RepoRoot "host-windows\build\kokage-desk-host.exe"
+if (Test-Path $builtExe) { $binTargets.Add($builtExe) }
+$distDir = Join-Path $RepoRoot "dist"
+if (Test-Path $distDir) {
+    Get-ChildItem $distDir -File | Where-Object { $_.Extension -in @('.exe', '.apk', '.zip') } | ForEach-Object {
+        $binTargets.Add($_.FullName)
+    }
+}
+foreach ($target in $binTargets) {
+    $ext = [IO.Path]::GetExtension($target).ToLowerInvariant()
+    $relName = Split-Path $target -Leaf
+    if ($ext -in @('.zip', '.apk')) {
+        try {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($target)
+            foreach ($entry in $zip.Entries) {
+                if ($entry.Length -le 0 -or $entry.Length -gt 64MB) { continue }
+                $ms = New-Object System.IO.MemoryStream
+                $es = $entry.Open()
+                $es.CopyTo($ms)
+                $es.Close()
+                Test-ByteBuffer $ms.ToArray() "$relName!$($entry.FullName)"
+                $ms.Dispose()
+            }
+            $zip.Dispose()
+        } catch {
+            Add-Finding "Failed to inspect archive ${relName}: $_"
+        }
+    } else {
+        Test-ByteBuffer ([System.IO.File]::ReadAllBytes($target)) $relName
+    }
+}
+
 if ($findings.Count -gt 0) {
     Write-Host "PRIVACY_CHECK_FAILED ($($findings.Count) issue(s)):"
     foreach ($f in $findings) {

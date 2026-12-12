@@ -41,3 +41,12 @@ pause
 
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "PACKAGED: $ZipPath ($([Math]::Round((Get-Item $ZipPath).Length / 1KB, 1)) KB)"
+
+$SignedApk = Join-Path $RepoRoot "android-xr\app\build\outputs\apk\release\app-release.apk"
+if (Test-Path $SignedApk) {
+    $OutApk = Join-Path $DistDir "KokageDesk-AndroidXR-v$Version.apk"
+    Copy-Item $SignedApk $OutApk -Force
+    Write-Host "PACKAGED: $OutApk ($([Math]::Round((Get-Item $OutApk).Length / 1KB, 1)) KB)"
+} else {
+    Write-Host "NOTE: Signed release APK not found at $SignedApk (run gradle assembleRelease first if needed)."
+}

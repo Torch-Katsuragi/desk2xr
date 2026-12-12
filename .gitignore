@@ -21,6 +21,8 @@ android-xr/local.properties
 paired_devices.json
 host_config.json
 ar_only_active.json
+keystore.properties
+android-xr/keystore.properties
 .privacy-terms.local
 *.log
 

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-windows-host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows Host
+        shell: cmd
+        run: host-windows\build.bat
+      - name: Verify Binary Exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "host-windows\build\kokage-desk-host.exe")) {
+            throw "kokage-desk-host.exe was not produced"
+          }
+
+  build-android-xr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build Android XR Debug APK
+        run: gradle -p android-xr assembleDebug
