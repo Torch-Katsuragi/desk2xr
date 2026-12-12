@@ -3,6 +3,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000006
+#endif
 #include <windows.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -23,6 +29,11 @@ constexpr uint16_t KDI_CMD_WINDOW_FOCUS = 6;
 constexpr uint16_t KDI_CMD_KEY_EVENT    = 7;
 constexpr uint16_t KDI_CMD_UNICODE_CHAR = 8;
 constexpr uint16_t KDI_CMD_MOUSE_HWHEEL = 9;
+constexpr uint16_t KDI_CMD_TOUCH_DOWN   = 10;
+constexpr uint16_t KDI_CMD_TOUCH_MOVE   = 11;
+constexpr uint16_t KDI_CMD_TOUCH_UP     = 12;
+constexpr uint16_t KDI_CMD_TOUCH_CANCEL = 13;
+constexpr uint16_t KDI_TOUCH_FLAG_FLUSH = 0x0100u;
 
 class HeldKeysTracker {
 public:
@@ -208,5 +219,158 @@ inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX,
 
     SendInput(1, &inp, sizeof(INPUT));
 }
+
+class TouchInjector {
+public:
+    static constexpr int MAX_SLOTS = 10;
+
+    TouchInjector() = default;
+    ~TouchInjector() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        cancel_all_locked();
+        if (m_device) {
+            DestroySyntheticPointerDevice(m_device);
+            m_device = nullptr;
+        }
+    }
+
+    TouchInjector(const TouchInjector&) = delete;
+    TouchInjector& operator=(const TouchInjector&) = delete;
+
+    void cancel_all() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        cancel_all_locked();
+    }
+
+    void handle_packet(uint16_t cmd, int16_t rawParam, float normX, float normY, const RECT& targetRect) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!ensure_device_locked()) return;
+
+        if (cmd == KDI_CMD_TOUCH_CANCEL) {
+            if (rawParam < 0) {
+                cancel_all_locked();
+                return;
+            }
+            int slot = static_cast<uint16_t>(rawParam) & 0xFFu;
+            if (slot >= 0 && slot < MAX_SLOTS && m_slots[slot].active) {
+                inject_batch_locked(slot, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+                m_slots[slot].active = false;
+            }
+            return;
+        }
+
+        int slot = static_cast<uint16_t>(rawParam) & 0xFFu;
+        if (slot < 0 || slot >= MAX_SLOTS) return;
+        bool flush = (static_cast<uint16_t>(rawParam) & KDI_TOUCH_FLAG_FLUSH) != 0;
+
+        int px = 0, py = 0;
+        map_norm_to_pixel(normX, normY, targetRect, px, py);
+
+        if (cmd == KDI_CMD_TOUCH_DOWN) {
+            if (m_slots[slot].active) {
+                inject_batch_locked(slot, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+                m_slots[slot].active = false;
+            }
+            m_slots[slot] = { true, px, py };
+            inject_batch_locked(slot, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+        } else if (cmd == KDI_CMD_TOUCH_MOVE) {
+            if (!m_slots[slot].active) return;
+            m_slots[slot].px = px;
+            m_slots[slot].py = py;
+            int actCnt = 0;
+            for (int i = 0; i < MAX_SLOTS; ++i) {
+                if (m_slots[i].active) actCnt++;
+            }
+            if (flush || actCnt <= 1) {
+                inject_batch_locked(-1, 0);
+            }
+        } else if (cmd == KDI_CMD_TOUCH_UP) {
+            if (!m_slots[slot].active) return;
+            m_slots[slot].px = px;
+            m_slots[slot].py = py;
+            inject_batch_locked(slot, POINTER_FLAG_UP);
+            m_slots[slot].active = false;
+        }
+    }
+
+private:
+    struct Slot {
+        bool active = false;
+        int px = 0;
+        int py = 0;
+    };
+
+    bool ensure_device_locked() {
+        if (!m_device) {
+            m_device = CreateSyntheticPointerDevice(PT_TOUCH, MAX_SLOTS, POINTER_FEEDBACK_DEFAULT);
+        }
+        return m_device != nullptr;
+    }
+
+    static void map_norm_to_pixel(float normX, float normY, const RECT& targetRect, int& outPx, int& outPy) {
+        float cx = std::clamp(normX, 0.0f, 1.0f);
+        float cy = std::clamp(normY, 0.0f, 1.0f);
+        int rw = std::max<int>(1, targetRect.right - targetRect.left);
+        int rh = std::max<int>(1, targetRect.bottom - targetRect.top);
+        outPx = targetRect.left + static_cast<int>(cx * static_cast<float>(rw - 1));
+        outPy = targetRect.top + static_cast<int>(cy * static_cast<float>(rh - 1));
+    }
+
+    static void fill_touch_info(POINTER_TYPE_INFO& info, UINT32 slotId, int px, int py, POINTER_FLAGS flags) {
+        info = {};
+        info.type = PT_TOUCH;
+        info.touchInfo.pointerInfo.pointerType = PT_TOUCH;
+        info.touchInfo.pointerInfo.pointerId = slotId;
+        info.touchInfo.pointerInfo.ptPixelLocation = { px, py };
+        info.touchInfo.pointerInfo.pointerFlags = flags;
+        info.touchInfo.touchFlags = TOUCH_FLAG_NONE;
+        info.touchInfo.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+        info.touchInfo.rcContact = { px - 2, py - 2, px + 2, py + 2 };
+        info.touchInfo.orientation = 90;
+        info.touchInfo.pressure = 512;
+    }
+
+    void inject_batch_locked(int targetSlot, POINTER_FLAGS targetFlags) {
+        if (!m_device) return;
+        std::vector<POINTER_TYPE_INFO> batch;
+        batch.reserve(MAX_SLOTS);
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (!m_slots[i].active) continue;
+            POINTER_FLAGS f = (i == targetSlot)
+                ? targetFlags
+                : (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+            POINTER_TYPE_INFO pti{};
+            fill_touch_info(pti, static_cast<UINT32>(i), m_slots[i].px, m_slots[i].py, f);
+            batch.push_back(pti);
+        }
+        if (!batch.empty()) {
+            InjectSyntheticPointerInput(m_device, batch.data(), static_cast<UINT32>(batch.size()));
+        }
+    }
+
+    void cancel_all_locked() {
+        if (!m_device) {
+            for (auto& s : m_slots) s.active = false;
+            return;
+        }
+        std::vector<POINTER_TYPE_INFO> batch;
+        batch.reserve(MAX_SLOTS);
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (!m_slots[i].active) continue;
+            POINTER_TYPE_INFO pti{};
+            fill_touch_info(pti, static_cast<UINT32>(i), m_slots[i].px, m_slots[i].py,
+                            POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+            batch.push_back(pti);
+            m_slots[i].active = false;
+        }
+        if (!batch.empty()) {
+            InjectSyntheticPointerInput(m_device, batch.data(), static_cast<UINT32>(batch.size()));
+        }
+    }
+
+    std::mutex m_mtx;
+    HSYNTHETICPOINTERDEVICE m_device = nullptr;
+    Slot m_slots[MAX_SLOTS]{};
+};
 
 } // namespace kokage

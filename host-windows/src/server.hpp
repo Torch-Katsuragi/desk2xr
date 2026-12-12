@@ -697,6 +697,7 @@ private:
         std::atomic<bool> clientWindowFocused{ true };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         HeldKeysTracker heldKeys;
+        TouchInjector touchInjector;
 
         struct StreamSessionGuard {
             std::mutex& mtx;
@@ -704,6 +705,7 @@ private:
             std::atomic<bool>& alive;
             SOCKET sock;
             HeldKeysTracker& keys;
+            TouchInjector& touch;
             std::thread readerThread;
             bool registered = false;
             ~StreamSessionGuard() {
@@ -721,8 +723,9 @@ private:
                     readerThread.join();
                 }
                 keys.release_all();
+                touch.cancel_all();
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s, heldKeys };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s, heldKeys, touchInjector };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -774,6 +777,18 @@ private:
                             }
                         }
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                    } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
+                        RECT liveRect = getLiveRect();
+                        if (isWindow && IsWindow(targetHwnd)) {
+                            if (pkt.cmd == KDI_CMD_TOUCH_DOWN) {
+                                if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                                if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
+                            }
+                            if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
+                                GetWindowRect(targetHwnd, &liveRect);
+                            }
+                        }
+                        touchInjector.handle_packet(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
                     } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
                         uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
                         uint16_t vk = raw & 0xFFu;

@@ -8,7 +8,17 @@ $ErrorActionPreference = "Stop"
 
 $pair = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/pair" -Method Post -ContentType "application/json" -Body "{`"pin`":`"$Pin`"}"
 $token = $pair.token
-$srcs = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/sources" -Headers @{ "Authorization" = "Bearer $token" }
+$hdr = @{ "Authorization" = "Bearer $token" }
+$initDisp = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/display/state" -Headers $hdr
+$enabledTempVirtual = $false
+if ([int]$initDisp.virtual_count -eq 0) {
+    $null = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/display/virtual_count" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"count":1}'
+    $enabledTempVirtual = $true
+    Start-Sleep -Milliseconds 500
+}
+
+try {
+$srcs = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/sources" -Headers $hdr
 $mon = $srcs.monitors | Where-Object { $_.id -eq "VIRTUAL1" } | Select-Object -First 1
 if (-not $mon) { $mon = $srcs.monitors | Select-Object -First 1 }
 if (-not $mon) { throw "No monitor found in /api/sources" }
@@ -27,7 +37,9 @@ Remove-Item $readyFile, $resultFile -Force -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 public static class KokageKeyState {
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -37,7 +49,32 @@ public static class KokageKeyState {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder sb, int max);
 }
-'@ -ReferencedAssemblies ([System.Drawing.Point].Assembly.Location)
+public class KokageTouchProbeBox : TextBox {
+    public int TouchDownCount = 0;
+    public int TouchUpdateCount = 0;
+    public int TouchUpCount = 0;
+    public int MaxContacts = 0;
+    private readonly HashSet<int> _activePtrs = new HashSet<int>();
+    protected override void WndProc(ref Message m) {
+        const int WM_POINTERUPDATE = 0x0245;
+        const int WM_POINTERDOWN   = 0x0246;
+        const int WM_POINTERUP     = 0x0247;
+        if (m.Msg == WM_POINTERDOWN) {
+            int pid = (int)(m.WParam.ToInt64() & 0xFFFF);
+            _activePtrs.Add(pid);
+            if (_activePtrs.Count > MaxContacts) MaxContacts = _activePtrs.Count;
+            TouchDownCount++;
+        } else if (m.Msg == WM_POINTERUPDATE) {
+            TouchUpdateCount++;
+        } else if (m.Msg == WM_POINTERUP) {
+            int pid = (int)(m.WParam.ToInt64() & 0xFFFF);
+            _activePtrs.Remove(pid);
+            TouchUpCount++;
+        }
+        base.WndProc(ref m);
+    }
+}
+'@ -ReferencedAssemblies ([System.Windows.Forms.Form].Assembly.Location, [System.Drawing.Point].Assembly.Location)
 [KokageKeyState]::SetProcessDPIAware() | Out-Null
 `$con = [KokageKeyState]::GetConsoleWindow()
 if (`$con -ne [IntPtr]::Zero) { [KokageKeyState]::ShowWindow(`$con, 0) | Out-Null }
@@ -52,7 +89,7 @@ if (`$con -ne [IntPtr]::Zero) { [KokageKeyState]::ShowWindow(`$con, 0) | Out-Nul
 `$f.Size = New-Object System.Drawing.Size(500, 340)
 `$f.TopMost = `$true
 
-`$tb = New-Object System.Windows.Forms.TextBox
+`$tb = New-Object KokageTouchProbeBox
 `$tb.Multiline = `$true
 `$tb.Dock = [System.Windows.Forms.DockStyle]::Fill
 `$tb.ContextMenuStrip = New-Object System.Windows.Forms.ContextMenuStrip
@@ -88,6 +125,10 @@ if (`$con -ne [IntPtr]::Zero) { [KokageKeyState]::ShowWindow(`$con, 0) | Out-Nul
             left = `$script:leftCnt
             right = `$script:rightCnt
             wheel = `$script:wheelSum
+            touchDown = `$tb.TouchDownCount
+            touchMove = `$tb.TouchUpdateCount
+            touchUp = `$tb.TouchUpCount
+            maxContacts = `$tb.MaxContacts
             text = `$tb.Text
             shiftStuck = `$shiftDown
             cursor = `$pt.ToString()
@@ -176,6 +217,21 @@ foreach ($ch in @([char]0x3053, [char]0x304B, [char]0x3052)) {
     Start-Sleep -Milliseconds 25
 }
 
+# 2.5. Multi-touch PT_TOUCH 2-finger pinch/drag check (WM_POINTERDOWN/UPDATE/UP)
+$normX2 = [single](([double]($mon.x + 380) - $mon.x) / ($monW - 1))
+$normY2 = [single](([double]($mon.y + 280) - $mon.y) / ($monH - 1))
+Send-Kdi $stream 10 ([int16](0 -bor 0x0100)) $normX $normY
+Start-Sleep -Milliseconds 30
+Send-Kdi $stream 10 ([int16](1 -bor 0x0100)) $normX2 $normY2
+Start-Sleep -Milliseconds 30
+Send-Kdi $stream 11 ([int16]0) ([single]($normX + 0.01)) ([single]($normY + 0.01))
+Send-Kdi $stream 11 ([int16](1 -bor 0x0100)) ([single]($normX2 + 0.01)) ([single]($normY2 + 0.01))
+Start-Sleep -Milliseconds 30
+Send-Kdi $stream 12 ([int16](1 -bor 0x0100)) ([single]($normX2 + 0.01)) ([single]($normY2 + 0.01))
+Start-Sleep -Milliseconds 30
+Send-Kdi $stream 12 ([int16](0 -bor 0x0100)) ([single]($normX + 0.01)) ([single]($normY + 0.01))
+Start-Sleep -Milliseconds 30
+
 # 3. Hold LSHIFT and disconnect abruptly to verify HeldKeysTracker auto-release
 Send-Kdi $stream 7 ([int16](0xA0 -bor 0x0100)) 0 0
 Start-Sleep -Milliseconds 60
@@ -191,9 +247,9 @@ if (-not (Test-Path $resultFile)) {
 
 $res = Get-Content $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
 Remove-Item $recvScript, $readyFile, $resultFile -Force -ErrorAction SilentlyContinue
-Write-Host ("INPUT_RESULT: left=" + $res.left + " right=" + $res.right + " wheel=" + $res.wheel + " shiftStuck=" + $res.shiftStuck + " cursor=" + $res.cursor + " bounds=" + $res.bounds + " focused=" + $res.focused + " atPt=" + $res.atPt + " fg=" + $res.fg + " text=" + $res.text)
+Write-Host ("INPUT_RESULT: left=" + $res.left + " right=" + $res.right + " wheel=" + $res.wheel + " touchDown=" + $res.touchDown + " touchMove=" + $res.touchMove + " touchUp=" + $res.touchUp + " maxContacts=" + $res.maxContacts + " shiftStuck=" + $res.shiftStuck + " cursor=" + $res.cursor + " bounds=" + $res.bounds + " focused=" + $res.focused + " atPt=" + $res.atPt + " fg=" + $res.fg + " text=" + $res.text)
 
-if ($res.left -lt 1 -or $res.right -lt 1 -or $res.wheel -lt 120 -or $res.shiftStuck -or ($res.text -notmatch "B") -or ($res.text.Length -lt 4)) {
+if ($res.left -lt 1 -or $res.right -lt 1 -or $res.wheel -lt 120 -or $res.touchDown -lt 2 -or $res.touchMove -lt 2 -or $res.touchUp -lt 2 -or $res.maxContacts -lt 2 -or $res.shiftStuck -or ($res.text -notmatch "B") -or ($res.text.Length -lt 4)) {
     throw "Input verification failed!"
 }
 
@@ -210,3 +266,8 @@ if ($gotClip -ne $clipSample) {
 }
 Write-Host "CLIPBOARD_ROUNDTRIP_PASS"
 Write-Host "INPUT_TEST_PASS"
+} finally {
+    if ($enabledTempVirtual) {
+        $null = Invoke-RestMethod -Uri "http://${HostIp}:${Port}/api/display/virtual_count" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"count":0}'
+    }
+}

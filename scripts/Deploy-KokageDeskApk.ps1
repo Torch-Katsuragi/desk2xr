@@ -12,7 +12,19 @@ if (-not (Test-Path $ApkPath)) {
     exit 1
 }
 
-adb connect $Serial | Out-Null
+try { adb connect $Serial 2>$null | Out-Null } catch {}
+
+$devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
+$onlineSerials = @($devLines | ForEach-Object { ($_ -split '\s+')[0] })
+if ($Serial -notin $onlineSerials) {
+    if ($onlineSerials.Count -gt 0) {
+        $Serial = $onlineSerials[0]
+        Write-Host "Auto-selected online ADB device: $Serial"
+    } else {
+        Write-Error "No online ADB device found (checked $Serial and adb devices)"
+        exit 1
+    }
+}
 
 # Cleanly close open StreamWindowActivity tasks before replacing the package so Android XR Home Space does not retain stale snapshots
 try {

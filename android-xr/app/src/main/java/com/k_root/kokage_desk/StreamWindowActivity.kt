@@ -18,6 +18,7 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -55,6 +56,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var titleText: TextView
     private lateinit var statsText: TextView
     private lateinit var touchToggleBtn: Button
+    private lateinit var inputModeBtn: Button
     private lateinit var rightClickBtn: Button
     private lateinit var imeCatcher: EditText
 
@@ -88,6 +90,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastAppliedXrH = 0
 
     private var touchInputEnabled = true
+    private var preferTouchMode = true
+    private var currentGestureIsTouch = true
+    private val touchSlotOwner = IntArray(10) { -1 }
     private var rightClickArmed = false
     private var activeTouchBtn: Short = 1
     private var twoFingerRightArmed = false
@@ -124,6 +129,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         reqCodec = intent.getStringExtra("codec") ?: "h264"
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
+        preferTouchMode = getSharedPreferences("kokage_prefs", MODE_PRIVATE).getBoolean("prefer_touch_mode", true)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostIp, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
@@ -173,23 +179,94 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!touchInputEnabled) return@setOnTouchListener false
                 val w = v.width.coerceAtLeast(1).toFloat()
                 val h = v.height.coerceAtLeast(1).toFloat()
+                val action = ev.actionMasked
+
+                if (action == MotionEvent.ACTION_DOWN) {
+                    currentGestureIsTouch = preferTouchMode && !rightClickArmed && !isHardwareMouseEvent(ev)
+                    if (currentGestureIsTouch) {
+                        clearTouchSlots()
+                        val slot = allocTouchSlot(ev.getPointerId(0))
+                        if (slot >= 0) {
+                            val nx = (ev.getX(0) / w).coerceIn(0f, 1f)
+                            val ny = (ev.getY(0) / h).coerceIn(0f, 1f)
+                            enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                        }
+                        return@setOnTouchListener true
+                    }
+                    twoFingerRightArmed = false
+                    activeTouchBtn = when {
+                        rightClickArmed -> {
+                            rightClickArmed = false
+                            updateRightClickBtnUi()
+                            2
+                        }
+                        (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
+                        (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
+                        else -> 1
+                    }
+                    val nx = (ev.x / w).coerceIn(0f, 1f)
+                    val ny = (ev.y / h).coerceIn(0f, 1f)
+                    enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, activeTouchBtn, nx, ny)
+                    return@setOnTouchListener true
+                }
+
+                if (currentGestureIsTouch) {
+                    when (action) {
+                        MotionEvent.ACTION_POINTER_DOWN -> {
+                            val idx = ev.actionIndex
+                            val slot = allocTouchSlot(ev.getPointerId(idx))
+                            if (slot >= 0) {
+                                val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
+                                val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
+                                enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                            }
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val moves = ArrayList<Triple<Int, Float, Float>>(ev.pointerCount)
+                            for (i in 0 until ev.pointerCount) {
+                                val slot = findTouchSlot(ev.getPointerId(i))
+                                if (slot >= 0) {
+                                    val nx = (ev.getX(i) / w).coerceIn(0f, 1f)
+                                    val ny = (ev.getY(i) / h).coerceIn(0f, 1f)
+                                    moves.add(Triple(slot, nx, ny))
+                                }
+                            }
+                            for (k in moves.indices) {
+                                val (slot, nx, ny) = moves[k]
+                                val flag = if (k == moves.lastIndex) KokageProtocol.TOUCH_FLAG_FLUSH else 0
+                                enqueueKdi(KokageProtocol.CMD_TOUCH_MOVE, (slot or flag).toShort(), nx, ny)
+                            }
+                        }
+                        MotionEvent.ACTION_POINTER_UP -> {
+                            val idx = ev.actionIndex
+                            val slot = freeTouchSlot(ev.getPointerId(idx))
+                            if (slot >= 0) {
+                                val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
+                                val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
+                                enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                            }
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val idx = ev.actionIndex
+                            val slot = freeTouchSlot(ev.getPointerId(idx))
+                            if (slot >= 0) {
+                                val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
+                                val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
+                                enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                            }
+                            clearTouchSlots()
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            clearTouchSlots()
+                            enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+                        }
+                    }
+                    return@setOnTouchListener true
+                }
+
                 val nx = (ev.x / w).coerceIn(0f, 1f)
                 val ny = (ev.y / h).coerceIn(0f, 1f)
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        twoFingerRightArmed = false
-                        activeTouchBtn = when {
-                            rightClickArmed -> {
-                                rightClickArmed = false
-                                updateRightClickBtnUi()
-                                2
-                            }
-                            (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
-                            (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
-                            else -> 1
-                        }
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, activeTouchBtn, nx, ny)
-                    }
+                when (action) {
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
                             twoFingerRightArmed = true
@@ -216,8 +293,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val ny = (ev.y / h).coerceIn(0f, 1f)
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
-                        true
+                        val isMouseTool = ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                        if (!preferTouchMode || isMouseTool) {
+                            enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                            return@setOnGenericMotionListener true
+                        }
+                        false
                     }
                     MotionEvent.ACTION_SCROLL -> {
                         val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
@@ -305,10 +386,27 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         touchToggleBtn = makeHudBtn("操作 ON", "#0284C7") {
             touchInputEnabled = !touchInputEnabled
+            if (!touchInputEnabled) {
+                clearTouchSlots()
+                enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            }
             touchToggleBtn.text = if (touchInputEnabled) "操作 ON" else "閲覧のみ"
             touchToggleBtn.setBackgroundColor(
                 Color.parseColor(if (touchInputEnabled) "#0284C7" else "#334155")
             )
+            scheduleHudHide()
+        }
+        inputModeBtn = makeHudBtn(
+            if (preferTouchMode) "入力: タッチ" else "入力: マウス",
+            if (preferTouchMode) "#0D9488" else "#475569"
+        ) {
+            preferTouchMode = !preferTouchMode
+            getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
+                .putBoolean("prefer_touch_mode", preferTouchMode)
+                .apply()
+            clearTouchSlots()
+            enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            updateInputModeBtnUi()
             scheduleHudHide()
         }
         rightClickBtn = makeHudBtn("右クリック", "#334155") {
@@ -345,6 +443,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hudBar.addView(titleText)
         hudBar.addView(statsText)
         hudBar.addView(touchToggleBtn)
+        hudBar.addView(spacer(6))
+        hudBar.addView(inputModeBtn)
         hudBar.addView(spacer(6))
         hudBar.addView(rightClickBtn)
         hudBar.addView(spacer(6))
@@ -493,6 +593,58 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         rightClickBtn.setBackgroundColor(
             Color.parseColor(if (rightClickArmed) "#D97706" else "#334155")
         )
+    }
+
+    private fun updateInputModeBtnUi() {
+        if (!::inputModeBtn.isInitialized) return
+        inputModeBtn.text = if (preferTouchMode) "入力: タッチ" else "入力: マウス"
+        inputModeBtn.setBackgroundColor(
+            Color.parseColor(if (preferTouchMode) "#0D9488" else "#475569")
+        )
+    }
+
+    private fun isHardwareMouseEvent(ev: MotionEvent): Boolean {
+        if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return true
+        val isMouseSrc = (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE &&
+            (ev.source and InputDevice.SOURCE_TOUCHSCREEN) == 0
+        if (isMouseSrc) return true
+        return (ev.buttonState and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY)) != 0
+    }
+
+    private fun allocTouchSlot(pointerId: Int): Int {
+        for (i in touchSlotOwner.indices) {
+            if (touchSlotOwner[i] == pointerId) return i
+        }
+        for (i in touchSlotOwner.indices) {
+            if (touchSlotOwner[i] == -1) {
+                touchSlotOwner[i] = pointerId
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun findTouchSlot(pointerId: Int): Int {
+        for (i in touchSlotOwner.indices) {
+            if (touchSlotOwner[i] == pointerId) return i
+        }
+        return -1
+    }
+
+    private fun freeTouchSlot(pointerId: Int): Int {
+        for (i in touchSlotOwner.indices) {
+            if (touchSlotOwner[i] == pointerId) {
+                touchSlotOwner[i] = -1
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun clearTouchSlots() {
+        for (i in touchSlotOwner.indices) {
+            touchSlotOwner[i] = -1
+        }
     }
 
     private fun resetImeSentinel(s: Editable) {
