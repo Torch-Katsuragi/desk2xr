@@ -222,9 +222,10 @@ private:
             FD_ZERO(&efds);
             FD_SET(s, &wfds);
             FD_SET(s, &efds);
+            int connWaitMs = (timeoutMs < 2500) ? 2500 : timeoutMs;
             timeval tv{};
-            tv.tv_sec = timeoutMs / 1000;
-            tv.tv_usec = (timeoutMs % 1000) * 1000;
+            tv.tv_sec = connWaitMs / 1000;
+            tv.tv_usec = (connWaitMs % 1000) * 1000;
             int sel = select(0, nullptr, &wfds, &efds, &tv);
             if (sel <= 0) {
                 outTimedOut = (sel == 0);
@@ -386,16 +387,17 @@ private:
                 nullptr,
                 nullptr,
                 FALSE,
-                CREATE_NO_WINDOW | DETACHED_PROCESS,
+                CREATE_NO_WINDOW,
                 nullptr,
                 nullptr,
                 &si,
                 &pi)) {
-            if (WaitForSingleObject(pi.hProcess, 3000) == WAIT_TIMEOUT) {
+            if (WaitForSingleObject(pi.hProcess, 8000) == WAIT_TIMEOUT) {
                 TerminateProcess(pi.hProcess, 1);
             }
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }
 
@@ -414,10 +416,10 @@ private:
         std::string devOut, err;
         bool timedOut = false;
         bool connRefused = false;
-        if (!adb_query("host:devices", devOut, err, true, timedOut, connRefused, 1000)) {
+        if (!adb_query("host:devices", devOut, err, true, timedOut, connRefused, 4000)) {
             if (timedOut) {
                 hungStreak_++;
-                if (hungStreak_ >= 2) {
+                if (hungStreak_ >= 4) {
                     std::printf("[usb] ADB server hung (%d), killing adb.exe and restarting...\n", hungStreak_);
                     std::fflush(stdout);
                     kill_all_adb_processes();
@@ -426,7 +428,7 @@ private:
                 }
             } else if (connRefused) {
                 restart_adb_server(adbPath);
-                adb_query("host:devices", devOut, err, true, timedOut, connRefused, 1200);
+                adb_query("host:devices", devOut, err, true, timedOut, connRefused, 4000);
             }
         } else {
             hungStreak_ = 0;
@@ -458,8 +460,10 @@ private:
 
         if (foundSerial.empty() && sawOffline) {
             offlineStreak_++;
-            adb_reconnect_offline();
-            if (offlineStreak_ == 3) {
+            if (offlineStreak_ >= 2) {
+                adb_reconnect_offline();
+            }
+            if (offlineStreak_ == 8) {
                 std::printf("[usb] USB device stuck offline, restarting adb server...\n");
                 std::fflush(stdout);
                 kill_all_adb_processes();
@@ -476,7 +480,7 @@ private:
             std::string targetSpec = "tcp:" + std::to_string(port_);
             std::string revList;
             bool revTimedOut = false;
-            if (adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 1200)) {
+            if (adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 3000)) {
                 if (revList.find(targetSpec) != std::string::npos) {
                     reverseActive = true;
                 }
@@ -484,7 +488,7 @@ private:
             if (!reverseActive && !revTimedOut) {
                 std::string revOut;
                 std::string fwdCmd = "reverse:forward:" + targetSpec + ";" + targetSpec;
-                if (adb_transport_query(foundSerial, fwdCmd, revOut, lastErr, false, revTimedOut, 1200)) {
+                if (adb_transport_query(foundSerial, fwdCmd, revOut, lastErr, false, revTimedOut, 3000)) {
                     reverseActive = true;
                     lastErr.clear();
                 }
