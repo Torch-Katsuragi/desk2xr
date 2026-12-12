@@ -200,6 +200,7 @@ private:
         HHOOK mouseHook = nullptr;
         bool rawMouseRegistered = false;
         bool isImeComposing = false;
+        bool hadCompStr = false;
         wchar_t pendingHighSurrogate = 0;
         RECT stopBtnRc{};
         uint8_t mouseButtonsMask = 0;
@@ -400,6 +401,7 @@ private:
                         std::string utf8 = utf16_to_utf8(ws.data(), wcharCount);
                         if (!utf8.empty()) {
                             send_packet(KDK_CMD_COMMIT_TEXT, 0, utf8);
+                            hadCompStr = false;
                         }
                     }
                 }
@@ -415,7 +417,13 @@ private:
                         utf8 = utf16_to_utf8(ws.data(), wcharCount);
                     }
                 }
-                send_packet(KDK_CMD_COMPOSING_TEXT, 0, utf8);
+                if (!utf8.empty()) {
+                    send_packet(KDK_CMD_COMPOSING_TEXT, 0, utf8);
+                    hadCompStr = true;
+                } else if (hadCompStr) {
+                    send_packet(KDK_CMD_COMPOSING_TEXT, 0, "");
+                    hadCompStr = false;
+                }
             }
             ImmReleaseContext(hwnd, hImc);
         }
@@ -596,7 +604,13 @@ private:
 
                 case WM_IME_ENDCOMPOSITION:
                     self->isImeComposing = false;
-                    self->send_packet(KDK_CMD_COMPOSING_TEXT, 0, "");
+                    if (self->hadCompStr) {
+                        self->send_packet(KDK_CMD_COMPOSING_TEXT, 0, "");
+                        self->hadCompStr = false;
+                    }
+                    return 0;
+
+                case WM_IME_CHAR:
                     return 0;
 
                 case WM_KEYDOWN:

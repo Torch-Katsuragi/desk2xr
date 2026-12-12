@@ -30,6 +30,7 @@ class PcKeyboardImeService : InputMethodService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var hasActiveComposing = false
     private var statusLabel: TextView? = null
     private var turnOnBtn: Button? = null
     private var pasteBtn: Button? = null
@@ -94,6 +95,7 @@ class PcKeyboardImeService : InputMethodService() {
             if (!clipText.isNullOrEmpty()) {
                 ic.finishComposingText()
                 ic.commitText(clipText, 1)
+                hasActiveComposing = false
             } else {
                 ic.performContextMenuAction(android.R.id.paste)
             }
@@ -122,6 +124,7 @@ class PcKeyboardImeService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        hasActiveComposing = false
         val editable = attribute != null && (attribute.inputType and InputType.TYPE_MASK_CLASS) != 0
         PcKeyboardBridge.sendEditorState(editable)
     }
@@ -137,6 +140,7 @@ class PcKeyboardImeService : InputMethodService() {
 
     override fun onFinishInput() {
         super.onFinishInput()
+        hasActiveComposing = false
         PcKeyboardBridge.sendEditorState(false)
     }
 
@@ -173,20 +177,27 @@ class PcKeyboardImeService : InputMethodService() {
 
     fun commitFromPc(text: String): Boolean {
         val ic = currentInputConnection ?: return false
-        ic.finishComposingText()
         if (text.isNotEmpty()) {
             ic.commitText(text, 1)
+        } else if (hasActiveComposing) {
+            ic.setComposingText("", 1)
+            ic.finishComposingText()
         }
+        hasActiveComposing = false
         return true
     }
 
     fun setComposingFromPc(text: String): Boolean {
         val ic = currentInputConnection ?: return false
         if (text.isEmpty()) {
-            ic.setComposingText("", 1)
-            ic.finishComposingText()
+            if (hasActiveComposing) {
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+                hasActiveComposing = false
+            }
         } else {
             ic.setComposingText(text, 1)
+            hasActiveComposing = true
         }
         return true
     }
@@ -310,6 +321,7 @@ class PcKeyboardImeService : InputMethodService() {
             }
             PcKeyboardBridge.ACT_PASTE -> {
                 ic.finishComposingText()
+                hasActiveComposing = false
                 if (payload.isNotEmpty()) {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR PC Paste", payload))
