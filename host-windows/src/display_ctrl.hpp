@@ -81,6 +81,13 @@ public:
         bool customized = false;
     };
 
+    struct FitWindowResult {
+        bool ok = false;
+        std::string error;
+        int fitted_count = 0;
+        std::vector<std::string> titles;
+    };
+
     DisplayTopologyManager(std::string exeDir, std::function<size_t()> activeStreamsFn)
         : m_flagPath(exeDir + "\\ar_only_active.json"),
           m_activeStreamsFn(std::move(activeStreamsFn)),
@@ -278,6 +285,191 @@ public:
                     dpiPercent, dpiApplied ? 1 : 0);
         std::fflush(stdout);
         return true;
+    }
+
+    bool set_monitor_dpi(const std::string& id, int dpiPercent, std::string& errOut) {
+        if (dpiPercent < 100 || dpiPercent > 300) {
+            errOut = "invalid_dpi";
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto mons = enumerate_monitors();
+        const MonitorSource* target = nullptr;
+        for (const auto& m : mons) {
+            if (m.id == id || m.device_name == id) {
+                target = &m;
+                break;
+            }
+        }
+        if (!target) {
+            errOut = "monitor_not_found";
+            return false;
+        }
+        if (!target->is_virtual) {
+            errOut = "not_virtual_monitor";
+            return false;
+        }
+        if (!apply_monitor_dpi_percent(*target, dpiPercent)) {
+            errOut = "dpi_apply_failed";
+            return false;
+        }
+        if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
+            int idx = std::atoi(target->id.c_str() + 7) - 1;
+            if (idx >= 0 && idx < 4) {
+                m_virtualSlots[idx] = { target->width, target->height, target->refresh_hz, dpiPercent, true };
+            }
+        }
+        bump_topology_epoch();
+        std::printf("[display] DPI changed: %s (%s) -> %d%%\n",
+                    target->id.c_str(), target->device_name.c_str(), dpiPercent);
+        std::fflush(stdout);
+        return true;
+    }
+
+    FitWindowResult fit_overflowing_windows(const std::string& id) {
+        FitWindowResult res;
+        auto mons = enumerate_monitors();
+        const MonitorSource* target = nullptr;
+        for (const auto& m : mons) {
+            if (m.id == id || m.device_name == id) {
+                target = &m;
+                break;
+            }
+        }
+        if (!target) {
+            res.error = "monitor_not_found";
+            return res;
+        }
+
+        const RECT monRc = target->rect;
+        const int monW = monRc.right - monRc.left;
+        const int monH = monRc.bottom - monRc.top;
+        RECT workRc = target->work_rect;
+        if (workRc.right <= workRc.left || workRc.bottom <= workRc.top) {
+            workRc = monRc;
+        }
+        const int workW = workRc.right - workRc.left;
+        const int workH = workRc.bottom - workRc.top;
+
+        struct FitCtx {
+            const MonitorSource* target;
+            RECT monRc;
+            int monW;
+            int monH;
+            RECT workRc;
+            int workW;
+            int workH;
+            DWORD selfPid;
+            FitWindowResult* res;
+        } ctx{ target, monRc, monW, monH, workRc, workW, workH, GetCurrentProcessId(), &res };
+
+        EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
+            auto* c = reinterpret_cast<FitCtx*>(lparam);
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == c->selfPid) return TRUE;
+
+            LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return TRUE;
+
+            DWORD cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+                return TRUE;
+            }
+
+            wchar_t clsBuf[128]{};
+            int clsLen = GetClassNameW(hwnd, clsBuf, 128);
+            if (clsLen > 0) {
+                if (_wcsicmp(clsBuf, L"Progman") == 0 ||
+                    _wcsicmp(clsBuf, L"WorkerW") == 0 ||
+                    _wcsicmp(clsBuf, L"Shell_TrayWnd") == 0 ||
+                    _wcsicmp(clsBuf, L"SecondaryTrayWnd") == 0 ||
+                    _wcsicmp(clsBuf, L"Windows.UI.Core.CoreWindow") == 0 ||
+                    _wcsicmp(clsBuf, L"XamlExplorerHostIslandWindow") == 0) {
+                    return TRUE;
+                }
+            }
+
+            RECT winRc{};
+            if (!GetWindowRect(hwnd, &winRc)) return TRUE;
+            RECT visRc{};
+            if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visRc, sizeof(visRc)))) {
+                visRc = winRc;
+            }
+            const int visW = visRc.right - visRc.left;
+            const int visH = visRc.bottom - visRc.top;
+            if (visW < 120 || visH < 80) return TRUE;
+
+            const bool nearOrigin = (std::abs(visRc.left - c->monRc.left) <= 24 && std::abs(visRc.top - c->monRc.top) <= 24);
+            const bool assignedToMon = (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == c->target->hmon) || nearOrigin;
+            if (!assignedToMon) return TRUE;
+
+            LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            const bool isBorderless = ((style & WS_CAPTION) == 0);
+            bool fitted = false;
+
+            if (isBorderless) {
+                const bool overflow = (visW > c->monW + 2 || visH > c->monH + 2 ||
+                    ((visW >= c->monW || visH >= c->monH) &&
+                     (visRc.left < c->monRc.left - 2 || visRc.top < c->monRc.top - 2 ||
+                      visRc.right > c->monRc.right + 2 || visRc.bottom > c->monRc.bottom + 2)));
+                if (overflow) {
+                    if (SetWindowPos(hwnd, nullptr, c->monRc.left, c->monRc.top, c->monW, c->monH,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) {
+                        fitted = true;
+                    }
+                }
+            } else if ((style & WS_THICKFRAME) != 0 && !IsZoomed(hwnd)) {
+                const bool overflow = (visW > c->workW + 4 || visH > c->workH + 4 ||
+                    visRc.left < c->workRc.left - 4 || visRc.top < c->workRc.top - 4 ||
+                    visRc.right > c->workRc.right + 4 || visRc.bottom > c->workRc.bottom + 4);
+                if (overflow) {
+                    int newVisW = std::min(visW, c->workW);
+                    int newVisH = std::min(visH, c->workH);
+                    int newVisX = std::max<int>(c->workRc.left, std::min<int>(visRc.left, c->workRc.right - newVisW));
+                    int newVisY = std::max<int>(c->workRc.top, std::min<int>(visRc.top, c->workRc.bottom - newVisH));
+
+                    int dxLeft = winRc.left - visRc.left;
+                    int dyTop = winRc.top - visRc.top;
+                    int dwExtra = (winRc.right - winRc.left) - visW;
+                    int dhExtra = (winRc.bottom - winRc.top) - visH;
+                    if (SetWindowPos(hwnd, nullptr, newVisX + dxLeft, newVisY + dyTop,
+                                     newVisW + dwExtra, newVisH + dhExtra,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) {
+                        fitted = true;
+                    }
+                }
+            }
+
+            if (fitted) {
+                std::string label;
+                int titleLen = GetWindowTextLengthW(hwnd);
+                if (titleLen > 0) {
+                    std::wstring tw(titleLen + 1, L'\0');
+                    int copied = GetWindowTextW(hwnd, tw.data(), titleLen + 1);
+                    if (copied > 0) {
+                        tw.resize(copied);
+                        label = wide_to_utf8(tw);
+                    }
+                }
+                if (label.empty()) {
+                    label = get_process_basename(hwnd);
+                }
+                if (label.empty()) {
+                    label = "Window";
+                }
+                c->res->fitted_count++;
+                c->res->titles.push_back(std::move(label));
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+
+        res.ok = true;
+        std::printf("[display] Fit windows on %s: fitted=%d\n", target->id.c_str(), res.fitted_count);
+        std::fflush(stdout);
+        return res;
     }
 
     bool set_ar_only_mode(bool enable, int requestedVirtualCount, std::string& errOut) {
@@ -664,7 +856,7 @@ private:
             if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
                 int idx = std::atoi(m.id.c_str() + 7) - 1;
                 if (idx >= 0 && idx < 4) {
-                    int prevDpi = m_virtualSlots[idx].dpi;
+                    int prevDpi = (m.dpi_percent >= 100) ? m.dpi_percent : m_virtualSlots[idx].dpi;
                     m_virtualSlots[idx] = { m.width, m.height, m.refresh_hz, prevDpi, true };
                 }
             }

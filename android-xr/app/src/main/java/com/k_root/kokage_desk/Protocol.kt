@@ -38,8 +38,14 @@ data class MonitorItem(
     val width: Int,
     val height: Int,
     val refreshHz: Int,
+    val dpiPercent: Int = 100,
     val isPrimary: Boolean,
     val isVirtual: Boolean,
+)
+
+data class FitWindowResult(
+    val fittedCount: Int,
+    val titles: List<String>,
 )
 
 data class DisplayModeOption(
@@ -256,6 +262,7 @@ object KokageProtocol {
                         width = o.getInt("width"),
                         height = o.getInt("height"),
                         refreshHz = o.optInt("refresh_hz", 60),
+                        dpiPercent = o.optInt("dpi_percent", 100),
                         isPrimary = o.optBoolean("is_primary", false),
                         isVirtual = o.optBoolean("is_virtual", false),
                     )
@@ -401,6 +408,51 @@ object KokageProtocol {
             if (dpi > 0) put("dpi", dpi)
         }
         return postDisplayJson(ip, port, token, "/api/display/resolution", body)
+    }
+
+    fun setMonitorDpi(ip: String, port: Int, token: String, id: String, dpi: Int): DisplayState {
+        val body = JSONObject().apply {
+            put("id", id)
+            put("dpi", dpi)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/dpi", body)
+    }
+
+    fun fitMonitorWindows(ip: String, port: Int, token: String, id: String): FitWindowResult {
+        val url = URL("http://$ip:$port/api/display/fit_window")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val body = JSONObject().apply { put("id", id) }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+            val json = JSONObject(text)
+            val titles = ArrayList<String>()
+            val arr = json.optJSONArray("titles")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val t = arr.optString(i, "")
+                    if (t.isNotEmpty()) titles.add(t)
+                }
+            }
+            return FitWindowResult(
+                fittedCount = json.optInt("fitted_count", 0),
+                titles = titles
+            )
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
     }
 
     fun fetchHostClipboard(ip: String, port: Int, token: String): String {

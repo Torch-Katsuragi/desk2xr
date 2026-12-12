@@ -534,6 +534,38 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/display/dpi") {
+            std::string id = extract_json_string(body, "id");
+            int dpi = extract_json_int(body, "dpi", 100);
+            std::string err;
+            if (!m_displayMgr.set_monitor_dpi(id, dpi, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/fit_window") {
+            std::string id = extract_json_string(body, "id");
+            auto fit = m_displayMgr.fit_overflowing_windows(id);
+            if (!fit.ok) {
+                int status = (fit.error == "monitor_not_found") ? 404 : 500;
+                const char* statusText = (status == 404) ? "Not Found" : "Internal Server Error";
+                send_http_json(s, status, statusText, "{\"ok\":false,\"error\":\"" + json_escape(fit.error) + "\"}");
+            } else {
+                std::ostringstream oss;
+                oss << "{\"ok\":true,\"fitted_count\":" << fit.fitted_count << ",\"titles\":[";
+                for (size_t i = 0; i < fit.titles.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << "\"" << json_escape(fit.titles[i]) << "\"";
+                }
+                oss << "]}";
+                send_http_json(s, 200, "OK", oss.str());
+            }
+            return;
+        }
+
         if (method == "GET" && path == "/api/sources") {
             auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
             auto wins = enumerate_windows();

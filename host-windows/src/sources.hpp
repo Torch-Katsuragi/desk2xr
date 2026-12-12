@@ -56,9 +56,11 @@ struct MonitorSource {
     std::string friendly_name;
     HMONITOR hmon = nullptr;
     RECT rect{};
+    RECT work_rect{};
     int width = 0;
     int height = 0;
     int refresh_hz = 60;
+    int dpi_percent = 100;
     bool is_primary = false;
     bool is_virtual = false;
 };
@@ -84,7 +86,17 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         std::wstring gdiName;
         std::wstring friendlyName;
         std::wstring monitorPath;
+        int dpiPercent = 100;
     };
+    struct DpiScaleGet {
+        DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        int32_t minScaleRel;
+        int32_t curScaleRel;
+        int32_t maxScaleRel;
+    };
+    static constexpr int kDpiSteps[] = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+    constexpr int kStepCount = static_cast<int>(sizeof(kDpiSteps) / sizeof(kDpiSteps[0]));
+
     std::vector<CcdInfo> ccdList;
     UINT32 numPaths = 0, numModes = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
@@ -106,7 +118,21 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                 tname.header.id = paths[i].targetInfo.id;
                 DisplayConfigGetDeviceInfo(&tname.header);
 
-                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath });
+                int dpiPct = 100;
+                DpiScaleGet getPkt{};
+                getPkt.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+                getPkt.header.size = sizeof(getPkt);
+                getPkt.header.adapterId = paths[i].sourceInfo.adapterId;
+                getPkt.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&getPkt.header) == ERROR_SUCCESS) {
+                    int recIdx = -getPkt.minScaleRel;
+                    if (recIdx >= 0 && recIdx < kStepCount) {
+                        int curIdx = std::max(0, std::min(kStepCount - 1, recIdx + getPkt.curScaleRel));
+                        dpiPct = kDpiSteps[curIdx];
+                    }
+                }
+
+                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct });
             }
         }
     }
@@ -127,6 +153,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         m.device_name = wide_to_utf8(mi.szDevice);
         m.hmon = hmon;
         m.rect = mi.rcMonitor;
+        m.work_rect = mi.rcWork;
         m.width = mi.rcMonitor.right - mi.rcMonitor.left;
         m.height = mi.rcMonitor.bottom - mi.rcMonitor.top;
         m.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
@@ -160,6 +187,9 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                 }
                 if (!ccd.friendlyName.empty()) {
                     m.friendly_name = wide_to_utf8(ccd.friendlyName);
+                }
+                if (ccd.dpiPercent >= 100) {
+                    m.dpi_percent = ccd.dpiPercent;
                 }
                 break;
             }
@@ -319,6 +349,7 @@ inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const
             << "\"width\":" << m.width << ","
             << "\"height\":" << m.height << ","
             << "\"refresh_hz\":" << m.refresh_hz << ","
+            << "\"dpi_percent\":" << m.dpi_percent << ","
             << "\"is_primary\":" << (m.is_primary ? "true" : "false") << ","
             << "\"is_virtual\":" << (m.is_virtual ? "true" : "false")
             << "}";

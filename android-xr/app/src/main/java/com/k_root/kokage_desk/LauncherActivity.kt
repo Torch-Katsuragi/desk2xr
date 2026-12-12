@@ -1000,6 +1000,7 @@ class LauncherActivity : AppCompatActivity() {
             DisplayModeOption(2560, 1600, 72, "2560 x 1600 @ 72Hz / 200% (AURA超解像HiDPI・実質4:4:4)", 200),
             DisplayModeOption(1920, 1200, 72, "1920 x 1200 @ 72Hz / 100% (AURAネイティブ 16:10)", 100),
             DisplayModeOption(1920, 1080, 72, "1920 x 1080 @ 72Hz / 100% (FHD 72fps)", 100),
+            DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72Hz / 100% (WQHD 72fps 等倍・ゲーム最適)", 100),
             DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72Hz / 125% (WQHD 72fps)", 125),
             DisplayModeOption(2880, 1920, 60, "2880 x 1920 @ 60Hz / 150% (3K 3:2)", 150),
         )
@@ -1031,6 +1032,68 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    private fun promptVirtualDpi(ip: String, monitor: MonitorItem) {
+        val token = currentToken() ?: return
+        val options = listOf(
+            100 to "100% (等倍・ゲーム最適)",
+            125 to "125%",
+            150 to "150%",
+            175 to "175%",
+            200 to "200% (HiDPI くっきり)",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("表示スケール / DPI (${monitor.id})")
+            .setItems(options.map { it.second }.toTypedArray()) { _, idx ->
+                val selectedDpi = options[idx].first
+                statusText.text = "${monitor.id} の表示スケールを ${selectedDpi}% へ変更中..."
+                scope.launch {
+                    try {
+                        val st = withContext(Dispatchers.IO) {
+                            KokageProtocol.setMonitorDpi(
+                                ip, KokageProtocol.DEFAULT_TCP_PORT, token,
+                                monitor.id, selectedDpi
+                            )
+                        }
+                        lastDisplayState = st
+                        updateDisplayControlUi(st)
+                        refreshOrAutoConnect()
+                    } catch (e: Exception) {
+                        statusText.text = "DPI変更エラー: ${e.message}"
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun triggerFitMonitorWindows(ip: String, monitor: MonitorItem) {
+        val token = currentToken() ?: return
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    KokageProtocol.fitMonitorWindows(
+                        ip, KokageProtocol.DEFAULT_TCP_PORT, token, monitor.id
+                    )
+                }
+                val msg = if (res.fittedCount > 0) {
+                    val names = res.titles.take(2).joinToString(", ")
+                    if (names.isNotEmpty()) {
+                        "${monitor.id}: ${res.fittedCount}個のウィンドウを画面枠に収めました ($names)"
+                    } else {
+                        "${monitor.id}: ${res.fittedCount}個のウィンドウを画面枠に収めました"
+                    }
+                } else {
+                    "${monitor.id}: はみ出しているウィンドウはありません"
+                }
+                statusText.text = msg
+                Toast.makeText(this@LauncherActivity, msg, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                val err = "ウィンドウ枠合わせエラー: ${e.message}"
+                statusText.text = err
+                Toast.makeText(this@LauncherActivity, err, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun startThumbnailLoop() {
@@ -1205,6 +1268,15 @@ class LauncherActivity : AppCompatActivity() {
         if (monitor.isVirtual && ip.isNotEmpty()) {
             addGearFullRow("解像度: ${monitor.width}x${monitor.height}@${monitor.refreshHz}Hz ▾", "#1E293B") {
                 promptVirtualResolution(ip, monitor)
+            }
+            addGearFullRow("スケール(DPI): ${monitor.dpiPercent}% ▾", "#1E293B") {
+                promptVirtualDpi(ip, monitor)
+            }
+        }
+
+        if (ip.isNotEmpty()) {
+            addGearFullRow("はみ出しウィンドウを枠に収める", "#1E293B") {
+                triggerFitMonitorWindows(ip, monitor)
             }
         }
 
