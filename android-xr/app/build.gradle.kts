@@ -7,13 +7,13 @@ plugins {
 
 android {
     namespace = "com.k_root.desk2xr"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.k_root.desk2xr"
         minSdk = 30
-        targetSdk = 35
-        versionCode = 2
+        targetSdk = 36
+        versionCode = 3
         versionName = "0.2.0"
     }
 
