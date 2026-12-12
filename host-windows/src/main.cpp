@@ -216,6 +216,26 @@ int run_self_test() {
         std::printf("PASS [layout]: 4 topology solver test cases passed\n");
     }
 
+    // TouchInjector device coverage self-test
+    {
+        TouchInjector ti;
+        RECT virtRc{};
+        RECT devDispRc{};
+        bool coversVirt = false;
+        if (!ti.verify_device_coverage(1, virtRc, devDispRc, coversVirt)) {
+            std::fprintf(stderr, "FAIL [touch]: TouchInjector device creation failed\n");
+            return 8;
+        }
+        std::printf("PASS [touch]: virt=(%ld,%ld,%ld,%ld) devDisp=(%ld,%ld,%ld,%ld) coversVirtual=%s\n",
+                    virtRc.left, virtRc.top, virtRc.right, virtRc.bottom,
+                    devDispRc.left, devDispRc.top, devDispRc.right, devDispRc.bottom,
+                    coversVirt ? "true" : "false");
+        if (!coversVirt) {
+            std::fprintf(stderr, "FAIL [touch]: synthetic touch device displayRect does not match virtual desktop\n");
+            return 8;
+        }
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

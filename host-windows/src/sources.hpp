@@ -61,6 +61,7 @@ struct MonitorSource {
     int height = 0;
     int refresh_hz = 60;
     int dpi_percent = 100;
+    uint32_t ccd_target_id = 0;
     bool is_primary = false;
     bool is_virtual = false;
 };
@@ -87,6 +88,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         std::wstring friendlyName;
         std::wstring monitorPath;
         int dpiPercent = 100;
+        UINT32 targetId = 0;
     };
     struct DpiScaleGet {
         DISPLAYCONFIG_DEVICE_INFO_HEADER header;
@@ -132,7 +134,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                     }
                 }
 
-                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct });
+                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct, paths[i].targetInfo.id });
             }
         }
     }
@@ -191,6 +193,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                 if (ccd.dpiPercent >= 100) {
                     m.dpi_percent = ccd.dpiPercent;
                 }
+                m.ccd_target_id = ccd.targetId;
                 break;
             }
         }
@@ -217,9 +220,18 @@ inline std::vector<MonitorSource> enumerate_monitors() {
     }
     std::sort(physList.begin(), physList.end(), [](const MonitorSource* a, const MonitorSource* b) {
         if (a->friendly_name != b->friendly_name) return a->friendly_name < b->friendly_name;
+        if (a->ccd_target_id != 0 && b->ccd_target_id != 0 && a->ccd_target_id != b->ccd_target_id) {
+            return a->ccd_target_id < b->ccd_target_id;
+        }
+        int na = extract_display_num(a->device_name);
+        int nb = extract_display_num(b->device_name);
+        if (na != nb) return na < nb;
         return a->device_name < b->device_name;
     });
     std::sort(virtList.begin(), virtList.end(), [](const MonitorSource* a, const MonitorSource* b) {
+        if (a->ccd_target_id != 0 && b->ccd_target_id != 0 && a->ccd_target_id != b->ccd_target_id) {
+            return a->ccd_target_id < b->ccd_target_id;
+        }
         int na = extract_display_num(a->device_name);
         int nb = extract_display_num(b->device_name);
         if (na != nb) return na < nb;

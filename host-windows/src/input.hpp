@@ -236,7 +236,7 @@ inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX,
 
 class TouchInjector {
 public:
-    static constexpr int MAX_SLOTS = 10;
+    static constexpr int MAX_SLOTS = 16;
 
     TouchInjector() = default;
     ~TouchInjector() {
@@ -251,74 +251,282 @@ public:
     TouchInjector(const TouchInjector&) = delete;
     TouchInjector& operator=(const TouchInjector&) = delete;
 
+    void set_force_mouse_on_negative_coords(bool enable) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_forceMouseOnNegativeCoords = enable;
+    }
+
+    void set_force_mouse_on_non_primary(bool enable) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_forceMouseOnNonPrimary = enable;
+    }
+
+    bool verify_device_coverage(uint64_t topologyEpoch, RECT& outVirtualRect, RECT& outDeviceDisplayRect, bool& outCoversVirtual) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        bool ok = ensure_device_locked(topologyEpoch);
+        outVirtualRect = m_virtualRect;
+        outDeviceDisplayRect = m_deviceDisplayRect;
+        outCoversVirtual = m_coversVirtual;
+        return ok;
+    }
+
     void cancel_all() {
         std::lock_guard<std::mutex> lk(m_mtx);
         cancel_all_locked();
     }
 
-    void handle_packet(uint16_t cmd, int16_t rawParam, float normX, float normY, const RECT& targetRect) {
+    void cancel_session(uint64_t sessionId) {
         std::lock_guard<std::mutex> lk(m_mtx);
-        if (!ensure_device_locked()) return;
+        cancel_session_locked(sessionId);
+    }
+
+    void handle_packet(uint64_t sessionId, uint16_t cmd, int16_t rawParam, float normX, float normY,
+                       const RECT& targetRect, uint64_t topologyEpoch) {
+        std::lock_guard<std::mutex> lk(m_mtx);
 
         if (cmd == KDI_CMD_TOUCH_CANCEL) {
             if (rawParam < 0) {
-                cancel_all_locked();
+                cancel_session_locked(sessionId);
                 return;
             }
-            int slot = static_cast<uint16_t>(rawParam) & 0xFFu;
-            if (slot >= 0 && slot < MAX_SLOTS && m_slots[slot].active) {
-                inject_batch_locked(slot, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
-                m_slots[slot].active = false;
+            int clientSlot = static_cast<uint16_t>(rawParam) & 0xFFu;
+            int idx = find_slot_locked(sessionId, clientSlot);
+            if (idx >= 0) {
+                release_slot_locked(idx, true);
             }
             return;
         }
 
-        int slot = static_cast<uint16_t>(rawParam) & 0xFFu;
-        if (slot < 0 || slot >= MAX_SLOTS) return;
+        int clientSlot = static_cast<uint16_t>(rawParam) & 0xFFu;
         bool flush = (static_cast<uint16_t>(rawParam) & KDI_TOUCH_FLAG_FLUSH) != 0;
 
         int px = 0, py = 0;
         map_norm_to_pixel(normX, normY, targetRect, px, py);
 
         if (cmd == KDI_CMD_TOUCH_DOWN) {
-            if (m_slots[slot].active) {
-                inject_batch_locked(slot, POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
-                m_slots[slot].active = false;
+            int existingIdx = find_slot_locked(sessionId, clientSlot);
+            if (existingIdx >= 0) {
+                release_slot_locked(existingIdx, true);
             }
-            m_slots[slot] = { true, px, py };
-            inject_batch_locked(slot, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+
+            ensure_device_locked(topologyEpoch);
+
+            int idx = alloc_slot_locked();
+            if (idx < 0) return;
+
+            bool hasNegativeVirtualOrigin = (m_virtualRect.left < 0 || m_virtualRect.top < 0);
+            bool insideDeviceRect = !m_hasDeviceRect ||
+                (px >= m_deviceDisplayRect.left && px < m_deviceDisplayRect.right &&
+                 py >= m_deviceDisplayRect.top && py < m_deviceDisplayRect.bottom);
+            bool forceMouse = !m_device || !insideDeviceRect || hasNegativeVirtualOrigin ||
+                (m_forceMouseOnNegativeCoords && (px < 0 || py < 0)) ||
+                (m_forceMouseOnNonPrimary && !is_point_on_primary(px, py));
+
+            if (forceMouse && count_active_touch_slots_locked() == 0 && count_active_mouse_fallback_slots_locked() == 0) {
+                m_slots[idx] = { true, true, sessionId, clientSlot, px, py, normX, normY, targetRect };
+                inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, normX, normY, targetRect);
+                return;
+            }
+
+            if (!m_device) return;
+
+            m_slots[idx] = { true, false, sessionId, clientSlot, px, py, normX, normY, targetRect };
+            if (!inject_batch_locked(idx, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)) {
+                m_slots[idx].active = false;
+                if (count_active_touch_slots_locked() == 0 && count_active_mouse_fallback_slots_locked() == 0) {
+                    m_slots[idx] = { true, true, sessionId, clientSlot, px, py, normX, normY, targetRect };
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, normX, normY, targetRect);
+                }
+            }
         } else if (cmd == KDI_CMD_TOUCH_MOVE) {
-            if (!m_slots[slot].active) return;
-            m_slots[slot].px = px;
-            m_slots[slot].py = py;
-            int actCnt = 0;
-            for (int i = 0; i < MAX_SLOTS; ++i) {
-                if (m_slots[i].active) actCnt++;
+            int idx = find_slot_locked(sessionId, clientSlot);
+            if (idx < 0) return;
+            m_slots[idx].px = px;
+            m_slots[idx].py = py;
+            m_slots[idx].normX = normX;
+            m_slots[idx].normY = normY;
+            m_slots[idx].targetRect = targetRect;
+
+            if (m_slots[idx].mouseFallback) {
+                inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, normX, normY, targetRect);
+                return;
             }
-            if (flush || actCnt <= 1) {
+
+            int actTouchCnt = count_active_touch_slots_locked();
+            if (flush || actTouchCnt <= 1) {
                 inject_batch_locked(-1, 0);
             }
         } else if (cmd == KDI_CMD_TOUCH_UP) {
-            if (!m_slots[slot].active) return;
-            m_slots[slot].px = px;
-            m_slots[slot].py = py;
-            inject_batch_locked(slot, POINTER_FLAG_UP);
-            m_slots[slot].active = false;
+            int idx = find_slot_locked(sessionId, clientSlot);
+            if (idx < 0) return;
+            m_slots[idx].px = px;
+            m_slots[idx].py = py;
+            m_slots[idx].normX = normX;
+            m_slots[idx].normY = normY;
+            m_slots[idx].targetRect = targetRect;
+            release_slot_locked(idx, false);
         }
     }
 
 private:
     struct Slot {
         bool active = false;
+        bool mouseFallback = false;
+        uint64_t sessionId = 0;
+        int clientSlot = -1;
         int px = 0;
         int py = 0;
+        float normX = 0.0f;
+        float normY = 0.0f;
+        RECT targetRect{};
     };
 
-    bool ensure_device_locked() {
-        if (!m_device) {
-            m_device = CreateSyntheticPointerDevice(PT_TOUCH, MAX_SLOTS, POINTER_FEEDBACK_DEFAULT);
+    static RECT query_virtual_desktop_rect() {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        return { vx, vy, vx + vw, vy + vh };
+    }
+
+    static bool is_point_on_primary(int px, int py) {
+        POINT pt{ px, py };
+        HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+        if (!hm) return false;
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hm, &mi)) return false;
+        return (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    }
+
+    static std::vector<HANDLE> snapshot_pointer_handles() {
+        std::vector<HANDLE> handles;
+        UINT32 cnt = 0;
+        if (!GetPointerDevices(&cnt, nullptr) || cnt == 0) return handles;
+        std::vector<POINTER_DEVICE_INFO> devs(cnt);
+        if (!GetPointerDevices(&cnt, devs.data())) return handles;
+        handles.reserve(cnt);
+        for (UINT32 i = 0; i < cnt; ++i) {
+            handles.push_back(devs[i].device);
         }
+        return handles;
+    }
+
+    bool ensure_device_locked(uint64_t topologyEpoch) {
+        RECT curVirt = query_virtual_desktop_rect();
+        int actTouch = count_active_touch_slots_locked();
+
+        if (m_device && (!EqualRect(&curVirt, &m_virtualRect) || topologyEpoch != m_topologyEpoch) && actTouch == 0) {
+            DestroySyntheticPointerDevice(m_device);
+            m_device = nullptr;
+            m_deviceDisplayRect = {};
+            m_hasDeviceRect = false;
+            m_coversVirtual = false;
+        }
+
+        if (m_device) {
+            return true;
+        }
+
+        std::vector<HSYNTHETICPOINTERDEVICE> rejected;
+        HSYNTHETICPOINTERDEVICE chosen = nullptr;
+        RECT chosenDispRc{};
+        bool chosenHasRect = false;
+        bool chosenCoversVirtual = false;
+
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto beforeHandles = snapshot_pointer_handles();
+            HSYNTHETICPOINTERDEVICE cand = CreateSyntheticPointerDevice(PT_TOUCH, MAX_SLOTS, POINTER_FEEDBACK_DEFAULT);
+            if (!cand) break;
+
+            RECT devRc{};
+            RECT dispRc{};
+            bool hasRect = false;
+            bool coversVirtual = false;
+
+            UINT32 cnt = 0;
+            if (GetPointerDevices(&cnt, nullptr) && cnt > 0) {
+                std::vector<POINTER_DEVICE_INFO> devs(cnt);
+                if (GetPointerDevices(&cnt, devs.data())) {
+                    for (UINT32 i = 0; i < cnt; ++i) {
+                        if (devs[i].pointerDeviceType != POINTER_DEVICE_TYPE_TOUCH) continue;
+                        bool existed = std::find(beforeHandles.begin(), beforeHandles.end(), devs[i].device) != beforeHandles.end();
+                        if (!existed) {
+                            if (GetPointerDeviceRects(devs[i].device, &devRc, &dispRc)) {
+                                hasRect = true;
+                                coversVirtual = EqualRect(&dispRc, &curVirt) != FALSE;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (coversVirtual || attempt == 3) {
+                chosen = cand;
+                chosenDispRc = dispRc;
+                chosenHasRect = hasRect;
+                chosenCoversVirtual = coversVirtual;
+                break;
+            }
+            rejected.push_back(cand);
+        }
+
+        for (HSYNTHETICPOINTERDEVICE r : rejected) {
+            DestroySyntheticPointerDevice(r);
+        }
+
+        m_device = chosen;
+        m_deviceDisplayRect = chosenDispRc;
+        m_hasDeviceRect = chosenHasRect;
+        m_coversVirtual = chosenCoversVirtual;
+        m_virtualRect = curVirt;
+        m_topologyEpoch = topologyEpoch;
         return m_device != nullptr;
+    }
+
+    int count_active_touch_slots_locked() const {
+        int cnt = 0;
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (m_slots[i].active && !m_slots[i].mouseFallback) cnt++;
+        }
+        return cnt;
+    }
+
+    int count_active_mouse_fallback_slots_locked() const {
+        int cnt = 0;
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (m_slots[i].active && m_slots[i].mouseFallback) cnt++;
+        }
+        return cnt;
+    }
+
+    int find_slot_locked(uint64_t sessionId, int clientSlot) const {
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (m_slots[i].active && m_slots[i].sessionId == sessionId && m_slots[i].clientSlot == clientSlot) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int alloc_slot_locked() const {
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (!m_slots[i].active) return i;
+        }
+        return -1;
+    }
+
+    void release_slot_locked(int idx, bool canceled) {
+        if (idx < 0 || idx >= MAX_SLOTS || !m_slots[idx].active) return;
+        if (m_slots[idx].mouseFallback) {
+            inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[idx].normX, m_slots[idx].normY, m_slots[idx].targetRect);
+            m_slots[idx].active = false;
+            return;
+        }
+        POINTER_FLAGS flags = POINTER_FLAG_UP | (canceled ? POINTER_FLAG_CANCELED : 0);
+        inject_batch_locked(idx, flags);
+        m_slots[idx].active = false;
     }
 
     static void map_norm_to_pixel(float normX, float normY, const RECT& targetRect, int& outPx, int& outPy) {
@@ -336,6 +544,7 @@ private:
         info.touchInfo.pointerInfo.pointerType = PT_TOUCH;
         info.touchInfo.pointerInfo.pointerId = slotId;
         info.touchInfo.pointerInfo.ptPixelLocation = { px, py };
+        info.touchInfo.pointerInfo.ptPixelLocationRaw = { px, py };
         info.touchInfo.pointerInfo.pointerFlags = flags;
         info.touchInfo.touchFlags = TOUCH_FLAG_NONE;
         info.touchInfo.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
@@ -344,12 +553,12 @@ private:
         info.touchInfo.pressure = 512;
     }
 
-    void inject_batch_locked(int targetSlot, POINTER_FLAGS targetFlags) {
-        if (!m_device) return;
+    bool inject_batch_locked(int targetSlot, POINTER_FLAGS targetFlags) {
+        if (!m_device) return false;
         std::vector<POINTER_TYPE_INFO> batch;
         batch.reserve(MAX_SLOTS);
         for (int i = 0; i < MAX_SLOTS; ++i) {
-            if (!m_slots[i].active) continue;
+            if (!m_slots[i].active || m_slots[i].mouseFallback) continue;
             POINTER_FLAGS f = (i == targetSlot)
                 ? targetFlags
                 : (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
@@ -357,33 +566,65 @@ private:
             fill_touch_info(pti, static_cast<UINT32>(i), m_slots[i].px, m_slots[i].py, f);
             batch.push_back(pti);
         }
-        if (!batch.empty()) {
+        if (batch.empty()) return true;
+        return InjectSyntheticPointerInput(m_device, batch.data(), static_cast<UINT32>(batch.size())) != FALSE;
+    }
+
+    void cancel_session_locked(uint64_t sessionId) {
+        std::vector<POINTER_TYPE_INFO> batch;
+        batch.reserve(MAX_SLOTS);
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (!m_slots[i].active || m_slots[i].sessionId != sessionId) continue;
+            if (m_slots[i].mouseFallback) {
+                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[i].normX, m_slots[i].normY, m_slots[i].targetRect);
+                m_slots[i].active = false;
+                continue;
+            }
+            if (m_device) {
+                POINTER_TYPE_INFO pti{};
+                fill_touch_info(pti, static_cast<UINT32>(i), m_slots[i].px, m_slots[i].py,
+                                POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+                batch.push_back(pti);
+            }
+            m_slots[i].active = false;
+        }
+        if (!batch.empty() && m_device) {
             InjectSyntheticPointerInput(m_device, batch.data(), static_cast<UINT32>(batch.size()));
         }
     }
 
     void cancel_all_locked() {
-        if (!m_device) {
-            for (auto& s : m_slots) s.active = false;
-            return;
-        }
         std::vector<POINTER_TYPE_INFO> batch;
         batch.reserve(MAX_SLOTS);
         for (int i = 0; i < MAX_SLOTS; ++i) {
             if (!m_slots[i].active) continue;
-            POINTER_TYPE_INFO pti{};
-            fill_touch_info(pti, static_cast<UINT32>(i), m_slots[i].px, m_slots[i].py,
-                            POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
-            batch.push_back(pti);
+            if (m_slots[i].mouseFallback) {
+                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[i].normX, m_slots[i].normY, m_slots[i].targetRect);
+                m_slots[i].active = false;
+                continue;
+            }
+            if (m_device) {
+                POINTER_TYPE_INFO pti{};
+                fill_touch_info(pti, static_cast<UINT32>(i), m_slots[i].px, m_slots[i].py,
+                                POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+                batch.push_back(pti);
+            }
             m_slots[i].active = false;
         }
-        if (!batch.empty()) {
+        if (!batch.empty() && m_device) {
             InjectSyntheticPointerInput(m_device, batch.data(), static_cast<UINT32>(batch.size()));
         }
     }
 
     std::mutex m_mtx;
     HSYNTHETICPOINTERDEVICE m_device = nullptr;
+    RECT m_virtualRect{};
+    RECT m_deviceDisplayRect{};
+    bool m_hasDeviceRect = false;
+    bool m_coversVirtual = false;
+    uint64_t m_topologyEpoch = 0;
+    bool m_forceMouseOnNegativeCoords = false;
+    bool m_forceMouseOnNonPrimary = false;
     Slot m_slots[MAX_SLOTS]{};
 };
 

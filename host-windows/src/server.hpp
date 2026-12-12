@@ -931,7 +931,42 @@ private:
         std::atomic<bool> clientWindowFocused{ true };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         HeldKeysTracker heldKeys;
-        TouchInjector touchInjector;
+        const uint64_t streamSessionId = m_nextStreamSessionId.fetch_add(1);
+        std::atomic<HMONITOR> liveHmon{ targetHmon };
+
+        auto resolveRealtimeTargetRect = [&](bool allowEnumFallback) -> RECT {
+            if (isWindow) {
+                RECT wr = getLiveRect();
+                if (IsWindow(targetHwnd)) {
+                    if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
+                        GetWindowRect(targetHwnd, &wr);
+                    }
+                    setLiveRect(wr);
+                }
+                return wr;
+            }
+            HMONITOR hm = liveHmon.load();
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (hm && GetMonitorInfoW(hm, &mi)) {
+                setLiveRect(mi.rcMonitor);
+                return mi.rcMonitor;
+            }
+            if (allowEnumFallback && (!targetLogicalId.empty() || !targetDeviceName.empty())) {
+                auto mons = enumerate_monitors();
+                for (const auto& m : mons) {
+                    bool match = !targetLogicalId.empty()
+                        ? (m.id == targetLogicalId)
+                        : (!targetDeviceName.empty() && m.device_name == targetDeviceName);
+                    if (match) {
+                        liveHmon.store(m.hmon);
+                        setLiveRect(m.rect);
+                        return m.rect;
+                    }
+                }
+            }
+            return getLiveRect();
+        };
 
         struct StreamSessionGuard {
             std::mutex& mtx;
@@ -940,6 +975,7 @@ private:
             SOCKET sock;
             HeldKeysTracker& keys;
             TouchInjector& touch;
+            uint64_t touchSessionId;
             std::thread readerThread;
             bool registered = false;
             ~StreamSessionGuard() {
@@ -957,9 +993,9 @@ private:
                     readerThread.join();
                 }
                 keys.release_all();
-                touch.cancel_all();
+                touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s, heldKeys, touchInjector };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1000,29 +1036,22 @@ private:
                     lastStreamInputMs.store(now_steady_ms());
                     clientWindowFocused.store(true);
                     if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
-                        RECT liveRect = getLiveRect();
-                        if (isWindow && IsWindow(targetHwnd)) {
-                            if (pkt.cmd == KDI_CMD_MOUSE_DOWN) {
-                                if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                                if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
-                            }
-                            if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
-                                GetWindowRect(targetHwnd, &liveRect);
-                            }
+                        bool allowEnumFallback = (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL);
+                        RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
+                        if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_MOUSE_DOWN) {
+                            if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                            if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
                         }
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
                     } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
-                        RECT liveRect = getLiveRect();
-                        if (isWindow && IsWindow(targetHwnd)) {
-                            if (pkt.cmd == KDI_CMD_TOUCH_DOWN) {
-                                if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                                if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
-                            }
-                            if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
-                                GetWindowRect(targetHwnd, &liveRect);
-                            }
+                        bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);
+                        RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
+                        if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_TOUCH_DOWN) {
+                            if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                            if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
                         }
-                        touchInjector.handle_packet(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                        m_touchInjector.handle_packet(streamSessionId, pkt.cmd, pkt.button_or_delta,
+                                                      pkt.norm_x, pkt.norm_y, liveRect, m_displayMgr.topology_epoch());
                     } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
                         uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
                         uint16_t vk = raw & 0xFFu;
@@ -1128,6 +1157,7 @@ private:
                             }
                             if (ok) {
                                 targetHmon = newHmon;
+                                liveHmon.store(newHmon);
                                 setLiveRect(foundRect);
                                 targetDeviceName = newDev;
                                 seenEpoch = attemptEpoch;
@@ -1382,6 +1412,8 @@ private:
     MdnsAdvertiser m_mdns;
     UsbBridgeWatcher m_usbBridge;
     WgcThumbnailManager m_thumbMgr;
+    TouchInjector m_touchInjector;
+    std::atomic<uint64_t> m_nextStreamSessionId{ 1 };
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;
