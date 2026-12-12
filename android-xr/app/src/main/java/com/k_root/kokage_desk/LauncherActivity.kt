@@ -26,6 +26,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -65,6 +66,7 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var modeBtn: Button
     private lateinit var virtCountBtn: Button
     private lateinit var spkBtn: Button
+    private lateinit var boostBtn: Button
     private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
 
@@ -95,6 +97,7 @@ class LauncherActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+        AudioBridge.setBoostDb(prefs.getInt("audio_boost_db", 6))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
         StreamWindowRegistry.purgeZombieTasks(this)
@@ -247,6 +250,15 @@ class LauncherActivity : AppCompatActivity() {
         spkBtn = makeButton("PC音声: OFF", "#334155") {
             applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
         }
+        boostBtn = makeButton(formatBoostLabel(AudioBridge.boostDb), "#1E293B") {
+            val next = when (AudioBridge.boostDb) {
+                0 -> 6
+                6 -> 12
+                else -> 0
+            }
+            prefs.edit().putInt("audio_boost_db", next).apply()
+            AudioBridge.setBoostDb(next)
+        }
         mutePcBtn = makeButton("PC本体消音: ON", "#0284C7") {
             applyAudioToggle(AudioBridge.speakerOn, AudioBridge.micOn, !AudioBridge.mutePcOn)
         }
@@ -279,6 +291,8 @@ class LauncherActivity : AppCompatActivity() {
         }
         audioRow.addView(spkBtn)
         audioRow.addView(spacer(6))
+        audioRow.addView(boostBtn)
+        audioRow.addView(spacer(6))
         audioRow.addView(mutePcBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(micBtn)
@@ -286,7 +300,11 @@ class LauncherActivity : AppCompatActivity() {
         audioRow.addView(bitrateBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(codecBtn)
-        root.addView(audioRow)
+        val audioScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(audioRow)
+        }
+        root.addView(audioScroll)
 
         statusText = TextView(this).apply {
             text = "ホストを検索中..."
@@ -723,6 +741,12 @@ class LauncherActivity : AppCompatActivity() {
             spkBtn.setBackgroundColor(Color.parseColor("#334155"))
             spkBtn.setTextColor(Color.WHITE)
         }
+        if (::boostBtn.isInitialized) {
+            val db = AudioBridge.boostDb
+            boostBtn.text = formatBoostLabel(db)
+            boostBtn.setBackgroundColor(Color.parseColor(if (db > 0) "#0284C7" else "#334155"))
+            boostBtn.setTextColor(Color.WHITE)
+        }
         if (AudioBridge.mutePcOn) {
             mutePcBtn.text = "PC本体消音: ON"
             mutePcBtn.setBackgroundColor(Color.parseColor("#0284C7"))
@@ -843,6 +867,8 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun formatBoostLabel(db: Int): String = if (db <= 0) "音量: 標準" else "音量: +${db}dB"
 
     private fun formatBitrateLabel(mbps: Int): String = if (mbps >= 150) {
         "画質: ${mbps} Mbps (USB推奨)"

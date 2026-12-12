@@ -29,6 +29,8 @@ object AudioBridge {
         private set
     @Volatile var mutePcOn: Boolean = true
         private set
+    @Volatile var boostDb: Int = 6
+        private set
 
     private var activeSock: Socket? = null
     private val stopFlag = AtomicBoolean(true)
@@ -48,6 +50,15 @@ object AudioBridge {
 
     fun removeListener(l: () -> Unit) {
         listeners.remove(l)
+    }
+
+    fun setBoostDb(db: Int) {
+        boostDb = when {
+            db >= 12 -> 12
+            db >= 6 -> 6
+            else -> 0
+        }
+        notifyListeners()
     }
 
     private fun notifyListeners() {
@@ -186,7 +197,7 @@ object AudioBridge {
                                 .setAudioAttributes(
                                     AudioAttributes.Builder()
                                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                                         .build()
                                 )
                                 .setAudioFormat(
@@ -198,7 +209,6 @@ object AudioBridge {
                                 )
                                 .setTransferMode(AudioTrack.MODE_STREAM)
                                 .setBufferSizeInBytes(minBuf)
-                                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                                 .build()
                             track.play()
                         }
@@ -257,6 +267,7 @@ object AudioBridge {
                         }
 
                         val hdrBytes = ByteArray(8)
+                        val limiterEnv = floatArrayOf(1.0f)
                         while (!stopFlag.get() && !sock.isClosed) {
                             if (!KokageProtocol.readExact(input, hdrBytes, 8)) break
                             val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -269,6 +280,7 @@ object AudioBridge {
                             }
                             if (plen > 0 && !KokageProtocol.readExact(input, pcmBuf, plen)) break
                             if (type == 1 && track != null && plen > 0) {
+                                applyStereoBoostAndLimit(pcmBuf, plen, boostDb, limiterEnv)
                                 track.write(pcmBuf, 0, plen)
                             }
                         }
@@ -330,5 +342,44 @@ object AudioBridge {
             isDaemon = true
             start()
         }
+    }
+
+    private fun applyStereoBoostAndLimit(buf: ByteArray, byteLen: Int, db: Int, envState: FloatArray) {
+        if (db <= 0) {
+            envState[0] = 1.0f
+            return
+        }
+        val linearGain = if (db >= 12) 4.0f else 2.0f
+        var env = envState[0]
+        val thresh = 27850f
+        val ceiling = 32700f
+        val headroom = ceiling - thresh
+        var i = 0
+        while (i + 3 < byteLen) {
+            val sL = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+            val sR = ((buf[i + 3].toInt() shl 8) or (buf[i + 2].toInt() and 0xFF)).toShort().toInt()
+            val xL = sL * linearGain
+            val xR = sR * linearGain
+            val peak = maxOf(kotlin.math.abs(xL), kotlin.math.abs(xR))
+            val targetAtten = if (peak > thresh) {
+                val over = peak - thresh
+                (thresh + headroom * (over / (over + headroom))) / peak
+            } else {
+                1.0f
+            }
+            if (targetAtten < env) {
+                env = targetAtten
+            } else {
+                env += (targetAtten - env) * 0.00035f
+            }
+            val outL = (xL * env).toInt().coerceIn(-32767, 32767)
+            val outR = (xR * env).toInt().coerceIn(-32767, 32767)
+            buf[i] = (outL and 0xFF).toByte()
+            buf[i + 1] = ((outL shr 8) and 0xFF).toByte()
+            buf[i + 2] = (outR and 0xFF).toByte()
+            buf[i + 3] = ((outR shr 8) and 0xFF).toByte()
+            i += 4
+        }
+        envState[0] = env
     }
 }
