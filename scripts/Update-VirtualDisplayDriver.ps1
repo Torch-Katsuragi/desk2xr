@@ -35,9 +35,27 @@ if ($StageOnly) {
     exit 0
 }
 
+$logPath = Join-Path $extractDir "install.log"
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -InstallOnly"
+    Remove-Item -Path $logPath -Force -ErrorAction SilentlyContinue
+    try {
+        $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -InstallOnly"
+    } catch {
+        Write-Error "UAC_CANCELLED_OR_FAILED: $_"
+        exit 1
+    }
+    if ($proc.ExitCode -ne 0) {
+        Write-Error "ELEVATED_INSTALL_FAILED: ExitCode=$($proc.ExitCode)"
+        exit $proc.ExitCode
+    }
+    if (Test-Path $logPath) {
+        Get-Content -Path $logPath
+    }
+    $startHost = Join-Path $PSScriptRoot "Start-KokageDeskHost.ps1"
+    if (Test-Path $startHost) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startHost
+    }
     exit 0
 }
 
@@ -78,4 +96,10 @@ $drv = Get-CimInstance Win32_PnPSignedDriver |
 ) | Set-Content -Path $logPath -Encoding UTF8
 
 Get-Content -Path $logPath
+if (-not $InstallOnly) {
+    $startHost = Join-Path $PSScriptRoot "Start-KokageDeskHost.ps1"
+    if (Test-Path $startHost) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startHost
+    }
+}
 Start-Sleep -Seconds 2
