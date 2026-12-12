@@ -451,6 +451,16 @@ class DisplayCanvasView(context: Context) : View(context) {
             invalidate()
             return
         }
+        for (m in newMonitors) {
+            val bmp = thumbnails[m.id]
+            if (bmp != null && m.width > 0 && m.height > 0 && bmp.width > 0 && bmp.height > 0) {
+                val mr = m.width.toFloat() / m.height.toFloat()
+                val br = bmp.width.toFloat() / bmp.height.toFloat()
+                if (kotlin.math.abs(mr / br - 1f) > 0.12f) {
+                    thumbnails.remove(m.id)
+                }
+            }
+        }
         monitors = newMonitors
         computeRects()
         invalidate()

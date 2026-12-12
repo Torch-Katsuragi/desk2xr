@@ -1298,6 +1298,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Thread {
             try {
                 val res = Desk2XRProtocol.adaptMonitorAspect(hostIp, hostPort, token, srcId, winRatio, anchorArea)
+                if (res.changed) {
+                    StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                    mainHandler.postDelayed({
+                        if (!stopFlag.get()) {
+                            StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                        }
+                    }, 900L)
+                }
                 if (!res.changed || (res.appliedWidth == codecWidth && res.appliedHeight == codecHeight)) {
                     mainHandler.post { pendingSnapToUserArea = false }
                 }
@@ -1314,8 +1322,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             surfaceView.holder.setFixedSize(w, h)
             updateSurfaceAspectRatio()
             if (w != lastAppliedXrW || h != lastAppliedXrH) {
+                val hadPrevSize = (lastAppliedXrW > 0 && lastAppliedXrH > 0)
                 lastAppliedXrW = w
                 lastAppliedXrH = h
+                if (hadPrevSize) {
+                    StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                }
                 suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
                 if (pendingSnapToUserArea && lastUserDragW > 0 && lastUserDragH > 0) {
                     pendingSnapToUserArea = false

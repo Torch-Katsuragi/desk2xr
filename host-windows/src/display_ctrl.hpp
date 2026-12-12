@@ -504,6 +504,7 @@ public:
             dpiApplied = apply_monitor_dpi_percent(*target, dpiPercent);
         }
 
+        recompact_layout_after_resize_locked();
         bump_topology_epoch();
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
@@ -674,6 +675,7 @@ public:
             return false;
         }
 
+        recompact_layout_after_resize_locked();
         bump_topology_epoch();
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
@@ -732,6 +734,34 @@ public:
         std::printf("[display] Applied custom monitor layout (%zu monitors)\n", solved.size());
         std::fflush(stdout);
         return true;
+    }
+
+    void recompact_layout_after_resize_locked() {
+        auto postMons = enumerate_monitors();
+        if (postMons.size() < 2) return;
+        std::vector<SolvedMonitorRect> req;
+        req.reserve(postMons.size());
+        for (const auto& m : postMons) {
+            req.push_back({ m.id, m.device_name, m.rect.left, m.rect.top, m.width, m.height, m.is_primary, m.is_virtual });
+        }
+        auto solved = solve_connected_monitor_layout(std::move(req));
+        bool moved = false;
+        for (const auto& s : solved) {
+            for (const auto& m : postMons) {
+                if (m.id == s.id && (m.rect.left != s.x || m.rect.top != s.y)) {
+                    moved = true;
+                    break;
+                }
+            }
+            if (moved) break;
+        }
+        if (!moved) return;
+        std::string layoutErr;
+        if (apply_solved_layout_locked(solved, layoutErr)) {
+            for (const auto& s : solved) {
+                m_savedLayoutById[s.id] = { s.x, s.y };
+            }
+        }
     }
 
     FitWindowResult fit_overflowing_windows(const std::string& id) {

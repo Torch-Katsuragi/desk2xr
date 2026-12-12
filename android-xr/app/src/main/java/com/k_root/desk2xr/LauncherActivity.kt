@@ -153,6 +153,11 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityVisible = true
+    }
+
     override fun onResume() {
         super.onResume()
         isActivityVisible = true
@@ -180,6 +185,10 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
         isActivityVisible = false
     }
 
@@ -1263,6 +1272,10 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 if (res == null) return@launch
                 val prevIp = lastConnectedIp
+                val geomChanged = lastMonitors.size != res.monitors.size ||
+                    lastMonitors.zip(res.monitors).any { (a, b) ->
+                        a.id != b.id || a.width != b.width || a.height != b.height || a.x != b.x || a.y != b.y
+                    }
                 currentHost = activeHost
                 HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
                 lastMonitors = res.monitors
@@ -1281,6 +1294,9 @@ class LauncherActivity : AppCompatActivity() {
                 renderSources(activeHost.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
+                if (geomChanged && isActivityVisible) {
+                    refreshThumbnailsNow()
+                }
             } catch (_: Exception) {
             } finally {
                 quietSyncInFlight.set(false)
@@ -1693,11 +1709,42 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshThumbnailsNow() {
+        if (!isActivityVisible) return
+        val ip = lastConnectedIp
+        val mons = lastMonitors
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) return
+        scope.launch {
+            val fetched = withContext(Dispatchers.IO) {
+                val map = HashMap<String, Bitmap>()
+                for (m in mons) {
+                    val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
+                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
+                    ) ?: continue
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) {
+                        map[m.id] = bmp
+                    }
+                }
+                map
+            }
+            if (fetched.isNotEmpty() && isActivityVisible) {
+                displayCanvas.updateThumbnails(fetched)
+            }
+        }
+    }
+
     private fun startThumbnailLoop() {
         scope.launch {
+            var tick = 0
             while (isActive) {
                 delay(3000)
                 if (!isActivityVisible) continue
+                tick++
+                if (tick % 2 == 0 && !isBusyTopology && currentHost != null) {
+                    syncSourcesQuietly()
+                }
                 val ip = lastConnectedIp
                 val mons = lastMonitors
                 val token = currentToken()
