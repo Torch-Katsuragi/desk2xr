@@ -41,13 +41,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.hypot
-import kotlin.math.roundToInt
 
 class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: SurfaceView
-    private lateinit var casLoupeGlView: CasLoupeGlView
     private lateinit var imeCatcher: EditText
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -83,8 +81,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastAppliedXrH = 0
 
     private var touchInputEnabled = true
-    // 0 = Touch, 1 = Mouse, 2 = Relative Trackpad
-    private var inputMode = 0
+    private var preferTouchMode = true
+    private var aspectRatioLocked = true
     private var currentGestureIsTouch = true
     private val touchSlotOwner = IntArray(10) { -1 }
     private var rightClickArmed = false
@@ -92,9 +90,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var twoFingerRightArmed = false
     private var isResettingIme = false
     private var softKbRequested = false
-
-    private var casEnabled = false
-    private var loupeModeEnabled = false
 
     private data class HoverSample(val timeMs: Long, val nx: Float, val ny: Float)
     private val hoverHistory = ArrayDeque<HoverSample>(16)
@@ -104,22 +99,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var pinchStartRawX = 0f
     private var pinchStartRawY = 0f
     private var pinchDeadzoneBroken = false
-
-    private var tpDownTimeMs = 0L
-    private var tpDownX = 0f
-    private var tpDownY = 0f
-    private var tpLastX = 0f
-    private var tpLastY = 0f
-    private var tpLastMoveMs = 0L
-    private var tpTravelPx = 0f
-    private var tpMaxPointers = 0
-    private var tpLastTapUpMs = 0L
-    private var tpDragActive = false
-    private var tpNeedWarpOnFirstMove = true
-    private var tpTwoFingerLastX = 0f
-    private var tpTwoFingerLastY = 0f
-
-    private val latchedModifiers = LinkedHashMap<Int, Boolean>()
 
     @Volatile
     var onStateChanged: (() -> Unit)? = null
@@ -168,9 +147,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
         touchInputEnabled = MonitorControlPrefs.isTouchEnabled(this, srcType, srcId)
-        inputMode = MonitorControlPrefs.getInputMode(this, srcType, srcId)
-        casEnabled = MonitorControlPrefs.isCasEnabled(this, srcType, srcId)
-        loupeModeEnabled = MonitorControlPrefs.isLoupeEnabled(this, srcType, srcId)
+        preferTouchMode = MonitorControlPrefs.isPreferTouchMode(this, srcType, srcId)
+        aspectRatioLocked = MonitorControlPrefs.isAspectLocked(this, srcType, srcId)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
@@ -181,6 +159,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.register(streamUriStr, this)
         buildUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
+        applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked)
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
 
@@ -198,30 +177,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
-    override fun onStart() {
-        super.onStart()
-        if (::casLoupeGlView.isInitialized && useGlPipeline()) {
-            casLoupeGlView.onResume()
-        }
-    }
-
-    override fun onStop() {
-        if (::casLoupeGlView.isInitialized && useGlPipeline()) {
-            casLoupeGlView.onPause()
-        }
-        super.onStop()
-    }
-
-    override fun onPause() {
-        super.onPause()
-        releaseAllLatchedModifiers()
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
         onStateChanged = null
-        releaseAllLatchedModifiers()
         StreamWindowRegistry.unregister(streamUriStr, this)
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
@@ -251,14 +210,27 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    fun getInputModeValue(): Int = inputMode
+    fun isPreferTouchModeNow(): Boolean = preferTouchMode
 
-    fun setInputModeFromControl(mode: Int) {
+    fun setPreferTouchModeFromControl(preferTouch: Boolean) {
         mainHandler.post {
-            inputMode = mode.coerceIn(0, 2)
-            MonitorControlPrefs.setInputMode(this, srcType, srcId, inputMode)
+            preferTouchMode = preferTouch
+            MonitorControlPrefs.setPreferTouchMode(this, srcType, srcId, preferTouch)
             clearTouchSlots()
             enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            notifyStateChanged()
+        }
+    }
+
+    fun isAspectLockedNow(): Boolean = aspectRatioLocked
+
+    fun setAspectLockedFromControl(locked: Boolean) {
+        mainHandler.post {
+            aspectRatioLocked = locked
+            MonitorControlPrefs.setAspectLocked(this, srcType, srcId, locked)
+            val w = if (codecWidth > 0) codecWidth else initSrcW
+            val h = if (codecHeight > 0) codecHeight else initSrcH
+            applyXrPreferredAspectRatio(w, h, locked)
             notifyStateChanged()
         }
     }
@@ -268,28 +240,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setRightClickArmedFromControl(armed: Boolean) {
         mainHandler.post {
             rightClickArmed = armed
-            notifyStateChanged()
-        }
-    }
-
-    fun isCasEnabledNow(): Boolean = casEnabled
-
-    fun setCasEnabledFromControl(enabled: Boolean) {
-        mainHandler.post {
-            casEnabled = enabled
-            MonitorControlPrefs.setCasEnabled(this, srcType, srcId, enabled)
-            switchOutputPipeline()
-            notifyStateChanged()
-        }
-    }
-
-    fun isLoupeEnabledNow(): Boolean = loupeModeEnabled
-
-    fun setLoupeEnabledFromControl(enabled: Boolean) {
-        mainHandler.post {
-            loupeModeEnabled = enabled
-            MonitorControlPrefs.setLoupeEnabled(this, srcType, srcId, enabled)
-            switchOutputPipeline()
             notifyStateChanged()
         }
     }
@@ -319,88 +269,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    fun isModifierLatched(vk: Int): Boolean = latchedModifiers.containsKey(vk)
-
-    fun toggleStickyModifierFromControl(vk: Int, ext: Boolean) {
-        mainHandler.post {
-            if (latchedModifiers.containsKey(vk)) {
-                latchedModifiers.remove(vk)
-                sendVkEvent(vk, false, ext)
-            } else {
-                latchedModifiers[vk] = ext
-                sendVkEvent(vk, true, ext)
-            }
-            notifyStateChanged()
-        }
-    }
-
-    fun tapKeyFromControl(vk: Int, ext: Boolean = false) {
-        mainHandler.post {
-            sendVkEvent(vk, true, ext)
-            sendVkEvent(vk, false, ext)
-            releaseAllLatchedModifiers()
-        }
-    }
-
-    fun tapComboFromControl(modVk: Int, keyVk: Int, modExt: Boolean = false, keyExt: Boolean = false) {
-        mainHandler.post {
-            sendVkEvent(modVk, true, modExt)
-            sendVkEvent(keyVk, true, keyExt)
-            sendVkEvent(keyVk, false, keyExt)
-            sendVkEvent(modVk, false, modExt)
-            releaseAllLatchedModifiers()
-        }
-    }
-
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            tpNeedWarpOnFirstMove = true
-        }
         enqueueKdi(KokageProtocol.CMD_WINDOW_FOCUS, if (hasFocus) 1 else 0, 0f, 0f)
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
-
-    private fun useGlPipeline(): Boolean = casEnabled || loupeModeEnabled
-
-    private fun activeVideoView(): View = if (useGlPipeline() && ::casLoupeGlView.isInitialized) casLoupeGlView else surfaceView
-
-    private fun activeOutputSurface(): Surface? {
-        if (useGlPipeline() && ::casLoupeGlView.isInitialized) {
-            return casLoupeGlView.getCurrentSurface() ?: currentSurface
-        }
-        return currentSurface
-    }
-
-    private fun switchOutputPipeline() {
-        val glActive = useGlPipeline()
-        if (::casLoupeGlView.isInitialized) {
-            casLoupeGlView.casEnabled = casEnabled
-            if (!loupeModeEnabled) {
-                casLoupeGlView.loupeVisible = false
-            }
-            casLoupeGlView.visibility = if (glActive) View.VISIBLE else View.GONE
-            if (glActive) {
-                casLoupeGlView.onResume()
-            } else {
-                casLoupeGlView.onPause()
-            }
-        }
-        val targetSurf = activeOutputSurface()
-        val mc = synchronized(codecLock) { codec }
-        if (mc != null && targetSurf != null) {
-            try {
-                mc.setOutputSurface(targetSurf)
-            } catch (_: Throwable) {
-                releaseCodec()
-                enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
-            }
-        }
-        updateSurfaceAspectRatio()
-    }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
@@ -420,43 +296,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         attachVideoInputListeners(surfaceView)
         rootFrame.addView(surfaceView)
-
-        casLoupeGlView = CasLoupeGlView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
-            )
-            isFocusable = true
-            isFocusableInTouchMode = true
-            casEnabled = this@StreamWindowActivity.casEnabled
-            visibility = if (useGlPipeline()) View.VISIBLE else View.GONE
-            onOutputSurfaceReady = { surf ->
-                if (useGlPipeline()) {
-                    val mc = synchronized(codecLock) { codec }
-                    if (mc != null) {
-                        try {
-                            mc.setOutputSurface(surf)
-                        } catch (_: Throwable) {
-                            releaseCodec()
-                            enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
-                        }
-                    }
-                }
-            }
-            onOutputSurfaceDestroyed = { destroyedSurf ->
-                val mc = synchronized(codecLock) { codec }
-                if (mc != null && currentSurface != null && currentSurface !== destroyedSurf) {
-                    try {
-                        mc.setOutputSurface(currentSurface!!)
-                    } catch (_: Throwable) {
-                        releaseCodec()
-                    }
-                }
-            }
-        }
-        attachVideoInputListeners(casLoupeGlView)
-        rootFrame.addView(casLoupeGlView)
 
         imeCatcher = EditText(this).apply {
             layoutParams = FrameLayout.LayoutParams(1, 1)
@@ -532,16 +371,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             lp.gravity = Gravity.CENTER
             surfaceView.layoutParams = lp
         }
-        if (::casLoupeGlView.isInitialized) {
-            val glp = casLoupeGlView.layoutParams as FrameLayout.LayoutParams
-            if (glp.width != targetW || glp.height != targetH) {
-                glp.width = targetW
-                glp.height = targetH
-                glp.gravity = Gravity.CENTER
-                casLoupeGlView.layoutParams = glp
-            }
-            casLoupeGlView.setVideoDimensions(codecWidth, codecHeight)
-        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -590,16 +419,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
-    private fun releaseAllLatchedModifiers() {
-        if (latchedModifiers.isEmpty()) return
-        val copy = latchedModifiers.entries.toList()
-        latchedModifiers.clear()
-        for ((vk, ext) in copy) {
-            sendVkEvent(vk, false, ext)
-        }
-        notifyStateChanged()
-    }
-
     @SuppressLint("ClickableViewAccessibility")
     private fun attachVideoInputListeners(targetView: View) {
         targetView.setOnTouchListener { v, ev ->
@@ -610,12 +429,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val action = ev.actionMasked
             val hwMouse = isHardwareMouseEvent(ev)
 
-            if (inputMode == 2 && !hwMouse) {
-                return@setOnTouchListener handleRelativeTrackpadTouch(ev, action)
-            }
-
             if (action == MotionEvent.ACTION_DOWN) {
-                currentGestureIsTouch = (inputMode == 0) && !rightClickArmed && !hwMouse
+                currentGestureIsTouch = preferTouchMode && !rightClickArmed && !hwMouse
                 val rawNx = (ev.getX(0) / w).coerceIn(0f, 1f)
                 val rawNy = (ev.getY(0) / h).coerceIn(0f, 1f)
                 val (stabNx, stabNy) = if (!hwMouse) findStablePrePinchCoord(ev.eventTime, rawNx, rawNy) else (rawNx to rawNy)
@@ -625,10 +440,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 pinchStartRawX = ev.getX(0)
                 pinchStartRawY = ev.getY(0)
                 pinchDeadzoneBroken = hwMouse
-
-                if (loupeModeEnabled && !hwMouse && ::casLoupeGlView.isInitialized) {
-                    casLoupeGlView.updateFocus(stabNx, stabNy, true)
-                }
 
                 if (currentGestureIsTouch) {
                     clearTouchSlots()
@@ -665,13 +476,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                     pinchDeadzoneBroken = true
                 }
-                if (loupeModeEnabled) {
-                    val startNx = (pinchStartRawX / w).coerceIn(0f, 1f)
-                    val startNy = (pinchStartRawY / h).coerceIn(0f, 1f)
-                    val nx = (pinchAnchorNx + (rawNx - startNx) * 0.45f).coerceIn(0f, 1f)
-                    val ny = (pinchAnchorNy + (rawNy - startNy) * 0.45f).coerceIn(0f, 1f)
-                    return nx to ny
-                }
                 return rawNx to rawNy
             }
 
@@ -695,9 +499,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     stabilizeSinglePointer(ev.getX(i), ev.getY(i))
                                 } else {
                                     (ev.getX(i) / w).coerceIn(0f, 1f) to (ev.getY(i) / h).coerceIn(0f, 1f)
-                                }
-                                if (i == 0 && loupeModeEnabled && !hwMouse && ::casLoupeGlView.isInitialized) {
-                                    casLoupeGlView.updateFocus(nx, ny, true)
                                 }
                                 moves.add(Triple(slot, nx, ny))
                             }
@@ -725,23 +526,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
                         }
                         clearTouchSlots()
-                        if (::casLoupeGlView.isInitialized) casLoupeGlView.loupeVisible = false
-                        releaseAllLatchedModifiers()
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         clearTouchSlots()
                         enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
-                        if (::casLoupeGlView.isInitialized) casLoupeGlView.loupeVisible = false
-                        releaseAllLatchedModifiers()
                     }
                 }
                 return@setOnTouchListener true
             }
 
             val (nx, ny) = stabilizeSinglePointer(ev.getX(0), ev.getY(0))
-            if (loupeModeEnabled && !hwMouse && ::casLoupeGlView.isInitialized) {
-                casLoupeGlView.updateFocus(nx, ny, action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL)
-            }
             when (action) {
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
@@ -757,7 +551,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 2, nx, ny)
                     }
                     activeTouchBtn = 1
-                    releaseAllLatchedModifiers()
                 }
             }
             true
@@ -775,18 +568,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     if (!isMouseTool) {
                         recordHoverSample(ev.eventTime, nx, ny)
                     }
-                    if (loupeModeEnabled && ::casLoupeGlView.isInitialized) {
-                        casLoupeGlView.updateFocus(nx, ny, true)
-                    }
-                    if (inputMode == 1 || isMouseTool) {
+                    if (!preferTouchMode || isMouseTool) {
                         enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
                         return@setOnGenericMotionListener true
-                    }
-                    false
-                }
-                MotionEvent.ACTION_HOVER_EXIT -> {
-                    if (loupeModeEnabled && ::casLoupeGlView.isInitialized) {
-                        casLoupeGlView.loupeVisible = false
                     }
                     false
                 }
@@ -806,95 +590,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 else -> false
             }
         }
-    }
-
-    private fun handleRelativeTrackpadTouch(ev: MotionEvent, action: Int): Boolean {
-        when (action) {
-            MotionEvent.ACTION_DOWN -> {
-                tpDownTimeMs = ev.eventTime
-                tpDownX = ev.getX(0)
-                tpDownY = ev.getY(0)
-                tpLastX = tpDownX
-                tpLastY = tpDownY
-                tpLastMoveMs = ev.eventTime
-                tpTravelPx = 0f
-                tpMaxPointers = 1
-                tpDragActive = (ev.eventTime - tpLastTapUpMs) <= 280L
-                if (tpDragActive) {
-                    enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, 1, 0f, 0f)
-                }
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                tpMaxPointers = maxOf(tpMaxPointers, ev.pointerCount)
-                if (ev.pointerCount >= 2) {
-                    tpTwoFingerLastX = (ev.getX(0) + ev.getX(1)) * 0.5f
-                    tpTwoFingerLastY = (ev.getY(0) + ev.getY(1)) * 0.5f
-                }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (ev.pointerCount >= 2) {
-                    val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
-                    val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
-                    val dx = cx - tpTwoFingerLastX
-                    val dy = cy - tpTwoFingerLastY
-                    tpTwoFingerLastX = cx
-                    tpTwoFingerLastY = cy
-                    tpTravelPx += hypot(dx, dy)
-                    val vScroll = (-dy * 2.2f).roundToInt().coerceIn(-1200, 1200)
-                    val hScroll = (dx * 2.2f).roundToInt().coerceIn(-1200, 1200)
-                    if (vScroll != 0 || hScroll != 0) {
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_WHEEL, 0, hScroll.toFloat(), vScroll.toFloat())
-                    }
-                } else {
-                    val curX = ev.getX(0)
-                    val curY = ev.getY(0)
-                    val dx = curX - tpLastX
-                    val dy = curY - tpLastY
-                    val dtMs = (ev.eventTime - tpLastMoveMs).coerceAtLeast(1L)
-                    tpLastX = curX
-                    tpLastY = curY
-                    tpLastMoveMs = ev.eventTime
-                    val dist = hypot(dx, dy)
-                    tpTravelPx += dist
-                    if (dist > 0.25f) {
-                        val dpScale = resources.displayMetrics.density.coerceAtLeast(1f)
-                        val speedDpPerMs = (dist / dpScale) / dtMs.toFloat()
-                        val gain = (0.9f + speedDpPerMs * 1.1f).coerceIn(0.9f, 2.4f)
-                        val warpFlag: Short = if (tpNeedWarpOnFirstMove) 1 else 0
-                        tpNeedWarpOnFirstMove = false
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_MOVE, warpFlag, dx * gain, dy * gain)
-                    }
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val dur = ev.eventTime - tpDownTimeMs
-                val tapLimitPx = dp(10).toFloat()
-                if (tpDragActive) {
-                    enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, -1, 0f, 0f)
-                    tpDragActive = false
-                    releaseAllLatchedModifiers()
-                } else if (action == MotionEvent.ACTION_UP && tpTravelPx < tapLimitPx) {
-                    if (tpMaxPointers >= 2 && dur < 260L) {
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, 2, 0f, 0f)
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, -2, 0f, 0f)
-                        releaseAllLatchedModifiers()
-                    } else if (tpMaxPointers == 1 && dur < 230L) {
-                        val btn: Short = if (rightClickArmed) {
-                            rightClickArmed = false
-                            notifyStateChanged()
-                            2
-                        } else 1
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, btn, 0f, 0f)
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, (-btn).toShort(), 0f, 0f)
-                        if (btn == 1.toShort()) {
-                            tpLastTapUpMs = ev.eventTime
-                        }
-                        releaseAllLatchedModifiers()
-                    }
-                }
-            }
-        }
-        return true
     }
 
     private fun isHardwareMouseEvent(ev: MotionEvent): Boolean {
@@ -960,7 +655,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
             if (isPhysicalKeyboard && !softKbRequested && ::imeCatcher.isInitialized && imeCatcher.hasFocus()) {
                 imeCatcher.clearFocus()
-                activeVideoView().requestFocus()
+                surfaceView.requestFocus()
             }
             val isDown = event.action == KeyEvent.ACTION_DOWN
             val isUp = event.action == KeyEvent.ACTION_UP
@@ -968,9 +663,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val mapped = mapAndroidKeyToVk(event.keyCode)
                 if (mapped != null) {
                     sendVkEvent(mapped.first, isDown, mapped.second)
-                    if (isUp && !isModifierVk(mapped.first)) {
-                        releaseAllLatchedModifiers()
-                    }
                     return true
                 }
                 if (isDown && event.unicodeChar > 0) {
@@ -983,16 +675,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, c.code.toShort(), 0f, 0f)
                         }
                     }
-                    releaseAllLatchedModifiers()
                     return true
                 }
             }
         }
         return super.dispatchKeyEvent(event)
     }
-
-    private fun isModifierVk(vk: Int): Boolean =
-        vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 || vk == 0xA4 || vk == 0xA5 || vk == 0x5B || vk == 0x5C
 
     private fun mapAndroidKeyToVk(keyCode: Int): Pair<Int, Boolean>? {
         if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
@@ -1361,6 +1049,38 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun applyXrPreferredAspectRatio(rawW: Int, rawH: Int, locked: Boolean) {
+        val ratio = if (locked && rawW > 0 && rawH > 0) {
+            (rawW.toFloat() / rawH.toFloat()).coerceIn(0.1f, 10f)
+        } else {
+            0f
+        }
+        try {
+            val extClass = try {
+                Class.forName("android.extensions.xr.XrExtensions")
+            } catch (_: Throwable) {
+                Class.forName("com.android.extensions.xr.XrExtensions")
+            }
+            val ext = extClass.getDeclaredConstructor().newInstance()
+            val setMethod = extClass.methods.firstOrNull {
+                it.name == "setPreferredAspectRatio" && it.parameterTypes.size == 4
+            } ?: return
+            val consumerIface = setMethod.parameterTypes[3]
+            val consumerProxy = java.lang.reflect.Proxy.newProxyInstance(
+                consumerIface.classLoader,
+                arrayOf(consumerIface)
+            ) { _, method, args ->
+                if (method.name == "accept") {
+                    android.util.Log.i("KokageDesk", "XrExtensions.setPreferredAspectRatio($ratio) -> ${args?.firstOrNull()}")
+                }
+                null
+            }
+            setMethod.invoke(ext, this, ratio, mainExecutor, consumerProxy)
+        } catch (t: Throwable) {
+            android.util.Log.w("KokageDesk", "XrExtensions.setPreferredAspectRatio unavailable: ${t.message}")
+        }
+    }
+
     private fun selectLowLatencyDecoder(mime: String): Pair<MediaCodec, String> {
         val list = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
         var bestInfo: MediaCodecInfo? = null
@@ -1407,7 +1127,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun configureHevcCodec(w: Int, h: Int, csd0: ByteArray, is10Bit: Boolean) {
-        val surf = activeOutputSurface() ?: return
+        val surf = currentSurface ?: return
         releaseCodec()
         try {
             val (mc, decName) = selectLowLatencyDecoder("video/hevc")
@@ -1445,7 +1165,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun configureAvcCodec(w: Int, h: Int, sps: ByteArray, pps: ByteArray) {
-        val surf = activeOutputSurface() ?: return
+        val surf = currentSurface ?: return
         releaseCodec()
         try {
             val (mc, decName) = selectLowLatencyDecoder("video/avc")
@@ -1486,6 +1206,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 lastAppliedXrW = w
                 lastAppliedXrH = h
                 requestXrSpatialPixelSize(w, h)
+                applyXrPreferredAspectRatio(w, h, aspectRatioLocked)
             }
         }
     }

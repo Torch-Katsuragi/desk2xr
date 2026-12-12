@@ -16,7 +16,6 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.speech.RecognizerIntent
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
@@ -31,7 +30,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.CoroutineScope
@@ -66,11 +64,9 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var virtCountBtn: Button
-    private lateinit var resPresetBtn: Button
     private lateinit var spkBtn: Button
     private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
-    private lateinit var clearTextBtn: Button
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -88,27 +84,6 @@ class LauncherActivity : AppCompatActivity() {
     private var pendingVirtCountJob: Job? = null
     private var openGearMonitorId: String? = null
     private var observedStreamAct: StreamWindowActivity? = null
-
-    private val voiceLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-        val spoken = matches?.firstOrNull()?.trim()
-        val ip = currentHost?.ip ?: lastConnectedIp
-        val token = currentToken()
-        if (!spoken.isNullOrEmpty() && ip.isNotEmpty() && !token.isNullOrEmpty()) {
-            scope.launch(Dispatchers.IO) {
-                val ok = try {
-                    KokageProtocol.pushHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token, spoken, paste = true, preserve = true)
-                } catch (_: Exception) { false }
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(
-                        this@LauncherActivity,
-                        if (ok) "音声をPCへ送信しました (${spoken.length}文字)" else "音声のPC送信に失敗しました",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        }
-    }
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -249,9 +224,6 @@ class LauncherActivity : AppCompatActivity() {
         val btnVirtPlus = makeButton("+", "#1E293B") {
             scheduleVirtualCountDelta(+1)
         }
-        resPresetBtn = makeButton("解像度プリセット", "#1E293B") {
-            promptVirtualResolutionPicker()
-        }
         btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {
             toggleAllMonitors()
         }
@@ -262,8 +234,6 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(virtCountBtn)
         vddRow.addView(spacer(4))
         vddRow.addView(btnVirtPlus)
-        vddRow.addView(spacer(8))
-        vddRow.addView(resPresetBtn)
         vddRow.addView(spacer(10))
         vddRow.addView(btnAllMons)
         root.addView(vddRow)
@@ -286,9 +256,6 @@ class LauncherActivity : AppCompatActivity() {
             } else {
                 applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
             }
-        }
-        clearTextBtn = makeButton("文字くっきり: ON", "#0D9488") {
-            toggleClearTextMode()
         }
         bitrateBtn = makeButton(formatBitrateLabel(selectedBitrateMbps), "#1E293B") {
             selectedBitrateMbps = when (selectedBitrateMbps) {
@@ -315,9 +282,7 @@ class LauncherActivity : AppCompatActivity() {
         audioRow.addView(mutePcBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(micBtn)
-        audioRow.addView(spacer(6))
-        audioRow.addView(clearTextBtn)
-        audioRow.addView(spacer(8))
+        audioRow.addView(spacer(10))
         audioRow.addView(bitrateBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(codecBtn)
@@ -891,29 +856,6 @@ class LauncherActivity : AppCompatActivity() {
         else -> "コーデック: H264"
     }
 
-    private fun toggleClearTextMode() {
-        val ip = currentHost?.ip ?: lastConnectedIp
-        val token = currentToken()
-        if (ip.isEmpty() || token.isNullOrEmpty()) return
-        val next = !(lastDisplayState?.clearTextMode ?: true)
-        scope.launch {
-            try {
-                val st = withContext(Dispatchers.IO) {
-                    KokageProtocol.setClearTextMode(ip, KokageProtocol.DEFAULT_TCP_PORT, token, next)
-                }
-                lastDisplayState = st
-                updateDisplayControlUi(st)
-                Toast.makeText(
-                    this@LauncherActivity,
-                    if (st.clearTextMode) "文字くっきり補正 (ClearType自動OFF) を有効にしました" else "文字くっきり補正を無効にしました",
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                statusText.text = "文字補正切替エラー: ${e.message}"
-            }
-        }
-    }
-
     private fun updateDisplayControlUi(st: DisplayState) {
         if (st.arOnlyMode) {
             modeBtn.text = "表示モード: AR専用 (物理消灯中)"
@@ -926,15 +868,6 @@ class LauncherActivity : AppCompatActivity() {
         }
         virtCountBtn.text = "${st.virtualCount}枚"
         modeBtn.isEnabled = st.vddAvailable
-        if (::clearTextBtn.isInitialized) {
-            if (st.clearTextMode) {
-                clearTextBtn.text = "文字くっきり: ON"
-                clearTextBtn.setBackgroundColor(Color.parseColor("#0D9488"))
-            } else {
-                clearTextBtn.text = "文字くっきり: OFF"
-                clearTextBtn.setBackgroundColor(Color.parseColor("#334155"))
-            }
-        }
     }
 
     private fun toggleDisplayMode() {
@@ -1052,35 +985,6 @@ class LauncherActivity : AppCompatActivity() {
                 isBusyTopology = false
             }
         }
-    }
-
-    private fun promptVirtualResolutionPicker() {
-        val ip = currentHost?.ip ?: lastConnectedIp
-        if (ip.isEmpty()) return
-        val virtMons = lastMonitors.filter { it.isVirtual }
-        if (virtMons.isEmpty()) {
-            Toast.makeText(this, "先に仮想画面を1枚以上に増やしてください", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (virtMons.size == 1) {
-            promptVirtualResolution(ip, virtMons[0])
-            return
-        }
-        val items = ArrayList<String>()
-        items.add("全仮想画面 (${virtMons.size}枚) に一括適用")
-        for (m in virtMons) {
-            items.add("${m.id} (${m.width}x${m.height}@${m.refreshHz}Hz)")
-        }
-        AlertDialog.Builder(this)
-            .setTitle("解像度プリセットを適用する仮想画面")
-            .setItems(items.toTypedArray()) { _, idx ->
-                if (idx == 0) {
-                    promptVirtualResolutionForTargets(ip, "全仮想画面 (${virtMons.size}枚)", virtMons)
-                } else {
-                    promptVirtualResolution(ip, virtMons[idx - 1])
-                }
-            }
-            .show()
     }
 
     private fun promptVirtualResolution(ip: String, monitor: MonitorItem) {
@@ -1285,9 +1189,8 @@ class LauncherActivity : AppCompatActivity() {
         gearListContainer.removeAllViews()
 
         val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "monitor", monitor.id)
-        val inputMode = liveAct?.getInputModeValue() ?: MonitorControlPrefs.getInputMode(this, "monitor", monitor.id)
-        val casOn = liveAct?.isCasEnabledNow() ?: MonitorControlPrefs.isCasEnabled(this, "monitor", monitor.id)
-        val loupeOn = liveAct?.isLoupeEnabledNow() ?: MonitorControlPrefs.isLoupeEnabled(this, "monitor", monitor.id)
+        val preferTouch = liveAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(this, "monitor", monitor.id)
+        val aspectLocked = liveAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(this, "monitor", monitor.id)
         val rightArmed = liveAct?.isRightClickArmedNow() ?: false
 
         addGearFullRow(
@@ -1305,15 +1208,22 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        val (inLabel, inColor) = when (inputMode) {
-            0 -> "入力モード: タッチ" to "#0D9488"
-            1 -> "入力モード: マウス" to "#475569"
-            else -> "入力モード: パッド (相対)" to "#6366F1"
+        addGearFullRow(
+            if (aspectLocked) "アスペクト比固定: ON" else "アスペクト比固定: OFF",
+            if (aspectLocked) "#0D9488" else "#334155"
+        ) {
+            val next = !aspectLocked
+            MonitorControlPrefs.setAspectLocked(this, "monitor", monitor.id, next)
+            liveAct?.setAspectLockedFromControl(next) ?: rebuildGearMenuRows(monitor)
         }
-        addGearFullRow(inLabel, inColor) {
-            val next = (inputMode + 1) % 3
-            MonitorControlPrefs.setInputMode(this, "monitor", monitor.id, next)
-            liveAct?.setInputModeFromControl(next) ?: rebuildGearMenuRows(monitor)
+
+        addGearFullRow(
+            if (preferTouch) "入力モード: タッチ" else "入力モード: マウス",
+            if (preferTouch) "#0D9488" else "#475569"
+        ) {
+            val next = !preferTouch
+            MonitorControlPrefs.setPreferTouchMode(this, "monitor", monitor.id, next)
+            liveAct?.setPreferTouchModeFromControl(next) ?: rebuildGearMenuRows(monitor)
         }
 
         addGearFullRow(
@@ -1349,27 +1259,6 @@ class LauncherActivity : AppCompatActivity() {
 
         addGearMultiRow(
             listOf(
-                Triple(
-                    if (loupeOn) "拡大ルーペ: ON" else "拡大ルーペ: OFF",
-                    if (loupeOn) "#0D9488" else "#334155"
-                ) {
-                    val next = !loupeOn
-                    MonitorControlPrefs.setLoupeEnabled(this, "monitor", monitor.id, next)
-                    liveAct?.setLoupeEnabledFromControl(next) ?: rebuildGearMenuRows(monitor)
-                },
-                Triple(
-                    if (casOn) "鮮明化(CAS): ON" else "鮮明化(CAS): OFF",
-                    if (casOn) "#0D9488" else "#334155"
-                ) {
-                    val next = !casOn
-                    MonitorControlPrefs.setCasEnabled(this, "monitor", monitor.id, next)
-                    liveAct?.setCasEnabledFromControl(next) ?: rebuildGearMenuRows(monitor)
-                }
-            )
-        )
-
-        addGearMultiRow(
-            listOf(
                 Triple("ソフトKB", "#334155") {
                     if (liveAct == null) {
                         Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
@@ -1377,18 +1266,10 @@ class LauncherActivity : AppCompatActivity() {
                         liveAct.openSoftKeyboardFromControl()
                     }
                 },
-                Triple("音声入力", "#334155") {
-                    launchVoiceInput()
-                }
-            )
-        )
-
-        addGearMultiRow(
-            listOf(
                 Triple("クリップボード", "#334155") {
                     showClipboardDialog()
                 },
-                Triple("映像再同期", "#334155") {
+                Triple("再同期", "#334155") {
                     if (liveAct == null) {
                         Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
                     } else {
@@ -1397,94 +1278,6 @@ class LauncherActivity : AppCompatActivity() {
                 }
             )
         )
-
-        val secLabel = TextView(this).apply {
-            text = "修飾キー・特殊キー"
-            textSize = 10.5f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(2), dp(4), 0, dp(3))
-        }
-        gearListContainer.addView(secLabel)
-
-        fun requireLive(block: (StreamWindowActivity) -> Unit) {
-            if (liveAct == null) {
-                Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
-            } else {
-                block(liveAct)
-            }
-        }
-
-        val ctrlHeld = liveAct?.isModifierLatched(0xA2) == true
-        val shiftHeld = liveAct?.isModifierLatched(0xA0) == true
-        val altHeld = liveAct?.isModifierLatched(0xA4) == true
-        val winHeld = liveAct?.isModifierLatched(0x5B) == true
-
-        addGearMultiRow(
-            listOf(
-                Triple("Ctrl", if (ctrlHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0xA2, false) } },
-                Triple("Shift", if (shiftHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0xA0, false) } },
-                Triple("Alt", if (altHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0xA4, false) } },
-                Triple("Win", if (winHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0x5B, true) } }
-            )
-        )
-
-        addGearMultiRow(
-            listOf(
-                Triple("Esc", "#1E293B") { requireLive { it.tapKeyFromControl(0x1B) } },
-                Triple("Tab", "#1E293B") { requireLive { it.tapKeyFromControl(0x09) } },
-                Triple("半/全", "#1E293B") { requireLive { it.tapKeyFromControl(0x19) } },
-                Triple("Del", "#1E293B") { requireLive { it.tapKeyFromControl(0x2E, true) } }
-            )
-        )
-
-        addGearMultiRow(
-            listOf(
-                Triple("Ctrl+C", "#0F766E") { requireLive { it.tapComboFromControl(0xA2, 'C'.code) } },
-                Triple("Ctrl+V", "#0F766E") { requireLive { it.tapComboFromControl(0xA2, 'V'.code) } },
-                Triple("Ctrl+Z", "#0F766E") { requireLive { it.tapComboFromControl(0xA2, 'Z'.code) } },
-                Triple("Alt+Tab", "#0F766E") { requireLive { it.tapComboFromControl(0xA4, 0x09) } }
-            )
-        )
-
-        addGearMultiRow(
-            listOf(
-                Triple("←", "#1E293B") { requireLive { it.tapKeyFromControl(0x25, true) } },
-                Triple("↑", "#1E293B") { requireLive { it.tapKeyFromControl(0x26, true) } },
-                Triple("↓", "#1E293B") { requireLive { it.tapKeyFromControl(0x28, true) } },
-                Triple("→", "#1E293B") { requireLive { it.tapKeyFromControl(0x27, true) } }
-            )
-        )
-
-        addGearFullRow("F1〜F12 キー送信 ▾", "#1E293B") {
-            requireLive { act ->
-                val fLabels = (1..12).map { "F$it" }.toTypedArray()
-                AlertDialog.Builder(this)
-                    .setTitle("ファンクションキー送信")
-                    .setItems(fLabels) { _, idx ->
-                        act.tapKeyFromControl(0x70 + idx)
-                    }
-                    .show()
-            }
-        }
-    }
-
-    private fun launchVoiceInput() {
-        val ip = currentHost?.ip ?: lastConnectedIp
-        val token = currentToken()
-        if (ip.isEmpty() || token.isNullOrEmpty()) {
-            Toast.makeText(this, "先にPCへ接続してください", Toast.LENGTH_SHORT).show()
-            return
-        }
-        try {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "PCへ入力する音声を話してください")
-            }
-            voiceLauncher.launch(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "音声認識が利用できません", Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun showClipboardDialog() {
@@ -1536,15 +1329,12 @@ class LauncherActivity : AppCompatActivity() {
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "window", w.id)
         val liveAct = StreamWindowRegistry.getActivity(uri)
         val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "window", w.id)
-        val inputMode = liveAct?.getInputModeValue() ?: MonitorControlPrefs.getInputMode(this, "window", w.id)
-        val casOn = liveAct?.isCasEnabledNow() ?: MonitorControlPrefs.isCasEnabled(this, "window", w.id)
-        val loupeOn = liveAct?.isLoupeEnabledNow() ?: MonitorControlPrefs.isLoupeEnabled(this, "window", w.id)
-        val modeName = when (inputMode) { 0 -> "タッチ"; 1 -> "マウス"; else -> "パッド" }
+        val preferTouch = liveAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(this, "window", w.id)
+        val aspectLocked = liveAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(this, "window", w.id)
         val items = arrayOf(
-            "入力モード切替 (現在: $modeName)",
+            "アスペクト比固定: ${if (aspectLocked) "ON" else "OFF"}",
+            "入力モード切替 (現在: ${if (preferTouch) "タッチ" else "マウス"})",
             "画面操作: ${if (touchOn) "ON" else "OFF"}",
-            "拡大ルーペ: ${if (loupeOn) "ON" else "OFF"}",
-            "鮮明化(CAS): ${if (casOn) "ON" else "OFF"}",
             "等倍 1:1 サイズ",
             "映像再同期"
         )
@@ -1553,24 +1343,19 @@ class LauncherActivity : AppCompatActivity() {
             .setItems(items) { _, idx ->
                 when (idx) {
                     0 -> {
-                        val next = (inputMode + 1) % 3
-                        MonitorControlPrefs.setInputMode(this, "window", w.id, next)
-                        liveAct?.setInputModeFromControl(next)
+                        MonitorControlPrefs.setAspectLocked(this, "window", w.id, !aspectLocked)
+                        liveAct?.setAspectLockedFromControl(!aspectLocked)
                     }
                     1 -> {
+                        MonitorControlPrefs.setPreferTouchMode(this, "window", w.id, !preferTouch)
+                        liveAct?.setPreferTouchModeFromControl(!preferTouch)
+                    }
+                    2 -> {
                         MonitorControlPrefs.setTouchEnabled(this, "window", w.id, !touchOn)
                         liveAct?.setTouchEnabledFromControl(!touchOn)
                     }
-                    2 -> {
-                        MonitorControlPrefs.setLoupeEnabled(this, "window", w.id, !loupeOn)
-                        liveAct?.setLoupeEnabledFromControl(!loupeOn)
-                    }
-                    3 -> {
-                        MonitorControlPrefs.setCasEnabled(this, "window", w.id, !casOn)
-                        liveAct?.setCasEnabledFromControl(!casOn)
-                    }
-                    4 -> liveAct?.applyNative1To1FromControl()
-                    5 -> liveAct?.requestIdrFromControl()
+                    3 -> liveAct?.applyNative1To1FromControl()
+                    4 -> liveAct?.requestIdrFromControl()
                 }
             }
             .show()
