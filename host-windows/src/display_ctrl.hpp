@@ -361,6 +361,26 @@ private:
         return false;
     }
 
+    static bool has_ignored_puck_sink_connected() {
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(numPaths);
+        for (const auto& p : paths) {
+            if (p.targetInfo.targetAvailable != 0 &&
+                is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static bool is_vdd_target(LUID adapterId, UINT32 targetId) {
         DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
         tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
@@ -769,6 +789,7 @@ private:
             if (m.is_virtual) {
                 virt.push_back(m);
             } else {
+                if (m.friendly_name.find("AXR Puck") != std::string::npos) continue;
                 phys.push_back(m);
                 if (m.is_primary) anyPhysPrimary = true;
             }
@@ -921,16 +942,21 @@ private:
                     );
                     if (rc == ERROR_SUCCESS) {
                         ok = true;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(300));
                     }
                 }
             }
         }
 
         // Check if physical monitors came back; fallback to saved snapshot or Extend
-        auto check_phys_count = []() {
+        auto check_phys_count = [this]() {
+            int ap = 0, actP = 0, av = 0, actV = 0;
+            if (query_ccd_counts(ap, actP, av, actV)) {
+                return actP;
+            }
             int pc = 0;
             for (const auto& m : enumerate_monitors()) {
-                if (!m.is_virtual) pc++;
+                if (!m.is_virtual && m.friendly_name.find("AXR Puck") == std::string::npos) pc++;
             }
             return pc;
         };
@@ -945,12 +971,18 @@ private:
                 static_cast<UINT32>(m_savedModes.size()), m_savedModes.data(),
                 sdcFlags
             );
-            if (rc == ERROR_SUCCESS) ok = true;
+            if (rc == ERROR_SUCCESS) {
+                ok = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            }
         }
 
-        if (!ok || check_phys_count() == 0) {
+        if ((!ok || check_phys_count() == 0) && !has_ignored_puck_sink_connected()) {
             LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-            if (rc == ERROR_SUCCESS) ok = true;
+            if (rc == ERROR_SUCCESS) {
+                ok = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            }
         }
         if (ok && check_phys_count() == 0) {
             int headlessKeep = std::max(1, std::min(4, m_preArVirtualCount));
@@ -1004,19 +1036,29 @@ private:
                 if (m_arOnlyMode.load()) continue;
                 int prevAvail = m_lastObservedAvailPhys;
                 m_lastObservedAvailPhys = availPhys;
+                if (availPhys != prevAvail || activePhys > 0) {
+                    m_blackoutWakeAttempts = 0;
+                }
 
                 if (availPhys > 0) {
-                    bool needWake = (activePhys == 0) ||
-                                    (prevAvail >= 0 && availPhys > prevAvail && activePhys < availPhys) ||
-                                    m_headlessAutoVirt;
+                    bool hotpluggedNewPhys = (prevAvail >= 0 && availPhys > prevAvail && activePhys < availPhys);
+                    bool totalBlackout = (activePhys == 0 && activeVirt == 0 && m_blackoutWakeAttempts < 1);
+                    bool needWake = hotpluggedNewPhys || totalBlackout || m_headlessAutoVirt;
                     if (needWake) {
                         m_headlessAutoVirt = false;
+                        m_blackoutWakeAttempts++;
                         m_preArVirtualCount = m_userRequestedVirtualCount;
                         std::string err;
                         if (restore_all_displays_locked(err, true)) {
                             bump_topology_epoch();
                             std::printf("[display] Hotplug guardian: restored physical display(s) (avail=%d, virt=%d)\n",
                                         availPhys, m_userRequestedVirtualCount);
+                            std::fflush(stdout);
+                        }
+                    } else if (activePhys == 0 && activeVirt == 0 && m_blackoutWakeAttempts >= 1) {
+                        std::string err;
+                        if (set_virtual_count_locked(1, err)) {
+                            std::printf("[display] Guardian: physical restore unavailable -> enabled 1 virtual display\n");
                             std::fflush(stdout);
                         }
                     }
@@ -1043,8 +1085,8 @@ private:
                     std::lock_guard<std::mutex> lock(m_activityMutex);
                     lastAct = m_lastClientActivity;
                 }
-                if ((now - lastAct) > std::chrono::seconds(15)) {
-                    std::printf("[display] Watchdog: no AURA activity for 15s in AR-Only Mode -> restoring physical displays!\n");
+                if ((now - lastAct) > std::chrono::seconds(60)) {
+                    std::printf("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays!\n");
                     std::fflush(stdout);
                     std::string err;
                     set_ar_only_mode(false, 0, err);
@@ -1168,6 +1210,7 @@ private:
     int m_preArVirtualCount = 0;
     bool m_headlessAutoVirt = false;
     int m_lastObservedAvailPhys = -1;
+    int m_blackoutWakeAttempts = 0;
 };
 
 } // namespace kokage
