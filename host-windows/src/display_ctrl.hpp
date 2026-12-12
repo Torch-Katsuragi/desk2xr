@@ -329,6 +329,7 @@ private:
         std::set<TargetKey> seenAvailPhys, seenActivePhys, seenAvailVirt, seenActiveVirt;
 
         for (const auto& p : paths) {
+            if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
             AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
             TargetKey tk{ tak, p.targetInfo.id };
             bool vdd = is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id);
@@ -343,6 +344,21 @@ private:
             }
         }
         return true;
+    }
+
+    static bool is_ignored_puck_sink_target(LUID adapterId, UINT32 targetId) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+        tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tname.header.size = sizeof(tname);
+        tname.header.adapterId = adapterId;
+        tname.header.id = targetId;
+        if (DisplayConfigGetDeviceInfo(&tname.header) == ERROR_SUCCESS) {
+            if (wcsstr(tname.monitorDevicePath, L"TCL03D4") != nullptr ||
+                wcsstr(tname.monitorFriendlyDeviceName, L"AXR Puck") != nullptr) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static bool is_vdd_target(LUID adapterId, UINT32 targetId) {
@@ -877,6 +893,7 @@ private:
                 for (auto p : paths) {
                     if (!p.targetInfo.targetAvailable) continue;
                     if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                    if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
                     AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
                     if (activeTargets.count({ tak, p.targetInfo.id })) continue;
 

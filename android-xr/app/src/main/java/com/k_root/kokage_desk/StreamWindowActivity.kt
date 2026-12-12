@@ -77,6 +77,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     private var needKeyframe = true
     private val renderedFrames = AtomicInteger(0)
+    private val usbUpgradeProbing = AtomicBoolean(false)
+    private var statsTickCount = 0
     private val submitPtsUs = LongArray(64)
     private val submitNano = LongArray(64)
     private var submitIdx = 0
@@ -900,6 +902,27 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 mainHandler.post { statsText.text = msg }
                                 statBytes = 0
                                 statLastMs = nowMs
+
+                                statsTickCount++
+                                if (!(currentIsUsb || hostIp == "127.0.0.1") &&
+                                    (statsTickCount % 4 == 0) &&
+                                    !pendingHandover &&
+                                    usbUpgradeProbing.compareAndSet(false, true)
+                                ) {
+                                    Thread({
+                                        try {
+                                            val usbHost = KokageProtocol.fetchHostInfo("127.0.0.1", KokageProtocol.DEFAULT_TCP_PORT, 200, "usb")
+                                            if (usbHost != null && !stopFlag.get() && !(currentIsUsb || hostIp == "127.0.0.1")) {
+                                                android.util.Log.i("KokageDesk", "USB bridge detected while streaming on Wi-Fi, upgrading to 127.0.0.1")
+                                                AudioBridge.notifyTransportSwitched("127.0.0.1", token, applicationContext, usbHost.hostId)
+                                                onTransportUpdated("127.0.0.1", token, true)
+                                            }
+                                        } catch (_: Exception) {
+                                        } finally {
+                                            usbUpgradeProbing.set(false)
+                                        }
+                                    }, "usb-upgrade-probe").apply { isDaemon = true }.start()
+                                }
                             }
                         }
                         if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {

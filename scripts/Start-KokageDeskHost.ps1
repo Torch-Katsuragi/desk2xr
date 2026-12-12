@@ -63,7 +63,20 @@ if ($SelfTest) {
 
 Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
-Remove-Item $LogPath -Force -ErrorAction SilentlyContinue
+try {
+    $fs = [IO.File]::Open($LogPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $fs.Close()
+} catch {
+    $fallback = Join-Path $LogDir "host_live.log"
+    try {
+        $fs2 = [IO.File]::Open($fallback, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        $fs2.Close()
+        $LogPath = $fallback
+    } catch {
+        $LogPath = Join-Path $LogDir ("host_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".log")
+    }
+    Write-Host "host.log is locked by another process; using fallback log: $LogPath"
+}
 
 if (-not $NoAutoStart) {
     $runCmd = "conhost.exe --headless cmd.exe /c `"`"$ExePath`" --pin $Pin > `"$LogPath`" 2>&1`""
@@ -78,10 +91,15 @@ $arg = "/c start `"`" conhost.exe --headless cmd.exe /c `"`"$ExePath`" --pin $Pi
 $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $arg
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
-Start-Sleep -Seconds 2
+
+$proc = $null
+for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Milliseconds 500
+    $proc = Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue
+    if ($proc) { break }
+}
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 
-$proc = Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue
 if (-not $proc) {
     Write-Error "kokage-desk-host.exe failed to stay running."
     if (Test-Path $LogPath) { Get-Content $LogPath -Encoding UTF8 }

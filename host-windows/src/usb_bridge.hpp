@@ -1,83 +1,159 @@
 #pragma once
 
-#ifndef NOMINMAX
-#define NOMINMAX
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
-#include <set>
+#include <cstring>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#pragma comment(lib, "ws2_32.lib")
+
 namespace kokage {
+
+struct UsbBridgeStatus {
+    bool adb_found = false;
+    bool usb_connected = false;
+    bool reverse_active = false;
+    std::string device_serial;
+    std::string adb_path;
+    std::string last_error;
+};
 
 class UsbBridgeWatcher {
 public:
     UsbBridgeWatcher() = default;
     ~UsbBridgeWatcher() { stop(); }
 
-    void start(uint16_t tcpPort) {
-        stop();
-        m_tcpPort = tcpPort;
-        m_stop.store(false);
-        m_adbPath = resolve_adb_path();
-        m_thread = std::thread(&UsbBridgeWatcher::loop, this);
+    void start(int tcpPort = 49152) {
+        if (running_.exchange(true)) return;
+        port_ = tcpPort;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            status_.adb_path = find_adb_path();
+            status_.adb_found = !status_.adb_path.empty();
+        }
+        worker_ = std::thread([this]() { run_loop(); });
     }
 
     void stop() {
-        m_stop.store(true);
-        if (m_thread.joinable()) {
-            m_thread.join();
+        if (!running_.exchange(false)) return;
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
         }
-        m_wiredSerials.clear();
+    }
+
+    UsbBridgeStatus status() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return status_;
+    }
+
+    void trigger_now() {
+        forcePoll_.store(true);
+        cv_.notify_all();
     }
 
 private:
-    static std::wstring resolve_adb_path() {
-        const wchar_t* fixed = L"C:\\Android\\Sdk\\platform-tools\\adb.exe";
-        if (GetFileAttributesW(fixed) != INVALID_FILE_ATTRIBUTES) {
-            return fixed;
+    std::atomic<bool> running_{ false };
+    std::atomic<bool> forcePoll_{ false };
+    int port_ = 49152;
+    int hungStreak_ = 0;
+    int offlineStreak_ = 0;
+    std::thread worker_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    UsbBridgeStatus status_;
+
+    static std::string find_adb_path() {
+        char buf[MAX_PATH] = {};
+        if (SearchPathA(nullptr, "adb.exe", nullptr, MAX_PATH, buf, nullptr) > 0) {
+            return std::string(buf);
         }
-        wchar_t localApp[MAX_PATH]{};
-        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) {
-            std::wstring p = std::wstring(localApp) + L"\\Android\\Sdk\\platform-tools\\adb.exe";
-            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        const char* candidates[] = {
+            "C:\\Android\\Sdk\\platform-tools\\adb.exe",
+            "C:\\Program Files (x86)\\Android\\android-sdk\\platform-tools\\adb.exe",
+        };
+        for (const char* p : candidates) {
+            if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) {
+                return std::string(p);
+            }
+        }
+        char localApp[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+            std::string p = std::string(localApp) + "\\Android\\Sdk\\platform-tools\\adb.exe";
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 return p;
             }
         }
-        return L"adb.exe";
+        return "";
     }
 
-    static bool run_process_silent(const std::wstring& cmdLine, std::string& stdOut, DWORD timeoutMs = 3000) {
-        stdOut.clear();
+    static bool is_usb_serial(const std::string& serial) {
+        if (serial.empty()) return false;
+        if (serial.find(':') != std::string::npos) return false;
+        if (serial.rfind("emulator-", 0) == 0) return false;
+        if (serial.find("no serial") != std::string::npos) return false;
+        return true;
+    }
+
+    static void kill_all_adb_processes() {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+        PROCESSENTRY32 pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32First(snap, &pe)) {
+            do {
+                if (_stricmp(pe.szExeFile, "adb.exe") == 0) {
+                    HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                    if (hProc) {
+                        TerminateProcess(hProc, 1);
+                        CloseHandle(hProc);
+                    }
+                }
+            } while (Process32Next(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    static int run_process_silent(const std::string& cmdLine, std::string& outText, DWORD timeoutMs = 2000) {
+        outText.clear();
         SECURITY_ATTRIBUTES sa{};
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = TRUE;
 
         HANDLE hRead = nullptr, hWrite = nullptr;
-        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-            return false;
-        }
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
         SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
-        STARTUPINFOW si{};
+        STARTUPINFOA si{};
         si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.wShowWindow = SW_HIDE;
         si.hStdOutput = hWrite;
         si.hStdError = hWrite;
-        si.wShowWindow = SW_HIDE;
+        si.hStdInput = nullptr;
 
         PROCESS_INFORMATION pi{};
-        std::wstring mutableCmd = cmdLine;
-        BOOL ok = CreateProcessW(
+        std::vector<char> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back('\0');
+
+        BOOL ok = CreateProcessA(
             nullptr,
-            mutableCmd.data(),
+            cmdBuf.data(),
             nullptr,
             nullptr,
             TRUE,
@@ -85,126 +161,379 @@ private:
             nullptr,
             nullptr,
             &si,
-            &pi
-        );
+            &pi);
         CloseHandle(hWrite);
 
         if (!ok) {
             CloseHandle(hRead);
-            return false;
+            return -1;
         }
 
-        WaitForSingleObject(pi.hProcess, timeoutMs);
-        DWORD exitCode = 1;
-        GetExitCodeProcess(pi.hProcess, &exitCode);
+        DWORD waitRes = WaitForSingleObject(pi.hProcess, timeoutMs);
+        if (waitRes == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 500);
+            CloseHandle(hRead);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return -1;
+        }
 
-        char buf[1024];
         DWORD avail = 0;
         while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-            DWORD bytesRead = 0;
-            if (!ReadFile(hRead, buf, sizeof(buf) - 1, &bytesRead, nullptr) || bytesRead == 0) break;
-            stdOut.append(buf, bytesRead);
+            char tmp[1024];
+            DWORD readBytes = 0;
+            if (!ReadFile(hRead, tmp, sizeof(tmp) - 1, &readBytes, nullptr) || readBytes == 0) break;
+            outText.append(tmp, readBytes);
         }
 
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
         CloseHandle(hRead);
-        CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        return exitCode == 0;
+        CloseHandle(pi.hThread);
+        return static_cast<int>(exitCode);
     }
 
-    static std::wstring utf8_to_wide_usb(const std::string& s) {
-        if (s.empty()) return {};
-        int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-        if (len <= 0) return {};
-        std::wstring out(len, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
-        return out;
+    static SOCKET adb_connect_5037(int timeoutMs, bool& outTimedOut, bool& outConnRefused) {
+        outTimedOut = false;
+        outConnRefused = false;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return INVALID_SOCKET;
+
+        u_long nonBlocking = 1;
+        ioctlsocket(s, FIONBIO, &nonBlocking);
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(5037);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc == SOCKET_ERROR) {
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                outConnRefused = (err == WSAECONNREFUSED);
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds);
+            timeval tv{};
+            tv.tv_sec = timeoutMs / 1000;
+            tv.tv_usec = (timeoutMs % 1000) * 1000;
+            int sel = select(0, nullptr, &wfds, &efds, &tv);
+            if (sel <= 0) {
+                outTimedOut = (sel == 0);
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+            if (FD_ISSET(s, &efds)) {
+                int soErr = 0;
+                int soLen = sizeof(soErr);
+                getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen);
+                outConnRefused = (soErr == WSAECONNREFUSED);
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+        }
+
+        u_long blocking = 0;
+        ioctlsocket(s, FIONBIO, &blocking);
+        DWORD tvMs = static_cast<DWORD>(timeoutMs);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tvMs), sizeof(tvMs));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tvMs), sizeof(tvMs));
+        return s;
     }
 
-    static bool is_physical_usb_serial(const std::string& serial) {
-        if (serial.empty()) return false;
-        if (serial.find(':') != std::string::npos) return false;
-        if (serial.find("._adb-") != std::string::npos) return false;
-        if (serial.rfind("emulator-", 0) == 0) return false;
+    static bool adb_send_all(SOCKET s, const char* data, int len, bool& outTimedOut) {
+        int sent = 0;
+        while (sent < len) {
+            int n = send(s, data + sent, len - sent, 0);
+            if (n <= 0) {
+                outTimedOut = (WSAGetLastError() == WSAETIMEDOUT);
+                return false;
+            }
+            sent += n;
+        }
         return true;
     }
 
-    void loop() {
-        int tick = 0;
-        std::wstring portStr = std::to_wstring(m_tcpPort);
-        std::string portMarker = "tcp:" + std::to_string(m_tcpPort);
-
-        while (!m_stop.load()) {
-            std::string out;
-            std::wstring devCmd = L"\"" + m_adbPath + L"\" devices";
-            if (run_process_silent(devCmd, out, 2500)) {
-                std::set<std::string> currentUsb;
-                std::istringstream iss(out);
-                std::string line;
-                while (std::getline(iss, line)) {
-                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-                        line.pop_back();
-                    }
-                    size_t tab = line.find('\t');
-                    if (tab == std::string::npos) continue;
-                    std::string serial = line.substr(0, tab);
-                    std::string state = line.substr(tab + 1);
-                    if (state == "device" && is_physical_usb_serial(serial)) {
-                        currentUsb.insert(serial);
-                    }
-                }
-
-                for (const auto& s : currentUsb) {
-                    bool isNew = (m_wiredSerials.find(s) == m_wiredSerials.end());
-                    bool needVerify = isNew || ((tick % 4) == 0);
-                    if (!needVerify) continue;
-
-                    std::wstring serW = utf8_to_wide_usb(s);
-                    bool alreadyReversed = false;
-                    if (!isNew) {
-                        std::string revList;
-                        std::wstring listCmd = L"\"" + m_adbPath + L"\" -s \"" + serW + L"\" reverse --list";
-                        if (run_process_silent(listCmd, revList, 2000) &&
-                            revList.find(portMarker) != std::string::npos) {
-                            alreadyReversed = true;
-                        }
-                    }
-
-                    if (!alreadyReversed) {
-                        std::string revOut;
-                        std::wstring revCmd = L"\"" + m_adbPath + L"\" -s \"" + serW +
-                                              L"\" reverse tcp:" + portStr + L" tcp:" + portStr;
-                        if (run_process_silent(revCmd, revOut, 2500)) {
-                            if (isNew) {
-                                std::printf("[usb] Wired USB device connected (%s) -> adb reverse tcp:%u active\n",
-                                            s.c_str(), m_tcpPort);
-                                std::fflush(stdout);
-                            }
-                        }
-                    }
-                }
-
-                for (const auto& prev : m_wiredSerials) {
-                    if (currentUsb.find(prev) == currentUsb.end()) {
-                        std::printf("[usb] Wired USB device disconnected (%s)\n", prev.c_str());
-                        std::fflush(stdout);
-                    }
-                }
-                m_wiredSerials = std::move(currentUsb);
+    static bool adb_recv_exact(SOCKET s, char* buf, int len, bool& outTimedOut) {
+        int got = 0;
+        while (got < len) {
+            int n = recv(s, buf + got, len - got, 0);
+            if (n <= 0) {
+                outTimedOut = (WSAGetLastError() == WSAETIMEDOUT);
+                return false;
             }
+            got += n;
+        }
+        return true;
+    }
 
-            tick++;
-            for (int i = 0; i < 25 && !m_stop.load(); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    static bool adb_send_cmd(SOCKET s, const std::string& cmd, bool& outTimedOut) {
+        char hdr[8];
+        std::snprintf(hdr, sizeof(hdr), "%04X", static_cast<unsigned>(cmd.size()));
+        std::string packet = std::string(hdr, 4) + cmd;
+        return adb_send_all(s, packet.data(), static_cast<int>(packet.size()), outTimedOut);
+    }
+
+    static bool adb_read_reply(SOCKET s, std::string& outPayload, std::string& outErr, bool hasPayload, bool& outTimedOut) {
+        outPayload.clear();
+        outErr.clear();
+        char status[5] = {};
+        if (!adb_recv_exact(s, status, 4, outTimedOut)) {
+            if (outErr.empty()) outErr = outTimedOut ? "adb recv timeout" : "adb recv failed";
+            return false;
+        }
+        if (std::memcmp(status, "OKAY", 4) == 0) {
+            if (!hasPayload) return true;
+            char lenHex[5] = {};
+            if (!adb_recv_exact(s, lenHex, 4, outTimedOut)) {
+                outErr = "adb payload length timeout";
+                return false;
             }
+            unsigned int payLen = 0;
+            if (std::sscanf(lenHex, "%4x", &payLen) != 1) {
+                outErr = "adb invalid payload length";
+                return false;
+            }
+            if (payLen > 0) {
+                if (payLen > 1024 * 1024) payLen = 1024 * 1024;
+                outPayload.resize(payLen);
+                if (!adb_recv_exact(s, &outPayload[0], static_cast<int>(payLen), outTimedOut)) {
+                    outErr = "adb payload recv timeout";
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (std::memcmp(status, "FAIL", 4) == 0) {
+            char lenHex[5] = {};
+            if (adb_recv_exact(s, lenHex, 4, outTimedOut)) {
+                unsigned int errLen = 0;
+                if (std::sscanf(lenHex, "%4x", &errLen) == 1 && errLen > 0 && errLen < 4096) {
+                    outErr.resize(errLen);
+                    adb_recv_exact(s, &outErr[0], static_cast<int>(errLen), outTimedOut);
+                }
+            }
+            if (outErr.empty()) outErr = "adb command failed";
+            return false;
+        }
+        outErr = std::string("unexpected adb status: ") + std::string(status, 4);
+        return false;
+    }
+
+    static bool adb_query(const std::string& cmd, std::string& outPayload, std::string& outErr, bool hasPayload, bool& outTimedOut, bool& outConnRefused, int timeoutMs = 1200) {
+        outTimedOut = false;
+        outConnRefused = false;
+        SOCKET s = adb_connect_5037(timeoutMs, outTimedOut, outConnRefused);
+        if (s == INVALID_SOCKET) {
+            outErr = outConnRefused ? "adb daemon not running" : (outTimedOut ? "adb connect timeout" : "adb connect failed");
+            return false;
+        }
+        bool ok = adb_send_cmd(s, cmd, outTimedOut) && adb_read_reply(s, outPayload, outErr, hasPayload, outTimedOut);
+        closesocket(s);
+        return ok;
+    }
+
+    static bool adb_transport_query(const std::string& serial, const std::string& cmd, std::string& outPayload, std::string& outErr, bool hasPayload, bool& outTimedOut, int timeoutMs = 1200) {
+        outTimedOut = false;
+        bool connRefused = false;
+        SOCKET s = adb_connect_5037(timeoutMs, outTimedOut, connRefused);
+        if (s == INVALID_SOCKET) {
+            outErr = outTimedOut ? "adb connect timeout" : "adb connect failed";
+            return false;
+        }
+        std::string dummy;
+        bool ok = adb_send_cmd(s, "host:transport:" + serial, outTimedOut) &&
+                  adb_read_reply(s, dummy, outErr, false, outTimedOut) &&
+                  adb_send_cmd(s, cmd, outTimedOut) &&
+                  adb_read_reply(s, outPayload, outErr, hasPayload, outTimedOut);
+        closesocket(s);
+        return ok;
+    }
+
+    static void adb_reconnect_offline() {
+        bool timedOut = false;
+        bool connRefused = false;
+        SOCKET s = adb_connect_5037(1000, timedOut, connRefused);
+        if (s == INVALID_SOCKET) return;
+        if (adb_send_cmd(s, "host:reconnect-offline", timedOut)) {
+            char buf[4] = {};
+            recv(s, buf, sizeof(buf), 0);
+        }
+        closesocket(s);
+    }
+
+    void restart_adb_server(const std::string& adbPath) {
+        if (adbPath.empty()) return;
+        std::string cmdLine = "\"" + adbPath + "\" start-server";
+        std::vector<char> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back('\0');
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessA(
+                nullptr,
+                cmdBuf.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW | DETACHED_PROCESS,
+                nullptr,
+                nullptr,
+                &si,
+                &pi)) {
+            if (WaitForSingleObject(pi.hProcess, 3000) == WAIT_TIMEOUT) {
+                TerminateProcess(pi.hProcess, 1);
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
         }
     }
 
-    uint16_t m_tcpPort = 49152;
-    std::wstring m_adbPath;
-    std::atomic<bool> m_stop{ false };
-    std::thread m_thread;
-    std::set<std::string> m_wiredSerials;
+    void poll_once() {
+        std::string adbPath;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (status_.adb_path.empty()) {
+                status_.adb_path = find_adb_path();
+                status_.adb_found = !status_.adb_path.empty();
+            }
+            adbPath = status_.adb_path;
+        }
+        if (adbPath.empty()) return;
+
+        std::string devOut, err;
+        bool timedOut = false;
+        bool connRefused = false;
+        if (!adb_query("host:devices", devOut, err, true, timedOut, connRefused, 1000)) {
+            if (timedOut) {
+                hungStreak_++;
+                if (hungStreak_ >= 2) {
+                    std::printf("[usb] ADB server hung (%d), killing adb.exe and restarting...\n", hungStreak_);
+                    std::fflush(stdout);
+                    kill_all_adb_processes();
+                    hungStreak_ = 0;
+                    restart_adb_server(adbPath);
+                }
+            } else if (connRefused) {
+                restart_adb_server(adbPath);
+                adb_query("host:devices", devOut, err, true, timedOut, connRefused, 1200);
+            }
+        } else {
+            hungStreak_ = 0;
+        }
+
+        std::string foundSerial;
+        bool sawOffline = false;
+        if (!devOut.empty()) {
+            std::istringstream iss(devOut);
+            std::string line;
+            while (std::getline(iss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                if (line.empty()) continue;
+                auto tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                std::string serial = line.substr(0, tab);
+                std::string state = line.substr(tab + 1);
+                if (state == "device" && is_usb_serial(serial)) {
+                    foundSerial = serial;
+                    break;
+                }
+                if (state == "offline" && (is_usb_serial(serial) || serial.find("no serial") != std::string::npos)) {
+                    sawOffline = true;
+                }
+            }
+        }
+
+        if (foundSerial.empty() && sawOffline) {
+            offlineStreak_++;
+            adb_reconnect_offline();
+            if (offlineStreak_ == 3) {
+                std::printf("[usb] USB device stuck offline, restarting adb server...\n");
+                std::fflush(stdout);
+                kill_all_adb_processes();
+                restart_adb_server(adbPath);
+            }
+        } else {
+            offlineStreak_ = 0;
+        }
+
+        bool reverseActive = false;
+        std::string lastErr = err;
+
+        if (!foundSerial.empty()) {
+            std::string targetSpec = "tcp:" + std::to_string(port_);
+            std::string revList;
+            bool revTimedOut = false;
+            if (adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 1200)) {
+                if (revList.find(targetSpec) != std::string::npos) {
+                    reverseActive = true;
+                }
+            }
+            if (!reverseActive && !revTimedOut) {
+                std::string revOut;
+                std::string fwdCmd = "reverse:forward:" + targetSpec + ";" + targetSpec;
+                if (adb_transport_query(foundSerial, fwdCmd, revOut, lastErr, false, revTimedOut, 1200)) {
+                    reverseActive = true;
+                    lastErr.clear();
+                }
+            }
+            if (revTimedOut) {
+                hungStreak_++;
+            }
+        } else if (devOut.empty() && lastErr.empty()) {
+            lastErr = "no usb device";
+        }
+
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (status_.usb_connected != (!foundSerial.empty()) ||
+                status_.reverse_active != reverseActive ||
+                status_.device_serial != foundSerial) {
+                changed = true;
+            }
+            status_.usb_connected = !foundSerial.empty();
+            status_.reverse_active = reverseActive;
+            status_.device_serial = foundSerial;
+            status_.last_error = lastErr;
+        }
+
+        if (changed) {
+            if (!foundSerial.empty() && reverseActive) {
+                std::printf("[usb] Wired USB device connected (%s) -> adb reverse tcp:%d active\n",
+                    foundSerial.c_str(), port_);
+            } else if (!foundSerial.empty()) {
+                std::printf("[usb] Wired USB device (%s) reverse failed: %s\n",
+                    foundSerial.c_str(), lastErr.c_str());
+            } else {
+                std::printf("[usb] Wired USB device disconnected\n");
+            }
+            std::fflush(stdout);
+        }
+    }
+
+    void run_loop() {
+        while (running_.load()) {
+            poll_once();
+            if (!running_.load()) break;
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::seconds(2), [this]() {
+                return !running_.load() || forcePoll_.exchange(false);
+            });
+        }
+    }
 };
 
 } // namespace kokage
