@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include "sources.hpp"
+#include "sys_bridge_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -557,6 +558,136 @@ public:
         return true;
     }
 
+    struct AspectCandidateMode {
+        int width = 0;
+        int height = 0;
+        int hz = 60;
+        DWORD orientation = DMDO_DEFAULT;
+    };
+
+    static bool pick_best_aspect_mode(
+        const std::vector<AspectCandidateMode>& modes,
+        double targetRatio,
+        int64_t anchorArea,
+        int prefHz,
+        AspectCandidateMode& outBest
+    ) {
+        if (modes.empty() || targetRatio <= 0.05) return false;
+        double clampedRatio = std::clamp(targetRatio, 0.35, 3.0);
+        int64_t safeAnchor = std::clamp<int64_t>(anchorArea, 750000LL, 4200000LL);
+        double logAnchor = std::log(static_cast<double>(safeAnchor));
+
+        double bestScore = 1e18;
+        bool found = false;
+        for (const auto& m : modes) {
+            if (m.width < 720 || m.height < 720) continue;
+            int64_t area = static_cast<int64_t>(m.width) * static_cast<int64_t>(m.height);
+            if (area < 750000LL || area > 5200000LL) continue;
+            double mr = static_cast<double>(m.width) / static_cast<double>(m.height);
+            double aspectErr = std::abs(std::log(mr / clampedRatio));
+            double areaErr = std::abs(std::log(static_cast<double>(area)) - logAnchor);
+            double hzPenalty = (m.hz == prefHz) ? 0.0 : ((m.hz == 72 || m.hz == 60) ? 0.02 : 0.06);
+            double score = aspectErr * 6.0 + areaErr * 1.0 + hzPenalty;
+            if (!found || score < bestScore) {
+                bestScore = score;
+                outBest = m;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    bool adapt_monitor_aspect(
+        const std::string& id,
+        double targetRatio,
+        int64_t anchorArea,
+        int& outW,
+        int& outH,
+        int& outHz,
+        bool& outChanged,
+        std::string& errOut
+    ) {
+        outChanged = false;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto mons = enumerate_monitors();
+        const MonitorSource* target = nullptr;
+        for (const auto& m : mons) {
+            if (m.id == id || m.device_name == id) {
+                target = &m;
+                break;
+            }
+        }
+        if (!target) {
+            errOut = "monitor_not_found";
+            return false;
+        }
+        if (!target->is_virtual) {
+            errOut = "not_virtual_monitor";
+            return false;
+        }
+
+        ensure_vdd_extra_resolutions_xml(true);
+
+        std::wstring devW = utf8_to_wide(target->device_name);
+        auto collectModes = [&]() -> std::vector<AspectCandidateMode> {
+            std::vector<AspectCandidateMode> list;
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            for (DWORD i = 0; EnumDisplaySettingsExW(devW.c_str(), i, &dm, EDS_ROTATEDMODE); ++i) {
+                int w = static_cast<int>(dm.dmPelsWidth);
+                int h = static_cast<int>(dm.dmPelsHeight);
+                int hz = static_cast<int>(dm.dmDisplayFrequency);
+                if (w < 720 || h < 720 || hz < 50 || hz > 120) continue;
+                bool wantPortrait = (w < h);
+                if (!wantPortrait && dm.dmDisplayOrientation != DMDO_DEFAULT) continue;
+                if (wantPortrait && dm.dmDisplayOrientation != DMDO_90 && dm.dmDisplayOrientation != DMDO_DEFAULT) continue;
+                list.push_back({ w, h, hz, dm.dmDisplayOrientation });
+            }
+            return list;
+        };
+
+        auto modes = collectModes();
+        if (modes.empty()) {
+            errOut = "no_modes_available";
+            return false;
+        }
+
+        int prefHz = (target->refresh_hz >= 50) ? target->refresh_hz : 72;
+        int64_t effectiveAnchor = (anchorArea > 0)
+            ? anchorArea
+            : (static_cast<int64_t>(target->width) * static_cast<int64_t>(target->height));
+        AspectCandidateMode best{};
+        if (!pick_best_aspect_mode(modes, targetRatio, effectiveAnchor, prefHz, best)) {
+            errOut = "no_matching_aspect_mode";
+            return false;
+        }
+
+        outW = best.width;
+        outH = best.height;
+        outHz = best.hz;
+        if (best.width == target->width && best.height == target->height) {
+            outChanged = false;
+            return true;
+        }
+
+        if (!apply_monitor_resolution_raw(*target, best.width, best.height, best.hz, errOut)) {
+            return false;
+        }
+
+        bump_topology_epoch();
+        if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
+            int idx = std::atoi(target->id.c_str() + 7) - 1;
+            if (idx >= 0 && idx < 4) {
+                m_virtualSlots[idx] = { best.width, best.height, best.hz, m_virtualSlots[idx].dpi, true };
+            }
+        }
+        outChanged = true;
+        std::printf("[display] Aspect adapted: %s -> %dx%d @ %dHz (ratio=%.3f)\n",
+                    target->id.c_str(), best.width, best.height, best.hz, targetRatio);
+        std::fflush(stdout);
+        return true;
+    }
+
     bool set_monitor_layout(const std::vector<MonitorLayoutEntry>& entries, std::string& errOut) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto mons = enumerate_monitors();
@@ -1013,18 +1144,35 @@ private:
         std::wstring devW = utf8_to_wide(target.device_name);
         DEVMODEW dm{};
         dm.dmSize = sizeof(dm);
-        if (!EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
-            errOut = "enum_display_settings_failed";
-            return false;
+        if (!EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, EDS_ROTATEDMODE)) {
+            if (!EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                errOut = "enum_display_settings_failed";
+                return false;
+            }
         }
-        dm.dmPelsWidth = static_cast<DWORD>(width);
-        dm.dmPelsHeight = static_cast<DWORD>(height);
-        dm.dmDisplayFrequency = static_cast<DWORD>(hz);
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        auto tryApply = [&](int reqHz) -> LONG {
+            DEVMODEW cand = dm;
+            cand.dmPelsWidth = static_cast<DWORD>(width);
+            cand.dmPelsHeight = static_cast<DWORD>(height);
+            cand.dmDisplayOrientation = (width < height) ? DMDO_90 : DMDO_DEFAULT;
+            cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+            if (reqHz > 0) {
+                cand.dmDisplayFrequency = static_cast<DWORD>(reqHz);
+                cand.dmFields |= DM_DISPLAYFREQUENCY;
+            }
+            LONG rc = ChangeDisplaySettingsExW(devW.c_str(), &cand, nullptr, CDS_UPDATEREGISTRY, nullptr);
+            if (rc != DISP_CHANGE_SUCCESSFUL) {
+                rc = ChangeDisplaySettingsExW(devW.c_str(), &cand, nullptr, 0, nullptr);
+            }
+            return rc;
+        };
 
-        LONG rc = ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        LONG rc = tryApply(hz);
+        if (rc != DISP_CHANGE_SUCCESSFUL && hz != 60) {
+            rc = tryApply(60);
+        }
         if (rc != DISP_CHANGE_SUCCESSFUL) {
-            rc = ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, 0, nullptr);
+            rc = tryApply(0);
         }
         if (rc != DISP_CHANGE_SUCCESSFUL) {
             errOut = "change_display_settings_failed_" + std::to_string(rc);

@@ -675,6 +675,32 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/display/adapt_aspect") {
+            std::string id = extract_json_string(body, "id");
+            int ratioMilli = extract_json_int(body, "ratio_milli", 1778);
+            int areaKpix = extract_json_int(body, "area_kpix", 2074);
+            int appW = 0, appH = 0, appHz = 60;
+            bool changed = false;
+            std::string err;
+            if (!m_displayMgr.adapt_monitor_aspect(
+                    id, static_cast<double>(ratioMilli) / 1000.0,
+                    static_cast<int64_t>(areaKpix) * 1000LL,
+                    appW, appH, appHz, changed, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                std::ostringstream os;
+                os << "{\"ok\":true"
+                   << ",\"applied_width\":" << appW
+                   << ",\"applied_height\":" << appH
+                   << ",\"applied_hz\":" << appHz
+                   << ",\"changed\":" << (changed ? "true" : "false")
+                   << ",\"state\":" << m_displayMgr.get_state_json()
+                   << "}";
+                send_http_json(s, 200, "OK", os.str());
+            }
+            return;
+        }
+
         if (method == "POST" && path == "/api/display/dpi") {
             std::string id = extract_json_string(body, "id");
             int dpi = extract_json_int(body, "dpi", 100);
@@ -939,6 +965,12 @@ private:
         HeldKeysTracker heldKeys;
         const uint64_t streamSessionId = m_nextStreamSessionId.fetch_add(1);
         std::atomic<HMONITOR> liveHmon{ targetHmon };
+        std::atomic<bool> streamShowingSecure{ false };
+        std::mutex secureGeomMtx;
+        RECT secureViewport{ 0, 0, 0, 0 };
+        RECT secureCapRect{ 0, 0, 0, 0 };
+        std::atomic<uint32_t> secureStreamW{ curW };
+        std::atomic<uint32_t> secureStreamH{ curH };
 
         auto resolveRealtimeTargetRect = [&](bool allowEnumFallback) -> RECT {
             if (isWindow) {
@@ -1043,21 +1075,49 @@ private:
                     clientWindowFocused.store(true);
                     if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
                         bool allowEnumFallback = (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL);
+                        float inNx = pkt.norm_x;
+                        float inNy = pkt.norm_y;
                         RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
-                        if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_MOUSE_DOWN) {
+                        if (streamShowingSecure.load()) {
+                            std::lock_guard<std::mutex> lk(secureGeomMtx);
+                            map_norm_through_letterbox_to_rect(
+                                pkt.norm_x, pkt.norm_y,
+                                static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
+                                secureViewport, secureCapRect, inNx, inNy
+                            );
+                            liveRect = secureCapRect;
+                        } else if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_MOUSE_DOWN) {
                             if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                            if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
+                            if (GetForegroundWindow() != targetHwnd) {
+                                if (!SetForegroundWindow(targetHwnd) && is_hwnd_elevated(targetHwnd)) {
+                                    SysBridgeClient::instance().focus_window(targetHwnd);
+                                }
+                            }
                         }
-                        inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, pkt.norm_x, pkt.norm_y, liveRect);
+                        inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect);
                     } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
                         bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);
+                        float inNx = pkt.norm_x;
+                        float inNy = pkt.norm_y;
                         RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
-                        if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_TOUCH_DOWN) {
+                        if (streamShowingSecure.load()) {
+                            std::lock_guard<std::mutex> lk(secureGeomMtx);
+                            map_norm_through_letterbox_to_rect(
+                                pkt.norm_x, pkt.norm_y,
+                                static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
+                                secureViewport, secureCapRect, inNx, inNy
+                            );
+                            liveRect = secureCapRect;
+                        } else if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_TOUCH_DOWN) {
                             if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                            if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
+                            if (GetForegroundWindow() != targetHwnd) {
+                                if (!SetForegroundWindow(targetHwnd) && is_hwnd_elevated(targetHwnd)) {
+                                    SysBridgeClient::instance().focus_window(targetHwnd);
+                                }
+                            }
                         }
                         m_touchInjector.handle_packet(streamSessionId, pkt.cmd, pkt.button_or_delta,
-                                                      pkt.norm_x, pkt.norm_y, liveRect, m_displayMgr.topology_epoch());
+                                                      inNx, inNy, liveRect, m_displayMgr.topology_epoch());
                     } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
                         uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
                         uint16_t vk = raw & 0xFFu;
@@ -1093,10 +1153,88 @@ private:
         uint64_t perfEncUs = 0;
         uint64_t perfSendUs = 0;
 
+        bool wasSecure = false;
+        bool checkSecureRebind = false;
+        auto secureExitTime = tStart;
+        uint64_t secureExitSeq = 0;
+        std::vector<uint8_t> secureBgra;
+        uint64_t lastSecureShmSeq = 0;
+
         while (sessionAlive.load() && !m_stop.load()) {
+            if (!isWindow && SysBridgeClient::instance().is_secure_desktop_active()) {
+                auto secNow = std::chrono::steady_clock::now();
+                if (!wasSecure) {
+                    wasSecure = true;
+                    checkSecureRebind = false;
+                    streamShowingSecure.store(true);
+                    forceIdrFlag.store(true);
+                    lastSecureShmSeq = 0;
+                }
+                if (encoderReady && curW > 0 && curH > 0 &&
+                    ((secNow - lastEncode) >= std::chrono::milliseconds(30))) {
+                    uint64_t shmSeq = 0;
+                    RECT vp{}, capRc{};
+                    if (SysBridgeClient::instance().copy_secure_letterboxed(
+                            static_cast<int>(curW), static_cast<int>(curH),
+                            secureBgra, shmSeq, vp, capRc) && frameCopy) {
+                        {
+                            std::lock_guard<std::mutex> lk(secureGeomMtx);
+                            secureViewport = vp;
+                            secureCapRect = capRc;
+                            secureStreamW.store(curW);
+                            secureStreamH.store(curH);
+                        }
+                        d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
+                        if (forceIdrFlag.exchange(false)) {
+                            enc.force_keyframe();
+                        }
+                        uint64_t ptsUs = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(secNow - tStart).count()
+                        );
+                        EncodedFrame ef;
+                        if (enc.encode_bgra(frameCopy.get(), curW, curH, ptsUs, ef)) {
+                            KdvHeader hdr{};
+                            hdr.magic = KDV1_MAGIC;
+                            hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
+                            hdr.width = ef.width;
+                            hdr.height = ef.height;
+                            hdr.reserved = 0;
+                            hdr.pts_us = ef.pts_us;
+                            hdr.payload_len = static_cast<uint32_t>(ef.data.size());
+                            if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
+                                sessionAlive.store(false);
+                                break;
+                            }
+                            framesSent++;
+                            lastEncode = secNow;
+                        }
+                        lastSecureShmSeq = shmSeq;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            }
+            if (wasSecure) {
+                wasSecure = false;
+                streamShowingSecure.store(false);
+                lastSeq = 0;
+                forceIdrFlag.store(true);
+                checkSecureRebind = true;
+                secureExitTime = std::chrono::steady_clock::now();
+                secureExitSeq = cap.latest_seq();
+            }
+
             uint64_t curEpoch = m_displayMgr.topology_epoch();
             bool epochChanged = (!isWindow && curEpoch != seenEpoch);
             bool needRebind = false;
+            if (checkSecureRebind) {
+                if (cap.latest_seq() != secureExitSeq) {
+                    checkSecureRebind = false;
+                } else if ((std::chrono::steady_clock::now() - secureExitTime) >= std::chrono::milliseconds(450)) {
+                    checkSecureRebind = false;
+                    needRebind = true;
+                }
+            }
             auto probeNow = std::chrono::steady_clock::now();
             if (!isWindow && !epochChanged && (probeNow - lastTopologyProbe) >= std::chrono::milliseconds(1000)) {
                 lastTopologyProbe = probeNow;

@@ -487,6 +487,57 @@ object Desk2XRProtocol {
         return postDisplayJson(ip, port, token, "/api/display/dpi", body)
     }
 
+    data class AdaptAspectResult(
+        val appliedWidth: Int,
+        val appliedHeight: Int,
+        val appliedHz: Int,
+        val changed: Boolean
+    )
+
+    fun adaptMonitorAspect(
+        ip: String,
+        port: Int,
+        token: String,
+        id: String,
+        ratio: Float,
+        anchorArea: Long
+    ): AdaptAspectResult {
+        val url = URL("http://$ip:$port/api/display/adapt_aspect")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val ratioMilli = (ratio.coerceIn(0.35f, 3.0f) * 1000f).toInt()
+            val areaKpix = (anchorArea.coerceIn(750_000L, 4_200_000L) / 1000L).toInt()
+            val body = JSONObject().apply {
+                put("id", id)
+                put("ratio_milli", ratioMilli)
+                put("area_kpix", areaKpix)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+            val json = JSONObject(text)
+            return AdaptAspectResult(
+                appliedWidth = json.optInt("applied_width", 0),
+                appliedHeight = json.optInt("applied_height", 0),
+                appliedHz = json.optInt("applied_hz", 60),
+                changed = json.optBoolean("changed", false)
+            )
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     fun setMonitorLayout(ip: String, port: Int, token: String, positions: List<MonitorPositionSpec>): DisplayState {
         val arr = JSONArray()
         for (p in positions) {
@@ -705,11 +756,23 @@ object MonitorControlPrefs {
 
     fun isAspectLocked(context: android.content.Context, type: String, id: String): Boolean {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-        return p.getBoolean("aspect_lock_${key(type, id)}", true)
+        val k = "aspect_lock_${key(type, id)}"
+        if (p.contains(k)) return p.getBoolean(k, true)
+        return !(type == "monitor" && id.startsWith("VIRTUAL"))
     }
 
     fun setAspectLocked(context: android.content.Context, type: String, id: String, locked: Boolean) {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean("aspect_lock_${key(type, id)}", locked).apply()
+    }
+
+    fun getPreferredPixelArea(context: android.content.Context, id: String): Long {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        return p.getLong("pref_px_area_$id", 0L)
+    }
+
+    fun setPreferredPixelArea(context: android.content.Context, id: String, area: Long) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putLong("pref_px_area_$id", area).apply()
     }
 }

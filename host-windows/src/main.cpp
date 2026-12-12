@@ -20,6 +20,7 @@
 #include "thumbnail.hpp"
 #include "qr_encode.hpp"
 #include "gui_win.hpp"
+#include "sys_bridge_win.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -245,6 +246,56 @@ int run_self_test() {
         std::printf("PASS [kb_bridge]: KDK1 & UHID HID mapping verified\n");
     }
 
+    // Aspect-ratio adaptation & density-tier preservation self-tests
+    {
+        std::vector<DisplayTopologyManager::AspectCandidateMode> modes = {
+            { 1280,  720, 72, DMDO_DEFAULT },
+            { 1920, 1080, 72, DMDO_DEFAULT },
+            { 2560, 1440, 72, DMDO_DEFAULT },
+            { 1920, 1200, 72, DMDO_DEFAULT },
+            { 2560, 1600, 72, DMDO_DEFAULT },
+            { 1080, 1920, 72, DMDO_90 },
+            { 1440, 2560, 72, DMDO_90 },
+            { 1600, 1200, 72, DMDO_DEFAULT },
+            { 2560, 1080, 72, DMDO_DEFAULT },
+            { 3440, 1440, 72, DMDO_DEFAULT },
+        };
+        DisplayTopologyManager::AspectCandidateMode picked{};
+        // Portrait drag at Standard FHD tier (~2.07M px) -> must pick 1080x1920, NOT 1440x2560
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 9.0 / 16.0, 1920LL * 1080LL, 72, picked) ||
+            picked.width != 1080 || picked.height != 1920) {
+            std::fprintf(stderr, "FAIL [aspect]: portrait standard tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        // Ultrawide drag at QHD tier (~3.68M px) -> must pick 3440x1440
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 21.0 / 9.0, 2560LL * 1440LL, 72, picked) ||
+            picked.width != 3440 || picked.height != 1440) {
+            std::fprintf(stderr, "FAIL [aspect]: ultrawide QHD tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        std::printf("PASS [aspect]: density-preserving aspect mode selection verified\n");
+    }
+
+    // SysBridge letterbox + reverse coordinate mapping self-test
+    {
+        std::vector<uint8_t> src(1600u * 1200u * 4u, 0x7Fu);
+        std::vector<uint8_t> dst(1920u * 1080u * 4u, 0u);
+        RECT vp{}, cap{ 0, 0, 1600, 1200 };
+        if (!letterbox_bgra_frame(src.data(), 1600, 1200, 1600 * 4, dst.data(), 1920, 1080, vp) ||
+            vp.left != 240 || vp.top != 0 || vp.right != 1680 || vp.bottom != 1080) {
+            std::fprintf(stderr, "FAIL [sys_bridge]: letterbox viewport=(%ld,%ld,%ld,%ld)\n",
+                         vp.left, vp.top, vp.right, vp.bottom);
+            return 11;
+        }
+        float nx = 0.0f, ny = 0.0f;
+        map_norm_through_letterbox_to_rect(0.5f, 0.5f, 1920, 1080, vp, cap, nx, ny);
+        if (std::abs(nx - 0.5f) > 0.01f || std::abs(ny - 0.5f) > 0.01f) {
+            std::fprintf(stderr, "FAIL [sys_bridge]: center mapping (%f,%f)\n", nx, ny);
+            return 11;
+        }
+        std::printf("PASS [sys_bridge]: letterbox & reverse click mapping verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }
@@ -301,6 +352,10 @@ int main(int argc, char** argv) {
     bool headlessFlag = false;
     bool minimizedFlag = false;
     bool showUiFlag = false;
+    bool serviceFlag = false;
+    bool systemAgentFlag = false;
+    bool installServiceFlag = false;
+    bool uninstallServiceFlag = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -318,13 +373,33 @@ int main(int argc, char** argv) {
             minimizedFlag = true;
         } else if (arg == "--show-ui") {
             showUiFlag = true;
+        } else if (arg == "--service") {
+            serviceFlag = true;
+        } else if (arg == "--system-agent") {
+            systemAgentFlag = true;
+        } else if (arg == "--install-service") {
+            installServiceFlag = true;
+        } else if (arg == "--uninstall-service") {
+            uninstallServiceFlag = true;
         } else if (arg == "--pin" && i + 1 < argc) {
             pinOverride = argv[++i];
         }
     }
 
     int rc = 0;
-    if (installFlag) {
+    if (serviceFlag) {
+        rc = desk2xr::run_system_service();
+    } else if (systemAgentFlag) {
+        rc = desk2xr::run_system_agent();
+    } else if (installServiceFlag) {
+        bool ok = desk2xr::install_system_service();
+        std::printf("Install service: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
+    } else if (uninstallServiceFlag) {
+        bool ok = desk2xr::uninstall_system_service();
+        std::printf("Uninstall service: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
+    } else if (installFlag) {
         std::wstring msg;
         bool ok = desk2xr::install_host_to_local_appdata(true, msg);
         std::printf("Install: %s\n", ok ? "OK" : "FAILED");

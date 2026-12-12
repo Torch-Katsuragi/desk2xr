@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include "sys_bridge_win.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -54,13 +55,17 @@ public:
             std::lock_guard<std::mutex> lk(m_mtx);
             toRelease.swap(m_held);
         }
+        bool useSys = SysBridgeClient::instance().is_secure_desktop_active() ||
+                      is_hwnd_elevated(GetForegroundWindow());
         for (const auto& e : toRelease) {
             INPUT inp{};
             inp.type = INPUT_KEYBOARD;
             inp.ki.wVk = e.vk;
             inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(e.vk, MAPVK_VK_TO_VSC));
             inp.ki.dwFlags = KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
-            SendInput(1, &inp, sizeof(INPUT));
+            if (!useSys || !SysBridgeClient::instance().send_inputs(&inp, 1)) {
+                SendInput(1, &inp, sizeof(INPUT));
+            }
         }
     }
 
@@ -73,6 +78,15 @@ private:
     std::vector<Entry> m_held;
 };
 
+inline void send_inputs_smart(const INPUT* inps, UINT count) {
+    if (!inps || count == 0) return;
+    if (SysBridgeClient::instance().is_secure_desktop_active() ||
+        is_hwnd_elevated(GetForegroundWindow())) {
+        if (SysBridgeClient::instance().send_inputs(inps, count)) return;
+    }
+    SendInput(count, const_cast<LPINPUT>(inps), sizeof(INPUT));
+}
+
 inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeysTracker& tracker) {
     if (vk == 0 || vk > 255) return;
     tracker.set_key(vk, isDown, isExtended);
@@ -81,7 +95,7 @@ inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeys
     inp.ki.wVk = vk;
     inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
     inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (isExtended ? KEYEVENTF_EXTENDEDKEY : 0);
-    SendInput(1, &inp, sizeof(INPUT));
+    send_inputs_smart(&inp, 1);
 }
 
 inline void inject_unicode_unit(uint16_t utf16Unit) {
@@ -94,7 +108,7 @@ inline void inject_unicode_unit(uint16_t utf16Unit) {
     inps[1].type = INPUT_KEYBOARD;
     inps[1].ki.wScan = utf16Unit;
     inps[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-    SendInput(2, inps, sizeof(INPUT));
+    send_inputs_smart(inps, 2);
 }
 
 inline bool open_clipboard_retry() {
@@ -178,7 +192,7 @@ inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV, bool
 
         inps[3] = inps[0];
         inps[3].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(4, inps, sizeof(INPUT));
+        send_inputs_smart(inps, 4);
 
         if (preservePrevious && hadPrev && !prevText.empty()) {
             std::thread([prev = std::move(prevText)]() {
@@ -231,6 +245,9 @@ inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX,
         inp.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(btnOrDelta));
     }
 
+    if (SysBridgeClient::instance().is_point_or_fg_elevated(px, py)) {
+        if (SysBridgeClient::instance().send_inputs(&inp, 1)) return;
+    }
     SendInput(1, &inp, sizeof(INPUT));
 }
 
@@ -320,7 +337,9 @@ public:
                  py >= m_deviceDisplayRect.top && py < m_deviceDisplayRect.bottom);
             bool forceMouse = !m_device || !insideDeviceRect || hasNegativeVirtualOrigin ||
                 (m_forceMouseOnNegativeCoords && (px < 0 || py < 0)) ||
-                (m_forceMouseOnNonPrimary && !is_point_on_primary(px, py));
+                (m_forceMouseOnNonPrimary && !is_point_on_primary(px, py)) ||
+                (SysBridgeClient::instance().is_available() &&
+                 SysBridgeClient::instance().is_point_or_fg_elevated(px, py));
 
             if (forceMouse && count_active_touch_slots_locked() == 0 && count_active_mouse_fallback_slots_locked() == 0) {
                 m_slots[idx] = { true, true, sessionId, clientSlot, px, py, normX, normY, targetRect };

@@ -1447,6 +1447,11 @@ class LauncherActivity : AppCompatActivity() {
                         var lastSt: DisplayState? = null
                         withContext(Dispatchers.IO) {
                             for (m in targets) {
+                                MonitorControlPrefs.setPreferredPixelArea(
+                                    this@LauncherActivity,
+                                    m.id,
+                                    opt.width.toLong() * opt.height.toLong()
+                                )
                                 lastSt = Desk2XRProtocol.setMonitorResolution(
                                     ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
                                     m.id, opt.width, opt.height, opt.hz, opt.dpi

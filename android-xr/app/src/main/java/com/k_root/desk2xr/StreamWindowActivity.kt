@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -40,7 +41,10 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.sqrt
 
 class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
@@ -79,6 +83,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var codecIs10Bit = false
     private var lastAppliedXrW = 0
     private var lastAppliedXrH = 0
+    private var suppressAspectAdaptUntilMs = 0L
+    private var lastUserDragW = 0
+    private var lastUserDragH = 0
+    private var pendingSnapToUserArea = false
+    private val aspectAdaptInFlight = AtomicBoolean(false)
+    private val aspectAdaptRunnable = Runnable { performDebouncedAspectAdapt() }
 
     private var touchInputEnabled = true
     private var preferTouchMode = true
@@ -160,6 +170,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         buildUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
         applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked)
+        suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
 
@@ -180,6 +191,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        mainHandler.removeCallbacks(aspectAdaptRunnable)
         onStateChanged = null
         StreamWindowRegistry.unregister(streamUriStr, this)
         try { streamSocket?.close() } catch (_: Exception) {}
@@ -228,6 +240,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.post {
             aspectRatioLocked = locked
             MonitorControlPrefs.setAspectLocked(this, srcType, srcId, locked)
+            mainHandler.removeCallbacks(aspectAdaptRunnable)
+            suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
             val w = if (codecWidth > 0) codecWidth else initSrcW
             val h = if (codecHeight > 0) codecHeight else initSrcH
             applyXrPreferredAspectRatio(w, h, locked)
@@ -341,8 +355,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         rootFrame.addView(imeCatcher)
 
-        rootFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        rootFrame.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
             updateSurfaceAspectRatio()
+            val nw = r - l
+            val nh = b - t
+            val ow = or_ - ol
+            val obh = ob - ot
+            if (nw != ow || nh != obh) {
+                scheduleAspectAdaptIfNeeded(nw, nh)
+            }
         }
 
         setContentView(rootFrame)
@@ -1016,14 +1037,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun requestXrSpatialPixelSize(rawW: Int, rawH: Int) {
         if (rawW <= 0 || rawH <= 0) return
-        var targetW = rawW.coerceAtLeast(800)
-        var targetH = rawH.coerceAtLeast(480)
+        var targetW = rawW
+        var targetH = rawH
+        val minEdge = 480
+        if (targetW < minEdge || targetH < minEdge) {
+            val up = maxOf(minEdge.toFloat() / targetW.toFloat(), minEdge.toFloat() / targetH.toFloat())
+            targetW = (targetW * up).toInt().coerceAtLeast(minEdge)
+            targetH = (targetH * up).toInt().coerceAtLeast(minEdge)
+        }
         val maxW = 3408
         val maxH = 2396
         if (targetW > maxW || targetH > maxH) {
             val scale = minOf(maxW.toFloat() / targetW.toFloat(), maxH.toFloat() / targetH.toFloat())
-            targetW = (targetW * scale).toInt().coerceAtLeast(800)
-            targetH = (targetH * scale).toInt().coerceAtLeast(480)
+            targetW = (targetW * scale).toInt().coerceAtLeast(minEdge)
+            targetH = (targetH * scale).toInt().coerceAtLeast(minEdge)
         }
         try {
             val extClass = try {
@@ -1200,6 +1227,51 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun scheduleAspectAdaptIfNeeded(nw: Int, nh: Int) {
+        if (srcType != "monitor" || !srcId.startsWith("VIRTUAL") || aspectRatioLocked) return
+        if (nw < 320 || nh < 320 || codecWidth <= 0 || codecHeight <= 0) return
+        if (SystemClock.uptimeMillis() < suppressAspectAdaptUntilMs) return
+        val winRatio = nw.toFloat() / nh.toFloat()
+        val vidRatio = codecWidth.toFloat() / codecHeight.toFloat()
+        if (abs(ln((winRatio / vidRatio).toDouble())) < 0.075) return
+        lastUserDragW = nw
+        lastUserDragH = nh
+        mainHandler.removeCallbacks(aspectAdaptRunnable)
+        mainHandler.postDelayed(aspectAdaptRunnable, 480L)
+    }
+
+    private fun performDebouncedAspectAdapt() {
+        if (stopFlag.get() || srcType != "monitor" || !srcId.startsWith("VIRTUAL") || aspectRatioLocked) return
+        val nw = rootFrame.width
+        val nh = rootFrame.height
+        if (nw < 320 || nh < 320 || codecWidth <= 0 || codecHeight <= 0) return
+        val winRatio = nw.toFloat() / nh.toFloat()
+        val vidRatio = codecWidth.toFloat() / codecHeight.toFloat()
+        if (abs(ln((winRatio / vidRatio).toDouble())) < 0.075) return
+        if (hostIp.isEmpty() || token.isEmpty()) return
+        if (!aspectAdaptInFlight.compareAndSet(false, true)) return
+
+        lastUserDragW = nw
+        lastUserDragH = nh
+        val savedArea = MonitorControlPrefs.getPreferredPixelArea(this, srcId)
+        val anchorArea = if (savedArea > 0L) savedArea else (codecWidth.toLong() * codecHeight.toLong())
+        suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 2600L
+        pendingSnapToUserArea = true
+
+        Thread {
+            try {
+                val res = Desk2XRProtocol.adaptMonitorAspect(hostIp, hostPort, token, srcId, winRatio, anchorArea)
+                if (!res.changed || (res.appliedWidth == codecWidth && res.appliedHeight == codecHeight)) {
+                    mainHandler.post { pendingSnapToUserArea = false }
+                }
+            } catch (_: Exception) {
+                mainHandler.post { pendingSnapToUserArea = false }
+            } finally {
+                aspectAdaptInFlight.set(false)
+            }
+        }.start()
+    }
+
     private fun onCodecConfigured(w: Int, h: Int) {
         mainHandler.post {
             surfaceView.holder.setFixedSize(w, h)
@@ -1207,7 +1279,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (w != lastAppliedXrW || h != lastAppliedXrH) {
                 lastAppliedXrW = w
                 lastAppliedXrH = h
-                requestXrSpatialPixelSize(w, h)
+                suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
+                if (pendingSnapToUserArea && lastUserDragW > 0 && lastUserDragH > 0) {
+                    pendingSnapToUserArea = false
+                    val userArea = lastUserDragW.toDouble() * lastUserDragH.toDouble()
+                    val newRatio = w.toDouble() / h.toDouble()
+                    val snapH = sqrt(userArea / newRatio).toInt().coerceAtLeast(480)
+                    val snapW = (snapH * newRatio).toInt().coerceAtLeast(480)
+                    requestXrSpatialPixelSize(snapW, snapH)
+                } else {
+                    requestXrSpatialPixelSize(w, h)
+                }
                 applyXrPreferredAspectRatio(w, h, aspectRatioLocked)
             }
         }
