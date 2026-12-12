@@ -1661,7 +1661,6 @@ class LauncherActivity : AppCompatActivity() {
                     res.monitors.size,
                     res.windows.size
                 )
-                Toast.makeText(this@LauncherActivity, uiS.layoutUpdatedToast, Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 try {
                     val res = withContext(Dispatchers.IO) {
