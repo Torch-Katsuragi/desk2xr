@@ -1,0 +1,646 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000006
+#endif
+
+#include <winsock2.h>
+#include <windows.h>
+#include <gdiplus.h>
+#include <imm.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "input.hpp"
+#include "i18n_win.hpp"
+
+namespace desk2xr {
+
+constexpr uint32_t KDK1_MAGIC = 0x4B444B31u; // 'KDK1'
+constexpr uint16_t KDK_CMD_HEARTBEAT        = 1;
+constexpr uint16_t KDK_CMD_COMMIT_TEXT      = 2;
+constexpr uint16_t KDK_CMD_COMPOSING_TEXT   = 3;
+constexpr uint16_t KDK_CMD_KEY_ACTION       = 4;
+constexpr uint16_t KDK_CMD_HOST_STOPPED     = 5;
+constexpr uint16_t KDK_CMD_CLIENT_STOP      = 6;
+constexpr uint16_t KDK_CMD_SET_PC_CLIPBOARD = 7;
+
+constexpr uint16_t KDK_MOD_SHIFT = 0x0100u;
+constexpr uint16_t KDK_MOD_CTRL  = 0x0200u;
+constexpr uint16_t KDK_MOD_ALT   = 0x0400u;
+
+constexpr uint16_t KDK_ACT_BACKSPACE  = 1;
+constexpr uint16_t KDK_ACT_DELETE     = 2;
+constexpr uint16_t KDK_ACT_ENTER      = 3;
+constexpr uint16_t KDK_ACT_TAB        = 4;
+constexpr uint16_t KDK_ACT_ESCAPE     = 5;
+constexpr uint16_t KDK_ACT_LEFT       = 6;
+constexpr uint16_t KDK_ACT_RIGHT      = 7;
+constexpr uint16_t KDK_ACT_UP         = 8;
+constexpr uint16_t KDK_ACT_DOWN       = 9;
+constexpr uint16_t KDK_ACT_HOME       = 10;
+constexpr uint16_t KDK_ACT_END        = 11;
+constexpr uint16_t KDK_ACT_PAGE_UP    = 12;
+constexpr uint16_t KDK_ACT_PAGE_DOWN  = 13;
+constexpr uint16_t KDK_ACT_SELECT_ALL = 20;
+constexpr uint16_t KDK_ACT_CUT        = 21;
+constexpr uint16_t KDK_ACT_COPY       = 22;
+constexpr uint16_t KDK_ACT_PASTE      = 23;
+constexpr uint16_t KDK_ACT_UNDO       = 24;
+constexpr uint16_t KDK_ACT_REDO       = 25;
+
+#pragma pack(push, 1)
+struct KdkHeader {
+    uint32_t magic;
+    uint16_t cmd;
+    uint16_t arg1;
+    uint32_t payloadLen;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(KdkHeader) == 12, "KdkHeader must be 12 bytes");
+
+inline std::vector<uint8_t> serialize_kdk_packet(uint16_t cmd, uint16_t arg1, const std::string& payload) {
+    KdkHeader hdr{};
+    hdr.magic = KDK1_MAGIC;
+    hdr.cmd = cmd;
+    hdr.arg1 = arg1;
+    hdr.payloadLen = static_cast<uint32_t>(std::min<size_t>(payload.size(), 65536));
+    std::vector<uint8_t> buf(sizeof(KdkHeader) + hdr.payloadLen);
+    std::memcpy(buf.data(), &hdr, sizeof(KdkHeader));
+    if (hdr.payloadLen > 0) {
+        std::memcpy(buf.data() + sizeof(KdkHeader), payload.data(), hdr.payloadLen);
+    }
+    return buf;
+}
+
+inline bool parse_kdk_header(const uint8_t* bytes, size_t len, KdkHeader& outHdr) {
+    if (!bytes || len < sizeof(KdkHeader)) return false;
+    std::memcpy(&outHdr, bytes, sizeof(KdkHeader));
+    if (outHdr.magic != KDK1_MAGIC) return false;
+    if (outHdr.payloadLen > 65536u) return false;
+    return true;
+}
+
+inline bool test_kdk_protocol_roundtrip() {
+    const std::string sample = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9EIME\xF0\x9F\x8E\xAE";
+    auto pkt = serialize_kdk_packet(KDK_CMD_COMMIT_TEXT, KDK_ACT_PASTE | KDK_MOD_CTRL, sample);
+    if (pkt.size() != sizeof(KdkHeader) + sample.size()) return false;
+    KdkHeader hdr{};
+    if (!parse_kdk_header(pkt.data(), pkt.size(), hdr)) return false;
+    if (hdr.magic != KDK1_MAGIC || hdr.cmd != KDK_CMD_COMMIT_TEXT) return false;
+    if (hdr.arg1 != (KDK_ACT_PASTE | KDK_MOD_CTRL) || hdr.payloadLen != sample.size()) return false;
+    std::string decoded(reinterpret_cast<const char*>(pkt.data() + sizeof(KdkHeader)), hdr.payloadLen);
+    return decoded == sample;
+}
+
+class PcKeyboardBridgeSession {
+public:
+    static void run(SOCKET s, const std::string& clientIp, const std::string& uiLang, std::atomic<bool>& serverStop) {
+        std::atomic<bool> sessionAlive{ true };
+        {
+            std::lock_guard<std::mutex> lk(active_mutex());
+            if (active_alive_ptr()) {
+                active_alive_ptr()->store(false);
+            }
+            if (active_hwnd()) {
+                PostMessageW(active_hwnd(), WM_CLOSE, 0, 0);
+            }
+            active_alive_ptr() = &sessionAlive;
+        }
+
+        int noDelay = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+
+        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-kb\r\nCache-Control: no-cache\r\n\r\n";
+        int hdrLen = static_cast<int>(std::strlen(okHdr));
+        int sent = 0;
+        while (sent < hdrLen) {
+            int n = send(s, okHdr + sent, hdrLen - sent, 0);
+            if (n <= 0) {
+                clear_active_if(&sessionAlive);
+                return;
+            }
+            sent += n;
+        }
+
+        std::printf("[kb_bridge] Session started (%s)\n", clientIp.c_str());
+        std::fflush(stdout);
+
+        SessionCtx ctx(s, uiLang, sessionAlive, serverStop);
+        ctx.run_loop();
+
+        clear_active_if(&sessionAlive);
+        std::printf("[kb_bridge] Session ended (%s)\n", clientIp.c_str());
+        std::fflush(stdout);
+    }
+
+private:
+    static std::mutex& active_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::atomic<bool>*& active_alive_ptr() {
+        static std::atomic<bool>* p = nullptr;
+        return p;
+    }
+    static HWND& active_hwnd() {
+        static HWND hw = nullptr;
+        return hw;
+    }
+    static void clear_active_if(std::atomic<bool>* ptr) {
+        std::lock_guard<std::mutex> lk(active_mutex());
+        if (active_alive_ptr() == ptr) {
+            active_alive_ptr() = nullptr;
+            active_hwnd() = nullptr;
+        }
+    }
+
+    struct SessionCtx {
+        SOCKET sock;
+        std::string lang;
+        std::atomic<bool>& alive;
+        std::atomic<bool>& serverStop;
+        std::mutex sendMtx;
+        std::atomic<int64_t> lastClientActivityMs{ now_ms() };
+        HWND hwnd = nullptr;
+        HWND prevFg = nullptr;
+        HHOOK hook = nullptr;
+        bool isImeComposing = false;
+        wchar_t pendingHighSurrogate = 0;
+        RECT stopBtnRc{};
+        std::thread readerThread;
+
+        static constexpr UINT WM_HOST_STOP      = WM_APP + 1;
+        static constexpr UINT WM_RECLAIM_FOCUS  = WM_APP + 2;
+        static constexpr UINT_PTR TIMER_ID      = 101;
+
+        SessionCtx(SOCKET s, const std::string& l, std::atomic<bool>& a, std::atomic<bool>& ss)
+            : sock(s), lang(l), alive(a), serverStop(ss) {}
+
+        static int64_t now_ms() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        }
+
+        static SessionCtx*& hook_ctx() {
+            static SessionCtx* c = nullptr;
+            return c;
+        }
+
+        static std::string utf16_to_utf8(const wchar_t* ws, int wlen) {
+            if (!ws || wlen <= 0) return {};
+            int ulen = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
+            if (ulen <= 0) return {};
+            std::string out(static_cast<size_t>(ulen), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, ws, wlen, out.data(), ulen, nullptr, nullptr);
+            return out;
+        }
+
+        static bool is_modifier_vk(DWORD vk) {
+            return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                   vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                   vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                   vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL ||
+                   vk == VK_NUMLOCK || vk == VK_SCROLL;
+        }
+
+        static uint16_t current_mod_flags() {
+            uint16_t m = 0;
+            if (GetKeyState(VK_SHIFT) & 0x8000) m |= KDK_MOD_SHIFT;
+            if (GetKeyState(VK_CONTROL) & 0x8000) m |= KDK_MOD_CTRL;
+            if (GetKeyState(VK_MENU) & 0x8000) m |= KDK_MOD_ALT;
+            return m;
+        }
+
+        static uint16_t map_nav_vk(WPARAM vk) {
+            switch (vk) {
+                case VK_BACK:   return KDK_ACT_BACKSPACE;
+                case VK_DELETE: return KDK_ACT_DELETE;
+                case VK_RETURN: return KDK_ACT_ENTER;
+                case VK_TAB:    return KDK_ACT_TAB;
+                case VK_ESCAPE: return KDK_ACT_ESCAPE;
+                case VK_LEFT:   return KDK_ACT_LEFT;
+                case VK_RIGHT:  return KDK_ACT_RIGHT;
+                case VK_UP:     return KDK_ACT_UP;
+                case VK_DOWN:   return KDK_ACT_DOWN;
+                case VK_HOME:   return KDK_ACT_HOME;
+                case VK_END:    return KDK_ACT_END;
+                case VK_PRIOR:  return KDK_ACT_PAGE_UP;
+                case VK_NEXT:   return KDK_ACT_PAGE_DOWN;
+                default:        return 0;
+            }
+        }
+
+        bool send_packet(uint16_t cmd, uint16_t arg1 = 0, const std::string& payload = {}) {
+            auto pkt = serialize_kdk_packet(cmd, arg1, payload);
+            std::lock_guard<std::mutex> lk(sendMtx);
+            size_t off = 0;
+            while (off < pkt.size()) {
+                int n = send(sock, reinterpret_cast<const char*>(pkt.data() + off),
+                             static_cast<int>(pkt.size() - off), 0);
+                if (n <= 0) {
+                    alive.store(false);
+                    return false;
+                }
+                off += static_cast<size_t>(n);
+            }
+            return true;
+        }
+
+        static bool recv_exact_sock(SOCKET s, void* buf, size_t len) {
+            uint8_t* p = static_cast<uint8_t*>(buf);
+            size_t off = 0;
+            while (off < len) {
+                int n = recv(s, reinterpret_cast<char*>(p + off), static_cast<int>(len - off), 0);
+                if (n <= 0) return false;
+                off += static_cast<size_t>(n);
+            }
+            return true;
+        }
+
+        static LRESULT CALLBACK LowLevelKbProc(int nCode, WPARAM wp, LPARAM lp) {
+            SessionCtx* ctx = hook_ctx();
+            if (nCode == HC_ACTION && ctx && ctx->alive.load()) {
+                const KBDLLHOOKSTRUCT* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+                if ((kb->flags & LLKHF_INJECTED) != 0) {
+                    return CallNextHookEx(nullptr, nCode, wp, lp);
+                }
+                if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+                    bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    if (kb->vkCode == 'K' && ctrl && alt) {
+                        if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_HOST_STOP, 0, 0);
+                        return 1;
+                    }
+                    if (ctx->hwnd && GetForegroundWindow() != ctx->hwnd && !is_modifier_vk(kb->vkCode)) {
+                        PostMessageW(ctx->hwnd, WM_RECLAIM_FOCUS, static_cast<WPARAM>(kb->vkCode), 0);
+                        return 1;
+                    }
+                }
+            }
+            return CallNextHookEx(nullptr, nCode, wp, lp);
+        }
+
+        void claim_foreground_focus() {
+            if (!hwnd || !IsWindow(hwnd)) return;
+            INPUT inp{};
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = 0xFC;
+            inp.ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(1, &inp, sizeof(INPUT));
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+        }
+
+        void handle_ime_composition(LPARAM lParam) {
+            HIMC hImc = ImmGetContext(hwnd);
+            if (!hImc) return;
+            if (lParam & GCS_RESULTSTR) {
+                LONG bytes = ImmGetCompositionStringW(hImc, GCS_RESULTSTR, nullptr, 0);
+                if (bytes > 0) {
+                    std::wstring ws(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                    LONG copied = ImmGetCompositionStringW(hImc, GCS_RESULTSTR, ws.data(), bytes);
+                    if (copied > 0) {
+                        int wcharCount = static_cast<int>(copied / sizeof(wchar_t));
+                        std::string utf8 = utf16_to_utf8(ws.data(), wcharCount);
+                        if (!utf8.empty()) {
+                            send_packet(KDK_CMD_COMMIT_TEXT, 0, utf8);
+                        }
+                    }
+                }
+            }
+            if (lParam & GCS_COMPSTR) {
+                LONG bytes = ImmGetCompositionStringW(hImc, GCS_COMPSTR, nullptr, 0);
+                std::string utf8;
+                if (bytes > 0) {
+                    std::wstring ws(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                    LONG copied = ImmGetCompositionStringW(hImc, GCS_COMPSTR, ws.data(), bytes);
+                    if (copied > 0) {
+                        int wcharCount = static_cast<int>(copied / sizeof(wchar_t));
+                        utf8 = utf16_to_utf8(ws.data(), wcharCount);
+                    }
+                }
+                send_packet(KDK_CMD_COMPOSING_TEXT, 0, utf8);
+            }
+            ImmReleaseContext(hwnd, hImc);
+        }
+
+        void paint_pill(HWND hw) {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hw, &ps);
+            RECT rc{};
+            GetClientRect(hw, &rc);
+
+            Gdiplus::Graphics g(hdc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, 17, 24, 39));
+            g.FillRectangle(&bgBrush, 0, 0, rc.right, rc.bottom);
+
+            Gdiplus::Pen borderPen(Gdiplus::Color(255, 16, 185, 129), 2.0f);
+            g.DrawRectangle(&borderPen, 1, 1, rc.right - 2, rc.bottom - 2);
+
+            Gdiplus::SolidBrush dotBrush(Gdiplus::Color(255, 16, 185, 129));
+            int pad = std::max(10, static_cast<int>(rc.bottom) / 4);
+            int dotSz = std::max(8, static_cast<int>(rc.bottom) / 5);
+            g.FillEllipse(&dotBrush, pad, (static_cast<int>(rc.bottom) - dotSz) / 2, dotSz, dotSz);
+
+            bool isJa = (lang == "ja");
+            const wchar_t* label = isJa
+                ? L"XR \u3078\u30AD\u30FC\u30DC\u30FC\u30C9\u5165\u529B\u4E2D (Ctrl+Alt+K \u3067\u7D42\u4E86)"
+                : L"Typing to XR (Ctrl+Alt+K to stop)";
+            const wchar_t* btnText = isJa ? L"\u505C\u6B62" : L"Stop";
+
+            int btnW = std::max(64, static_cast<int>(rc.bottom) * 3 / 2);
+            int btnH = static_cast<int>(rc.bottom) - pad;
+            int btnX = static_cast<int>(rc.right) - btnW - (pad / 2);
+            int btnY = (static_cast<int>(rc.bottom) - btnH) / 2;
+            stopBtnRc = { btnX, btnY, btnX + btnW, btnY + btnH };
+
+            Gdiplus::SolidBrush btnBrush(Gdiplus::Color(255, 239, 68, 68));
+            g.FillRectangle(&btnBrush, btnX, btnY, btnW, btnH);
+
+            float fontPx = std::max(12.0f, static_cast<float>(rc.bottom) * 0.30f);
+            Gdiplus::FontFamily ff(L"Segoe UI");
+            Gdiplus::Font font(&ff, fontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 248, 250, 252));
+
+            Gdiplus::StringFormat sfLeft;
+            sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+            sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::RectF txtRc(
+                static_cast<float>(pad + dotSz + 8), 0.0f,
+                static_cast<float>(btnX - (pad + dotSz + 14)), static_cast<float>(rc.bottom)
+            );
+            g.DrawString(label, -1, &font, txtRc, &sfLeft, &whiteBrush);
+
+            Gdiplus::StringFormat sfCenter;
+            sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            Gdiplus::RectF btnRcF(
+                static_cast<float>(btnX), static_cast<float>(btnY),
+                static_cast<float>(btnW), static_cast<float>(btnH)
+            );
+            g.DrawString(btnText, -1, &font, btnRcF, &sfCenter, &whiteBrush);
+
+            EndPaint(hw, &ps);
+        }
+
+        static LRESULT CALLBACK CaptureWndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+            if (msg == WM_NCCREATE) {
+                auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+                SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                return DefWindowProcW(hw, msg, wp, lp);
+            }
+            auto* self = reinterpret_cast<SessionCtx*>(GetWindowLongPtrW(hw, GWLP_USERDATA));
+            if (!self) return DefWindowProcW(hw, msg, wp, lp);
+
+            switch (msg) {
+                case WM_PAINT:
+                    self->paint_pill(hw);
+                    return 0;
+
+                case WM_LBUTTONDOWN: {
+                    POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+                    if (PtInRect(&self->stopBtnRc, pt)) {
+                        PostMessageW(hw, WM_HOST_STOP, 0, 0);
+                        return 0;
+                    }
+                    self->claim_foreground_focus();
+                    return 0;
+                }
+
+                case WM_HOST_STOP:
+                    self->send_packet(KDK_CMD_HOST_STOPPED);
+                    self->alive.store(false);
+                    DestroyWindow(hw);
+                    return 0;
+
+                case WM_RECLAIM_FOCUS:
+                    self->claim_foreground_focus();
+                    if (uint16_t act = map_nav_vk(wp)) {
+                        self->send_packet(KDK_CMD_KEY_ACTION, act | current_mod_flags());
+                    }
+                    return 0;
+
+                case WM_IME_STARTCOMPOSITION:
+                    self->isImeComposing = true;
+                    return 0;
+
+                case WM_IME_COMPOSITION:
+                    self->handle_ime_composition(lp);
+                    return 0;
+
+                case WM_IME_ENDCOMPOSITION:
+                    self->isImeComposing = false;
+                    self->send_packet(KDK_CMD_COMPOSING_TEXT, 0, "");
+                    return 0;
+
+                case WM_KEYDOWN:
+                case WM_SYSKEYDOWN: {
+                    if (wp == VK_PROCESSKEY || self->isImeComposing) {
+                        return DefWindowProcW(hw, msg, wp, lp);
+                    }
+                    uint16_t mods = current_mod_flags();
+                    bool ctrl = (mods & KDK_MOD_CTRL) != 0;
+                    bool alt = (mods & KDK_MOD_ALT) != 0;
+                    bool shift = (mods & KDK_MOD_SHIFT) != 0;
+                    if (ctrl && !alt) {
+                        if (wp == 'A') { self->send_packet(KDK_CMD_KEY_ACTION, KDK_ACT_SELECT_ALL | mods); return 0; }
+                        if (wp == 'C') { self->send_packet(KDK_CMD_KEY_ACTION, KDK_ACT_COPY | mods); return 0; }
+                        if (wp == 'X') { self->send_packet(KDK_CMD_KEY_ACTION, KDK_ACT_CUT | mods); return 0; }
+                        if (wp == 'V') {
+                            std::string clipText;
+                            get_clipboard_utf8(clipText);
+                            self->send_packet(KDK_CMD_KEY_ACTION, KDK_ACT_PASTE | mods, clipText);
+                            return 0;
+                        }
+                        if (wp == 'Z') {
+                            self->send_packet(KDK_CMD_KEY_ACTION, (shift ? KDK_ACT_REDO : KDK_ACT_UNDO) | mods);
+                            return 0;
+                        }
+                        if (wp == 'Y') { self->send_packet(KDK_CMD_KEY_ACTION, KDK_ACT_REDO | mods); return 0; }
+                    }
+                    if (uint16_t act = map_nav_vk(wp)) {
+                        self->send_packet(KDK_CMD_KEY_ACTION, act | mods);
+                        return 0;
+                    }
+                    return DefWindowProcW(hw, msg, wp, lp);
+                }
+
+                case WM_CHAR: {
+                    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                    if (ctrl && !alt) return 0;
+                    wchar_t ch = static_cast<wchar_t>(wp);
+                    if (ch < 0x20 || ch == 0x7F) return 0;
+                    if (IS_HIGH_SURROGATE(ch)) {
+                        self->pendingHighSurrogate = ch;
+                        return 0;
+                    }
+                    if (IS_LOW_SURROGATE(ch) && self->pendingHighSurrogate != 0) {
+                        wchar_t pair[2] = { self->pendingHighSurrogate, ch };
+                        self->pendingHighSurrogate = 0;
+                        std::string utf8 = utf16_to_utf8(pair, 2);
+                        if (!utf8.empty()) self->send_packet(KDK_CMD_COMMIT_TEXT, 0, utf8);
+                        return 0;
+                    }
+                    self->pendingHighSurrogate = 0;
+                    std::string utf8 = utf16_to_utf8(&ch, 1);
+                    if (!utf8.empty()) self->send_packet(KDK_CMD_COMMIT_TEXT, 0, utf8);
+                    return 0;
+                }
+
+                case WM_TIMER: {
+                    if (wp == TIMER_ID) {
+                        static thread_local int tick = 0;
+                        tick++;
+                        if (tick % 2 == 0) {
+                            self->send_packet(KDK_CMD_HEARTBEAT);
+                        }
+                        int64_t age = now_ms() - self->lastClientActivityMs.load();
+                        if (!self->alive.load() || self->serverStop.load() || age > 6000) {
+                            DestroyWindow(hw);
+                        }
+                    }
+                    return 0;
+                }
+
+                case WM_CLOSE:
+                    DestroyWindow(hw);
+                    return 0;
+
+                case WM_DESTROY:
+                    KillTimer(hw, TIMER_ID);
+                    PostQuitMessage(0);
+                    return 0;
+            }
+            return DefWindowProcW(hw, msg, wp, lp);
+        }
+
+        void run_loop() {
+            readerThread = std::thread([this]() {
+                uint8_t hdrBytes[sizeof(KdkHeader)]{};
+                std::string payload;
+                while (alive.load() && !serverStop.load()) {
+                    if (!recv_exact_sock(sock, hdrBytes, sizeof(KdkHeader))) {
+                        alive.store(false);
+                        break;
+                    }
+                    KdkHeader hdr{};
+                    if (!parse_kdk_header(hdrBytes, sizeof(KdkHeader), hdr)) {
+                        alive.store(false);
+                        break;
+                    }
+                    payload.clear();
+                    if (hdr.payloadLen > 0) {
+                        payload.resize(hdr.payloadLen);
+                        if (!recv_exact_sock(sock, payload.data(), hdr.payloadLen)) {
+                            alive.store(false);
+                            break;
+                        }
+                    }
+                    lastClientActivityMs.store(now_ms());
+                    if (hdr.cmd == KDK_CMD_CLIENT_STOP) {
+                        alive.store(false);
+                        if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        break;
+                    } else if (hdr.cmd == KDK_CMD_SET_PC_CLIPBOARD) {
+                        if (!payload.empty()) {
+                            set_clipboard_utf8(payload, false, false);
+                        }
+                    }
+                }
+                if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            });
+
+            HINSTANCE hInst = GetModuleHandleW(nullptr);
+            const wchar_t* clsName = L"Desk2XRImeCaptureWnd";
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = CaptureWndProc;
+            wc.hInstance = hInst;
+            wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+            wc.lpszClassName = clsName;
+            RegisterClassExW(&wc);
+
+            UINT dpi = GetDpiForSystem();
+            if (dpi < 96) dpi = 96;
+            int w = MulDiv(420, static_cast<int>(dpi), 96);
+            int h = MulDiv(48, static_cast<int>(dpi), 96);
+            int primW = GetSystemMetrics(SM_CXSCREEN);
+            int x = std::max(0, (primW - w) / 2);
+            int y = MulDiv(16, static_cast<int>(dpi), 96);
+
+            prevFg = GetForegroundWindow();
+            hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                clsName,
+                L"Desk2XR PC Keyboard Bridge",
+                WS_POPUP | WS_VISIBLE,
+                x, y, w, h,
+                nullptr, nullptr, hInst, this
+            );
+
+            if (hwnd) {
+                {
+                    std::lock_guard<std::mutex> lk(active_mutex());
+                    if (active_alive_ptr() == &alive) {
+                        active_hwnd() = hwnd;
+                    }
+                }
+                ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+                claim_foreground_focus();
+                hook_ctx() = this;
+                hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKbProc, hInst, 0);
+                SetTimer(hwnd, TIMER_ID, 500, nullptr);
+
+                MSG msg{};
+                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            alive.store(false);
+            if (hook) {
+                UnhookWindowsHookEx(hook);
+                hook = nullptr;
+            }
+            if (hook_ctx() == this) {
+                hook_ctx() = nullptr;
+            }
+            if (hwnd && IsWindow(hwnd)) {
+                DestroyWindow(hwnd);
+            }
+            hwnd = nullptr;
+            shutdown(sock, SD_BOTH);
+            if (readerThread.joinable()) {
+                readerThread.join();
+            }
+            if (prevFg && IsWindow(prevFg)) {
+                SetForegroundWindow(prevFg);
+            }
+        }
+    };
+};
+
+} // namespace desk2xr

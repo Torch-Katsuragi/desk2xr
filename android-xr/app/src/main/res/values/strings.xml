@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Desk2XR</string>
+    <string name="ime_name">Desk2XR PC Keyboard</string>
+    <string name="ime_subtype_label">PC Keyboard (IME Bridge)</string>
 </resources>

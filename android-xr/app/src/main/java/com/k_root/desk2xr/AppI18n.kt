@@ -191,6 +191,22 @@ data class AppStrings(
     val streamDisconnectedRetry: String = "Disconnected — reconnecting...",
     val streamReconnecting: String = "Reconnecting...",
     val streamHostUnresponsiveFmt: String = "Host unresponsive — waiting for USB/Wi-Fi... (%1\$d)",
+
+    val pcKbOffBtn: String = "PC Key -> XR: OFF",
+    val pcKbOnBtn: String = "PC Key -> XR: ON",
+    val pcKbSetupTitle: String = "Use PC Keyboard in XR",
+    val pcKbSetupMsg: String = "To type directly from your PC physical keyboard (with PC IME conversion) into any XR app such as Chrome or YouTube, enable \"Desk2XR PC Keyboard\" once in Android Keyboard Settings and select it.\nYou can return to your usual keyboard in one tap when done.",
+    val pcKbOpenSettingsBtn: String = "Open Keyboard Settings",
+    val pcKbClipOnlyBtn: String = "Clipboard Relay Only",
+    val pcKbSelectPickerToast: String = "Select \"Desk2XR PC Keyboard\" from the list",
+    val pcKbStartedToast: String = "PC keyboard capture to XR enabled (Ctrl+Alt+K on PC to stop)",
+    val pcKbStoppedToast: String = "PC keyboard capture stopped",
+    val imeBarActiveLabel: String = "PC Keyboard -> XR Active",
+    val imeBarInactiveLabel: String = "PC Keyboard Relay: OFF",
+    val imeBarTurnOnBtn: String = "Turn ON",
+    val imeBarPasteBtn: String = "Paste",
+    val imeBarEnterBtn: String = "Enter",
+    val imeBarSwitchBackBtn: String = "Stop & Usual KB",
 )
 
 object AppI18n {
@@ -476,6 +492,22 @@ object AppI18n {
         streamDisconnectedRetry = "切断 — 再接続中...",
         streamReconnecting = "再接続中...",
         streamHostUnresponsiveFmt = "ホスト未応答 — USB/Wi-Fi待機中... (%1\$d)",
+
+        pcKbOffBtn = "PCキー→XR: OFF",
+        pcKbOnBtn = "PCキー→XR: ON",
+        pcKbSetupTitle = "PCキーボードをXR側へ取り込む",
+        pcKbSetupMsg = "ChromeやYouTubeなど他のXRアプリへPCのキーボード（日本語IME変換・Ctrl+C/V対応）から直接入力するには、一度だけAndroidのキーボード設定で「Desk2XR PC Keyboard」をONにして選択してください。\n使い終わったらワンタップで元のキーボードに戻せます。",
+        pcKbOpenSettingsBtn = "キーボード設定を開く",
+        pcKbClipOnlyBtn = "クリップボード中継のみ開始",
+        pcKbSelectPickerToast = "一覧から「Desk2XR PC Keyboard」を選択してください",
+        pcKbStartedToast = "PCキーボードのXR取り込みをONにしました（PC側 Ctrl+Alt+K でも終了可）",
+        pcKbStoppedToast = "PCキーボードのXR取り込みを終了しました",
+        imeBarActiveLabel = "PCキーボード入力中 (IME対応)",
+        imeBarInactiveLabel = "PCキーボード転送: OFF",
+        imeBarTurnOnBtn = "ONにする",
+        imeBarPasteBtn = "貼り付け",
+        imeBarEnterBtn = "Enter",
+        imeBarSwitchBackBtn = "終了・通常KBへ",
     )
 
     private fun compact(

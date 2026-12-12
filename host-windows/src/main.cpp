@@ -236,6 +236,15 @@ int run_self_test() {
         }
     }
 
+    // KDK1 keyboard bridge protocol roundtrip self-test
+    {
+        if (!test_kdk_protocol_roundtrip()) {
+            std::fprintf(stderr, "FAIL [kb_bridge]: KDK1 protocol roundtrip failed\n");
+            return 9;
+        }
+        std::printf("PASS [kb_bridge]: KDK1 protocol roundtrip verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

@@ -16,6 +16,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
@@ -23,6 +24,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -71,6 +73,7 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var boostBtn: Button
     private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
+    private lateinit var pcKbBtn: Button
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -89,12 +92,16 @@ class LauncherActivity : AppCompatActivity() {
     private var openGearMonitorId: String? = null
     private var observedStreamAct: StreamWindowActivity? = null
     private var isOnboardingShown = false
+    private var pendingImePickerOnResume = false
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
     }
     private val audioListener: () -> Unit = {
         updateAudioControlUi()
+    }
+    private val pcKbListener: () -> Unit = {
+        updatePcKbControlUi()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -109,7 +116,9 @@ class LauncherActivity : AppCompatActivity() {
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
         AudioBridge.addListener(audioListener)
+        PcKeyboardBridge.addListener(pcKbListener)
         updateAudioControlUi()
+        updatePcKbControlUi()
         startHeartbeatLoop()
         startThumbnailLoop()
         autoDiscoverAndLoad()
@@ -147,6 +156,20 @@ class LauncherActivity : AppCompatActivity() {
         StreamWindowRegistry.purgeZombieTasks(this)
         refreshToggleStates()
         updateAudioControlUi()
+        updatePcKbControlUi()
+        if (pendingImePickerOnResume) {
+            pendingImePickerOnResume = false
+            if (PcKeyboardBridge.isImeEnabled(this)) {
+                startPcKbCapture(clipOnly = false)
+                if (!PcKeyboardBridge.isImeSelected(this)) {
+                    Toast.makeText(this, AppI18n.s(this).pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
+                    displayStageFrame.postDelayed({
+                        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.showInputMethodPicker()
+                    }, 200)
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -160,6 +183,7 @@ class LauncherActivity : AppCompatActivity() {
         observedStreamAct = null
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
+        PcKeyboardBridge.removeListener(pcKbListener)
         scope.cancel()
     }
 
@@ -258,6 +282,9 @@ class LauncherActivity : AppCompatActivity() {
         btnAllMons = makeButton(s.expandAllMonitorsBtn, "#0EA5E9", Color.parseColor("#0B1120")) {
             toggleAllMonitors()
         }
+        pcKbBtn = makeButton(s.pcKbOffBtn, "#334155") {
+            onPcKbButtonClicked()
+        }
         vddRow.addView(modeBtn)
         vddRow.addView(virtLabel)
         vddRow.addView(btnVirtMinus)
@@ -267,7 +294,13 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(btnVirtPlus)
         vddRow.addView(spacer(10))
         vddRow.addView(btnAllMons)
-        root.addView(vddRow)
+        vddRow.addView(spacer(8))
+        vddRow.addView(pcKbBtn)
+        val vddScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(vddRow)
+        }
+        root.addView(vddScroll)
 
         // Row 2: Audio & Stream quality controls
         val audioRow = LinearLayout(this).apply {
@@ -610,6 +643,7 @@ class LauncherActivity : AppCompatActivity() {
         closeGearMenu()
         buildUi()
         updateAudioControlUi()
+        updatePcKbControlUi()
         lastDisplayState?.let { updateDisplayControlUi(it) }
         val connected = lastConnectedIp.isNotEmpty() && currentHost != null
         updateHostSelectorUi(connected)
@@ -1048,6 +1082,72 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun updatePcKbControlUi() {
+        if (!::pcKbBtn.isInitialized) return
+        val s = AppI18n.s(this)
+        if (PcKeyboardBridge.isRunning) {
+            pcKbBtn.text = s.pcKbOnBtn
+            pcKbBtn.setBackgroundColor(Color.parseColor("#10B981"))
+            pcKbBtn.setTextColor(Color.parseColor("#0B1120"))
+        } else {
+            pcKbBtn.text = s.pcKbOffBtn
+            pcKbBtn.setBackgroundColor(Color.parseColor("#334155"))
+            pcKbBtn.setTextColor(Color.WHITE)
+        }
+    }
+
+    private fun startPcKbCapture(clipOnly: Boolean) {
+        val s = AppI18n.s(this)
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty()) {
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+        PcKeyboardBridge.start(ip, port, token, this, currentHost?.hostId ?: "", clipOnly = clipOnly)
+        Toast.makeText(this, s.pcKbStartedToast, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun onPcKbButtonClicked() {
+        val s = AppI18n.s(this)
+        if (PcKeyboardBridge.isRunning) {
+            PcKeyboardBridge.stop(restoreKeyboard = true)
+            return
+        }
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty()) {
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!PcKeyboardBridge.isImeEnabled(this)) {
+            AlertDialog.Builder(this)
+                .setTitle(s.pcKbSetupTitle)
+                .setMessage(s.pcKbSetupMsg)
+                .setPositiveButton(s.pcKbOpenSettingsBtn) { _, _ ->
+                    pendingImePickerOnResume = true
+                    try {
+                        startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                    } catch (_: Exception) {
+                        pendingImePickerOnResume = false
+                    }
+                }
+                .setNeutralButton(s.pcKbClipOnlyBtn) { _, _ ->
+                    startPcKbCapture(clipOnly = true)
+                }
+                .setNegativeButton(s.cancelBtn, null)
+                .show()
+            return
+        }
+        startPcKbCapture(clipOnly = false)
+        if (!PcKeyboardBridge.isImeSelected(this)) {
+            Toast.makeText(this, s.pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showInputMethodPicker()
+        }
+    }
+
     private fun currentHostKey(): String {
         val hid = currentHost?.hostId
         if (!hid.isNullOrEmpty()) return hid
@@ -1112,6 +1212,7 @@ class LauncherActivity : AppCompatActivity() {
                         if (AudioBridge.speakerOn || AudioBridge.micOn) {
                             AudioBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
                         }
+                        PcKeyboardBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
                         updateHostSelectorUi(connected = true)
                         val uiS = AppI18n.s(this@LauncherActivity)
                         statusText.text = AppI18n.fmt(uiS.switchedToUsbFmt, wired.name, AppI18n.localizeVia(uiS, wired.via))
@@ -1141,6 +1242,7 @@ class LauncherActivity : AppCompatActivity() {
                             if (AudioBridge.speakerOn || AudioBridge.micOn) {
                                 AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
                             }
+                            PcKeyboardBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
                             updateHostSelectorUi(connected = true)
                             val uiS = AppI18n.s(this@LauncherActivity)
                             statusText.text = AppI18n.fmt(uiS.switchedRouteFmt, fallback.name, AppI18n.localizeVia(uiS, fallback.via))

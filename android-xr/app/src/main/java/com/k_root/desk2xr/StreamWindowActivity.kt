@@ -896,6 +896,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                             if (usbHost != null && !stopFlag.get() && !(currentIsUsb || hostIp == "127.0.0.1")) {
                                                 android.util.Log.i("Desk2XR", "USB bridge detected while streaming on Wi-Fi, upgrading to 127.0.0.1")
                                                 AudioBridge.notifyTransportSwitched("127.0.0.1", token, applicationContext, usbHost.hostId)
+                                                PcKeyboardBridge.notifyTransportSwitched("127.0.0.1", token, applicationContext, usbHost.hostId)
                                                 onTransportUpdated("127.0.0.1", token, true)
                                             }
                                         } catch (_: Exception) {

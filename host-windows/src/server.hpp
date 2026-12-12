@@ -13,6 +13,7 @@
 #include "encoder_nvenc.hpp"
 #include "input.hpp"
 #include "audio.hpp"
+#include "kb_bridge_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
 #include "usb_bridge.hpp"
@@ -807,6 +808,11 @@ private:
             return;
         }
 
+        if (method == "GET" && path == "/kb_bridge") {
+            handle_kb_bridge_session(s, clientIp);
+            return;
+        }
+
         send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
         } catch (...) {
         }
@@ -1390,6 +1396,11 @@ private:
 
         std::printf("[audio] Session ended (%s)\n", clientIp.c_str());
         std::fflush(stdout);
+    }
+
+    void handle_kb_bridge_session(SOCKET s, const std::string& clientIp) {
+        std::string resolvedLang = resolve_host_lang(ui_lang());
+        PcKeyboardBridgeSession::run(s, clientIp, resolvedLang, m_stop);
     }
 
     HostConfig m_cfg;
