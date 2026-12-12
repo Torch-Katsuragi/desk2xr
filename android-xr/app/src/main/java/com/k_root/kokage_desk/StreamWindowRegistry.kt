@@ -35,8 +35,6 @@ object StreamWindowRegistry {
         }
     }
 
-    internal fun triggerChanged() = notifyListeners()
-
     fun markLaunching(uri: Uri) {
         pendingLaunches[uri.toString()] = System.currentTimeMillis()
     }
@@ -60,7 +58,7 @@ object StreamWindowRegistry {
         if (prev != null && prev !== activity && !prev.isFinishing && !prev.isDestroyed) {
             prev.runOnUiThread {
                 try {
-                    if (prev is SpatialStreamActivity) prev.finish() else prev.finishAndRemoveTask()
+                    prev.finishAndRemoveTask()
                 } catch (_: Exception) {
                 }
             }
@@ -90,7 +88,6 @@ object StreamWindowRegistry {
     }
 
     private fun isStreamTask(info: ActivityManager.RecentTaskInfo): Boolean {
-        if (info.baseActivity?.className == LauncherActivity::class.java.name) return false
         val cls = StreamWindowActivity::class.java.name
         if (info.baseIntent?.component?.className == cls) return true
         if (info.topActivity?.className == cls) return true
@@ -100,9 +97,6 @@ object StreamWindowRegistry {
 
     fun isOpen(context: Context, uri: Uri): Boolean {
         val key = uri.toString()
-        if (XrSpatialSceneController.hasPanel(key)) {
-            return true
-        }
         val ref = active[key]?.get()
         if (isAlive(ref)) {
             return true
@@ -132,13 +126,13 @@ object StreamWindowRegistry {
     fun close(context: Context, uri: Uri): Boolean {
         val key = uri.toString()
         pendingLaunches.remove(key)
-        var closed = XrSpatialSceneController.closePanel(key)
+        var closed = false
         val ref = active.remove(key)?.get()
         if (isAlive(ref)) {
             closed = true
             ref?.runOnUiThread {
                 try {
-                    if (ref is SpatialStreamActivity) ref.finish() else ref.finishAndRemoveTask()
+                    ref.finishAndRemoveTask()
                 } catch (_: Exception) {
                 }
             }
@@ -242,14 +236,13 @@ object StreamWindowRegistry {
 
     fun closeAll(context: Context) {
         pendingLaunches.clear()
-        XrSpatialSceneController.closeAllPanels()
         val snapshot = active.values.mapNotNull { it.get() }
         active.clear()
         for (act in snapshot) {
             if (isAlive(act)) {
                 act.runOnUiThread {
                     try {
-                        if (act is SpatialStreamActivity) act.finish() else act.finishAndRemoveTask()
+                        act.finishAndRemoveTask()
                     } catch (_: Exception) {
                     }
                 }

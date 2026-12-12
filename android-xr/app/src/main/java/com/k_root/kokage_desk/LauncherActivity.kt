@@ -49,8 +49,6 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var virtCountBtn: Button
-    private lateinit var spatialModeBtn: Button
-    private lateinit var realignBtn: Button
     private lateinit var spkBtn: Button
     private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
@@ -69,7 +67,6 @@ class LauncherActivity : AppCompatActivity() {
     private var isActivityVisible = false
     private var pendingVirtCount: Int? = null
     private var pendingVirtCountJob: Job? = null
-    private var pendingOpenAllMonitors = false
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -107,16 +104,6 @@ class LauncherActivity : AppCompatActivity() {
         if (ctrlIntent?.getBooleanExtra("close_all_streams", false) == true) {
             StreamWindowRegistry.closeAll(this)
         }
-        if (ctrlIntent?.getBooleanExtra("open_all_monitors", false) == true) {
-            pendingOpenAllMonitors = true
-            val ip = currentHost?.ip ?: lastConnectedIp
-            if (lastMonitors.isNotEmpty() && ip.isNotEmpty()) {
-                pendingOpenAllMonitors = false
-                if (!areAllMonitorsOpen(ip)) {
-                    toggleAllMonitors()
-                }
-            }
-        }
     }
 
     override fun onResume() {
@@ -134,7 +121,6 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        XrSpatialSceneController.detachFromLauncher(this)
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
         scope.cancel()
@@ -227,22 +213,8 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(virtCountBtn)
         vddRow.addView(spacer(4))
         vddRow.addView(btnVirtPlus)
-        spatialModeBtn = makeButton("3D専有配置: OFF", "#334155") {
-            toggleSpatialAutoLayoutMode()
-        }.apply {
-            visibility = if (XrSpatialSceneController.isAvailable()) View.VISIBLE else View.GONE
-        }
-        realignBtn = makeButton("配置整列", "#334155") {
-            XrSpatialSceneController.realignOpenMonitors(lastMonitors)
-        }.apply {
-            visibility = View.GONE
-        }
         vddRow.addView(spacer(10))
         vddRow.addView(btnAllMons)
-        vddRow.addView(spacer(8))
-        vddRow.addView(spatialModeBtn)
-        vddRow.addView(spacer(6))
-        vddRow.addView(realignBtn)
         root.addView(vddRow)
 
         // Row 2: Audio & Stream quality controls
@@ -476,12 +448,6 @@ class LauncherActivity : AppCompatActivity() {
                 updateHostSelectorUi(connected = true)
                 val modeStr = if (st?.arOnlyMode == true) "AR専用" else "通常"
                 statusText.text = "接続中 (${host.name} | ${host.via} | $modeStr) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
-                if (pendingOpenAllMonitors) {
-                    pendingOpenAllMonitors = false
-                    if (!areAllMonitorsOpen(host.ip)) {
-                        toggleAllMonitors()
-                    }
-                }
             } catch (_: SecurityException) {
                 HostStore.clearToken(prefs, host)
                 updateHostSelectorUi(connected = false)
@@ -1070,36 +1036,6 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleSpatialAutoLayoutMode() {
-        val hostKey = currentHostKey()
-        val prevOpenIds = lastMonitors.filter {
-            StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id))
-        }.map { it.id }
-
-        if (XrSpatialSceneController.isSpatialModeActive()) {
-            XrSpatialSceneController.disableSpatialMode(this)
-            spatialModeBtn.text = "3D専有配置: OFF"
-            spatialModeBtn.setBackgroundColor(Color.parseColor("#334155"))
-            realignBtn.visibility = View.GONE
-            refreshToggleStates()
-        } else {
-            StreamWindowRegistry.closeAll(this)
-            spatialModeBtn.text = "3D専有配置: ON"
-            spatialModeBtn.setBackgroundColor(Color.parseColor("#0284C7"))
-            realignBtn.visibility = View.VISIBLE
-            XrSpatialSceneController.enableSpatialMode(this) {
-                val ip = currentHost?.ip ?: lastConnectedIp
-                if (ip.isNotEmpty() && prevOpenIds.isNotEmpty()) {
-                    val toReopen = lastMonitors.filter { it.id in prevOpenIds }
-                    for (m in toReopen) {
-                        openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height, m)
-                    }
-                    refreshToggleStates()
-                }
-            }
-        }
-    }
-
     private fun toggleAllMonitors() {
         val ip = currentHost?.ip ?: lastConnectedIp
         if (lastMonitors.isEmpty() || ip.isEmpty()) {
@@ -1112,21 +1048,10 @@ class LauncherActivity : AppCompatActivity() {
                 StreamWindowRegistry.close(this, StreamWindowRegistry.buildUri(hostKey, "monitor", m.id))
             }
         } else {
-            val ordered = run {
-                val openFirst = lastMonitors.firstOrNull {
-                    StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id))
-                } ?: lastMonitors.firstOrNull { it.isPrimary } ?: lastMonitors.first()
-                val rest = lastMonitors.filter { it.id != openFirst.id }.sortedBy { m ->
-                    val dx = (m.x + m.width * 0.5) - (openFirst.x + openFirst.width * 0.5)
-                    val dy = (m.y + m.height * 0.5) - (openFirst.y + openFirst.height * 0.5)
-                    dx * dx + dy * dy
-                }
-                listOf(openFirst) + rest
-            }
-            for (m in ordered) {
+            for (m in lastMonitors) {
                 val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", m.id)
                 if (!StreamWindowRegistry.isOpen(this, uri)) {
-                    openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height, m)
+                    openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
                 }
             }
         }
@@ -1138,8 +1063,7 @@ class LauncherActivity : AppCompatActivity() {
         if (StreamWindowRegistry.isOpen(this, uri)) {
             StreamWindowRegistry.close(this, uri)
         } else {
-            val monItem = if (type == "monitor") lastMonitors.firstOrNull { it.id == id } else null
-            openStreamWindow(ip, type, id, label, srcW, srcH, monItem)
+            openStreamWindow(ip, type, id, label, srcW, srcH)
         }
         refreshToggleStates()
     }
@@ -1157,46 +1081,27 @@ class LauncherActivity : AppCompatActivity() {
         return w to h
     }
 
-    private fun openStreamWindow(
-        ip: String,
-        type: String,
-        id: String,
-        label: String,
-        srcW: Int,
-        srcH: Int,
-        monItem: MonitorItem? = if (type == "monitor") lastMonitors.firstOrNull { it.id == id } else null
-    ) {
+    private fun openStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
         val token = currentToken() ?: return
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) return
-
-        val configureExtras: (Intent) -> Unit = { intent ->
-            intent.putExtra("ip", ip)
-            intent.putExtra("hostId", currentHost?.hostId ?: "")
-            intent.putExtra("isUsbWired", currentHost?.isUsbWired == true || ip == "127.0.0.1")
-            intent.putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
-            intent.putExtra("token", token)
-            intent.putExtra("type", type)
-            intent.putExtra("id", id)
-            intent.putExtra("label", label)
-            intent.putExtra("fps", selectedFps)
-            intent.putExtra("bitrate", selectedBitrateMbps * 1_000_000)
-            intent.putExtra("codec", selectedCodec)
-            intent.putExtra("srcWidth", srcW)
-            intent.putExtra("srcHeight", srcH)
-        }
-
-        if (XrSpatialSceneController.isSpatialModeActive() &&
-            XrSpatialSceneController.openStreamPanel(this, uri, configureExtras, type, id, srcW, srcH, monItem, lastMonitors)
-        ) {
-            return
-        }
-
         val (boundW, boundH) = clampNativeBounds(srcW, srcH)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
             data = uri
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            configureExtras(this)
+            putExtra("ip", ip)
+            putExtra("hostId", currentHost?.hostId ?: "")
+            putExtra("isUsbWired", currentHost?.isUsbWired == true || ip == "127.0.0.1")
+            putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
+            putExtra("token", token)
+            putExtra("type", type)
+            putExtra("id", id)
+            putExtra("label", label)
+            putExtra("fps", selectedFps)
+            putExtra("bitrate", selectedBitrateMbps * 1_000_000)
+            putExtra("codec", selectedCodec)
+            putExtra("srcWidth", srcW)
+            putExtra("srcHeight", srcH)
         }
         val opts = android.app.ActivityOptions.makeBasic().apply {
             launchBounds = android.graphics.Rect(0, 0, boundW, boundH)

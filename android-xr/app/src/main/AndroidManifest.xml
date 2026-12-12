@@ -46,13 +46,5 @@
                 android:minHeight="270dp" />
         </activity>
 
-        <activity
-            android:name=".SpatialStreamActivity"
-            android:exported="false"
-            android:allowEmbedded="true"
-            android:launchMode="standard"
-            android:resizeableActivity="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|uiMode" />
-
     </application>
 </manifest>
