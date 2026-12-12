@@ -17,7 +17,11 @@ try { adb connect $Serial 2>$null | Out-Null } catch {}
 $devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
 $onlineSerials = @($devLines | ForEach-Object { ($_ -split '\s+')[0] })
 if ($Serial -notin $onlineSerials) {
-    if ($onlineSerials.Count -gt 0) {
+    $usbFirst = $onlineSerials | Where-Object { $_ -notmatch ':' -and $_ -notmatch '\._adb-' } | Select-Object -First 1
+    if ($usbFirst) {
+        $Serial = $usbFirst
+        Write-Host "Auto-selected USB ADB device: $Serial"
+    } elseif ($onlineSerials.Count -gt 0) {
         $Serial = $onlineSerials[0]
         Write-Host "Auto-selected online ADB device: $Serial"
     } else {

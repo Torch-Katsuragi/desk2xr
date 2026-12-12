@@ -107,6 +107,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var token = ""
     @Volatile
     private var pendingHandover = false
+    @Volatile
+    private var currentIsUsb = false
     private var srcType = "monitor"
     private var srcId = "0"
     private var srcLabel = "Kokage Desk"
@@ -137,6 +139,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         reqCodec = intent.getStringExtra("codec") ?: "h264"
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
+        currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
         preferTouchMode = getSharedPreferences("kokage_prefs", MODE_PRIVATE).getBoolean("prefer_touch_mode", true)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
@@ -152,9 +155,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
 
-    fun onTransportUpdated(newIp: String, newToken: String) {
+    fun onTransportUpdated(newIp: String, newToken: String, isUsbWired: Boolean = newIp == "127.0.0.1") {
         if (newIp.isEmpty() || newIp == hostIp) return
         hostIp = newIp
+        currentIsUsb = isUsbWired || newIp == "127.0.0.1"
         if (newToken.isNotEmpty()) {
             token = newToken
         }
@@ -781,8 +785,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                     val encId = URLEncoder.encode(srcId, "UTF-8")
                     val encTok = URLEncoder.encode(token, "UTF-8")
+                    val isUsbNow = currentIsUsb || hostIp == "127.0.0.1"
+                    val effectiveBitrate = if (!isUsbNow && reqBitrate > 60_000_000) 50_000_000 else reqBitrate
                     val req = (
-                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$reqBitrate&codec=$reqCodec&token=$encTok HTTP/1.1\r\n" +
+                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&token=$encTok HTTP/1.1\r\n" +
                             "Host: $hostIp:$hostPort\r\n\r\n"
                         ).toByteArray(Charsets.US_ASCII)
                     val out: OutputStream = s.getOutputStream()
@@ -888,11 +894,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     decCount = 0
                                 }
                                 val codecTag = if (codecIsHevc) "HEVC" else "H264"
-                                val msg = String.format("%s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
+                                val linkTag = if (currentIsUsb || hostIp == "127.0.0.1") "USB" else "Wi-Fi"
+                                val msg = String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
                                 android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
                                 mainHandler.post { statsText.text = msg }
                                 statBytes = 0
                                 statLastMs = nowMs
+                            }
+                        }
+                        if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {
+                            mainHandler.post {
+                                statsText.text = if (pendingHandover) "接続経路を切替中..." else "切断 — 再接続中..."
                             }
                         }
                     }
@@ -935,27 +947,36 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (hostId.isNotEmpty()) {
                             val prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
                             val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hostId }
-                            val probeList = ((listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
-                                .filter { it.isNotEmpty() && it != hostIp }
-                                .distinct())
+                            val probeList = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
+                                .filter { it.isNotEmpty() }
+                                .distinct()
+                            val matches = ArrayList<DiscoveredHost>()
                             for (candIp in probeList) {
                                 val info = KokageProtocol.fetchHostInfo(candIp, hostPort, 450)
                                 if (info != null && (hostId.startsWith("ip:") || info.hostId == hostId)) {
-                                    val newTok = HostStore.findTokenByIdOrIp(prefs, hostId, candIp, saved?.addresses ?: emptyList()) ?: token
-                                    hostIp = candIp
-                                    token = newTok
-                                    try {
-                                        val src2 = KokageProtocol.fetchSources(hostIp, hostPort, token)
-                                        hostReachable = true
-                                        val stillPresent = if (srcType == "monitor") {
-                                            src2.monitors.any { it.id == srcId || it.device == srcId }
-                                        } else {
-                                            src2.windows.any { it.id == srcId }
-                                        }
-                                        if (!stillPresent) sourceMissing = true
-                                    } catch (_: Exception) {}
-                                    break
+                                    matches.add(info)
                                 }
+                            }
+                            val best = matches.minByOrNull { HostDiscovery.transportRank(it) }
+                            if (best != null) {
+                                val oldIp = hostIp
+                                val newTok = HostStore.findTokenByIdOrIp(prefs, hostId, best.ip, saved?.addresses ?: emptyList()) ?: token
+                                hostIp = best.ip
+                                currentIsUsb = best.isUsbWired || best.ip == "127.0.0.1"
+                                token = newTok
+                                if (best.ip != oldIp) {
+                                    AudioBridge.notifyTransportSwitched(best.ip, newTok, applicationContext, hostId)
+                                }
+                                try {
+                                    val src2 = KokageProtocol.fetchSources(hostIp, hostPort, token)
+                                    hostReachable = true
+                                    val stillPresent = if (srcType == "monitor") {
+                                        src2.monitors.any { it.id == srcId || it.device == srcId }
+                                    } else {
+                                        src2.windows.any { it.id == srcId }
+                                    }
+                                    if (!stillPresent) sourceMissing = true
+                                } catch (_: Exception) {}
                             }
                         }
                     }
@@ -972,8 +993,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         mainHandler.post { finishAndRemoveTask() }
                         break
                     }
-                    if (consecutiveFailures > 15) {
-                        mainHandler.post { statsText.text = "ホスト未応答 (再試行中...)" }
+                    if (consecutiveFailures >= 3) {
+                        mainHandler.post { statsText.text = "ホスト未応答 — USB/Wi-Fi待機中... ($consecutiveFailures)" }
                     }
                 } else {
                     consecutiveFailures = 0

@@ -1,6 +1,7 @@
 package com.k_root.kokage_desk
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -35,6 +36,12 @@ object AudioBridge {
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @Volatile private var appCtx: Context? = null
+    @Volatile private var currentHostId: String = ""
+    @Volatile private var currentIp: String = ""
+    @Volatile private var currentPort: Int = KokageProtocol.DEFAULT_TCP_PORT
+    @Volatile private var currentToken: String = ""
+
     fun addListener(l: () -> Unit) {
         listeners.add(l)
     }
@@ -50,15 +57,48 @@ object AudioBridge {
     }
 
     @Synchronized
-    fun updateConfig(ip: String, port: Int, token: String, spk: Boolean, mic: Boolean, mutePc: Boolean) {
+    fun updateConfig(
+        ip: String,
+        port: Int,
+        token: String,
+        spk: Boolean,
+        mic: Boolean,
+        mutePc: Boolean,
+        context: Context? = null,
+        hostId: String = "",
+    ) {
+        if (context != null) appCtx = context.applicationContext
+        if (hostId.isNotEmpty()) currentHostId = hostId
+        currentIp = ip
+        currentPort = port
+        currentToken = token
         speakerOn = spk
         micOn = mic
         mutePcOn = mutePc
         stopSessionLocked()
         if ((spk || mic) && ip.isNotEmpty() && token.isNotEmpty()) {
-            startSessionLocked(ip, port, token, spk, mic, mutePc)
+            startSessionLocked(spk, mic, mutePc)
         }
         notifyListeners()
+    }
+
+    fun notifyTransportSwitched(
+        newIp: String,
+        newToken: String,
+        context: Context? = null,
+        hostId: String = "",
+    ) {
+        if (context != null) appCtx = context.applicationContext
+        if (hostId.isNotEmpty()) currentHostId = hostId
+        if (newIp.isNotEmpty() && newIp != currentIp) {
+            currentIp = newIp
+            if (newToken.isNotEmpty()) {
+                currentToken = newToken
+            }
+            Thread {
+                try { activeSock?.close() } catch (_: Exception) {}
+            }.start()
+        }
     }
 
     @Synchronized
@@ -81,9 +121,6 @@ object AudioBridge {
     }
 
     private fun startSessionLocked(
-        ip: String,
-        port: Int,
-        token: String,
         spk: Boolean,
         mic: Boolean,
         mutePc: Boolean
@@ -95,9 +132,17 @@ object AudioBridge {
                 var track: AudioTrack? = null
                 var rec: AudioRecord? = null
                 var micThread: Thread? = null
+                var sessionSucceeded = false
+                val ip = currentIp
+                val port = currentPort
+                val token = currentToken
+                if (ip.isEmpty() || token.isEmpty()) {
+                    try { Thread.sleep(500) } catch (_: InterruptedException) { break }
+                    continue
+                }
                 try {
                     val sock = Socket()
-                    sock.connect(InetSocketAddress(ip, port), 5000)
+                    sock.connect(InetSocketAddress(ip, port), 3500)
                     sock.tcpNoDelay = true
                     sock.soTimeout = 4000
                     activeSock = sock
@@ -130,6 +175,7 @@ object AudioBridge {
                     }
                     val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
                     if (headerDone && httpResp.contains("200 OK")) {
+                        sessionSucceeded = true
                         if (spk) {
                             val minBuf = AudioTrack.getMinBufferSize(
                                 SAMPLE_RATE,
@@ -241,7 +287,42 @@ object AudioBridge {
                     try { track?.release() } catch (_: Exception) {}
                 }
                 if (!stopFlag.get()) {
-                    try { Thread.sleep(1200) } catch (_: InterruptedException) { break }
+                    var fastSwitched = false
+                    val ctx = appCtx
+                    val hid = currentHostId
+                    if (ctx != null && hid.isNotEmpty()) {
+                        try {
+                            val prefs = ctx.getSharedPreferences("kokage_desk_prefs", Context.MODE_PRIVATE)
+                            val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hid }
+                            val cands = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
+                                .filter { it.isNotEmpty() }
+                                .distinct()
+                            val matches = ArrayList<DiscoveredHost>()
+                            for (cand in cands) {
+                                val info = KokageProtocol.fetchHostInfo(cand, currentPort, 400)
+                                if (info != null && (hid.startsWith("ip:") || info.hostId == hid)) {
+                                    matches.add(info)
+                                }
+                            }
+                            val best = matches.minByOrNull { HostDiscovery.transportRank(it) }
+                            if (best != null) {
+                                val switched = (best.ip != currentIp)
+                                currentIp = best.ip
+                                currentToken = HostStore.findTokenByIdOrIp(
+                                    prefs, hid, best.ip, saved?.addresses ?: emptyList()
+                                ) ?: currentToken
+                                if (switched || !sessionSucceeded) {
+                                    fastSwitched = true
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    try {
+                        Thread.sleep(if (fastSwitched) 150L else 1000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
         }.apply {

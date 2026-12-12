@@ -39,14 +39,14 @@ object StreamWindowRegistry {
         pendingLaunches[uri.toString()] = System.currentTimeMillis()
     }
 
-    fun notifyTransportChanged(hostKey: String, newIp: String, newToken: String) {
+    fun notifyTransportChanged(hostKey: String, newIp: String, newToken: String, isUsbWired: Boolean = false) {
         if (hostKey.isEmpty() || newIp.isEmpty()) return
         val prefix = "kokagedesk://stream/${Uri.encode(hostKey)}/"
         for (entry in active.entries) {
             if (!entry.key.startsWith(prefix)) continue
             val act = entry.value.get() ?: continue
             if (isAlive(act)) {
-                act.onTransportUpdated(newIp, newToken)
+                act.onTransportUpdated(newIp, newToken, isUsbWired)
             }
         }
     }

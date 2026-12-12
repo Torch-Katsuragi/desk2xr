@@ -639,7 +639,10 @@ class LauncherActivity : AppCompatActivity() {
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
         val token = currentToken() ?: ""
-        AudioBridge.updateConfig(ip, KokageProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc)
+        AudioBridge.updateConfig(
+            ip, KokageProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
+            context = this, hostId = currentHost?.hostId ?: ""
+        )
     }
 
     private fun scheduleVirtualCountDelta(delta: Int) {
@@ -675,9 +678,9 @@ class LauncherActivity : AppCompatActivity() {
                         HostStore.upsertHost(prefs, wired, token, setAsLast = true)
                         currentHost = wired
                         lastConnectedIp = wired.ip
-                        StreamWindowRegistry.notifyTransportChanged(currentHostKey(), wired.ip, token)
+                        StreamWindowRegistry.notifyTransportChanged(currentHostKey(), wired.ip, token, wired.isUsbWired)
                         if (AudioBridge.speakerOn || AudioBridge.micOn) {
-                            AudioBridge.updateConfig(wired.ip, wired.port, token, AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+                            AudioBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
                         }
                         updateHostSelectorUi(connected = true)
                         statusText.text = "USB有線に自動切替しました (${wired.name} | ${wired.via})"
@@ -703,9 +706,9 @@ class LauncherActivity : AppCompatActivity() {
                             HostStore.upsertHost(prefs, fallback, token, setAsLast = true)
                             currentHost = fallback
                             lastConnectedIp = fallback.ip
-                            StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token)
+                            StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token, fallback.isUsbWired)
                             if (AudioBridge.speakerOn || AudioBridge.micOn) {
-                                AudioBridge.updateConfig(fallback.ip, fallback.port, token, AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+                                AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
                             }
                             updateHostSelectorUi(connected = true)
                             statusText.text = "接続経路を切替しました (${fallback.name} | ${fallback.via})"
@@ -758,7 +761,10 @@ class LauncherActivity : AppCompatActivity() {
                         StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", pid))
                     }
                     if (!AudioBridge.speakerOn) {
-                        AudioBridge.updateConfig(ip, KokageProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true)
+                        AudioBridge.updateConfig(
+                            ip, KokageProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true,
+                            context = this@LauncherActivity, hostId = currentHost?.hostId ?: ""
+                        )
                     }
                 }
                 val res = withContext(Dispatchers.IO) {
@@ -1085,6 +1091,7 @@ class LauncherActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("ip", ip)
             putExtra("hostId", currentHost?.hostId ?: "")
+            putExtra("isUsbWired", currentHost?.isUsbWired == true || ip == "127.0.0.1")
             putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)
             putExtra("type", type)
