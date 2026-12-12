@@ -127,19 +127,39 @@ object HostStore {
     }
 
     fun findToken(prefs: SharedPreferences, host: DiscoveredHost): String? {
+        return findTokenByIdOrIp(prefs, host.hostId, host.ip, host.addresses)
+    }
+
+    fun findTokenByIdOrIp(
+        prefs: SharedPreferences,
+        hostId: String,
+        ip: String,
+        addresses: List<String> = emptyList(),
+    ): String? {
         val all = loadAll(prefs)
-        all.firstOrNull { it.hostId == host.hostId && !it.token.isNullOrEmpty() }?.token?.let { return it }
-        for (addr in listOf(host.ip) + host.addresses) {
+        if (hostId.isNotEmpty() && !hostId.startsWith("ip:")) {
+            all.firstOrNull { it.hostId == hostId && !it.token.isNullOrEmpty() }?.token?.let { return it }
+            val byId = prefs.getString("token_id_$hostId", null)
+            if (!byId.isNullOrEmpty()) return byId
+        }
+        for (addr in (listOf(ip) + addresses).distinct()) {
+            if (addr.isEmpty() || addr == "127.0.0.1") continue
             all.firstOrNull { addr in it.addresses && !it.token.isNullOrEmpty() }?.token?.let { return it }
             val legacy = prefs.getString("token_$addr", null)
             if (!legacy.isNullOrEmpty()) return legacy
+        }
+        if (ip == "127.0.0.1") {
+            val legacyLoopback = prefs.getString("token_127.0.0.1", null)
+            if (!legacyLoopback.isNullOrEmpty()) return legacyLoopback
         }
         return null
     }
 
     fun upsertHost(prefs: SharedPreferences, host: DiscoveredHost, token: String?, setAsLast: Boolean = true) {
         val list = loadAll(prefs).toMutableList()
-        val allNewAddrs = (listOf(host.ip) + host.addresses).distinct()
+        val allNewAddrs = (listOf(host.ip) + host.addresses)
+            .filter { it.isNotEmpty() && it != "127.0.0.1" }
+            .distinct()
 
         // Absorb legacy "ip:<addr>" entries if we now have the real hostId
         var inheritedToken: String? = token
@@ -172,11 +192,18 @@ object HostStore {
         val ed = prefs.edit()
         if (setAsLast) {
             ed.putString(KEY_LAST_HOST_ID, host.hostId)
-            ed.putString("last_ip", host.ip)
+            if (host.ip != "127.0.0.1") {
+                ed.putString("last_ip", host.ip)
+            }
         }
         if (!inheritedToken.isNullOrEmpty()) {
-            for (addr in mergedAddrs) {
-                ed.putString("token_$addr", inheritedToken)
+            if (host.hostId.isNotEmpty() && !host.hostId.startsWith("ip:")) {
+                ed.putString("token_id_${host.hostId}", inheritedToken)
+            }
+            for (addr in (mergedAddrs + host.ip).distinct()) {
+                if (addr.isNotEmpty()) {
+                    ed.putString("token_$addr", inheritedToken)
+                }
             }
         }
         ed.apply()
@@ -203,17 +230,103 @@ object HostDiscovery {
     private const val MDNS_SERVICE_TYPE = "_kokagedesk._tcp."
     private const val MULTICAST_GROUP = "239.255.75.68"
 
-    suspend fun probeSavedHostFast(host: SavedHost, timeoutMs: Int = 650): DiscoveredHost? = withContext(Dispatchers.IO) {
-        val candidates = host.addresses.distinct()
-        if (candidates.isEmpty()) return@withContext null
+    fun transportRank(h: DiscoveredHost): Int {
+        if (h.isUsbWired && h.ip != "127.0.0.1") return 0
+        if (h.ip == "127.0.0.1") return 1
+        if (!h.ip.startsWith("100.")) return 2
+        return 3
+    }
+
+    fun detectUsbInterfaceSubnets(): List<String> {
+        val prefixes = LinkedHashSet<String>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                val n = ni.name.lowercase()
+                val isUsbName = n.startsWith("usb") || n.startsWith("ncm") ||
+                    n.startsWith("rndis") || n.startsWith("eth") || n.startsWith("p2p")
+                if (!isUsbName) continue
+                for (ia in ni.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        val parts = ip.split('.')
+                        if (parts.size == 4) {
+                            prefixes.add("${parts[0]}.${parts[1]}.${parts[2]}.")
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return prefixes.toList()
+    }
+
+    private fun readUsbArpNeighbors(): List<String> {
+        val ips = LinkedHashSet<String>()
+        try {
+            val file = java.io.File("/proc/net/arp")
+            if (!file.exists()) return emptyList()
+            file.forEachLine { line ->
+                val cols = line.trim().split(Regex("\\s+"))
+                if (cols.size >= 6) {
+                    val ip = cols[0]
+                    val dev = cols[5].lowercase()
+                    if (ip != "IP" && (dev.startsWith("usb") || dev.startsWith("ncm") ||
+                            dev.startsWith("rndis") || dev.startsWith("eth") || dev.startsWith("p2p"))) {
+                        ips.add(ip)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return ips.toList()
+    }
+
+    suspend fun probeUsbFast(
+        expectedHostId: String? = null,
+        port: Int = KokageProtocol.DEFAULT_TCP_PORT,
+    ): DiscoveredHost? = withContext(Dispatchers.IO) {
+        val candidates = LinkedHashMap<String, String>()
+        for (arpIp in readUsbArpNeighbors()) {
+            candidates[arpIp] = "USB有線 (NCM/LAN)"
+        }
+        for (prefix in detectUsbInterfaceSubnets()) {
+            for (tail in listOf("1", "2", "100", "129")) {
+                candidates.putIfAbsent("$prefix$tail", "USB有線 (NCM/LAN)")
+            }
+        }
+        candidates["127.0.0.1"] = "USB有線 (ADB)"
+
         coroutineScope {
-            val results = candidates.map { addr ->
+            val found = candidates.entries.map { (addr, viaLabel) ->
                 async {
-                    KokageProtocol.fetchHostInfo(addr, host.port, timeoutMs)
+                    KokageProtocol.fetchHostInfo(addr, port, 240, via = viaLabel)
                 }
             }.awaitAll().filterNotNull()
 
-            results.firstOrNull { !it.ip.startsWith("100.") } ?: results.firstOrNull()
+            val filtered = if (!expectedHostId.isNullOrEmpty() && !expectedHostId.startsWith("ip:")) {
+                found.filter { it.hostId == expectedHostId }
+            } else {
+                found
+            }
+            filtered.minByOrNull { transportRank(it) }
+        }
+    }
+
+    suspend fun probeSavedHostFast(host: SavedHost, timeoutMs: Int = 650): DiscoveredHost? = withContext(Dispatchers.IO) {
+        val candidates = host.addresses.distinct()
+        coroutineScope {
+            val usbJob = async { probeUsbFast(host.hostId, host.port) }
+            val addrJobs = candidates.map { addr ->
+                async {
+                    KokageProtocol.fetchHostInfo(addr, host.port, timeoutMs)
+                }
+            }
+            val results = (listOf(usbJob.await()) + addrJobs.awaitAll()).filterNotNull()
+            results.minByOrNull { transportRank(it) }
         }
     }
 
@@ -228,15 +341,17 @@ object HostDiscovery {
                 if (prev == null) {
                     h
                 } else {
-                    val preferNewIp = prev.ip.startsWith("100.") && !h.ip.startsWith("100.")
+                    val preferNewIp = transportRank(h) < transportRank(prev)
                     val bestIp = if (preferNewIp) h.ip else prev.ip
                     val bestVia = if (preferNewIp) h.via else prev.via
+                    val bestUsb = prev.isUsbWired || h.isUsbWired
                     val mergedAddrs = (listOf(bestIp) + prev.addresses + h.addresses).distinct()
                     prev.copy(
                         ip = bestIp,
-                        name = if (h.name.isNotEmpty() && !h.name.startsWith("192.") && !h.name.startsWith("100.")) h.name else prev.name,
+                        name = if (h.name.isNotEmpty() && !h.name.startsWith("192.") && !h.name.startsWith("100.") && h.name != "127.0.0.1") h.name else prev.name,
                         addresses = mergedAddrs,
                         via = bestVia,
+                        isUsbWired = bestUsb,
                     )
                 }
             }
@@ -254,6 +369,29 @@ object HostDiscovery {
 
         try {
             coroutineScope {
+                // 0. Fast USB Wired probe (ADB reverse 127.0.0.1 + USB NCM/RNDIS)
+                val usbJob = launch {
+                    probeUsbFast(null)?.let { record(it) }
+                    val usbPrefixes = detectUsbInterfaceSubnets()
+                    if (usbPrefixes.isNotEmpty()) {
+                        val sem = Semaphore(32)
+                        val jobs = ArrayList<kotlinx.coroutines.Deferred<DiscoveredHost?>>()
+                        for (prefix in usbPrefixes.take(2)) {
+                            for (last in 1..254) {
+                                val candidate = "$prefix$last"
+                                jobs.add(
+                                    async(Dispatchers.IO) {
+                                        sem.withPermit {
+                                            KokageProtocol.fetchHostInfo(candidate, KokageProtocol.DEFAULT_TCP_PORT, 180, via = "USB有線 (NCM/LAN)")
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        jobs.awaitAll().filterNotNull().forEach { record(it) }
+                    }
+                }
+
                 // 1. Saved host address probe (handles DHCP + Tailscale)
                 val savedJob = launch {
                     val addrsToProbe = savedHosts.flatMap { sh ->
@@ -276,6 +414,7 @@ object HostDiscovery {
                     discoverViaUdpBurst(1100) { h -> record(h) }
                 }
 
+                usbJob.join()
                 savedJob.join()
                 mdnsJob.join()
                 udpJob.join()
@@ -296,7 +435,7 @@ object HostDiscovery {
         }
 
         found.values.sortedWith(
-            compareBy<DiscoveredHost> { if (it.ip.startsWith("100.")) 1 else 0 }
+            compareBy<DiscoveredHost> { transportRank(it) }
                 .thenBy { it.name.lowercase() }
         )
     }

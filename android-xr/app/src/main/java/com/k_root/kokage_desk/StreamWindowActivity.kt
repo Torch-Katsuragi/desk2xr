@@ -98,9 +98,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var twoFingerRightArmed = false
     private var isResettingIme = false
     private var streamUriStr = ""
+    @Volatile
     private var hostIp = ""
+    private var hostId = ""
+    private var hostKey = ""
     private var hostPort = KokageProtocol.DEFAULT_TCP_PORT
+    @Volatile
     private var token = ""
+    @Volatile
+    private var pendingHandover = false
     private var srcType = "monitor"
     private var srcId = "0"
     private var srcLabel = "Kokage Desk"
@@ -119,6 +125,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         wasRestoredFromKill = (savedInstanceState != null)
         hostIp = intent.getStringExtra("ip") ?: ""
+        hostId = intent.getStringExtra("hostId") ?: ""
+        hostKey = hostId.ifEmpty { hostIp }
         hostPort = intent.getIntExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
         token = intent.getStringExtra("token") ?: ""
         srcType = intent.getStringExtra("type") ?: "monitor"
@@ -130,7 +138,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         preferTouchMode = getSharedPreferences("kokage_prefs", MODE_PRIVATE).getBoolean("prefer_touch_mode", true)
-        streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostIp, srcType, srcId).toString()
+        streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
             return
@@ -142,6 +150,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         scheduleHudHide()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
+    }
+
+    fun onTransportUpdated(newIp: String, newToken: String) {
+        if (newIp.isEmpty() || newIp == hostIp) return
+        hostIp = newIp
+        if (newToken.isNotEmpty()) {
+            token = newToken
+        }
+        pendingHandover = true
+        mainHandler.post { statsText.text = "接続経路を切替中..." }
+        Thread {
+            try { streamSocket?.close() } catch (_: Exception) {}
+        }.start()
     }
 
     override fun onDestroy() {
@@ -896,6 +917,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 var sourceMissing = false
                 var hostReachable = false
+                val wasHandover = pendingHandover
+                pendingHandover = false
                 if (token.isNotEmpty() && hostIp.isNotEmpty()) {
                     try {
                         val src = KokageProtocol.fetchSources(hostIp, hostPort, token)
@@ -909,6 +932,32 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             sourceMissing = true
                         }
                     } catch (_: Exception) {
+                        if (hostId.isNotEmpty()) {
+                            val prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+                            val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hostId }
+                            val probeList = ((listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
+                                .filter { it.isNotEmpty() && it != hostIp }
+                                .distinct())
+                            for (candIp in probeList) {
+                                val info = KokageProtocol.fetchHostInfo(candIp, hostPort, 450)
+                                if (info != null && (hostId.startsWith("ip:") || info.hostId == hostId)) {
+                                    val newTok = HostStore.findTokenByIdOrIp(prefs, hostId, candIp, saved?.addresses ?: emptyList()) ?: token
+                                    hostIp = candIp
+                                    token = newTok
+                                    try {
+                                        val src2 = KokageProtocol.fetchSources(hostIp, hostPort, token)
+                                        hostReachable = true
+                                        val stillPresent = if (srcType == "monitor") {
+                                            src2.monitors.any { it.id == srcId || it.device == srcId }
+                                        } else {
+                                            src2.windows.any { it.id == srcId }
+                                        }
+                                        if (!stillPresent) sourceMissing = true
+                                    } catch (_: Exception) {}
+                                    break
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -917,7 +966,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     break
                 }
 
-                if (!hostReachable) {
+                if (!hostReachable && !wasHandover) {
                     consecutiveFailures++
                     if (wasRestoredFromKill && consecutiveFailures >= 2) {
                         mainHandler.post { finishAndRemoveTask() }

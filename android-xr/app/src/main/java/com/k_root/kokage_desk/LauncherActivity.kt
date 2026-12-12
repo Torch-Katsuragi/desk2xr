@@ -241,9 +241,14 @@ class LauncherActivity : AppCompatActivity() {
                 30 -> 50
                 50 -> 80
                 80 -> 120
+                120 -> 200
                 else -> 30
             }
-            bitrateBtn.text = "画質: $selectedBitrateMbps Mbps"
+            bitrateBtn.text = if (selectedBitrateMbps >= 150) {
+                "画質: ${selectedBitrateMbps} Mbps (USB推奨)"
+            } else {
+                "画質: $selectedBitrateMbps Mbps"
+            }
         }
         codecBtn = makeButton("コーデック: H264", "#1E293B") {
             selectedCodec = if (selectedCodec == "h264") "hevc" else "h264"
@@ -433,7 +438,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = host.ip
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, host.ip, res)
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
                 if (st != null) {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
@@ -613,10 +618,27 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun currentHostKey(): String {
+        val hid = currentHost?.hostId
+        if (!hid.isNullOrEmpty()) return hid
+        return currentHost?.ip?.ifEmpty { lastConnectedIp } ?: lastConnectedIp
+    }
+
+    private fun currentToken(): String? {
+        val h = currentHost
+        if (h != null) {
+            return HostStore.findToken(prefs, h)
+        }
+        if (lastConnectedIp.isNotEmpty()) {
+            return prefs.getString("token_$lastConnectedIp", null)
+        }
+        return null
+    }
+
     private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
-        val token = prefs.getString("token_$ip", null) ?: ""
+        val token = currentToken() ?: ""
         AudioBridge.updateConfig(ip, KokageProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc)
     }
 
@@ -639,14 +661,54 @@ class LauncherActivity : AppCompatActivity() {
     private fun startHeartbeatLoop() {
         scope.launch {
             while (isActive) {
-                delay(5000)
-                val ip = currentHost?.ip ?: lastConnectedIp
-                val token = if (ip.isNotEmpty()) prefs.getString("token_$ip", null) else null
-                if (!token.isNullOrEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        try {
-                            KokageProtocol.pingHost(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
-                        } catch (_: Exception) {
+                delay(4000)
+                val h = currentHost
+                val ip = h?.ip ?: lastConnectedIp
+                val token = currentToken()
+                if (ip.isEmpty() || token.isNullOrEmpty()) continue
+
+                if (h != null && !h.isUsbWired) {
+                    val wired = withContext(Dispatchers.IO) {
+                        HostDiscovery.probeUsbFast(h.hostId, h.port)
+                    }
+                    if (wired != null) {
+                        HostStore.upsertHost(prefs, wired, token, setAsLast = true)
+                        currentHost = wired
+                        lastConnectedIp = wired.ip
+                        StreamWindowRegistry.notifyTransportChanged(currentHostKey(), wired.ip, token)
+                        if (AudioBridge.speakerOn || AudioBridge.micOn) {
+                            AudioBridge.updateConfig(wired.ip, wired.port, token, AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+                        }
+                        updateHostSelectorUi(connected = true)
+                        statusText.text = "USB有線に自動切替しました (${wired.name} | ${wired.via})"
+                        continue
+                    }
+                }
+
+                val pingOk = withContext(Dispatchers.IO) {
+                    try {
+                        KokageProtocol.pingHost(ip, h?.port ?: KokageProtocol.DEFAULT_TCP_PORT, token)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (!pingOk && h != null) {
+                    val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == h.hostId }
+                    if (saved != null) {
+                        val fallback = withContext(Dispatchers.IO) {
+                            HostDiscovery.probeSavedHostFast(saved, 700)
+                        }
+                        if (fallback != null && fallback.ip != ip) {
+                            HostStore.upsertHost(prefs, fallback, token, setAsLast = true)
+                            currentHost = fallback
+                            lastConnectedIp = fallback.ip
+                            StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token)
+                            if (AudioBridge.speakerOn || AudioBridge.micOn) {
+                                AudioBridge.updateConfig(fallback.ip, fallback.port, token, AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+                            }
+                            updateHostSelectorUi(connected = true)
+                            statusText.text = "接続経路を切替しました (${fallback.name} | ${fallback.via})"
                         }
                     }
                 }
@@ -672,7 +734,7 @@ class LauncherActivity : AppCompatActivity() {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
-        val token = prefs.getString("token_$ip", null) ?: return
+        val token = currentToken() ?: return
         val cur = lastDisplayState
         val targetArOnly = !(cur?.arOnlyMode ?: false)
         val targetVirtCount = maxOf(1, cur?.virtualCount ?: 1)
@@ -705,10 +767,10 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, ip, res)
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
                 if (targetArOnly) {
                     for (m in res.monitors.filter { it.isVirtual }) {
-                        val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
+                        val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", m.id)
                         if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
                             openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
                         }
@@ -743,7 +805,7 @@ class LauncherActivity : AppCompatActivity() {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
-        val token = prefs.getString("token_$ip", null) ?: return
+        val token = currentToken() ?: return
         val arOnly = lastDisplayState?.arOnlyMode == true
         val minCount = if (arOnly) 1 else 0
         val count = newCountRaw.coerceIn(minCount, 4)
@@ -764,11 +826,11 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, ip, res)
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
                 val activeIds = res.monitors.map { it.id }.toSet()
                 for (prevM in oldMonitors) {
                     if (prevM.id !in activeIds) {
-                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", prevM.id))
+                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(currentHostKey(), "monitor", prevM.id))
                     }
                 }
                 renderSources(ip, res)
@@ -783,7 +845,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun promptVirtualResolution(ip: String, monitor: MonitorItem) {
-        val token = prefs.getString("token_$ip", null) ?: return
+        val token = currentToken() ?: return
         val presets = listOf(
             DisplayModeOption(2560, 1440, 60, "2560 x 1440 @ 60 Hz (WQHD)"),
             DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72 Hz (WQHD 72fps)"),
@@ -829,7 +891,7 @@ class LauncherActivity : AppCompatActivity() {
                 if (!isActivityVisible) continue
                 val ip = lastConnectedIp
                 val mons = lastMonitors
-                val token = if (ip.isNotEmpty()) prefs.getString("token_$ip", null) else null
+                val token = currentToken()
                 if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) continue
 
                 val fetched = withContext(Dispatchers.IO) {
@@ -860,8 +922,9 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun renderSources(ip: String, res: SourcesResult) {
+        val hostKey = currentHostKey()
         val openMonIds = res.monitors
-            .filter { StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(ip, "monitor", it.id)) }
+            .filter { StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id)) }
             .map { it.id }
             .toSet()
         displayCanvas.setState(res.monitors, openMonIds)
@@ -870,7 +933,7 @@ class LauncherActivity : AppCompatActivity() {
 
         sourcesContainer.removeAllViews()
         for (w in res.windows) {
-            val uri = StreamWindowRegistry.buildUri(ip, "window", w.id)
+            val uri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)
             val isOpen = StreamWindowRegistry.isOpen(this, uri)
             addSourceCard(
                 title = w.title,
@@ -948,8 +1011,9 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun areAllMonitorsOpen(ip: String): Boolean {
         if (lastMonitors.isEmpty() || ip.isEmpty()) return false
+        val hostKey = currentHostKey()
         return lastMonitors.all { m ->
-            StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(ip, "monitor", m.id))
+            StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", m.id))
         }
     }
 
@@ -972,13 +1036,14 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, "先にホストへ接続してモニター一覧を取得してください", Toast.LENGTH_SHORT).show()
             return
         }
+        val hostKey = currentHostKey()
         if (areAllMonitorsOpen(ip)) {
             for (m in lastMonitors) {
-                StreamWindowRegistry.close(this, StreamWindowRegistry.buildUri(ip, "monitor", m.id))
+                StreamWindowRegistry.close(this, StreamWindowRegistry.buildUri(hostKey, "monitor", m.id))
             }
         } else {
             for (m in lastMonitors) {
-                val uri = StreamWindowRegistry.buildUri(ip, "monitor", m.id)
+                val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", m.id)
                 if (!StreamWindowRegistry.isOpen(this, uri)) {
                     openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
                 }
@@ -988,7 +1053,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun toggleStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
-        val uri = StreamWindowRegistry.buildUri(ip, type, id)
+        val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) {
             StreamWindowRegistry.close(this, uri)
         } else {
@@ -1011,14 +1076,15 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun openStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
-        val token = prefs.getString("token_$ip", null) ?: return
-        val uri = StreamWindowRegistry.buildUri(ip, type, id)
+        val token = currentToken() ?: return
+        val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) return
         val (boundW, boundH) = clampNativeBounds(srcW, srcH)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
             data = uri
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("ip", ip)
+            putExtra("hostId", currentHost?.hostId ?: "")
             putExtra("port", KokageProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)
             putExtra("type", type)

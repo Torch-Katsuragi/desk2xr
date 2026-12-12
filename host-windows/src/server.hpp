@@ -15,6 +15,7 @@
 #include "audio.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
+#include "usb_bridge.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -216,6 +217,7 @@ public:
 
     void stop() {
         m_stop.store(true);
+        m_usbBridge.stop();
         m_mdns.stop();
         m_thumbMgr.stop();
         m_displayMgr.stop();
@@ -233,6 +235,7 @@ public:
     bool run() {
         m_displayMgr.start();
         m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
+        m_usbBridge.start(m_tcpPort);
         m_udpThread = std::thread(&KokageHostServer::udp_discovery_loop, this);
 
         m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -291,17 +294,26 @@ private:
             return;
         }
 
-        ip_mreq mreqAny{};
-        inet_pton(AF_INET, "239.255.75.68", &mreqAny.imr_multiaddr);
-        mreqAny.imr_interface.s_addr = INADDR_ANY;
-        setsockopt(m_udpSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreqAny), sizeof(mreqAny));
-        for (const auto& localIp : get_local_ipv4_addresses()) {
-            ip_mreq mreqIf{};
-            inet_pton(AF_INET, "239.255.75.68", &mreqIf.imr_multiaddr);
-            if (inet_pton(AF_INET, localIp.c_str(), &mreqIf.imr_interface) == 1) {
-                setsockopt(m_udpSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreqIf), sizeof(mreqIf));
+        DWORD rcvTimeoutMs = 3000;
+        setsockopt(m_udpSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs), sizeof(rcvTimeoutMs));
+
+        std::vector<std::string> joinedIfIps;
+        auto join_multicast_interfaces = [&]() {
+            ip_mreq mreqAny{};
+            inet_pton(AF_INET, "239.255.75.68", &mreqAny.imr_multiaddr);
+            mreqAny.imr_interface.s_addr = INADDR_ANY;
+            setsockopt(m_udpSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreqAny), sizeof(mreqAny));
+            for (const auto& localIp : get_local_ipv4_addresses()) {
+                if (std::find(joinedIfIps.begin(), joinedIfIps.end(), localIp) != joinedIfIps.end()) continue;
+                ip_mreq mreqIf{};
+                inet_pton(AF_INET, "239.255.75.68", &mreqIf.imr_multiaddr);
+                if (inet_pton(AF_INET, localIp.c_str(), &mreqIf.imr_interface) == 1) {
+                    setsockopt(m_udpSock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreqIf), sizeof(mreqIf));
+                    joinedIfIps.push_back(localIp);
+                }
             }
-        }
+        };
+        join_multicast_interfaces();
 
         char buf[512];
         while (!m_stop.load()) {
@@ -310,6 +322,9 @@ private:
             int n = recvfrom(m_udpSock, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
             if (n <= 0) {
                 if (m_stop.load()) break;
+                if (WSAGetLastError() == WSAETIMEDOUT) {
+                    join_multicast_interfaces();
+                }
                 continue;
             }
             buf[n] = '\0';
@@ -427,11 +442,13 @@ private:
 
         if (method == "GET" && path == "/api/info") {
             auto addrs = get_local_ipv4_addresses();
+            bool usbWired = is_wired_usb_client_ip(clientIp);
             std::ostringstream oss;
             oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                 << "\"version\":\"0.1.0\","
                 << "\"port\":" << m_tcpPort << ","
+                << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
                 << "\"requires_pair\":true}";
             send_http_json(s, 200, "OK", oss.str());
@@ -449,11 +466,13 @@ private:
             m_cfg.paired_tokens.push_back(token);
             save_host_config(m_cfg);
             auto addrs = get_local_ipv4_addresses();
+            bool usbWired = is_wired_usb_client_ip(clientIp);
             std::ostringstream oss;
             oss << "{\"ok\":true,"
                 << "\"token\":\"" << token << "\","
                 << "\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
+                << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
             send_http_json(s, 200, "OK", oss.str());
             return;
@@ -650,7 +669,8 @@ private:
             return;
         }
 
-        uint32_t effectiveBitrate = (enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
+        bool isWiredUsb = is_wired_usb_client_ip(clientIp);
+        uint32_t effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
         VideoEncoder enc;
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
@@ -662,8 +682,9 @@ private:
             return;
         }
         enc.force_keyframe();
-        std::printf("[stream] %s:%s (%s) codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
+        std::printf("[stream] %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
                     type.c_str(), id.c_str(), clientIp.c_str(),
+                    isWiredUsb ? "USB" : "LAN",
                     enc.is_hevc() ? "HEVC" : "H264",
                     enc.is_hardware() ? 1 : 0,
                     enc.encoder_name().c_str(),
@@ -953,7 +974,7 @@ private:
                     curMinInterval = std::chrono::milliseconds(33);
                     curStaticInterval = std::chrono::milliseconds(50);
                 }
-                uint32_t pool = std::max<uint32_t>(bitrate, 90000000u);
+                uint32_t pool = std::max<uint32_t>(bitrate, isWiredUsb ? 220000000u : 90000000u);
                 uint32_t desiredBr = (videoStreams <= 1) ? bitrate
                     : std::clamp<uint32_t>(
                         static_cast<uint32_t>(static_cast<uint64_t>(pool) * (isFg ? 2ULL : 1ULL) /
@@ -992,13 +1013,14 @@ private:
 
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
-                effectiveBitrate = (enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
+                effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
                 if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
                               d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
                     break;
                 }
-                std::printf("[stream] %s:%s reinit codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
+                std::printf("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
                             type.c_str(), id.c_str(),
+                            isWiredUsb ? "USB" : "LAN",
                             enc.is_hevc() ? "HEVC" : "H264",
                             enc.is_hardware() ? 1 : 0,
                             enc.encoder_name().c_str(),
@@ -1142,6 +1164,7 @@ private:
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;
     MdnsAdvertiser m_mdns;
+    UsbBridgeWatcher m_usbBridge;
     WgcThumbnailManager m_thumbMgr;
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;

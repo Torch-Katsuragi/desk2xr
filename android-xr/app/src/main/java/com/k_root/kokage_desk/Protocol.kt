@@ -19,6 +19,7 @@ data class DiscoveredHost(
     val port: Int,
     val addresses: List<String> = listOf(ip),
     val via: String = "LAN",
+    val isUsbWired: Boolean = false,
 )
 
 data class PairResult(
@@ -156,7 +157,14 @@ object KokageProtocol {
                     }
                 }
             }
-            val detectedVia = via ?: if (ip.startsWith("100.")) "Tailscale" else "LAN"
+            val usbWired = json.optBoolean("usb_wired", ip == "127.0.0.1")
+            val detectedVia = when {
+                ip == "127.0.0.1" -> "USB有線 (ADB)"
+                usbWired -> if (via != null && via.startsWith("USB")) via else "USB有線 (LAN)"
+                via != null -> via
+                ip.startsWith("100.") -> "Tailscale"
+                else -> "LAN"
+            }
             DiscoveredHost(
                 hostId = id,
                 ip = ip,
@@ -164,6 +172,7 @@ object KokageProtocol {
                 port = p,
                 addresses = addrs,
                 via = detectedVia,
+                isUsbWired = usbWired || ip == "127.0.0.1" || detectedVia.startsWith("USB"),
             )
         } catch (_: Exception) {
             null
