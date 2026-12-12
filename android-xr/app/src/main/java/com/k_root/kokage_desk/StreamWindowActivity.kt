@@ -104,7 +104,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     var onStateChanged: (() -> Unit)? = null
 
     @Volatile
-    var latestStatsLine: String = "接続中..."
+    var latestStatsLine: String = AppI18n.s().streamConnecting
         private set
 
     private var streamUriStr = ""
@@ -171,7 +171,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             token = newToken
         }
         pendingHandover = true
-        notifyStatsChanged("接続経路を切替中...")
+        notifyStatsChanged(AppI18n.s(this).streamSwitchingRoute)
         Thread {
             try { streamSocket?.close() } catch (_: Exception) {}
         }.start()
@@ -807,7 +807,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (httpResp.contains("404") || httpResp.contains("401") || httpResp.contains("403")) {
                             shouldCloseWindow = true
                         } else {
-                            notifyStatsChanged("接続失敗 (再試行中...)")
+                            notifyStatsChanged(AppI18n.s(this).streamConnFailedRetry)
                         }
                     } else {
                         consecutiveFailures = 0
@@ -907,12 +907,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                         if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {
-                            notifyStatsChanged(if (pendingHandover) "接続経路を切替中..." else "切断 — 再接続中...")
+                            val s = AppI18n.s(this)
+                            notifyStatsChanged(if (pendingHandover) s.streamSwitchingRoute else s.streamDisconnectedRetry)
                         }
                     }
                 } catch (e: Exception) {
                     if (!stopFlag.get()) {
-                        notifyStatsChanged("再接続中...")
+                        notifyStatsChanged(AppI18n.s(this).streamReconnecting)
                     }
                 } finally {
                     connAlive.set(false)
@@ -996,7 +997,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         break
                     }
                     if (consecutiveFailures >= 3) {
-                        notifyStatsChanged("ホスト未応答 — USB/Wi-Fi待機中... ($consecutiveFailures)")
+                        notifyStatsChanged(AppI18n.fmt(AppI18n.s(this).streamHostUnresponsiveFmt, consecutiveFailures))
                     }
                 } else {
                     consecutiveFailures = 0

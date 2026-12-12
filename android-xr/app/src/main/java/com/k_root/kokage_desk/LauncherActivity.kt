@@ -50,6 +50,7 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
 
     private lateinit var hostSelectorBtn: Button
+    private lateinit var langBtn: Button
     private lateinit var statusText: TextView
     private lateinit var displayStageFrame: FrameLayout
     private lateinit var displayCanvas: DisplayCanvasView
@@ -87,6 +88,7 @@ class LauncherActivity : AppCompatActivity() {
     private var pendingVirtCountJob: Job? = null
     private var openGearMonitorId: String? = null
     private var observedStreamAct: StreamWindowActivity? = null
+    private var isOnboardingShown = false
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -98,6 +100,7 @@ class LauncherActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+        AppI18n.init(this)
         AudioBridge.setBoostDb(prefs.getInt("audio_boost_db", 6))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
@@ -165,6 +168,7 @@ class LauncherActivity : AppCompatActivity() {
     ).toInt()
 
     private fun buildUi() {
+        val s = AppI18n.s(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#12161F"))
@@ -183,12 +187,23 @@ class LauncherActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F8FAFC"))
         }
         val subtitle = TextView(this).apply {
-            text = "  Android XR マルチウィンドウPC配信"
+            text = s.appSubtitle
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
         }
+        val headerSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        langBtn = makeButton("${s.langBtnLabel}: ${AppI18n.currentAutonym(this)} ▾", "#1E293B") {
+            showLanguagePickerDialog()
+        }.apply {
+            textSize = 12f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
         header.addView(title)
         header.addView(subtitle)
+        header.addView(headerSpacer)
+        header.addView(langBtn)
         root.addView(header)
 
         // Connection bar (PC Selector - no manual IP entry required)
@@ -197,16 +212,16 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(12), 0, dp(8))
         }
-        hostSelectorBtn = makeButton("PC: 自動検索中...", "#1E293B", Color.parseColor("#F8FAFC")) {
+        hostSelectorBtn = makeButton(s.pcSearchingBtn, "#1E293B", Color.parseColor("#F8FAFC")) {
             showHostPickerDialog()
         }.apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             maxLines = 1
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnQr = makeButton("QRペアリング", "#0284C7") { launchQrScanner() }
-        val btnScan = makeButton("PC切替", "#334155") { showHostPickerDialog(autoRescan = true) }
-        val btnConnect = makeButton("再読込", "#0284C7") { refreshOrAutoConnect() }
+        val btnQr = makeButton(s.qrPairBtn, "#0284C7") { launchQrScanner() }
+        val btnScan = makeButton(s.switchPcBtn, "#334155") { showHostPickerDialog(autoRescan = true) }
+        val btnConnect = makeButton(s.reloadBtn, "#0284C7") { refreshOrAutoConnect() }
         connRow.addView(hostSelectorBtn)
         connRow.addView(spacer(8))
         connRow.addView(btnQr)
@@ -222,11 +237,11 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(2), 0, dp(8))
         }
-        modeBtn = makeButton("表示モード: 物理＋仮想 (通常)", "#334155") {
+        modeBtn = makeButton(s.modeNormalBtn, "#334155") {
             toggleDisplayMode()
         }
         val virtLabel = TextView(this).apply {
-            text = "  仮想画面:"
+            text = s.virtScreensLabel
             textSize = 13f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(dp(8), 0, dp(6), 0)
@@ -234,13 +249,13 @@ class LauncherActivity : AppCompatActivity() {
         val btnVirtMinus = makeButton("-", "#1E293B") {
             scheduleVirtualCountDelta(-1)
         }
-        virtCountBtn = makeButton("1枚", "#1E293B") {
+        virtCountBtn = makeButton(AppI18n.fmt(s.monitorCountUnitFmt, 1), "#1E293B") {
             promptVirtualCount()
         }
         val btnVirtPlus = makeButton("+", "#1E293B") {
             scheduleVirtualCountDelta(+1)
         }
-        btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {
+        btnAllMons = makeButton(s.expandAllMonitorsBtn, "#0EA5E9", Color.parseColor("#0B1120")) {
             toggleAllMonitors()
         }
         vddRow.addView(modeBtn)
@@ -260,7 +275,7 @@ class LauncherActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(8))
         }
-        spkBtn = makeButton("PC音声: OFF", "#334155") {
+        spkBtn = makeButton(s.pcAudioOff, "#334155") {
             applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
         }
         boostBtn = makeButton(formatBoostLabel(AudioBridge.boostDb), "#1E293B") {
@@ -272,10 +287,10 @@ class LauncherActivity : AppCompatActivity() {
             prefs.edit().putInt("audio_boost_db", next).apply()
             AudioBridge.setBoostDb(next)
         }
-        mutePcBtn = makeButton("PC本体消音: ON", "#0284C7") {
+        mutePcBtn = makeButton(s.mutePcOn, "#0284C7") {
             applyAudioToggle(AudioBridge.speakerOn, AudioBridge.micOn, !AudioBridge.mutePcOn)
         }
-        micBtn = makeButton("AURAマイク: OFF", "#334155") {
+        micBtn = makeButton(s.auraMicOff, "#334155") {
             if (!AudioBridge.micOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
             } else {
@@ -320,7 +335,7 @@ class LauncherActivity : AppCompatActivity() {
         root.addView(audioScroll)
 
         statusText = TextView(this).apply {
-            text = "ホストを検索中..."
+            text = s.searchingHosts
             textSize = 13f
             setTextColor(Color.parseColor("#38BDF8"))
             setPadding(0, 0, 0, dp(8))
@@ -372,7 +387,7 @@ class LauncherActivity : AppCompatActivity() {
 
         onboardingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
+            visibility = if (isOnboardingShown) View.VISIBLE else View.GONE
             setPadding(dp(20), dp(16), dp(20), dp(16))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E60F172A"))
@@ -389,7 +404,7 @@ class LauncherActivity : AppCompatActivity() {
             }
 
             addView(TextView(this@LauncherActivity).apply {
-                text = "はじめてのPC接続セットアップ"
+                text = s.onboardingTitle
                 textSize = 17f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#F8FAFC"))
@@ -397,10 +412,7 @@ class LauncherActivity : AppCompatActivity() {
             })
 
             addView(TextView(this@LauncherActivity).apply {
-                text = "1. Windows PC に Kokage Desk Host をダウンロードして起動してください\n" +
-                    "   配布ページ: ${KokageProtocol.PC_HOST_DISPLAY_URL}\n" +
-                    "2. PC側を起動するとペアリング用の QR コードが表示されます\n" +
-                    "3. 下のボタンを押して AURA のカメラで PC 画面の QR を読み取ります"
+                text = AppI18n.fmt(s.onboardingStepsFmt, KokageProtocol.PC_HOST_DISPLAY_URL)
                 textSize = 13f
                 setTextColor(Color.parseColor("#CBD5E1"))
                 setLineSpacing(dp(4).toFloat(), 1.0f)
@@ -411,17 +423,17 @@ class LauncherActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, 0, 0, dp(10))
             }
-            linkRow.addView(makeButton("配布URLをコピー", "#334155") {
+            linkRow.addView(makeButton(s.copyUrlBtn, "#334155") {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk Host URL", KokageProtocol.PC_HOST_DOWNLOAD_URL))
-                Toast.makeText(this@LauncherActivity, "PC向け配布URLをコピーしました", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@LauncherActivity, s.urlCopiedToast, Toast.LENGTH_SHORT).show()
             })
             linkRow.addView(spacer(8))
-            linkRow.addView(makeButton("配布ページを開く", "#334155") {
+            linkRow.addView(makeButton(s.openPageBtn, "#334155") {
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(KokageProtocol.PC_HOST_DOWNLOAD_URL)))
                 } catch (_: Exception) {
-                    Toast.makeText(this@LauncherActivity, "ブラウザを開けませんでした。URLをコピーしてPCで開いてください", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@LauncherActivity, s.browserOpenFailedToast, Toast.LENGTH_SHORT).show()
                 }
             })
             addView(linkRow)
@@ -429,13 +441,13 @@ class LauncherActivity : AppCompatActivity() {
             val ctaRow = LinearLayout(this@LauncherActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            ctaRow.addView(makeButton("カメラでQRコードを読み取ってペアリング", "#0EA5E9", Color.parseColor("#0B1120")) {
+            ctaRow.addView(makeButton(s.scanQrCtaBtn, "#0EA5E9", Color.parseColor("#0B1120")) {
                 launchQrScanner()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             ctaRow.addView(spacer(8))
-            ctaRow.addView(makeButton("自動検索 / IP接続", "#334155") {
+            ctaRow.addView(makeButton(s.autoDiscoverIpBtn, "#334155") {
                 showHostPickerDialog(autoRescan = false)
             })
             addView(ctaRow)
@@ -523,11 +535,12 @@ class LauncherActivity : AppCompatActivity() {
         root.addView(displayStageFrame)
 
         // Collapsible bottom strip for individual App Windows
-        appWindowsToggleBtn = makeButton("個別アプリウィンドウ (0) ▾", "#1E293B", Color.parseColor("#CBD5E1")) {
+        appWindowsToggleBtn = makeButton(AppI18n.fmt(s.appWindowsToggleFmt, 0, "▾"), "#1E293B", Color.parseColor("#CBD5E1")) {
+            val st = AppI18n.s(this)
             isAppWindowsExpanded = !isAppWindowsExpanded
             appWindowsScroll.visibility = if (isAppWindowsExpanded) View.VISIBLE else View.GONE
             val cnt = lastSources?.windows?.size ?: 0
-            appWindowsToggleBtn.text = "個別アプリウィンドウ ($cnt) " + if (isAppWindowsExpanded) "▴" else "▾"
+            appWindowsToggleBtn.text = AppI18n.fmt(st.appWindowsToggleFmt, cnt, if (isAppWindowsExpanded) "▴" else "▾")
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -570,12 +583,70 @@ class LauncherActivity : AppCompatActivity() {
         layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1)
     }
 
+    private fun showLanguagePickerDialog() {
+        val s = AppI18n.s(this)
+        val sysCode = AppI18n.detectSystemLangCode(this)
+        val sysAutoLabel = "${s.langAutoSystem} (${AppI18n.autonymFor(sysCode)})"
+        val codes = ArrayList<String>(1 + AppI18n.supportedLanguages.size).apply {
+            add("auto")
+            for (opt in AppI18n.supportedLanguages) add(opt.code)
+        }
+        val labels = ArrayList<String>(1 + AppI18n.supportedLanguages.size).apply {
+            add(sysAutoLabel)
+            for (opt in AppI18n.supportedLanguages) add(opt.autonym)
+        }
+        val curPref = AppI18n.getSavedLangPref(this)
+        val checkedIdx = codes.indexOf(curPref).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(s.selectLanguageTitle)
+            .setSingleChoiceItems(labels.toTypedArray(), checkedIdx) { dlg, which ->
+                val chosen = codes[which]
+                AppI18n.setSavedLangPref(this, chosen)
+                dlg.dismiss()
+                applyLanguageInPlace()
+            }
+            .setNegativeButton(s.closeBtn, null)
+            .show()
+    }
+
+    private fun applyLanguageInPlace() {
+        closeGearMenu()
+        buildUi()
+        updateAudioControlUi()
+        lastDisplayState?.let { updateDisplayControlUi(it) }
+        val connected = lastConnectedIp.isNotEmpty() && currentHost != null
+        updateHostSelectorUi(connected)
+        val s = AppI18n.s(this)
+        val src = lastSources
+        if (src != null && lastConnectedIp.isNotEmpty()) {
+            renderSources(lastConnectedIp, src)
+            updateBulkMonitorButton()
+            val h = currentHost
+            val st = lastDisplayState
+            val modeStr = if (st?.arOnlyMode == true) s.modeShortArOnly else s.modeShortNormal
+            if (h != null) {
+                statusText.text = AppI18n.fmt(
+                    s.connectedSummaryFmt,
+                    h.name,
+                    AppI18n.localizeVia(s, h.via),
+                    modeStr,
+                    src.monitors.size,
+                    src.windows.size
+                )
+            }
+        } else {
+            statusText.text = if (isOnboardingShown) s.notConnectedHint else s.searchingHosts
+        }
+        displayCanvas.invalidate()
+    }
+
     private fun updateHostSelectorUi(connected: Boolean) {
+        val s = AppI18n.s(this)
         val h = currentHost
         hostSelectorBtn.text = when {
-            h != null && connected -> "PC: ${h.name}  •  接続中 (${h.via})  ▾"
-            h != null -> "PC: ${h.name}  •  未接続 (${h.via})  ▾"
-            else -> "PC: タップして接続先PCを選択  ▾"
+            h != null && connected -> AppI18n.fmt(s.pcConnectedFmt, h.name, AppI18n.localizeVia(s, h.via))
+            h != null -> AppI18n.fmt(s.pcDisconnectedFmt, h.name, AppI18n.localizeVia(s, h.via))
+            else -> s.pcSelectPromptBtn
         }
     }
 
@@ -589,9 +660,10 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun autoDiscoverAndLoad() {
+        val s = AppI18n.s(this)
         HostStore.migrateLegacyPrefs(prefs)
-        hostSelectorBtn.text = "PC: 自動検索中..."
-        statusText.text = "PCを自動検索中..."
+        hostSelectorBtn.text = s.pcSearchingBtn
+        statusText.text = s.searchingHosts
         scope.launch {
             val lastSaved = HostStore.getLastHost(prefs)
             if (lastSaved != null && !lastSaved.token.isNullOrEmpty()) {
@@ -615,10 +687,11 @@ class LauncherActivity : AppCompatActivity() {
             val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = true)
             discoveredHosts = found
 
+            val st = AppI18n.s(this@LauncherActivity)
             if (found.isEmpty()) {
                 updateHostSelectorUi(connected = false)
                 showOnboardingCard(true)
-                statusText.text = "未接続 — PCで Kokage Desk Host を起動して「カメラでQRコードを読み取ってペアリング」を押してください"
+                statusText.text = st.notConnectedHint
                 return@launch
             }
 
@@ -633,9 +706,9 @@ class LauncherActivity : AppCompatActivity() {
             if (found.size == 1) {
                 val only = found.first()
                 currentHost = only
-                statusText.text = "未ペアリングのPC (${only.name}) を検出しました — カメラでQRコードを読み取ってペアリングしてください"
+                statusText.text = AppI18n.fmt(st.unpairedSingleFmt, only.name)
             } else {
-                statusText.text = "${found.size}台のPCを検出しました — ペアリングしたいPC画面のQRコードを読み取ってください"
+                statusText.text = AppI18n.fmt(st.unpairedMultiFmt, found.size)
             }
         }
     }
@@ -649,7 +722,7 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
 
-        statusText.text = "${host.name} に接続中..."
+        statusText.text = AppI18n.fmt(AppI18n.s(this).connectingToFmt, host.name)
         scope.launch {
             try {
                 val (res, st) = withContext(Dispatchers.IO) {
@@ -674,8 +747,16 @@ class LauncherActivity : AppCompatActivity() {
                 renderSources(host.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
-                val modeStr = if (st?.arOnlyMode == true) "AR専用" else "通常"
-                statusText.text = "接続中 (${host.name} | ${host.via} | $modeStr) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
+                val uiStr = AppI18n.s(this@LauncherActivity)
+                val modeStr = if (st?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
+                statusText.text = AppI18n.fmt(
+                    uiStr.connectedSummaryFmt,
+                    host.name,
+                    AppI18n.localizeVia(uiStr, host.via),
+                    modeStr,
+                    res.monitors.size,
+                    res.windows.size
+                )
             } catch (_: SecurityException) {
                 HostStore.clearToken(prefs, host)
                 updateHostSelectorUi(connected = false)
@@ -683,14 +764,15 @@ class LauncherActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 updateHostSelectorUi(connected = false)
                 if (lastMonitors.isEmpty()) showOnboardingCard(true)
-                statusText.text = "接続エラー (${host.name}): ${e.message}"
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectErrorFmt, host.name, e.message ?: "")
             }
         }
     }
 
     private fun showHostPickerDialog(autoRescan: Boolean = false) {
+        val s = AppI18n.s(this)
         if (autoRescan) {
-            statusText.text = "PCを再スキャン中..."
+            statusText.text = s.rescanningPcs
             scope.launch {
                 val saved = HostStore.loadAll(prefs)
                 discoveredHosts = HostDiscovery.discoverAll(this@LauncherActivity, saved, includeSubnetSweepFallback = true)
@@ -709,35 +791,37 @@ class LauncherActivity : AppCompatActivity() {
         for (h in discoveredHosts) {
             val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
             val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip
+            val locVia = AppI18n.localizeVia(s, h.via)
             val badge = when {
-                isCur -> "接続中 • ${h.via}"
-                paired -> "ペアリング済 • ${h.via}"
-                else -> "未ペアリング • ${h.via}"
+                isCur -> AppI18n.fmt(s.badgeConnectedFmt, locVia)
+                paired -> AppI18n.fmt(s.badgePairedFmt, locVia)
+                else -> AppI18n.fmt(s.badgeUnpairedFmt, locVia)
             }
             entries.add("${h.name}  [$badge]" to { connectToHost(h) })
         }
         for (sh in offlineSaved) {
-            entries.add("${sh.name}  [保存済 • 応答確認]" to {
+            entries.add("${sh.name}  [${s.badgeSavedProbe}]" to {
                 scope.launch {
-                    statusText.text = "${sh.name} に接続を試行中..."
+                    val uiS = AppI18n.s(this@LauncherActivity)
+                    statusText.text = AppI18n.fmt(uiS.tryingConnectFmt, sh.name)
                     val probed = HostDiscovery.probeSavedHostFast(sh, 1000)
                     if (probed != null) {
                         connectToHost(probed)
                     } else {
-                        statusText.text = "${sh.name} に接続できませんでした"
+                        statusText.text = AppI18n.fmt(uiS.connectFailedFmt, sh.name)
                     }
                 }
             })
         }
 
         val builder = AlertDialog.Builder(this)
-            .setTitle("接続先PCを選択")
-            .setNeutralButton("再スキャン") { _, _ -> showHostPickerDialog(autoRescan = true) }
-            .setNegativeButton("IP手動追加...") { _, _ -> promptManualIpDialog() }
-            .setPositiveButton("閉じる", null)
+            .setTitle(s.selectPcTitle)
+            .setNeutralButton(s.rescanBtn) { _, _ -> showHostPickerDialog(autoRescan = true) }
+            .setNegativeButton(s.manualIpBtn) { _, _ -> promptManualIpDialog() }
+            .setPositiveButton(s.closeBtn, null)
 
         if (entries.isEmpty()) {
-            builder.setMessage("同一ネットワーク上に Kokage Desk Host が見つかりませんでした。\nPC側でホストを起動するか、「IP手動追加...」で接続してください。")
+            builder.setMessage(s.noHostFoundMsg)
         } else {
             builder.setItems(entries.map { it.first }.toTypedArray()) { _, idx ->
                 entries[idx].second.invoke()
@@ -747,18 +831,19 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun promptManualIpDialog() {
+        val s = AppI18n.s(this)
         val ipInput = EditText(this).apply {
-            hint = "例: 192.168.x.x または Tailscale IP"
+            hint = s.manualIpHint
             inputType = InputType.TYPE_CLASS_TEXT
         }
         AlertDialog.Builder(this)
-            .setTitle("IPアドレスでPCを追加")
-            .setMessage("自動検出できない別サブネットやTailscale上のPC IPを入力してください。")
+            .setTitle(s.manualIpTitle)
+            .setMessage(s.manualIpMsg)
             .setView(ipInput)
-            .setPositiveButton("接続") { _, _ ->
+            .setPositiveButton(s.connectBtn) { _, _ ->
                 val ip = ipInput.text.toString().trim()
                 if (ip.isEmpty()) return@setPositiveButton
-                statusText.text = "$ip を確認中..."
+                statusText.text = AppI18n.fmt(AppI18n.s(this).checkingIpFmt, ip)
                 scope.launch {
                     val info = withContext(Dispatchers.IO) {
                         KokageProtocol.fetchHostInfo(ip, KokageProtocol.DEFAULT_TCP_PORT, 2500)
@@ -766,25 +851,26 @@ class LauncherActivity : AppCompatActivity() {
                     if (info != null) {
                         connectToHost(info)
                     } else {
-                        statusText.text = "$ip から応答がありませんでした"
+                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).noResponseFromIpFmt, ip)
                     }
                 }
             }
-            .setNegativeButton("キャンセル", null)
+            .setNegativeButton(s.cancelBtn, null)
             .show()
     }
 
     private fun promptForPin(host: DiscoveredHost) {
+        val s = AppI18n.s(this)
         val pinInput = EditText(this).apply {
-            hint = "ホストの6桁PINコード"
+            hint = s.pinHint
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
         }
         AlertDialog.Builder(this)
-            .setTitle("PCとペアリング (${host.name})")
-            .setMessage("PC側の Kokage Desk Host に表示されている6桁のPINを入力してください。\n(一度ペアリングすると次回から自動接続します)")
+            .setTitle(AppI18n.fmt(s.pairWithPcTitleFmt, host.name))
+            .setMessage(s.pairPinMsg)
             .setView(pinInput)
-            .setPositiveButton("ペアリング") { _, _ ->
+            .setPositiveButton(s.pairBtn) { _, _ ->
                 val pin = pinInput.text.toString().trim()
                 scope.launch {
                     try {
@@ -798,34 +884,36 @@ class LauncherActivity : AppCompatActivity() {
                         )
                         HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
                         Toast.makeText(
-                    this@LauncherActivity,
-                    "ペアリング完了: ${pr.name} と接続しました",
-                    Toast.LENGTH_SHORT
-                ).show()
-                connectToHost(updatedHost)
+                            this@LauncherActivity,
+                            AppI18n.fmt(AppI18n.s(this@LauncherActivity).pairedToastFmt, pr.name),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        connectToHost(updatedHost)
                     } catch (e: Exception) {
-                        statusText.text = "ペアリング失敗: ${e.message}"
+                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).pairFailedFmt, e.message ?: "")
                     }
                 }
             }
-            .setNegativeButton("キャンセル", null)
+            .setNegativeButton(s.cancelBtn, null)
             .show()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val s = AppI18n.s(this)
         if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             applyAudioToggle(AudioBridge.speakerOn, true, AudioBridge.mutePcOn)
         } else if (requestCode == 1001) {
-            Toast.makeText(this, "マイク権限が許可されませんでした", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, s.micPermDeniedToast, Toast.LENGTH_SHORT).show()
         } else if (requestCode == 1002 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             QrScannerDialog(this) { payload -> pairWithQrPayload(payload) }.show()
         } else if (requestCode == 1002) {
-            Toast.makeText(this, "QR読み取りにはカメラ権限が必要です", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, s.camPermRequiredToast, Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun showOnboardingCard(show: Boolean) {
+        isOnboardingShown = show
         if (::onboardingCard.isInitialized) {
             onboardingCard.visibility = if (show) View.VISIBLE else View.GONE
         }
@@ -850,7 +938,7 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        statusText.text = "QRコードから ${payload.name} へ接続試行中..."
+        statusText.text = AppI18n.fmt(AppI18n.s(this).connectingFromQrFmt, payload.name)
         scope.launch {
             try {
                 val cands = (listOf("127.0.0.1") + payload.ips).distinct()
@@ -868,7 +956,7 @@ class LauncherActivity : AppCompatActivity() {
                 val targetHost = reached ?: run {
                     val fallbackIp = payload.ips.firstOrNull()
                     if (fallbackIp.isNullOrEmpty()) {
-                        statusText.text = "QR内のIPへ到達できませんでした (同じWi-FiまたはUSB接続を確認してください)"
+                        statusText.text = AppI18n.s(this@LauncherActivity).qrIpUnreachableMsg
                         return@launch
                     }
                     DiscoveredHost(
@@ -905,33 +993,35 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
                 HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
+                val uiS = AppI18n.s(this@LauncherActivity)
                 if (pr.vddAvailable == false) {
                     Toast.makeText(
                         this@LauncherActivity,
-                        "ペアリング完了 (仮想画面を使う場合はPC側でVDDを導入してください)",
+                        uiS.pairedInstallVddToast,
                         Toast.LENGTH_LONG
                     ).show()
                 }
                 Toast.makeText(
                     this@LauncherActivity,
-                    "ペアリング完了: ${pr.name} と接続しました",
+                    AppI18n.fmt(uiS.pairedToastFmt, pr.name),
                     Toast.LENGTH_SHORT
                 ).show()
                 connectToHost(updatedHost)
             } catch (e: Exception) {
-                statusText.text = "QRペアリング失敗: ${e.message}"
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).qrPairFailedFmt, e.message ?: "")
             }
         }
     }
 
     private fun updateAudioControlUi() {
         if (!::spkBtn.isInitialized) return
+        val s = AppI18n.s(this)
         if (AudioBridge.speakerOn) {
-            spkBtn.text = "PC音声: AURA再生 ON"
+            spkBtn.text = s.pcAudioOn
             spkBtn.setBackgroundColor(Color.parseColor("#0EA5E9"))
             spkBtn.setTextColor(Color.parseColor("#0B1120"))
         } else {
-            spkBtn.text = "PC音声: OFF"
+            spkBtn.text = s.pcAudioOff
             spkBtn.setBackgroundColor(Color.parseColor("#334155"))
             spkBtn.setTextColor(Color.WHITE)
         }
@@ -942,20 +1032,20 @@ class LauncherActivity : AppCompatActivity() {
             boostBtn.setTextColor(Color.WHITE)
         }
         if (AudioBridge.mutePcOn) {
-            mutePcBtn.text = "PC本体消音: ON"
+            mutePcBtn.text = s.mutePcOn
             mutePcBtn.setBackgroundColor(Color.parseColor("#0284C7"))
             mutePcBtn.setTextColor(Color.WHITE)
         } else {
-            mutePcBtn.text = "PC本体消音: OFF"
+            mutePcBtn.text = s.mutePcOff
             mutePcBtn.setBackgroundColor(Color.parseColor("#334155"))
             mutePcBtn.setTextColor(Color.parseColor("#CBD5E1"))
         }
         if (AudioBridge.micOn) {
-            micBtn.text = "AURAマイク: PC入力 ON"
+            micBtn.text = s.auraMicOn
             micBtn.setBackgroundColor(Color.parseColor("#10B981"))
             micBtn.setTextColor(Color.parseColor("#0B1120"))
         } else {
-            micBtn.text = "AURAマイク: OFF"
+            micBtn.text = s.auraMicOff
             micBtn.setBackgroundColor(Color.parseColor("#334155"))
             micBtn.setTextColor(Color.WHITE)
         }
@@ -994,7 +1084,7 @@ class LauncherActivity : AppCompatActivity() {
         val base = pendingVirtCount ?: lastDisplayState?.virtualCount ?: 1
         val next = (base + delta).coerceIn(minCount, 4)
         pendingVirtCount = next
-        virtCountBtn.text = "${next}枚"
+        virtCountBtn.text = AppI18n.fmt(AppI18n.s(this).monitorCountUnitFmt, next)
         pendingVirtCountJob?.cancel()
         pendingVirtCountJob = scope.launch {
             delay(600)
@@ -1026,7 +1116,8 @@ class LauncherActivity : AppCompatActivity() {
                             AudioBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
                         }
                         updateHostSelectorUi(connected = true)
-                        statusText.text = "USB有線に自動切替しました (${wired.name} | ${wired.via})"
+                        val uiS = AppI18n.s(this@LauncherActivity)
+                        statusText.text = AppI18n.fmt(uiS.switchedToUsbFmt, wired.name, AppI18n.localizeVia(uiS, wired.via))
                         continue
                     }
                 }
@@ -1054,7 +1145,8 @@ class LauncherActivity : AppCompatActivity() {
                                 AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
                             }
                             updateHostSelectorUi(connected = true)
-                            statusText.text = "接続経路を切替しました (${fallback.name} | ${fallback.via})"
+                            val uiS = AppI18n.s(this@LauncherActivity)
+                            statusText.text = AppI18n.fmt(uiS.switchedRouteFmt, fallback.name, AppI18n.localizeVia(uiS, fallback.via))
                         }
                     }
                 }
@@ -1062,31 +1154,37 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun formatBoostLabel(db: Int): String = if (db <= 0) "音量: 標準" else "音量: +${db}dB"
-
-    private fun formatBitrateLabel(mbps: Int): String = if (mbps >= 150) {
-        "画質: ${mbps} Mbps (USB推奨)"
-    } else {
-        "画質: $mbps Mbps"
+    private fun formatBoostLabel(db: Int): String {
+        val s = AppI18n.s(this)
+        return if (db <= 0) s.boostStandard else AppI18n.fmt(s.boostPlusFmt, db)
     }
 
-    private fun formatCodecLabel(codec: String): String = when (codec) {
-        "hevc10" -> "コーデック: HEVC 10bit"
-        "hevc" -> "コーデック: HEVC 8bit"
-        else -> "コーデック: H264"
+    private fun formatBitrateLabel(mbps: Int): String {
+        val s = AppI18n.s(this)
+        return if (mbps >= 150) AppI18n.fmt(s.bitrateUsbFmt, mbps) else AppI18n.fmt(s.bitrateFmt, mbps)
+    }
+
+    private fun formatCodecLabel(codec: String): String {
+        val s = AppI18n.s(this)
+        return when (codec) {
+            "hevc10" -> s.codecHevc10
+            "hevc" -> s.codecHevc8
+            else -> s.codecH264
+        }
     }
 
     private fun updateDisplayControlUi(st: DisplayState) {
+        val s = AppI18n.s(this)
         if (st.arOnlyMode) {
-            modeBtn.text = "表示モード: AR専用 (物理消灯中)"
+            modeBtn.text = s.modeArOnlyBtn
             modeBtn.setBackgroundColor(Color.parseColor("#7C3AED"))
             modeBtn.setTextColor(Color.WHITE)
         } else {
-            modeBtn.text = "表示モード: 物理＋仮想 (通常)"
+            modeBtn.text = s.modeNormalBtn
             modeBtn.setBackgroundColor(Color.parseColor("#334155"))
             modeBtn.setTextColor(Color.WHITE)
         }
-        virtCountBtn.text = "${st.virtualCount}枚"
+        virtCountBtn.text = AppI18n.fmt(s.monitorCountUnitFmt, st.virtualCount)
         modeBtn.isEnabled = st.vddAvailable
     }
 
@@ -1099,12 +1197,9 @@ class LauncherActivity : AppCompatActivity() {
         val targetArOnly = !(cur?.arOnlyMode ?: false)
         val targetVirtCount = maxOf(1, cur?.virtualCount ?: 1)
 
+        val s = AppI18n.s(this)
         isBusyTopology = true
-        statusText.text = if (targetArOnly) {
-            "AR専用モードへ切替中 (物理モニター消灯・仮想画面準備)..."
-        } else {
-            "通常モードへ復元中 (物理モニター再点灯)..."
-        }
+        statusText.text = if (targetArOnly) s.switchingToArOnly else s.restoringNormalMode
         scope.launch {
             try {
                 val oldPhysicalIds = lastMonitors.filter { !it.isVirtual }.map { it.id }
@@ -1141,13 +1236,14 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 renderSources(ip, res)
                 updateBulkMonitorButton()
+                val uiS = AppI18n.s(this@LauncherActivity)
                 statusText.text = if (st.arOnlyMode) {
-                    "AR専用モード稼働中 ($ip) | 仮想 ${st.virtualCount}枚 (15秒無通信/Ctrl+Alt+Shift+Rで自動復元)"
+                    AppI18n.fmt(uiS.arOnlyRunningFmt, ip, st.virtualCount)
                 } else {
-                    "通常モード稼働中 ($ip) | 物理 ${st.physicalActiveCount}台 + 仮想 ${st.virtualCount}台"
+                    AppI18n.fmt(uiS.normalModeRunningFmt, ip, st.physicalActiveCount, st.virtualCount)
                 }
             } catch (e: Exception) {
-                statusText.text = "モード切替エラー: ${e.message}"
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).modeSwitchErrorFmt, e.message ?: "")
             } finally {
                 isBusyTopology = false
             }
@@ -1155,9 +1251,16 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun promptVirtualCount() {
-        val options = arrayOf("0枚 (仮想なし)", "1枚", "2枚", "3枚", "4枚")
+        val s = AppI18n.s(this)
+        val options = arrayOf(
+            s.virtCountZero,
+            AppI18n.fmt(s.monitorCountUnitFmt, 1),
+            AppI18n.fmt(s.monitorCountUnitFmt, 2),
+            AppI18n.fmt(s.monitorCountUnitFmt, 3),
+            AppI18n.fmt(s.monitorCountUnitFmt, 4),
+        )
         AlertDialog.Builder(this)
-            .setTitle("仮想モニター枚数")
+            .setTitle(s.virtCountDialogTitle)
             .setItems(options) { _, which ->
                 changeVirtualCount(which)
             }
@@ -1174,7 +1277,7 @@ class LauncherActivity : AppCompatActivity() {
         val count = newCountRaw.coerceIn(minCount, 4)
 
         isBusyTopology = true
-        statusText.text = "仮想モニター数を ${count}枚 に変更中..."
+        statusText.text = AppI18n.fmt(AppI18n.s(this).changingVirtCountFmt, count)
         scope.launch {
             try {
                 val oldMonitors = lastMonitors
@@ -1198,9 +1301,19 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 renderSources(ip, res)
                 updateBulkMonitorButton()
-                statusText.text = "接続中 ($ip) | モニター ${res.monitors.size}台 / ウィンドウ ${res.windows.size}個"
+                val h = currentHost
+                val uiS = AppI18n.s(this@LauncherActivity)
+                val modeStr = if (st.arOnlyMode) uiS.modeShortArOnly else uiS.modeShortNormal
+                statusText.text = AppI18n.fmt(
+                    uiS.connectedSummaryFmt,
+                    h?.name ?: ip,
+                    AppI18n.localizeVia(uiS, h?.via ?: "LAN"),
+                    modeStr,
+                    res.monitors.size,
+                    res.windows.size
+                )
             } catch (e: Exception) {
-                statusText.text = "仮想画面数変更エラー: ${e.message}"
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).virtCountErrorFmt, e.message ?: "")
             } finally {
                 isBusyTopology = false
             }
@@ -1213,22 +1326,23 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun promptVirtualResolutionForTargets(ip: String, titleLabel: String, targets: List<MonitorItem>) {
         val token = currentToken() ?: return
+        val s = AppI18n.s(this)
         val presets = listOf(
-            DisplayModeOption(1600, 1000, 72, "1600 x 1000 @ 72Hz / 100% (AURA最適 16:10 等倍くっきり)", 100),
-            DisplayModeOption(1600, 900, 72, "1600 x 900 @ 72Hz / 100% (AURA最適 16:9 等倍くっきり)", 100),
-            DisplayModeOption(1280, 800, 72, "1280 x 800 @ 72Hz / 100% (AURAマルチ画面・軽量等倍)", 100),
-            DisplayModeOption(2560, 1600, 72, "2560 x 1600 @ 72Hz / 200% (AURA超解像HiDPI・実質4:4:4)", 200),
-            DisplayModeOption(1920, 1200, 72, "1920 x 1200 @ 72Hz / 100% (AURAネイティブ 16:10)", 100),
+            DisplayModeOption(1600, 1000, 72, s.resPresetOpt16x10, 100),
+            DisplayModeOption(1600, 900, 72, s.resPresetOpt16x9, 100),
+            DisplayModeOption(1280, 800, 72, s.resPresetMultiLight, 100),
+            DisplayModeOption(2560, 1600, 72, s.resPresetHiDpi, 200),
+            DisplayModeOption(1920, 1200, 72, s.resPresetNative16x10, 100),
             DisplayModeOption(1920, 1080, 72, "1920 x 1080 @ 72Hz / 100% (FHD 72fps)", 100),
-            DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72Hz / 100% (WQHD 72fps 等倍・ゲーム最適)", 100),
+            DisplayModeOption(2560, 1440, 72, s.resPresetWQHDGame, 100),
             DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72Hz / 125% (WQHD 72fps)", 125),
             DisplayModeOption(2880, 1920, 60, "2880 x 1920 @ 60Hz / 150% (3K 3:2)", 150),
         )
         AlertDialog.Builder(this)
-            .setTitle("仮想画面 解像度変更 ($titleLabel)")
+            .setTitle(AppI18n.fmt(s.resChangeTitleFmt, titleLabel))
             .setItems(presets.map { it.label }.toTypedArray()) { _, idx ->
                 val opt = presets[idx]
-                statusText.text = "$titleLabel を ${opt.width}x${opt.height}@${opt.hz}Hz へ変更中..."
+                statusText.text = AppI18n.fmt(AppI18n.s(this).changingResFmt, titleLabel, opt.width, opt.height, opt.hz)
                 scope.launch {
                     try {
                         var lastSt: DisplayState? = null
@@ -1247,7 +1361,7 @@ class LauncherActivity : AppCompatActivity() {
                         }
                         refreshOrAutoConnect()
                     } catch (e: Exception) {
-                        statusText.text = "解像度変更エラー: ${e.message}"
+                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).resChangeErrorFmt, e.message ?: "")
                     }
                 }
             }
@@ -1256,18 +1370,19 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun promptVirtualDpi(ip: String, monitor: MonitorItem) {
         val token = currentToken() ?: return
+        val s = AppI18n.s(this)
         val options = listOf(
-            100 to "100% (等倍・ゲーム最適)",
+            100 to s.dpi100Game,
             125 to "125%",
             150 to "150%",
             175 to "175%",
-            200 to "200% (HiDPI くっきり)",
+            200 to s.dpi200Crisp,
         )
         AlertDialog.Builder(this)
-            .setTitle("表示スケール / DPI (${monitor.id})")
+            .setTitle(AppI18n.fmt(s.dpiDialogTitleFmt, monitor.id))
             .setItems(options.map { it.second }.toTypedArray()) { _, idx ->
                 val selectedDpi = options[idx].first
-                statusText.text = "${monitor.id} の表示スケールを ${selectedDpi}% へ変更中..."
+                statusText.text = AppI18n.fmt(AppI18n.s(this).changingDpiFmt, monitor.id, selectedDpi)
                 scope.launch {
                     try {
                         val st = withContext(Dispatchers.IO) {
@@ -1280,7 +1395,7 @@ class LauncherActivity : AppCompatActivity() {
                         updateDisplayControlUi(st)
                         refreshOrAutoConnect()
                     } catch (e: Exception) {
-                        statusText.text = "DPI変更エラー: ${e.message}"
+                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).dpiChangeErrorFmt, e.message ?: "")
                     }
                 }
             }
@@ -1296,20 +1411,21 @@ class LauncherActivity : AppCompatActivity() {
                         ip, KokageProtocol.DEFAULT_TCP_PORT, token, monitor.id
                     )
                 }
+                val uiS = AppI18n.s(this@LauncherActivity)
                 val msg = if (res.fittedCount > 0) {
                     val names = res.titles.take(2).joinToString(", ")
                     if (names.isNotEmpty()) {
-                        "${monitor.id}: ${res.fittedCount}個のウィンドウを画面枠に収めました ($names)"
+                        AppI18n.fmt(uiS.fittedWindowsWithNamesFmt, monitor.id, res.fittedCount, names)
                     } else {
-                        "${monitor.id}: ${res.fittedCount}個のウィンドウを画面枠に収めました"
+                        AppI18n.fmt(uiS.fittedWindowsFmt, monitor.id, res.fittedCount)
                     }
                 } else {
-                    "${monitor.id}: はみ出しているウィンドウはありません"
+                    AppI18n.fmt(uiS.noOverflowWindowsFmt, monitor.id)
                 }
                 statusText.text = msg
                 Toast.makeText(this@LauncherActivity, msg, Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
-                val err = "ウィンドウ枠合わせエラー: ${e.message}"
+                val err = AppI18n.fmt(AppI18n.s(this@LauncherActivity).fitWindowErrorFmt, e.message ?: "")
                 statusText.text = err
                 Toast.makeText(this@LauncherActivity, err, Toast.LENGTH_SHORT).show()
             }
@@ -1467,7 +1583,8 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        val statsSuffix = if (liveAct != null) " • ${liveAct.latestStatsLine}" else if (isOpen) " • 起動中" else ""
+        val s = AppI18n.s(this)
+        val statsSuffix = if (liveAct != null) " • ${liveAct.latestStatsLine}" else if (isOpen) " • ${s.gearStarting}" else ""
         gearHeaderTitle.text = "${monitor.id} (${monitor.width}x${monitor.height})$statsSuffix"
         gearListContainer.removeAllViews()
 
@@ -1477,7 +1594,7 @@ class LauncherActivity : AppCompatActivity() {
         val rightArmed = liveAct?.isRightClickArmedNow() ?: false
 
         addGearFullRow(
-            if (isOpen) "表示: ON (閉じる)" else "表示: OFF (開く)",
+            if (isOpen) s.displayOnClose else s.displayOffOpen,
             if (isOpen) "#0284C7" else "#334155"
         ) {
             if (ip.isNotEmpty()) {
@@ -1486,22 +1603,22 @@ class LauncherActivity : AppCompatActivity() {
         }
 
         if (monitor.isVirtual && ip.isNotEmpty()) {
-            addGearFullRow("解像度: ${monitor.width}x${monitor.height}@${monitor.refreshHz}Hz ▾", "#1E293B") {
+            addGearFullRow(AppI18n.fmt(s.resolutionBtnFmt, monitor.width, monitor.height, monitor.refreshHz), "#1E293B") {
                 promptVirtualResolution(ip, monitor)
             }
-            addGearFullRow("スケール(DPI): ${monitor.dpiPercent}% ▾", "#1E293B") {
+            addGearFullRow(AppI18n.fmt(s.scaleDpiBtnFmt, monitor.dpiPercent), "#1E293B") {
                 promptVirtualDpi(ip, monitor)
             }
         }
 
         if (ip.isNotEmpty()) {
-            addGearFullRow("はみ出しウィンドウを枠に収める", "#1E293B") {
+            addGearFullRow(s.fitOverflowWindowsBtn, "#1E293B") {
                 triggerFitMonitorWindows(ip, monitor)
             }
         }
 
         addGearFullRow(
-            if (aspectLocked) "アスペクト比固定: ON" else "アスペクト比固定: OFF",
+            if (aspectLocked) s.aspectLockOn else s.aspectLockOff,
             if (aspectLocked) "#0D9488" else "#334155"
         ) {
             val next = !aspectLocked
@@ -1510,7 +1627,7 @@ class LauncherActivity : AppCompatActivity() {
         }
 
         addGearFullRow(
-            if (preferTouch) "入力モード: タッチ" else "入力モード: マウス",
+            if (preferTouch) s.inputModeTouch else s.inputModeMouse,
             if (preferTouch) "#0D9488" else "#475569"
         ) {
             val next = !preferTouch
@@ -1519,7 +1636,7 @@ class LauncherActivity : AppCompatActivity() {
         }
 
         addGearFullRow(
-            if (touchOn) "画面操作: ON (操作可)" else "画面操作: OFF (閲覧のみ)",
+            if (touchOn) s.screenCtrlOn else s.screenCtrlOff,
             if (touchOn) "#0284C7" else "#334155"
         ) {
             val next = !touchOn
@@ -1530,18 +1647,18 @@ class LauncherActivity : AppCompatActivity() {
         addGearMultiRow(
             listOf(
                 Triple(
-                    if (rightArmed) "右クリック: 予約中" else "右クリック予約",
+                    if (rightArmed) s.rightClickArmed else s.rightClickArm,
                     if (rightArmed) "#D97706" else "#334155"
                 ) {
                     if (liveAct == null) {
-                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                     } else {
                         liveAct.setRightClickArmedFromControl(!rightArmed)
                     }
                 },
-                Triple("等倍 1:1 サイズ", "#334155") {
+                Triple(s.native1To1Size, "#334155") {
                     if (liveAct == null) {
-                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                     } else {
                         liveAct.applyNative1To1FromControl()
                     }
@@ -1551,19 +1668,19 @@ class LauncherActivity : AppCompatActivity() {
 
         addGearMultiRow(
             listOf(
-                Triple("ソフトKB", "#334155") {
+                Triple(s.softKbBtn, "#334155") {
                     if (liveAct == null) {
-                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                     } else {
                         liveAct.openSoftKeyboardFromControl()
                     }
                 },
-                Triple("クリップボード", "#334155") {
+                Triple(s.clipboardBtn, "#334155") {
                     showClipboardDialog()
                 },
-                Triple("再同期", "#334155") {
+                Triple(s.resyncBtn, "#334155") {
                     if (liveAct == null) {
-                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                     } else {
                         liveAct.requestIdrFromControl()
                     }
@@ -1573,28 +1690,30 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun showClipboardDialog() {
+        val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
         if (ip.isEmpty() || token.isNullOrEmpty()) {
-            Toast.makeText(this, "先にPCへ接続してください", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
-        val options = arrayOf("AURA → PC へ貼り付け (Ctrl+V)", "PC → AURA へコピー取得")
+        val options = arrayOf(s.clipAuraToPc, s.clipPcToAura)
         AlertDialog.Builder(this)
-            .setTitle("双方向クリップボード同期")
+            .setTitle(s.clipboardTitle)
             .setItems(options) { _, which ->
                 val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
                 if (which == 0) {
                     val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
                     if (clipText.isNullOrEmpty()) {
-                        Toast.makeText(this, "AURA側のクリップボードが空です", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, s.auraClipEmptyToast, Toast.LENGTH_SHORT).show()
                     } else {
                         scope.launch(Dispatchers.IO) {
                             val ok = try {
                                 KokageProtocol.pushHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token, clipText, paste = true)
                             } catch (_: Exception) { false }
                             withContext(Dispatchers.Main) {
-                                Toast.makeText(this@LauncherActivity, if (ok) "PCへ貼り付けました" else "PCへの送信に失敗しました", Toast.LENGTH_SHORT).show()
+                                val uiS = AppI18n.s(this@LauncherActivity)
+                                Toast.makeText(this@LauncherActivity, if (ok) uiS.pastedToPcToast else uiS.sendToPcFailedToast, Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -1604,11 +1723,12 @@ class LauncherActivity : AppCompatActivity() {
                             KokageProtocol.fetchHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
                         } catch (_: Exception) { null }
                         withContext(Dispatchers.Main) {
+                            val uiS = AppI18n.s(this@LauncherActivity)
                             if (txt == null) {
-                                Toast.makeText(this@LauncherActivity, "PCからの取得に失敗しました", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@LauncherActivity, uiS.fetchFromPcFailedToast, Toast.LENGTH_SHORT).show()
                             } else {
                                 cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk", txt))
-                                Toast.makeText(this@LauncherActivity, "AURAへコピーしました (${txt.length}文字)", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@LauncherActivity, AppI18n.fmt(uiS.copiedToAuraFmt, txt.length), Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -1618,20 +1738,21 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun showAppWindowSettingsDialog(w: WindowItem) {
+        val s = AppI18n.s(this)
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "window", w.id)
         val liveAct = StreamWindowRegistry.getActivity(uri)
         val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "window", w.id)
         val preferTouch = liveAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(this, "window", w.id)
         val aspectLocked = liveAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(this, "window", w.id)
         val items = arrayOf(
-            "アスペクト比固定: ${if (aspectLocked) "ON" else "OFF"}",
-            "入力モード切替 (現在: ${if (preferTouch) "タッチ" else "マウス"})",
-            "画面操作: ${if (touchOn) "ON" else "OFF"}",
-            "等倍 1:1 サイズ",
-            "映像再同期"
+            if (aspectLocked) s.aspectLockOn else s.aspectLockOff,
+            AppI18n.fmt(s.inputModeSwitchFmt, if (preferTouch) s.inputModeTouch else s.inputModeMouse),
+            if (touchOn) s.screenCtrlOn else s.screenCtrlOff,
+            s.native1To1Size,
+            s.videoResyncItem
         )
         AlertDialog.Builder(this)
-            .setTitle("${w.title} 設定")
+            .setTitle(AppI18n.fmt(s.winSettingsTitleFmt, w.title))
             .setItems(items) { _, idx ->
                 when (idx) {
                     0 -> {
@@ -1678,7 +1799,8 @@ class LauncherActivity : AppCompatActivity() {
             .toSet()
         displayCanvas.setState(res.monitors, openMonIds)
 
-        appWindowsToggleBtn.text = "個別アプリウィンドウ (${res.windows.size}) " + if (isAppWindowsExpanded) "▴" else "▾"
+        val s = AppI18n.s(this)
+        appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, res.windows.size, if (isAppWindowsExpanded) "▴" else "▾")
 
         sourcesContainer.removeAllViews()
         for (w in res.windows) {
@@ -1688,7 +1810,7 @@ class LauncherActivity : AppCompatActivity() {
                 title = w.title,
                 sub = w.process,
                 isOpen = isOpen,
-                extraBtnLabel = "設定",
+                extraBtnLabel = s.settingsBtn,
                 onExtraClick = { showAppWindowSettingsDialog(w) }
             ) {
                 toggleStreamWindow(ip, "window", w.id, w.title, w.width, w.height)
@@ -1745,10 +1867,11 @@ class LauncherActivity : AppCompatActivity() {
         textCol.addView(tvTitle)
         textCol.addView(tvSub)
 
+        val s = AppI18n.s(this)
         val btnToggle = if (isOpen) {
-            makeButton("表示中 ON", "#0EA5E9", Color.parseColor("#0B1120")) { onClick() }
+            makeButton(s.showingOnBtn, "#0EA5E9", Color.parseColor("#0B1120")) { onClick() }
         } else {
-            makeButton("表示 OFF", "#334155", Color.parseColor("#E2E8F0")) { onClick() }
+            makeButton(s.showingOffBtn, "#334155", Color.parseColor("#E2E8F0")) { onClick() }
         }
         card.addView(textCol)
         if (extraBtnLabel != null && onExtraClick != null) {
@@ -1769,13 +1892,14 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun updateBulkMonitorButton() {
+        val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         if (areAllMonitorsOpen(ip)) {
-            btnAllMons.text = "全モニターを閉じる"
+            btnAllMons.text = s.closeAllMonitorsBtn
             btnAllMons.setBackgroundColor(Color.parseColor("#0284C7"))
             btnAllMons.setTextColor(Color.WHITE)
         } else {
-            btnAllMons.text = "全モニターを一括展開"
+            btnAllMons.text = s.expandAllMonitorsBtn
             btnAllMons.setBackgroundColor(Color.parseColor("#0EA5E9"))
             btnAllMons.setTextColor(Color.parseColor("#0B1120"))
         }
@@ -1784,7 +1908,7 @@ class LauncherActivity : AppCompatActivity() {
     private fun toggleAllMonitors() {
         val ip = currentHost?.ip ?: lastConnectedIp
         if (lastMonitors.isEmpty() || ip.isEmpty()) {
-            Toast.makeText(this, "先にホストへ接続してモニター一覧を取得してください", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, AppI18n.s(this).connectHostFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
         val hostKey = currentHostKey()

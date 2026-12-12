@@ -61,6 +61,7 @@ struct HostConfig {
     std::string host_id;
     std::string server_name;
     std::string pairing_pin;
+    std::string ui_lang = "auto";
     std::vector<std::string> paired_tokens;
     std::string config_path;
 };
@@ -112,6 +113,7 @@ inline void save_host_config(const HostConfig& cfg) {
         << "  \"host_id\": \"" << json_escape(cfg.host_id) << "\",\n"
         << "  \"server_name\": \"" << json_escape(cfg.server_name) << "\",\n"
         << "  \"pairing_pin\": \"" << json_escape(cfg.pairing_pin) << "\",\n"
+        << "  \"ui_lang\": \"" << json_escape(cfg.ui_lang.empty() ? "auto" : cfg.ui_lang) << "\",\n"
         << "  \"paired_tokens\": [";
     for (size_t i = 0; i < cfg.paired_tokens.size(); ++i) {
         if (i > 0) ofs << ", ";
@@ -136,6 +138,8 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
         if (!hid.empty()) cfg.host_id = hid;
         std::string name = extract_json_string(content, "server_name");
         if (!name.empty()) cfg.server_name = name;
+        std::string lang = extract_json_string(content, "ui_lang");
+        if (!lang.empty()) cfg.ui_lang = lang;
         if (pinOverride.empty()) {
             std::string pin = extract_json_string(content, "pairing_pin");
             if (pin.size() == 6) cfg.pairing_pin = pin;
@@ -263,6 +267,17 @@ public:
     std::string pairing_pin() {
         std::lock_guard<std::mutex> lock(m_cfgMutex);
         return m_cfg.pairing_pin;
+    }
+
+    std::string ui_lang() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_cfg.ui_lang.empty() ? "auto" : m_cfg.ui_lang;
+    }
+
+    void set_ui_lang(const std::string& lang) {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        m_cfg.ui_lang = lang.empty() ? "auto" : lang;
+        save_host_config(m_cfg);
     }
 
     uint16_t tcp_port() const { return m_tcpPort; }

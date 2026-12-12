@@ -25,16 +25,41 @@ try {
 } catch {}
 
 try {
-    $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
-    if ($adbCmd) {
-        $devLines = & adb devices 2>$null | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+(device|offline|unauthorized)\b' }
-        foreach ($ln in $devLines) {
-            $serial = ($ln -split '\s+')[0]
-            if ($serial -and $serial -notmatch '^127\.0\.0\.1:' -and $serial.Length -ge 6) {
-                $dynTerms.Add($serial)
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    if ($tcp.ConnectAsync("127.0.0.1", 5037).Wait(1500)) {
+        $tcp.ReceiveTimeout = 1500
+        $tcp.SendTimeout = 1500
+        $ns = $tcp.GetStream()
+        $cmdBytes = [System.Text.Encoding]::ASCII.GetBytes("000Chost:devices")
+        $ns.Write($cmdBytes, 0, $cmdBytes.Length)
+        $ns.Flush()
+        $resp = New-Object byte[] 4096
+        $total = 0
+        while ($total -lt $resp.Length) {
+            $n = $ns.Read($resp, $total, $resp.Length - $total)
+            if ($n -le 0) { break }
+            $total += $n
+            if ($total -ge 8) {
+                $statusStr = [System.Text.Encoding]::ASCII.GetString($resp, 0, 4)
+                if ($statusStr -ne "OKAY") { break }
+                $lenHex = [System.Text.Encoding]::ASCII.GetString($resp, 4, 4)
+                $bodyLen = [Convert]::ToInt32($lenHex, 16)
+                if ($total -ge (8 + $bodyLen)) { break }
+            }
+        }
+        if ($total -ge 8 -and [System.Text.Encoding]::ASCII.GetString($resp, 0, 4) -eq "OKAY") {
+            $body = [System.Text.Encoding]::ASCII.GetString($resp, 8, $total - 8)
+            foreach ($ln in ($body -split "`r?`n")) {
+                if ($ln -match '^\s*(\S+)\s+(device|offline|unauthorized)\b') {
+                    $serial = $Matches[1]
+                    if ($serial -and $serial -notmatch '^127\.0\.0\.1:' -and $serial.Length -ge 6) {
+                        $dynTerms.Add($serial)
+                    }
+                }
             }
         }
     }
+    $tcp.Close()
 } catch {}
 
 $localTermsPath = Join-Path $RepoRoot ".privacy-terms.local"

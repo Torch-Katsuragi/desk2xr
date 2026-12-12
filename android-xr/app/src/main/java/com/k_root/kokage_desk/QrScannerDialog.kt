@@ -80,7 +80,7 @@ class QrScannerDialog(
         }
 
         hintText = TextView(context).apply {
-            text = "PC画面の QR コードを中央の青い枠内に合わせてください"
+            text = AppI18n.s(context).qrAlignHint
             textSize = 13f
             setTextColor(Color.parseColor("#E2E8F0"))
             setPadding(0, 0, 0, dp(10))
@@ -123,10 +123,11 @@ class QrScannerDialog(
         previewFrame.addView(reticleView)
         root.addView(previewFrame)
 
+        val s = AppI18n.s(context)
         val dlg = AlertDialog.Builder(context)
-            .setTitle("QRコードでPCとペアリング")
+            .setTitle(s.qrDialogTitle)
             .setView(root)
-            .setNegativeButton("キャンセル") { _, _ -> dismiss() }
+            .setNegativeButton(s.cancelBtn) { _, _ -> dismiss() }
             .create()
         dialog = dlg
         dlg.setOnDismissListener { closeCamera() }
@@ -178,7 +179,7 @@ class QrScannerDialog(
         if (closed.get()) return
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
         if (cm == null) {
-            mainHandler.post { hintText.text = "カメラサービスを取得できませんでした" }
+            mainHandler.post { hintText.text = AppI18n.s(context).camServiceUnavailable }
             return
         }
 
@@ -191,7 +192,7 @@ class QrScannerDialog(
             null
         }
         if (camId == null) {
-            mainHandler.post { hintText.text = "利用可能なカメラが見つかりませんでした" }
+            mainHandler.post { hintText.text = AppI18n.s(context).noCameraAvailable }
             return
         }
 
@@ -270,16 +271,16 @@ class QrScannerDialog(
                                     }.build()
                                     session.setRepeatingRequest(req, null, bgHandler)
                                 } catch (e: Exception) {
-                                    mainHandler.post { hintText.text = "カメラプレビュー開始エラー: ${e.message}" }
+                                    mainHandler.post { hintText.text = AppI18n.fmt(AppI18n.s(context).camPreviewErrorFmt, e.message ?: "") }
                                 }
                             }
 
                             override fun onConfigureFailed(session: CameraCaptureSession) {
-                                mainHandler.post { hintText.text = "カメラセッションの構成に失敗しました" }
+                                mainHandler.post { hintText.text = AppI18n.s(context).camSessionFailed }
                             }
                         }, bgHandler)
                     } catch (e: Exception) {
-                        mainHandler.post { hintText.text = "カメラ開始エラー: ${e.message}" }
+                        mainHandler.post { hintText.text = AppI18n.fmt(AppI18n.s(context).camStartErrorFmt, e.message ?: "") }
                     }
                 }
 
@@ -289,11 +290,11 @@ class QrScannerDialog(
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    mainHandler.post { hintText.text = "カメラエラー ($error)" }
+                    mainHandler.post { hintText.text = AppI18n.fmt(AppI18n.s(context).camErrorFmt, error) }
                 }
             }, bgHandler)
         } catch (e: Exception) {
-            mainHandler.post { hintText.text = "カメラ起動エラー: ${e.message}" }
+            mainHandler.post { hintText.text = AppI18n.fmt(AppI18n.s(context).camLaunchErrorFmt, e.message ?: "") }
         }
     }
 
@@ -318,7 +319,7 @@ class QrScannerDialog(
                     return true
                 } else {
                     mainHandler.post {
-                        hintText.text = "Kokage Desk 以外のQRを検出しました。PC画面のQRに向けてください"
+                        hintText.text = AppI18n.s(context).qrWrongCodeHint
                     }
                 }
             } catch (_: Exception) {

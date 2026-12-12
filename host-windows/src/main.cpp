@@ -130,6 +130,17 @@ int run_self_test() {
     }
     std::printf("PASS [QR]: encoded %zu bytes into %dx%d matrix\n", sampleUri.size(), qr.size, qr.size);
 
+    const auto& langs = supported_host_languages();
+    for (const auto& opt : langs) {
+        const HostStrings& hs = get_host_strings(opt.code);
+        if (!hs.qrScanGuide || !hs.btnExit || !hs.trayLanguage) {
+            std::fprintf(stderr, "FAIL [i18n]: null string for %s\n", opt.code);
+            return 6;
+        }
+    }
+    std::string autoLang = resolve_host_lang("auto");
+    std::printf("PASS [i18n]: %zu languages verified, auto='%s'\n", langs.size(), autoLang.c_str());
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

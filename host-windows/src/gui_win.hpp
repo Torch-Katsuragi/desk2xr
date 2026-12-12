@@ -11,6 +11,7 @@
 
 #include "qr_encode.hpp"
 #include "server.hpp"
+#include "i18n_win.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -37,6 +38,10 @@ constexpr UINT ID_BTN_INSTALL      = 2002;
 constexpr UINT ID_BTN_VDD          = 2003;
 constexpr UINT ID_BTN_HIDE         = 2004;
 constexpr UINT ID_BTN_EXIT         = 2005;
+constexpr UINT ID_BTN_LANG         = 2007;
+
+constexpr UINT ID_LANG_AUTO        = 3000;
+constexpr UINT ID_LANG_FIRST       = 3001;
 
 inline std::wstring get_local_appdata_install_dir() {
     wchar_t* p = nullptr;
@@ -118,10 +123,11 @@ inline bool create_shortcut_w(const std::wstring& lnkPath, const std::wstring& t
     return SUCCEEDED(ppf->Save(lnkPath.c_str(), TRUE));
 }
 
-inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wstring& msgOut) {
+inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wstring& msgOut, const HostStrings* hs = nullptr) {
+    const HostStrings& s = hs ? *hs : get_host_strings(detect_windows_ui_lang());
     std::wstring instDir = get_local_appdata_install_dir();
     if (instDir.empty()) {
-        msgOut = L"インストール先フォルダを取得できませんでした。";
+        msgOut = s.errGetInstallDir;
         return false;
     }
     CreateDirectoryW(instDir.c_str(), nullptr);
@@ -130,7 +136,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     std::wstring dstExe = instDir + L"\\kokage-desk-host.exe";
     if (_wcsicmp(curExe.c_str(), dstExe.c_str()) != 0) {
         if (!CopyFileW(curExe.c_str(), dstExe.c_str(), FALSE)) {
-            msgOut = L"実行ファイルのコピーに失敗しました（既に別プロセスが起動中の可能性があります）。";
+            msgOut = s.errCopyExe;
             return false;
         }
     }
@@ -170,7 +176,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
         }
     }
 
-    msgOut = L"PCへのインストールと自動起動の登録が完了しました。";
+    msgOut = s.installComplete;
     return true;
 }
 
@@ -306,16 +312,46 @@ private:
         }
     }
 
+    std::string active_lang() const {
+        return resolve_host_lang(m_srv.ui_lang());
+    }
+
+    const HostStrings& active_strings() const {
+        return get_host_strings(active_lang());
+    }
+
+    HMENU build_language_submenu() const {
+        std::string pref = m_srv.ui_lang();
+        std::string sysLang = detect_windows_ui_lang();
+        const HostStrings& s = active_strings();
+
+        HMENU sub = CreatePopupMenu();
+        std::wstring autoLbl = std::wstring(s.langAutoPrefix) + host_lang_autonym(sysLang);
+        UINT autoFlags = MF_STRING | ((pref.empty() || pref == "auto") ? MF_CHECKED : 0);
+        AppendMenuW(sub, autoFlags, ID_LANG_AUTO, autoLbl.c_str());
+        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+
+        const auto& langs = supported_host_languages();
+        for (size_t i = 0; i < langs.size(); ++i) {
+            UINT flags = MF_STRING | (pref == langs[i].code ? MF_CHECKED : 0);
+            AppendMenuW(sub, flags, ID_LANG_FIRST + static_cast<UINT>(i), langs[i].autonym);
+        }
+        return sub;
+    }
+
     void show_tray_menu() {
+        const HostStrings& s = active_strings();
         POINT pt{};
         GetCursorPos(&pt);
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"ペアリングQR・状態を開く");
-        AppendMenuW(menu, MF_STRING, ID_TRAY_REGEN_QR, L"QRコードを再発行");
-        AppendMenuW(menu, MF_STRING | (is_autostart_enabled() ? MF_CHECKED : 0), ID_TRAY_AUTOSTART, L"Windows起動時に自動起動");
-        AppendMenuW(menu, MF_STRING, ID_TRAY_RESTORE_MON, L"物理モニターを復元");
+        HMENU langSub = build_language_submenu();
+        AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, s.trayOpen);
+        AppendMenuW(menu, MF_STRING, ID_TRAY_REGEN_QR, s.trayRegenQr);
+        AppendMenuW(menu, MF_STRING | (is_autostart_enabled() ? MF_CHECKED : 0), ID_TRAY_AUTOSTART, s.trayAutostart);
+        AppendMenuW(menu, MF_STRING, ID_TRAY_RESTORE_MON, s.trayRestoreMon);
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"ホストを終了");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
 
         SetForegroundWindow(m_hwnd);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, m_hwnd, nullptr);
@@ -330,28 +366,67 @@ private:
 
     void create_controls() {
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        m_hFontTitle = CreateFontW(-scale_px(18), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        m_hFontBody = CreateFontW(-scale_px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-
-        auto mkBtn = [&](const wchar_t* text, UINT id) -> HWND {
-            HWND b = CreateWindowExW(
-                0, L"BUTTON", text,
+        auto mkBtn = [&](UINT id) -> HWND {
+            return CreateWindowExW(
+                0, L"BUTTON", L"",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                 0, 0, 100, 32, m_hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), hInst, nullptr
             );
-            SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFontBody), TRUE);
-            return b;
         };
 
-        m_btnRegen    = mkBtn(m_srv.has_paired_clients() ? L"別端末を追加" : L"QR再発行", ID_BTN_REGEN_QR);
-        m_btnQrBright = mkBtn(L"QR輝度: 暗め", ID_BTN_QR_BRIGHT);
-        m_btnInstall  = mkBtn(is_running_from_install_dir() ? L"自動起動" : L"インストール", ID_BTN_INSTALL);
-        m_btnVdd      = mkBtn(m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入", ID_BTN_VDD);
-        m_btnHide     = mkBtn(L"トレイに隠す", ID_BTN_HIDE);
-        m_btnExit     = mkBtn(L"終了", ID_BTN_EXIT);
+        m_btnLang     = mkBtn(ID_BTN_LANG);
+        m_btnRegen    = mkBtn(ID_BTN_REGEN_QR);
+        m_btnQrBright = mkBtn(ID_BTN_QR_BRIGHT);
+        m_btnInstall  = mkBtn(ID_BTN_INSTALL);
+        m_btnVdd      = mkBtn(ID_BTN_VDD);
+        m_btnHide     = mkBtn(ID_BTN_HIDE);
+        m_btnExit     = mkBtn(ID_BTN_EXIT);
+        refresh_fonts_and_labels();
         layout_controls();
+    }
+
+    void refresh_fonts_and_labels() {
+        std::string lang = active_lang();
+        const HostStrings& s = get_host_strings(lang);
+        const wchar_t* fontName = pick_host_font_family(lang);
+
+        if (m_hFontTitle) DeleteObject(m_hFontTitle);
+        if (m_hFontBody) DeleteObject(m_hFontBody);
+        m_hFontTitle = CreateFontW(-scale_px(18), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName);
+        m_hFontBody = CreateFontW(-scale_px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName);
+
+        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit };
+        for (HWND b : btns) {
+            if (b) SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFontBody), TRUE);
+        }
+
+        if (m_btnLang) {
+            std::wstring langLabel = std::wstring(host_lang_autonym(lang)) + L" \u25BE";
+            SetWindowTextW(m_btnLang, langLabel.c_str());
+        }
+        if (m_btnRegen) {
+            bool showQr = !m_srv.has_paired_clients() || m_forceShowQr;
+            SetWindowTextW(m_btnRegen, showQr ? s.btnRegenQr : s.btnAddDevice);
+        }
+        if (m_btnQrBright) {
+            const wchar_t* lbl = (m_qrBrightness == 1) ? s.btnQrExtraDim : (m_qrBrightness == 2 ? s.btnQrStd : s.btnQrDim);
+            SetWindowTextW(m_btnQrBright, lbl);
+        }
+        if (m_btnInstall) {
+            if (is_running_from_install_dir()) {
+                SetWindowTextW(m_btnInstall, is_autostart_enabled() ? s.btnAutostartOn : s.btnAutostartOff);
+            } else {
+                SetWindowTextW(m_btnInstall, s.btnInstall);
+            }
+        }
+        if (m_btnVdd) {
+            SetWindowTextW(m_btnVdd, m_srv.is_vdd_installed() ? s.btnVddInstalled : s.btnVddInstall);
+        }
+        if (m_btnHide) SetWindowTextW(m_btnHide, s.btnHideTray);
+        if (m_btnExit) SetWindowTextW(m_btnExit, s.btnExit);
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
     void layout_controls() {
@@ -363,6 +438,12 @@ private:
         int pad = scale_px(16);
         int btnH = scale_px(32);
         int gap = scale_px(8);
+
+        if (m_btnLang) {
+            int langW = scale_px(148);
+            int langH = scale_px(26);
+            MoveWindow(m_btnLang, cw - pad - langW, scale_px(11), langW, langH, TRUE);
+        }
 
         int row2Y = ch - pad - btnH;
         int row1Y = row2Y - gap - btnH;
@@ -386,12 +467,16 @@ private:
         int cw = rc.right - rc.left;
         int ch = rc.bottom - rc.top;
 
+        std::string lang = active_lang();
+        const HostStrings& s = get_host_strings(lang);
+        const wchar_t* fontName = pick_host_font_family(lang);
+
         Gdiplus::Bitmap backBuf(cw, ch, PixelFormat32bppARGB);
         Gdiplus::Graphics g(&backBuf);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
         g.Clear(Gdiplus::Color(255, 15, 23, 42));
 
-        Gdiplus::FontFamily ff(L"Segoe UI");
+        Gdiplus::FontFamily ff(fontName);
         Gdiplus::Font titleFont(&ff, static_cast<Gdiplus::REAL>(scale_px(18)), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
         Gdiplus::Font subFont(&ff, static_cast<Gdiplus::REAL>(scale_px(12)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font badgeFont(&ff, static_cast<Gdiplus::REAL>(scale_px(12)), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -401,23 +486,23 @@ private:
         Gdiplus::SolidBrush cyanBrush(Gdiplus::Color(255, 56, 189, 248));
 
         int pad = scale_px(18);
-        g.DrawString(L"Kokage Desk Host", -1, &titleFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(scale_px(14))), &whiteBrush);
+        g.DrawString(L"Kokage Desk Host", -1, &titleFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(scale_px(12))), &whiteBrush);
 
         bool paired = m_srv.has_paired_clients();
         size_t streams = m_srv.active_stream_count();
         std::wstring statusStr;
         Gdiplus::Color badgeCol(255, 51, 65, 85);
         if (streams > 0) {
-            statusStr = L"配信中 (" + std::to_wstring(streams) + L" ストリーム)";
+            statusStr = std::wstring(s.statusStreamingPrefix) + std::to_wstring(streams) + s.statusStreamingSuffix;
             badgeCol = Gdiplus::Color(255, 2, 132, 199);
         } else if (m_justPairedNotice && !m_srv.last_paired_device().empty()) {
-            statusStr = L"ペアリング完了: " + utf8_to_wide(m_srv.last_paired_device());
+            statusStr = std::wstring(s.statusPairedDevicePrefix) + utf8_to_wide(m_srv.last_paired_device());
             badgeCol = Gdiplus::Color(255, 13, 148, 136);
         } else if (paired) {
-            statusStr = L"ペアリング済・接続待機中";
+            statusStr = s.statusPairedIdle;
             badgeCol = Gdiplus::Color(255, 15, 118, 110);
         } else {
-            statusStr = L"初回ペアリング待機中";
+            statusStr = s.statusWaitingFirstPair;
             badgeCol = Gdiplus::Color(255, 217, 119, 6);
         }
 
@@ -428,6 +513,7 @@ private:
         g.DrawString(statusStr.c_str(), -1, &badgeFont, Gdiplus::PointF(static_cast<float>(pad + scale_px(10)), static_cast<float>(badgeY + scale_px(5))), &whiteBrush);
 
         bool showQr = !paired || m_forceShowQr;
+        float textW = static_cast<float>(cw - pad * 2);
         if (showQr) {
             // QR Code Card (anti-bloom dimmed background so XR RGB camera AE does not white-out)
             int qrCardSize = scale_px(276);
@@ -458,9 +544,9 @@ private:
                 }
             }
 
-            int infoY = qrCardY + qrCardSize + scale_px(12);
-            std::wstring guide = L"XREAL AURA の Kokage Desk アプリで「QRペアリング」を押して\nこの QR コードを読み取ると自動で接続します。";
-            g.DrawString(guide.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(infoY)), &whiteBrush);
+            int infoY = qrCardY + qrCardSize + scale_px(10);
+            Gdiplus::RectF guideRect(static_cast<float>(pad), static_cast<float>(infoY), textW, static_cast<float>(scale_px(44)));
+            g.DrawString(s.qrScanGuide, -1, &subFont, guideRect, nullptr, &whiteBrush);
         } else {
             int cardX = pad;
             int cardY = scale_px(92);
@@ -473,34 +559,39 @@ private:
 
             int tx = cardX + scale_px(18);
             int ty = cardY + scale_px(20);
-            std::wstring okHead = (streams > 0) ? L"XREAL AURA へ画面を配信中" : L"ペアリング完了・接続準備OK";
-            g.DrawString(okHead.c_str(), -1, &titleFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty)), &whiteBrush);
+            const wchar_t* okHead = (streams > 0) ? s.pairedStreamingHead : s.pairedReadyHead;
+            g.DrawString(okHead, -1, &titleFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty)), &whiteBrush);
 
-            std::wstring devName = m_srv.last_paired_device().empty() ? L"ペアリング済みの XR 端末" : utf8_to_wide(m_srv.last_paired_device());
-            std::wstring devLine = L"接続端末: " + devName;
+            std::wstring devName = m_srv.last_paired_device().empty() ? std::wstring(s.pairedDefaultDevice) : utf8_to_wide(m_srv.last_paired_device());
+            std::wstring devLine = std::wstring(s.pairedDevicePrefix) + devName;
             g.DrawString(devLine.c_str(), -1, &badgeFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty + scale_px(38))), &cyanBrush);
 
-            std::wstring nextSteps =
-                L"1. XREAL AURA 側のモニター画面をタップすると空間にウィンドウが開きます\n"
-                L"2. このウィンドウは「トレイに隠す」または右上の × で閉じても\n"
-                L"   バックグラウンドで動き続けます\n"
-                L"3. 別の端末を追加したいときは下の「別端末を追加」を押してください";
-            g.DrawString(nextSteps.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty + scale_px(76))), &whiteBrush);
+            Gdiplus::RectF stepsRect(
+                static_cast<float>(tx),
+                static_cast<float>(ty + scale_px(76)),
+                static_cast<float>(cardW - scale_px(36)),
+                static_cast<float>(cardH - scale_px(96))
+            );
+            g.DrawString(s.pairedNextSteps, -1, &subFont, stepsRect, nullptr, &whiteBrush);
         }
 
         int infoY = scale_px(372);
 
         auto addrs = get_local_ipv4_addresses();
-        std::wstring ipText = addrs.empty() ? L"(なし)" : utf8_to_wide(addrs[0]);
-        if (addrs.size() > 1) ipText += L" 他" + std::to_wstring(addrs.size() - 1) + L"件";
-        std::wstring fallback = L"PC名: " + utf8_to_wide(m_srv.server_name()) +
+        std::wstring ipText = addrs.empty() ? std::wstring(s.ipNone) : utf8_to_wide(addrs[0]);
+        if (addrs.size() > 1) {
+            ipText += std::wstring(s.ipMorePrefix) + std::to_wstring(addrs.size() - 1) + s.ipMoreSuffix;
+        }
+        std::wstring fallback = std::wstring(s.lblPcName) + utf8_to_wide(m_srv.server_name()) +
                                 L"  |  IP: " + ipText + L":" + std::to_wstring(m_srv.tcp_port()) +
-                                L"\n手動PIN: " + utf8_to_wide(m_srv.pairing_pin()) +
-                                L"  |  仮想画面(VDD): " + (m_srv.is_vdd_installed() ? L"導入済" : L"未導入 (任意)");
-        g.DrawString(fallback.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(infoY + scale_px(40))), &slateBrush);
+                                L"\n" + s.lblManualPin + utf8_to_wide(m_srv.pairing_pin()) +
+                                L"  |  " + s.lblVdd + (m_srv.is_vdd_installed() ? s.vddInstalledShort : s.vddOptionalShort);
+        Gdiplus::RectF fallbackRect(static_cast<float>(pad), static_cast<float>(infoY + scale_px(40)), textW, static_cast<float>(scale_px(40)));
+        g.DrawString(fallback.c_str(), -1, &subFont, fallbackRect, nullptr, &slateBrush);
 
         if (!m_toastMsg.empty()) {
-            g.DrawString(m_toastMsg.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(infoY + scale_px(82))), &cyanBrush);
+            Gdiplus::RectF toastRect(static_cast<float>(pad), static_cast<float>(infoY + scale_px(82)), textW, static_cast<float>(scale_px(24)));
+            g.DrawString(m_toastMsg.c_str(), -1, &subFont, toastRect, nullptr, &cyanBrush);
         }
 
         Gdiplus::Graphics screenG(hdc);
@@ -509,7 +600,32 @@ private:
     }
 
     void handle_command(UINT id) {
+        const HostStrings& s = active_strings();
+        if (id == ID_LANG_AUTO) {
+            m_srv.set_ui_lang("auto");
+            m_toastMsg.clear();
+            refresh_fonts_and_labels();
+            return;
+        }
+        const auto& langs = supported_host_languages();
+        if (id >= ID_LANG_FIRST && id < ID_LANG_FIRST + langs.size()) {
+            m_srv.set_ui_lang(langs[id - ID_LANG_FIRST].code);
+            m_toastMsg.clear();
+            refresh_fonts_and_labels();
+            return;
+        }
         switch (id) {
+            case ID_BTN_LANG: {
+                if (m_btnLang) {
+                    RECT br{};
+                    GetWindowRect(m_btnLang, &br);
+                    HMENU sub = build_language_submenu();
+                    SetForegroundWindow(m_hwnd);
+                    TrackPopupMenu(sub, TPM_RIGHTALIGN | TPM_TOPALIGN, br.right, br.bottom, 0, m_hwnd, nullptr);
+                    DestroyMenu(sub);
+                }
+                break;
+            }
             case ID_TRAY_OPEN:
                 ShowWindow(m_hwnd, SW_SHOWNORMAL);
                 SetForegroundWindow(m_hwnd);
@@ -519,14 +635,14 @@ private:
                 m_srv.regenerate_one_time_key();
                 m_justPairedNotice = false;
                 m_forceShowQr = true;
-                if (m_btnRegen) SetWindowTextW(m_btnRegen, L"QR再発行");
-                m_toastMsg = L"ペアリング用QRコードを発行しました。";
+                if (m_btnRegen) SetWindowTextW(m_btnRegen, s.btnRegenQr);
+                m_toastMsg = s.toastQrIssued;
                 rebuild_qr();
                 break;
             case ID_BTN_QR_BRIGHT:
                 m_qrBrightness = (m_qrBrightness + 1) % 3;
                 if (m_btnQrBright) {
-                    const wchar_t* lbl = (m_qrBrightness == 1) ? L"QR輝度: 極暗" : (m_qrBrightness == 2 ? L"QR輝度: 標準" : L"QR輝度: 暗め");
+                    const wchar_t* lbl = (m_qrBrightness == 1) ? s.btnQrExtraDim : (m_qrBrightness == 2 ? s.btnQrStd : s.btnQrDim);
                     SetWindowTextW(m_btnQrBright, lbl);
                 }
                 InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -534,20 +650,20 @@ private:
             case ID_TRAY_AUTOSTART:
                 set_autostart_enabled(!is_autostart_enabled());
                 if (m_btnInstall && is_running_from_install_dir()) {
-                    SetWindowTextW(m_btnInstall, is_autostart_enabled() ? L"自動起動: ON" : L"自動起動: OFF");
+                    SetWindowTextW(m_btnInstall, is_autostart_enabled() ? s.btnAutostartOn : s.btnAutostartOff);
                 }
                 break;
             case ID_BTN_INSTALL: {
                 if (is_running_from_install_dir()) {
                     bool next = !is_autostart_enabled();
                     set_autostart_enabled(next);
-                    SetWindowTextW(m_btnInstall, next ? L"自動起動: ON" : L"自動起動: OFF");
-                    m_toastMsg = next ? L"Windows起動時の自動起動を ON にしました。" : L"自動起動を OFF にしました。";
+                    SetWindowTextW(m_btnInstall, next ? s.btnAutostartOn : s.btnAutostartOff);
+                    m_toastMsg = next ? s.toastAutostartOn : s.toastAutostartOff;
                     InvalidateRect(m_hwnd, nullptr, FALSE);
                 } else {
                     std::wstring msg;
-                    if (install_host_to_local_appdata(true, msg)) {
-                        SetWindowTextW(m_btnInstall, L"自動起動: ON");
+                    if (install_host_to_local_appdata(true, msg, &s)) {
+                        SetWindowTextW(m_btnInstall, s.btnAutostartOn);
                     }
                     m_toastMsg = msg;
                     InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -556,7 +672,7 @@ private:
             }
             case ID_BTN_VDD: {
                 if (m_srv.is_vdd_installed()) {
-                    m_toastMsg = L"仮想画面ドライバ (MttVDD) は既に導入済みです。";
+                    m_toastMsg = s.toastVddAlready;
                     InvalidateRect(m_hwnd, nullptr, FALSE);
                 } else {
                     std::wstring curExe = get_current_exe_path_w();
@@ -566,10 +682,10 @@ private:
                     if (GetFileAttributesW(ps1.c_str()) != INVALID_FILE_ATTRIBUTES) {
                         std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
                         ShellExecuteW(m_hwnd, L"open", L"powershell.exe", args.c_str(), dir.c_str(), SW_SHOWNORMAL);
-                        m_toastMsg = L"仮想画面ドライバの導入スクリプトを起動しました。";
+                        m_toastMsg = s.toastVddScriptStarted;
                     } else {
                         ShellExecuteW(m_hwnd, L"open", L"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
-                        m_toastMsg = L"ブラウザで仮想画面ドライバの配布ページを開きました。";
+                        m_toastMsg = s.toastVddWebOpened;
                     }
                     InvalidateRect(m_hwnd, nullptr, FALSE);
                 }
@@ -617,7 +733,8 @@ private:
             case WM_TIMER:
                 if (wParam == 1) {
                     if (self->m_btnVdd) {
-                        SetWindowTextW(self->m_btnVdd, self->m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入");
+                        const HostStrings& s = self->active_strings();
+                        SetWindowTextW(self->m_btnVdd, self->m_srv.is_vdd_installed() ? s.btnVddInstalled : s.btnVddInstall);
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -625,14 +742,16 @@ private:
             case WM_COMMAND:
                 self->handle_command(LOWORD(wParam));
                 return 0;
-            case WM_KOKAGE_PAIRED:
+            case WM_KOKAGE_PAIRED: {
+                const HostStrings& s = self->active_strings();
                 self->m_justPairedNotice = true;
                 self->m_forceShowQr = false;
-                self->m_toastMsg = L"AURAとのペアリングが完了しました！";
-                if (self->m_btnRegen) SetWindowTextW(self->m_btnRegen, L"別端末を追加");
+                self->m_toastMsg = s.toastPairedSuccess;
+                if (self->m_btnRegen) SetWindowTextW(self->m_btnRegen, s.btnAddDevice);
                 MessageBeep(MB_OK);
                 self->rebuild_qr();
                 return 0;
+            }
             case WM_KOKAGE_SHOW_EXIST:
                 ShowWindow(hwnd, SW_SHOWNORMAL);
                 SetForegroundWindow(hwnd);
@@ -658,6 +777,7 @@ private:
     KokageHostServer& m_srv;
     bool m_startMinimized = false;
     HWND m_hwnd = nullptr;
+    HWND m_btnLang = nullptr;
     HWND m_btnRegen = nullptr;
     HWND m_btnQrBright = nullptr;
     HWND m_btnInstall = nullptr;

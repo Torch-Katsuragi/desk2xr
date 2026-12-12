@@ -8,6 +8,9 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
@@ -98,8 +101,23 @@ class DisplayCanvasView(context: Context) : View(context) {
     }
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val dimVeilPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#A60B101B")
+        color = Color.parseColor("#780B101B")
         style = Paint.Style.FILL
+    }
+    private val tapOverlayBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#72000000")
+        style = Paint.Style.FILL
+    }
+    private val tapOverlayBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38FFFFFF")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1f)
+    }
+    private val tapOverlayTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E6F8FAFC")
+        textSize = sp(13f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
     }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -248,10 +266,11 @@ class DisplayCanvasView(context: Context) : View(context) {
         canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBgPaint)
         canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBorderPaint)
 
-        drawLegend(canvas, w)
+        val s = AppI18n.s(context)
+        drawLegend(canvas, w, s)
 
         if (boxes.isEmpty()) {
-            canvas.drawText("ディスプレイ情報を取得中...", w / 2f, h / 2f, emptyTextPaint)
+            canvas.drawText(s.loadingDisplays, w / 2f, h / 2f, emptyTextPaint)
             return
         }
 
@@ -295,6 +314,10 @@ class DisplayCanvasView(context: Context) : View(context) {
             strokePaint.strokeWidth = dp(if (isActive) 3.8f else 1.6f)
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
 
+            if (!isActive && m.id != activeGearMonitorId && r.width() >= dp(52f) && r.height() >= dp(32f)) {
+                drawTapToDisplayOverlay(canvas, r, box.gearDrawRect, s.tapToDisplay)
+            }
+
             if (m.id != activeGearMonitorId) {
                 val g = box.gearDrawRect
                 val gRad = dp(7f)
@@ -306,16 +329,68 @@ class DisplayCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun drawLegend(canvas: Canvas, viewWidth: Float) {
+    private fun drawTapToDisplayOverlay(canvas: Canvas, r: RectF, gearRect: RectF, rawLabel: String) {
+        val maxPillW = (r.width() - dp(10f)).coerceAtLeast(dp(32f))
+        val maxTextW = (maxPillW - dp(20f)).coerceAtLeast(dp(16f))
+        var ts = sp(13f)
+        tapOverlayTextPaint.textSize = ts
+        var textW = tapOverlayTextPaint.measureText(rawLabel)
+        if (textW > maxTextW && textW > 0f) {
+            ts = (ts * (maxTextW / textW)).coerceAtLeast(sp(9f))
+            tapOverlayTextPaint.textSize = ts
+            textW = tapOverlayTextPaint.measureText(rawLabel)
+        }
+        val label = if (textW > maxTextW) {
+            TextUtils.ellipsize(rawLabel, tapOverlayTextPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+        } else {
+            rawLabel
+        }
+        val finalTextW = tapOverlayTextPaint.measureText(label)
+        val fm = tapOverlayTextPaint.fontMetrics
+        val textH = fm.descent - fm.ascent
+        val pillW = (finalTextW + dp(22f)).coerceAtMost(maxPillW)
+        val pillH = (textH + dp(12f)).coerceAtMost((r.height() - dp(8f)).coerceAtLeast(dp(20f)))
+
+        var cy = r.centerY()
+        val topIfCentered = cy - pillH * 0.5f
+        val pillLeft = r.centerX() - pillW * 0.5f
+        val pillRight = r.centerX() + pillW * 0.5f
+        if (topIfCentered < gearRect.bottom + dp(2f) && pillRight > gearRect.left - dp(2f) && pillLeft < gearRect.right + dp(2f)) {
+            val nudgedCy = (gearRect.bottom + dp(4f) + pillH * 0.5f)
+            if (nudgedCy + pillH * 0.5f <= r.bottom - dp(4f)) {
+                cy = nudgedCy
+            }
+        }
+        val pillRect = RectF(r.centerX() - pillW * 0.5f, cy - pillH * 0.5f, r.centerX() + pillW * 0.5f, cy + pillH * 0.5f)
+        val pillRadius = pillH * 0.5f
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, tapOverlayBgPaint)
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, tapOverlayBorderPaint)
+        val baseline = cy - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, r.centerX(), baseline, tapOverlayTextPaint)
+    }
+
+    private fun drawLegend(canvas: Canvas, viewWidth: Float, s: AppStrings) {
         val yText = dp(18f)
         val swSize = dp(9f)
         val ySw = yText - swSize + dp(1f)
 
-        val hint = "濃枠=表示中 (右上歯車で個別設定)"
+        val hint = s.legendHint
+        val virtText = s.legendVirtual
+        val physText = s.legendPhysical
+
+        val origSize = legendTextPaint.textSize
+        var ts = sp(11f)
+        legendTextPaint.textSize = ts
+        val fixedSpacing = dp(14f) + dp(12f) + dp(4f) + swSize + dp(10f) + dp(4f) + swSize + dp(10f)
+        val totalTextW = legendTextPaint.measureText(hint) + legendTextPaint.measureText(virtText) + legendTextPaint.measureText(physText)
+        if (totalTextW + fixedSpacing > viewWidth && totalTextW > 0f) {
+            val availForText = (viewWidth - fixedSpacing).coerceAtLeast(dp(40f))
+            ts = (ts * (availForText / totalTextW)).coerceAtLeast(sp(8.5f))
+            legendTextPaint.textSize = ts
+        }
+
         val hintW = legendTextPaint.measureText(hint)
-        val virtText = "仮想"
         val virtW = legendTextPaint.measureText(virtText)
-        val physText = "物理"
         val physW = legendTextPaint.measureText(physText)
 
         var x = viewWidth - dp(14f) - hintW
@@ -332,5 +407,6 @@ class DisplayCanvasView(context: Context) : View(context) {
         x -= dp(4f) + swSize
         legendSwatchPaint.color = Color.parseColor("#FBBF24")
         canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
+        legendTextPaint.textSize = origSize
     }
 }
