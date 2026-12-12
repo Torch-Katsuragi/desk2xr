@@ -436,7 +436,7 @@ class LauncherActivity : AppCompatActivity() {
             })
             ctaRow.addView(spacer(8))
             ctaRow.addView(makeButton("自動検索 / IP接続", "#334155") {
-                showHostPickerDialog(autoRescan = true)
+                showHostPickerDialog(autoRescan = false)
             })
             addView(ctaRow)
         }
@@ -618,7 +618,7 @@ class LauncherActivity : AppCompatActivity() {
             if (found.isEmpty()) {
                 updateHostSelectorUi(connected = false)
                 showOnboardingCard(true)
-                statusText.text = "PCが見つかりません。PCで Kokage Desk Host を起動して QRペアリング してください"
+                statusText.text = "未接続 — PCで Kokage Desk Host を起動して「カメラでQRコードを読み取ってペアリング」を押してください"
                 return@launch
             }
 
@@ -628,16 +628,14 @@ class LauncherActivity : AppCompatActivity() {
                 return@launch
             }
 
+            updateHostSelectorUi(connected = false)
+            showOnboardingCard(true)
             if (found.size == 1) {
                 val only = found.first()
                 currentHost = only
-                updateHostSelectorUi(connected = false)
-                statusText.text = "PC検出: ${only.name} (${only.via}) — 初回PINペアリングが必要です"
-                promptForPin(only)
+                statusText.text = "未ペアリングのPC (${only.name}) を検出しました — カメラでQRコードを読み取ってペアリングしてください"
             } else {
-                updateHostSelectorUi(connected = false)
-                statusText.text = "${found.size}台のPCを検出しました。接続先を選択してください"
-                showHostPickerDialog(autoRescan = false)
+                statusText.text = "${found.size}台のPCを検出しました — ペアリングしたいPC画面のQRコードを読み取ってください"
             }
         }
     }
@@ -799,7 +797,12 @@ class LauncherActivity : AppCompatActivity() {
                             addresses = (listOf(host.ip) + pr.addresses).distinct(),
                         )
                         HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
-                        connectToHost(updatedHost)
+                        Toast.makeText(
+                    this@LauncherActivity,
+                    "ペアリング完了: ${pr.name} と接続しました",
+                    Toast.LENGTH_SHORT
+                ).show()
+                connectToHost(updatedHost)
                     } catch (e: Exception) {
                         statusText.text = "ペアリング失敗: ${e.message}"
                     }
@@ -909,6 +912,11 @@ class LauncherActivity : AppCompatActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                 }
+                Toast.makeText(
+                    this@LauncherActivity,
+                    "ペアリング完了: ${pr.name} と接続しました",
+                    Toast.LENGTH_SHORT
+                ).show()
                 connectToHost(updatedHost)
             } catch (e: Exception) {
                 statusText.text = "QRペアリング失敗: ${e.message}"

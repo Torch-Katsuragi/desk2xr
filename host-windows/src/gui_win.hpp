@@ -345,7 +345,7 @@ private:
             return b;
         };
 
-        m_btnRegen    = mkBtn(L"QR再発行", ID_BTN_REGEN_QR);
+        m_btnRegen    = mkBtn(m_srv.has_paired_clients() ? L"別端末を追加" : L"QR再発行", ID_BTN_REGEN_QR);
         m_btnQrBright = mkBtn(L"QR輝度: 暗め", ID_BTN_QR_BRIGHT);
         m_btnInstall  = mkBtn(is_running_from_install_dir() ? L"自動起動" : L"インストール", ID_BTN_INSTALL);
         m_btnVdd      = mkBtn(m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入", ID_BTN_VDD);
@@ -427,38 +427,68 @@ private:
         g.FillRectangle(&badgeBg, pad, badgeY, cw - pad * 2, badgeH);
         g.DrawString(statusStr.c_str(), -1, &badgeFont, Gdiplus::PointF(static_cast<float>(pad + scale_px(10)), static_cast<float>(badgeY + scale_px(5))), &whiteBrush);
 
-        // QR Code Card (anti-bloom dimmed background so XR RGB camera AE does not white-out)
-        int qrCardSize = scale_px(276);
-        int qrCardX = (cw - qrCardSize) / 2;
-        int qrCardY = scale_px(84);
-        Gdiplus::Color cardCol = (m_qrBrightness == 1)
-            ? Gdiplus::Color(255, 92, 100, 112)
-            : (m_qrBrightness == 2 ? Gdiplus::Color(255, 230, 235, 242) : Gdiplus::Color(255, 132, 142, 156));
-        Gdiplus::SolidBrush frameBrush(Gdiplus::Color(255, 51, 65, 85));
-        g.FillRectangle(&frameBrush, qrCardX - scale_px(4), qrCardY - scale_px(4), qrCardSize + scale_px(8), qrCardSize + scale_px(8));
-        Gdiplus::SolidBrush cardBrush(cardCol);
-        g.FillRectangle(&cardBrush, qrCardX, qrCardY, qrCardSize, qrCardSize);
+        bool showQr = !paired || m_forceShowQr;
+        if (showQr) {
+            // QR Code Card (anti-bloom dimmed background so XR RGB camera AE does not white-out)
+            int qrCardSize = scale_px(276);
+            int qrCardX = (cw - qrCardSize) / 2;
+            int qrCardY = scale_px(84);
+            Gdiplus::Color cardCol = (m_qrBrightness == 1)
+                ? Gdiplus::Color(255, 92, 100, 112)
+                : (m_qrBrightness == 2 ? Gdiplus::Color(255, 230, 235, 242) : Gdiplus::Color(255, 132, 142, 156));
+            Gdiplus::SolidBrush frameBrush(Gdiplus::Color(255, 51, 65, 85));
+            g.FillRectangle(&frameBrush, qrCardX - scale_px(4), qrCardY - scale_px(4), qrCardSize + scale_px(8), qrCardSize + scale_px(8));
+            Gdiplus::SolidBrush cardBrush(cardCol);
+            g.FillRectangle(&cardBrush, qrCardX, qrCardY, qrCardSize, qrCardSize);
 
-        if (m_qr.size > 0) {
-            int quiet = 4;
-            int totalMods = m_qr.size + quiet * 2;
-            int modPx = std::max(1, qrCardSize / totalMods);
-            int drawSz = modPx * m_qr.size;
-            int ox = qrCardX + (qrCardSize - drawSz) / 2;
-            int oy = qrCardY + (qrCardSize - drawSz) / 2;
-            Gdiplus::SolidBrush blackBrush(Gdiplus::Color(255, 10, 14, 22));
-            for (int y = 0; y < m_qr.size; ++y) {
-                for (int x = 0; x < m_qr.size; ++x) {
-                    if (m_qr.get(x, y)) {
-                        g.FillRectangle(&blackBrush, ox + x * modPx, oy + y * modPx, modPx, modPx);
+            if (m_qr.size > 0) {
+                int quiet = 4;
+                int totalMods = m_qr.size + quiet * 2;
+                int modPx = std::max(1, qrCardSize / totalMods);
+                int drawSz = modPx * m_qr.size;
+                int ox = qrCardX + (qrCardSize - drawSz) / 2;
+                int oy = qrCardY + (qrCardSize - drawSz) / 2;
+                Gdiplus::SolidBrush blackBrush(Gdiplus::Color(255, 10, 14, 22));
+                for (int y = 0; y < m_qr.size; ++y) {
+                    for (int x = 0; x < m_qr.size; ++x) {
+                        if (m_qr.get(x, y)) {
+                            g.FillRectangle(&blackBrush, ox + x * modPx, oy + y * modPx, modPx, modPx);
+                        }
                     }
                 }
             }
+
+            int infoY = qrCardY + qrCardSize + scale_px(12);
+            std::wstring guide = L"XREAL AURA の Kokage Desk アプリで「QRペアリング」を押して\nこの QR コードを読み取ると自動で接続します。";
+            g.DrawString(guide.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(infoY)), &whiteBrush);
+        } else {
+            int cardX = pad;
+            int cardY = scale_px(92);
+            int cardW = cw - pad * 2;
+            int cardH = scale_px(292);
+            Gdiplus::SolidBrush okBg(Gdiplus::Color(255, 19, 42, 46));
+            Gdiplus::Pen okBorder(Gdiplus::Color(255, 20, 184, 166), static_cast<Gdiplus::REAL>(scale_px(2)));
+            g.FillRectangle(&okBg, cardX, cardY, cardW, cardH);
+            g.DrawRectangle(&okBorder, cardX, cardY, cardW, cardH);
+
+            int tx = cardX + scale_px(18);
+            int ty = cardY + scale_px(20);
+            std::wstring okHead = (streams > 0) ? L"XREAL AURA へ画面を配信中" : L"ペアリング完了・接続準備OK";
+            g.DrawString(okHead.c_str(), -1, &titleFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty)), &whiteBrush);
+
+            std::wstring devName = m_srv.last_paired_device().empty() ? L"ペアリング済みの XR 端末" : utf8_to_wide(m_srv.last_paired_device());
+            std::wstring devLine = L"接続端末: " + devName;
+            g.DrawString(devLine.c_str(), -1, &badgeFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty + scale_px(38))), &cyanBrush);
+
+            std::wstring nextSteps =
+                L"1. XREAL AURA 側のモニター画面をタップすると空間にウィンドウが開きます\n"
+                L"2. このウィンドウは「トレイに隠す」または右上の × で閉じても\n"
+                L"   バックグラウンドで動き続けます\n"
+                L"3. 別の端末を追加したいときは下の「別端末を追加」を押してください";
+            g.DrawString(nextSteps.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(tx), static_cast<float>(ty + scale_px(76))), &whiteBrush);
         }
 
-        int infoY = qrCardY + qrCardSize + scale_px(12);
-        std::wstring guide = L"XREAL AURA の Kokage Desk アプリで「QRペアリング」を押して\nこの QR コードを読み取ると自動で接続します。";
-        g.DrawString(guide.c_str(), -1, &subFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(infoY)), &whiteBrush);
+        int infoY = scale_px(372);
 
         auto addrs = get_local_ipv4_addresses();
         std::wstring ipText = addrs.empty() ? L"(なし)" : utf8_to_wide(addrs[0]);
@@ -488,7 +518,9 @@ private:
             case ID_BTN_REGEN_QR:
                 m_srv.regenerate_one_time_key();
                 m_justPairedNotice = false;
-                m_toastMsg = L"新しいペアリング用QRコードを発行しました。";
+                m_forceShowQr = true;
+                if (m_btnRegen) SetWindowTextW(m_btnRegen, L"QR再発行");
+                m_toastMsg = L"ペアリング用QRコードを発行しました。";
                 rebuild_qr();
                 break;
             case ID_BTN_QR_BRIGHT:
@@ -595,7 +627,10 @@ private:
                 return 0;
             case WM_KOKAGE_PAIRED:
                 self->m_justPairedNotice = true;
-                self->m_toastMsg = L"AURAとのペアリングに成功しました。";
+                self->m_forceShowQr = false;
+                self->m_toastMsg = L"AURAとのペアリングが完了しました！";
+                if (self->m_btnRegen) SetWindowTextW(self->m_btnRegen, L"別端末を追加");
+                MessageBeep(MB_OK);
                 self->rebuild_qr();
                 return 0;
             case WM_KOKAGE_SHOW_EXIST:
@@ -640,6 +675,7 @@ private:
     QrMatrix m_qr;
     int m_qrBrightness = 0; // 0: dimmed anti-bloom, 1: extra-dim, 2: bright
     bool m_justPairedNotice = false;
+    bool m_forceShowQr = false;
     std::wstring m_toastMsg;
 };
 
