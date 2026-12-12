@@ -26,10 +26,9 @@ Google Play のクローズド／内部テストに参加して自動アップ�
 
 ## かんたんセットアップ（6ステップ）
 
-1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.2.0.apk` をダウンロードし、XREAL AURA にインストールして起動します
-2. アプリ内の案内（または上記 Releases ページ）から Windows PC 向け配布アーカイブ `Desk2XRHost-Windows-x64.zip` をダウンロードします
-3. Windows PC に ZIP を展開し、`Desk2XRHost.exe`（または初回登録用の `Install-Desk2XRHost.cmd`）を起動します
-4. PC 画面にペアリング用の QR コードが表示されます
+1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.2.1.apk`（または [Google Play ベータ](https://torch-katsuragi.github.io/desk2xr/beta/)）を XREAL AURA にインストールして起動します
+2. アプリ内の案内（または上記 Releases ページ）から Windows PC 向けインストーラー `Desk2XR-Host-Setup-v0.2.1.exe` をダウンロードして実行します（ウィザードで自動起動・ファイアウォール・任意の仮想画面 MttVDD をまとめて設定できます。ポータブル版 `Desk2XRHost-Windows-x64.zip` も利用可能）
+3. インストール完了後に起動すると、PC 画面にペアリング用の QR コードが表示されます
 5. AURA アプリ側で「QRペアリング」を押し、PC 画面の QR コードをカメラで読み取ります
 6. 接続先 IP や推奨コーデックが自動設定され、サムネイルをタップすると PC 画面が Home Space に開きます
 
@@ -92,10 +91,9 @@ Want to install and receive automatic updates directly through Google Play? Visi
 
 ## Quick Start (6 Steps)
 
-1. Download `Desk2XR-AndroidXR-v0.2.0.apk` from [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest), install it on your XREAL AURA, and launch it.
-2. Download `Desk2XRHost-Windows-x64.zip` from the same [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) page on your Windows PC.
-3. Extract the ZIP and run `Desk2XRHost.exe` (or `Install-Desk2XRHost.cmd` to register Start Menu shortcut, auto-start, and firewall rules).
-4. A pairing QR code appears on your Windows PC screen.
+1. Download `Desk2XR-AndroidXR-v0.2.1.apk` from [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (or join via [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)), install it on your XREAL AURA, and launch it.
+2. Download and run `Desk2XR-Host-Setup-v0.2.1.exe` from the same [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) page on your Windows PC (the installer wizard configures Start Menu, auto-start, Windows Firewall, and optional MttVDD virtual displays; a portable `Desk2XRHost-Windows-x64.zip` is also available).
+3. When Desk2XR Host launches, a pairing QR code appears on your Windows PC screen.
 5. Tap **QR Pair** in the AURA app and point the camera at the QR code on your PC.
 6. Connection settings are configured automatically; tap any monitor thumbnail to open it in Home Space.
 

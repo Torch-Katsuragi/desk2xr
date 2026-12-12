@@ -42,6 +42,29 @@ pause
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "PACKAGED: $ZipPath ($([Math]::Round((Get-Item $ZipPath).Length / 1KB, 1)) KB)"
 
+$IssPath = Join-Path $RepoRoot "host-windows\installer\desk2xr-host.iss"
+$Iscc = @(
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files\Inno Setup 6\ISCC.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $Iscc) {
+    $cmdIscc = Get-Command iscc -ErrorAction SilentlyContinue
+    if ($cmdIscc) { $Iscc = $cmdIscc.Source }
+}
+if ($Iscc -and (Test-Path $IssPath)) {
+    & $Iscc "/DMyAppVersion=$Version" $IssPath | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC failed with exit code $LASTEXITCODE"
+    }
+    $OutSetup = Join-Path $DistDir "Desk2XR-Host-Setup-v$Version.exe"
+    if (Test-Path $OutSetup) {
+        Write-Host "PACKAGED: $OutSetup ($([Math]::Round((Get-Item $OutSetup).Length / 1KB, 1)) KB)"
+    }
+} else {
+    Write-Host "NOTE: Inno Setup (ISCC.exe) not found; skipping Setup EXE packaging."
+}
+
 $SignedApk = Join-Path $RepoRoot "android-xr\app\build\outputs\apk\release\app-release.apk"
 if (Test-Path $SignedApk) {
     $OutApk = Join-Path $DistDir "Desk2XR-AndroidXR-v$Version.apk"

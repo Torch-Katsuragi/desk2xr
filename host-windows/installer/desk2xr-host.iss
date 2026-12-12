@@ -1,0 +1,114 @@
+﻿#ifndef MyAppVersion
+  #define MyAppVersion "0.2.1"
+#endif
+
+[Setup]
+AppId={{8D4F62E1-3C7A-4E9B-9F21-7D2C5E8A1B04}
+AppName=Desk2XR Host
+AppVersion={#MyAppVersion}
+AppVerName=Desk2XR Host {#MyAppVersion}
+AppPublisher=Torch-Katsuragi
+AppPublisherURL=https://github.com/Torch-Katsuragi/desk2xr
+AppSupportURL=https://github.com/Torch-Katsuragi/desk2xr/issues
+AppUpdatesURL=https://github.com/Torch-Katsuragi/desk2xr/releases
+DefaultDirName={autopf}\Desk2XR Host
+DefaultGroupName=Desk2XR Host
+AllowNoIcons=yes
+LicenseFile=..\..\LICENSE
+OutputDir=..\..\dist
+OutputBaseFilename=Desk2XR-Host-Setup-v{#MyAppVersion}
+SetupIconFile=..\res\desk2xr.ico
+UninstallDisplayIcon={app}\desk2xr-host.exe
+UninstallDisplayName=Desk2XR Host
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+RestartApplications=no
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoCompany=Torch-Katsuragi
+VersionInfoDescription=Desk2XR Host Setup
+VersionInfoProductName=Desk2XR Host
+VersionInfoProductVersion={#MyAppVersion}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+Name: "czech"; MessagesFile: "compiler:Languages\Czech.isl"
+Name: "slovak"; MessagesFile: "compiler:Languages\Slovak.isl"
+Name: "hungarian"; MessagesFile: "compiler:Languages\Hungarian.isl"
+Name: "bulgarian"; MessagesFile: "compiler:Languages\Bulgarian.isl"
+Name: "slovenian"; MessagesFile: "compiler:Languages\Slovenian.isl"
+Name: "swedish"; MessagesFile: "compiler:Languages\Swedish.isl"
+Name: "danish"; MessagesFile: "compiler:Languages\Danish.isl"
+Name: "finnish"; MessagesFile: "compiler:Languages\Finnish.isl"
+Name: "norwegian"; MessagesFile: "compiler:Languages\Norwegian.isl"
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"
+Name: "thai"; MessagesFile: "compiler:Languages\Thai.isl"
+
+[CustomMessages]
+english.TaskAutoStart=Start automatically when Windows starts (Recommended)
+japanese.TaskAutoStart=Windows 起動時に自動起動する（推奨）
+english.TaskFirewall=Allow Desk2XR ports (TCP 49152 / UDP 49153) in Windows Firewall
+japanese.TaskFirewall=Windows ファイアウォールで Desk2XR 通信 (TCP 49152 / UDP 49153) を許可する
+english.TaskInstallVdd=Also install Virtual Display Driver (MttVDD) for virtual screens & AR-Only mode
+japanese.TaskInstallVdd=仮想モニタードライバ (MttVDD) もセットアップする（AR専用モード・仮想画面追加用）
+
+[Tasks]
+Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Network:"; Check: IsAdminInstallMode
+Name: "installvdd"; Description: "{cm:TaskInstallVdd}"; GroupDescription: "Virtual Display:"; Flags: unchecked
+
+[Files]
+Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\scripts\Update-VirtualDisplayDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; IconFilename: "{app}\desk2xr-host.exe"
+Name: "{autodesktop}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; IconFilename: "{app}\desk2xr-host.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Desk2XRHost"; ValueData: """{app}\desk2xr-host.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+
+[Run]
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host TCP"" dir=in action=allow protocol=TCP localport=49152"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host UDP"" dir=in action=allow protocol=UDP localport=49153"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "Setting up Virtual Display Driver (MttVDD)..."
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; Description: "{cm:LaunchProgram,Desk2XR Host}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "taskkill.exe"; Parameters: "/IM desk2xr-host.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHost"
+Filename: "taskkill.exe"; Parameters: "/IM Desk2XRHost.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHostLegacy"
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--restore-displays"; Flags: runhidden; RunOnceId: "RestoreDisplays"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwTcp"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwUdp"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/IM desk2xr-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/IM Desk2XRHost.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;

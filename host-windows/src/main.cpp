@@ -229,6 +229,20 @@ std::string get_exe_dir() {
     return desk2xr::wide_to_utf8(w);
 }
 
+std::string get_writable_data_dir(const std::string& exeDir) {
+    std::string localCfg = exeDir + "\\host_config.json";
+    if (FILE* f = std::fopen(localCfg.c_str(), "r+b")) {
+        std::fclose(f);
+        return exeDir;
+    }
+    std::wstring dataDirW = desk2xr::get_local_appdata_install_dir();
+    if (!dataDirW.empty()) {
+        CreateDirectoryW(dataDirW.c_str(), nullptr);
+        return desk2xr::wide_to_utf8(dataDirW);
+    }
+    return exeDir;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -291,7 +305,8 @@ int main(int argc, char** argv) {
         std::printf("Uninstall: OK\n");
         rc = 0;
     } else if (restoreDisplays) {
-        desk2xr::DisplayTopologyManager mgr(get_exe_dir(), nullptr);
+        std::string dataDir = get_writable_data_dir(get_exe_dir());
+        desk2xr::DisplayTopologyManager mgr(dataDir, nullptr);
         std::string err;
         bool ok = mgr.set_ar_only_mode(false, 0, err);
         std::printf("Restore displays: %s (%s)\n", ok ? "OK" : "FAILED", err.c_str());
@@ -311,11 +326,11 @@ int main(int argc, char** argv) {
             CloseHandle(singletonMutex);
             rc = 0;
         } else {
-            std::string exeDir = get_exe_dir();
-            std::string cfgPath = exeDir + "\\host_config.json";
+            std::string dataDir = get_writable_data_dir(get_exe_dir());
+            std::string cfgPath = dataDir + "\\host_config.json";
             desk2xr::HostConfig cfg = desk2xr::load_or_init_config(cfgPath, pinOverride);
             bool startMin = minimizedFlag && !showUiFlag && !cfg.paired_tokens.empty();
-            desk2xr::Desk2XRHostServer srv(cfg, exeDir, 49152, 49153);
+            desk2xr::Desk2XRHostServer srv(cfg, dataDir, 49152, 49153);
             g_server = &srv;
             SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
             if (headlessFlag) {

@@ -73,8 +73,16 @@ inline std::wstring get_current_exe_path_w() {
 inline bool is_running_from_install_dir() {
     std::wstring instDir = get_local_appdata_install_dir();
     std::wstring curExe = get_current_exe_path_w();
-    if (instDir.empty() || curExe.size() <= instDir.size()) return false;
-    return _wcsnicmp(curExe.c_str(), instDir.c_str(), instDir.size()) == 0;
+    if (!instDir.empty() && curExe.size() > instDir.size() &&
+        _wcsnicmp(curExe.c_str(), instDir.c_str(), instDir.size()) == 0) {
+        return true;
+    }
+    if (curExe.find(L"\\Desk2XR Host\\") != std::wstring::npos ||
+        curExe.find(L"\\Program Files\\") != std::wstring::npos ||
+        curExe.find(L"\\Program Files (x86)\\") != std::wstring::npos) {
+        return true;
+    }
+    return false;
 }
 
 inline bool is_autostart_enabled() {
@@ -159,6 +167,30 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     std::wstring lnk = get_start_menu_shortcut_path();
     create_shortcut_w(lnk, dstExe, L"--show-ui", instDir);
 
+    {
+        HKEY hUninst = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Desk2XRHost",
+                            0, nullptr, 0, KEY_SET_VALUE, nullptr, &hUninst, nullptr) == ERROR_SUCCESS) {
+            auto setStr = [&](const wchar_t* name, const std::wstring& val) {
+                RegSetValueExW(hUninst, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                               static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+            };
+            auto setDword = [&](const wchar_t* name, DWORD val) {
+                RegSetValueExW(hUninst, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
+            };
+            setStr(L"DisplayName", L"Desk2XR Host");
+            setStr(L"DisplayVersion", L"0.2.1");
+            setStr(L"Publisher", L"Torch-Katsuragi");
+            setStr(L"DisplayIcon", dstExe);
+            setStr(L"InstallLocation", instDir);
+            setStr(L"UninstallString", L"\"" + dstExe + L"\" --uninstall");
+            setStr(L"URLInfoAbout", L"https://github.com/Torch-Katsuragi/desk2xr");
+            setDword(L"NoModify", 1);
+            setDword(L"NoRepair", 1);
+            RegCloseKey(hUninst);
+        }
+    }
+
     if (registerFirewallWithUac) {
         std::wstring fwArgs = L"/c netsh advfirewall firewall delete rule name=\"Desk2XR Host TCP\" >nul 2>&1 & "
                               L"netsh advfirewall firewall delete rule name=\"Desk2XR Host UDP\" >nul 2>&1 & "
@@ -187,6 +219,7 @@ inline bool uninstall_host_from_local_appdata() {
     if (!lnk.empty()) {
         DeleteFileW(lnk.c_str());
     }
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Desk2XRHost");
     return true;
 }
 
@@ -231,8 +264,10 @@ public:
 
     int run() {
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        m_hIconSmall = create_desk2xr_app_icon(16);
-        m_hIconLarge = create_desk2xr_app_icon(32);
+        m_hIconSmall = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+        m_hIconLarge = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+        if (!m_hIconSmall) m_hIconSmall = create_desk2xr_app_icon(16);
+        if (!m_hIconLarge) m_hIconLarge = create_desk2xr_app_icon(32);
         m_hBrushBg = CreateSolidBrush(RGB(15, 23, 42));
 
         WNDCLASSEXW wc{};

@@ -20,6 +20,20 @@ jobs:
           if (-not (Test-Path "host-windows\build\desk2xr-host.exe")) {
             throw "desk2xr-host.exe was not produced"
           }
+      - name: Build Windows Installer Wizard
+        shell: pwsh
+        run: |
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if ($iscc) {
+            & $iscc "/DMyAppVersion=0.2.1" "host-windows\installer\desk2xr-host.iss"
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          } else {
+            Write-Host "ISCC not found on runner; skipping installer build"
+          }
 
   build-android-xr:
     runs-on: ubuntu-latest
