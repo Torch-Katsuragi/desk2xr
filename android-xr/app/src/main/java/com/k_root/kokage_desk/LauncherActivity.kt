@@ -1,26 +1,37 @@
 package com.k_root.kokage_desk
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +43,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 class LauncherActivity : AppCompatActivity() {
 
@@ -40,7 +52,12 @@ class LauncherActivity : AppCompatActivity() {
 
     private lateinit var hostSelectorBtn: Button
     private lateinit var statusText: TextView
+    private lateinit var displayStageFrame: FrameLayout
     private lateinit var displayCanvas: DisplayCanvasView
+    private lateinit var gearOverlayCard: LinearLayout
+    private lateinit var gearHeaderTitle: TextView
+    private lateinit var gearScrollView: ScrollView
+    private lateinit var gearListContainer: LinearLayout
     private lateinit var appWindowsToggleBtn: Button
     private lateinit var appWindowsScroll: ScrollView
     private lateinit var sourcesContainer: LinearLayout
@@ -69,6 +86,29 @@ class LauncherActivity : AppCompatActivity() {
     private var isActivityVisible = false
     private var pendingVirtCount: Int? = null
     private var pendingVirtCountJob: Job? = null
+    private var openGearMonitorId: String? = null
+    private var observedStreamAct: StreamWindowActivity? = null
+
+    private val voiceLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+        val spoken = matches?.firstOrNull()?.trim()
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (!spoken.isNullOrEmpty() && ip.isNotEmpty() && !token.isNullOrEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                val ok = try {
+                    KokageProtocol.pushHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token, spoken, paste = true, preserve = true)
+                } catch (_: Exception) { false }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        if (ok) "音声をPCへ送信しました (${spoken.length}文字)" else "音声のPC送信に失敗しました",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -125,6 +165,8 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        observedStreamAct?.onStateChanged = null
+        observedStreamAct = null
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
         scope.cancel()
@@ -289,11 +331,17 @@ class LauncherActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
-        // Main Centerpiece: 2D Spatial Display Topology Canvas
-        displayCanvas = DisplayCanvasView(this).apply {
+        // Main Centerpiece: 2D Spatial Display Topology Canvas + Inline Gear Settings Card
+        displayStageFrame = FrameLayout(this).apply {
             minimumHeight = dp(260)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        displayCanvas = DisplayCanvasView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
             onMonitorTap = { m ->
                 val ip = currentHost?.ip ?: lastConnectedIp
@@ -301,14 +349,110 @@ class LauncherActivity : AppCompatActivity() {
                     toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
                 }
             }
+            onMonitorGearTap = { m ->
+                if (openGearMonitorId == m.id) {
+                    closeGearMenu()
+                } else {
+                    openGearMenu(m)
+                }
+            }
+            onOutsideGearTap = {
+                closeGearMenu()
+            }
             onVirtualMonitorLongPress = { m ->
                 val ip = currentHost?.ip ?: lastConnectedIp
                 if (ip.isNotEmpty() && m.isVirtual) {
                     promptVirtualResolution(ip, m)
                 }
             }
+            onBoxesUpdated = { _ ->
+                val gid = openGearMonitorId
+                if (gid != null) {
+                    displayStageFrame.post { positionGearOverlayCard(gid) }
+                }
+            }
         }
-        root.addView(displayCanvas)
+        displayStageFrame.addView(displayCanvas)
+
+        gearOverlayCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            clipToOutline = true
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F20F172A"))
+                cornerRadius = dp(9).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(240), dp(220))
+        }
+
+        val gearHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#FF162238"))
+            setPadding(dp(8), dp(4), dp(6), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(32)
+            )
+        }
+        gearHeaderTitle = TextView(this).apply {
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val gearCloseBtn = object : View(this) {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#0284C7")
+                style = Paint.Style.FILL
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val r = RectF(0f, 0f, width.toFloat(), height.toFloat())
+                canvas.drawRoundRect(r, dp(6).toFloat(), dp(6).toFloat(), bgPaint)
+                val iconR = (minOf(width, height) * 0.30f).coerceAtLeast(dp(4).toFloat())
+                GearIconDrawer.draw(canvas, width * 0.5f, height * 0.5f, iconR, Color.WHITE)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(24))
+            setOnClickListener { closeGearMenu() }
+        }
+        gearHeader.addView(gearHeaderTitle)
+        gearHeader.addView(spacer(4))
+        gearHeader.addView(gearCloseBtn)
+
+        gearListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(8))
+        }
+        gearScrollView = ScrollView(this).apply {
+            isScrollbarFadingEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            addView(gearListContainer)
+            setOnGenericMotionListener { _, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_SCROLL) {
+                    val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    if (vScroll != 0f) {
+                        smoothScrollBy(0, (-vScroll * dp(48)).roundToInt())
+                        return@setOnGenericMotionListener true
+                    }
+                }
+                false
+            }
+        }
+        gearOverlayCard.addView(gearHeader)
+        gearOverlayCard.addView(gearScrollView)
+        displayStageFrame.addView(gearOverlayCard)
+        root.addView(displayStageFrame)
 
         // Collapsible bottom strip for individual App Windows
         appWindowsToggleBtn = makeButton("個別アプリウィンドウ (0) ▾", "#1E293B", Color.parseColor("#CBD5E1")) {
@@ -1015,11 +1159,438 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun openGearMenu(monitor: MonitorItem) {
+        observedStreamAct?.onStateChanged = null
+        observedStreamAct = null
+        openGearMonitorId = monitor.id
+        displayCanvas.activeGearMonitorId = monitor.id
+        rebuildGearMenuRows(monitor)
+        positionGearOverlayCard(monitor.id)
+        gearOverlayCard.visibility = View.VISIBLE
+        gearScrollView.scrollTo(0, 0)
+    }
+
+    private fun closeGearMenu() {
+        observedStreamAct?.onStateChanged = null
+        observedStreamAct = null
+        openGearMonitorId = null
+        displayCanvas.activeGearMonitorId = null
+        if (::gearOverlayCard.isInitialized) {
+            gearOverlayCard.visibility = View.GONE
+        }
+    }
+
+    private fun positionGearOverlayCard(monitorId: String) {
+        if (!::gearOverlayCard.isInitialized || !::displayStageFrame.isInitialized) return
+        val r = displayCanvas.getMonitorRect(monitorId) ?: return
+        val stageW = displayStageFrame.width
+        val stageH = displayStageFrame.height
+        if (stageW <= 0 || stageH <= 0) return
+
+        val minW = dp(215)
+        val minH = dp(175)
+        val targetW: Int
+        val targetH: Int
+        var left: Int
+        var top: Int
+        if (r.width() >= dp(185) && r.height() >= dp(140)) {
+            targetW = r.width().roundToInt()
+            targetH = r.height().roundToInt()
+            left = r.left.roundToInt()
+            top = r.top.roundToInt()
+        } else {
+            targetW = maxOf(r.width().roundToInt(), minW).coerceAtMost((stageW - dp(8)).coerceAtLeast(100))
+            targetH = maxOf(r.height().roundToInt(), minH).coerceAtMost((stageH - dp(8)).coerceAtLeast(100))
+            left = (r.centerX() - targetW * 0.5f).roundToInt()
+            top = (r.centerY() - targetH * 0.5f).roundToInt()
+        }
+        val minTop = dp(26)
+        val maxLeft = (stageW - targetW - dp(4)).coerceAtLeast(dp(4))
+        val maxTop = (stageH - targetH - dp(4)).coerceAtLeast(minTop)
+        left = left.coerceIn(dp(4), maxLeft)
+        top = top.coerceIn(minTop, maxTop)
+
+        val lp = gearOverlayCard.layoutParams as FrameLayout.LayoutParams
+        if (lp.width != targetW || lp.height != targetH || lp.leftMargin != left || lp.topMargin != top) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.leftMargin = left
+            lp.topMargin = top
+            gearOverlayCard.layoutParams = lp
+        }
+    }
+
+    private fun makeGearBtn(label: String, bgHex: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 11f
+        isAllCaps = false
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setTextColor(Color.WHITE)
+        setBackgroundColor(Color.parseColor(bgHex))
+        setPadding(dp(8), dp(4), dp(8), dp(4))
+        minimumHeight = dp(30)
+        minHeight = dp(30)
+        setOnClickListener { onClick() }
+    }
+
+    private fun addGearFullRow(label: String, bgHex: String, onClick: () -> Unit) {
+        val btn = makeGearBtn(label, bgHex, onClick).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(4) }
+        }
+        gearListContainer.addView(btn)
+    }
+
+    private fun addGearMultiRow(items: List<Triple<String, String, () -> Unit>>) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(4) }
+        }
+        for (idx in items.indices) {
+            val (label, bgHex, fn) = items[idx]
+            val btn = makeGearBtn(label, bgHex, fn).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < items.lastIndex) rightMargin = dp(4)
+                }
+            }
+            row.addView(btn)
+        }
+        gearListContainer.addView(row)
+    }
+
+    private fun rebuildGearMenuRows(monitor: MonitorItem) {
+        if (!::gearListContainer.isInitialized) return
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", monitor.id)
+        val liveAct = StreamWindowRegistry.getActivity(uri)
+        val isOpen = liveAct != null || StreamWindowRegistry.isOpen(this, uri)
+
+        observedStreamAct?.onStateChanged = null
+        observedStreamAct = liveAct
+        liveAct?.onStateChanged = {
+            if (openGearMonitorId == monitor.id) {
+                val curMon = lastMonitors.firstOrNull { it.id == monitor.id } ?: monitor
+                rebuildGearMenuRows(curMon)
+            }
+        }
+
+        val statsSuffix = if (liveAct != null) " • ${liveAct.latestStatsLine}" else if (isOpen) " • 起動中" else ""
+        gearHeaderTitle.text = "${monitor.id} (${monitor.width}x${monitor.height})$statsSuffix"
+        gearListContainer.removeAllViews()
+
+        val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "monitor", monitor.id)
+        val inputMode = liveAct?.getInputModeValue() ?: MonitorControlPrefs.getInputMode(this, "monitor", monitor.id)
+        val casOn = liveAct?.isCasEnabledNow() ?: MonitorControlPrefs.isCasEnabled(this, "monitor", monitor.id)
+        val loupeOn = liveAct?.isLoupeEnabledNow() ?: MonitorControlPrefs.isLoupeEnabled(this, "monitor", monitor.id)
+        val rightArmed = liveAct?.isRightClickArmedNow() ?: false
+
+        addGearFullRow(
+            if (isOpen) "表示: ON (閉じる)" else "表示: OFF (開く)",
+            if (isOpen) "#0284C7" else "#334155"
+        ) {
+            if (ip.isNotEmpty()) {
+                toggleStreamWindow(ip, "monitor", monitor.id, monitor.name, monitor.width, monitor.height)
+            }
+        }
+
+        if (monitor.isVirtual && ip.isNotEmpty()) {
+            addGearFullRow("解像度: ${monitor.width}x${monitor.height}@${monitor.refreshHz}Hz ▾", "#1E293B") {
+                promptVirtualResolution(ip, monitor)
+            }
+        }
+
+        val (inLabel, inColor) = when (inputMode) {
+            0 -> "入力モード: タッチ" to "#0D9488"
+            1 -> "入力モード: マウス" to "#475569"
+            else -> "入力モード: パッド (相対)" to "#6366F1"
+        }
+        addGearFullRow(inLabel, inColor) {
+            val next = (inputMode + 1) % 3
+            MonitorControlPrefs.setInputMode(this, "monitor", monitor.id, next)
+            liveAct?.setInputModeFromControl(next) ?: rebuildGearMenuRows(monitor)
+        }
+
+        addGearFullRow(
+            if (touchOn) "画面操作: ON (操作可)" else "画面操作: OFF (閲覧のみ)",
+            if (touchOn) "#0284C7" else "#334155"
+        ) {
+            val next = !touchOn
+            MonitorControlPrefs.setTouchEnabled(this, "monitor", monitor.id, next)
+            liveAct?.setTouchEnabledFromControl(next) ?: rebuildGearMenuRows(monitor)
+        }
+
+        addGearMultiRow(
+            listOf(
+                Triple(
+                    if (rightArmed) "右クリック: 予約中" else "右クリック予約",
+                    if (rightArmed) "#D97706" else "#334155"
+                ) {
+                    if (liveAct == null) {
+                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                    } else {
+                        liveAct.setRightClickArmedFromControl(!rightArmed)
+                    }
+                },
+                Triple("等倍 1:1 サイズ", "#334155") {
+                    if (liveAct == null) {
+                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                    } else {
+                        liveAct.applyNative1To1FromControl()
+                    }
+                }
+            )
+        )
+
+        addGearMultiRow(
+            listOf(
+                Triple(
+                    if (loupeOn) "拡大ルーペ: ON" else "拡大ルーペ: OFF",
+                    if (loupeOn) "#0D9488" else "#334155"
+                ) {
+                    val next = !loupeOn
+                    MonitorControlPrefs.setLoupeEnabled(this, "monitor", monitor.id, next)
+                    liveAct?.setLoupeEnabledFromControl(next) ?: rebuildGearMenuRows(monitor)
+                },
+                Triple(
+                    if (casOn) "鮮明化(CAS): ON" else "鮮明化(CAS): OFF",
+                    if (casOn) "#0D9488" else "#334155"
+                ) {
+                    val next = !casOn
+                    MonitorControlPrefs.setCasEnabled(this, "monitor", monitor.id, next)
+                    liveAct?.setCasEnabledFromControl(next) ?: rebuildGearMenuRows(monitor)
+                }
+            )
+        )
+
+        addGearMultiRow(
+            listOf(
+                Triple("ソフトKB", "#334155") {
+                    if (liveAct == null) {
+                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                    } else {
+                        liveAct.openSoftKeyboardFromControl()
+                    }
+                },
+                Triple("音声入力", "#334155") {
+                    launchVoiceInput()
+                }
+            )
+        )
+
+        addGearMultiRow(
+            listOf(
+                Triple("クリップボード", "#334155") {
+                    showClipboardDialog()
+                },
+                Triple("映像再同期", "#334155") {
+                    if (liveAct == null) {
+                        Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+                    } else {
+                        liveAct.requestIdrFromControl()
+                    }
+                }
+            )
+        )
+
+        val secLabel = TextView(this).apply {
+            text = "修飾キー・特殊キー"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(2), dp(4), 0, dp(3))
+        }
+        gearListContainer.addView(secLabel)
+
+        fun requireLive(block: (StreamWindowActivity) -> Unit) {
+            if (liveAct == null) {
+                Toast.makeText(this, "先にこのモニターを表示 ON にしてください", Toast.LENGTH_SHORT).show()
+            } else {
+                block(liveAct)
+            }
+        }
+
+        val ctrlHeld = liveAct?.isModifierLatched(0xA2) == true
+        val shiftHeld = liveAct?.isModifierLatched(0xA0) == true
+        val altHeld = liveAct?.isModifierLatched(0xA4) == true
+        val winHeld = liveAct?.isModifierLatched(0x5B) == true
+
+        addGearMultiRow(
+            listOf(
+                Triple("Ctrl", if (ctrlHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0xA2, false) } },
+                Triple("Shift", if (shiftHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0xA0, false) } },
+                Triple("Alt", if (altHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0xA4, false) } },
+                Triple("Win", if (winHeld) "#D97706" else "#334155") { requireLive { it.toggleStickyModifierFromControl(0x5B, true) } }
+            )
+        )
+
+        addGearMultiRow(
+            listOf(
+                Triple("Esc", "#1E293B") { requireLive { it.tapKeyFromControl(0x1B) } },
+                Triple("Tab", "#1E293B") { requireLive { it.tapKeyFromControl(0x09) } },
+                Triple("半/全", "#1E293B") { requireLive { it.tapKeyFromControl(0x19) } },
+                Triple("Del", "#1E293B") { requireLive { it.tapKeyFromControl(0x2E, true) } }
+            )
+        )
+
+        addGearMultiRow(
+            listOf(
+                Triple("Ctrl+C", "#0F766E") { requireLive { it.tapComboFromControl(0xA2, 'C'.code) } },
+                Triple("Ctrl+V", "#0F766E") { requireLive { it.tapComboFromControl(0xA2, 'V'.code) } },
+                Triple("Ctrl+Z", "#0F766E") { requireLive { it.tapComboFromControl(0xA2, 'Z'.code) } },
+                Triple("Alt+Tab", "#0F766E") { requireLive { it.tapComboFromControl(0xA4, 0x09) } }
+            )
+        )
+
+        addGearMultiRow(
+            listOf(
+                Triple("←", "#1E293B") { requireLive { it.tapKeyFromControl(0x25, true) } },
+                Triple("↑", "#1E293B") { requireLive { it.tapKeyFromControl(0x26, true) } },
+                Triple("↓", "#1E293B") { requireLive { it.tapKeyFromControl(0x28, true) } },
+                Triple("→", "#1E293B") { requireLive { it.tapKeyFromControl(0x27, true) } }
+            )
+        )
+
+        addGearFullRow("F1〜F12 キー送信 ▾", "#1E293B") {
+            requireLive { act ->
+                val fLabels = (1..12).map { "F$it" }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("ファンクションキー送信")
+                    .setItems(fLabels) { _, idx ->
+                        act.tapKeyFromControl(0x70 + idx)
+                    }
+                    .show()
+            }
+        }
+    }
+
+    private fun launchVoiceInput() {
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty()) {
+            Toast.makeText(this, "先にPCへ接続してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "PCへ入力する音声を話してください")
+            }
+            voiceLauncher.launch(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "音声認識が利用できません", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showClipboardDialog() {
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty()) {
+            Toast.makeText(this, "先にPCへ接続してください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val options = arrayOf("AURA → PC へ貼り付け (Ctrl+V)", "PC → AURA へコピー取得")
+        AlertDialog.Builder(this)
+            .setTitle("双方向クリップボード同期")
+            .setItems(options) { _, which ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                if (which == 0) {
+                    val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                    if (clipText.isNullOrEmpty()) {
+                        Toast.makeText(this, "AURA側のクリップボードが空です", Toast.LENGTH_SHORT).show()
+                    } else {
+                        scope.launch(Dispatchers.IO) {
+                            val ok = try {
+                                KokageProtocol.pushHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token, clipText, paste = true)
+                            } catch (_: Exception) { false }
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(this@LauncherActivity, if (ok) "PCへ貼り付けました" else "PCへの送信に失敗しました", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                } else {
+                    scope.launch(Dispatchers.IO) {
+                        val txt = try {
+                            KokageProtocol.fetchHostClipboard(ip, KokageProtocol.DEFAULT_TCP_PORT, token)
+                        } catch (_: Exception) { null }
+                        withContext(Dispatchers.Main) {
+                            if (txt == null) {
+                                Toast.makeText(this@LauncherActivity, "PCからの取得に失敗しました", Toast.LENGTH_SHORT).show()
+                            } else {
+                                cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk", txt))
+                                Toast.makeText(this@LauncherActivity, "AURAへコピーしました (${txt.length}文字)", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showAppWindowSettingsDialog(w: WindowItem) {
+        val uri = StreamWindowRegistry.buildUri(currentHostKey(), "window", w.id)
+        val liveAct = StreamWindowRegistry.getActivity(uri)
+        val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "window", w.id)
+        val inputMode = liveAct?.getInputModeValue() ?: MonitorControlPrefs.getInputMode(this, "window", w.id)
+        val casOn = liveAct?.isCasEnabledNow() ?: MonitorControlPrefs.isCasEnabled(this, "window", w.id)
+        val loupeOn = liveAct?.isLoupeEnabledNow() ?: MonitorControlPrefs.isLoupeEnabled(this, "window", w.id)
+        val modeName = when (inputMode) { 0 -> "タッチ"; 1 -> "マウス"; else -> "パッド" }
+        val items = arrayOf(
+            "入力モード切替 (現在: $modeName)",
+            "画面操作: ${if (touchOn) "ON" else "OFF"}",
+            "拡大ルーペ: ${if (loupeOn) "ON" else "OFF"}",
+            "鮮明化(CAS): ${if (casOn) "ON" else "OFF"}",
+            "等倍 1:1 サイズ",
+            "映像再同期"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("${w.title} 設定")
+            .setItems(items) { _, idx ->
+                when (idx) {
+                    0 -> {
+                        val next = (inputMode + 1) % 3
+                        MonitorControlPrefs.setInputMode(this, "window", w.id, next)
+                        liveAct?.setInputModeFromControl(next)
+                    }
+                    1 -> {
+                        MonitorControlPrefs.setTouchEnabled(this, "window", w.id, !touchOn)
+                        liveAct?.setTouchEnabledFromControl(!touchOn)
+                    }
+                    2 -> {
+                        MonitorControlPrefs.setLoupeEnabled(this, "window", w.id, !loupeOn)
+                        liveAct?.setLoupeEnabledFromControl(!loupeOn)
+                    }
+                    3 -> {
+                        MonitorControlPrefs.setCasEnabled(this, "window", w.id, !casOn)
+                        liveAct?.setCasEnabledFromControl(!casOn)
+                    }
+                    4 -> liveAct?.applyNative1To1FromControl()
+                    5 -> liveAct?.requestIdrFromControl()
+                }
+            }
+            .show()
+    }
+
     private fun refreshToggleStates() {
         val src = lastSources ?: return
         if (lastConnectedIp.isEmpty()) return
         renderSources(lastConnectedIp, src)
         updateBulkMonitorButton()
+        val gid = openGearMonitorId
+        if (gid != null) {
+            val mon = src.monitors.firstOrNull { it.id == gid }
+            if (mon != null) {
+                rebuildGearMenuRows(mon)
+                positionGearOverlayCard(mon.id)
+            } else {
+                closeGearMenu()
+            }
+        }
     }
 
     private fun renderSources(ip: String, res: SourcesResult) {
@@ -1040,6 +1611,8 @@ class LauncherActivity : AppCompatActivity() {
                 title = w.title,
                 sub = w.process,
                 isOpen = isOpen,
+                extraBtnLabel = "設定",
+                onExtraClick = { showAppWindowSettingsDialog(w) }
             ) {
                 toggleStreamWindow(ip, "window", w.id, w.title, w.width, w.height)
             }

@@ -14,11 +14,46 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 
+import kotlin.math.cos
+import kotlin.math.sin
+
+object GearIconDrawer {
+    fun draw(canvas: Canvas, cx: Float, cy: Float, outerR: Float, color: Int) {
+        val toothPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = (outerR * 0.34f).coerceAtLeast(1.5f)
+            strokeCap = Paint.Cap.BUTT
+        }
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = (outerR * 0.28f).coerceAtLeast(1.5f)
+        }
+        val innerR = outerR * 0.68f
+        for (i in 0 until 8) {
+            val rad = Math.toRadians(i * 45.0)
+            val cosA = cos(rad).toFloat()
+            val sinA = sin(rad).toFloat()
+            canvas.drawLine(
+                cx + cosA * innerR,
+                cy + sinA * innerR,
+                cx + cosA * outerR,
+                cy + sinA * outerR,
+                toothPaint
+            )
+        }
+        canvas.drawCircle(cx, cy, outerR * 0.58f, ringPaint)
+    }
+}
+
 class DisplayCanvasView(context: Context) : View(context) {
 
     private data class MonitorBox(
         val monitor: MonitorItem,
-        val rect: RectF
+        val rect: RectF,
+        val gearDrawRect: RectF,
+        val gearHitRect: RectF
     )
 
     private var monitors: List<MonitorItem> = emptyList()
@@ -26,8 +61,19 @@ class DisplayCanvasView(context: Context) : View(context) {
     private val thumbnails = HashMap<String, Bitmap>()
     private var boxes: List<MonitorBox> = emptyList()
 
+    var activeGearMonitorId: String? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
     var onMonitorTap: ((MonitorItem) -> Unit)? = null
+    var onMonitorGearTap: ((MonitorItem) -> Unit)? = null
+    var onOutsideGearTap: (() -> Unit)? = null
     var onVirtualMonitorLongPress: ((MonitorItem) -> Unit)? = null
+    var onBoxesUpdated: ((Map<String, RectF>) -> Unit)? = null
 
     private fun dp(v: Float): Float = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics
@@ -74,11 +120,32 @@ class DisplayCanvasView(context: Context) : View(context) {
         textSize = sp(14f)
         textAlign = Paint.Align.CENTER
     }
+    private val gearBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#D90F172A")
+        style = Paint.Style.FILL
+    }
+    private val gearBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#64748B")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.2f)
+    }
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
+            for (i in boxes.indices.reversed()) {
+                val b = boxes[i]
+                if (b.gearHitRect.contains(e.x, e.y)) {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onMonitorGearTap?.invoke(b.monitor)
+                    return true
+                }
+            }
+            if (activeGearMonitorId != null) {
+                onOutsideGearTap?.invoke()
+                return true
+            }
             val hit = findHit(e.x, e.y) ?: return false
             onMonitorTap?.invoke(hit.monitor)
             return true
@@ -114,6 +181,8 @@ class DisplayCanvasView(context: Context) : View(context) {
         return gestureDetector.onTouchEvent(event) || super.onTouchEvent(event)
     }
 
+    fun getMonitorRect(id: String): RectF? = boxes.firstOrNull { it.monitor.id == id }?.rect
+
     private fun findHit(x: Float, y: Float): MonitorBox? {
         for (i in boxes.indices.reversed()) {
             if (boxes[i].rect.contains(x, y)) return boxes[i]
@@ -148,13 +217,24 @@ class DisplayCanvasView(context: Context) : View(context) {
         val offsetY = topLegendH + pad + (availH - drawH) / 2f
         val gap = dp(3.5f)
 
+        val gearSize = dp(28f)
+        val gearInset = dp(6f)
+        val gearPad = dp(6f)
         boxes = monitors.map { m ->
             val l = offsetX + (m.x - minX) * scale + gap
             val t = offsetY + (m.y - minY) * scale + gap
             val r = offsetX + (m.x + m.width - minX) * scale - gap
             val b = offsetY + (m.y + m.height - minY) * scale - gap
-            MonitorBox(m, RectF(l, t, maxOf(l + dp(16f), r), maxOf(t + dp(12f), b)))
+            val rect = RectF(l, t, maxOf(l + dp(16f), r), maxOf(t + dp(12f), b))
+            val gl = (rect.right - gearInset - gearSize).coerceAtLeast(rect.left + dp(2f))
+            val gt = rect.top + gearInset
+            val gr = (gl + gearSize).coerceAtMost(rect.right - dp(2f))
+            val gb = (gt + gearSize).coerceAtMost(rect.bottom - dp(2f))
+            val gDraw = RectF(gl, gt, gr, gb)
+            val gHit = RectF(gl - gearPad, gt - gearPad, gr + gearPad, gb + gearPad)
+            MonitorBox(m, rect, gDraw, gHit)
         }
+        onBoxesUpdated?.invoke(boxes.associate { it.monitor.id to RectF(it.rect) })
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -214,6 +294,15 @@ class DisplayCanvasView(context: Context) : View(context) {
             }
             strokePaint.strokeWidth = dp(if (isActive) 3.8f else 1.6f)
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
+
+            if (m.id != activeGearMonitorId) {
+                val g = box.gearDrawRect
+                val gRad = dp(7f)
+                canvas.drawRoundRect(g, gRad, gRad, gearBgPaint)
+                canvas.drawRoundRect(g, gRad, gRad, gearBorderPaint)
+                val iconR = (minOf(g.width(), g.height()) * 0.30f).coerceAtLeast(dp(4f))
+                GearIconDrawer.draw(canvas, g.centerX(), g.centerY(), iconR, Color.parseColor("#E2E8F0"))
+            }
         }
     }
 
@@ -222,7 +311,7 @@ class DisplayCanvasView(context: Context) : View(context) {
         val swSize = dp(9f)
         val ySw = yText - swSize + dp(1f)
 
-        val hint = "濃枠=表示中 (仮想長押しでサイズ変更)"
+        val hint = "濃枠=表示中 (右上歯車で個別設定)"
         val hintW = legendTextPaint.measureText(hint)
         val virtText = "仮想"
         val virtW = legendTextPaint.measureText(virtText)

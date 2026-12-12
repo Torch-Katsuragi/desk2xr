@@ -95,6 +95,11 @@ object StreamWindowRegistry {
         return false
     }
 
+    fun getActivity(uri: Uri): StreamWindowActivity? {
+        val act = active[uri.toString()]?.get()
+        return if (isAlive(act)) act else null
+    }
+
     fun isOpen(context: Context, uri: Uri): Boolean {
         val key = uri.toString()
         val ref = active[key]?.get()

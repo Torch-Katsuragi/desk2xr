@@ -550,3 +550,64 @@ object KokageProtocol {
         }.toByteArray()
     }
 }
+
+object MonitorControlPrefs {
+    private const val PREF_NAME = "kokage_prefs"
+
+    private fun key(type: String, id: String) = "$type:$id"
+
+    fun isTouchEnabled(context: android.content.Context, type: String, id: String): Boolean {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        return p.getBoolean("touch_on_${key(type, id)}", true)
+    }
+
+    fun setTouchEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("touch_on_${key(type, id)}", enabled).apply()
+    }
+
+    fun getInputMode(context: android.content.Context, type: String, id: String): Int {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val k = "input_mode_${key(type, id)}"
+        if (p.contains(k)) return p.getInt(k, 0).coerceIn(0, 2)
+        if (p.contains("input_mode_v2")) return p.getInt("input_mode_v2", 0).coerceIn(0, 2)
+        return if (p.getBoolean("prefer_touch_mode", true)) 0 else 1
+    }
+
+    fun setInputMode(context: android.content.Context, type: String, id: String, mode: Int) {
+        val m = mode.coerceIn(0, 2)
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putInt("input_mode_${key(type, id)}", m)
+            .putInt("input_mode_v2", m)
+            .apply()
+    }
+
+    fun isCasEnabled(context: android.content.Context, type: String, id: String): Boolean {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val k = "cas_on_${key(type, id)}"
+        return if (p.contains(k)) p.getBoolean(k, false) else p.getBoolean("cas_enabled", false)
+    }
+
+    fun setCasEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("cas_on_${key(type, id)}", enabled)
+            .putBoolean("cas_enabled", enabled)
+            .apply()
+    }
+
+    fun isLoupeEnabled(context: android.content.Context, type: String, id: String): Boolean {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val k = "loupe_on_${key(type, id)}"
+        return if (p.contains(k)) p.getBoolean(k, false) else p.getBoolean("loupe_enabled", false)
+    }
+
+    fun setLoupeEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("loupe_on_${key(type, id)}", enabled)
+            .putBoolean("loupe_enabled", enabled)
+            .apply()
+    }
+}

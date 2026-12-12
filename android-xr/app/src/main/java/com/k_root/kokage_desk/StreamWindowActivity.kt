@@ -1,8 +1,6 @@
 package com.k_root.kokage_desk
 
 import android.annotation.SuppressLint
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.media.MediaCodec
@@ -14,7 +12,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
-import android.speech.RecognizerIntent
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -29,15 +26,8 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
-import android.widget.TextView
-import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import java.io.BufferedInputStream
 import java.io.OutputStream
@@ -58,19 +48,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var casLoupeGlView: CasLoupeGlView
-    private lateinit var hudContainer: LinearLayout
-    private lateinit var hudBar: LinearLayout
-    private lateinit var modBarScroll: HorizontalScrollView
-    private lateinit var modBar: LinearLayout
-    private lateinit var hudToggleBtn: Button
-    private lateinit var titleText: TextView
-    private lateinit var statsText: TextView
-    private lateinit var touchToggleBtn: Button
-    private lateinit var inputModeBtn: Button
-    private lateinit var rightClickBtn: Button
-    private lateinit var loupeBtn: Button
-    private lateinit var casBtn: Button
-    private lateinit var keyBarBtn: Button
     private lateinit var imeCatcher: EditText
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -142,15 +119,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var tpTwoFingerLastX = 0f
     private var tpTwoFingerLastY = 0f
 
-    private val latchedModifiers = LinkedHashMap<Int, Pair<Boolean, Button>>()
+    private val latchedModifiers = LinkedHashMap<Int, Boolean>()
 
-    private val voiceLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-        val spoken = matches?.firstOrNull()?.trim()
-        if (!spoken.isNullOrEmpty()) {
-            sendAtomicTextToHost(spoken)
-        }
-    }
+    @Volatile
+    var onStateChanged: (() -> Unit)? = null
+
+    @Volatile
+    var latestStatsLine: String = "接続中..."
+        private set
+
     private var streamUriStr = ""
     @Volatile
     private var hostIp = ""
@@ -173,12 +150,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var initSrcH = 1080
     private var wasRestoredFromKill = false
 
-    private val hideHudRunnable = Runnable {
-        if (::modBarScroll.isInitialized && modBarScroll.visibility == View.VISIBLE) return@Runnable
-        if (latchedModifiers.isNotEmpty()) return@Runnable
-        hudContainer.visibility = View.GONE
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         wasRestoredFromKill = (savedInstanceState != null)
@@ -196,14 +167,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
-        val prefs = getSharedPreferences("kokage_prefs", MODE_PRIVATE)
-        inputMode = if (prefs.contains("input_mode_v2")) {
-            prefs.getInt("input_mode_v2", 0).coerceIn(0, 2)
-        } else {
-            if (prefs.getBoolean("prefer_touch_mode", true)) 0 else 1
-        }
-        casEnabled = prefs.getBoolean("cas_enabled", false)
-        loupeModeEnabled = prefs.getBoolean("loupe_enabled", false)
+        touchInputEnabled = MonitorControlPrefs.isTouchEnabled(this, srcType, srcId)
+        inputMode = MonitorControlPrefs.getInputMode(this, srcType, srcId)
+        casEnabled = MonitorControlPrefs.isCasEnabled(this, srcType, srcId)
+        loupeModeEnabled = MonitorControlPrefs.isLoupeEnabled(this, srcType, srcId)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
@@ -213,7 +180,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         StreamWindowRegistry.register(streamUriStr, this)
         buildUi()
-        scheduleHudHide()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
@@ -226,7 +192,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             token = newToken
         }
         pendingHandover = true
-        mainHandler.post { statsText.text = "接続経路を切替中..." }
+        notifyStatsChanged("接続経路を切替中...")
         Thread {
             try { streamSocket?.close() } catch (_: Exception) {}
         }.start()
@@ -254,11 +220,136 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        onStateChanged = null
         releaseAllLatchedModifiers()
         StreamWindowRegistry.unregister(streamUriStr, this)
-        mainHandler.removeCallbacks(hideHudRunnable)
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
+    }
+
+    private fun notifyStateChanged() {
+        val cb = onStateChanged ?: return
+        mainHandler.post { cb.invoke() }
+    }
+
+    private fun notifyStatsChanged(line: String) {
+        latestStatsLine = line
+        notifyStateChanged()
+    }
+
+    fun isTouchEnabled(): Boolean = touchInputEnabled
+
+    fun setTouchEnabledFromControl(enabled: Boolean) {
+        mainHandler.post {
+            touchInputEnabled = enabled
+            MonitorControlPrefs.setTouchEnabled(this, srcType, srcId, enabled)
+            if (!enabled) {
+                clearTouchSlots()
+                enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            }
+            notifyStateChanged()
+        }
+    }
+
+    fun getInputModeValue(): Int = inputMode
+
+    fun setInputModeFromControl(mode: Int) {
+        mainHandler.post {
+            inputMode = mode.coerceIn(0, 2)
+            MonitorControlPrefs.setInputMode(this, srcType, srcId, inputMode)
+            clearTouchSlots()
+            enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            notifyStateChanged()
+        }
+    }
+
+    fun isRightClickArmedNow(): Boolean = rightClickArmed
+
+    fun setRightClickArmedFromControl(armed: Boolean) {
+        mainHandler.post {
+            rightClickArmed = armed
+            notifyStateChanged()
+        }
+    }
+
+    fun isCasEnabledNow(): Boolean = casEnabled
+
+    fun setCasEnabledFromControl(enabled: Boolean) {
+        mainHandler.post {
+            casEnabled = enabled
+            MonitorControlPrefs.setCasEnabled(this, srcType, srcId, enabled)
+            switchOutputPipeline()
+            notifyStateChanged()
+        }
+    }
+
+    fun isLoupeEnabledNow(): Boolean = loupeModeEnabled
+
+    fun setLoupeEnabledFromControl(enabled: Boolean) {
+        mainHandler.post {
+            loupeModeEnabled = enabled
+            MonitorControlPrefs.setLoupeEnabled(this, srcType, srcId, enabled)
+            switchOutputPipeline()
+            notifyStateChanged()
+        }
+    }
+
+    fun applyNative1To1FromControl() {
+        mainHandler.post {
+            if (codecWidth > 0 && codecHeight > 0) {
+                requestXrSpatialPixelSize(codecWidth, codecHeight)
+            } else {
+                requestXrSpatialPixelSize(initSrcW, initSrcH)
+            }
+        }
+    }
+
+    fun requestIdrFromControl() {
+        enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+    }
+
+    fun openSoftKeyboardFromControl() {
+        mainHandler.post {
+            softKbRequested = true
+            imeCatcher.requestFocus()
+            mainHandler.postDelayed({
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_FORCED)
+            }, 120)
+        }
+    }
+
+    fun isModifierLatched(vk: Int): Boolean = latchedModifiers.containsKey(vk)
+
+    fun toggleStickyModifierFromControl(vk: Int, ext: Boolean) {
+        mainHandler.post {
+            if (latchedModifiers.containsKey(vk)) {
+                latchedModifiers.remove(vk)
+                sendVkEvent(vk, false, ext)
+            } else {
+                latchedModifiers[vk] = ext
+                sendVkEvent(vk, true, ext)
+            }
+            notifyStateChanged()
+        }
+    }
+
+    fun tapKeyFromControl(vk: Int, ext: Boolean = false) {
+        mainHandler.post {
+            sendVkEvent(vk, true, ext)
+            sendVkEvent(vk, false, ext)
+            releaseAllLatchedModifiers()
+        }
+    }
+
+    fun tapComboFromControl(modVk: Int, keyVk: Int, modExt: Boolean = false, keyExt: Boolean = false) {
+        mainHandler.post {
+            sendVkEvent(modVk, true, modExt)
+            sendVkEvent(keyVk, true, keyExt)
+            sendVkEvent(keyVk, false, keyExt)
+            sendVkEvent(modVk, false, modExt)
+            releaseAllLatchedModifiers()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -411,216 +502,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         rootFrame.addView(imeCatcher)
 
-        hudContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            )
-        }
-
-        hudBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#CC0F172A"))
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        titleText = TextView(this).apply {
-            text = srcLabel
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            maxLines = 1
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        statsText = TextView(this).apply {
-            text = "接続中..."
-            textSize = 12f
-            setTextColor(Color.parseColor("#38BDF8"))
-            setPadding(dp(8), 0, dp(8), 0)
-        }
-        touchToggleBtn = makeHudBtn("操作 ON", "#0284C7") {
-            touchInputEnabled = !touchInputEnabled
-            if (!touchInputEnabled) {
-                clearTouchSlots()
-                enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
-            }
-            touchToggleBtn.text = if (touchInputEnabled) "操作 ON" else "閲覧のみ"
-            touchToggleBtn.setBackgroundColor(
-                Color.parseColor(if (touchInputEnabled) "#0284C7" else "#334155")
-            )
-            scheduleHudHide()
-        }
-        inputModeBtn = makeHudBtn("", "#0D9488") {
-            inputMode = (inputMode + 1) % 3
-            getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
-                .putInt("input_mode_v2", inputMode)
-                .apply()
-            clearTouchSlots()
-            enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
-            updateInputModeBtnUi()
-            scheduleHudHide()
-        }
-        updateInputModeBtnUi()
-        rightClickBtn = makeHudBtn("右クリック", "#334155") {
-            rightClickArmed = !rightClickArmed
-            updateRightClickBtnUi()
-            scheduleHudHide()
-        }
-        loupeBtn = makeHudBtn("ルーペ", if (loupeModeEnabled) "#0D9488" else "#334155") {
-            loupeModeEnabled = !loupeModeEnabled
-            getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
-                .putBoolean("loupe_enabled", loupeModeEnabled)
-                .apply()
-            loupeBtn.setBackgroundColor(Color.parseColor(if (loupeModeEnabled) "#0D9488" else "#334155"))
-            switchOutputPipeline()
-            scheduleHudHide()
-        }
-        casBtn = makeHudBtn("鮮明", if (casEnabled) "#0D9488" else "#334155") {
-            casEnabled = !casEnabled
-            getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
-                .putBoolean("cas_enabled", casEnabled)
-                .apply()
-            casBtn.setBackgroundColor(Color.parseColor(if (casEnabled) "#0D9488" else "#334155"))
-            switchOutputPipeline()
-            scheduleHudHide()
-        }
-        keyBarBtn = makeHudBtn("キーバー", "#334155") {
-            val nextVis = if (modBarScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            modBarScroll.visibility = nextVis
-            keyBarBtn.setBackgroundColor(Color.parseColor(if (nextVis == View.VISIBLE) "#0284C7" else "#334155"))
-            scheduleHudHide()
-        }
-        val kbBtn = makeHudBtn("KB", "#334155") {
-            softKbRequested = true
-            imeCatcher.requestFocus()
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
-            scheduleHudHide()
-        }
-        val voiceBtn = makeHudBtn("音声", "#334155") {
-            launchVoiceInput()
-            scheduleHudHide()
-        }
-        val clipBtn = makeHudBtn("クリップ", "#334155") {
-            showClipboardDialog()
-            scheduleHudHide()
-        }
-        val nativeSizeBtn = makeHudBtn("等倍1:1", "#334155") {
-            if (codecWidth > 0 && codecHeight > 0) {
-                requestXrSpatialPixelSize(codecWidth, codecHeight)
-            } else {
-                requestXrSpatialPixelSize(initSrcW, initSrcH)
-            }
-            scheduleHudHide()
-        }
-        val resyncBtn = makeHudBtn("再同期", "#334155") {
-            enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
-            scheduleHudHide()
-        }
-        val closeBtn = makeHudBtn("閉じる", "#991B1B") {
-            finishAndRemoveTask()
-        }
-
-        hudBar.addView(titleText)
-        hudBar.addView(statsText)
-        hudBar.addView(touchToggleBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(inputModeBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(rightClickBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(loupeBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(casBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(keyBarBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(kbBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(voiceBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(clipBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(nativeSizeBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(resyncBtn)
-        hudBar.addView(spacer(4))
-        hudBar.addView(closeBtn)
-
-        modBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#E61E293B"))
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-        }
-        populateModBar()
-        modBarScroll = HorizontalScrollView(this).apply {
-            visibility = View.GONE
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            addView(modBar)
-        }
-
-        hudContainer.addView(hudBar)
-        hudContainer.addView(modBarScroll)
-        rootFrame.addView(hudContainer)
-
-        hudToggleBtn = makeHudBtn("HUD", "#881E293B") {
-            if (hudContainer.visibility == View.VISIBLE) {
-                hudContainer.visibility = View.GONE
-            } else {
-                hudContainer.visibility = View.VISIBLE
-                scheduleHudHide()
-            }
-        }.apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply {
-                topMargin = dp(48)
-                rightMargin = dp(8)
-            }
-        }
-        rootFrame.addView(hudToggleBtn)
-
         rootFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             updateSurfaceAspectRatio()
         }
 
         setContentView(rootFrame)
-    }
-
-    private fun makeHudBtn(label: String, bgHex: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        textSize = 11f
-        isAllCaps = false
-        setTextColor(Color.WHITE)
-        setBackgroundColor(Color.parseColor(bgHex))
-        setPadding(dp(10), dp(4), dp(10), dp(4))
-        minimumHeight = dp(32)
-        minHeight = dp(32)
-        setOnClickListener { onClick() }
-    }
-
-    private fun spacer(wDp: Int): View = View(this).apply {
-        layoutParams = LinearLayout.LayoutParams(dp(wDp), 1)
-    }
-
-    private fun scheduleHudHide() {
-        mainHandler.removeCallbacks(hideHudRunnable)
-        if (::modBarScroll.isInitialized && modBarScroll.visibility == View.VISIBLE) return
-        if (latchedModifiers.isNotEmpty()) return
-        mainHandler.postDelayed(hideHudRunnable, 3500)
     }
 
     private fun updateSurfaceAspectRatio() {
@@ -676,63 +562,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         releaseCodec()
     }
 
-    private fun showClipboardDialog() {
-        val options = arrayOf("AURA → PC へ貼り付け (Ctrl+V)", "PC → AURA へコピー取得")
-        AlertDialog.Builder(this)
-            .setTitle("双方向クリップボード同期")
-            .setItems(options) { _, which ->
-                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                if (which == 0) {
-                    val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
-                    if (clipText.isNullOrEmpty()) {
-                        Toast.makeText(this, "AURA側のクリップボードが空です", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Thread {
-                            val ok = try {
-                                KokageProtocol.pushHostClipboard(hostIp, hostPort, token, clipText, paste = true)
-                            } catch (_: Exception) { false }
-                            mainHandler.post {
-                                Toast.makeText(this, if (ok) "PCへ貼り付けました" else "PCへの送信に失敗しました", Toast.LENGTH_SHORT).show()
-                            }
-                        }.start()
-                    }
-                } else {
-                    Thread {
-                        val txt = try {
-                            KokageProtocol.fetchHostClipboard(hostIp, hostPort, token)
-                        } catch (_: Exception) { null }
-                        mainHandler.post {
-                            if (txt == null) {
-                                Toast.makeText(this, "PCからの取得に失敗しました", Toast.LENGTH_SHORT).show()
-                            } else {
-                                cm?.setPrimaryClip(ClipData.newPlainText("Kokage Desk", txt))
-                                Toast.makeText(this, "AURAへコピーしました (${txt.length}文字)", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }.start()
-                }
-            }
-            .show()
-    }
-
-    private fun updateRightClickBtnUi() {
-        if (!::rightClickBtn.isInitialized) return
-        rightClickBtn.setBackgroundColor(
-            Color.parseColor(if (rightClickArmed) "#D97706" else "#334155")
-        )
-    }
-
-    private fun updateInputModeBtnUi() {
-        if (!::inputModeBtn.isInitialized) return
-        val (txt, col) = when (inputMode) {
-            0 -> "入力: タッチ" to "#0D9488"
-            1 -> "入力: マウス" to "#475569"
-            else -> "入力: パッド" to "#6366F1"
-        }
-        inputModeBtn.text = txt
-        inputModeBtn.setBackgroundColor(Color.parseColor(col))
-    }
-
     private fun recordHoverSample(timeMs: Long, nx: Float, ny: Float) {
         if (hoverHistory.size >= 16) hoverHistory.removeFirst()
         hoverHistory.addLast(HoverSample(timeMs, nx, ny))
@@ -761,99 +590,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
-    private fun launchVoiceInput() {
-        try {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "PCへ入力する音声を話してください")
-            }
-            voiceLauncher.launch(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, "音声認識が利用できないためKBを開きます", Toast.LENGTH_SHORT).show()
-            softKbRequested = true
-            imeCatcher.requestFocus()
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
-        }
-    }
-
-    private fun populateModBar() {
-        fun addStickyMod(label: String, vk: Int, ext: Boolean) {
-            lateinit var btn: Button
-            btn = makeHudBtn(label, "#334155") {
-                val curHeld = latchedModifiers.containsKey(vk)
-                if (curHeld) {
-                    latchedModifiers.remove(vk)
-                    sendVkEvent(vk, false, ext)
-                    btn.setBackgroundColor(Color.parseColor("#334155"))
-                } else {
-                    latchedModifiers[vk] = ext to btn
-                    sendVkEvent(vk, true, ext)
-                    btn.setBackgroundColor(Color.parseColor("#D97706"))
-                }
-                scheduleHudHide()
-            }
-            modBar.addView(btn)
-            modBar.addView(spacer(4))
-        }
-
-        fun addTapKey(label: String, vk: Int, ext: Boolean = false) {
-            val btn = makeHudBtn(label, "#1E293B") {
-                sendVkEvent(vk, true, ext)
-                sendVkEvent(vk, false, ext)
-                releaseAllLatchedModifiers()
-                scheduleHudHide()
-            }
-            modBar.addView(btn)
-            modBar.addView(spacer(4))
-        }
-
-        fun addCombo(label: String, modVk: Int, keyVk: Int, modExt: Boolean = false, keyExt: Boolean = false) {
-            val btn = makeHudBtn(label, "#0F766E") {
-                sendVkEvent(modVk, true, modExt)
-                sendVkEvent(keyVk, true, keyExt)
-                sendVkEvent(keyVk, false, keyExt)
-                sendVkEvent(modVk, false, modExt)
-                releaseAllLatchedModifiers()
-                scheduleHudHide()
-            }
-            modBar.addView(btn)
-            modBar.addView(spacer(4))
-        }
-
-        addStickyMod("Ctrl", 0xA2, false)
-        addStickyMod("Shift", 0xA0, false)
-        addStickyMod("Alt", 0xA4, false)
-        addStickyMod("Win", 0x5B, true)
-        addTapKey("Esc", 0x1B)
-        addTapKey("Tab", 0x09)
-        addTapKey("半/全", 0x19)
-        addTapKey("BS", 0x08)
-        addTapKey("Del", 0x2E, true)
-        addTapKey("Enter", 0x0D)
-        addTapKey("←", 0x25, true)
-        addTapKey("↑", 0x26, true)
-        addTapKey("↓", 0x28, true)
-        addTapKey("→", 0x27, true)
-        addCombo("Ctrl+C", 0xA2, 'C'.code)
-        addCombo("Ctrl+V", 0xA2, 'V'.code)
-        addCombo("Ctrl+Z", 0xA2, 'Z'.code)
-        addCombo("Alt+Tab", 0xA4, 0x09)
-        for (f in 1..12) {
-            addTapKey("F$f", 0x70 + (f - 1))
-        }
-    }
-
     private fun releaseAllLatchedModifiers() {
         if (latchedModifiers.isEmpty()) return
         val copy = latchedModifiers.entries.toList()
         latchedModifiers.clear()
-        for ((vk, pair) in copy) {
-            sendVkEvent(vk, false, pair.first)
-            pair.second.setBackgroundColor(Color.parseColor("#334155"))
+        for ((vk, ext) in copy) {
+            sendVkEvent(vk, false, ext)
         }
-        scheduleHudHide()
+        notifyStateChanged()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -898,7 +642,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 activeTouchBtn = when {
                     rightClickArmed -> {
                         rightClickArmed = false
-                        updateRightClickBtnUi()
+                        notifyStateChanged()
                         2
                     }
                     (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
@@ -1137,7 +881,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     } else if (tpMaxPointers == 1 && dur < 230L) {
                         val btn: Short = if (rightClickArmed) {
                             rightClickArmed = false
-                            updateRightClickBtnUi()
+                            notifyStateChanged()
                             2
                         } else 1
                         enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, btn, 0f, 0f)
@@ -1375,7 +1119,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (httpResp.contains("404") || httpResp.contains("401") || httpResp.contains("403")) {
                             shouldCloseWindow = true
                         } else {
-                            mainHandler.post { statsText.text = "接続失敗 (再試行中...)" }
+                            notifyStatsChanged("接続失敗 (再試行中...)")
                         }
                     } else {
                         consecutiveFailures = 0
@@ -1448,7 +1192,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 val linkTag = if (currentIsUsb || hostIp == "127.0.0.1") "USB" else "Wi-Fi"
                                 val msg = String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
                                 android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
-                                mainHandler.post { statsText.text = msg }
+                                notifyStatsChanged(msg)
                                 statBytes = 0
                                 statLastMs = nowMs
 
@@ -1475,14 +1219,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                         if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {
-                            mainHandler.post {
-                                statsText.text = if (pendingHandover) "接続経路を切替中..." else "切断 — 再接続中..."
-                            }
+                            notifyStatsChanged(if (pendingHandover) "接続経路を切替中..." else "切断 — 再接続中...")
                         }
                     }
                 } catch (e: Exception) {
                     if (!stopFlag.get()) {
-                        mainHandler.post { statsText.text = "再接続中..." }
+                        notifyStatsChanged("再接続中...")
                     }
                 } finally {
                     connAlive.set(false)
@@ -1566,7 +1308,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         break
                     }
                     if (consecutiveFailures >= 3) {
-                        mainHandler.post { statsText.text = "ホスト未応答 — USB/Wi-Fi待機中... ($consecutiveFailures)" }
+                        notifyStatsChanged("ホスト未応答 — USB/Wi-Fi待機中... ($consecutiveFailures)")
                     }
                 } else {
                     consecutiveFailures = 0
