@@ -1,6 +1,8 @@
 param(
     [switch]$SelfTest,
     [switch]$Stop,
+    [switch]$NoAutoStart,
+    [switch]$UnregisterAutoStart,
     [string]$Pin = "246810"
 )
 
@@ -10,6 +12,16 @@ $ExePath = Join-Path $RepoRoot "host-windows\build\kokage-desk-host.exe"
 $LogDir = Join-Path $RepoRoot "host-windows\build"
 $LogPath = Join-Path $LogDir "host.log"
 $SelfTestLogPath = Join-Path $LogDir "selftest.log"
+$RunRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$RunValueName = "KokageDeskHost"
+
+if ($UnregisterAutoStart) {
+    Remove-ItemProperty -Path $RunRegPath -Name $RunValueName -ErrorAction SilentlyContinue
+    Write-Host "Unregistered logon auto-start: $RunValueName"
+    if (-not $Stop) {
+        exit 0
+    }
+}
 
 if ($Stop) {
     Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -52,6 +64,14 @@ if ($SelfTest) {
 Get-Process -Name "kokage-desk-host" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 Remove-Item $LogPath -Force -ErrorAction SilentlyContinue
+
+if (-not $NoAutoStart) {
+    $runCmd = "conhost.exe --headless cmd.exe /c `"`"$ExePath`" --pin $Pin > `"$LogPath`" 2>&1`""
+    if (-not (Test-Path $RunRegPath)) {
+        New-Item -Path $RunRegPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value $runCmd -Type String
+}
 
 $taskName = "KokageDeskHost"
 $arg = "/c start `"`" conhost.exe --headless cmd.exe /c `"`"$ExePath`" --pin $Pin > `"$LogPath`" 2>&1`""

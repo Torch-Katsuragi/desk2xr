@@ -172,14 +172,22 @@ int main(int argc, char** argv) {
     } else if (selfTest) {
         rc = run_self_test();
     } else {
-        std::string exeDir = get_exe_dir();
-        std::string cfgPath = exeDir + "\\host_config.json";
-        kokage::HostConfig cfg = kokage::load_or_init_config(cfgPath, pinOverride);
-        kokage::KokageHostServer srv(cfg, exeDir, 49152, 49153);
-        g_server = &srv;
-        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-        if (!srv.run()) rc = 1;
-        g_server = nullptr;
+        HANDLE singletonMutex = CreateMutexW(nullptr, FALSE, L"Local\\KokageDeskHostSingleton");
+        if (singletonMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            std::printf("[kokage-desk-host] Already running; exiting duplicate instance.\n");
+            CloseHandle(singletonMutex);
+            rc = 0;
+        } else {
+            std::string exeDir = get_exe_dir();
+            std::string cfgPath = exeDir + "\\host_config.json";
+            kokage::HostConfig cfg = kokage::load_or_init_config(cfgPath, pinOverride);
+            kokage::KokageHostServer srv(cfg, exeDir, 49152, 49153);
+            g_server = &srv;
+            SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+            if (!srv.run()) rc = 1;
+            g_server = nullptr;
+            if (singletonMutex) CloseHandle(singletonMutex);
+        }
     }
 
     Gdiplus::GdiplusShutdown(gdiplusToken);

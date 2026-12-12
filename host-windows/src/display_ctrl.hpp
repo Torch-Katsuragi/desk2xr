@@ -89,10 +89,15 @@ public:
 
     void start() {
         m_stop.store(false);
+        m_userRequestedVirtualCount = 0;
+        m_preArVirtualCount = 0;
+        m_headlessAutoVirt = false;
+
         std::ifstream ifs(m_flagPath, std::ios::binary);
         if (ifs.good()) {
             ifs.close();
             load_saved_state_from_disk();
+            m_preArVirtualCount = 0;
             std::printf("[display] Found stale ar_only_active.json on startup; restoring physical displays...\n");
             std::fflush(stdout);
             std::string err;
@@ -101,7 +106,27 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            ensure_physical_primary_locked();
+            int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
+            if (query_ccd_counts(availPhys, activePhys, availVirt, activeVirt)) {
+                m_lastObservedAvailPhys = availPhys;
+                if (availPhys > 0) {
+                    if (activePhys < availPhys || activeVirt > 0) {
+                        m_preArVirtualCount = 0;
+                        std::string err;
+                        restore_all_displays_locked(err, m_savedPhys.empty());
+                    } else {
+                        ensure_physical_primary_locked(false);
+                    }
+                } else {
+                    m_headlessAutoVirt = true;
+                    if (activeVirt != 1) {
+                        std::string err;
+                        set_virtual_count_locked(1, err);
+                    }
+                }
+            } else {
+                ensure_physical_primary_locked(false);
+            }
         }
 
         auto initMons = enumerate_monitors();
@@ -175,6 +200,8 @@ public:
 
     bool set_virtual_count(int count, std::string& errOut) {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_userRequestedVirtualCount = std::max(0, std::min(4, count));
+        m_headlessAutoVirt = false;
         return set_virtual_count_locked(count, errOut);
     }
 
@@ -228,7 +255,7 @@ public:
                 else curPhys++;
             }
             if (curPhys > 0) {
-                m_preArVirtualCount = curVirt;
+                m_preArVirtualCount = m_userRequestedVirtualCount;
                 snapshot_physical_locked(mons);
             }
             int targetVirt = std::max(1, std::max(curVirt, requestedVirtualCount));
@@ -258,13 +285,18 @@ public:
             std::fflush(stdout);
             return true;
         } else {
-            bool restored = restore_all_displays_locked(errOut);
+            m_headlessAutoVirt = false;
+            bool restored = restore_all_displays_locked(errOut, m_savedPhys.empty());
             m_arOnlyMode.store(false);
             bump_topology_epoch();
             DeleteFileA(m_flagPath.c_str());
             m_savedPaths.clear();
             m_savedModes.clear();
             m_savedPhys.clear();
+            int ap = 0, actP = 0, av = 0, actV = 0;
+            if (query_ccd_counts(ap, actP, av, actV)) {
+                m_lastObservedAvailPhys = ap;
+            }
             std::printf("[display] Exited AR-Only Mode (restored=%d)\n", restored ? 1 : 0);
             std::fflush(stdout);
             return restored;
@@ -272,6 +304,44 @@ public:
     }
 
 private:
+    bool query_ccd_counts(int& availPhys, int& activePhys, int& availVirt, int& activeVirt) const {
+        availPhys = 0;
+        activePhys = 0;
+        availVirt = 0;
+        activeVirt = 0;
+
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(numPaths);
+
+        using AdapterKey = std::pair<LONG, DWORD>;
+        using TargetKey = std::pair<AdapterKey, UINT32>;
+        std::set<TargetKey> seenAvailPhys, seenActivePhys, seenAvailVirt, seenActiveVirt;
+
+        for (const auto& p : paths) {
+            AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+            TargetKey tk{ tak, p.targetInfo.id };
+            bool vdd = is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id);
+            bool avail = (p.targetInfo.targetAvailable != 0);
+            bool active = ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0);
+            if (vdd) {
+                if (avail && seenAvailVirt.insert(tk).second) availVirt++;
+                if (active && seenActiveVirt.insert(tk).second) activeVirt++;
+            } else {
+                if (avail && seenAvailPhys.insert(tk).second) availPhys++;
+                if (active && seenActivePhys.insert(tk).second) activePhys++;
+            }
+        }
+        return true;
+    }
+
     static bool is_vdd_target(LUID adapterId, UINT32 targetId) {
         DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
         tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
@@ -365,15 +435,8 @@ private:
         LONG rc = SetDisplayConfig(
             static_cast<UINT32>(keptPaths.size()), keptPaths.data(),
             static_cast<UINT32>(keptModes.size()), keptModes.data(),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
         );
-        if (rc != ERROR_SUCCESS) {
-            rc = SetDisplayConfig(
-                static_cast<UINT32>(keptPaths.size()), keptPaths.data(),
-                static_cast<UINT32>(keptModes.size()), keptModes.data(),
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
-            );
-        }
         if (rc != ERROR_SUCCESS) {
             errOut = "set_display_config_ar_only_failed_" + std::to_string(rc);
             return false;
@@ -448,6 +511,7 @@ private:
         std::map<AdapterKey, std::set<UINT32>> usedSources;
         std::set<std::pair<AdapterKey, UINT32>> activeTargets;
         std::vector<DISPLAYCONFIG_PATH_INFO> desired;
+        int physInDesired = 0;
 
         // Keep active physical paths if not in AR-Only Mode
         if (!m_arOnlyMode.load()) {
@@ -462,6 +526,7 @@ private:
                         p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                         p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                         desired.push_back(p);
+                        physInDesired++;
                     }
                 }
             }
@@ -505,14 +570,22 @@ private:
             }
         }
 
+        UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        if (!m_arOnlyMode.load() && count == 0 && physInDesired > 0) {
+            sdcFlags |= SDC_SAVE_TO_DATABASE;
+        }
         LONG rc = SetDisplayConfig(
             static_cast<UINT32>(desired.size()), desired.data(),
             0, nullptr,
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+            sdcFlags
         );
         if (rc != ERROR_SUCCESS) {
             errOut = "set_display_config_vcount_failed_" + std::to_string(rc);
             return false;
+        }
+
+        if (!m_arOnlyMode.load() && count == 0 && physInDesired > 0) {
+            ensure_physical_primary_locked(false);
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -629,7 +702,7 @@ private:
         }
     }
 
-    void ensure_physical_primary_locked() {
+    void ensure_physical_primary_locked(bool preferHighestResIfUnsaved = false) {
         auto mons = enumerate_monitors();
         std::vector<MonitorSource> phys;
         std::vector<MonitorSource> virt;
@@ -642,7 +715,7 @@ private:
                 if (m.is_primary) anyPhysPrimary = true;
             }
         }
-        if (phys.empty() || anyPhysPrimary) return;
+        if (phys.empty()) return;
 
         // Pick primary physical monitor: match m_savedPhys primary, else highest-resolution physical monitor
         const MonitorSource* primaryPhys = &phys[0];
@@ -661,6 +734,12 @@ private:
             if ((m.width * m.height) > (primaryPhys->width * primaryPhys->height)) {
                 primaryPhys = &m;
             }
+        }
+
+        if (!preferHighestResIfUnsaved && anyPhysPrimary) return;
+        if (preferHighestResIfUnsaved && primaryPhys->is_primary &&
+            primaryPhys->rect.left == 0 && primaryPhys->rect.top == 0) {
+            return;
         }
 
         bool anyApplied = false;
@@ -716,8 +795,9 @@ private:
         }
     }
 
-    bool restore_all_displays_locked(std::string& errOut) {
+    bool restore_all_displays_locked(std::string& errOut, bool preferHighestResPrimary = false) {
         bool ok = false;
+        int targetRestoreVirt = std::max(0, std::min(4, m_preArVirtualCount));
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
@@ -732,7 +812,6 @@ private:
                 std::vector<DISPLAYCONFIG_PATH_INFO> desired;
 
                 // Keep up to m_preArVirtualCount virtual paths
-                int targetRestoreVirt = std::max(0, std::min(4, m_preArVirtualCount));
                 int keptVirt = 0;
                 for (auto p : paths) {
                     if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
@@ -752,6 +831,7 @@ private:
                 }
 
                 // Add every available physical monitor target
+                int physAdded = 0;
                 for (auto p : paths) {
                     if (!p.targetInfo.targetAvailable) continue;
                     if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
@@ -767,13 +847,18 @@ private:
                     p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                     p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                     desired.push_back(p);
+                    physAdded++;
                 }
 
                 if (!desired.empty()) {
+                    UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+                    if (targetRestoreVirt == 0 && physAdded > 0) {
+                        sdcFlags |= SDC_SAVE_TO_DATABASE;
+                    }
                     LONG rc = SetDisplayConfig(
                         static_cast<UINT32>(desired.size()), desired.data(),
                         0, nullptr,
-                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+                        sdcFlags
                     );
                     if (rc == ERROR_SUCCESS) {
                         ok = true;
@@ -792,10 +877,14 @@ private:
         };
 
         if ((!ok || check_phys_count() == 0) && !m_savedPaths.empty()) {
+            UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+            if (targetRestoreVirt == 0) {
+                sdcFlags |= SDC_SAVE_TO_DATABASE;
+            }
             LONG rc = SetDisplayConfig(
                 static_cast<UINT32>(m_savedPaths.size()), m_savedPaths.data(),
                 static_cast<UINT32>(m_savedModes.size()), m_savedModes.data(),
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+                sdcFlags
             );
             if (rc == ERROR_SUCCESS) ok = true;
         }
@@ -832,7 +921,7 @@ private:
             }
         }
         if (ok) {
-            ensure_physical_primary_locked();
+            ensure_physical_primary_locked(preferHighestResPrimary);
             m_desiredVirtualCount = m_preArVirtualCount;
         }
 
@@ -843,10 +932,47 @@ private:
     }
 
     void watchdog_loop() {
+        int idleTick = 0;
         while (!m_stop.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             if (m_stop.load()) break;
-            if (!m_arOnlyMode.load()) continue;
+            if (!m_arOnlyMode.load()) {
+                if ((++idleTick % 4) != 0) continue;
+                int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
+                if (!query_ccd_counts(availPhys, activePhys, availVirt, activeVirt)) continue;
+
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_arOnlyMode.load()) continue;
+                int prevAvail = m_lastObservedAvailPhys;
+                m_lastObservedAvailPhys = availPhys;
+
+                if (availPhys > 0) {
+                    bool needWake = (activePhys == 0) ||
+                                    (prevAvail >= 0 && availPhys > prevAvail && activePhys < availPhys) ||
+                                    m_headlessAutoVirt;
+                    if (needWake) {
+                        m_headlessAutoVirt = false;
+                        m_preArVirtualCount = m_userRequestedVirtualCount;
+                        std::string err;
+                        if (restore_all_displays_locked(err, true)) {
+                            bump_topology_epoch();
+                            std::printf("[display] Hotplug guardian: restored physical display(s) (avail=%d, virt=%d)\n",
+                                        availPhys, m_userRequestedVirtualCount);
+                            std::fflush(stdout);
+                        }
+                    }
+                } else {
+                    if (m_userRequestedVirtualCount == 0 && activeVirt != 1) {
+                        m_headlessAutoVirt = true;
+                        std::string err;
+                        if (set_virtual_count_locked(1, err)) {
+                            std::printf("[display] Headless guardian: no physical displays available -> clamped virtual count to 1\n");
+                            std::fflush(stdout);
+                        }
+                    }
+                }
+                continue;
+            }
 
             bool hasActiveStreams = (m_activeStreamsFn && m_activeStreamsFn() > 0);
             if (hasActiveStreams) {
@@ -935,7 +1061,10 @@ private:
     std::vector<SavedPhysMonitor> m_savedPhys;
     VirtualModeSpec m_virtualSlots[4]{};
     int m_desiredVirtualCount = 0;
+    int m_userRequestedVirtualCount = 0;
     int m_preArVirtualCount = 0;
+    bool m_headlessAutoVirt = false;
+    int m_lastObservedAvailPhys = -1;
 };
 
 } // namespace kokage
