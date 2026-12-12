@@ -8,13 +8,25 @@ import android.os.Looper
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicLong
 
 object StreamWindowRegistry {
+    private data class PendingLaunch(val seq: Long, val timeMs: Long)
+
     private val active = ConcurrentHashMap<String, WeakReference<StreamWindowActivity>>()
-    private val pendingLaunches = ConcurrentHashMap<String, Long>()
+    private val pendingLaunches = ConcurrentHashMap<String, PendingLaunch>()
+    private val nextLaunchSeq = AtomicLong(1L)
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private const val LAUNCH_GRACE_MS = 4000L
+    private const val LAUNCH_GRACE_MS = 6500L
+
+    @Volatile
+    var onSourceInvalidated: ((String) -> Unit)? = null
+
+    fun notifySourceInvalidated(hostKey: String) {
+        val cb = onSourceInvalidated ?: return
+        mainHandler.post { cb.invoke(hostKey) }
+    }
 
     fun buildUri(ip: String, type: String, id: String): Uri =
         Uri.parse("desk2xr://stream/$ip/$type/${Uri.encode(id)}")
@@ -35,25 +47,28 @@ object StreamWindowRegistry {
         }
     }
 
-    fun markLaunching(uri: Uri) {
-        pendingLaunches[uri.toString()] = System.currentTimeMillis()
+    fun markLaunching(uri: Uri): Long {
+        val seq = nextLaunchSeq.getAndIncrement()
+        pendingLaunches[uri.toString()] = PendingLaunch(seq, System.currentTimeMillis())
+        return seq
     }
 
     fun notifyTransportChanged(hostKey: String, newIp: String, newToken: String, isUsbWired: Boolean = false) {
         if (hostKey.isEmpty() || newIp.isEmpty()) return
-        val prefix = "desk2xr://stream/${Uri.encode(hostKey)}/"
-        for (entry in active.entries) {
-            if (!entry.key.startsWith(prefix)) continue
-            val act = entry.value.get() ?: continue
-            if (isAlive(act)) {
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act) && act.matchesHostKey(hostKey)) {
                 act.onTransportUpdated(newIp, newToken, isUsbWired)
             }
         }
     }
 
-    fun register(uriStr: String, activity: StreamWindowActivity) {
+    fun register(uriStr: String, activity: StreamWindowActivity, launchSeq: Long = 0L) {
         if (uriStr.isEmpty()) return
-        pendingLaunches.remove(uriStr)
+        val curPend = pendingLaunches[uriStr]
+        if (curPend != null && (launchSeq == 0L || curPend.seq <= launchSeq)) {
+            pendingLaunches.remove(uriStr, curPend)
+        }
         val prev = active.put(uriStr, WeakReference(activity))?.get()
         if (prev != null && prev !== activity && !prev.isFinishing && !prev.isDestroyed) {
             prev.runOnUiThread {
@@ -68,7 +83,6 @@ object StreamWindowRegistry {
 
     fun unregister(uriStr: String, activity: StreamWindowActivity) {
         if (uriStr.isEmpty()) return
-        pendingLaunches.remove(uriStr)
         val cur = active[uriStr]?.get()
         if (cur == null || cur === activity) {
             active.remove(uriStr)
@@ -81,9 +95,9 @@ object StreamWindowRegistry {
     }
 
     private fun isPendingLaunch(key: String, now: Long = System.currentTimeMillis()): Boolean {
-        val ts = pendingLaunches[key] ?: return false
-        if (now - ts <= LAUNCH_GRACE_MS) return true
-        pendingLaunches.remove(key, ts)
+        val p = pendingLaunches[key] ?: return false
+        if (now - p.timeMs <= LAUNCH_GRACE_MS) return true
+        pendingLaunches.remove(key, p)
         return false
     }
 
@@ -109,26 +123,7 @@ object StreamWindowRegistry {
         if (isAlive(ref)) {
             return true
         }
-        if (isPendingLaunch(key)) {
-            return true
-        }
-        val am = context.getSystemService(ActivityManager::class.java)
-        if (am != null) {
-            for (task in am.appTasks) {
-                val info = try {
-                    task.taskInfo
-                } catch (_: Exception) {
-                    null
-                } ?: continue
-                if (isStreamTask(info) && info.baseIntent?.data == uri) {
-                    try {
-                        task.finishAndRemoveTask()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        }
-        return false
+        return isPendingLaunch(key)
     }
 
     fun close(context: Context, uri: Uri): Boolean {
@@ -174,7 +169,7 @@ object StreamWindowRegistry {
             }
         }
         for (entry in pendingLaunches.entries) {
-            if (now - entry.value > LAUNCH_GRACE_MS + 500L) {
+            if (now - entry.value.timeMs > LAUNCH_GRACE_MS + 500L) {
                 pendingLaunches.remove(entry.key, entry.value)
             }
         }
@@ -187,7 +182,8 @@ object StreamWindowRegistry {
                 null
             } ?: continue
             if (!isStreamTask(info)) continue
-            val uriStr = info.baseIntent?.dataString ?: ""
+            val rawUri = info.baseIntent?.data
+            val uriStr = rawUri?.buildUpon()?.clearQuery()?.build()?.toString() ?: ""
             val hasLive = uriStr.isNotEmpty() && isAlive(active[uriStr]?.get())
             val launching = uriStr.isNotEmpty() && isPendingLaunch(uriStr, now)
             if (!hasLive && !launching) {
@@ -232,7 +228,8 @@ object StreamWindowRegistry {
                 null
             } ?: continue
             if (!isStreamTask(info)) continue
-            val uriStr = info.baseIntent?.dataString ?: ""
+            val rawUri = info.baseIntent?.data
+            val uriStr = rawUri?.buildUpon()?.clearQuery()?.build()?.toString() ?: ""
             if (uriStr.isEmpty() || (uriStr !in validUris && !isPendingLaunch(uriStr, now))) {
                 try {
                     task.finishAndRemoveTask()

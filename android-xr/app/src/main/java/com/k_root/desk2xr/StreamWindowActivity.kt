@@ -138,10 +138,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var initSrcW = 1920
     private var initSrcH = 1080
     private var wasRestoredFromKill = false
+    private var launchSeq = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         wasRestoredFromKill = (savedInstanceState != null)
+        launchSeq = intent.getLongExtra("launchSeq", 0L)
         hostIp = intent.getStringExtra("ip") ?: ""
         hostId = intent.getStringExtra("hostId") ?: ""
         hostKey = hostId.ifEmpty { hostIp }
@@ -166,12 +168,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         title = srcLabel
 
-        StreamWindowRegistry.register(streamUriStr, this)
+        StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         buildUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
         applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked)
         suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
+    }
+
+    fun matchesHostKey(targetKey: String): Boolean {
+        return targetKey.isNotEmpty() && (hostKey == targetKey || hostId == targetKey || hostIp == targetKey)
     }
 
     fun onTransportUpdated(newIp: String, newToken: String, isUsbWired: Boolean = newIp == "127.0.0.1") {
@@ -769,6 +775,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } catch (_: Exception) {}
             var payloadBuf = ByteArray(524288)
             var consecutiveFailures = 0
+            var consecutiveMissingCount = 0
             while (!stopFlag.get() && surfaceReady) {
                 val connAlive = AtomicBoolean(true)
                 var sock: Socket? = null
@@ -825,13 +832,23 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                     val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
                     if (!headerDone || !httpResp.contains("200 OK")) {
-                        if (httpResp.contains("404") || httpResp.contains("401") || httpResp.contains("403")) {
+                        if (httpResp.contains("401") || httpResp.contains("403")) {
                             shouldCloseWindow = true
+                        } else if (httpResp.contains("404")) {
+                            consecutiveMissingCount++
+                            val closeLimit = if (srcType == "monitor") 3 else 2
+                            if (consecutiveMissingCount >= closeLimit) {
+                                shouldCloseWindow = true
+                            } else {
+                                notifyStatsChanged(AppI18n.s(this).streamReconnecting)
+                            }
                         } else {
                             notifyStatsChanged(AppI18n.s(this).streamConnFailedRetry)
                         }
                     } else {
                         consecutiveFailures = 0
+                        consecutiveMissingCount = 0
+                        wasRestoredFromKill = false
                         needKeyframe = true
                         enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
                         enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (hasWindowFocus()) 1 else 0, 0f, 0f)
@@ -948,6 +965,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 if (stopFlag.get() || !surfaceReady) break
                 if (shouldCloseWindow) {
+                    StreamWindowRegistry.notifySourceInvalidated(hostKey)
                     mainHandler.post { finishAndRemoveTask() }
                     break
                 }
@@ -967,6 +985,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                         if (!stillPresent) {
                             sourceMissing = true
+                        } else {
+                            consecutiveMissingCount = 0
                         }
                     } catch (_: Exception) {
                         if (hostId.isNotEmpty()) {
@@ -975,14 +995,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val probeList = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
                                 .filter { it.isNotEmpty() }
                                 .distinct()
-                            val matches = ArrayList<DiscoveredHost>()
-                            for (candIp in probeList) {
-                                val info = Desk2XRProtocol.fetchHostInfo(candIp, hostPort, 450)
-                                if (info != null && (hostId.startsWith("ip:") || info.hostId == hostId)) {
-                                    matches.add(info)
-                                }
+                            val matches = java.util.Collections.synchronizedList(ArrayList<DiscoveredHost>())
+                            val probeThreads = probeList.map { candIp ->
+                                Thread {
+                                    val tmo = if (candIp == "127.0.0.1") 280 else 900
+                                    val info = Desk2XRProtocol.fetchHostInfo(candIp, hostPort, tmo)
+                                    if (info != null && (hostId.startsWith("ip:") || info.hostId == hostId)) {
+                                        matches.add(info)
+                                    }
+                                }.apply { isDaemon = true; start() }
                             }
-                            val best = matches.minByOrNull { HostDiscovery.transportRank(it) }
+                            for (t in probeThreads) {
+                                try { t.join(1050) } catch (_: InterruptedException) {}
+                            }
+                            val best = synchronized(matches) {
+                                matches.minByOrNull { HostDiscovery.transportRank(it) }
+                            }
                             if (best != null) {
                                 val oldIp = hostIp
                                 val newTok = HostStore.findTokenByIdOrIp(prefs, hostId, best.ip, saved?.addresses ?: emptyList()) ?: token
@@ -1000,7 +1028,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     } else {
                                         src2.windows.any { it.id == srcId }
                                     }
-                                    if (!stillPresent) sourceMissing = true
+                                    if (!stillPresent) {
+                                        sourceMissing = true
+                                    } else {
+                                        consecutiveMissingCount = 0
+                                    }
                                 } catch (_: Exception) {}
                             }
                         }
@@ -1008,8 +1040,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
 
                 if (sourceMissing) {
-                    mainHandler.post { finishAndRemoveTask() }
-                    break
+                    consecutiveMissingCount++
+                    val closeLimit = if (srcType == "monitor") 3 else 2
+                    if (consecutiveMissingCount >= closeLimit) {
+                        StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                        mainHandler.post { finishAndRemoveTask() }
+                        break
+                    }
                 }
 
                 if (!hostReachable && !wasHandover) {

@@ -93,6 +93,8 @@ class LauncherActivity : AppCompatActivity() {
     private var observedStreamAct: StreamWindowActivity? = null
     private var isOnboardingShown = false
     private var pendingImePickerOnResume = false
+    private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var lastSourcesSyncMs = 0L
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -115,6 +117,7 @@ class LauncherActivity : AppCompatActivity() {
         handleControlIntent(intent)
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
+        StreamWindowRegistry.onSourceInvalidated = { syncSourcesQuietly() }
         AudioBridge.addListener(audioListener)
         PcKeyboardBridge.addListener(pcKbListener)
         updateAudioControlUi()
@@ -157,6 +160,9 @@ class LauncherActivity : AppCompatActivity() {
         refreshToggleStates()
         updateAudioControlUi()
         updatePcKbControlUi()
+        if (currentHost != null && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
+            syncSourcesQuietly()
+        }
         if (pendingImePickerOnResume) {
             pendingImePickerOnResume = false
             if (PcKeyboardBridge.isImeEnabled(this)) {
@@ -181,6 +187,7 @@ class LauncherActivity : AppCompatActivity() {
         super.onDestroy()
         observedStreamAct?.onStateChanged = null
         observedStreamAct = null
+        StreamWindowRegistry.onSourceInvalidated = null
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
@@ -756,34 +763,57 @@ class LauncherActivity : AppCompatActivity() {
         statusText.text = AppI18n.fmt(AppI18n.s(this).connectingToFmt, host.name)
         scope.launch {
             try {
+                var activeHost = host
+                var activeToken = token
                 val (res, st) = withContext(Dispatchers.IO) {
-                    val s = Desk2XRProtocol.fetchSources(host.ip, host.port, token)
-                    val d = try {
-                        Desk2XRProtocol.fetchDisplayState(host.ip, host.port, token)
-                    } catch (_: Exception) {
-                        null
+                    try {
+                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
+                        val d = try {
+                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeToken)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        s to d
+                    } catch (firstErr: Exception) {
+                        val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
+                        val altHost = if (saved != null) HostDiscovery.probeSavedHostFast(saved, 900) else null
+                        if (altHost != null) {
+                            val altTok = HostStore.findTokenByIdOrIp(prefs, altHost.hostId, altHost.ip, saved?.addresses ?: emptyList()) ?: activeToken
+                            activeHost = altHost
+                            activeToken = altTok
+                            val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
+                            val d = try {
+                                Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeToken)
+                            } catch (_: Exception) {
+                                null
+                            }
+                            s to d
+                        } else {
+                            throw firstErr
+                        }
                     }
-                    s to d
                 }
-                HostStore.upsertHost(prefs, host, token, setAsLast = true)
+                currentHost = activeHost
+                HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
                 lastMonitors = res.monitors
                 lastSources = res
-                lastConnectedIp = host.ip
+                lastConnectedIp = activeHost.ip
+                lastSourcesSyncMs = System.currentTimeMillis()
                 showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
                 if (st != null) {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
                 }
-                renderSources(host.ip, res)
+                renderSources(activeHost.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
                 val uiStr = AppI18n.s(this@LauncherActivity)
                 val modeStr = if (st?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
                 statusText.text = AppI18n.fmt(
                     uiStr.connectedSummaryFmt,
-                    host.name,
-                    AppI18n.localizeVia(uiStr, host.via),
+                    activeHost.name,
+                    AppI18n.localizeVia(uiStr, activeHost.via),
                     modeStr,
                     res.monitors.size,
                     res.windows.size
@@ -1191,6 +1221,73 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncSourcesQuietly() {
+        if (!quietSyncInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                var host = currentHost
+                if (host == null) {
+                    val saved = HostStore.getLastHost(prefs)
+                    if (saved != null && !saved.token.isNullOrEmpty()) {
+                        host = withContext(Dispatchers.IO) { HostDiscovery.probeSavedHostFast(saved, 900) }
+                    }
+                }
+                val initialHost = host ?: return@launch
+                val tok = HostStore.findToken(prefs, initialHost) ?: currentToken() ?: return@launch
+                var activeHost = initialHost
+                var activeTok = tok
+                val (res, st) = withContext(Dispatchers.IO) {
+                    try {
+                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
+                        val d = try {
+                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        s to d
+                    } catch (_: Exception) {
+                        val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
+                            ?: return@withContext (null to null)
+                        val alt = HostDiscovery.probeSavedHostFast(saved, 900) ?: return@withContext (null to null)
+                        val altTok = HostStore.findTokenByIdOrIp(prefs, alt.hostId, alt.ip, saved.addresses) ?: activeTok
+                        activeHost = alt
+                        activeTok = altTok
+                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
+                        val d = try {
+                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        s to d
+                    }
+                }
+                if (res == null) return@launch
+                val prevIp = lastConnectedIp
+                currentHost = activeHost
+                HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
+                lastMonitors = res.monitors
+                lastSources = res
+                lastConnectedIp = activeHost.ip
+                lastSourcesSyncMs = System.currentTimeMillis()
+                showOnboardingCard(false)
+                if (prevIp != activeHost.ip) {
+                    StreamWindowRegistry.notifyTransportChanged(currentHostKey(), activeHost.ip, activeTok, activeHost.isUsbWired)
+                }
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
+                if (st != null) {
+                    lastDisplayState = st
+                    updateDisplayControlUi(st)
+                }
+                renderSources(activeHost.ip, res)
+                updateBulkMonitorButton()
+                updateHostSelectorUi(connected = true)
+            } catch (_: Exception) {
+            } finally {
+                quietSyncInFlight.set(false)
+            }
+        }
+    }
+
     private fun startHeartbeatLoop() {
         scope.launch {
             while (isActive) {
@@ -1198,7 +1295,12 @@ class LauncherActivity : AppCompatActivity() {
                 val h = currentHost
                 val ip = h?.ip ?: lastConnectedIp
                 val token = currentToken()
-                if (ip.isEmpty() || token.isNullOrEmpty()) continue
+                if (ip.isEmpty() || token.isNullOrEmpty()) {
+                    if (HostStore.getLastHost(prefs)?.token != null) {
+                        syncSourcesQuietly()
+                    }
+                    continue
+                }
 
                 if (h != null && !h.isUsbWired) {
                     val wired = withContext(Dispatchers.IO) {
@@ -1216,6 +1318,7 @@ class LauncherActivity : AppCompatActivity() {
                         updateHostSelectorUi(connected = true)
                         val uiS = AppI18n.s(this@LauncherActivity)
                         statusText.text = AppI18n.fmt(uiS.switchedToUsbFmt, wired.name, AppI18n.localizeVia(uiS, wired.via))
+                        syncSourcesQuietly()
                         continue
                     }
                 }
@@ -1232,7 +1335,7 @@ class LauncherActivity : AppCompatActivity() {
                     val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == h.hostId }
                     if (saved != null) {
                         val fallback = withContext(Dispatchers.IO) {
-                            HostDiscovery.probeSavedHostFast(saved, 700)
+                            HostDiscovery.probeSavedHostFast(saved, 900)
                         }
                         if (fallback != null && fallback.ip != ip) {
                             HostStore.upsertHost(prefs, fallback, token, setAsLast = true)
@@ -1246,6 +1349,7 @@ class LauncherActivity : AppCompatActivity() {
                             updateHostSelectorUi(connected = true)
                             val uiS = AppI18n.s(this@LauncherActivity)
                             statusText.text = AppI18n.fmt(uiS.switchedRouteFmt, fallback.name, AppI18n.localizeVia(uiS, fallback.via))
+                            syncSourcesQuietly()
                         }
                     }
                 }
@@ -2085,39 +2189,49 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun toggleStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
+        val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) {
             StreamWindowRegistry.close(this, uri)
         } else {
-            openStreamWindow(ip, type, id, label, srcW, srcH)
+            openStreamWindow(liveIp, type, id, label, srcW, srcH)
         }
         refreshToggleStates()
     }
 
     private fun clampNativeBounds(srcW: Int, srcH: Int): Pair<Int, Int> {
-        var w = srcW.coerceAtLeast(800)
+        var w = srcW.coerceAtLeast(480)
         var h = srcH.coerceAtLeast(480)
+        val minEdge = 480
+        if (srcW > 0 && srcH > 0 && (srcW < minEdge || srcH < minEdge)) {
+            val up = maxOf(minEdge.toFloat() / srcW.toFloat(), minEdge.toFloat() / srcH.toFloat())
+            w = (srcW * up).toInt().coerceAtLeast(minEdge)
+            h = (srcH * up).toInt().coerceAtLeast(minEdge)
+        }
         val maxW = 3408
         val maxH = 2396
         if (w > maxW || h > maxH) {
             val scale = minOf(maxW.toFloat() / w.toFloat(), maxH.toFloat() / h.toFloat())
-            w = (w * scale).toInt().coerceAtLeast(800)
-            h = (h * scale).toInt().coerceAtLeast(480)
+            w = (w * scale).toInt().coerceAtLeast(minEdge)
+            h = (h * scale).toInt().coerceAtLeast(minEdge)
         }
         return w to h
     }
 
     private fun openStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
+        val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
         val token = currentToken() ?: return
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) return
         val (boundW, boundH) = clampNativeBounds(srcW, srcH)
+        val seq = StreamWindowRegistry.markLaunching(uri)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
             data = uri
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra("ip", ip)
+            putExtra("launchSeq", seq)
+            putExtra("ip", liveIp)
             putExtra("hostId", currentHost?.hostId ?: "")
-            putExtra("isUsbWired", currentHost?.isUsbWired == true || ip == "127.0.0.1")
+            putExtra("isUsbWired", currentHost?.isUsbWired == true || liveIp == "127.0.0.1")
             putExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)
             putExtra("type", type)
@@ -2132,7 +2246,6 @@ class LauncherActivity : AppCompatActivity() {
         val opts = android.app.ActivityOptions.makeBasic().apply {
             launchBounds = android.graphics.Rect(0, 0, boundW, boundH)
         }
-        StreamWindowRegistry.markLaunching(uri)
         startActivity(intent, opts.toBundle())
     }
 }
