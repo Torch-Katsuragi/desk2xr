@@ -39,6 +39,7 @@ constexpr UINT ID_BTN_VDD          = 2003;
 constexpr UINT ID_BTN_HIDE         = 2004;
 constexpr UINT ID_BTN_EXIT         = 2005;
 constexpr UINT ID_BTN_LANG         = 2007;
+constexpr UINT ID_BTN_CARD_NEW_QR  = 2008;
 
 constexpr UINT ID_LANG_AUTO        = 3000;
 constexpr UINT ID_LANG_FIRST       = 3001;
@@ -381,8 +382,31 @@ private:
         m_btnVdd      = mkBtn(ID_BTN_VDD);
         m_btnHide     = mkBtn(ID_BTN_HIDE);
         m_btnExit     = mkBtn(ID_BTN_EXIT);
+        m_btnCardNewQr = mkBtn(ID_BTN_CARD_NEW_QR);
         refresh_fonts_and_labels();
         layout_controls();
+    }
+
+    void update_qr_card_controls() {
+        bool showQr = !m_srv.has_paired_clients() || m_forceShowQr;
+        if (m_btnCardNewQr) {
+            ShowWindow(m_btnCardNewQr, showQr ? SW_HIDE : SW_SHOW);
+        }
+    }
+
+    void issue_and_show_new_qr(bool showToast) {
+        const HostStrings& s = active_strings();
+        m_srv.regenerate_one_time_key();
+        m_justPairedNotice = false;
+        m_forceShowQr = true;
+        if (m_btnRegen) SetWindowTextW(m_btnRegen, s.btnRegenQr);
+        update_qr_card_controls();
+        m_toastMsg = showToast ? s.toastQrIssued : L"";
+        rebuild_qr();
+        if (m_hwnd) {
+            ShowWindow(m_hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(m_hwnd);
+        }
     }
 
     void refresh_fonts_and_labels() {
@@ -397,7 +421,7 @@ private:
         m_hFontBody = CreateFontW(-scale_px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName);
 
-        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit };
+        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit, m_btnCardNewQr };
         for (HWND b : btns) {
             if (b) SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFontBody), TRUE);
         }
@@ -426,6 +450,8 @@ private:
         }
         if (m_btnHide) SetWindowTextW(m_btnHide, s.btnHideTray);
         if (m_btnExit) SetWindowTextW(m_btnExit, s.btnExit);
+        if (m_btnCardNewQr) SetWindowTextW(m_btnCardNewQr, s.trayRegenQr);
+        update_qr_card_controls();
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
@@ -457,6 +483,15 @@ private:
         MoveWindow(m_btnQrBright, pad + w4 + gap, row1Y, w4, btnH, TRUE);
         MoveWindow(m_btnInstall, pad + (w4 + gap) * 2, row1Y, w4, btnH, TRUE);
         MoveWindow(m_btnVdd, pad + (w4 + gap) * 3, row1Y, cw - pad * 2 - (w4 + gap) * 3, btnH, TRUE);
+
+        if (m_btnCardNewQr) {
+            int cardPad = scale_px(18);
+            int cardY = scale_px(92);
+            int cardW = cw - cardPad * 2;
+            int cardH = scale_px(292);
+            MoveWindow(m_btnCardNewQr, cardPad + scale_px(18), cardY + cardH - scale_px(46), cardW - scale_px(36), scale_px(34), TRUE);
+        }
+        update_qr_card_controls();
     }
 
     void on_paint() {
@@ -627,17 +662,17 @@ private:
                 break;
             }
             case ID_TRAY_OPEN:
-                ShowWindow(m_hwnd, SW_SHOWNORMAL);
-                SetForegroundWindow(m_hwnd);
+                if (!IsWindowVisible(m_hwnd)) {
+                    issue_and_show_new_qr(false);
+                } else {
+                    ShowWindow(m_hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(m_hwnd);
+                }
                 break;
             case ID_TRAY_REGEN_QR:
             case ID_BTN_REGEN_QR:
-                m_srv.regenerate_one_time_key();
-                m_justPairedNotice = false;
-                m_forceShowQr = true;
-                if (m_btnRegen) SetWindowTextW(m_btnRegen, s.btnRegenQr);
-                m_toastMsg = s.toastQrIssued;
-                rebuild_qr();
+            case ID_BTN_CARD_NEW_QR:
+                issue_and_show_new_qr(true);
                 break;
             case ID_BTN_QR_BRIGHT:
                 m_qrBrightness = (m_qrBrightness + 1) % 3;
@@ -748,18 +783,22 @@ private:
                 self->m_forceShowQr = false;
                 self->m_toastMsg = s.toastPairedSuccess;
                 if (self->m_btnRegen) SetWindowTextW(self->m_btnRegen, s.btnAddDevice);
+                self->update_qr_card_controls();
                 MessageBeep(MB_OK);
                 self->rebuild_qr();
                 return 0;
             }
             case WM_DESK2XR_SHOW_EXIST:
-                ShowWindow(hwnd, SW_SHOWNORMAL);
-                SetForegroundWindow(hwnd);
+                self->issue_and_show_new_qr(false);
                 return 0;
             case WM_DESK2XR_TRAY:
                 if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
-                    ShowWindow(hwnd, SW_SHOWNORMAL);
-                    SetForegroundWindow(hwnd);
+                    if (!IsWindowVisible(hwnd)) {
+                        self->issue_and_show_new_qr(false);
+                    } else {
+                        ShowWindow(hwnd, SW_SHOWNORMAL);
+                        SetForegroundWindow(hwnd);
+                    }
                 } else if (lParam == WM_RBUTTONUP) {
                     self->show_tray_menu();
                 }
@@ -784,6 +823,7 @@ private:
     HWND m_btnVdd = nullptr;
     HWND m_btnHide = nullptr;
     HWND m_btnExit = nullptr;
+    HWND m_btnCardNewQr = nullptr;
     HICON m_hIconSmall = nullptr;
     HICON m_hIconLarge = nullptr;
     HFONT m_hFontTitle = nullptr;
@@ -795,7 +835,7 @@ private:
     QrMatrix m_qr;
     int m_qrBrightness = 0; // 0: dimmed anti-bloom, 1: extra-dim, 2: bright
     bool m_justPairedNotice = false;
-    bool m_forceShowQr = false;
+    bool m_forceShowQr = true;
     std::wstring m_toastMsg;
 };
 

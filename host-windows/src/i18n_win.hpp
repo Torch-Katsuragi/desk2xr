@@ -129,7 +129,7 @@ inline const HostStrings& host_strings_ja() {
         L"言語 / Language",
         L"ホストを終了",
         L"自動 (OS設定): ",
-        L"別端末を追加",
+        L"新規QR発行",
         L"QR再発行",
         L"QR輝度: 暗め",
         L"QR輝度: 極暗",
@@ -155,7 +155,7 @@ inline const HostStrings& host_strings_ja() {
         L"1. XREAL AURA 側のモニター画面をタップすると空間にウィンドウが開きます\n"
         L"2. このウィンドウは「トレイに隠す」または右上の × で閉じても\n"
         L"   バックグラウンドで動き続けます\n"
-        L"3. 別の端末を追加したいときは下の「別端末を追加」を押してください",
+        L"3. 再ペアリングや端末追加は「QRコードを再発行」を押してください",
         L"(なし)",
         L" 他",
         L"件",
@@ -187,7 +187,7 @@ inline const HostStrings& host_strings_en() {
         L"Language",
         L"Exit Host",
         L"Auto (OS): ",
-        L"Add Device",
+        L"New QR",
         L"New QR",
         L"QR: Dim",
         L"QR: Darker",
@@ -213,7 +213,7 @@ inline const HostStrings& host_strings_en() {
         L"1. Tap any monitor thumbnail on XREAL AURA to open it in space\n"
         L"2. You can hide this window to the tray or close it with X;\n"
         L"   the host keeps running in the background\n"
-        L"3. Click \"Add Device\" below to pair another headset",
+        L"3. To re-pair or add a device, click \"Regenerate QR Code\"",
         L"(none)",
         L" +",
         L" more",
