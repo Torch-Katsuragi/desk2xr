@@ -686,6 +686,44 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/display/layout") {
+            std::vector<MonitorLayoutEntry> entries;
+            size_t arrPos = body.find("\"monitors\"");
+            if (arrPos != std::string::npos) {
+                size_t lb = body.find('[', arrPos);
+                size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
+                if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+                    size_t p = lb + 1;
+                    while (p < rb) {
+                        size_t ob = body.find('{', p);
+                        if (ob == std::string::npos || ob >= rb) break;
+                        size_t cb = body.find('}', ob);
+                        if (cb == std::string::npos || cb > rb) break;
+                        std::string obj = body.substr(ob, cb - ob + 1);
+                        MonitorLayoutEntry e;
+                        e.id = extract_json_string(obj, "id");
+                        e.x = extract_json_int(obj, "x", 0);
+                        e.y = extract_json_int(obj, "y", 0);
+                        if (!e.id.empty()) {
+                            entries.push_back(std::move(e));
+                        }
+                        p = cb + 1;
+                    }
+                }
+            }
+            if (entries.empty()) {
+                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty_layout\"}");
+                return;
+            }
+            std::string err;
+            if (!m_displayMgr.set_monitor_layout(entries, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return;
+        }
+
         if (method == "POST" && path == "/api/display/fit_window") {
             std::string id = extract_json_string(body, "id");
             auto fit = m_displayMgr.fit_overflowing_windows(id);

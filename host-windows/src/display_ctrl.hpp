@@ -7,12 +7,16 @@
 
 #include "sources.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -59,6 +63,233 @@ inline bool extract_json_bool(const std::string& json, const std::string& key, b
     if (json.compare(pos, 4, "true") == 0) return true;
     if (json.compare(pos, 5, "false") == 0) return false;
     return defVal;
+}
+
+struct MonitorLayoutEntry {
+    std::string id;
+    int x = 0;
+    int y = 0;
+};
+
+struct SolvedMonitorRect {
+    std::string id;
+    std::string device_name;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    bool is_primary = false;
+    bool is_virtual = false;
+};
+
+namespace detail {
+
+inline bool rects_overlap(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh) {
+    return std::max(ax, bx) < std::min(ax + aw, bx + bw) &&
+           std::max(ay, by) < std::min(ay + ah, by + bh);
+}
+
+inline int min_shared_edge(int lenA, int lenB) {
+    return std::max(1, std::min(64, std::min(lenA, lenB) / 4));
+}
+
+inline bool rects_touch(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh) {
+    if (ax + aw == bx || bx + bw == ax) {
+        int ovY = std::min(ay + ah, by + bh) - std::max(ay, by);
+        if (ovY >= min_shared_edge(ah, bh)) return true;
+    }
+    if (ay + ah == by || by + bh == ay) {
+        int ovX = std::min(ax + aw, bx + bw) - std::max(ax, bx);
+        if (ovX >= min_shared_edge(aw, bw)) return true;
+    }
+    return false;
+}
+
+inline std::pair<int, int> snap_rect_to_placed(
+    int w, int h, int rawX, int rawY,
+    const std::vector<SolvedMonitorRect>& placed) {
+    if (placed.empty()) return { rawX, rawY };
+
+    bool hasBest = false;
+    int bestX = rawX;
+    int bestY = rawY;
+    int64_t bestDist2 = std::numeric_limits<int64_t>::max();
+
+    auto consider = [&](int cx, int cy) {
+        for (const auto& p : placed) {
+            if (rects_overlap(cx, cy, w, h, p.x, p.y, p.width, p.height)) return;
+        }
+        bool touches = false;
+        for (const auto& p : placed) {
+            if (rects_touch(cx, cy, w, h, p.x, p.y, p.width, p.height)) {
+                touches = true;
+                break;
+            }
+        }
+        if (!touches) return;
+
+        int64_t dx = static_cast<int64_t>(cx) - static_cast<int64_t>(rawX);
+        int64_t dy = static_cast<int64_t>(cy) - static_cast<int64_t>(rawY);
+        int64_t d2 = dx * dx + dy * dy;
+        if (!hasBest || d2 < bestDist2) {
+            hasBest = true;
+            bestX = cx;
+            bestY = cy;
+            bestDist2 = d2;
+        }
+    };
+
+    for (const auto& b : placed) {
+        const int minOvY = min_shared_edge(h, b.height);
+        const int yMin = b.y - h + minOvY;
+        const int yMax = b.y + b.height - minOvY;
+        if (yMin <= yMax) {
+            std::vector<int> yCands = {
+                std::max(yMin, std::min(yMax, rawY)),
+                b.y,
+                b.y + b.height - h,
+                b.y + (b.height - h) / 2
+            };
+            for (const auto& c : placed) {
+                yCands.push_back(c.y - h);
+                yCands.push_back(c.y + c.height);
+                yCands.push_back(c.y);
+                yCands.push_back(c.y + c.height - h);
+            }
+            for (int cy : yCands) {
+                if (cy < yMin || cy > yMax) continue;
+                consider(b.x - w, cy);
+                consider(b.x + b.width, cy);
+            }
+        }
+
+        const int minOvX = min_shared_edge(w, b.width);
+        const int xMin = b.x - w + minOvX;
+        const int xMax = b.x + b.width - minOvX;
+        if (xMin <= xMax) {
+            std::vector<int> xCands = {
+                std::max(xMin, std::min(xMax, rawX)),
+                b.x,
+                b.x + b.width - w,
+                b.x + (b.width - w) / 2
+            };
+            for (const auto& c : placed) {
+                xCands.push_back(c.x - w);
+                xCands.push_back(c.x + c.width);
+                xCands.push_back(c.x);
+                xCands.push_back(c.x + c.width - w);
+            }
+            for (int cx : xCands) {
+                if (cx < xMin || cx > xMax) continue;
+                consider(cx, b.y - h);
+                consider(cx, b.y + b.height);
+            }
+        }
+    }
+
+    if (hasBest) return { bestX, bestY };
+
+    // Fallback: place cleanly to the right of the bounding box
+    int maxRight = placed[0].x + placed[0].width;
+    int refY = placed[0].y;
+    for (const auto& p : placed) {
+        if (p.x + p.width > maxRight) {
+            maxRight = p.x + p.width;
+            refY = p.y;
+        }
+    }
+    return { maxRight, refY };
+}
+
+} // namespace detail
+
+inline std::vector<SolvedMonitorRect> solve_connected_monitor_layout(std::vector<SolvedMonitorRect> items) {
+    if (items.empty()) return items;
+    if (items.size() == 1) {
+        items[0].x = 0;
+        items[0].y = 0;
+        return items;
+    }
+
+    size_t anchorIdx = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].is_primary) {
+            anchorIdx = i;
+            break;
+        }
+    }
+
+    std::vector<bool> used(items.size(), false);
+    std::vector<size_t> placedIndices;
+    std::vector<SolvedMonitorRect> placed;
+    used[anchorIdx] = true;
+    placedIndices.push_back(anchorIdx);
+    placed.push_back(items[anchorIdx]);
+
+    while (placed.size() < items.size()) {
+        // First, greedily add any unplaced item already touching placed without overlapping
+        bool addedValid = true;
+        while (addedValid) {
+            addedValid = false;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (used[i]) continue;
+                const auto& cand = items[i];
+                bool overlaps = false;
+                bool touches = false;
+                for (const auto& p : placed) {
+                    if (detail::rects_overlap(cand.x, cand.y, cand.width, cand.height, p.x, p.y, p.width, p.height)) {
+                        overlaps = true;
+                        break;
+                    }
+                    if (detail::rects_touch(cand.x, cand.y, cand.width, cand.height, p.x, p.y, p.width, p.height)) {
+                        touches = true;
+                    }
+                }
+                if (!overlaps && touches) {
+                    used[i] = true;
+                    placedIndices.push_back(i);
+                    placed.push_back(cand);
+                    addedValid = true;
+                }
+            }
+        }
+        if (placed.size() >= items.size()) break;
+
+        // Pick unplaced item closest to placed and snap it
+        size_t bestIdx = 0;
+        int bestSnapX = 0;
+        int bestSnapY = 0;
+        int64_t bestDist2 = std::numeric_limits<int64_t>::max();
+        bool found = false;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (used[i]) continue;
+            auto snapped = detail::snap_rect_to_placed(items[i].width, items[i].height, items[i].x, items[i].y, placed);
+            int64_t dx = static_cast<int64_t>(snapped.first) - static_cast<int64_t>(items[i].x);
+            int64_t dy = static_cast<int64_t>(snapped.second) - static_cast<int64_t>(items[i].y);
+            int64_t d2 = dx * dx + dy * dy;
+            if (!found || d2 < bestDist2) {
+                found = true;
+                bestIdx = i;
+                bestSnapX = snapped.first;
+                bestSnapY = snapped.second;
+                bestDist2 = d2;
+            }
+        }
+        if (!found) break;
+        used[bestIdx] = true;
+        items[bestIdx].x = bestSnapX;
+        items[bestIdx].y = bestSnapY;
+        placedIndices.push_back(bestIdx);
+        placed.push_back(items[bestIdx]);
+    }
+
+    int primX = items[anchorIdx].x;
+    int primY = items[anchorIdx].y;
+    for (auto& item : items) {
+        item.x -= primX;
+        item.y -= primY;
+    }
+    return items;
 }
 
 class DisplayTopologyManager {
@@ -322,6 +553,52 @@ public:
         bump_topology_epoch();
         std::printf("[display] DPI changed: %s (%s) -> %d%%\n",
                     target->id.c_str(), target->device_name.c_str(), dpiPercent);
+        std::fflush(stdout);
+        return true;
+    }
+
+    bool set_monitor_layout(const std::vector<MonitorLayoutEntry>& entries, std::string& errOut) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto mons = enumerate_monitors();
+        if (mons.empty()) {
+            errOut = "no_monitors";
+            return false;
+        }
+        if (mons.size() == 1) {
+            return true;
+        }
+
+        std::vector<SolvedMonitorRect> req;
+        req.reserve(mons.size());
+        for (const auto& m : mons) {
+            SolvedMonitorRect sr;
+            sr.id = m.id;
+            sr.device_name = m.device_name;
+            sr.x = m.rect.left;
+            sr.y = m.rect.top;
+            sr.width = m.width;
+            sr.height = m.height;
+            sr.is_primary = m.is_primary;
+            sr.is_virtual = m.is_virtual;
+            for (const auto& e : entries) {
+                if (e.id == m.id || e.id == m.device_name) {
+                    sr.x = e.x;
+                    sr.y = e.y;
+                    break;
+                }
+            }
+            req.push_back(std::move(sr));
+        }
+
+        auto solved = solve_connected_monitor_layout(std::move(req));
+        if (!apply_solved_layout_locked(solved, errOut)) {
+            return false;
+        }
+        for (const auto& s : solved) {
+            m_savedLayoutById[s.id] = { s.x, s.y };
+        }
+        bump_topology_epoch();
+        std::printf("[display] Applied custom monitor layout (%zu monitors)\n", solved.size());
         std::fflush(stdout);
         return true;
     }
@@ -848,6 +1125,7 @@ private:
                 }
             }
         }
+        reapply_saved_layout_if_any_locked();
         return true;
     }
 
@@ -1016,6 +1294,7 @@ private:
             }
         }
         m_desiredVirtualCount = count;
+        reapply_saved_layout_if_any_locked();
         bump_topology_epoch();
         std::printf("[display] Virtual monitor count set to %d via CCD\n", count);
         std::fflush(stdout);
@@ -1521,6 +1800,129 @@ private:
 
     void bump_topology_epoch() { m_topologyEpoch.fetch_add(1); }
 
+    bool apply_solved_layout_locked(const std::vector<SolvedMonitorRect>& solved, std::string& errOut) {
+        if (solved.size() <= 1) return true;
+
+        bool anyStaged = false;
+        for (const auto& s : solved) {
+            if (!s.is_primary) continue;
+            std::wstring devW = utf8_to_wide(s.device_name);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmPosition.x = 0;
+                dm.dmPosition.y = 0;
+                dm.dmFields = DM_POSITION;
+                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                    anyStaged = true;
+                }
+            }
+        }
+        for (const auto& s : solved) {
+            if (s.is_primary) continue;
+            std::wstring devW = utf8_to_wide(s.device_name);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmPosition.x = s.x;
+                dm.dmPosition.y = s.y;
+                dm.dmFields = DM_POSITION;
+                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                    anyStaged = true;
+                }
+            }
+        }
+        if (anyStaged) {
+            LONG rc = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+            if (rc == DISP_CHANGE_SUCCESSFUL) {
+                return true;
+            }
+            errOut = "change_display_settings_layout_failed_" + std::to_string(rc);
+        } else {
+            errOut = "stage_layout_failed";
+        }
+
+        // CCD fallback
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(numPaths);
+        modes.resize(numModes);
+
+        bool updatedAny = false;
+        for (const auto& p : paths) {
+            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+            UINT32 sIdx = p.sourceInfo.modeInfoIdx;
+            if (sIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sIdx >= modes.size()) continue;
+            if (modes[sIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME sname{};
+            sname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            sname.header.size = sizeof(sname);
+            sname.header.adapterId = p.sourceInfo.adapterId;
+            sname.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&sname.header) != ERROR_SUCCESS) continue;
+
+            for (const auto& sr : solved) {
+                if (utf8_to_wide(sr.device_name) == sname.viewGdiDeviceName) {
+                    modes[sIdx].sourceMode.position.x = sr.x;
+                    modes[sIdx].sourceMode.position.y = sr.y;
+                    updatedAny = true;
+                    break;
+                }
+            }
+        }
+        if (!updatedAny) return false;
+        LONG rc = SetDisplayConfig(
+            static_cast<UINT32>(paths.size()), paths.data(),
+            static_cast<UINT32>(modes.size()), modes.data(),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+        );
+        if (rc != ERROR_SUCCESS) {
+            errOut = "set_display_config_layout_failed_" + std::to_string(rc);
+            return false;
+        }
+        errOut.clear();
+        return true;
+    }
+
+    void reapply_saved_layout_if_any_locked() {
+        if (m_savedLayoutById.empty()) return;
+        auto mons = enumerate_monitors();
+        if (mons.size() <= 1) return;
+        int matched = 0;
+        std::vector<SolvedMonitorRect> req;
+        req.reserve(mons.size());
+        for (const auto& m : mons) {
+            SolvedMonitorRect sr;
+            sr.id = m.id;
+            sr.device_name = m.device_name;
+            sr.x = m.rect.left;
+            sr.y = m.rect.top;
+            sr.width = m.width;
+            sr.height = m.height;
+            sr.is_primary = m.is_primary;
+            sr.is_virtual = m.is_virtual;
+            auto it = m_savedLayoutById.find(m.id);
+            if (it != m_savedLayoutById.end()) {
+                sr.x = it->second.first;
+                sr.y = it->second.second;
+                matched++;
+            }
+            req.push_back(std::move(sr));
+        }
+        if (matched < 2) return;
+        auto solved = solve_connected_monitor_layout(std::move(req));
+        std::string err;
+        apply_solved_layout_locked(solved, err);
+    }
+
     std::string m_flagPath;
     std::function<size_t()> m_activeStreamsFn;
 
@@ -1540,6 +1942,7 @@ private:
     std::vector<DISPLAYCONFIG_MODE_INFO> m_savedModes;
     std::vector<SavedPhysMonitor> m_savedPhys;
     VirtualModeSpec m_virtualSlots[4]{};
+    std::map<std::string, std::pair<int, int>> m_savedLayoutById;
     int m_desiredVirtualCount = 0;
     int m_userRequestedVirtualCount = 0;
     int m_preArVirtualCount = 0;

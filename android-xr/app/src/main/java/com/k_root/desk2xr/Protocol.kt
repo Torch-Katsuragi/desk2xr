@@ -1,5 +1,6 @@
 package com.k_root.desk2xr
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -54,6 +55,12 @@ data class MonitorItem(
     val dpiPercent: Int = 100,
     val isPrimary: Boolean,
     val isVirtual: Boolean,
+)
+
+data class MonitorPositionSpec(
+    val id: String,
+    val x: Int,
+    val y: Int,
 )
 
 data class FitWindowResult(
@@ -478,6 +485,21 @@ object Desk2XRProtocol {
             put("dpi", dpi)
         }
         return postDisplayJson(ip, port, token, "/api/display/dpi", body)
+    }
+
+    fun setMonitorLayout(ip: String, port: Int, token: String, positions: List<MonitorPositionSpec>): DisplayState {
+        val arr = JSONArray()
+        for (p in positions) {
+            arr.put(JSONObject().apply {
+                put("id", p.id)
+                put("x", p.x)
+                put("y", p.y)
+            })
+        }
+        val body = JSONObject().apply {
+            put("monitors", arr)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/layout", body)
     }
 
     fun fitMonitorWindows(ip: String, port: Int, token: String, id: String): FitWindowResult {

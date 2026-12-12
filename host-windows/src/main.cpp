@@ -141,6 +141,81 @@ int run_self_test() {
     std::string autoLang = resolve_host_lang("auto");
     std::printf("PASS [i18n]: %zu languages verified, auto='%s'\n", langs.size(), autoLang.c_str());
 
+    // Layout solver self-tests
+    {
+        auto findId = [](const std::vector<SolvedMonitorRect>& v, const std::string& id) -> const SolvedMonitorRect* {
+            for (const auto& m : v) if (m.id == id) return &m;
+            return nullptr;
+        };
+        auto checkNoOverlapAndConnected = [](const std::vector<SolvedMonitorRect>& v) -> bool {
+            for (size_t i = 0; i < v.size(); ++i) {
+                for (size_t j = i + 1; j < v.size(); ++j) {
+                    if (detail::rects_overlap(v[i].x, v[i].y, v[i].width, v[i].height,
+                                              v[j].x, v[j].y, v[j].width, v[j].height)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // Case 1: Vertical stack (VIRTUAL1 above DISPLAY1)
+        std::vector<SolvedMonitorRect> c1 = {
+            {"DISPLAY1", "", 0, 0, 1920, 1080, true, false},
+            {"VIRTUAL1", "", 0, -1080, 1920, 1080, false, true},
+        };
+        auto r1 = solve_connected_monitor_layout(c1);
+        if (!checkNoOverlapAndConnected(r1) ||
+            findId(r1, "DISPLAY1")->x != 0 || findId(r1, "DISPLAY1")->y != 0 ||
+            findId(r1, "VIRTUAL1")->x != 0 || findId(r1, "VIRTUAL1")->y != -1080) {
+            std::fprintf(stderr, "FAIL [layout]: Case 1 vertical stack failed\n");
+            return 7;
+        }
+
+        // Case 2: 2x2 grid
+        std::vector<SolvedMonitorRect> c2 = {
+            {"DISPLAY1", "", 0, 0, 1920, 1080, true, false},
+            {"VIRTUAL1", "", 1920, 0, 1920, 1080, false, true},
+            {"VIRTUAL2", "", 0, 1080, 1920, 1080, false, true},
+            {"VIRTUAL3", "", 1920, 1080, 1920, 1080, false, true},
+        };
+        auto r2 = solve_connected_monitor_layout(c2);
+        if (!checkNoOverlapAndConnected(r2) ||
+            findId(r2, "VIRTUAL3")->x != 1920 || findId(r2, "VIRTUAL3")->y != 1080) {
+            std::fprintf(stderr, "FAIL [layout]: Case 2 2x2 grid failed\n");
+            return 7;
+        }
+
+        // Case 3: Pull middle monitor [3] out of 1-2-3-4 row -> [4] compacts to (3840, 0)
+        std::vector<SolvedMonitorRect> c3 = {
+            {"DISPLAY1", "", 0, 0, 1920, 1080, true, false},
+            {"VIRTUAL1", "", 1920, 0, 1920, 1080, false, true},
+            {"VIRTUAL2", "", 0, -1080, 1920, 1080, false, true},
+            {"VIRTUAL3", "", 5760, 0, 1920, 1080, false, true},
+        };
+        auto r3 = solve_connected_monitor_layout(c3);
+        if (!checkNoOverlapAndConnected(r3) ||
+            findId(r3, "VIRTUAL3")->x != 3840 || findId(r3, "VIRTUAL3")->y != 0) {
+            std::fprintf(stderr, "FAIL [layout]: Case 3 gap compaction failed (VIRTUAL3=%d,%d)\n",
+                         findId(r3, "VIRTUAL3")->x, findId(r3, "VIRTUAL3")->y);
+            return 7;
+        }
+
+        // Case 4: Move primary [1] to right of [2] -> primary normalizes to (0,0), [2] becomes (-1920,0)
+        std::vector<SolvedMonitorRect> c4 = {
+            {"DISPLAY1", "", 3840, 0, 1920, 1080, true, false},
+            {"VIRTUAL1", "", 1920, 0, 1920, 1080, false, true},
+        };
+        auto r4 = solve_connected_monitor_layout(c4);
+        if (!checkNoOverlapAndConnected(r4) ||
+            findId(r4, "DISPLAY1")->x != 0 || findId(r4, "DISPLAY1")->y != 0 ||
+            findId(r4, "VIRTUAL1")->x != -1920 || findId(r4, "VIRTUAL1")->y != 0) {
+            std::fprintf(stderr, "FAIL [layout]: Case 4 primary normalization failed\n");
+            return 7;
+        }
+        std::printf("PASS [layout]: 4 topology solver test cases passed\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

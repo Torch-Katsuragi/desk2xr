@@ -370,11 +370,8 @@ class LauncherActivity : AppCompatActivity() {
             onOutsideGearTap = {
                 closeGearMenu()
             }
-            onVirtualMonitorLongPress = { m ->
-                val ip = currentHost?.ip ?: lastConnectedIp
-                if (ip.isNotEmpty() && m.isVirtual) {
-                    promptVirtualResolution(ip, m)
-                }
+            onMonitorLayoutChanged = { specs ->
+                applyMonitorLayoutFromCanvas(specs)
             }
             onBoxesUpdated = { _ ->
                 val gid = openGearMonitorId
@@ -1400,6 +1397,59 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    private fun applyMonitorLayoutFromCanvas(specs: List<MonitorPositionSpec>) {
+        if (isBusyTopology) return
+        val ip = currentHost?.ip ?: lastConnectedIp
+        if (ip.isEmpty()) return
+        val token = currentToken() ?: return
+
+        closeGearMenu()
+        isBusyTopology = true
+        statusText.text = AppI18n.s(this).updatingLayout
+        scope.launch {
+            try {
+                val st = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.setMonitorLayout(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, specs)
+                }
+                lastDisplayState = st
+                updateDisplayControlUi(st)
+                val res = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                }
+                lastMonitors = res.monitors
+                lastSources = res
+                lastConnectedIp = ip
+                renderSources(ip, res)
+                updateBulkMonitorButton()
+                val uiS = AppI18n.s(this@LauncherActivity)
+                val h = currentHost
+                val modeStr = if (st.arOnlyMode) uiS.modeShortArOnly else uiS.modeShortNormal
+                statusText.text = AppI18n.fmt(
+                    uiS.connectedSummaryFmt,
+                    h?.name ?: ip,
+                    AppI18n.localizeVia(uiS, h?.via ?: "LAN"),
+                    modeStr,
+                    res.monitors.size,
+                    res.windows.size
+                )
+                Toast.makeText(this@LauncherActivity, uiS.layoutUpdatedToast, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                try {
+                    val res = withContext(Dispatchers.IO) {
+                        Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                    }
+                    lastMonitors = res.monitors
+                    lastSources = res
+                    renderSources(ip, res)
+                } catch (_: Exception) {
+                }
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).layoutUpdateErrorFmt, e.message ?: "")
+            } finally {
+                isBusyTopology = false
+            }
+        }
     }
 
     private fun triggerFitMonitorWindows(ip: String, monitor: MonitorItem) {

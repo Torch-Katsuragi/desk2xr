@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -16,8 +17,12 @@ import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 object GearIconDrawer {
@@ -50,6 +55,243 @@ object GearIconDrawer {
     }
 }
 
+object MonitorLayoutSolver {
+    private data class RectI(
+        val id: String,
+        val w: Int,
+        val h: Int,
+        var x: Int,
+        var y: Int,
+        val isPrimary: Boolean
+    )
+
+    private fun overlaps(ax: Int, ay: Int, aw: Int, ah: Int, bx: Int, by: Int, bw: Int, bh: Int): Boolean =
+        maxOf(ax, bx) < minOf(ax + aw, bx + bw) && maxOf(ay, by) < minOf(ay + ah, by + bh)
+
+    private fun minSharedEdge(lenA: Int, lenB: Int): Int =
+        maxOf(1, minOf(64, minOf(lenA, lenB) / 4))
+
+    private fun touches(ax: Int, ay: Int, aw: Int, ah: Int, bx: Int, by: Int, bw: Int, bh: Int): Boolean {
+        if (ax + aw == bx || bx + bw == ax) {
+            if (minOf(ay + ah, by + bh) - maxOf(ay, by) >= minSharedEdge(ah, bh)) return true
+        }
+        if (ay + ah == by || by + bh == ay) {
+            if (minOf(ax + aw, bx + bw) - maxOf(ax, bx) >= minSharedEdge(aw, bw)) return true
+        }
+        return false
+    }
+
+    private fun snapToPlaced(
+        w: Int, h: Int, rawX: Int, rawY: Int,
+        placed: List<RectI>, useAlignMagnet: Boolean
+    ): Pair<Int, Int> {
+        if (placed.isEmpty()) return rawX to rawY
+        val alignThresh = if (useAlignMagnet) minOf(140, minOf(w, h) / 5) else 0
+
+        var bestX = rawX
+        var bestY = rawY
+        var bestDist2 = Long.MAX_VALUE
+        var hasBest = false
+
+        fun consider(cx: Int, cy: Int) {
+            for (p in placed) {
+                if (overlaps(cx, cy, w, h, p.x, p.y, p.w, p.h)) return
+            }
+            var touchesAny = false
+            for (p in placed) {
+                if (touches(cx, cy, w, h, p.x, p.y, p.w, p.h)) {
+                    touchesAny = true
+                    break
+                }
+            }
+            if (!touchesAny) return
+            val dx = (cx - rawX).toLong()
+            val dy = (cy - rawY).toLong()
+            val d2 = dx * dx + dy * dy
+            if (!hasBest || d2 < bestDist2) {
+                hasBest = true
+                bestX = cx
+                bestY = cy
+                bestDist2 = d2
+            }
+        }
+
+        for (b in placed) {
+            val minOvY = minSharedEdge(h, b.h)
+            val yMin = b.y - h + minOvY
+            val yMax = b.y + b.h - minOvY
+            if (yMin <= yMax) {
+                var magnetY = rawY.coerceIn(yMin, yMax)
+                if (alignThresh > 0) {
+                    val anchors = intArrayOf(b.y, b.y + b.h - h, b.y + (b.h - h) / 2)
+                    for (ay in anchors) {
+                        if (ay in yMin..yMax && abs(rawY - ay) <= alignThresh) {
+                            magnetY = ay
+                            break
+                        }
+                    }
+                }
+                val yCands = ArrayList<Int>(4 + placed.size * 4)
+                yCands.add(magnetY)
+                yCands.add(b.y)
+                yCands.add(b.y + b.h - h)
+                yCands.add(b.y + (b.h - h) / 2)
+                for (c in placed) {
+                    yCands.add(c.y - h)
+                    yCands.add(c.y + c.h)
+                    yCands.add(c.y)
+                    yCands.add(c.y + c.h - h)
+                }
+                for (cy in yCands) {
+                    if (cy in yMin..yMax) {
+                        consider(b.x - w, cy)
+                        consider(b.x + b.w, cy)
+                    }
+                }
+            }
+
+            val minOvX = minSharedEdge(w, b.w)
+            val xMin = b.x - w + minOvX
+            val xMax = b.x + b.w - minOvX
+            if (xMin <= xMax) {
+                var magnetX = rawX.coerceIn(xMin, xMax)
+                if (alignThresh > 0) {
+                    val anchors = intArrayOf(b.x, b.x + b.w - w, b.x + (b.w - w) / 2)
+                    for (ax in anchors) {
+                        if (ax in xMin..xMax && abs(rawX - ax) <= alignThresh) {
+                            magnetX = ax
+                            break
+                        }
+                    }
+                }
+                val xCands = ArrayList<Int>(4 + placed.size * 4)
+                xCands.add(magnetX)
+                xCands.add(b.x)
+                xCands.add(b.x + b.w - w)
+                xCands.add(b.x + (b.w - w) / 2)
+                for (c in placed) {
+                    xCands.add(c.x - w)
+                    xCands.add(c.x + c.w)
+                    xCands.add(c.x)
+                    xCands.add(c.x + c.w - w)
+                }
+                for (cx in xCands) {
+                    if (cx in xMin..xMax) {
+                        consider(cx, b.y - h)
+                        consider(cx, b.y + b.h)
+                    }
+                }
+            }
+        }
+
+        if (hasBest) return bestX to bestY
+        var maxRight = placed[0].x + placed[0].w
+        var refY = placed[0].y
+        for (p in placed) {
+            if (p.x + p.w > maxRight) {
+                maxRight = p.x + p.w
+                refY = p.y
+            }
+        }
+        return maxRight to refY
+    }
+
+    fun solveDragPreview(
+        baseMonitors: List<MonitorItem>,
+        draggedId: String,
+        rawDeskX: Int,
+        rawDeskY: Int
+    ): Map<String, Pair<Int, Int>> {
+        if (baseMonitors.isEmpty()) return emptyMap()
+        if (baseMonitors.size == 1) return mapOf(baseMonitors[0].id to (0 to 0))
+
+        val statics = baseMonitors
+            .filter { it.id != draggedId }
+            .sortedByDescending { it.isPrimary }
+            .map { RectI(it.id, it.width, it.height, it.x, it.y, it.isPrimary) }
+        val draggedItem = baseMonitors.firstOrNull { it.id == draggedId }
+            ?: return baseMonitors.associate { it.id to (it.x to it.y) }
+
+        val placed = ArrayList<RectI>(baseMonitors.size)
+        if (statics.isNotEmpty()) {
+            val used = BooleanArray(statics.size)
+            used[0] = true
+            placed.add(statics[0])
+            while (placed.size < statics.size) {
+                var added = true
+                while (added) {
+                    added = false
+                    for (i in statics.indices) {
+                        if (used[i]) continue
+                        val c = statics[i]
+                        var ov = false
+                        var tch = false
+                        for (p in placed) {
+                            if (overlaps(c.x, c.y, c.w, c.h, p.x, p.y, p.w, p.h)) {
+                                ov = true
+                                break
+                            }
+                            if (touches(c.x, c.y, c.w, c.h, p.x, p.y, p.w, p.h)) {
+                                tch = true
+                            }
+                        }
+                        if (!ov && tch) {
+                            used[i] = true
+                            placed.add(c)
+                            added = true
+                        }
+                    }
+                }
+                if (placed.size >= statics.size) break
+                var bestIdx = -1
+                var bestPos = 0 to 0
+                var bestD2 = Long.MAX_VALUE
+                for (i in statics.indices) {
+                    if (used[i]) continue
+                    val c = statics[i]
+                    val sp = snapToPlaced(c.w, c.h, c.x, c.y, placed, useAlignMagnet = false)
+                    val dx = (sp.first - c.x).toLong()
+                    val dy = (sp.second - c.y).toLong()
+                    val d2 = dx * dx + dy * dy
+                    if (bestIdx < 0 || d2 < bestD2) {
+                        bestIdx = i
+                        bestPos = sp
+                        bestD2 = d2
+                    }
+                }
+                if (bestIdx < 0) break
+                used[bestIdx] = true
+                statics[bestIdx].x = bestPos.first
+                statics[bestIdx].y = bestPos.second
+                placed.add(statics[bestIdx])
+            }
+        }
+
+        val (dxSnap, dySnap) = snapToPlaced(
+            draggedItem.width, draggedItem.height, rawDeskX, rawDeskY,
+            placed, useAlignMagnet = true
+        )
+        val out = LinkedHashMap<String, Pair<Int, Int>>(baseMonitors.size)
+        for (p in placed) {
+            out[p.id] = p.x to p.y
+        }
+        out[draggedItem.id] = dxSnap to dySnap
+        return out
+    }
+
+    fun normalizeToPrimary(
+        baseMonitors: List<MonitorItem>,
+        coordsMap: Map<String, Pair<Int, Int>>
+    ): List<MonitorPositionSpec> {
+        val anchor = baseMonitors.firstOrNull { it.isPrimary } ?: baseMonitors.firstOrNull() ?: return emptyList()
+        val (px, py) = coordsMap[anchor.id] ?: (anchor.x to anchor.y)
+        return baseMonitors.map { m ->
+            val (mx, my) = coordsMap[m.id] ?: (m.x to m.y)
+            MonitorPositionSpec(m.id, mx - px, my - py)
+        }
+    }
+}
+
 class DisplayCanvasView(context: Context) : View(context) {
 
     private data class MonitorBox(
@@ -75,8 +317,27 @@ class DisplayCanvasView(context: Context) : View(context) {
     var onMonitorTap: ((MonitorItem) -> Unit)? = null
     var onMonitorGearTap: ((MonitorItem) -> Unit)? = null
     var onOutsideGearTap: (() -> Unit)? = null
-    var onVirtualMonitorLongPress: ((MonitorItem) -> Unit)? = null
+    var onMonitorLayoutChanged: ((List<MonitorPositionSpec>) -> Unit)? = null
     var onBoxesUpdated: ((Map<String, RectF>) -> Unit)? = null
+
+    private var dragCandidate: MonitorBox? = null
+    private var isDragging = false
+    private var downX = 0f
+    private var downY = 0f
+    private var dragScale = 1f
+    private var dragMinX = 0f
+    private var dragMinY = 0f
+    private var dragOffsetX = 0f
+    private var dragOffsetY = 0f
+    private var dragGap = 0f
+    private var dragBaseMonitors: List<MonitorItem> = emptyList()
+    private var dragSolvedMap: Map<String, Pair<Int, Int>> = emptyMap()
+    private val dragFloatingRect = RectF()
+    private val dragSnappedRect = RectF()
+    private val touchSlopPx = maxOf(
+        ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 12f, resources.displayMetrics)
+    )
 
     private fun dp(v: Float): Float = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics
@@ -147,6 +408,20 @@ class DisplayCanvasView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         strokeWidth = dp(1.2f)
     }
+    private val snapSlotFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2E38BDF8")
+        style = Paint.Style.FILL
+    }
+    private val snapSlotBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E638BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.2f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(8f), dp(5f)), 0f)
+    }
+    private val dragShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#88020617")
+        style = Paint.Style.FILL
+    }
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
@@ -168,19 +443,15 @@ class DisplayCanvasView(context: Context) : View(context) {
             onMonitorTap?.invoke(hit.monitor)
             return true
         }
-
-        override fun onLongPress(e: MotionEvent) {
-            val hit = findHit(e.x, e.y) ?: return
-            if (hit.monitor.isVirtual) {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                onVirtualMonitorLongPress?.invoke(hit.monitor)
-            }
-        }
     })
 
     fun setState(newMonitors: List<MonitorItem>, newOpenIds: Set<String>) {
-        monitors = newMonitors
         openIds = newOpenIds
+        if (isDragging) {
+            invalidate()
+            return
+        }
+        monitors = newMonitors
         computeRects()
         invalidate()
     }
@@ -196,7 +467,102 @@ class DisplayCanvasView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isDragging = false
+                dragCandidate = null
+                if (activeGearMonitorId == null && monitors.size >= 2 && dragScale > 0f) {
+                    val onGear = boxes.any { it.gearHitRect.contains(event.x, event.y) }
+                    if (!onGear) {
+                        val hit = findHit(event.x, event.y)
+                        if (hit != null) {
+                            dragCandidate = hit
+                            downX = event.x
+                            downY = event.y
+                            dragBaseMonitors = monitors.toList()
+                        }
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val cand = dragCandidate
+                if (cand != null) {
+                    val dxView = event.x - downX
+                    val dyView = event.y - downY
+                    if (!isDragging && hypot(dxView, dyView) > touchSlopPx) {
+                        isDragging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    }
+                    if (isDragging) {
+                        val rawDeskX = cand.monitor.x + (dxView / dragScale).roundToInt()
+                        val rawDeskY = cand.monitor.y + (dyView / dragScale).roundToInt()
+                        dragSolvedMap = MonitorLayoutSolver.solveDragPreview(
+                            dragBaseMonitors, cand.monitor.id, rawDeskX, rawDeskY
+                        )
+                        dragFloatingRect.set(cand.rect)
+                        dragFloatingRect.offset(dxView, dyView)
+                        val snapped = dragSolvedMap[cand.monitor.id]
+                        if (snapped != null) {
+                            projectMonitorRect(snapped.first, snapped.second, cand.monitor.width, cand.monitor.height, dragSnappedRect)
+                        } else {
+                            dragSnappedRect.set(cand.rect)
+                        }
+                        invalidate()
+                        return true
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val cand = dragCandidate
+                if (isDragging && cand != null) {
+                    val specs = MonitorLayoutSolver.normalizeToPrimary(dragBaseMonitors, dragSolvedMap)
+                    val baseSpecs = MonitorLayoutSolver.normalizeToPrimary(
+                        dragBaseMonitors,
+                        dragBaseMonitors.associate { it.id to (it.x to it.y) }
+                    )
+                    isDragging = false
+                    dragCandidate = null
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    if (specs != baseSpecs && specs.isNotEmpty()) {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        val byId = specs.associateBy { it.id }
+                        monitors = dragBaseMonitors.map { m ->
+                            val p = byId[m.id]
+                            if (p != null) m.copy(x = p.x, y = p.y) else m
+                        }
+                        computeRects()
+                        invalidate()
+                        onMonitorLayoutChanged?.invoke(specs)
+                    } else {
+                        invalidate()
+                    }
+                    return true
+                }
+                isDragging = false
+                dragCandidate = null
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (isDragging) {
+                    isDragging = false
+                    dragCandidate = null
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    computeRects()
+                    invalidate()
+                } else {
+                    dragCandidate = null
+                }
+            }
+        }
         return gestureDetector.onTouchEvent(event) || super.onTouchEvent(event)
+    }
+
+    private fun projectMonitorRect(mx: Int, my: Int, mw: Int, mh: Int, out: RectF) {
+        val l = dragOffsetX + (mx - dragMinX) * dragScale + dragGap
+        val t = dragOffsetY + (my - dragMinY) * dragScale + dragGap
+        val r = dragOffsetX + (mx + mw - dragMinX) * dragScale - dragGap
+        val b = dragOffsetY + (my + mh - dragMinY) * dragScale - dragGap
+        out.set(l, t, maxOf(l + dp(16f), r), maxOf(t + dp(12f), b))
     }
 
     fun getMonitorRect(id: String): RectF? = boxes.firstOrNull { it.monitor.id == id }?.rect
@@ -234,6 +600,12 @@ class DisplayCanvasView(context: Context) : View(context) {
         val offsetX = pad + (availW - drawW) / 2f
         val offsetY = topLegendH + pad + (availH - drawH) / 2f
         val gap = dp(3.5f)
+        dragScale = scale
+        dragMinX = minX
+        dragMinY = minY
+        dragOffsetX = offsetX
+        dragOffsetY = offsetY
+        dragGap = gap
 
         val gearSize = dp(28f)
         val gearInset = dp(6f)
@@ -278,12 +650,12 @@ class DisplayCanvasView(context: Context) : View(context) {
         val clipPath = Path()
         val srcRect = Rect()
 
-        for (box in boxes) {
-            val m = box.monitor
-            val r = box.rect
+        fun drawMonitorCard(m: MonitorItem, r: RectF, gearRect: RectF, showGearAndOverlay: Boolean, isDraggedCard: Boolean) {
             val isActive = m.id in openIds
-
-            if (isActive) {
+            if (isDraggedCard) {
+                val shadowR = RectF(r).apply { offset(dp(3f), dp(5f)) }
+                canvas.drawRoundRect(shadowR, cardRadius, cardRadius, dragShadowPaint)
+            } else if (isActive) {
                 glowPaint.color = Color.parseColor(if (m.isVirtual) "#4438BDF8" else "#44FBBF24")
                 canvas.drawRoundRect(r, cardRadius, cardRadius, glowPaint)
             }
@@ -301,31 +673,69 @@ class DisplayCanvasView(context: Context) : View(context) {
                 canvas.drawRect(r, thumbPlaceholderPaint)
             }
 
-            if (!isActive) {
+            if (!isActive && !isDraggedCard) {
                 canvas.drawRect(r, dimVeilPaint)
             }
             canvas.restore()
 
-            if (m.isVirtual) {
-                strokePaint.color = Color.parseColor(if (isActive) "#38BDF8" else "#1E4E68")
+            if (isDraggedCard) {
+                strokePaint.color = Color.parseColor("#F8FAFC")
+                strokePaint.strokeWidth = dp(3.2f)
             } else {
-                strokePaint.color = Color.parseColor(if (isActive) "#FBBF24" else "#6B4C1B")
+                if (m.isVirtual) {
+                    strokePaint.color = Color.parseColor(if (isActive) "#38BDF8" else "#1E4E68")
+                } else {
+                    strokePaint.color = Color.parseColor(if (isActive) "#FBBF24" else "#6B4C1B")
+                }
+                strokePaint.strokeWidth = dp(if (isActive) 3.8f else 1.6f)
             }
-            strokePaint.strokeWidth = dp(if (isActive) 3.8f else 1.6f)
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
 
-            if (!isActive && m.id != activeGearMonitorId && r.width() >= dp(52f) && r.height() >= dp(32f)) {
-                drawTapToDisplayOverlay(canvas, r, box.gearDrawRect, s.tapToDisplay)
+            if (showGearAndOverlay && !isActive && m.id != activeGearMonitorId && r.width() >= dp(52f) && r.height() >= dp(32f)) {
+                drawTapToDisplayOverlay(canvas, r, gearRect, s.tapToDisplay)
             }
 
-            if (m.id != activeGearMonitorId) {
-                val g = box.gearDrawRect
+            if (showGearAndOverlay && m.id != activeGearMonitorId) {
                 val gRad = dp(7f)
-                canvas.drawRoundRect(g, gRad, gRad, gearBgPaint)
-                canvas.drawRoundRect(g, gRad, gRad, gearBorderPaint)
-                val iconR = (minOf(g.width(), g.height()) * 0.30f).coerceAtLeast(dp(4f))
-                GearIconDrawer.draw(canvas, g.centerX(), g.centerY(), iconR, Color.parseColor("#E2E8F0"))
+                canvas.drawRoundRect(gearRect, gRad, gRad, gearBgPaint)
+                canvas.drawRoundRect(gearRect, gRad, gRad, gearBorderPaint)
+                val iconR = (minOf(gearRect.width(), gearRect.height()) * 0.30f).coerceAtLeast(dp(4f))
+                GearIconDrawer.draw(canvas, gearRect.centerX(), gearRect.centerY(), iconR, Color.parseColor("#E2E8F0"))
             }
+        }
+
+        val dragged = dragCandidate
+        if (isDragging && dragged != null) {
+            val tmpRect = RectF()
+            val emptyGear = RectF()
+            for (box in boxes) {
+                val m = box.monitor
+                if (m.id == dragged.monitor.id) continue
+                val pos = dragSolvedMap[m.id] ?: (m.x to m.y)
+                projectMonitorRect(pos.first, pos.second, m.width, m.height, tmpRect)
+                drawMonitorCard(m, tmpRect, emptyGear, showGearAndOverlay = false, isDraggedCard = false)
+            }
+            canvas.drawRoundRect(dragSnappedRect, cardRadius, cardRadius, snapSlotFillPaint)
+            canvas.drawRoundRect(dragSnappedRect, cardRadius, cardRadius, snapSlotBorderPaint)
+
+            val drawDragRect = RectF(dragFloatingRect)
+            val dist = hypot(drawDragRect.centerX() - dragSnappedRect.centerX(), drawDragRect.centerY() - dragSnappedRect.centerY())
+            val snapBlendDist = dp(16f)
+            if (dist < snapBlendDist) {
+                val t = 1f - (dist / snapBlendDist) * 0.5f
+                drawDragRect.set(
+                    drawDragRect.left + (dragSnappedRect.left - drawDragRect.left) * t,
+                    drawDragRect.top + (dragSnappedRect.top - drawDragRect.top) * t,
+                    drawDragRect.right + (dragSnappedRect.right - drawDragRect.right) * t,
+                    drawDragRect.bottom + (dragSnappedRect.bottom - drawDragRect.bottom) * t
+                )
+            }
+            drawMonitorCard(dragged.monitor, drawDragRect, emptyGear, showGearAndOverlay = false, isDraggedCard = true)
+            return
+        }
+
+        for (box in boxes) {
+            drawMonitorCard(box.monitor, box.rect, box.gearDrawRect, showGearAndOverlay = true, isDraggedCard = false)
         }
     }
 
