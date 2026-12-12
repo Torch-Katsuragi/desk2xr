@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <propsys.h>
 #include <gdiplus.h>
 
 #include "qr_encode.hpp"
@@ -125,6 +126,21 @@ inline bool create_shortcut_w(const std::wstring& lnkPath, const std::wstring& t
     psl->SetArguments(args.c_str());
     psl->SetWorkingDirectory(workDir.c_str());
     psl->SetDescription(L"Desk2XR Host");
+    {
+        winrt::com_ptr<IPropertyStore> pps;
+        if (SUCCEEDED(psl->QueryInterface(IID_PPV_ARGS(pps.put()))) && pps) {
+            static const PROPERTYKEY kPkeyAppUserModelId = {
+                {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+                5
+            };
+            PROPVARIANT pv{};
+            pv.vt = VT_LPWSTR;
+            pv.pwszVal = const_cast<LPWSTR>(L"TorchKatsuragi.Desk2XR.Host");
+            if (SUCCEEDED(pps->SetValue(kPkeyAppUserModelId, pv))) {
+                pps->Commit();
+            }
+        }
+    }
     winrt::com_ptr<IPersistFile> ppf;
     if (FAILED(psl->QueryInterface(IID_PPV_ARGS(ppf.put()))) || !ppf) {
         return false;
@@ -166,6 +182,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     set_autostart_enabled(true, dstExe);
     std::wstring lnk = get_start_menu_shortcut_path();
     create_shortcut_w(lnk, dstExe, L"--show-ui", instDir);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
     {
         HKEY hUninst = nullptr;
@@ -219,6 +236,7 @@ inline bool uninstall_host_from_local_appdata() {
     if (!lnk.empty()) {
         DeleteFileW(lnk.c_str());
     }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Desk2XRHost");
     return true;
 }
@@ -263,6 +281,7 @@ public:
     }
 
     int run() {
+        SetCurrentProcessExplicitAppUserModelID(L"TorchKatsuragi.Desk2XR.Host");
         HINSTANCE hInst = GetModuleHandleW(nullptr);
         m_hIconSmall = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
         m_hIconLarge = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));

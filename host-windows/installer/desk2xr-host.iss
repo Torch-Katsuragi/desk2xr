@@ -24,7 +24,8 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
+ChangesAssociations=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
@@ -82,8 +83,8 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignor
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; IconFilename: "{app}\desk2xr-host.exe"
-Name: "{autodesktop}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; IconFilename: "{app}\desk2xr-host.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; IconFilename: "{app}\desk2xr-host.exe"; AppUserModelID: "TorchKatsuragi.Desk2XR.Host"
+Name: "{autodesktop}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; IconFilename: "{app}\desk2xr-host.exe"; AppUserModelID: "TorchKatsuragi.Desk2XR.Host"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Desk2XRHost"; ValueData: """{app}\desk2xr-host.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
