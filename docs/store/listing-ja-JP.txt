@@ -18,7 +18,7 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - Home Space マルチウィンドウ共存: PC の各モニターやウィンドウを個別の XR ウィンドウとして並列配置
 - 仮想モニター & AR 専用モード: Virtual Display Driver (MttVDD) 連携で物理モニターを消灯したまま最大 4 枚の仮想画面を展開、XR 側のサムネイルをドラッグして PC モニターの縦横レイアウト変更も可能
 - 10-bit HEVC (Main10) 60/72fps 低遅延配信: NVIDIA NVENC D3D11 ゼロコピー / Media Foundation 対応
-- マルチタッチ・マウス・PC キーボードの XR 取り込み: 10点マルチタッチ / マウス切替、Bluetooth キーボード対応、さらに PC 側の物理キーボード入力と Windows IME 変換を一時的に他の XR アプリへ転送する「PCキー→XR」機能 & 双方向クリップボード連携
+- マルチタッチ・マウス・PC操作のXR取り込み: 10点マルチタッチ / マウス切替、Bluetooth キーボード対応、さらに PC のマウスと物理キーボード入力（Windows IME 変換含む）をそのまま XR 空間へ転送してシームレスに行き来できる「PC操作→XR」機能 & 双方向クリップボード連携
 - 双方向音声: PC 音声の XR 再生・音量ブースト・PC 自動消音、XR マイクの PC 転送
 - 35 言語 UI 対応: OS 言語の自動判定および手動切替に対応
 

@@ -33,6 +33,8 @@ object PcKeyboardBridge {
     const val CMD_HOST_STOPPED = 5
     const val CMD_CLIENT_STOP = 6
     const val CMD_SET_PC_CLIPBOARD = 7
+    const val CMD_EDITOR_STATE = 8
+    const val CMD_BRIDGE_CAPS = 9
 
     const val MOD_SHIFT = 0x0100
     const val MOD_CTRL = 0x0200
@@ -63,8 +65,15 @@ object PcKeyboardBridge {
         private set
 
     @Volatile
+    var mouseActive: Boolean = false
+        private set
+
+    @Volatile
     var clipboardOnly: Boolean = false
         private set
+
+    @Volatile
+    private var lastEditorActive: Boolean = false
 
     private val stopFlag = AtomicBoolean(true)
     private var activeSock: Socket? = null
@@ -184,9 +193,16 @@ object PcKeyboardBridge {
         sendQueue.offer(buildPacket(CMD_SET_PC_CLIPBOARD, 0, text.toByteArray(Charsets.UTF_8)))
     }
 
+    fun sendEditorState(active: Boolean) {
+        lastEditorActive = active
+        if (!isRunning) return
+        sendQueue.offer(buildPacket(CMD_EDITOR_STATE, if (active) 1 else 0, ByteArray(0)))
+    }
+
     private fun stopSessionLocked(sendStopPacket: Boolean, restoreKeyboard: Boolean) {
         stopFlag.set(true)
         isRunning = false
+        mouseActive = false
         if (sendStopPacket) {
             val s = activeSock
             if (s != null && !s.isClosed) {
@@ -277,6 +293,8 @@ object PcKeyboardBridge {
                     } catch (_: Exception) {}
                 }.apply { isDaemon = true; start() }
 
+                sendQueue.offer(buildPacket(CMD_EDITOR_STATE, if (lastEditorActive) 1 else 0, ByteArray(0)))
+
                 while (!stopFlag.get()) {
                     if (!Desk2XRProtocol.readExact(input, hdrBuf, 12)) break
                     val bb = ByteBuffer.wrap(hdrBuf).order(ByteOrder.LITTLE_ENDIAN)
@@ -297,6 +315,7 @@ object PcKeyboardBridge {
                     if (cmd == CMD_HOST_STOPPED) {
                         stopFlag.set(true)
                         isRunning = false
+                        mouseActive = false
                         mainHandler.post {
                             val ctx = appCtx
                             if (ctx != null) {
@@ -306,6 +325,12 @@ object PcKeyboardBridge {
                         }
                         notifyListeners()
                         return
+                    }
+
+                    if (cmd == CMD_BRIDGE_CAPS) {
+                        mouseActive = (arg1 and 0x02) != 0
+                        notifyListeners()
+                        continue
                     }
 
                     handleIncomingCommand(cmd, arg1, payloadBytes)
@@ -324,8 +349,9 @@ object PcKeyboardBridge {
             }
         }
 
-        if (isRunning) {
+        if (isRunning || mouseActive) {
             isRunning = false
+            mouseActive = false
             notifyListeners()
         }
     }

@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -47,6 +48,7 @@ class PcKeyboardImeService : InputMethodService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        PcKeyboardBridge.sendEditorState(false)
         PcKeyboardBridge.removeListener(bridgeListener)
         if (activeInstance === this) {
             activeInstance = null
@@ -118,9 +120,24 @@ class PcKeyboardImeService : InputMethodService() {
         return bar
     }
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        val editable = attribute != null && (attribute.inputType and InputType.TYPE_MASK_CLASS) != 0
+        PcKeyboardBridge.sendEditorState(editable)
+    }
+
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
+        val editable = editorInfo != null && (editorInfo.inputType and InputType.TYPE_MASK_CLASS) != 0
+        if (editable) {
+            PcKeyboardBridge.sendEditorState(true)
+        }
         updateBarUi()
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        PcKeyboardBridge.sendEditorState(false)
     }
 
     private fun makeBarBtn(bgHex: String, textColor: Int, onClick: () -> Unit): Button {

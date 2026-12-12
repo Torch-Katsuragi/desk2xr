@@ -1,0 +1,643 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace desk2xr {
+
+inline uint8_t vk_to_hid_modifier(uint32_t vk) {
+    switch (vk) {
+        case VK_LCONTROL: return 0x01;
+        case VK_LSHIFT:   return 0x02;
+        case VK_LMENU:    return 0x04;
+        case VK_LWIN:     return 0x08;
+        case VK_RCONTROL: return 0x10;
+        case VK_RSHIFT:   return 0x20;
+        case VK_RMENU:    return 0x40;
+        case VK_RWIN:     return 0x80;
+        default:          return 0x00;
+    }
+}
+
+inline uint8_t vk_to_hid_usage(uint32_t vk) {
+    if (vk >= 'A' && vk <= 'Z') {
+        return static_cast<uint8_t>(0x04 + (vk - 'A'));
+    }
+    if (vk >= '1' && vk <= '9') {
+        return static_cast<uint8_t>(0x1E + (vk - '1'));
+    }
+    if (vk == '0') return 0x27;
+    if (vk >= VK_F1 && vk <= VK_F12) {
+        return static_cast<uint8_t>(0x3A + (vk - VK_F1));
+    }
+    switch (vk) {
+        case VK_RETURN:    return 0x28;
+        case VK_ESCAPE:    return 0x29;
+        case VK_BACK:      return 0x2A;
+        case VK_TAB:       return 0x2B;
+        case VK_SPACE:     return 0x2C;
+        case VK_OEM_MINUS: return 0x2D;
+        case VK_OEM_PLUS:  return 0x2E;
+        case VK_OEM_4:     return 0x2F; // [
+        case VK_OEM_6:     return 0x30; // ]
+        case VK_OEM_5:     return 0x31; // backslash
+        case VK_OEM_1:     return 0x33; // ;
+        case VK_OEM_7:     return 0x34; // '
+        case VK_OEM_3:     return 0x35; // `
+        case VK_OEM_COMMA: return 0x36;
+        case VK_OEM_PERIOD:return 0x37;
+        case VK_OEM_2:     return 0x38; // /
+        case VK_CAPITAL:   return 0x39;
+        case VK_SNAPSHOT:  return 0x46;
+        case VK_SCROLL:    return 0x47;
+        case VK_PAUSE:     return 0x48;
+        case VK_INSERT:    return 0x49;
+        case VK_HOME:      return 0x4A;
+        case VK_PRIOR:     return 0x4B; // PageUp
+        case VK_DELETE:    return 0x4C;
+        case VK_END:       return 0x4D;
+        case VK_NEXT:      return 0x4E; // PageDown
+        case VK_RIGHT:     return 0x4F;
+        case VK_LEFT:      return 0x50;
+        case VK_DOWN:      return 0x51;
+        case VK_UP:        return 0x52;
+        case VK_NUMLOCK:   return 0x53;
+        case VK_APPS:      return 0x65;
+        default:           return 0x00;
+    }
+}
+
+inline bool test_vk_to_hid_mapping() {
+    if (vk_to_hid_usage('A') != 0x04 || vk_to_hid_usage('Z') != 0x1D) return false;
+    if (vk_to_hid_usage('1') != 0x1E || vk_to_hid_usage('0') != 0x27) return false;
+    if (vk_to_hid_usage(VK_RETURN) != 0x28 || vk_to_hid_usage(VK_SPACE) != 0x2C) return false;
+    if (vk_to_hid_usage(VK_LEFT) != 0x50 || vk_to_hid_usage(VK_UP) != 0x52) return false;
+    if (vk_to_hid_usage(VK_F1) != 0x3A || vk_to_hid_usage(VK_F12) != 0x45) return false;
+    if (vk_to_hid_modifier(VK_LCONTROL) != 0x01 || vk_to_hid_modifier(VK_RSHIFT) != 0x20) return false;
+    return true;
+}
+
+class UhidAdbBridge {
+public:
+    UhidAdbBridge() = default;
+    ~UhidAdbBridge() { stop(); }
+
+    UhidAdbBridge(const UhidAdbBridge&) = delete;
+    UhidAdbBridge& operator=(const UhidAdbBridge&) = delete;
+
+    bool start(const std::string& clientIp, const std::string& adbPathHint) {
+        stop();
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_clientIp = clientIp;
+            m_adbPath = adbPathHint.empty() ? find_adb_exe() : adbPathHint;
+            m_pendingDx = 0;
+            m_pendingDy = 0;
+            m_pendingWheel = 0;
+            m_pendingHwheel = 0;
+            m_mouseButtons = 0;
+            m_lastSentMouseButtons = 0;
+            m_kbModifiers = 0;
+            m_kbKeys.fill(0);
+            m_mouseDirty = false;
+            m_kbDirty = false;
+        }
+
+        if (!open_hid_stream()) {
+            return false;
+        }
+
+        m_running.store(true);
+        m_connected.store(true);
+        m_worker = std::thread([this]() { worker_loop(); });
+        return true;
+    }
+
+    void stop() {
+        m_running.store(false);
+        m_cv.notify_all();
+        if (m_worker.joinable()) {
+            m_worker.join();
+        }
+        close_hid_stream_with_release();
+        m_connected.store(false);
+    }
+
+    bool is_connected() const {
+        return m_connected.load();
+    }
+
+    void push_mouse_delta(int dx, int dy, int wheelSteps, int hwheelSteps) {
+        if (!m_running.load()) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_pendingDx = std::clamp(m_pendingDx + dx, -32767, 32767);
+        m_pendingDy = std::clamp(m_pendingDy + dy, -32767, 32767);
+        m_pendingWheel = std::clamp(m_pendingWheel + wheelSteps, -127, 127);
+        m_pendingHwheel = std::clamp(m_pendingHwheel + hwheelSteps, -127, 127);
+        if (dx != 0 || dy != 0 || wheelSteps != 0 || hwheelSteps != 0) {
+            m_mouseDirty = true;
+            m_cv.notify_one();
+        }
+    }
+
+    void set_mouse_buttons(uint8_t buttonsMask) {
+        if (!m_running.load()) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_mouseButtons != buttonsMask) {
+            m_mouseButtons = buttonsMask;
+            m_mouseDirty = true;
+            m_cv.notify_one();
+        }
+    }
+
+    void set_keyboard_key(uint32_t vkCode, bool isDown) {
+        if (!m_running.load()) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        bool changed = false;
+
+        if (vkCode == VK_SHIFT) vkCode = VK_LSHIFT;
+        else if (vkCode == VK_CONTROL) vkCode = VK_LCONTROL;
+        else if (vkCode == VK_MENU) vkCode = VK_LMENU;
+
+        uint8_t mod = vk_to_hid_modifier(vkCode);
+        if (mod != 0) {
+            uint8_t nextMod = isDown ? static_cast<uint8_t>(m_kbModifiers | mod) : static_cast<uint8_t>(m_kbModifiers & ~mod);
+            if (nextMod != m_kbModifiers) {
+                m_kbModifiers = nextMod;
+                changed = true;
+            }
+        } else {
+            uint8_t usage = vk_to_hid_usage(vkCode);
+            if (usage != 0) {
+                if (isDown) {
+                    bool exists = false;
+                    for (uint8_t k : m_kbKeys) {
+                        if (k == usage) { exists = true; break; }
+                    }
+                    if (!exists) {
+                        for (size_t i = 0; i < m_kbKeys.size(); ++i) {
+                            if (m_kbKeys[i] == 0) {
+                                m_kbKeys[i] = usage;
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < m_kbKeys.size(); ++i) {
+                        if (m_kbKeys[i] == usage) {
+                            m_kbKeys[i] = 0;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (changed) {
+            m_kbDirty = true;
+            m_cv.notify_one();
+        }
+    }
+
+    void release_keyboard() {
+        if (!m_running.load()) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        bool anyHeld = (m_kbModifiers != 0);
+        for (uint8_t k : m_kbKeys) {
+            if (k != 0) { anyHeld = true; break; }
+        }
+        if (anyHeld) {
+            m_kbModifiers = 0;
+            m_kbKeys.fill(0);
+            m_kbDirty = true;
+            m_cv.notify_one();
+        }
+    }
+
+    void release_all_inputs() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_pendingDx = 0;
+        m_pendingDy = 0;
+        m_pendingWheel = 0;
+        m_pendingHwheel = 0;
+        m_mouseButtons = 0;
+        m_kbModifiers = 0;
+        m_kbKeys.fill(0);
+        m_mouseDirty = true;
+        m_kbDirty = true;
+        m_cv.notify_one();
+    }
+
+private:
+    static bool is_usb_serial(const std::string& serial) {
+        if (serial.empty()) return false;
+        if (serial.find(':') != std::string::npos) return false;
+        if (serial.rfind("emulator-", 0) == 0) return false;
+        if (serial.find("no serial") != std::string::npos) return false;
+        return true;
+    }
+
+    static std::string find_adb_exe() {
+        char buf[MAX_PATH]{};
+        if (SearchPathA(nullptr, "adb.exe", nullptr, MAX_PATH, buf, nullptr) > 0) {
+            return std::string(buf);
+        }
+        const char* cands[] = {
+            "C:\\Android\\Sdk\\platform-tools\\adb.exe",
+            "C:\\Program Files (x86)\\Android\\android-sdk\\platform-tools\\adb.exe",
+        };
+        for (const char* p : cands) {
+            if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) return std::string(p);
+        }
+        char localApp[MAX_PATH]{};
+        if (GetEnvironmentVariableA("LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+            std::string p = std::string(localApp) + "\\Android\\Sdk\\platform-tools\\adb.exe";
+            if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+        }
+        return {};
+    }
+
+    static int run_adb_cli(const std::string& adbPath, const std::string& args, std::string& outText, DWORD timeoutMs) {
+        outText.clear();
+        if (adbPath.empty()) return -1;
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE hRead = nullptr, hWrite = nullptr;
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = hWrite;
+        si.hStdError = hWrite;
+
+        std::string cmd = "\"" + adbPath + "\" " + args;
+        std::vector<char> buf(cmd.begin(), cmd.end());
+        buf.push_back('\0');
+
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessA(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(hWrite);
+        if (!ok) {
+            CloseHandle(hRead);
+            return -1;
+        }
+        DWORD w = WaitForSingleObject(pi.hProcess, timeoutMs);
+        if (w == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 300);
+            CloseHandle(hRead);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return -1;
+        }
+        DWORD avail = 0;
+        while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            char tmp[1024];
+            DWORD got = 0;
+            if (!ReadFile(hRead, tmp, sizeof(tmp), &got, nullptr) || got == 0) break;
+            outText.append(tmp, got);
+        }
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(hRead);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return static_cast<int>(exitCode);
+    }
+
+    static SOCKET connect_5037(int timeoutMs, bool& outConnRefused) {
+        outConnRefused = false;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return INVALID_SOCKET;
+
+        int noDelay = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(5037);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+            outConnRefused = (WSAGetLastError() == WSAECONNREFUSED);
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        DWORD tv = static_cast<DWORD>(timeoutMs);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        return s;
+    }
+
+    static bool send_all_raw(SOCKET s, const char* data, size_t len) {
+        size_t off = 0;
+        while (off < len) {
+            int n = send(s, data + off, static_cast<int>(len - off), 0);
+            if (n <= 0) return false;
+            off += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    static bool recv_exact_raw(SOCKET s, char* buf, size_t len) {
+        size_t off = 0;
+        while (off < len) {
+            int n = recv(s, buf + off, static_cast<int>(len - off), 0);
+            if (n <= 0) return false;
+            off += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    static bool send_adb_cmd(SOCKET s, const std::string& cmd) {
+        char hdr[8];
+        std::snprintf(hdr, sizeof(hdr), "%04X", static_cast<unsigned>(cmd.size()));
+        std::string pkt = std::string(hdr, 4) + cmd;
+        return send_all_raw(s, pkt.data(), pkt.size());
+    }
+
+    static bool read_adb_status(SOCKET s, std::string& payloadOut, bool expectPayload) {
+        payloadOut.clear();
+        char status[5]{};
+        if (!recv_exact_raw(s, status, 4)) return false;
+        if (std::memcmp(status, "OKAY", 4) != 0) return false;
+        if (!expectPayload) return true;
+        char lenHex[5]{};
+        if (!recv_exact_raw(s, lenHex, 4)) return false;
+        unsigned int plen = 0;
+        if (std::sscanf(lenHex, "%4x", &plen) != 1) return false;
+        if (plen > 0) {
+            if (plen > 262144) plen = 262144;
+            payloadOut.resize(plen);
+            if (!recv_exact_raw(s, payloadOut.data(), plen)) return false;
+        }
+        return true;
+    }
+
+    static std::string query_devices_list(const std::string& adbPath) {
+        bool connRefused = false;
+        SOCKET s = connect_5037(2000, connRefused);
+        if (s == INVALID_SOCKET && connRefused && !adbPath.empty()) {
+            std::string tmp;
+            run_adb_cli(adbPath, "start-server", tmp, 4000);
+            s = connect_5037(2000, connRefused);
+        }
+        if (s == INVALID_SOCKET) return {};
+        std::string out;
+        if (!send_adb_cmd(s, "host:devices") || !read_adb_status(s, out, true)) {
+            out.clear();
+        }
+        closesocket(s);
+        return out;
+    }
+
+    static std::string pick_best_serial(const std::string& devOut, const std::string& clientIp) {
+        std::string usbSerial;
+        std::string ipMatchSerial;
+        std::string tlsSerial;
+        std::string anyWireless;
+
+        std::istringstream iss(devOut);
+        std::string line;
+        while (std::getline(iss, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            auto tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string serial = line.substr(0, tab);
+            std::string state = line.substr(tab + 1);
+            if (state != "device") continue;
+            if (is_usb_serial(serial)) {
+                if (usbSerial.empty()) usbSerial = serial;
+            } else {
+                if (!clientIp.empty() && clientIp != "127.0.0.1" && serial.rfind(clientIp + ":", 0) == 0) {
+                    if (ipMatchSerial.empty()) ipMatchSerial = serial;
+                } else if (serial.find("_adb-tls-connect._tcp") != std::string::npos) {
+                    if (tlsSerial.empty()) tlsSerial = serial;
+                } else if (anyWireless.empty()) {
+                    anyWireless = serial;
+                }
+            }
+        }
+        if (!usbSerial.empty()) return usbSerial;
+        if (!ipMatchSerial.empty()) return ipMatchSerial;
+        if (!tlsSerial.empty()) return tlsSerial;
+        return anyWireless;
+    }
+
+    std::string resolve_adb_serial() {
+        std::string devs = query_devices_list(m_adbPath);
+        std::string serial = pick_best_serial(devs, m_clientIp);
+        if (!serial.empty()) return serial;
+
+        if (!m_adbPath.empty()) {
+            std::string mdnsOut;
+            if (run_adb_cli(m_adbPath, "mdns services", mdnsOut, 1500) == 0) {
+                std::istringstream iss(mdnsOut);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    if (line.find("_adb-tls-connect._tcp") == std::string::npos) continue;
+                    std::istringstream ls(line);
+                    std::string svc, typ, addr;
+                    ls >> svc >> typ >> addr;
+                    if (!addr.empty() && addr.find(':') != std::string::npos) {
+                        std::string connOut;
+                        run_adb_cli(m_adbPath, "connect " + addr, connOut, 2000);
+                    }
+                }
+                devs = query_devices_list(m_adbPath);
+                serial = pick_best_serial(devs, m_clientIp);
+            }
+        }
+        return serial;
+    }
+
+    bool open_hid_stream() {
+        std::string serial = resolve_adb_serial();
+        if (serial.empty()) return false;
+
+        bool connRefused = false;
+        SOCKET s = connect_5037(2500, connRefused);
+        if (s == INVALID_SOCKET) return false;
+
+        std::string dummy;
+        if (!send_adb_cmd(s, "host:transport:" + serial) || !read_adb_status(s, dummy, false) ||
+            !send_adb_cmd(s, "shell:hid -") || !read_adb_status(s, dummy, false)) {
+            closesocket(s);
+            return false;
+        }
+
+        const char* regJson =
+            "{\"id\":1,\"command\":\"register\",\"name\":\"Desk2XR Spatial Mouse\",\"vid\":6353,\"pid\":20479,\"bus\":\"usb\","
+            "\"descriptor\":[5,1,9,2,161,1,9,1,161,0,5,9,25,1,41,5,21,0,37,1,149,5,117,1,129,2,149,1,117,3,129,1,"
+            "5,1,9,48,9,49,22,1,128,38,255,127,117,16,149,2,129,6,9,56,21,129,37,127,117,8,149,1,129,6,"
+            "5,12,10,56,2,21,129,37,127,117,8,149,1,129,6,192,192]}\n"
+            "{\"id\":2,\"command\":\"register\",\"name\":\"Desk2XR Spatial Keyboard\",\"vid\":6353,\"pid\":20480,\"bus\":\"usb\","
+            "\"descriptor\":[5,1,9,6,161,1,5,7,25,224,41,231,21,0,37,1,117,1,149,8,129,2,149,1,117,8,129,1,"
+            "149,6,117,8,21,0,37,101,5,7,25,0,41,101,129,0,192]}\n";
+
+        if (!send_all_raw(s, regJson, std::strlen(regJson))) {
+            closesocket(s);
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(m_sockMtx);
+        if (m_hidSock != INVALID_SOCKET) {
+            closesocket(m_hidSock);
+        }
+        m_hidSock = s;
+        std::printf("[uhid] Spatial Mouse + Keyboard registered via ADB (%s)\n", serial.c_str());
+        std::fflush(stdout);
+        return true;
+    }
+
+    void close_hid_stream_with_release() {
+        std::lock_guard<std::mutex> lk(m_sockMtx);
+        if (m_hidSock != INVALID_SOCKET) {
+            const char* rel =
+                "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,0,0,0,0]}\n"
+                "{\"id\":2,\"command\":\"report\",\"report\":[0,0,0,0,0,0,0,0]}\n";
+            send_all_raw(m_hidSock, rel, std::strlen(rel));
+            shutdown(m_hidSock, SD_BOTH);
+            closesocket(m_hidSock);
+            m_hidSock = INVALID_SOCKET;
+        }
+    }
+
+    bool send_hid_lines(const std::string& lines) {
+        if (lines.empty()) return true;
+        std::lock_guard<std::mutex> lk(m_sockMtx);
+        if (m_hidSock == INVALID_SOCKET) return false;
+        if (send_all_raw(m_hidSock, lines.data(), lines.size())) return true;
+        closesocket(m_hidSock);
+        m_hidSock = INVALID_SOCKET;
+        return false;
+    }
+
+    void worker_loop() {
+        while (m_running.load()) {
+            int dx = 0, dy = 0, w = 0, hw = 0;
+            uint8_t btns = 0;
+            bool sendMouse = false;
+            uint8_t mods = 0;
+            std::array<uint8_t, 6> keys{};
+            bool sendKb = false;
+
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cv.wait_for(lk, std::chrono::milliseconds(5), [this]() {
+                    return !m_running.load() || m_kbDirty ||
+                           (m_mouseDirty && m_mouseButtons != m_lastSentMouseButtons);
+                });
+                if (!m_running.load()) break;
+
+                if (m_mouseDirty) {
+                    dx = m_pendingDx;
+                    dy = m_pendingDy;
+                    w = m_pendingWheel;
+                    hw = m_pendingHwheel;
+                    btns = m_mouseButtons;
+                    m_pendingDx = 0;
+                    m_pendingDy = 0;
+                    m_pendingWheel = 0;
+                    m_pendingHwheel = 0;
+                    m_lastSentMouseButtons = btns;
+                    m_mouseDirty = false;
+                    sendMouse = true;
+                }
+                if (m_kbDirty) {
+                    mods = m_kbModifiers;
+                    keys = m_kbKeys;
+                    m_kbDirty = false;
+                    sendKb = true;
+                }
+            }
+
+            if (!sendMouse && !sendKb) continue;
+
+            std::string batch;
+            if (sendMouse) {
+                int16_t sdx = static_cast<int16_t>(std::clamp(dx, -32767, 32767));
+                int16_t sdy = static_cast<int16_t>(std::clamp(dy, -32767, 32767));
+                uint8_t dxLo = static_cast<uint8_t>(static_cast<uint16_t>(sdx) & 0xFFu);
+                uint8_t dxHi = static_cast<uint8_t>((static_cast<uint16_t>(sdx) >> 8) & 0xFFu);
+                uint8_t dyLo = static_cast<uint8_t>(static_cast<uint16_t>(sdy) & 0xFFu);
+                uint8_t dyHi = static_cast<uint8_t>((static_cast<uint16_t>(sdy) >> 8) & 0xFFu);
+                uint8_t wb = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(w, -127, 127)));
+                uint8_t hwb = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(hw, -127, 127)));
+                char line[128];
+                std::snprintf(line, sizeof(line),
+                              "{\"id\":1,\"command\":\"report\",\"report\":[%u,%u,%u,%u,%u,%u,%u]}\n",
+                              btns, dxLo, dxHi, dyLo, dyHi, wb, hwb);
+                batch += line;
+            }
+            if (sendKb) {
+                char line[128];
+                std::snprintf(line, sizeof(line),
+                              "{\"id\":2,\"command\":\"report\",\"report\":[%u,0,%u,%u,%u,%u,%u,%u]}\n",
+                              mods, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5]);
+                batch += line;
+            }
+
+            if (!send_hid_lines(batch)) {
+                m_connected.store(false);
+                if (m_running.load() && open_hid_stream()) {
+                    m_connected.store(true);
+                    send_hid_lines(batch);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    std::string m_clientIp;
+    std::string m_adbPath;
+    std::atomic<bool> m_running{ false };
+    std::atomic<bool> m_connected{ false };
+    std::thread m_worker;
+    std::mutex m_sockMtx;
+    SOCKET m_hidSock = INVALID_SOCKET;
+
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    int m_pendingDx = 0;
+    int m_pendingDy = 0;
+    int m_pendingWheel = 0;
+    int m_pendingHwheel = 0;
+    uint8_t m_mouseButtons = 0;
+    uint8_t m_lastSentMouseButtons = 0;
+    bool m_mouseDirty = false;
+    uint8_t m_kbModifiers = 0;
+    std::array<uint8_t, 6> m_kbKeys{};
+    bool m_kbDirty = false;
+};
+
+} // namespace desk2xr

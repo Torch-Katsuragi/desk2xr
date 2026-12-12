@@ -29,7 +29,7 @@ jobs:
             if ($cmd) { $iscc = $cmd.Source }
           }
           if ($iscc) {
-            & $iscc "/DMyAppVersion=0.2.3" "host-windows\installer\desk2xr-host.iss"
+            & $iscc "/DMyAppVersion=0.2.4" "host-windows\installer\desk2xr-host.iss"
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           } else {
             Write-Host "ISCC not found on runner; skipping installer build"

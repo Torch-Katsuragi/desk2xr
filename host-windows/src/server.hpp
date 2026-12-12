@@ -1398,9 +1398,27 @@ private:
         std::fflush(stdout);
     }
 
+    bool is_any_video_stream_focused() {
+        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+        for (const auto& st : m_activeStreams) {
+            if (st.isVideo && st.alive && st.alive->load() && st.isFocused && st.isFocused->load()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void handle_kb_bridge_session(SOCKET s, const std::string& clientIp) {
         std::string resolvedLang = resolve_host_lang(ui_lang());
-        PcKeyboardBridgeSession::run(s, clientIp, resolvedLang, m_stop);
+        std::string adbPath = m_usbBridge.status().adb_path;
+        PcKeyboardBridgeSession::run(
+            s,
+            clientIp,
+            resolvedLang,
+            m_stop,
+            [this]() { return is_any_video_stream_focused(); },
+            adbPath
+        );
     }
 
     HostConfig m_cfg;

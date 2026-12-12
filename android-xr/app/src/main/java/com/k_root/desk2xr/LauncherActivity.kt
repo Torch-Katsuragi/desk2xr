@@ -1086,7 +1086,7 @@ class LauncherActivity : AppCompatActivity() {
         if (!::pcKbBtn.isInitialized) return
         val s = AppI18n.s(this)
         if (PcKeyboardBridge.isRunning) {
-            pcKbBtn.text = s.pcKbOnBtn
+            pcKbBtn.text = if (PcKeyboardBridge.mouseActive) s.pcKbMouseOnBtn else s.pcKbOnBtn
             pcKbBtn.setBackgroundColor(Color.parseColor("#10B981"))
             pcKbBtn.setTextColor(Color.parseColor("#0B1120"))
         } else {
