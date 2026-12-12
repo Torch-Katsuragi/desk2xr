@@ -47,7 +47,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
+open class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: SurfaceView
@@ -120,6 +120,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var initSrcW = 1920
     private var initSrcH = 1080
     private var wasRestoredFromKill = false
+    protected var isEmbeddedPanel = false
 
     private val hideHudRunnable = Runnable {
         hudBar.visibility = View.GONE
@@ -142,10 +143,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
+        isEmbeddedPanel = (this is SpatialStreamActivity) || intent.getBooleanExtra("embedded_panel", false)
         preferTouchMode = getSharedPreferences("kokage_prefs", MODE_PRIVATE).getBoolean("prefer_touch_mode", true)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
-            finishAndRemoveTask()
+            closeStreamWindow()
             return
         }
         title = srcLabel
@@ -153,8 +155,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.register(streamUriStr, this)
         buildUi()
         scheduleHudHide()
-        requestXrSpatialPixelSize(initSrcW, initSrcH)
-        mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
+        if (!isEmbeddedPanel) {
+            requestXrSpatialPixelSize(initSrcW, initSrcH)
+            mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
+        }
+    }
+
+    protected fun closeStreamWindow() {
+        if (isEmbeddedPanel) {
+            XrSpatialSceneController.closePanel(streamUriStr)
+            finish()
+        } else {
+            finishAndRemoveTask()
+        }
     }
 
     fun onTransportUpdated(newIp: String, newToken: String, isUsbWired: Boolean = newIp == "127.0.0.1") {
@@ -452,10 +465,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             scheduleHudHide()
         }
         val nativeSizeBtn = makeHudBtn("等倍1:1", "#334155") {
-            if (codecWidth > 0 && codecHeight > 0) {
-                requestXrSpatialPixelSize(codecWidth, codecHeight)
+            val targetW = if (codecWidth > 0) codecWidth else initSrcW
+            val targetH = if (codecHeight > 0) codecHeight else initSrcH
+            if (isEmbeddedPanel) {
+                XrSpatialSceneController.resizePanelToPixels(streamUriStr, targetW, targetH)
             } else {
-                requestXrSpatialPixelSize(initSrcW, initSrcH)
+                requestXrSpatialPixelSize(targetW, targetH)
             }
             scheduleHudHide()
         }
@@ -464,7 +479,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             scheduleHudHide()
         }
         val closeBtn = makeHudBtn("閉じる", "#991B1B") {
-            finishAndRemoveTask()
+            closeStreamWindow()
         }
 
         hudBar.addView(titleText)
@@ -946,7 +961,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 if (stopFlag.get() || !surfaceReady) break
                 if (shouldCloseWindow) {
-                    mainHandler.post { finishAndRemoveTask() }
+                    mainHandler.post { closeStreamWindow() }
                     break
                 }
 
@@ -1006,14 +1021,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
 
                 if (sourceMissing) {
-                    mainHandler.post { finishAndRemoveTask() }
+                    mainHandler.post { closeStreamWindow() }
                     break
                 }
 
                 if (!hostReachable && !wasHandover) {
                     consecutiveFailures++
                     if (wasRestoredFromKill && consecutiveFailures >= 2) {
-                        mainHandler.post { finishAndRemoveTask() }
+                        mainHandler.post { closeStreamWindow() }
                         break
                     }
                     if (consecutiveFailures >= 3) {
@@ -1187,7 +1202,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (w != lastAppliedXrW || h != lastAppliedXrH) {
                 lastAppliedXrW = w
                 lastAppliedXrH = h
-                requestXrSpatialPixelSize(w, h)
+                if (!isEmbeddedPanel) {
+                    requestXrSpatialPixelSize(w, h)
+                }
             }
         }
     }
