@@ -2,9 +2,11 @@ package com.k_root.kokage_desk
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -15,11 +17,14 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.util.Range
 import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
@@ -50,7 +55,11 @@ class QrScannerDialog(
     private val decoding = AtomicBoolean(false)
     private val matched = AtomicBoolean(false)
     private var yBuf = ByteArray(0)
+    private var roiBuf = ByteArray(0)
+    private var stretchedBuf = ByteArray(0)
+    private val hist = IntArray(256)
     private var previewSize = Size(1280, 720)
+    private var chosenFpsRange: Range<Int>? = null
     private lateinit var hintText: TextView
 
     private val qrReader = QRCodeReader()
@@ -71,19 +80,48 @@ class QrScannerDialog(
         }
 
         hintText = TextView(context).apply {
-            text = "PC画面の「Kokage Desk Host」に表示されている QR コードを中央に向けてください"
+            text = "PC画面の QR コードを中央の青い枠内に合わせてください"
             textSize = 13f
             setTextColor(Color.parseColor("#E2E8F0"))
             setPadding(0, 0, 0, dp(10))
         }
         root.addView(hintText)
 
-        val textureView = TextureView(context).apply {
+        val previewFrame = FrameLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(460), dp(300)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
         }
-        root.addView(textureView)
+
+        val textureView = TextureView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val reticleView = object : View(context) {
+            private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#38BDF8")
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val rw = width * 0.50f
+                val rh = height * 0.50f
+                val l = (width - rw) * 0.5f
+                val t = (height - rh) * 0.5f
+                canvas.drawRect(l, t, l + rw, t + rh, borderPaint)
+            }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        previewFrame.addView(textureView)
+        previewFrame.addView(reticleView)
+        root.addView(previewFrame)
 
         val dlg = AlertDialog.Builder(context)
             .setTitle("QRコードでPCとペアリング")
@@ -157,10 +195,14 @@ class QrScannerDialog(
             return
         }
 
-        val map = cm.getCameraCharacteristics(camId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: arrayOf(Size(1280, 720))
+        val chars = cm.getCameraCharacteristics(camId)
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        chosenFpsRange = fpsRanges?.maxWithOrNull(compareBy<Range<Int>> { it.lower }.thenBy { it.upper })
+
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: arrayOf(Size(1920, 1080))
         val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: arrayOf(Size(1280, 720))
-        val analysisSize = chooseSize(yuvSizes, 1280, 720)
+        val analysisSize = chooseSize(yuvSizes, 1920, 1080)
         previewSize = chooseSize(previewSizes, 1280, 720)
 
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
@@ -224,6 +266,7 @@ class QrScannerDialog(
                                         addTarget(reader.surface)
                                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                        chosenFpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                                     }.build()
                                     session.setRepeatingRequest(req, null, bgHandler)
                                 } catch (e: Exception) {
@@ -254,14 +297,13 @@ class QrScannerDialog(
         }
     }
 
-    private fun tryDecodeFrame(data: ByteArray, rowStride: Int, width: Int, height: Int) {
-        val src = PlanarYUVLuminanceSource(data, rowStride, height, 0, 0, width, height, false)
-        val candidates = arrayOf(
-            BinaryBitmap(HybridBinarizer(src)),
-            BinaryBitmap(GlobalHistogramBinarizer(src)),
-            BinaryBitmap(HybridBinarizer(src.invert()))
-        )
-        for (bmp in candidates) {
+    private fun tryDecodeSource(src: PlanarYUVLuminanceSource, tryGlobal: Boolean): Boolean {
+        val bitmaps = if (tryGlobal) {
+            arrayOf(BinaryBitmap(HybridBinarizer(src)), BinaryBitmap(GlobalHistogramBinarizer(src)))
+        } else {
+            arrayOf(BinaryBitmap(HybridBinarizer(src)))
+        }
+        for (bmp in bitmaps) {
             try {
                 qrReader.reset()
                 val res = qrReader.decode(bmp, decodeHints)
@@ -273,15 +315,72 @@ class QrScannerDialog(
                             onQrDecoded(parsed)
                         }
                     }
-                    return
+                    return true
                 } else {
                     mainHandler.post {
-                        hintText.text = "Kokage Desk 以外のQRコードを検出しました。PCアプリのQRに向けてください"
+                        hintText.text = "Kokage Desk 以外のQRを検出しました。PC画面のQRに向けてください"
                     }
                 }
             } catch (_: Exception) {
             }
         }
+        return false
+    }
+
+    private fun tryDecodeFrame(data: ByteArray, rowStride: Int, width: Int, height: Int) {
+        val cw = (width / 2).coerceAtLeast(160)
+        val ch = (height / 2).coerceAtLeast(160)
+        val cx = (width - cw) / 2
+        val cy = (height - ch) / 2
+        val roiCount = cw * ch
+        if (roiBuf.size < roiCount) roiBuf = ByteArray(roiCount)
+        if (stretchedBuf.size < roiCount) stretchedBuf = ByteArray(roiCount)
+
+        hist.fill(0)
+        for (y in 0 until ch) {
+            val srcOff = (cy + y) * rowStride + cx
+            val dstOff = y * cw
+            for (x in 0 until cw) {
+                val v = data[srcOff + x].toInt() and 0xFF
+                roiBuf[dstOff + x] = v.toByte()
+                hist[v]++
+            }
+        }
+
+        val lowTarget = (roiCount * 0.05f).toInt()
+        val highTarget = (roiCount * 0.95f).toInt()
+        var acc = 0
+        var p05 = 0
+        var p95 = 255
+        var gotLow = false
+        for (i in 0..255) {
+            acc += hist[i]
+            if (!gotLow && acc >= lowTarget) {
+                p05 = i
+                gotLow = true
+            }
+            if (acc >= highTarget) {
+                p95 = i
+                break
+            }
+        }
+
+        val span = p95 - p05
+        if (span >= 12 && (p05 > 12 || p95 < 245)) {
+            for (k in 0 until roiCount) {
+                val v = roiBuf[k].toInt() and 0xFF
+                val scaled = ((v - p05) * 255) / span
+                stretchedBuf[k] = scaled.coerceIn(0, 255).toByte()
+            }
+            val stretchedSrc = PlanarYUVLuminanceSource(stretchedBuf, cw, ch, 0, 0, cw, ch, false)
+            if (tryDecodeSource(stretchedSrc, tryGlobal = true)) return
+        }
+
+        val roiSrc = PlanarYUVLuminanceSource(data, rowStride, height, cx, cy, cw, ch, false)
+        if (tryDecodeSource(roiSrc, tryGlobal = false)) return
+
+        val fullSrc = PlanarYUVLuminanceSource(data, rowStride, height, 0, 0, width, height, false)
+        tryDecodeSource(fullSrc, tryGlobal = false)
     }
 
     private fun closeCamera() {

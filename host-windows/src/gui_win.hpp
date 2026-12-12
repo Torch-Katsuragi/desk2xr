@@ -32,6 +32,7 @@ constexpr UINT ID_TRAY_RESTORE_MON = 1004;
 constexpr UINT ID_TRAY_EXIT        = 1005;
 
 constexpr UINT ID_BTN_REGEN_QR     = 2001;
+constexpr UINT ID_BTN_QR_BRIGHT    = 2006;
 constexpr UINT ID_BTN_INSTALL      = 2002;
 constexpr UINT ID_BTN_VDD          = 2003;
 constexpr UINT ID_BTN_HIDE         = 2004;
@@ -344,11 +345,12 @@ private:
             return b;
         };
 
-        m_btnRegen   = mkBtn(L"QR再発行", ID_BTN_REGEN_QR);
-        m_btnInstall = mkBtn(is_running_from_install_dir() ? L"自動起動: 切替" : L"PCへインストール", ID_BTN_INSTALL);
-        m_btnVdd     = mkBtn(m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入", ID_BTN_VDD);
-        m_btnHide    = mkBtn(L"トレイに隠す", ID_BTN_HIDE);
-        m_btnExit    = mkBtn(L"終了", ID_BTN_EXIT);
+        m_btnRegen    = mkBtn(L"QR再発行", ID_BTN_REGEN_QR);
+        m_btnQrBright = mkBtn(L"QR輝度: 暗め", ID_BTN_QR_BRIGHT);
+        m_btnInstall  = mkBtn(is_running_from_install_dir() ? L"自動起動" : L"インストール", ID_BTN_INSTALL);
+        m_btnVdd      = mkBtn(m_srv.is_vdd_installed() ? L"VDD: 導入済" : L"VDDを導入", ID_BTN_VDD);
+        m_btnHide     = mkBtn(L"トレイに隠す", ID_BTN_HIDE);
+        m_btnExit     = mkBtn(L"終了", ID_BTN_EXIT);
         layout_controls();
     }
 
@@ -369,10 +371,11 @@ private:
         MoveWindow(m_btnHide, pad, row2Y, w2, btnH, TRUE);
         MoveWindow(m_btnExit, pad + w2 + gap, row2Y, cw - pad * 2 - w2 - gap, btnH, TRUE);
 
-        int w3 = (cw - pad * 2 - gap * 2) / 3;
-        MoveWindow(m_btnRegen, pad, row1Y, w3, btnH, TRUE);
-        MoveWindow(m_btnInstall, pad + w3 + gap, row1Y, w3, btnH, TRUE);
-        MoveWindow(m_btnVdd, pad + (w3 + gap) * 2, row1Y, cw - pad * 2 - (w3 + gap) * 2, btnH, TRUE);
+        int w4 = (cw - pad * 2 - gap * 3) / 4;
+        MoveWindow(m_btnRegen, pad, row1Y, w4, btnH, TRUE);
+        MoveWindow(m_btnQrBright, pad + w4 + gap, row1Y, w4, btnH, TRUE);
+        MoveWindow(m_btnInstall, pad + (w4 + gap) * 2, row1Y, w4, btnH, TRUE);
+        MoveWindow(m_btnVdd, pad + (w4 + gap) * 3, row1Y, cw - pad * 2 - (w4 + gap) * 3, btnH, TRUE);
     }
 
     void on_paint() {
@@ -424,11 +427,16 @@ private:
         g.FillRectangle(&badgeBg, pad, badgeY, cw - pad * 2, badgeH);
         g.DrawString(statusStr.c_str(), -1, &badgeFont, Gdiplus::PointF(static_cast<float>(pad + scale_px(10)), static_cast<float>(badgeY + scale_px(5))), &whiteBrush);
 
-        // QR Code Card
+        // QR Code Card (anti-bloom dimmed background so XR RGB camera AE does not white-out)
         int qrCardSize = scale_px(276);
         int qrCardX = (cw - qrCardSize) / 2;
         int qrCardY = scale_px(84);
-        Gdiplus::SolidBrush cardBrush(Gdiplus::Color(255, 255, 255, 255));
+        Gdiplus::Color cardCol = (m_qrBrightness == 1)
+            ? Gdiplus::Color(255, 92, 100, 112)
+            : (m_qrBrightness == 2 ? Gdiplus::Color(255, 230, 235, 242) : Gdiplus::Color(255, 132, 142, 156));
+        Gdiplus::SolidBrush frameBrush(Gdiplus::Color(255, 51, 65, 85));
+        g.FillRectangle(&frameBrush, qrCardX - scale_px(4), qrCardY - scale_px(4), qrCardSize + scale_px(8), qrCardSize + scale_px(8));
+        Gdiplus::SolidBrush cardBrush(cardCol);
         g.FillRectangle(&cardBrush, qrCardX, qrCardY, qrCardSize, qrCardSize);
 
         if (m_qr.size > 0) {
@@ -438,7 +446,7 @@ private:
             int drawSz = modPx * m_qr.size;
             int ox = qrCardX + (qrCardSize - drawSz) / 2;
             int oy = qrCardY + (qrCardSize - drawSz) / 2;
-            Gdiplus::SolidBrush blackBrush(Gdiplus::Color(255, 15, 23, 42));
+            Gdiplus::SolidBrush blackBrush(Gdiplus::Color(255, 10, 14, 22));
             for (int y = 0; y < m_qr.size; ++y) {
                 for (int x = 0; x < m_qr.size; ++x) {
                     if (m_qr.get(x, y)) {
@@ -482,6 +490,14 @@ private:
                 m_justPairedNotice = false;
                 m_toastMsg = L"新しいペアリング用QRコードを発行しました。";
                 rebuild_qr();
+                break;
+            case ID_BTN_QR_BRIGHT:
+                m_qrBrightness = (m_qrBrightness + 1) % 3;
+                if (m_btnQrBright) {
+                    const wchar_t* lbl = (m_qrBrightness == 1) ? L"QR輝度: 極暗" : (m_qrBrightness == 2 ? L"QR輝度: 標準" : L"QR輝度: 暗め");
+                    SetWindowTextW(m_btnQrBright, lbl);
+                }
+                InvalidateRect(m_hwnd, nullptr, FALSE);
                 break;
             case ID_TRAY_AUTOSTART:
                 set_autostart_enabled(!is_autostart_enabled());
@@ -608,6 +624,7 @@ private:
     bool m_startMinimized = false;
     HWND m_hwnd = nullptr;
     HWND m_btnRegen = nullptr;
+    HWND m_btnQrBright = nullptr;
     HWND m_btnInstall = nullptr;
     HWND m_btnVdd = nullptr;
     HWND m_btnHide = nullptr;
@@ -621,6 +638,7 @@ private:
     std::thread m_serverThread;
     std::string m_qrUri;
     QrMatrix m_qr;
+    int m_qrBrightness = 0; // 0: dimmed anti-bloom, 1: extra-dim, 2: bright
     bool m_justPairedNotice = false;
     std::wstring m_toastMsg;
 };

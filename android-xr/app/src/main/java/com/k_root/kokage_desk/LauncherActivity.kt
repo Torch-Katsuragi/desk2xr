@@ -894,6 +894,13 @@ class LauncherActivity : AppCompatActivity() {
                     name = pr.name,
                     addresses = mergedAddrs,
                 )
+                if (pr.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
+                    selectedCodec = pr.recommendedCodec!!
+                    prefs.edit().putString("selected_codec", selectedCodec).apply()
+                    if (::codecBtn.isInitialized) {
+                        codecBtn.text = formatCodecLabel(selectedCodec)
+                    }
+                }
                 HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
                 if (pr.vddAvailable == false) {
                     Toast.makeText(

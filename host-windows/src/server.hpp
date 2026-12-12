@@ -240,7 +240,7 @@ class KokageHostServer {
 public:
     KokageHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
         : m_cfg(std::move(cfg)),
-          m_oneTimeKey(random_hex(8)),
+          m_oneTimeKey(random_hex(6)),
           m_tcpPort(tcpPort),
           m_udpPort(udpPort),
           m_displayMgr(std::move(exeDir), [this]() -> size_t {
@@ -292,36 +292,29 @@ public:
 
     std::string regenerate_one_time_key() {
         std::lock_guard<std::mutex> lock(m_cfgMutex);
-        m_oneTimeKey = random_hex(8);
+        m_oneTimeKey = random_hex(6);
         return m_oneTimeKey;
     }
 
     std::string build_pairing_qr_uri() {
-        std::string hid, name, otk;
+        std::string otk;
         {
             std::lock_guard<std::mutex> lock(m_cfgMutex);
-            hid = m_cfg.host_id;
-            name = m_cfg.server_name;
             otk = m_oneTimeKey;
         }
         auto addrs = get_local_ipv4_addresses();
         std::string ipCsv;
-        size_t maxIps = std::min<size_t>(4, addrs.size());
+        size_t maxIps = std::min<size_t>(2, addrs.size());
         for (size_t i = 0; i < maxIps; ++i) {
             if (i > 0) ipCsv.push_back(',');
             ipCsv += addrs[i];
         }
-        std::string codec = detect_recommended_codec();
-        bool vdd = m_displayMgr.is_vdd_available();
         std::ostringstream oss;
-        oss << "kokagedesk://pair?v=1"
-            << "&id=" << url_encode_utf8(hid)
-            << "&n=" << url_encode_utf8(name)
-            << "&p=" << m_tcpPort
-            << "&ip=" << url_encode_utf8(ipCsv)
-            << "&otk=" << url_encode_utf8(otk)
-            << "&c=" << codec
-            << "&vdd=" << (vdd ? "1" : "0");
+        oss << "kokagedesk://pair?ip=" << url_encode_utf8(ipCsv)
+            << "&k=" << url_encode_utf8(otk);
+        if (m_tcpPort != 49152) {
+            oss << "&p=" << m_tcpPort;
+        }
         return oss.str();
     }
 
@@ -580,7 +573,7 @@ private:
                     return;
                 }
                 if (otkValid) {
-                    m_oneTimeKey = random_hex(8);
+                    m_oneTimeKey = random_hex(6);
                 }
                 std::string token = random_hex(24);
                 m_cfg.paired_tokens.push_back(token);

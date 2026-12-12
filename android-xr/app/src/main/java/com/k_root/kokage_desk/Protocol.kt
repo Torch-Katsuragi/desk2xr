@@ -214,7 +214,7 @@ object KokageProtocol {
             val port = uri.getQueryParameter("p")?.toIntOrNull() ?: DEFAULT_TCP_PORT
             val ipCsv = uri.getQueryParameter("ip") ?: ""
             val ips = ipCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-            val otk = uri.getQueryParameter("otk")?.trim() ?: ""
+            val otk = (uri.getQueryParameter("k") ?: uri.getQueryParameter("otk"))?.trim() ?: ""
             val pin = uri.getQueryParameter("pin")?.trim() ?: ""
             if (otk.isEmpty() && pin.isEmpty()) return null
             val codec = uri.getQueryParameter("c")?.trim()?.takeIf { it.isNotEmpty() }
