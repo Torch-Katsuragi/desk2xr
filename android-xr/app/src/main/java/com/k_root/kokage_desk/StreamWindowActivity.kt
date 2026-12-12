@@ -3,6 +3,7 @@ package com.k_root.kokage_desk
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -13,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.speech.RecognizerIntent
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -30,9 +32,11 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import java.io.BufferedInputStream
@@ -46,18 +50,27 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var casLoupeGlView: CasLoupeGlView
+    private lateinit var hudContainer: LinearLayout
     private lateinit var hudBar: LinearLayout
+    private lateinit var modBarScroll: HorizontalScrollView
+    private lateinit var modBar: LinearLayout
     private lateinit var hudToggleBtn: Button
     private lateinit var titleText: TextView
     private lateinit var statsText: TextView
     private lateinit var touchToggleBtn: Button
     private lateinit var inputModeBtn: Button
     private lateinit var rightClickBtn: Button
+    private lateinit var loupeBtn: Button
+    private lateinit var casBtn: Button
+    private lateinit var keyBarBtn: Button
     private lateinit var imeCatcher: EditText
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -88,17 +101,56 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var codecWidth = 0
     private var codecHeight = 0
     private var codecIsHevc = false
+    private var codecIs10Bit = false
     private var lastAppliedXrW = 0
     private var lastAppliedXrH = 0
 
     private var touchInputEnabled = true
-    private var preferTouchMode = true
+    // 0 = Touch, 1 = Mouse, 2 = Relative Trackpad
+    private var inputMode = 0
     private var currentGestureIsTouch = true
     private val touchSlotOwner = IntArray(10) { -1 }
     private var rightClickArmed = false
     private var activeTouchBtn: Short = 1
     private var twoFingerRightArmed = false
     private var isResettingIme = false
+    private var softKbRequested = false
+
+    private var casEnabled = false
+    private var loupeModeEnabled = false
+
+    private data class HoverSample(val timeMs: Long, val nx: Float, val ny: Float)
+    private val hoverHistory = ArrayDeque<HoverSample>(16)
+    private var pinchAnchorNx = 0f
+    private var pinchAnchorNy = 0f
+    private var pinchDownTimeMs = 0L
+    private var pinchStartRawX = 0f
+    private var pinchStartRawY = 0f
+    private var pinchDeadzoneBroken = false
+
+    private var tpDownTimeMs = 0L
+    private var tpDownX = 0f
+    private var tpDownY = 0f
+    private var tpLastX = 0f
+    private var tpLastY = 0f
+    private var tpLastMoveMs = 0L
+    private var tpTravelPx = 0f
+    private var tpMaxPointers = 0
+    private var tpLastTapUpMs = 0L
+    private var tpDragActive = false
+    private var tpNeedWarpOnFirstMove = true
+    private var tpTwoFingerLastX = 0f
+    private var tpTwoFingerLastY = 0f
+
+    private val latchedModifiers = LinkedHashMap<Int, Pair<Boolean, Button>>()
+
+    private val voiceLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+        val spoken = matches?.firstOrNull()?.trim()
+        if (!spoken.isNullOrEmpty()) {
+            sendAtomicTextToHost(spoken)
+        }
+    }
     private var streamUriStr = ""
     @Volatile
     private var hostIp = ""
@@ -122,7 +174,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var wasRestoredFromKill = false
 
     private val hideHudRunnable = Runnable {
-        hudBar.visibility = View.GONE
+        if (::modBarScroll.isInitialized && modBarScroll.visibility == View.VISIBLE) return@Runnable
+        if (latchedModifiers.isNotEmpty()) return@Runnable
+        hudContainer.visibility = View.GONE
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -142,7 +196,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
-        preferTouchMode = getSharedPreferences("kokage_prefs", MODE_PRIVATE).getBoolean("prefer_touch_mode", true)
+        val prefs = getSharedPreferences("kokage_prefs", MODE_PRIVATE)
+        inputMode = if (prefs.contains("input_mode_v2")) {
+            prefs.getInt("input_mode_v2", 0).coerceIn(0, 2)
+        } else {
+            if (prefs.getBoolean("prefer_touch_mode", true)) 0 else 1
+        }
+        casEnabled = prefs.getBoolean("cas_enabled", false)
+        loupeModeEnabled = prefs.getBoolean("loupe_enabled", false)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
@@ -171,9 +232,29 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (::casLoupeGlView.isInitialized && useGlPipeline()) {
+            casLoupeGlView.onResume()
+        }
+    }
+
+    override fun onStop() {
+        if (::casLoupeGlView.isInitialized && useGlPipeline()) {
+            casLoupeGlView.onPause()
+        }
+        super.onStop()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        releaseAllLatchedModifiers()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        releaseAllLatchedModifiers()
         StreamWindowRegistry.unregister(streamUriStr, this)
         mainHandler.removeCallbacks(hideHudRunnable)
         try { streamSocket?.close() } catch (_: Exception) {}
@@ -182,12 +263,53 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            tpNeedWarpOnFirstMove = true
+        }
         enqueueKdi(KokageProtocol.CMD_WINDOW_FOCUS, if (hasFocus) 1 else 0, 0f, 0f)
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
     ).toInt()
+
+    private fun useGlPipeline(): Boolean = casEnabled || loupeModeEnabled
+
+    private fun activeVideoView(): View = if (useGlPipeline() && ::casLoupeGlView.isInitialized) casLoupeGlView else surfaceView
+
+    private fun activeOutputSurface(): Surface? {
+        if (useGlPipeline() && ::casLoupeGlView.isInitialized) {
+            return casLoupeGlView.getCurrentSurface() ?: currentSurface
+        }
+        return currentSurface
+    }
+
+    private fun switchOutputPipeline() {
+        val glActive = useGlPipeline()
+        if (::casLoupeGlView.isInitialized) {
+            casLoupeGlView.casEnabled = casEnabled
+            if (!loupeModeEnabled) {
+                casLoupeGlView.loupeVisible = false
+            }
+            casLoupeGlView.visibility = if (glActive) View.VISIBLE else View.GONE
+            if (glActive) {
+                casLoupeGlView.onResume()
+            } else {
+                casLoupeGlView.onPause()
+            }
+        }
+        val targetSurf = activeOutputSurface()
+        val mc = synchronized(codecLock) { codec }
+        if (mc != null && targetSurf != null) {
+            try {
+                mc.setOutputSurface(targetSurf)
+            } catch (_: Throwable) {
+                releaseCodec()
+                enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+            }
+        }
+        updateSurfaceAspectRatio()
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
@@ -201,150 +323,49 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER
             )
+            isFocusable = true
+            isFocusableInTouchMode = true
             holder.addCallback(this@StreamWindowActivity)
-            setOnTouchListener { v, ev ->
-                if (!touchInputEnabled) return@setOnTouchListener false
-                val w = v.width.coerceAtLeast(1).toFloat()
-                val h = v.height.coerceAtLeast(1).toFloat()
-                val action = ev.actionMasked
+        }
+        attachVideoInputListeners(surfaceView)
+        rootFrame.addView(surfaceView)
 
-                if (action == MotionEvent.ACTION_DOWN) {
-                    currentGestureIsTouch = preferTouchMode && !rightClickArmed && !isHardwareMouseEvent(ev)
-                    if (currentGestureIsTouch) {
-                        clearTouchSlots()
-                        val slot = allocTouchSlot(ev.getPointerId(0))
-                        if (slot >= 0) {
-                            val nx = (ev.getX(0) / w).coerceIn(0f, 1f)
-                            val ny = (ev.getY(0) / h).coerceIn(0f, 1f)
-                            enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+        casLoupeGlView = CasLoupeGlView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
+            casEnabled = this@StreamWindowActivity.casEnabled
+            visibility = if (useGlPipeline()) View.VISIBLE else View.GONE
+            onOutputSurfaceReady = { surf ->
+                if (useGlPipeline()) {
+                    val mc = synchronized(codecLock) { codec }
+                    if (mc != null) {
+                        try {
+                            mc.setOutputSurface(surf)
+                        } catch (_: Throwable) {
+                            releaseCodec()
+                            enqueueKdi(KokageProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
                         }
-                        return@setOnTouchListener true
-                    }
-                    twoFingerRightArmed = false
-                    activeTouchBtn = when {
-                        rightClickArmed -> {
-                            rightClickArmed = false
-                            updateRightClickBtnUi()
-                            2
-                        }
-                        (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
-                        (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
-                        else -> 1
-                    }
-                    val nx = (ev.x / w).coerceIn(0f, 1f)
-                    val ny = (ev.y / h).coerceIn(0f, 1f)
-                    enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, activeTouchBtn, nx, ny)
-                    return@setOnTouchListener true
-                }
-
-                if (currentGestureIsTouch) {
-                    when (action) {
-                        MotionEvent.ACTION_POINTER_DOWN -> {
-                            val idx = ev.actionIndex
-                            val slot = allocTouchSlot(ev.getPointerId(idx))
-                            if (slot >= 0) {
-                                val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
-                                val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
-                                enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
-                            }
-                        }
-                        MotionEvent.ACTION_MOVE -> {
-                            val moves = ArrayList<Triple<Int, Float, Float>>(ev.pointerCount)
-                            for (i in 0 until ev.pointerCount) {
-                                val slot = findTouchSlot(ev.getPointerId(i))
-                                if (slot >= 0) {
-                                    val nx = (ev.getX(i) / w).coerceIn(0f, 1f)
-                                    val ny = (ev.getY(i) / h).coerceIn(0f, 1f)
-                                    moves.add(Triple(slot, nx, ny))
-                                }
-                            }
-                            for (k in moves.indices) {
-                                val (slot, nx, ny) = moves[k]
-                                val flag = if (k == moves.lastIndex) KokageProtocol.TOUCH_FLAG_FLUSH else 0
-                                enqueueKdi(KokageProtocol.CMD_TOUCH_MOVE, (slot or flag).toShort(), nx, ny)
-                            }
-                        }
-                        MotionEvent.ACTION_POINTER_UP -> {
-                            val idx = ev.actionIndex
-                            val slot = freeTouchSlot(ev.getPointerId(idx))
-                            if (slot >= 0) {
-                                val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
-                                val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
-                                enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
-                            }
-                        }
-                        MotionEvent.ACTION_UP -> {
-                            val idx = ev.actionIndex
-                            val slot = freeTouchSlot(ev.getPointerId(idx))
-                            if (slot >= 0) {
-                                val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
-                                val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
-                                enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
-                            }
-                            clearTouchSlots()
-                        }
-                        MotionEvent.ACTION_CANCEL -> {
-                            clearTouchSlots()
-                            enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
-                        }
-                    }
-                    return@setOnTouchListener true
-                }
-
-                val nx = (ev.x / w).coerceIn(0f, 1f)
-                val ny = (ev.y / h).coerceIn(0f, 1f)
-                when (action) {
-                    MotionEvent.ACTION_POINTER_DOWN -> {
-                        if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
-                            twoFingerRightArmed = true
-                        }
-                    }
-                    MotionEvent.ACTION_MOVE -> enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        enqueueKdi(KokageProtocol.CMD_MOUSE_UP, activeTouchBtn, nx, ny)
-                        if (twoFingerRightArmed) {
-                            twoFingerRightArmed = false
-                            enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
-                            enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 2, nx, ny)
-                        }
-                        activeTouchBtn = 1
                     }
                 }
-                true
             }
-            setOnGenericMotionListener { v, ev ->
-                if (!touchInputEnabled) return@setOnGenericMotionListener false
-                val w = v.width.coerceAtLeast(1).toFloat()
-                val h = v.height.coerceAtLeast(1).toFloat()
-                val nx = (ev.x / w).coerceIn(0f, 1f)
-                val ny = (ev.y / h).coerceIn(0f, 1f)
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                        val isMouseTool = ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
-                        if (!preferTouchMode || isMouseTool) {
-                            enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
-                            return@setOnGenericMotionListener true
-                        }
-                        false
+            onOutputSurfaceDestroyed = { destroyedSurf ->
+                val mc = synchronized(codecLock) { codec }
+                if (mc != null && currentSurface != null && currentSurface !== destroyedSurf) {
+                    try {
+                        mc.setOutputSurface(currentSurface!!)
+                    } catch (_: Throwable) {
+                        releaseCodec()
                     }
-                    MotionEvent.ACTION_SCROLL -> {
-                        val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                        val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                        if (vScroll != 0f) {
-                            val delta = (vScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
-                            enqueueKdi(KokageProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
-                        }
-                        if (hScroll != 0f) {
-                            val delta = (hScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
-                            enqueueKdi(KokageProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
-                        }
-                        true
-                    }
-                    else -> false
                 }
             }
         }
-        rootFrame.addView(surfaceView)
+        attachVideoInputListeners(casLoupeGlView)
+        rootFrame.addView(casLoupeGlView)
 
         imeCatcher = EditText(this).apply {
             layoutParams = FrameLayout.LayoutParams(1, 1)
@@ -370,13 +391,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         resetImeSentinel(s)
                     } else if (str != " ") {
                         val committed = if (str.startsWith(" ")) str.substring(1) else str
-                        for (i in committed.indices) {
-                            val ch = committed[i]
-                            if (ch == '\n') {
-                                sendVkEvent(0x0D, true, false)
-                                sendVkEvent(0x0D, false, false)
-                            } else {
-                                enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                        if (committed.length >= 2 || committed.any { it.code > 0x7F }) {
+                            sendAtomicTextToHost(committed)
+                        } else {
+                            for (i in committed.indices) {
+                                val ch = committed[i]
+                                if (ch == '\n') {
+                                    sendVkEvent(0x0D, true, false)
+                                    sendVkEvent(0x0D, false, false)
+                                } else {
+                                    enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                                }
                             }
                         }
                         resetImeSentinel(s)
@@ -386,15 +411,23 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         rootFrame.addView(imeCatcher)
 
+        hudContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+
         hudBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#CC0F172A"))
             setPadding(dp(12), dp(6), dp(12), dp(6))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
@@ -423,28 +456,55 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
             scheduleHudHide()
         }
-        inputModeBtn = makeHudBtn(
-            if (preferTouchMode) "入力: タッチ" else "入力: マウス",
-            if (preferTouchMode) "#0D9488" else "#475569"
-        ) {
-            preferTouchMode = !preferTouchMode
+        inputModeBtn = makeHudBtn("", "#0D9488") {
+            inputMode = (inputMode + 1) % 3
             getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
-                .putBoolean("prefer_touch_mode", preferTouchMode)
+                .putInt("input_mode_v2", inputMode)
                 .apply()
             clearTouchSlots()
             enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
             updateInputModeBtnUi()
             scheduleHudHide()
         }
+        updateInputModeBtnUi()
         rightClickBtn = makeHudBtn("右クリック", "#334155") {
             rightClickArmed = !rightClickArmed
             updateRightClickBtnUi()
             scheduleHudHide()
         }
+        loupeBtn = makeHudBtn("ルーペ", if (loupeModeEnabled) "#0D9488" else "#334155") {
+            loupeModeEnabled = !loupeModeEnabled
+            getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
+                .putBoolean("loupe_enabled", loupeModeEnabled)
+                .apply()
+            loupeBtn.setBackgroundColor(Color.parseColor(if (loupeModeEnabled) "#0D9488" else "#334155"))
+            switchOutputPipeline()
+            scheduleHudHide()
+        }
+        casBtn = makeHudBtn("鮮明", if (casEnabled) "#0D9488" else "#334155") {
+            casEnabled = !casEnabled
+            getSharedPreferences("kokage_prefs", MODE_PRIVATE).edit()
+                .putBoolean("cas_enabled", casEnabled)
+                .apply()
+            casBtn.setBackgroundColor(Color.parseColor(if (casEnabled) "#0D9488" else "#334155"))
+            switchOutputPipeline()
+            scheduleHudHide()
+        }
+        keyBarBtn = makeHudBtn("キーバー", "#334155") {
+            val nextVis = if (modBarScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            modBarScroll.visibility = nextVis
+            keyBarBtn.setBackgroundColor(Color.parseColor(if (nextVis == View.VISIBLE) "#0284C7" else "#334155"))
+            scheduleHudHide()
+        }
         val kbBtn = makeHudBtn("KB", "#334155") {
+            softKbRequested = true
             imeCatcher.requestFocus()
             val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
+            scheduleHudHide()
+        }
+        val voiceBtn = makeHudBtn("音声", "#334155") {
+            launchVoiceInput()
             scheduleHudHide()
         }
         val clipBtn = makeHudBtn("クリップ", "#334155") {
@@ -470,27 +530,55 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hudBar.addView(titleText)
         hudBar.addView(statsText)
         hudBar.addView(touchToggleBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
         hudBar.addView(inputModeBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
         hudBar.addView(rightClickBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
+        hudBar.addView(loupeBtn)
+        hudBar.addView(spacer(4))
+        hudBar.addView(casBtn)
+        hudBar.addView(spacer(4))
+        hudBar.addView(keyBarBtn)
+        hudBar.addView(spacer(4))
         hudBar.addView(kbBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
+        hudBar.addView(voiceBtn)
+        hudBar.addView(spacer(4))
         hudBar.addView(clipBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
         hudBar.addView(nativeSizeBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
         hudBar.addView(resyncBtn)
-        hudBar.addView(spacer(6))
+        hudBar.addView(spacer(4))
         hudBar.addView(closeBtn)
-        rootFrame.addView(hudBar)
+
+        modBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E61E293B"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        populateModBar()
+        modBarScroll = HorizontalScrollView(this).apply {
+            visibility = View.GONE
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(modBar)
+        }
+
+        hudContainer.addView(hudBar)
+        hudContainer.addView(modBarScroll)
+        rootFrame.addView(hudContainer)
 
         hudToggleBtn = makeHudBtn("HUD", "#881E293B") {
-            if (hudBar.visibility == View.VISIBLE) {
-                hudBar.visibility = View.GONE
+            if (hudContainer.visibility == View.VISIBLE) {
+                hudContainer.visibility = View.GONE
             } else {
-                hudBar.visibility = View.VISIBLE
+                hudContainer.visibility = View.VISIBLE
                 scheduleHudHide()
             }
         }.apply {
@@ -530,6 +618,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun scheduleHudHide() {
         mainHandler.removeCallbacks(hideHudRunnable)
+        if (::modBarScroll.isInitialized && modBarScroll.visibility == View.VISIBLE) return
+        if (latchedModifiers.isNotEmpty()) return
         mainHandler.postDelayed(hideHudRunnable, 3500)
     }
 
@@ -555,6 +645,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             lp.height = targetH
             lp.gravity = Gravity.CENTER
             surfaceView.layoutParams = lp
+        }
+        if (::casLoupeGlView.isInitialized) {
+            val glp = casLoupeGlView.layoutParams as FrameLayout.LayoutParams
+            if (glp.width != targetW || glp.height != targetH) {
+                glp.width = targetW
+                glp.height = targetH
+                glp.gravity = Gravity.CENTER
+                casLoupeGlView.layoutParams = glp
+            }
+            casLoupeGlView.setVideoDimensions(codecWidth, codecHeight)
         }
     }
 
@@ -624,10 +724,433 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun updateInputModeBtnUi() {
         if (!::inputModeBtn.isInitialized) return
-        inputModeBtn.text = if (preferTouchMode) "入力: タッチ" else "入力: マウス"
-        inputModeBtn.setBackgroundColor(
-            Color.parseColor(if (preferTouchMode) "#0D9488" else "#475569")
-        )
+        val (txt, col) = when (inputMode) {
+            0 -> "入力: タッチ" to "#0D9488"
+            1 -> "入力: マウス" to "#475569"
+            else -> "入力: パッド" to "#6366F1"
+        }
+        inputModeBtn.text = txt
+        inputModeBtn.setBackgroundColor(Color.parseColor(col))
+    }
+
+    private fun recordHoverSample(timeMs: Long, nx: Float, ny: Float) {
+        if (hoverHistory.size >= 16) hoverHistory.removeFirst()
+        hoverHistory.addLast(HoverSample(timeMs, nx, ny))
+    }
+
+    private fun findStablePrePinchCoord(downTimeMs: Long, rawNx: Float, rawNy: Float): Pair<Float, Float> {
+        var best: HoverSample? = null
+        for (s in hoverHistory) {
+            val age = downTimeMs - s.timeMs
+            if (age in 55..140) {
+                val dist = hypot(s.nx - rawNx, s.ny - rawNy)
+                if (dist <= 0.035f) {
+                    best = s
+                }
+            }
+        }
+        return if (best != null) best.nx to best.ny else rawNx to rawNy
+    }
+
+    private fun sendAtomicTextToHost(text: String) {
+        if (text.isEmpty() || hostIp.isEmpty() || token.isEmpty()) return
+        Thread {
+            try {
+                KokageProtocol.pushHostClipboard(hostIp, hostPort, token, text, paste = true, preserve = true)
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun launchVoiceInput() {
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "PCへ入力する音声を話してください")
+            }
+            voiceLauncher.launch(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "音声認識が利用できないためKBを開きます", Toast.LENGTH_SHORT).show()
+            softKbRequested = true
+            imeCatcher.requestFocus()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun populateModBar() {
+        fun addStickyMod(label: String, vk: Int, ext: Boolean) {
+            lateinit var btn: Button
+            btn = makeHudBtn(label, "#334155") {
+                val curHeld = latchedModifiers.containsKey(vk)
+                if (curHeld) {
+                    latchedModifiers.remove(vk)
+                    sendVkEvent(vk, false, ext)
+                    btn.setBackgroundColor(Color.parseColor("#334155"))
+                } else {
+                    latchedModifiers[vk] = ext to btn
+                    sendVkEvent(vk, true, ext)
+                    btn.setBackgroundColor(Color.parseColor("#D97706"))
+                }
+                scheduleHudHide()
+            }
+            modBar.addView(btn)
+            modBar.addView(spacer(4))
+        }
+
+        fun addTapKey(label: String, vk: Int, ext: Boolean = false) {
+            val btn = makeHudBtn(label, "#1E293B") {
+                sendVkEvent(vk, true, ext)
+                sendVkEvent(vk, false, ext)
+                releaseAllLatchedModifiers()
+                scheduleHudHide()
+            }
+            modBar.addView(btn)
+            modBar.addView(spacer(4))
+        }
+
+        fun addCombo(label: String, modVk: Int, keyVk: Int, modExt: Boolean = false, keyExt: Boolean = false) {
+            val btn = makeHudBtn(label, "#0F766E") {
+                sendVkEvent(modVk, true, modExt)
+                sendVkEvent(keyVk, true, keyExt)
+                sendVkEvent(keyVk, false, keyExt)
+                sendVkEvent(modVk, false, modExt)
+                releaseAllLatchedModifiers()
+                scheduleHudHide()
+            }
+            modBar.addView(btn)
+            modBar.addView(spacer(4))
+        }
+
+        addStickyMod("Ctrl", 0xA2, false)
+        addStickyMod("Shift", 0xA0, false)
+        addStickyMod("Alt", 0xA4, false)
+        addStickyMod("Win", 0x5B, true)
+        addTapKey("Esc", 0x1B)
+        addTapKey("Tab", 0x09)
+        addTapKey("半/全", 0x19)
+        addTapKey("BS", 0x08)
+        addTapKey("Del", 0x2E, true)
+        addTapKey("Enter", 0x0D)
+        addTapKey("←", 0x25, true)
+        addTapKey("↑", 0x26, true)
+        addTapKey("↓", 0x28, true)
+        addTapKey("→", 0x27, true)
+        addCombo("Ctrl+C", 0xA2, 'C'.code)
+        addCombo("Ctrl+V", 0xA2, 'V'.code)
+        addCombo("Ctrl+Z", 0xA2, 'Z'.code)
+        addCombo("Alt+Tab", 0xA4, 0x09)
+        for (f in 1..12) {
+            addTapKey("F$f", 0x70 + (f - 1))
+        }
+    }
+
+    private fun releaseAllLatchedModifiers() {
+        if (latchedModifiers.isEmpty()) return
+        val copy = latchedModifiers.entries.toList()
+        latchedModifiers.clear()
+        for ((vk, pair) in copy) {
+            sendVkEvent(vk, false, pair.first)
+            pair.second.setBackgroundColor(Color.parseColor("#334155"))
+        }
+        scheduleHudHide()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachVideoInputListeners(targetView: View) {
+        targetView.setOnTouchListener { v, ev ->
+            if (!touchInputEnabled) return@setOnTouchListener false
+            softKbRequested = false
+            val w = v.width.coerceAtLeast(1).toFloat()
+            val h = v.height.coerceAtLeast(1).toFloat()
+            val action = ev.actionMasked
+            val hwMouse = isHardwareMouseEvent(ev)
+
+            if (inputMode == 2 && !hwMouse) {
+                return@setOnTouchListener handleRelativeTrackpadTouch(ev, action)
+            }
+
+            if (action == MotionEvent.ACTION_DOWN) {
+                currentGestureIsTouch = (inputMode == 0) && !rightClickArmed && !hwMouse
+                val rawNx = (ev.getX(0) / w).coerceIn(0f, 1f)
+                val rawNy = (ev.getY(0) / h).coerceIn(0f, 1f)
+                val (stabNx, stabNy) = if (!hwMouse) findStablePrePinchCoord(ev.eventTime, rawNx, rawNy) else (rawNx to rawNy)
+                pinchAnchorNx = stabNx
+                pinchAnchorNy = stabNy
+                pinchDownTimeMs = ev.eventTime
+                pinchStartRawX = ev.getX(0)
+                pinchStartRawY = ev.getY(0)
+                pinchDeadzoneBroken = hwMouse
+
+                if (loupeModeEnabled && !hwMouse && ::casLoupeGlView.isInitialized) {
+                    casLoupeGlView.updateFocus(stabNx, stabNy, true)
+                }
+
+                if (currentGestureIsTouch) {
+                    clearTouchSlots()
+                    val slot = allocTouchSlot(ev.getPointerId(0))
+                    if (slot >= 0) {
+                        enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), stabNx, stabNy)
+                    }
+                    return@setOnTouchListener true
+                }
+                twoFingerRightArmed = false
+                activeTouchBtn = when {
+                    rightClickArmed -> {
+                        rightClickArmed = false
+                        updateRightClickBtnUi()
+                        2
+                    }
+                    (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
+                    (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
+                    else -> 1
+                }
+                enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, activeTouchBtn, stabNx, stabNy)
+                return@setOnTouchListener true
+            }
+
+            fun stabilizeSinglePointer(rawX: Float, rawY: Float): Pair<Float, Float> {
+                val rawNx = (rawX / w).coerceIn(0f, 1f)
+                val rawNy = (rawY / h).coerceIn(0f, 1f)
+                if (hwMouse) return rawNx to rawNy
+                if (!pinchDeadzoneBroken) {
+                    val elapsed = ev.eventTime - pinchDownTimeMs
+                    val travel = hypot(rawX - pinchStartRawX, rawY - pinchStartRawY)
+                    if (elapsed < 260L && travel < dp(12).toFloat()) {
+                        return pinchAnchorNx to pinchAnchorNy
+                    }
+                    pinchDeadzoneBroken = true
+                }
+                if (loupeModeEnabled) {
+                    val startNx = (pinchStartRawX / w).coerceIn(0f, 1f)
+                    val startNy = (pinchStartRawY / h).coerceIn(0f, 1f)
+                    val nx = (pinchAnchorNx + (rawNx - startNx) * 0.45f).coerceIn(0f, 1f)
+                    val ny = (pinchAnchorNy + (rawNy - startNy) * 0.45f).coerceIn(0f, 1f)
+                    return nx to ny
+                }
+                return rawNx to rawNy
+            }
+
+            if (currentGestureIsTouch) {
+                when (action) {
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        val idx = ev.actionIndex
+                        val slot = allocTouchSlot(ev.getPointerId(idx))
+                        if (slot >= 0) {
+                            val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
+                            val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
+                            enqueueKdi(KokageProtocol.CMD_TOUCH_DOWN, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val moves = ArrayList<Triple<Int, Float, Float>>(ev.pointerCount)
+                        for (i in 0 until ev.pointerCount) {
+                            val slot = findTouchSlot(ev.getPointerId(i))
+                            if (slot >= 0) {
+                                val (nx, ny) = if (i == 0 && ev.pointerCount == 1) {
+                                    stabilizeSinglePointer(ev.getX(i), ev.getY(i))
+                                } else {
+                                    (ev.getX(i) / w).coerceIn(0f, 1f) to (ev.getY(i) / h).coerceIn(0f, 1f)
+                                }
+                                if (i == 0 && loupeModeEnabled && !hwMouse && ::casLoupeGlView.isInitialized) {
+                                    casLoupeGlView.updateFocus(nx, ny, true)
+                                }
+                                moves.add(Triple(slot, nx, ny))
+                            }
+                        }
+                        for (k in moves.indices) {
+                            val (slot, nx, ny) = moves[k]
+                            val flag = if (k == moves.lastIndex) KokageProtocol.TOUCH_FLAG_FLUSH else 0
+                            enqueueKdi(KokageProtocol.CMD_TOUCH_MOVE, (slot or flag).toShort(), nx, ny)
+                        }
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val idx = ev.actionIndex
+                        val slot = freeTouchSlot(ev.getPointerId(idx))
+                        if (slot >= 0) {
+                            val nx = (ev.getX(idx) / w).coerceIn(0f, 1f)
+                            val ny = (ev.getY(idx) / h).coerceIn(0f, 1f)
+                            enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val idx = ev.actionIndex
+                        val slot = freeTouchSlot(ev.getPointerId(idx))
+                        if (slot >= 0) {
+                            val (nx, ny) = stabilizeSinglePointer(ev.getX(idx), ev.getY(idx))
+                            enqueueKdi(KokageProtocol.CMD_TOUCH_UP, (slot or KokageProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
+                        }
+                        clearTouchSlots()
+                        if (::casLoupeGlView.isInitialized) casLoupeGlView.loupeVisible = false
+                        releaseAllLatchedModifiers()
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        clearTouchSlots()
+                        enqueueKdi(KokageProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+                        if (::casLoupeGlView.isInitialized) casLoupeGlView.loupeVisible = false
+                        releaseAllLatchedModifiers()
+                    }
+                }
+                return@setOnTouchListener true
+            }
+
+            val (nx, ny) = stabilizeSinglePointer(ev.getX(0), ev.getY(0))
+            if (loupeModeEnabled && !hwMouse && ::casLoupeGlView.isInitialized) {
+                casLoupeGlView.updateFocus(nx, ny, action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL)
+            }
+            when (action) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
+                        twoFingerRightArmed = true
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    enqueueKdi(KokageProtocol.CMD_MOUSE_UP, activeTouchBtn, nx, ny)
+                    if (twoFingerRightArmed) {
+                        twoFingerRightArmed = false
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_UP, 2, nx, ny)
+                    }
+                    activeTouchBtn = 1
+                    releaseAllLatchedModifiers()
+                }
+            }
+            true
+        }
+
+        targetView.setOnGenericMotionListener { v, ev ->
+            if (!touchInputEnabled) return@setOnGenericMotionListener false
+            val w = v.width.coerceAtLeast(1).toFloat()
+            val h = v.height.coerceAtLeast(1).toFloat()
+            val nx = (ev.x / w).coerceIn(0f, 1f)
+            val ny = (ev.y / h).coerceIn(0f, 1f)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                    val isMouseTool = ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+                    if (!isMouseTool) {
+                        recordHoverSample(ev.eventTime, nx, ny)
+                    }
+                    if (loupeModeEnabled && ::casLoupeGlView.isInitialized) {
+                        casLoupeGlView.updateFocus(nx, ny, true)
+                    }
+                    if (inputMode == 1 || isMouseTool) {
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                        return@setOnGenericMotionListener true
+                    }
+                    false
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    if (loupeModeEnabled && ::casLoupeGlView.isInitialized) {
+                        casLoupeGlView.loupeVisible = false
+                    }
+                    false
+                }
+                MotionEvent.ACTION_SCROLL -> {
+                    val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    if (vScroll != 0f) {
+                        val delta = (vScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
+                    }
+                    if (hScroll != 0f) {
+                        val delta = (hScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun handleRelativeTrackpadTouch(ev: MotionEvent, action: Int): Boolean {
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                tpDownTimeMs = ev.eventTime
+                tpDownX = ev.getX(0)
+                tpDownY = ev.getY(0)
+                tpLastX = tpDownX
+                tpLastY = tpDownY
+                tpLastMoveMs = ev.eventTime
+                tpTravelPx = 0f
+                tpMaxPointers = 1
+                tpDragActive = (ev.eventTime - tpLastTapUpMs) <= 280L
+                if (tpDragActive) {
+                    enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, 1, 0f, 0f)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                tpMaxPointers = maxOf(tpMaxPointers, ev.pointerCount)
+                if (ev.pointerCount >= 2) {
+                    tpTwoFingerLastX = (ev.getX(0) + ev.getX(1)) * 0.5f
+                    tpTwoFingerLastY = (ev.getY(0) + ev.getY(1)) * 0.5f
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (ev.pointerCount >= 2) {
+                    val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
+                    val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
+                    val dx = cx - tpTwoFingerLastX
+                    val dy = cy - tpTwoFingerLastY
+                    tpTwoFingerLastX = cx
+                    tpTwoFingerLastY = cy
+                    tpTravelPx += hypot(dx, dy)
+                    val vScroll = (-dy * 2.2f).roundToInt().coerceIn(-1200, 1200)
+                    val hScroll = (dx * 2.2f).roundToInt().coerceIn(-1200, 1200)
+                    if (vScroll != 0 || hScroll != 0) {
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_WHEEL, 0, hScroll.toFloat(), vScroll.toFloat())
+                    }
+                } else {
+                    val curX = ev.getX(0)
+                    val curY = ev.getY(0)
+                    val dx = curX - tpLastX
+                    val dy = curY - tpLastY
+                    val dtMs = (ev.eventTime - tpLastMoveMs).coerceAtLeast(1L)
+                    tpLastX = curX
+                    tpLastY = curY
+                    tpLastMoveMs = ev.eventTime
+                    val dist = hypot(dx, dy)
+                    tpTravelPx += dist
+                    if (dist > 0.25f) {
+                        val dpScale = resources.displayMetrics.density.coerceAtLeast(1f)
+                        val speedDpPerMs = (dist / dpScale) / dtMs.toFloat()
+                        val gain = (0.9f + speedDpPerMs * 1.1f).coerceIn(0.9f, 2.4f)
+                        val warpFlag: Short = if (tpNeedWarpOnFirstMove) 1 else 0
+                        tpNeedWarpOnFirstMove = false
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_MOVE, warpFlag, dx * gain, dy * gain)
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val dur = ev.eventTime - tpDownTimeMs
+                val tapLimitPx = dp(10).toFloat()
+                if (tpDragActive) {
+                    enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, -1, 0f, 0f)
+                    tpDragActive = false
+                    releaseAllLatchedModifiers()
+                } else if (action == MotionEvent.ACTION_UP && tpTravelPx < tapLimitPx) {
+                    if (tpMaxPointers >= 2 && dur < 260L) {
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, 2, 0f, 0f)
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, -2, 0f, 0f)
+                        releaseAllLatchedModifiers()
+                    } else if (tpMaxPointers == 1 && dur < 230L) {
+                        val btn: Short = if (rightClickArmed) {
+                            rightClickArmed = false
+                            updateRightClickBtnUi()
+                            2
+                        } else 1
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, btn, 0f, 0f)
+                        enqueueKdi(KokageProtocol.CMD_MOUSE_REL_BUTTON, (-btn).toShort(), 0f, 0f)
+                        if (btn == 1.toShort()) {
+                            tpLastTapUpMs = ev.eventTime
+                        }
+                        releaseAllLatchedModifiers()
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private fun isHardwareMouseEvent(ev: MotionEvent): Boolean {
@@ -688,12 +1211,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val dev = event.device
+            val isPhysicalKeyboard = event.deviceId > 0 && dev != null && !dev.isVirtual &&
+                dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+            if (isPhysicalKeyboard && !softKbRequested && ::imeCatcher.isInitialized && imeCatcher.hasFocus()) {
+                imeCatcher.clearFocus()
+                activeVideoView().requestFocus()
+            }
             val isDown = event.action == KeyEvent.ACTION_DOWN
             val isUp = event.action == KeyEvent.ACTION_UP
             if (isDown || isUp) {
                 val mapped = mapAndroidKeyToVk(event.keyCode)
                 if (mapped != null) {
                     sendVkEvent(mapped.first, isDown, mapped.second)
+                    if (isUp && !isModifierVk(mapped.first)) {
+                        releaseAllLatchedModifiers()
+                    }
                     return true
                 }
                 if (isDown && event.unicodeChar > 0) {
@@ -706,12 +1239,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             enqueueKdi(KokageProtocol.CMD_UNICODE_CHAR, c.code.toShort(), 0f, 0f)
                         }
                     }
+                    releaseAllLatchedModifiers()
                     return true
                 }
             }
         }
         return super.dispatchKeyEvent(event)
     }
+
+    private fun isModifierVk(vk: Int): Boolean =
+        vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 || vk == 0xA4 || vk == 0xA5 || vk == 0x5B || vk == 0x5C
 
     private fun mapAndroidKeyToVk(keyCode: Int): Pair<Int, Boolean>? {
         if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
@@ -759,6 +1296,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             KeyEvent.KEYCODE_BACKSLASH -> 0xDC to false
             KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD to false
             KeyEvent.KEYCODE_APOSTROPHE -> 0xDE to false
+            KeyEvent.KEYCODE_ZENKAKU_HANKAKU -> 0x19 to false
+            KeyEvent.KEYCODE_HENKAN -> 0x1C to false
+            KeyEvent.KEYCODE_MUHENKAN -> 0x1D to false
+            KeyEvent.KEYCODE_KATAKANA_HIRAGANA, KeyEvent.KEYCODE_KANA -> 0x15 to false
+            KeyEvent.KEYCODE_EISU -> 0xF0 to false
+            KeyEvent.KEYCODE_YEN -> 0xDC to false
+            KeyEvent.KEYCODE_RO -> 0xE2 to false
             else -> null
         }
     }
@@ -866,11 +1410,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val isKey = (flags and KokageProtocol.FLAG_KEYFRAME) != 0
                             val resChanged = (flags and KokageProtocol.FLAG_RES_CHANGED) != 0
                             val isHevc = (flags and KokageProtocol.FLAG_HEVC) != 0
-                            if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc) && isKey) {
+                            val is10Bit = (flags and KokageProtocol.FLAG_10BIT) != 0
+                            if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
                                 if (isHevc) {
                                     val csd0 = KokageProtocol.extractHevcCsd0(payloadBuf, payloadLen)
                                     if (csd0 != null) {
-                                        configureHevcCodec(w, h, csd0)
+                                        configureHevcCodec(w, h, csd0, is10Bit)
                                     }
                                 } else {
                                     val (sps, pps) = KokageProtocol.extractSpsPps(payloadBuf, payloadLen)
@@ -895,7 +1440,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     decAccumNs = 0L
                                     decCount = 0
                                 }
-                                val codecTag = if (codecIsHevc) "HEVC" else "H264"
+                                val codecTag = when {
+                                    codecIsHevc && codecIs10Bit -> "HEVC10"
+                                    codecIsHevc -> "HEVC"
+                                    else -> "H264"
+                                }
                                 val linkTag = if (currentIsUsb || hostIp == "127.0.0.1") "USB" else "Wi-Fi"
                                 val msg = String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
                                 android.util.Log.i("KokageDesk", "STATS [$srcType:$srcId] $msg")
@@ -1115,8 +1664,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun configureHevcCodec(w: Int, h: Int, csd0: ByteArray) {
-        val surf = currentSurface ?: return
+    private fun configureHevcCodec(w: Int, h: Int, csd0: ByteArray, is10Bit: Boolean) {
+        val surf = activeOutputSurface() ?: return
         releaseCodec()
         try {
             val (mc, decName) = selectLowLatencyDecoder("video/hevc")
@@ -1137,18 +1686,24 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 codecWidth = w
                 codecHeight = h
                 codecIsHevc = true
+                codecIs10Bit = is10Bit
                 needKeyframe = true
                 startDrainThreadLocked(mc)
             }
             onCodecConfigured(w, h)
         } catch (e: Exception) {
-            android.util.Log.e("KokageDesk", "HEVC configure failed: ${e.message}")
+            android.util.Log.e("KokageDesk", "HEVC configure failed (10bit=$is10Bit): ${e.message}")
             releaseCodec()
+            if (is10Bit && reqCodec == "hevc10") {
+                reqCodec = "hevc"
+                pendingHandover = true
+                Thread { try { streamSocket?.close() } catch (_: Exception) {} }.start()
+            }
         }
     }
 
     private fun configureAvcCodec(w: Int, h: Int, sps: ByteArray, pps: ByteArray) {
-        val surf = currentSurface ?: return
+        val surf = activeOutputSurface() ?: return
         releaseCodec()
         try {
             val (mc, decName) = selectLowLatencyDecoder("video/avc")
@@ -1170,6 +1725,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 codecWidth = w
                 codecHeight = h
                 codecIsHevc = false
+                codecIs10Bit = false
                 needKeyframe = true
                 startDrainThreadLocked(mc)
             }

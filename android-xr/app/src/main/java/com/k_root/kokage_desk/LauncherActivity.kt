@@ -49,13 +49,15 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var virtCountBtn: Button
+    private lateinit var resPresetBtn: Button
     private lateinit var spkBtn: Button
     private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
+    private lateinit var clearTextBtn: Button
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
-    private var selectedCodec = "h264"
+    private var selectedCodec = "hevc10"
     private var lastMonitors: List<MonitorItem> = emptyList()
     private var lastSources: SourcesResult? = null
     private var currentHost: DiscoveredHost? = null
@@ -78,6 +80,8 @@ class LauncherActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("kokage_desk_prefs", MODE_PRIVATE)
+        selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
+        selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
         StreamWindowRegistry.purgeZombieTasks(this)
         handleControlIntent(intent)
         buildUi()
@@ -203,6 +207,9 @@ class LauncherActivity : AppCompatActivity() {
         val btnVirtPlus = makeButton("+", "#1E293B") {
             scheduleVirtualCountDelta(+1)
         }
+        resPresetBtn = makeButton("解像度プリセット", "#1E293B") {
+            promptVirtualResolutionPicker()
+        }
         btnAllMons = makeButton("全モニターを一括展開", "#0EA5E9", Color.parseColor("#0B1120")) {
             toggleAllMonitors()
         }
@@ -213,6 +220,8 @@ class LauncherActivity : AppCompatActivity() {
         vddRow.addView(virtCountBtn)
         vddRow.addView(spacer(4))
         vddRow.addView(btnVirtPlus)
+        vddRow.addView(spacer(8))
+        vddRow.addView(resPresetBtn)
         vddRow.addView(spacer(10))
         vddRow.addView(btnAllMons)
         root.addView(vddRow)
@@ -236,7 +245,10 @@ class LauncherActivity : AppCompatActivity() {
                 applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
             }
         }
-        bitrateBtn = makeButton("画質: 50 Mbps", "#1E293B") {
+        clearTextBtn = makeButton("文字くっきり: ON", "#0D9488") {
+            toggleClearTextMode()
+        }
+        bitrateBtn = makeButton(formatBitrateLabel(selectedBitrateMbps), "#1E293B") {
             selectedBitrateMbps = when (selectedBitrateMbps) {
                 30 -> 50
                 50 -> 80
@@ -244,22 +256,26 @@ class LauncherActivity : AppCompatActivity() {
                 120 -> 200
                 else -> 30
             }
-            bitrateBtn.text = if (selectedBitrateMbps >= 150) {
-                "画質: ${selectedBitrateMbps} Mbps (USB推奨)"
-            } else {
-                "画質: $selectedBitrateMbps Mbps"
-            }
+            prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
+            bitrateBtn.text = formatBitrateLabel(selectedBitrateMbps)
         }
-        codecBtn = makeButton("コーデック: H264", "#1E293B") {
-            selectedCodec = if (selectedCodec == "h264") "hevc" else "h264"
-            codecBtn.text = "コーデック: ${selectedCodec.uppercase()}"
+        codecBtn = makeButton(formatCodecLabel(selectedCodec), "#1E293B") {
+            selectedCodec = when (selectedCodec) {
+                "hevc10" -> "hevc"
+                "hevc" -> "h264"
+                else -> "hevc10"
+            }
+            prefs.edit().putString("selected_codec", selectedCodec).apply()
+            codecBtn.text = formatCodecLabel(selectedCodec)
         }
         audioRow.addView(spkBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(mutePcBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(micBtn)
-        audioRow.addView(spacer(10))
+        audioRow.addView(spacer(6))
+        audioRow.addView(clearTextBtn)
+        audioRow.addView(spacer(8))
         audioRow.addView(bitrateBtn)
         audioRow.addView(spacer(6))
         audioRow.addView(codecBtn)
@@ -719,6 +735,41 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun formatBitrateLabel(mbps: Int): String = if (mbps >= 150) {
+        "画質: ${mbps} Mbps (USB推奨)"
+    } else {
+        "画質: $mbps Mbps"
+    }
+
+    private fun formatCodecLabel(codec: String): String = when (codec) {
+        "hevc10" -> "コーデック: HEVC 10bit"
+        "hevc" -> "コーデック: HEVC 8bit"
+        else -> "コーデック: H264"
+    }
+
+    private fun toggleClearTextMode() {
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty()) return
+        val next = !(lastDisplayState?.clearTextMode ?: true)
+        scope.launch {
+            try {
+                val st = withContext(Dispatchers.IO) {
+                    KokageProtocol.setClearTextMode(ip, KokageProtocol.DEFAULT_TCP_PORT, token, next)
+                }
+                lastDisplayState = st
+                updateDisplayControlUi(st)
+                Toast.makeText(
+                    this@LauncherActivity,
+                    if (st.clearTextMode) "文字くっきり補正 (ClearType自動OFF) を有効にしました" else "文字くっきり補正を無効にしました",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: Exception) {
+                statusText.text = "文字補正切替エラー: ${e.message}"
+            }
+        }
+    }
+
     private fun updateDisplayControlUi(st: DisplayState) {
         if (st.arOnlyMode) {
             modeBtn.text = "表示モード: AR専用 (物理消灯中)"
@@ -731,6 +782,15 @@ class LauncherActivity : AppCompatActivity() {
         }
         virtCountBtn.text = "${st.virtualCount}枚"
         modeBtn.isEnabled = st.vddAvailable
+        if (::clearTextBtn.isInitialized) {
+            if (st.clearTextMode) {
+                clearTextBtn.text = "文字くっきり: ON"
+                clearTextBtn.setBackgroundColor(Color.parseColor("#0D9488"))
+            } else {
+                clearTextBtn.text = "文字くっきり: OFF"
+                clearTextBtn.setBackgroundColor(Color.parseColor("#334155"))
+            }
+        }
     }
 
     private fun toggleDisplayMode() {
@@ -850,37 +910,72 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun promptVirtualResolutionPicker() {
+        val ip = currentHost?.ip ?: lastConnectedIp
+        if (ip.isEmpty()) return
+        val virtMons = lastMonitors.filter { it.isVirtual }
+        if (virtMons.isEmpty()) {
+            Toast.makeText(this, "先に仮想画面を1枚以上に増やしてください", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (virtMons.size == 1) {
+            promptVirtualResolution(ip, virtMons[0])
+            return
+        }
+        val items = ArrayList<String>()
+        items.add("全仮想画面 (${virtMons.size}枚) に一括適用")
+        for (m in virtMons) {
+            items.add("${m.id} (${m.width}x${m.height}@${m.refreshHz}Hz)")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("解像度プリセットを適用する仮想画面")
+            .setItems(items.toTypedArray()) { _, idx ->
+                if (idx == 0) {
+                    promptVirtualResolutionForTargets(ip, "全仮想画面 (${virtMons.size}枚)", virtMons)
+                } else {
+                    promptVirtualResolution(ip, virtMons[idx - 1])
+                }
+            }
+            .show()
+    }
+
     private fun promptVirtualResolution(ip: String, monitor: MonitorItem) {
+        promptVirtualResolutionForTargets(ip, monitor.id, listOf(monitor))
+    }
+
+    private fun promptVirtualResolutionForTargets(ip: String, titleLabel: String, targets: List<MonitorItem>) {
         val token = currentToken() ?: return
         val presets = listOf(
-            DisplayModeOption(2560, 1440, 60, "2560 x 1440 @ 60 Hz (WQHD)"),
-            DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72 Hz (WQHD 72fps)"),
-            DisplayModeOption(1920, 1080, 60, "1920 x 1080 @ 60 Hz (FHD)"),
-            DisplayModeOption(1920, 1080, 72, "1920 x 1080 @ 72 Hz (FHD 72fps)"),
-            DisplayModeOption(1920, 1200, 72, "1920 x 1200 @ 72 Hz (16:10 72fps)"),
-            DisplayModeOption(2880, 1920, 60, "2880 x 1920 @ 60 Hz (3K 3:2)"),
-            DisplayModeOption(2880, 1920, 72, "2880 x 1920 @ 72 Hz (3K 3:2 72fps)"),
+            DisplayModeOption(1600, 1000, 72, "1600 x 1000 @ 72Hz / 100% (AURA最適 16:10 等倍くっきり)", 100),
+            DisplayModeOption(1600, 900, 72, "1600 x 900 @ 72Hz / 100% (AURA最適 16:9 等倍くっきり)", 100),
+            DisplayModeOption(1280, 800, 72, "1280 x 800 @ 72Hz / 100% (AURAマルチ画面・軽量等倍)", 100),
+            DisplayModeOption(2560, 1600, 72, "2560 x 1600 @ 72Hz / 200% (AURA超解像HiDPI・実質4:4:4)", 200),
+            DisplayModeOption(1920, 1200, 72, "1920 x 1200 @ 72Hz / 100% (AURAネイティブ 16:10)", 100),
+            DisplayModeOption(1920, 1080, 72, "1920 x 1080 @ 72Hz / 100% (FHD 72fps)", 100),
+            DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72Hz / 125% (WQHD 72fps)", 125),
+            DisplayModeOption(2880, 1920, 60, "2880 x 1920 @ 60Hz / 150% (3K 3:2)", 150),
         )
         AlertDialog.Builder(this)
-            .setTitle("仮想画面 解像度変更 (${monitor.id})")
+            .setTitle("仮想画面 解像度変更 ($titleLabel)")
             .setItems(presets.map { it.label }.toTypedArray()) { _, idx ->
                 val opt = presets[idx]
-                statusText.text = "${monitor.id} を ${opt.width}x${opt.height}@${opt.hz}Hz へ変更中..."
+                statusText.text = "$titleLabel を ${opt.width}x${opt.height}@${opt.hz}Hz へ変更中..."
                 scope.launch {
                     try {
-                        val st = withContext(Dispatchers.IO) {
-                            KokageProtocol.setMonitorResolution(
-                                ip, KokageProtocol.DEFAULT_TCP_PORT, token,
-                                monitor.id, opt.width, opt.height, opt.hz
-                            )
+                        var lastSt: DisplayState? = null
+                        withContext(Dispatchers.IO) {
+                            for (m in targets) {
+                                lastSt = KokageProtocol.setMonitorResolution(
+                                    ip, KokageProtocol.DEFAULT_TCP_PORT, token,
+                                    m.id, opt.width, opt.height, opt.hz, opt.dpi
+                                )
+                            }
                         }
-                        if (opt.hz == 72) {
-                            selectedFps = 72
-                        } else {
-                            selectedFps = 60
+                        selectedFps = if (opt.hz == 72) 72 else 60
+                        if (lastSt != null) {
+                            lastDisplayState = lastSt
+                            updateDisplayControlUi(lastSt!!)
                         }
-                        lastDisplayState = st
-                        updateDisplayControlUi(st)
                         refreshOrAutoConnect()
                     } catch (e: Exception) {
                         statusText.text = "解像度変更エラー: ${e.message}"

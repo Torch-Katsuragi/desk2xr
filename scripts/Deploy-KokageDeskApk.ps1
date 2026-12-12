@@ -16,6 +16,18 @@ try { adb connect $Serial 2>$null | Out-Null } catch {}
 
 $devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
 $onlineSerials = @($devLines | ForEach-Object { ($_ -split '\s+')[0] })
+if ($onlineSerials.Count -eq 0) {
+    $mdnsOut = adb mdns services 2>$null
+    foreach ($line in $mdnsOut) {
+        if ($line -match '_adb-tls-connect\._tcp\s+(\d+\.\d+\.\d+\.\d+:\d+)') {
+            $cand = $Matches[1]
+            Write-Host "Connecting via mDNS wireless ADB: $cand"
+            try { adb connect $cand 2>$null | Out-Null } catch {}
+        }
+    }
+    $devLines = adb devices | Select-Object -Skip 1 | Where-Object { $_ -match '\S+\s+device\b' }
+    $onlineSerials = @($devLines | ForEach-Object { ($_ -split '\s+')[0] })
+}
 if ($Serial -notin $onlineSerials) {
     $usbFirst = $onlineSerials | Where-Object { $_ -notmatch ':' -and $_ -notmatch '\._adb-' } | Select-Object -First 1
     if ($usbFirst) {

@@ -9,6 +9,7 @@
 
 #include "sources.hpp"
 #include "display_ctrl.hpp"
+#include "font_smoothing_guard.hpp"
 #include "capture.hpp"
 #include "encoder_nvenc.hpp"
 #include "input.hpp"
@@ -62,6 +63,7 @@ struct HostConfig {
     std::string server_name;
     std::string pairing_pin;
     std::vector<std::string> paired_tokens;
+    bool clear_text_mode = true;
     std::string config_path;
 };
 
@@ -112,6 +114,7 @@ inline void save_host_config(const HostConfig& cfg) {
         << "  \"host_id\": \"" << json_escape(cfg.host_id) << "\",\n"
         << "  \"server_name\": \"" << json_escape(cfg.server_name) << "\",\n"
         << "  \"pairing_pin\": \"" << json_escape(cfg.pairing_pin) << "\",\n"
+        << "  \"clear_text_mode\": " << (cfg.clear_text_mode ? "true" : "false") << ",\n"
         << "  \"paired_tokens\": [";
     for (size_t i = 0; i < cfg.paired_tokens.size(); ++i) {
         if (i > 0) ofs << ", ";
@@ -136,6 +139,7 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
         if (!hid.empty()) cfg.host_id = hid;
         std::string name = extract_json_string(content, "server_name");
         if (!name.empty()) cfg.server_name = name;
+        cfg.clear_text_mode = extract_json_bool(content, "clear_text_mode", true);
         if (pinOverride.empty()) {
             std::string pin = extract_json_string(content, "pairing_pin");
             if (pin.size() == 6) cfg.pairing_pin = pin;
@@ -208,10 +212,18 @@ public:
         : m_cfg(std::move(cfg)),
           m_tcpPort(tcpPort),
           m_udpPort(udpPort),
-          m_displayMgr(std::move(exeDir), [this]() -> size_t {
+          m_displayMgr(exeDir, [this]() -> size_t {
               std::lock_guard<std::mutex> l(m_sessionsMutex);
               return m_activeStreams.size();
-          }) {}
+          }),
+          m_fontGuard(exeDir, [this]() -> size_t {
+              std::lock_guard<std::mutex> l(m_sessionsMutex);
+              size_t cnt = 0;
+              for (const auto& a : m_activeStreams) {
+                  if (a.isVideo && a.alive && a.alive->load()) cnt++;
+              }
+              return cnt;
+          }, m_cfg.clear_text_mode) {}
 
     ~KokageHostServer() { stop(); }
 
@@ -220,6 +232,7 @@ public:
         m_usbBridge.stop();
         m_mdns.stop();
         m_thumbMgr.stop();
+        m_fontGuard.stop();
         m_displayMgr.stop();
         if (m_listenSock != INVALID_SOCKET) {
             closesocket(m_listenSock);
@@ -234,6 +247,7 @@ public:
 
     bool run() {
         m_displayMgr.start();
+        m_fontGuard.start();
         m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
         m_usbBridge.start(m_tcpPort);
         m_udpThread = std::thread(&KokageHostServer::udp_discovery_loop, this);
@@ -492,7 +506,7 @@ private:
         }
 
         if (method == "GET" && path == "/api/display/state") {
-            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            send_http_json(s, 200, "OK", build_display_state_json());
             return;
         }
 
@@ -503,7 +517,7 @@ private:
             if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+                send_http_json(s, 200, "OK", build_display_state_json());
             }
             return;
         }
@@ -514,7 +528,7 @@ private:
             if (!m_displayMgr.set_virtual_count(count, err)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+                send_http_json(s, 200, "OK", build_display_state_json());
             }
             return;
         }
@@ -524,12 +538,25 @@ private:
             int w = extract_json_int(body, "width", 1920);
             int h = extract_json_int(body, "height", 1080);
             int hz = extract_json_int(body, "hz", 60);
+            int dpi = extract_json_int(body, "dpi", 0);
             std::string err;
-            if (!m_displayMgr.set_monitor_resolution(id, w, h, hz, err)) {
+            if (!m_displayMgr.set_monitor_resolution(id, w, h, hz, err, dpi)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+                send_http_json(s, 200, "OK", build_display_state_json());
             }
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/cleartype") {
+            bool en = extract_json_bool(body, "enabled", true);
+            m_fontGuard.set_enabled(en);
+            {
+                std::lock_guard<std::mutex> lock(m_cfgMutex);
+                m_cfg.clear_text_mode = en;
+                save_host_config(m_cfg);
+            }
+            send_http_json(s, 200, "OK", build_display_state_json());
             return;
         }
 
@@ -577,7 +604,8 @@ private:
 
         if (method == "POST" && path == "/api/clipboard") {
             bool doPaste = (get_query_param(target, "paste") == "1");
-            if (!set_clipboard_utf8(body, doPaste)) {
+            bool preserve = (get_query_param(target, "preserve") == "1");
+            if (!set_clipboard_utf8(body, doPaste, preserve)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_set_failed\"}");
             } else {
                 send_http_json(s, 200, "OK", "{\"ok\":true}");
@@ -604,7 +632,8 @@ private:
         std::string type = get_query_param(target, "type");
         std::string id = get_query_param(target, "id");
         std::string codecReq = get_query_param(target, "codec");
-        bool preferHevc = (codecReq == "hevc");
+        bool prefer10Bit = (codecReq == "hevc10");
+        bool preferHevc = prefer10Bit || (codecReq == "hevc");
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         uint32_t fps = (fpsReq == 72) ? 72u : 60u;
@@ -677,7 +706,7 @@ private:
         uint64_t initSeq = 0;
         if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq) ||
             !enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
-                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
+                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
         }
@@ -685,7 +714,7 @@ private:
         std::printf("[stream] %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
                     type.c_str(), id.c_str(), clientIp.c_str(),
                     isWiredUsb ? "USB" : "LAN",
-                    enc.is_hevc() ? "HEVC" : "H264",
+                    enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
                     enc.is_hardware() ? 1 : 0,
                     enc.encoder_name().c_str(),
                     enc.enc_width(), enc.enc_height(), effectiveBitrate);
@@ -719,6 +748,7 @@ private:
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         HeldKeysTracker heldKeys;
         TouchInjector touchInjector;
+        RelativeMouseTracker relMouse;
 
         struct StreamSessionGuard {
             std::mutex& mtx;
@@ -818,6 +848,25 @@ private:
                         inject_key_event(vk, isDown, isExt, heldKeys);
                     } else if (pkt.cmd == KDI_CMD_UNICODE_CHAR) {
                         inject_unicode_unit(static_cast<uint16_t>(pkt.button_or_delta));
+                    } else if (pkt.cmd == KDI_CMD_MOUSE_REL_MOVE) {
+                        RECT liveRect = getLiveRect();
+                        if (isWindow && IsWindow(targetHwnd)) {
+                            if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &liveRect, sizeof(liveRect)))) {
+                                GetWindowRect(targetHwnd, &liveRect);
+                            }
+                        }
+                        relMouse.move(pkt.norm_x, pkt.norm_y, pkt.button_or_delta != 0, liveRect);
+                    } else if (pkt.cmd == KDI_CMD_MOUSE_REL_BUTTON) {
+                        if (isWindow && IsWindow(targetHwnd) && pkt.button_or_delta > 0) {
+                            if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                            if (GetForegroundWindow() != targetHwnd) SetForegroundWindow(targetHwnd);
+                        }
+                        RelativeMouseTracker::button(pkt.button_or_delta);
+                    } else if (pkt.cmd == KDI_CMD_MOUSE_REL_WHEEL) {
+                        RelativeMouseTracker::wheel(
+                            static_cast<int16_t>(pkt.norm_y),
+                            static_cast<int16_t>(pkt.norm_x)
+                        );
                     }
                 }
             }
@@ -1015,13 +1064,13 @@ private:
             if (!encoderReady || w != curW || h != curH) {
                 effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
                 if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
-                              d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc)) {
+                              d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit)) {
                     break;
                 }
                 std::printf("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
                             type.c_str(), id.c_str(),
                             isWiredUsb ? "USB" : "LAN",
-                            enc.is_hevc() ? "HEVC" : "H264",
+                            enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
                             enc.is_hardware() ? 1 : 0,
                             enc.encoder_name().c_str(),
                             enc.enc_width(), enc.enc_height(), effectiveBitrate);
@@ -1047,7 +1096,7 @@ private:
                 auto tEnc1 = std::chrono::steady_clock::now();
                 KdvHeader hdr{};
                 hdr.magic = KDV1_MAGIC;
-                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0) | (ef.is_hevc ? 4 : 0));
+                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
                 hdr.width = ef.width;
                 hdr.height = ef.height;
                 hdr.reserved = 0;
@@ -1149,6 +1198,19 @@ private:
         std::fflush(stdout);
     }
 
+    std::string build_display_state_json() {
+        std::string s = m_displayMgr.get_state_json();
+        if (!s.empty() && s.back() == '}') {
+            s.pop_back();
+            s += ",\"clear_text_mode\":";
+            s += (m_fontGuard.is_enabled() ? "true" : "false");
+            s += ",\"clear_text_active\":";
+            s += (m_fontGuard.is_active() ? "true" : "false");
+            s += "}";
+        }
+        return s;
+    }
+
     HostConfig m_cfg;
     std::mutex m_cfgMutex;
     struct ActiveStream {
@@ -1163,6 +1225,7 @@ private:
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;
+    FontSmoothingGuard m_fontGuard;
     MdnsAdvertiser m_mdns;
     UsbBridgeWatcher m_usbBridge;
     WgcThumbnailManager m_thumbMgr;

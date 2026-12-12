@@ -33,6 +33,7 @@ struct EncodedFrame {
     bool is_keyframe = false;
     bool resolution_changed = false;
     bool is_hevc = false;
+    bool is_10bit = false;
 };
 
 class VideoEncoderMF {

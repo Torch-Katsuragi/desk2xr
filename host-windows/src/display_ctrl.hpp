@@ -77,6 +77,7 @@ public:
         int width = 1920;
         int height = 1080;
         int hz = 60;
+        int dpi = 0;
         bool customized = false;
     };
 
@@ -205,20 +206,20 @@ public:
         return set_virtual_count_locked(count, errOut);
     }
 
-    bool set_monitor_resolution(const std::string& id, int width, int height, int hz, std::string& errOut) {
+    bool set_monitor_resolution(const std::string& id, int width, int height, int hz, std::string& errOut, int dpiPercent = 0) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (width < 640 || height < 480 || hz < 30 || hz > 240) {
             errOut = "invalid_resolution";
             return false;
         }
-        auto mons = enumerate_monitors();
-        const MonitorSource* target = nullptr;
-        for (const auto& m : mons) {
-            if (m.id == id || m.device_name == id) {
-                target = &m;
-                break;
+        auto findTarget = [](const std::vector<MonitorSource>& list, const std::string& targetId) -> const MonitorSource* {
+            for (const auto& m : list) {
+                if (m.id == targetId || m.device_name == targetId) return &m;
             }
-        }
+            return nullptr;
+        };
+        auto mons = enumerate_monitors();
+        const MonitorSource* target = findTarget(mons, id);
         if (!target) {
             errOut = "monitor_not_found";
             return false;
@@ -229,17 +230,52 @@ public:
         }
 
         if (!apply_monitor_resolution_raw(*target, width, height, hz, errOut)) {
-            return false;
+            if (!m_vddReloadedOnce && errOut == "change_display_settings_failed_-2") {
+                m_vddReloadedOnce = true;
+                std::printf("[display] Mode %dx%d@%dHz missing in VDD; sending RELOAD_DRIVER to pipe...\n", width, height, hz);
+                std::fflush(stdout);
+                if (send_vdd_pipe_command(L"RELOAD_DRIVER")) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                    std::string topoErr;
+                    if (m_arOnlyMode.load()) {
+                        apply_virtual_only_ccd_locked(topoErr);
+                    } else if (m_desiredVirtualCount > 0) {
+                        set_virtual_count_locked(m_desiredVirtualCount, topoErr);
+                    }
+                    mons = enumerate_monitors();
+                    target = findTarget(mons, id);
+                    if (!target || !target->is_virtual) {
+                        errOut = "monitor_not_found_after_reload";
+                        return false;
+                    }
+                    if (!apply_monitor_resolution_raw(*target, width, height, hz, errOut)) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
+
+        bool dpiApplied = false;
+        if (dpiPercent >= 100 && dpiPercent <= 300) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            dpiApplied = apply_monitor_dpi_percent(*target, dpiPercent);
+        }
+
         bump_topology_epoch();
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
             if (idx >= 0 && idx < 4) {
-                m_virtualSlots[idx] = { width, height, hz, true };
+                int savedDpi = (dpiPercent >= 100) ? dpiPercent : m_virtualSlots[idx].dpi;
+                m_virtualSlots[idx] = { width, height, hz, savedDpi, true };
             }
         }
-        std::printf("[display] Resolution changed: %s (%s) -> %dx%d @ %dHz\n",
-                    target->id.c_str(), target->device_name.c_str(), width, height, hz);
+        std::printf("[display] Resolution changed: %s (%s) -> %dx%d @ %dHz (dpi=%d applied=%d)\n",
+                    target->id.c_str(), target->device_name.c_str(), width, height, hz,
+                    dpiPercent, dpiApplied ? 1 : 0);
         std::fflush(stdout);
         return true;
     }
@@ -405,6 +441,105 @@ private:
         return false;
     }
 
+    static bool send_vdd_pipe_command(const wchar_t* cmd) {
+        if (!cmd || !*cmd) return false;
+        if (!WaitNamedPipeW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", 500)) {
+            return false;
+        }
+        HANDLE hPipe = CreateFileW(
+            L"\\\\.\\pipe\\MTTVirtualDisplayPipe",
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        DWORD bytesToWrite = static_cast<DWORD>((std::wcslen(cmd) + 1) * sizeof(wchar_t));
+        DWORD written = 0;
+        BOOL ok = WriteFile(hPipe, cmd, bytesToWrite, &written, nullptr);
+        if (ok) {
+            FlushFileBuffers(hPipe);
+        }
+        CloseHandle(hPipe);
+        return ok && written == bytesToWrite;
+    }
+
+    static bool apply_monitor_dpi_percent(const MonitorSource& target, int dpiPercent) {
+        if (dpiPercent < 100 || dpiPercent > 300) return false;
+        std::wstring devW = utf8_to_wide(target.device_name);
+        if (devW.empty()) return false;
+
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(numPaths);
+
+        for (const auto& p : paths) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME sname{};
+            sname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            sname.header.size = sizeof(sname);
+            sname.header.adapterId = p.sourceInfo.adapterId;
+            sname.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&sname.header) != ERROR_SUCCESS) continue;
+            if (devW != sname.viewGdiDeviceName) continue;
+
+            struct DpiScaleGet {
+                DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+                int32_t minScaleRel;
+                int32_t curScaleRel;
+                int32_t maxScaleRel;
+            };
+            struct DpiScaleSet {
+                DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+                int32_t scaleRel;
+            };
+
+            DpiScaleGet getPkt{};
+            getPkt.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+            getPkt.header.size = sizeof(getPkt);
+            getPkt.header.adapterId = p.sourceInfo.adapterId;
+            getPkt.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&getPkt.header) != ERROR_SUCCESS) {
+                return false;
+            }
+
+            static constexpr int kDpiSteps[] = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+            constexpr int kStepCount = static_cast<int>(sizeof(kDpiSteps) / sizeof(kDpiSteps[0]));
+            int recIdx = -getPkt.minScaleRel;
+            if (recIdx < 0 || recIdx >= kStepCount) return false;
+
+            int bestIdx = 0;
+            int bestDiff = 999999;
+            for (int i = 0; i < kStepCount; ++i) {
+                int diff = std::abs(kDpiSteps[i] - dpiPercent);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = i;
+                }
+            }
+            int rel = std::max(getPkt.minScaleRel, std::min(getPkt.maxScaleRel, bestIdx - recIdx));
+
+            DpiScaleSet setPkt{};
+            setPkt.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+            setPkt.header.size = sizeof(setPkt);
+            setPkt.header.adapterId = p.sourceInfo.adapterId;
+            setPkt.header.id = p.sourceInfo.id;
+            setPkt.scaleRel = rel;
+            return DisplayConfigSetDeviceInfo(&setPkt.header) == ERROR_SUCCESS;
+        }
+        return false;
+    }
+
     static bool apply_monitor_resolution_raw(const MonitorSource& target, int width, int height, int hz, std::string& errOut) {
         std::wstring devW = utf8_to_wide(target.device_name);
         DEVMODEW dm{};
@@ -515,6 +650,9 @@ private:
                         std::string resErr;
                         apply_monitor_resolution_raw(m, spec.width, spec.height, spec.hz, resErr);
                     }
+                    if (spec.dpi >= 100) {
+                        apply_monitor_dpi_percent(m, spec.dpi);
+                    }
                 }
             }
         }
@@ -526,7 +664,8 @@ private:
             if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
                 int idx = std::atoi(m.id.c_str() + 7) - 1;
                 if (idx >= 0 && idx < 4) {
-                    m_virtualSlots[idx] = { m.width, m.height, m.refresh_hz, true };
+                    int prevDpi = m_virtualSlots[idx].dpi;
+                    m_virtualSlots[idx] = { m.width, m.height, m.refresh_hz, prevDpi, true };
                 }
             }
         }
@@ -536,6 +675,7 @@ private:
                     m_virtualSlots[k].width = m_virtualSlots[0].width;
                     m_virtualSlots[k].height = m_virtualSlots[0].height;
                     m_virtualSlots[k].hz = m_virtualSlots[0].hz;
+                    m_virtualSlots[k].dpi = m_virtualSlots[0].dpi;
                 }
             }
         }
@@ -676,6 +816,9 @@ private:
                     if (m.width != spec.width || m.height != spec.height || m.refresh_hz != spec.hz) {
                         std::string resErr;
                         apply_monitor_resolution_raw(m, spec.width, spec.height, spec.hz, resErr);
+                    }
+                    if (spec.dpi >= 100) {
+                        apply_monitor_dpi_percent(m, spec.dpi);
                     }
                 }
             }
@@ -1211,6 +1354,7 @@ private:
     bool m_headlessAutoVirt = false;
     int m_lastObservedAvailPhys = -1;
     int m_blackoutWakeAttempts = 0;
+    bool m_vddReloadedOnce = false;
 };
 
 } // namespace kokage

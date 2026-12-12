@@ -16,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace kokage {
@@ -33,6 +34,9 @@ constexpr uint16_t KDI_CMD_TOUCH_DOWN   = 10;
 constexpr uint16_t KDI_CMD_TOUCH_MOVE   = 11;
 constexpr uint16_t KDI_CMD_TOUCH_UP     = 12;
 constexpr uint16_t KDI_CMD_TOUCH_CANCEL = 13;
+constexpr uint16_t KDI_CMD_MOUSE_REL_MOVE = 14;
+constexpr uint16_t KDI_CMD_MOUSE_REL_BUTTON = 15;
+constexpr uint16_t KDI_CMD_MOUSE_REL_WHEEL = 16;
 constexpr uint16_t KDI_TOUCH_FLAG_FLUSH = 0x0100u;
 
 class HeldKeysTracker {
@@ -126,7 +130,13 @@ inline bool get_clipboard_utf8(std::string& outText) {
     return true;
 }
 
-inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV) {
+inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV, bool preservePrevious = false) {
+    std::string prevText;
+    bool hadPrev = false;
+    if (sendCtrlV && preservePrevious) {
+        hadPrev = get_clipboard_utf8(prevText);
+    }
+
     int wlen = utf8Text.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
     if (!utf8Text.empty() && wlen <= 0) return false;
 
@@ -172,6 +182,13 @@ inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV) {
         inps[3] = inps[0];
         inps[3].ki.dwFlags = KEYEVENTF_KEYUP;
         SendInput(4, inps, sizeof(INPUT));
+
+        if (preservePrevious && hadPrev && !prevText.empty()) {
+            std::thread([prev = std::move(prevText)]() {
+                Sleep(65);
+                set_clipboard_utf8(prev, false, false);
+            }).detach();
+        }
     }
     return true;
 }
@@ -219,6 +236,70 @@ inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX,
 
     SendInput(1, &inp, sizeof(INPUT));
 }
+
+struct RelativeMouseTracker {
+    float remX = 0.0f;
+    float remY = 0.0f;
+
+    void move(float dx, float dy, bool ensureInRect, const RECT& targetRect) {
+        if (ensureInRect) {
+            POINT pt{};
+            if (GetCursorPos(&pt) && !PtInRect(&targetRect, pt)) {
+                inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, 0.5f, 0.5f, targetRect);
+                remX = 0.0f;
+                remY = 0.0f;
+            }
+        }
+        remX += dx;
+        remY += dy;
+        int ix = static_cast<int>(remX);
+        int iy = static_cast<int>(remY);
+        remX -= static_cast<float>(ix);
+        remY -= static_cast<float>(iy);
+        if (ix != 0 || iy != 0) {
+            INPUT inp{};
+            inp.type = INPUT_MOUSE;
+            inp.mi.dx = ix;
+            inp.mi.dy = iy;
+            inp.mi.dwFlags = MOUSEEVENTF_MOVE;
+            SendInput(1, &inp, sizeof(INPUT));
+        }
+    }
+
+    static void button(int16_t actionCode) {
+        DWORD flags = 0;
+        switch (actionCode) {
+        case 1:  flags = MOUSEEVENTF_LEFTDOWN; break;
+        case -1: flags = MOUSEEVENTF_LEFTUP; break;
+        case 2:  flags = MOUSEEVENTF_RIGHTDOWN; break;
+        case -2: flags = MOUSEEVENTF_RIGHTUP; break;
+        case 3:  flags = MOUSEEVENTF_MIDDLEDOWN; break;
+        case -3: flags = MOUSEEVENTF_MIDDLEUP; break;
+        default: return;
+        }
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        inp.mi.dwFlags = flags;
+        SendInput(1, &inp, sizeof(INPUT));
+    }
+
+    static void wheel(int16_t vDelta, int16_t hDelta) {
+        if (vDelta != 0) {
+            INPUT inp{};
+            inp.type = INPUT_MOUSE;
+            inp.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            inp.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(vDelta));
+            SendInput(1, &inp, sizeof(INPUT));
+        }
+        if (hDelta != 0) {
+            INPUT inp{};
+            inp.type = INPUT_MOUSE;
+            inp.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            inp.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(hDelta));
+            SendInput(1, &inp, sizeof(INPUT));
+        }
+    }
+};
 
 class TouchInjector {
 public:

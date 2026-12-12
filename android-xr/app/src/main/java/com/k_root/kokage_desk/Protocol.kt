@@ -47,6 +47,7 @@ data class DisplayModeOption(
     val height: Int,
     val hz: Int,
     val label: String,
+    val dpi: Int = 0,
 )
 
 data class DisplayState(
@@ -54,6 +55,8 @@ data class DisplayState(
     val arOnlyMode: Boolean,
     val virtualCount: Int,
     val physicalActiveCount: Int,
+    val clearTextMode: Boolean = true,
+    val clearTextActive: Boolean = false,
 )
 
 data class WindowItem(
@@ -78,6 +81,7 @@ object KokageProtocol {
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2
     const val FLAG_HEVC = 4
+    const val FLAG_10BIT = 8
 
     const val CMD_REQUEST_IDR: Short = 1
     const val CMD_MOUSE_MOVE: Short = 2
@@ -92,6 +96,9 @@ object KokageProtocol {
     const val CMD_TOUCH_MOVE: Short = 11
     const val CMD_TOUCH_UP: Short = 12
     const val CMD_TOUCH_CANCEL: Short = 13
+    const val CMD_MOUSE_REL_MOVE: Short = 14
+    const val CMD_MOUSE_REL_BUTTON: Short = 15
+    const val CMD_MOUSE_REL_WHEEL: Short = 16
     const val TOUCH_FLAG_FLUSH: Int = 0x0100
 
     fun discoverHosts(timeoutMs: Int = 1500): List<DiscoveredHost> {
@@ -287,6 +294,8 @@ object KokageProtocol {
             arOnlyMode = o.optBoolean("ar_only_mode", false),
             virtualCount = o.optInt("virtual_count", 0),
             physicalActiveCount = o.optInt("physical_active_count", 0),
+            clearTextMode = o.optBoolean("clear_text_mode", true),
+            clearTextActive = o.optBoolean("clear_text_active", false),
         )
     }
 
@@ -390,14 +399,22 @@ object KokageProtocol {
         return postDisplayJson(ip, port, token, "/api/display/virtual_count", body)
     }
 
-    fun setMonitorResolution(ip: String, port: Int, token: String, id: String, width: Int, height: Int, hz: Int): DisplayState {
+    fun setMonitorResolution(ip: String, port: Int, token: String, id: String, width: Int, height: Int, hz: Int, dpi: Int = 0): DisplayState {
         val body = JSONObject().apply {
             put("id", id)
             put("width", width)
             put("height", height)
             put("hz", hz)
+            if (dpi > 0) put("dpi", dpi)
         }
         return postDisplayJson(ip, port, token, "/api/display/resolution", body)
+    }
+
+    fun setClearTextMode(ip: String, port: Int, token: String, enabled: Boolean): DisplayState {
+        val body = JSONObject().apply {
+            put("enabled", enabled)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/cleartype", body)
     }
 
     fun fetchHostClipboard(ip: String, port: Int, token: String): String {
@@ -418,8 +435,8 @@ object KokageProtocol {
         }
     }
 
-    fun pushHostClipboard(ip: String, port: Int, token: String, text: String, paste: Boolean): Boolean {
-        val url = URL("http://$ip:$port/api/clipboard?paste=${if (paste) 1 else 0}")
+    fun pushHostClipboard(ip: String, port: Int, token: String, text: String, paste: Boolean, preserve: Boolean = false): Boolean {
+        val url = URL("http://$ip:$port/api/clipboard?paste=${if (paste) 1 else 0}&preserve=${if (preserve) 1 else 0}")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 3000

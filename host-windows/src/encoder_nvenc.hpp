@@ -27,7 +27,7 @@ public:
 
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              bool preferHevc = true) {
+              bool preferHevc = true, bool prefer10Bit = false) {
         shutdown();
         if (!d3dDevice || !d3dContext) return false;
 
@@ -71,22 +71,45 @@ public:
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
 
-        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS sessionParams{};
-        sessionParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-        sessionParams.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
-        sessionParams.device = m_device.get();
-        sessionParams.apiVersion = NVENCAPI_VERSION;
-        if (m_fn.nvEncOpenEncodeSessionEx(&sessionParams, &m_enc) != NV_ENC_SUCCESS || !m_enc) {
+        if (!open_nvenc_session()) {
             shutdown();
             return false;
         }
 
-        if (preferHevc && try_init_codec(true)) {
-            m_isHevc = true;
-            return true;
+        if (preferHevc && prefer10Bit) {
+            if (try_init_codec(true, true, false)) {
+                m_isHevc = true;
+                m_is10Bit = true;
+                m_name = "NVENC Direct D3D11 10-bit";
+                return true;
+            }
+            if (reopen_nvenc_session() && try_init_codec(true, true, true)) {
+                m_isHevc = true;
+                m_is10Bit = true;
+                m_name = "NVENC Direct D3D11 10-bit";
+                return true;
+            }
+            if (!reopen_nvenc_session()) {
+                shutdown();
+                return false;
+            }
         }
-        if (try_init_codec(false)) {
+        if (preferHevc) {
+            if (try_init_codec(true, false, false)) {
+                m_isHevc = true;
+                m_is10Bit = false;
+                m_name = "NVENC Direct D3D11";
+                return true;
+            }
+            if (!reopen_nvenc_session()) {
+                shutdown();
+                return false;
+            }
+        }
+        if (try_init_codec(false, false, false)) {
             m_isHevc = false;
+            m_is10Bit = false;
+            m_name = "NVENC Direct D3D11";
             return true;
         }
 
@@ -95,18 +118,16 @@ public:
     }
 
     void shutdown() {
-        if (m_enc && m_fn.nvEncDestroyEncoder) {
-            if (m_bitstreamBuf && m_fn.nvEncDestroyBitstreamBuffer) {
-                m_fn.nvEncDestroyBitstreamBuffer(m_enc, m_bitstreamBuf);
-                m_bitstreamBuf = nullptr;
-            }
-            if (m_registeredRes && m_fn.nvEncUnregisterResource) {
-                m_fn.nvEncUnregisterResource(m_enc, m_registeredRes);
-                m_registeredRes = nullptr;
-            }
-            m_fn.nvEncDestroyEncoder(m_enc);
-            m_enc = nullptr;
-        }
+        close_nvenc_session();
+        m_vpInView = nullptr;
+        m_vpOutView = nullptr;
+        m_vp = nullptr;
+        m_vpEnum = nullptr;
+        m_videoCtx = nullptr;
+        m_videoDev = nullptr;
+        m_lastVpW = 0;
+        m_lastVpH = 0;
+        m_use10BitSurface = false;
         m_inputTex = nullptr;
         m_context = nullptr;
         m_device = nullptr;
@@ -116,12 +137,14 @@ public:
         }
         std::memset(&m_fn, 0, sizeof(m_fn));
         m_isHevc = false;
+        m_is10Bit = false;
         m_firstFrame = true;
         m_forceIdr.store(false);
     }
 
     bool is_hardware() const { return m_enc != nullptr; }
     bool is_hevc() const { return m_isHevc; }
+    bool is_10bit() const { return m_is10Bit; }
     const std::string& encoder_name() const { return m_name; }
     uint32_t enc_width() const { return m_encW; }
     uint32_t enc_height() const { return m_encH; }
@@ -155,8 +178,14 @@ public:
         uint32_t copyH = std::min(texH, m_encH);
         if (copyW == 0 || copyH == 0) return false;
 
-        D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
-        m_context->CopySubresourceRegion(m_inputTex.get(), 0, 0, 0, 0, bgraTex, 0, &box);
+        if (m_use10BitSurface) {
+            if (!convert_bgra_to_10bit(bgraTex, texW, texH, copyW, copyH)) {
+                return false;
+            }
+        } else {
+            D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
+            m_context->CopySubresourceRegion(m_inputTex.get(), 0, 0, 0, 0, bgraTex, 0, &box);
+        }
 
         NV_ENC_MAP_INPUT_RESOURCE mapRes{};
         mapRes.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -214,24 +243,129 @@ public:
         outFrame.pts_us = ptsUs;
         outFrame.is_keyframe = isKey;
         outFrame.is_hevc = m_isHevc;
+        outFrame.is_10bit = m_is10Bit;
         return !outFrame.data.empty();
     }
 
 private:
+    bool open_nvenc_session() {
+        if (!m_fn.nvEncOpenEncodeSessionEx || !m_device) return false;
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS sessionParams{};
+        sessionParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        sessionParams.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        sessionParams.device = m_device.get();
+        sessionParams.apiVersion = NVENCAPI_VERSION;
+        return m_fn.nvEncOpenEncodeSessionEx(&sessionParams, &m_enc) == NV_ENC_SUCCESS && m_enc != nullptr;
+    }
+
+    void close_nvenc_session() {
+        if (m_enc && m_fn.nvEncDestroyEncoder) {
+            if (m_bitstreamBuf && m_fn.nvEncDestroyBitstreamBuffer) {
+                m_fn.nvEncDestroyBitstreamBuffer(m_enc, m_bitstreamBuf);
+                m_bitstreamBuf = nullptr;
+            }
+            if (m_registeredRes && m_fn.nvEncUnregisterResource) {
+                m_fn.nvEncUnregisterResource(m_enc, m_registeredRes);
+                m_registeredRes = nullptr;
+            }
+            m_fn.nvEncDestroyEncoder(m_enc);
+            m_enc = nullptr;
+        }
+        m_inputTex = nullptr;
+        m_vpInView = nullptr;
+        m_vpOutView = nullptr;
+        m_vp = nullptr;
+        m_vpEnum = nullptr;
+        m_videoCtx = nullptr;
+        m_videoDev = nullptr;
+        m_lastVpW = 0;
+        m_lastVpH = 0;
+    }
+
+    bool reopen_nvenc_session() {
+        close_nvenc_session();
+        return open_nvenc_session();
+    }
+
+    bool supports_10bit_hevc() {
+        if (!m_enc || !m_fn.nvEncGetEncodeCaps) return false;
+        NV_ENC_CAPS_PARAM capsParam{};
+        capsParam.version = NV_ENC_CAPS_PARAM_VER;
+        capsParam.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+        int val = 0;
+        if (m_fn.nvEncGetEncodeCaps(m_enc, NV_ENC_CODEC_HEVC_GUID, &capsParam, &val) != NV_ENC_SUCCESS) {
+            return false;
+        }
+        return val > 0;
+    }
+
+    bool init_10bit_video_processor() {
+        if (FAILED(m_device->QueryInterface(IID_PPV_ARGS(m_videoDev.put())))) return false;
+        if (FAILED(m_context->QueryInterface(IID_PPV_ARGS(m_videoCtx.put())))) return false;
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+        desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        desc.InputWidth = m_encW;
+        desc.InputHeight = m_encH;
+        desc.OutputWidth = m_encW;
+        desc.OutputHeight = m_encH;
+        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+
+        if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&desc, m_vpEnum.put()))) return false;
+        if (FAILED(m_videoDev->CreateVideoProcessor(m_vpEnum.get(), 0, m_vp.put()))) return false;
+
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
+        ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ovDesc.Texture2D.MipSlice = 0;
+        if (FAILED(m_videoDev->CreateVideoProcessorOutputView(m_inputTex.get(), m_vpEnum.get(), &ovDesc, m_vpOutView.put()))) {
+            return false;
+        }
+        return true;
+    }
+
+    bool convert_bgra_to_10bit(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH, uint32_t copyW, uint32_t copyH) {
+        if (!m_videoDev || !m_videoCtx || !m_vp || !m_vpEnum || !m_vpOutView) return false;
+        if (texW != m_lastVpW || texH != m_lastVpH || !m_vpInView) {
+            m_vpInView = nullptr;
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+            ivDesc.FourCC = 0;
+            ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ivDesc.Texture2D.MipSlice = 0;
+            if (FAILED(m_videoDev->CreateVideoProcessorInputView(bgraTex, m_vpEnum.get(), &ivDesc, m_vpInView.put()))) {
+                return false;
+            }
+            m_lastVpW = texW;
+            m_lastVpH = texH;
+        }
+        RECT srcRect{ 0, 0, static_cast<LONG>(copyW), static_cast<LONG>(copyH) };
+        RECT dstRect{ 0, 0, static_cast<LONG>(copyW), static_cast<LONG>(copyH) };
+        m_videoCtx->VideoProcessorSetStreamSourceRect(m_vp.get(), 0, TRUE, &srcRect);
+        m_videoCtx->VideoProcessorSetStreamDestRect(m_vp.get(), 0, TRUE, &dstRect);
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = m_vpInView.get();
+        return SUCCEEDED(m_videoCtx->VideoProcessorBlt(m_vp.get(), m_vpOutView.get(), 0, 1, &stream));
+    }
+
     static void apply_rc_params(NV_ENC_CONFIG& cfg, uint32_t bitrate, uint32_t fps, bool isHevc) {
         cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         cfg.rcParams.averageBitRate = std::max<uint32_t>(1000000u, static_cast<uint32_t>(static_cast<uint64_t>(bitrate) * 3ULL / 4ULL));
         cfg.rcParams.maxBitRate = bitrate;
-        uint32_t vbv = std::max<uint32_t>(static_cast<uint32_t>(static_cast<uint64_t>(bitrate) * 2ULL / std::max<uint32_t>(1u, fps)), 250000u);
+        uint32_t vbv = std::max<uint32_t>(static_cast<uint32_t>(static_cast<uint64_t>(bitrate) * 5ULL / (4ULL * std::max<uint32_t>(1u, fps))), 250000u);
         cfg.rcParams.vbvBufferSize = vbv;
         cfg.rcParams.vbvInitialDelay = vbv;
         cfg.rcParams.zeroReorderDelay = 1;
+        cfg.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         cfg.rcParams.enableMinQP = 1;
-        cfg.rcParams.minQP = isHevc ? NV_ENC_QP{ 22, 22, 22 } : NV_ENC_QP{ 18, 18, 18 };
+        cfg.rcParams.minQP = isHevc ? NV_ENC_QP{ 19, 19, 19 } : NV_ENC_QP{ 18, 18, 18 };
         cfg.rcParams.enableAQ = 1;
     }
 
-    bool try_init_codec(bool useHevc) {
+    bool try_init_codec(bool useHevc, bool use10Bit, bool use10BitSurface) {
+        if (useHevc && use10Bit && !supports_10bit_hevc()) {
+            return false;
+        }
         GUID codecGuid = useHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
         GUID presetGuid = NV_ENC_PRESET_P2_GUID;
 
@@ -250,6 +384,7 @@ private:
         apply_rc_params(m_encodeConfig, m_bitrate, m_fps, useHevc);
 
         if (useHevc) {
+            m_encodeConfig.profileGUID = use10Bit ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
             auto& hevc = m_encodeConfig.encodeCodecConfig.hevcConfig;
             hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
             hevc.repeatSPSPPS = 1;
@@ -257,6 +392,8 @@ private:
             hevc.sliceModeData = 4;
             hevc.chromaFormatIDC = 1;
             hevc.maxNumRefFramesInDPB = 2;
+            hevc.outputBitDepth = use10Bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+            hevc.inputBitDepth = (use10Bit && use10BitSurface) ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
             hevc.hevcVUIParameters.videoSignalTypePresentFlag = 1;
             hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
             hevc.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -298,16 +435,21 @@ private:
             return false;
         }
 
+        m_use10BitSurface = (useHevc && use10Bit && use10BitSurface);
         D3D11_TEXTURE2D_DESC td{};
         td.Width = m_encW;
         td.Height = m_encH;
         td.MipLevels = 1;
         td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.Format = m_use10BitSurface ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         if (FAILED(m_device->CreateTexture2D(&td, nullptr, m_inputTex.put()))) {
+            return false;
+        }
+
+        if (m_use10BitSurface && !init_10bit_video_processor()) {
             return false;
         }
 
@@ -318,7 +460,7 @@ private:
         reg.height = m_encH;
         reg.pitch = 0;
         reg.resourceToRegister = m_inputTex.get();
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
+        reg.bufferFormat = m_use10BitSurface ? NV_ENC_BUFFER_FORMAT_ABGR10 : NV_ENC_BUFFER_FORMAT_ARGB;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         if (m_fn.nvEncRegisterResource(m_enc, &reg) != NV_ENC_SUCCESS) {
             return false;
@@ -341,6 +483,13 @@ private:
     winrt::com_ptr<ID3D11Device> m_device;
     winrt::com_ptr<ID3D11DeviceContext> m_context;
     winrt::com_ptr<ID3D11Texture2D> m_inputTex;
+    winrt::com_ptr<ID3D11VideoDevice> m_videoDev;
+    winrt::com_ptr<ID3D11VideoContext> m_videoCtx;
+    winrt::com_ptr<ID3D11VideoProcessorEnumerator> m_vpEnum;
+    winrt::com_ptr<ID3D11VideoProcessor> m_vp;
+    winrt::com_ptr<ID3D11VideoProcessorInputView> m_vpInView;
+    winrt::com_ptr<ID3D11VideoProcessorOutputView> m_vpOutView;
+    uint32_t m_lastVpW = 0, m_lastVpH = 0;
     NV_ENC_REGISTERED_PTR m_registeredRes = nullptr;
     NV_ENC_OUTPUT_PTR m_bitstreamBuf = nullptr;
 
@@ -353,6 +502,8 @@ private:
     uint32_t m_fps = 60;
     uint32_t m_bitrate = 50000000;
     bool m_isHevc = false;
+    bool m_is10Bit = false;
+    bool m_use10BitSurface = false;
     bool m_firstFrame = true;
     std::atomic<bool> m_forceIdr{ false };
 };
@@ -361,9 +512,9 @@ class VideoEncoder {
 public:
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              const LUID* adapterLuid = nullptr, bool preferHevc = true) {
+              const LUID* adapterLuid = nullptr, bool preferHevc = true, bool prefer10Bit = false) {
         shutdown();
-        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, preferHevc)) {
+        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, preferHevc, prefer10Bit)) {
             m_useNvenc = true;
             return true;
         }
@@ -383,6 +534,7 @@ public:
 
     bool is_hardware() const { return m_useNvenc ? m_nvenc.is_hardware() : m_mf.is_hardware(); }
     bool is_hevc() const { return m_useNvenc ? m_nvenc.is_hevc() : m_mf.is_hevc(); }
+    bool is_10bit() const { return m_useNvenc ? m_nvenc.is_10bit() : false; }
     const std::string& encoder_name() const { return m_useNvenc ? m_nvenc.encoder_name() : m_mf.encoder_name(); }
     uint32_t enc_width() const { return m_useNvenc ? m_nvenc.enc_width() : m_mf.enc_width(); }
     uint32_t enc_height() const { return m_useNvenc ? m_nvenc.enc_height() : m_mf.enc_height(); }
