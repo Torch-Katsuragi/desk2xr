@@ -258,12 +258,15 @@ public:
                 m_preArVirtualCount = m_userRequestedVirtualCount;
                 snapshot_physical_locked(mons);
             }
-            int targetVirt = std::max(1, std::max(curVirt, requestedVirtualCount));
-            if (curVirt < targetVirt) {
+            int targetVirt = (requestedVirtualCount > 0)
+                ? std::min(4, requestedVirtualCount)
+                : std::max(1, m_userRequestedVirtualCount);
+            if (curVirt != targetVirt) {
                 if (!set_virtual_count_locked(targetVirt, errOut)) {
                     return false;
                 }
             }
+            m_desiredVirtualCount = targetVirt;
             mons = enumerate_monitors();
             curVirt = 0;
             for (const auto& m : mons) {
@@ -391,6 +394,8 @@ private:
     }
 
     bool apply_virtual_only_ccd_locked(std::string& errOut) {
+        sync_virtual_slots_from_active(enumerate_monitors());
+
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
             errOut = "query_display_config_size_failed";
@@ -405,13 +410,27 @@ private:
         paths.resize(numPaths);
         modes.resize(numModes);
 
+        std::vector<DISPLAYCONFIG_PATH_INFO> vddPaths;
+        for (const auto& p : paths) {
+            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+                vddPaths.push_back(p);
+            }
+        }
+        std::sort(vddPaths.begin(), vddPaths.end(), [](const DISPLAYCONFIG_PATH_INFO& a, const DISPLAYCONFIG_PATH_INFO& b) {
+            return a.targetInfo.id < b.targetInfo.id;
+        });
+
+        using AdapterKey = std::pair<LONG, DWORD>;
+        std::set<std::pair<AdapterKey, UINT32>> seenTargets;
+        int maxKeep = std::max(1, std::min(4, m_desiredVirtualCount));
         std::vector<DISPLAYCONFIG_PATH_INFO> keptPaths;
         std::vector<DISPLAYCONFIG_MODE_INFO> keptModes;
         LONG nextX = 0;
-        for (auto p : paths) {
-            if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE) || !is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
-                continue;
-            }
+        for (auto p : vddPaths) {
+            if (keptPaths.size() >= static_cast<size_t>(maxKeep)) break;
+            AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+            if (!seenTargets.insert({ tak, p.targetInfo.id }).second) continue;
+
             UINT32 sIdx = p.sourceInfo.modeInfoIdx;
             if (sIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && sIdx < modes.size() &&
                 modes[sIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
@@ -435,11 +454,33 @@ private:
         LONG rc = SetDisplayConfig(
             static_cast<UINT32>(keptPaths.size()), keptPaths.data(),
             static_cast<UINT32>(keptModes.size()), keptModes.data(),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
         );
+        if (rc != ERROR_SUCCESS) {
+            rc = SetDisplayConfig(
+                static_cast<UINT32>(keptPaths.size()), keptPaths.data(),
+                static_cast<UINT32>(keptModes.size()), keptModes.data(),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+            );
+        }
         if (rc != ERROR_SUCCESS) {
             errOut = "set_display_config_ar_only_failed_" + std::to_string(rc);
             return false;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        auto mons = enumerate_monitors();
+        for (const auto& m : mons) {
+            if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
+                int idx = std::atoi(m.id.c_str() + 7) - 1;
+                if (idx >= 0 && idx < 4) {
+                    const auto& spec = m_virtualSlots[idx];
+                    if (spec.customized && (m.width != spec.width || m.height != spec.height || m.refresh_hz != spec.hz)) {
+                        std::string resErr;
+                        apply_monitor_resolution_raw(m, spec.width, spec.height, spec.hz, resErr);
+                    }
+                }
+            }
         }
         return true;
     }
@@ -571,7 +612,8 @@ private:
         }
 
         UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-        if (!m_arOnlyMode.load() && count == 0 && physInDesired > 0) {
+        if ((!m_arOnlyMode.load() && count == 0 && physInDesired > 0) ||
+            (m_arOnlyMode.load() && count >= 1)) {
             sdcFlags |= SDC_SAVE_TO_DATABASE;
         }
         LONG rc = SetDisplayConfig(
@@ -585,7 +627,7 @@ private:
         }
 
         if (!m_arOnlyMode.load() && count == 0 && physInDesired > 0) {
-            ensure_physical_primary_locked(false);
+            ensure_physical_primary_locked(true);
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -1013,8 +1055,46 @@ private:
         }
     }
 
+    static LRESULT CALLBACK guard_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<DisplayTopologyManager*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_QUERYENDSESSION) {
+            if (self && self->m_arOnlyMode.load()) {
+                std::printf("[display] WM_QUERYENDSESSION received -> restoring physical displays before shutdown/reboot!\n");
+                std::fflush(stdout);
+                std::string err;
+                self->set_ar_only_mode(false, 0, err);
+            }
+            return TRUE;
+        }
+        if (msg == WM_ENDSESSION) {
+            if (wParam != FALSE && self && self->m_arOnlyMode.load()) {
+                std::string err;
+                self->set_ar_only_mode(false, 0, err);
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
     void hotkey_loop() {
         m_hotkeyTid.store(GetCurrentThreadId());
+
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = &DisplayTopologyManager::guard_wnd_proc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = L"KokageDeskDisplayGuardClass";
+        RegisterClassW(&wc);
+        HWND guardHwnd = CreateWindowExW(
+            0, L"KokageDeskDisplayGuardClass", L"KokageDeskDisplayGuard",
+            WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, this
+        );
+
         BOOL regOk = RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'R');
         if (regOk) {
             std::printf("[display] Emergency display restore hotkey registered: Ctrl+Alt+Shift+R\n");
@@ -1031,10 +1111,16 @@ private:
                 std::string err;
                 set_ar_only_mode(false, 0, err);
                 MessageBeep(MB_OK);
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
         if (regOk) {
             UnregisterHotKey(nullptr, 1);
+        }
+        if (guardHwnd) {
+            DestroyWindow(guardHwnd);
         }
         m_hotkeyTid.store(0);
     }
