@@ -371,11 +371,8 @@ public:
 
         auto initMons = enumerate_monitors();
         sync_virtual_slots_from_active(initMons);
-        int curVirt = 0;
-        for (const auto& m : initMons) {
-            if (m.is_virtual) curVirt++;
-        }
-        m_desiredVirtualCount = (curVirt >= 0 && curVirt <= 4) ? curVirt : 0;
+        m_activeVirtualSlots = detect_active_virtual_slots_locked(initMons);
+        m_desiredVirtualCount = static_cast<int>(m_activeVirtualSlots.size());
 
         m_watchdogThread = std::thread(&DisplayTopologyManager::watchdog_loop, this);
         m_hotkeyThread = std::thread(&DisplayTopologyManager::hotkey_loop, this);
@@ -438,16 +435,124 @@ public:
         return oss.str();
     }
 
-    bool set_virtual_count(int count, std::string& errOut) {
+    bool set_virtual_count(
+        int count, std::string& errOut,
+        int defW = 0, int defH = 0, int defHz = 0, int defDpi = 0
+    ) {
         std::lock_guard<std::mutex> lock(m_mutex);
+        auto mons = enumerate_monitors();
+        sync_virtual_slots_from_active(mons);
+        std::set<int> activeBefore = detect_active_virtual_slots_locked(mons);
+        apply_default_spec_to_inactive_slots_locked(activeBefore, defW, defH, defHz, defDpi);
         m_userRequestedVirtualCount = std::max(0, std::min(4, count));
         m_headlessAutoVirt = false;
-        return set_virtual_count_locked(count, errOut);
+        return set_virtual_count_locked(count, errOut, false);
+    }
+
+    bool add_virtual_monitor(std::string& outAddedId, std::string& errOut,
+                             int reqW = 0, int reqH = 0, int reqHz = 0, int reqDpi = 0) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        outAddedId.clear();
+        m_headlessAutoVirt = false;
+
+        auto availVddTargets = collect_sorted_vdd_targets();
+        if (availVddTargets.empty()) {
+            errOut = "vdd_targets_unavailable";
+            return false;
+        }
+        auto mons = enumerate_monitors();
+        sync_virtual_slots_from_active(mons);
+        std::set<int> activeSlots = detect_active_virtual_slots_locked(mons);
+        int maxSlots = std::min(4, static_cast<int>(availVddTargets.size()));
+        int nextSlot = -1;
+        for (int s = 0; s < maxSlots; ++s) {
+            if (!activeSlots.count(s)) {
+                nextSlot = s;
+                break;
+            }
+        }
+        if (nextSlot < 0) {
+            errOut = "max_virtual_monitors_reached";
+            return false;
+        }
+
+        apply_default_spec_to_inactive_slots_locked(activeSlots, reqW, reqH, reqHz, reqDpi);
+
+        std::set<int> nextSlots = activeSlots;
+        nextSlots.insert(nextSlot);
+        m_userRequestedVirtualCount = static_cast<int>(nextSlots.size());
+        if (!apply_virtual_slots_locked(nextSlots, errOut, false)) {
+            return false;
+        }
+        recompact_layout_after_resize_locked();
+        bump_topology_epoch();
+        outAddedId = "VIRTUAL" + std::to_string(nextSlot + 1);
+        std::printf("[display] Added virtual monitor %s (active=%zu)\n", outAddedId.c_str(), nextSlots.size());
+        std::fflush(stdout);
+        return true;
+    }
+
+    bool remove_virtual_monitor(const std::string& id, std::string& errOut) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto mons = enumerate_monitors();
+        sync_virtual_slots_from_active(mons);
+
+        const MonitorSource* target = nullptr;
+        for (const auto& m : mons) {
+            if (m.id == id || m.device_name == id) {
+                target = &m;
+                break;
+            }
+        }
+        if (!target) {
+            errOut = "monitor_not_found";
+            return false;
+        }
+        if (!target->is_virtual) {
+            errOut = "not_virtual_monitor";
+            return false;
+        }
+
+        int targetSlot = parse_virtual_slot_idx(target->id);
+        std::set<int> activeSlots = detect_active_virtual_slots_locked(mons);
+        if (targetSlot < 0 || !activeSlots.count(targetSlot)) {
+            errOut = "virtual_slot_not_found";
+            return false;
+        }
+
+        if (m_arOnlyMode.load() && activeSlots.size() <= 1) {
+            errOut = "cannot_remove_last_in_ar_only";
+            return false;
+        }
+
+        int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
+        if (query_ccd_counts(availPhys, activePhys, availVirt, activeVirt) &&
+            availPhys == 0 && activePhys == 0 && activeSlots.size() <= 1) {
+            errOut = "cannot_remove_last_headless_display";
+            return false;
+        }
+
+        std::string removedId = target->id;
+        std::set<int> nextSlots = activeSlots;
+        nextSlots.erase(targetSlot);
+        m_savedLayoutById.erase(removedId);
+        m_headlessAutoVirt = false;
+        m_userRequestedVirtualCount = static_cast<int>(nextSlots.size());
+
+        if (!apply_virtual_slots_locked(nextSlots, errOut)) {
+            return false;
+        }
+        m_virtualSlots[targetSlot] = m_defaultVirtualSpec.customized ? m_defaultVirtualSpec : VirtualModeSpec{};
+        recompact_layout_after_resize_locked();
+        bump_topology_epoch();
+        std::printf("[display] Removed virtual monitor %s (remaining=%zu)\n", removedId.c_str(), nextSlots.size());
+        std::fflush(stdout);
+        return true;
     }
 
     bool set_monitor_resolution(const std::string& id, int width, int height, int hz, std::string& errOut, int dpiPercent = 0) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (width < 640 || height < 480 || hz < 30 || hz > 240) {
+        if (width < 480 || height < 480 || std::max(width, height) < 640 || hz < 30 || hz > 240) {
             errOut = "invalid_resolution";
             return false;
         }
@@ -468,34 +573,16 @@ public:
             return false;
         }
 
+        ensure_vdd_extra_resolutions_xml(true, width, height, hz);
+        mons = enumerate_monitors();
+        target = findTarget(mons, id);
+        if (!target || !target->is_virtual) {
+            errOut = "monitor_not_found_after_reload";
+            return false;
+        }
+
         if (!apply_monitor_resolution_raw(*target, width, height, hz, errOut)) {
-            if (!m_vddReloadedOnce && errOut == "change_display_settings_failed_-2") {
-                m_vddReloadedOnce = true;
-                std::printf("[display] Mode %dx%d@%dHz missing in VDD; sending RELOAD_DRIVER to pipe...\n", width, height, hz);
-                std::fflush(stdout);
-                if (send_vdd_pipe_command(L"RELOAD_DRIVER")) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-                    std::string topoErr;
-                    if (m_arOnlyMode.load()) {
-                        apply_virtual_only_ccd_locked(topoErr);
-                    } else if (m_desiredVirtualCount > 0) {
-                        set_virtual_count_locked(m_desiredVirtualCount, topoErr);
-                    }
-                    mons = enumerate_monitors();
-                    target = findTarget(mons, id);
-                    if (!target || !target->is_virtual) {
-                        errOut = "monitor_not_found_after_reload";
-                        return false;
-                    }
-                    if (!apply_monitor_resolution_raw(*target, width, height, hz, errOut)) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+            return false;
         }
 
         bool dpiApplied = false;
@@ -910,10 +997,17 @@ public:
         return res;
     }
 
-    bool set_ar_only_mode(bool enable, int requestedVirtualCount, std::string& errOut) {
+    bool set_ar_only_mode(
+        bool enable, int requestedVirtualCount, std::string& errOut,
+        int defW = 0, int defH = 0, int defHz = 0, int defDpi = 0
+    ) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (enable) {
             auto mons = enumerate_monitors();
+            sync_virtual_slots_from_active(mons);
+            std::set<int> activeBefore = detect_active_virtual_slots_locked(mons);
+            apply_default_spec_to_inactive_slots_locked(activeBefore, defW, defH, defHz, defDpi);
+
             int curVirt = 0;
             int curPhys = 0;
             for (const auto& m : mons) {
@@ -922,28 +1016,27 @@ public:
             }
             if (curPhys > 0) {
                 m_preArVirtualCount = m_userRequestedVirtualCount;
+                m_preArVirtualSlots = activeBefore;
                 snapshot_physical_locked(mons);
             }
             int targetVirt = (requestedVirtualCount > 0)
                 ? std::min(4, requestedVirtualCount)
                 : std::max(1, m_userRequestedVirtualCount);
-            if (curVirt != targetVirt) {
-                if (!set_virtual_count_locked(targetVirt, errOut)) {
+            if (curVirt == 0) {
+                if (!set_virtual_count_locked(targetVirt, errOut, false)) {
                     return false;
                 }
             }
-            m_desiredVirtualCount = targetVirt;
             mons = enumerate_monitors();
-            curVirt = 0;
-            for (const auto& m : mons) {
-                if (m.is_virtual) curVirt++;
-            }
+            m_activeVirtualSlots = detect_active_virtual_slots_locked(mons);
+            m_desiredVirtualCount = static_cast<int>(m_activeVirtualSlots.size());
+            curVirt = m_desiredVirtualCount;
             if (curVirt < 1) {
                 errOut = "no_active_virtual_monitor";
                 return false;
             }
 
-            if (!apply_virtual_only_ccd_locked(errOut)) {
+            if (!apply_virtual_only_ccd_locked(errOut, false)) {
                 return false;
             }
 
@@ -957,6 +1050,13 @@ public:
             m_headlessAutoVirt = false;
             bool restored = restore_all_displays_locked(errOut, m_savedPhys.empty());
             m_arOnlyMode.store(false);
+            auto afterMons = enumerate_monitors();
+            std::set<int> activeAfter = detect_active_virtual_slots_locked(afterMons);
+            for (int s = 0; s < 4; ++s) {
+                if (!activeAfter.count(s)) {
+                    m_virtualSlots[s] = m_defaultVirtualSpec.customized ? m_defaultVirtualSpec : VirtualModeSpec{};
+                }
+            }
             bump_topology_epoch();
             DeleteFileA(m_flagPath.c_str());
             m_savedPaths.clear();
@@ -1048,27 +1148,27 @@ private:
     }
 
     static bool is_vdd_target(LUID adapterId, UINT32 targetId) {
-        DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
-        tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        tname.header.size = sizeof(tname);
-        tname.header.adapterId = adapterId;
-        tname.header.id = targetId;
-        if (DisplayConfigGetDeviceInfo(&tname.header) == ERROR_SUCCESS) {
-            if (wcsstr(tname.monitorDevicePath, L"MTT1337") != nullptr ||
-                wcsstr(tname.monitorFriendlyDeviceName, L"VDD") != nullptr) {
-                return true;
+        return is_vdd_ccd_target(adapterId, targetId);
+    }
+
+    static int parse_virtual_slot_idx(const std::string& id) {
+        if (id.rfind("VIRTUAL", 0) == 0 && id.size() >= 8) {
+            int num = std::atoi(id.c_str() + 7);
+            if (num >= 1 && num <= 8) return num - 1;
+        }
+        return -1;
+    }
+
+    static std::set<int> detect_active_virtual_slots_locked(const std::vector<MonitorSource>& mons) {
+        std::set<int> slots;
+        for (const auto& m : mons) {
+            if (!m.is_virtual) continue;
+            int idx = parse_virtual_slot_idx(m.id);
+            if (idx >= 0 && idx < 4) {
+                slots.insert(idx);
             }
         }
-        DISPLAYCONFIG_ADAPTER_NAME aname{};
-        aname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
-        aname.header.size = sizeof(aname);
-        aname.header.adapterId = adapterId;
-        if (DisplayConfigGetDeviceInfo(&aname.header) == ERROR_SUCCESS) {
-            if (wcsstr(aname.adapterDevicePath, L"MttVDD") != nullptr) {
-                return true;
-            }
-        }
-        return false;
+        return slots;
     }
 
     static bool send_vdd_pipe_command(const wchar_t* cmd) {
@@ -1180,11 +1280,11 @@ private:
                 return false;
             }
         }
-        auto tryApply = [&](int reqHz) -> LONG {
+        auto tryApply = [&](int reqHz, DWORD orient) -> LONG {
             DEVMODEW cand = dm;
             cand.dmPelsWidth = static_cast<DWORD>(width);
             cand.dmPelsHeight = static_cast<DWORD>(height);
-            cand.dmDisplayOrientation = (width < height) ? DMDO_90 : DMDO_DEFAULT;
+            cand.dmDisplayOrientation = orient;
             cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
             if (reqHz > 0) {
                 cand.dmDisplayFrequency = static_cast<DWORD>(reqHz);
@@ -1197,12 +1297,19 @@ private:
             return rc;
         };
 
-        LONG rc = tryApply(hz);
+        const DWORD primaryOrient = (width < height) ? DMDO_90 : DMDO_DEFAULT;
+        LONG rc = tryApply(hz, primaryOrient);
         if (rc != DISP_CHANGE_SUCCESSFUL && hz != 60) {
-            rc = tryApply(60);
+            rc = tryApply(60, primaryOrient);
         }
         if (rc != DISP_CHANGE_SUCCESSFUL) {
-            rc = tryApply(0);
+            rc = tryApply(0, primaryOrient);
+        }
+        if (rc != DISP_CHANGE_SUCCESSFUL && width < height) {
+            rc = tryApply(hz, DMDO_DEFAULT);
+            if (rc != DISP_CHANGE_SUCCESSFUL) {
+                rc = tryApply(0, DMDO_DEFAULT);
+            }
         }
         if (rc != DISP_CHANGE_SUCCESSFUL) {
             errOut = "change_display_settings_failed_" + std::to_string(rc);
@@ -1211,8 +1318,10 @@ private:
         return true;
     }
 
-    bool apply_virtual_only_ccd_locked(std::string& errOut) {
-        sync_virtual_slots_from_active(enumerate_monitors());
+    bool apply_virtual_only_ccd_locked(std::string& errOut, bool syncActiveFirst = true) {
+        if (syncActiveFirst) {
+            sync_virtual_slots_from_active(enumerate_monitors());
+        }
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
@@ -1240,12 +1349,10 @@ private:
 
         using AdapterKey = std::pair<LONG, DWORD>;
         std::set<std::pair<AdapterKey, UINT32>> seenTargets;
-        int maxKeep = std::max(1, std::min(4, m_desiredVirtualCount));
         std::vector<DISPLAYCONFIG_PATH_INFO> keptPaths;
         std::vector<DISPLAYCONFIG_MODE_INFO> keptModes;
         LONG nextX = 0;
         for (auto p : vddPaths) {
-            if (keptPaths.size() >= static_cast<size_t>(maxKeep)) break;
             AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
             if (!seenTargets.insert({ tak, p.targetInfo.id }).second) continue;
 
@@ -1307,33 +1414,60 @@ private:
         return true;
     }
 
-    void sync_virtual_slots_from_active(const std::vector<MonitorSource>& mons) {
-        for (const auto& m : mons) {
-            if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
-                int idx = std::atoi(m.id.c_str() + 7) - 1;
-                if (idx >= 0 && idx < 4) {
-                    int prevDpi = (m.dpi_percent >= 100) ? m.dpi_percent : m_virtualSlots[idx].dpi;
-                    m_virtualSlots[idx] = { m.width, m.height, m.refresh_hz, prevDpi, true };
-                }
-            }
+    void apply_default_spec_to_inactive_slots_locked(
+        const std::set<int>& activeSlots, int reqW, int reqH, int reqHz, int reqDpi
+    ) {
+        if (reqW >= 480 && reqH >= 480 && std::max(reqW, reqH) >= 640) {
+            int safeHz = (reqHz >= 30 && reqHz <= 240) ? reqHz : 72;
+            int safeDpi = (reqDpi >= 100 && reqDpi <= 300) ? reqDpi : 100;
+            ensure_vdd_extra_resolutions_xml(true, reqW, reqH, safeHz);
+            m_defaultVirtualSpec = { reqW, reqH, safeHz, safeDpi, true };
         }
-        if (m_virtualSlots[0].customized) {
-            for (int k = 1; k < 4; ++k) {
-                if (!m_virtualSlots[k].customized) {
-                    m_virtualSlots[k].width = m_virtualSlots[0].width;
-                    m_virtualSlots[k].height = m_virtualSlots[0].height;
-                    m_virtualSlots[k].hz = m_virtualSlots[0].hz;
-                    m_virtualSlots[k].dpi = m_virtualSlots[0].dpi;
+        if (m_defaultVirtualSpec.customized) {
+            for (int s = 0; s < 4; ++s) {
+                if (!activeSlots.count(s)) {
+                    m_virtualSlots[s] = m_defaultVirtualSpec;
                 }
             }
         }
     }
 
-    bool set_virtual_count_locked(int count, std::string& errOut) {
+    void sync_virtual_slots_from_active(const std::vector<MonitorSource>& mons) {
+        std::set<int> activeSlots;
+        for (const auto& m : mons) {
+            if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
+                int idx = std::atoi(m.id.c_str() + 7) - 1;
+                if (idx >= 0 && idx < 4) {
+                    activeSlots.insert(idx);
+                    int prevDpi = (m.dpi_percent >= 100) ? m.dpi_percent : m_virtualSlots[idx].dpi;
+                    m_virtualSlots[idx] = { m.width, m.height, m.refresh_hz, prevDpi, true };
+                }
+            }
+        }
+        if (m_defaultVirtualSpec.customized) {
+            for (int k = 0; k < 4; ++k) {
+                if (!activeSlots.count(k) && !m_virtualSlots[k].customized) {
+                    m_virtualSlots[k] = m_defaultVirtualSpec;
+                }
+            }
+        }
+    }
+
+    bool set_virtual_count_locked(int count, std::string& errOut, bool syncActiveFirst = true) {
         if (count < 0) count = 0;
         if (count > 4) count = 4;
         if (m_arOnlyMode.load() && count < 1) count = 1;
-        sync_virtual_slots_from_active(enumerate_monitors());
+        std::set<int> targetSlots;
+        for (int ti = 0; ti < count; ++ti) {
+            targetSlots.insert(ti);
+        }
+        return apply_virtual_slots_locked(std::move(targetSlots), errOut, syncActiveFirst);
+    }
+
+    bool apply_virtual_slots_locked(std::set<int> targetSlots, std::string& errOut, bool syncActiveFirst = true) {
+        if (syncActiveFirst) {
+            sync_virtual_slots_from_active(enumerate_monitors());
+        }
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
@@ -1365,12 +1499,19 @@ private:
             return a.second < b.second;
         });
 
-        if (availVddTargets.empty() && count > 0) {
+        std::set<int> sanitizedSlots;
+        int maxSlots = std::min(4, static_cast<int>(availVddTargets.size()));
+        for (int s : targetSlots) {
+            if (s >= 0 && s < maxSlots) {
+                sanitizedSlots.insert(s);
+            }
+        }
+        if (availVddTargets.empty() && !targetSlots.empty()) {
             errOut = "vdd_targets_unavailable";
             return false;
         }
-        if (static_cast<size_t>(count) > availVddTargets.size()) {
-            count = static_cast<int>(availVddTargets.size());
+        if (m_arOnlyMode.load() && sanitizedSlots.empty() && maxSlots > 0) {
+            sanitizedSlots.insert(0);
         }
 
         std::map<AdapterKey, std::set<UINT32>> usedSources;
@@ -1397,9 +1538,9 @@ private:
             }
         }
 
-        // Activate only the first `count` virtual targets (pure CCD toggle, zero driver restart)
-        for (int ti = 0; ti < count; ++ti) {
-            const auto& vTarget = availVddTargets[static_cast<size_t>(ti)];
+        // Activate exact requested virtual target slots (pure CCD toggle, zero driver restart)
+        for (int slotIdx : sanitizedSlots) {
+            const auto& vTarget = availVddTargets[static_cast<size_t>(slotIdx)];
             for (auto p : paths) {
                 AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
                 if (tak != vTarget.first || p.targetInfo.id != vTarget.second) continue;
@@ -1426,7 +1567,7 @@ private:
                     p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                     p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                     desired.push_back(p);
-                    count = 1;
+                    sanitizedSlots.insert(0);
                     break;
                 }
             }
@@ -1435,6 +1576,7 @@ private:
             }
         }
 
+        int count = static_cast<int>(sanitizedSlots.size());
         UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
         if ((!m_arOnlyMode.load() && count == 0 && physInDesired > 0) ||
             (m_arOnlyMode.load() && count >= 1)) {
@@ -1456,23 +1598,31 @@ private:
 
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         auto mons = enumerate_monitors();
+        bool anyResChanged = false;
         for (const auto& m : mons) {
             if (m.is_virtual && m.id.rfind("VIRTUAL", 0) == 0 && m.id.size() >= 8) {
                 int idx = std::atoi(m.id.c_str() + 7) - 1;
                 if (idx >= 0 && idx < 4) {
                     const auto& spec = m_virtualSlots[idx];
                     if (m.width != spec.width || m.height != spec.height || m.refresh_hz != spec.hz) {
+                        ensure_vdd_extra_resolutions_xml(true, spec.width, spec.height, spec.hz);
                         std::string resErr;
-                        apply_monitor_resolution_raw(m, spec.width, spec.height, spec.hz, resErr);
+                        if (apply_monitor_resolution_raw(m, spec.width, spec.height, spec.hz, resErr)) {
+                            anyResChanged = true;
+                        }
                     }
-                    if (spec.dpi >= 100) {
+                    if (spec.dpi >= 100 && m.dpi_percent != spec.dpi) {
                         apply_monitor_dpi_percent(m, spec.dpi);
                     }
                 }
             }
         }
+        m_activeVirtualSlots = sanitizedSlots;
         m_desiredVirtualCount = count;
         reapply_saved_layout_if_any_locked();
+        if (anyResChanged) {
+            recompact_layout_after_resize_locked();
+        }
         bump_topology_epoch();
         std::printf("[display] Virtual monitor count set to %d via CCD\n", count);
         std::fflush(stdout);
@@ -1670,6 +1820,8 @@ private:
         bool ok = false;
         int targetRestoreVirt = std::max(0, std::min(4, m_preArVirtualCount));
 
+        auto availVddTargets = collect_sorted_vdd_targets();
+
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
             std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
@@ -1682,11 +1834,23 @@ private:
                 std::set<std::pair<AdapterKey, UINT32>> activeTargets;
                 std::vector<DISPLAYCONFIG_PATH_INFO> desired;
 
-                // Keep up to m_preArVirtualCount virtual paths
+                // Keep virtual paths matching m_preArVirtualSlots (or up to m_preArVirtualCount)
                 int keptVirt = 0;
                 for (auto p : paths) {
                     if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
-                        if (keptVirt >= targetRestoreVirt) continue;
+                        bool shouldKeep = false;
+                        if (!m_preArVirtualSlots.empty()) {
+                            VddTargetKey key{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart, p.targetInfo.id };
+                            for (size_t ti = 0; ti < availVddTargets.size(); ++ti) {
+                                if (availVddTargets[ti] == key) {
+                                    shouldKeep = m_preArVirtualSlots.count(static_cast<int>(ti)) > 0;
+                                    break;
+                                }
+                            }
+                        } else {
+                            shouldKeep = (keptVirt < targetRestoreVirt);
+                        }
+                        if (!shouldKeep) continue;
                         AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
                         AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
                         if (!activeTargets.count({ tak, p.targetInfo.id }) && !usedSources[sak].count(p.sourceInfo.id)) {
@@ -1805,6 +1969,7 @@ private:
         }
         if (ok) {
             ensure_physical_primary_locked(preferHighestResPrimary);
+            m_activeVirtualSlots = m_preArVirtualSlots;
             m_desiredVirtualCount = m_preArVirtualCount;
         }
 
@@ -2119,7 +2284,10 @@ private:
     std::vector<DISPLAYCONFIG_PATH_INFO> m_savedPaths;
     std::vector<DISPLAYCONFIG_MODE_INFO> m_savedModes;
     std::vector<SavedPhysMonitor> m_savedPhys;
+    VirtualModeSpec m_defaultVirtualSpec{ 1920, 1080, 72, 100, false };
     VirtualModeSpec m_virtualSlots[4]{};
+    std::set<int> m_activeVirtualSlots;
+    std::set<int> m_preArVirtualSlots;
     std::map<std::string, std::pair<int, int>> m_savedLayoutById;
     int m_desiredVirtualCount = 0;
     int m_userRequestedVirtualCount = 0;

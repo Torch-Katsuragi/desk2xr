@@ -26,12 +26,14 @@ constexpr wchar_t DESK2XR_GUI_WND_CLASS[] = L"Desk2XRHostWindowClass";
 constexpr UINT WM_DESK2XR_PAIRED     = WM_APP + 1;
 constexpr UINT WM_DESK2XR_SHOW_EXIST = WM_APP + 2;
 constexpr UINT WM_DESK2XR_TRAY       = WM_APP + 3;
+constexpr UINT WM_DESK2XR_KB_STATE   = WM_APP + 4;
 
 constexpr UINT ID_TRAY_OPEN        = 1001;
 constexpr UINT ID_TRAY_REGEN_QR    = 1002;
 constexpr UINT ID_TRAY_AUTOSTART   = 1003;
 constexpr UINT ID_TRAY_RESTORE_MON = 1004;
 constexpr UINT ID_TRAY_EXIT        = 1005;
+constexpr UINT ID_TRAY_STOP_KB     = 1006;
 
 constexpr UINT ID_BTN_REGEN_QR     = 2001;
 constexpr UINT ID_BTN_QR_BRIGHT    = 2006;
@@ -41,6 +43,7 @@ constexpr UINT ID_BTN_HIDE         = 2004;
 constexpr UINT ID_BTN_EXIT         = 2005;
 constexpr UINT ID_BTN_LANG         = 2007;
 constexpr UINT ID_BTN_CARD_NEW_QR  = 2008;
+constexpr UINT ID_BTN_STOP_KB      = 2009;
 
 constexpr UINT ID_LANG_AUTO        = 3000;
 constexpr UINT ID_LANG_FIRST       = 3001;
@@ -196,7 +199,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
                 RegSetValueExW(hUninst, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
             };
             setStr(L"DisplayName", L"Desk2XR Host");
-            setStr(L"DisplayVersion", L"0.2.9");
+            setStr(L"DisplayVersion", L"0.3.0");
             setStr(L"Publisher", L"Torch-Katsuragi");
             setStr(L"DisplayIcon", dstExe);
             setStr(L"InstallLocation", instDir);
@@ -272,6 +275,7 @@ public:
         : m_srv(srv), m_startMinimized(startMinimized) {}
 
     ~Desk2XRHostGui() {
+        PcKeyboardBridgeSession::set_host_gui_window(nullptr, nullptr, 0);
         cleanup_tray();
         if (m_hIconSmall) DestroyIcon(m_hIconSmall);
         if (m_hIconLarge) DestroyIcon(m_hIconLarge);
@@ -301,7 +305,7 @@ public:
         RegisterClassExW(&wc);
 
         int baseW = 500;
-        int baseH = 630;
+        int baseH = 668;
         m_hwnd = CreateWindowExW(
             0, DESK2XR_GUI_WND_CLASS, L"Desk2XR Host",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -404,6 +408,14 @@ private:
         AppendMenuW(menu, MF_STRING, ID_TRAY_REGEN_QR, s.trayRegenQr);
         AppendMenuW(menu, MF_STRING | (is_autostart_enabled() ? MF_CHECKED : 0), ID_TRAY_AUTOSTART, s.trayAutostart);
         AppendMenuW(menu, MF_STRING, ID_TRAY_RESTORE_MON, s.trayRestoreMon);
+        bool trayUhid = false;
+        if (PcKeyboardBridgeSession::is_session_active(&trayUhid)) {
+            const wchar_t* kbLbl = nullptr;
+            const wchar_t* stopLbl = nullptr;
+            PcKeyboardBridgeSession::get_relay_labels(active_lang(), trayUhid, kbLbl, stopLbl);
+            std::wstring stopItem = std::wstring(kbLbl) + L" - " + stopLbl;
+            AppendMenuW(menu, MF_STRING, ID_TRAY_STOP_KB, stopItem.c_str());
+        }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
@@ -437,8 +449,26 @@ private:
         m_btnHide     = mkBtn(ID_BTN_HIDE);
         m_btnExit     = mkBtn(ID_BTN_EXIT);
         m_btnCardNewQr = mkBtn(ID_BTN_CARD_NEW_QR);
+        m_btnStopKb = CreateWindowExW(
+            0, L"BUTTON", L"",
+            WS_CHILD | BS_PUSHBUTTON,
+            0, 0, 68, 26, m_hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_BTN_STOP_KB)), hInst, nullptr
+        );
+        PcKeyboardBridgeSession::set_host_gui_window(m_hwnd, m_btnStopKb, WM_DESK2XR_KB_STATE);
         refresh_fonts_and_labels();
         layout_controls();
+    }
+
+    void update_kb_relay_controls() {
+        bool uhidOn = false;
+        bool kbOn = PcKeyboardBridgeSession::is_session_active(&uhidOn);
+        const wchar_t* lbl = nullptr;
+        const wchar_t* stopLbl = nullptr;
+        PcKeyboardBridgeSession::get_relay_labels(active_lang(), uhidOn, lbl, stopLbl);
+        if (m_btnStopKb) {
+            SetWindowTextW(m_btnStopKb, stopLbl);
+            ShowWindow(m_btnStopKb, kbOn ? SW_SHOW : SW_HIDE);
+        }
     }
 
     void update_qr_card_controls() {
@@ -475,7 +505,7 @@ private:
         m_hFontBody = CreateFontW(-scale_px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName);
 
-        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit, m_btnCardNewQr };
+        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit, m_btnCardNewQr, m_btnStopKb };
         for (HWND b : btns) {
             if (b) SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFontBody), TRUE);
         }
@@ -506,6 +536,7 @@ private:
         if (m_btnExit) SetWindowTextW(m_btnExit, s.btnExit);
         if (m_btnCardNewQr) SetWindowTextW(m_btnCardNewQr, s.trayRegenQr);
         update_qr_card_controls();
+        update_kb_relay_controls();
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
@@ -545,7 +576,15 @@ private:
             int cardH = scale_px(292);
             MoveWindow(m_btnCardNewQr, cardPad + scale_px(18), cardY + cardH - scale_px(46), cardW - scale_px(36), scale_px(34), TRUE);
         }
+        int kbBarH = scale_px(38);
+        int kbBarY = row1Y - gap - kbBarH;
+        if (m_btnStopKb) {
+            int stopW = scale_px(68);
+            int stopH = scale_px(26);
+            MoveWindow(m_btnStopKb, cw - pad - scale_px(8) - stopW, kbBarY + (kbBarH - stopH) / 2, stopW, stopH, TRUE);
+        }
         update_qr_card_controls();
+        update_kb_relay_controls();
     }
 
     void on_paint() {
@@ -683,6 +722,44 @@ private:
             g.DrawString(m_toastMsg.c_str(), -1, &subFont, toastRect, nullptr, &cyanBrush);
         }
 
+        bool kbUhid = false;
+        if (PcKeyboardBridgeSession::is_session_active(&kbUhid)) {
+            int ctrlPad = scale_px(16);
+            int btnH = scale_px(32);
+            int gap = scale_px(8);
+            int row2Y = ch - ctrlPad - btnH;
+            int row1Y = row2Y - gap - btnH;
+            int kbBarH = scale_px(38);
+            int kbBarY = row1Y - gap - kbBarH;
+            int kbBarW = cw - ctrlPad * 2;
+
+            Gdiplus::SolidBrush kbBg(Gdiplus::Color(255, 17, 24, 39));
+            Gdiplus::Pen kbBorder(Gdiplus::Color(255, 16, 185, 129), 1.5f);
+            g.FillRectangle(&kbBg, ctrlPad, kbBarY, kbBarW, kbBarH);
+            g.DrawRectangle(&kbBorder, static_cast<float>(ctrlPad), static_cast<float>(kbBarY),
+                            static_cast<float>(kbBarW), static_cast<float>(kbBarH));
+
+            int dotSz = scale_px(8);
+            int dotX = ctrlPad + scale_px(12);
+            int dotY = kbBarY + (kbBarH - dotSz) / 2;
+            Gdiplus::SolidBrush dotBrush(Gdiplus::Color(255, 16, 185, 129));
+            g.FillEllipse(&dotBrush, dotX, dotY, dotSz, dotSz);
+
+            const wchar_t* kbLbl = nullptr;
+            const wchar_t* stopLbl = nullptr;
+            PcKeyboardBridgeSession::get_relay_labels(lang, kbUhid, kbLbl, stopLbl);
+            int stopW = scale_px(68);
+            float txtX = static_cast<float>(dotX + dotSz + scale_px(8));
+            float txtMaxX = static_cast<float>(cw - ctrlPad - scale_px(14) - stopW);
+            Gdiplus::StringFormat sfKb;
+            sfKb.SetAlignment(Gdiplus::StringAlignmentNear);
+            sfKb.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfKb.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            Gdiplus::RectF kbTxtRc(txtX, static_cast<float>(kbBarY),
+                                  std::max(10.0f, txtMaxX - txtX), static_cast<float>(kbBarH));
+            g.DrawString(kbLbl, -1, &badgeFont, kbTxtRc, &sfKb, &whiteBrush);
+        }
+
         Gdiplus::Graphics screenG(hdc);
         screenG.DrawImage(&backBuf, 0, 0);
         EndPaint(m_hwnd, &ps);
@@ -783,6 +860,12 @@ private:
             case ID_TRAY_RESTORE_MON:
                 m_srv.force_restore_displays();
                 break;
+            case ID_BTN_STOP_KB:
+            case ID_TRAY_STOP_KB:
+                PcKeyboardBridgeSession::request_stop_from_host();
+                update_kb_relay_controls();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+                break;
             case ID_BTN_HIDE:
                 ShowWindow(m_hwnd, SW_HIDE);
                 break;
@@ -808,7 +891,7 @@ private:
         switch (msg) {
             case WM_CREATE: {
                 int w = self->scale_px(500);
-                int h = self->scale_px(630);
+                int h = self->scale_px(668);
                 SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
                 self->create_controls();
                 return 0;
@@ -825,8 +908,13 @@ private:
                         const HostStrings& s = self->active_strings();
                         SetWindowTextW(self->m_btnVdd, self->m_srv.is_vdd_installed() ? s.btnVddInstalled : s.btnVddInstall);
                     }
+                    self->update_kb_relay_controls();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
+                return 0;
+            case WM_DESK2XR_KB_STATE:
+                self->update_kb_relay_controls();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             case WM_COMMAND:
                 self->handle_command(LOWORD(wParam));
@@ -861,6 +949,7 @@ private:
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             case WM_DESTROY:
+                PcKeyboardBridgeSession::set_host_gui_window(nullptr, nullptr, 0);
                 PostQuitMessage(0);
                 return 0;
         }
@@ -878,6 +967,7 @@ private:
     HWND m_btnHide = nullptr;
     HWND m_btnExit = nullptr;
     HWND m_btnCardNewQr = nullptr;
+    HWND m_btnStopKb = nullptr;
     HICON m_hIconSmall = nullptr;
     HICON m_hIconLarge = nullptr;
     HFONT m_hFontTitle = nullptr;

@@ -28,6 +28,19 @@ object StreamWindowRegistry {
         mainHandler.post { cb.invoke(hostKey) }
     }
 
+    fun notifyNonStreamWindowFocused() {
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act)) {
+                act.runOnUiThread {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.pushWindowFocusState(forceUnfocused = true)
+                    }
+                }
+            }
+        }
+    }
+
     fun buildUri(ip: String, type: String, id: String): Uri =
         Uri.parse("desk2xr://stream/$ip/$type/${Uri.encode(id)}")
 
@@ -116,6 +129,15 @@ object StreamWindowRegistry {
 
     fun firstAliveActivity(): StreamWindowActivity? =
         active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) }
+
+    fun closeAllSettingsOverlays() {
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act)) {
+                act.runOnUiThread { act.hideSettingsOverlay() }
+            }
+        }
+    }
 
     fun isOpen(context: Context, uri: Uri): Boolean {
         val key = uri.toString()

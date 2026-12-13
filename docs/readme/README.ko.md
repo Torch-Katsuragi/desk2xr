@@ -1,0 +1,86 @@
+<details>
+<summary>🌐 <b>Language / 言語 / 语言 / 언어</b> (한국어 · English · 日本語 · 简体中文 · 繁體中文 · Deutsch · Français · Español · Português · Русский)</summary>
+
+- [English](../../README.md)
+- [日本語 (Japanese)](README.ja.md)
+- **한국어 (Korean)** (현재 문서)
+- [简体中文 (Simplified Chinese)](README.zh-CN.md)
+- [繁體中文 (Traditional Chinese)](README.zh-TW.md)
+- [Deutsch (German)](README.de.md)
+- [Français (French)](README.fr.md)
+- [Español (Spanish)](README.es.md)
+- [Português (Portuguese)](README.pt.md)
+- [Русский (Russian)](README.ru.md)
+
+</details>
+
+# Desk2XR (한국어)
+
+Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니터, 가상 디스플레이 및 개별 앱 창을 독립된 공간 창으로 나란히 띄워 조작할 수 있는 저지연 멀티 모니터 스트리밍 시스템입니다.
+
+독립된 Full Space에 갇히지 않고 YouTube XR, 브라우저 등 다른 Android XR 앱과 함께 멀티 모니터 작업과 PC 게임을 즐길 수 있습니다.
+
+## 주요 기능
+
+- **Home Space 멀티 윈도우 공존**: 다른 XR 앱을 가리지 않고 각 PC 모니터나 앱 창을 독립적인 공간 패널로 배치
+- **QR 코드 원스캔 페어링**: Windows 호스트의 QR 코드를 XR 카메라로 스캔하면 IP, 포트, 권장 코덱, 일회용 페어링 키를 자동 설정
+- **USB 유선 & Wi-Fi / Tailscale 자동 전환**: `adb reverse` 유선 브리지와 LAN / Tailscale 무선 연결을 자동 감지 및 무중단 전환
+- **10-bit HEVC (`Main10`) 저지연 스트리밍**: NVIDIA NVENC D3D11 제로 카피 및 Intel/AMD Media Foundation 하드웨어 폴백 지원
+- **가상 모니터 & 화면 비율 자동 추종**: Virtual Display Driver(MttVDD)와 연동해 물리 모니터를 끈 상태(AR 전용 모드)에서도 최대 4개 가상 모니터 생성. 해상도 × 화면비 × 세로 화면 매트릭스, 기본 프리셋, DPI 조절, 화면비 변경 시 Home Space 창 자동 리사이즈 및 드래그 배치 지원
+- **팝업 없는 `PC 입력 -> XR` 전환, 터치 & 키보드**: PC 마우스와 물리 키보드(Windows IME 변환 및 `WRITE_SECURE_SETTINGS` 기반 무음 자동 IME 전환, 양방향 클립보드 포함)를 XR 공간으로 바로 전송하며, 모니터별로 10포인트 멀티터치/마우스 모드를 전환 가능
+- **UAC / 관리자 권한 창 지원**: 선택 설치되는 `Desk2XRHostService`를 통해 Windows UAC 프롬프트 및 보안 데스크톱 제어 가능
+- **양방향 오디오**: XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크의 PC 전송 지원
+- **모노크롬 Android 설정 UI & 35개 언어**: 2단 설정 UI, OS 언어 자동 인식 및 35개 언어 수동 전환, 다국어 피드백 폼 내장
+
+## Google Play 비공개 베타 테스트 참여
+
+Google Play 비공개 테스트(`Alpha`)가 정식 오픈되었습니다! Play 스토어 자동 업데이트를 받으려면 아래 안내 페이지(35개 언어 지원)를 참고하세요:
+
+- 베타 테스터 안내 페이지: https://torch-katsuragi.github.io/desk2xr/beta/
+
+## 빠른 시작 (5단계)
+
+1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.0.apk`를 받거나 [Google Play 베타](https://torch-katsuragi.github.io/desk2xr/beta/)로 XREAL AURA / Android XR 기기에 설치 후 실행합니다.
+2. 같은 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 페이지에서 Windows용 `Desk2XR-Host-Setup-v0.3.0.exe` 설치 마법사를 실행합니다(시작 메뉴, 자동 실행, 방화벽, UAC 서비스, MttVDD 가상 모니터 드라이버 일괄 설정 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
+3. Desk2XR Host가 실행되면 Windows 화면에 페어링 QR 코드가 표시됩니다.
+4. XR 앱에서 **QR 페어링**을 누르고 PC 화면의 QR 코드를 비춥니다.
+5. 연결 설정이 자동 완료되며, 모니터 썸네일(또는 **전체 모니터 열기**)을 탭하면 Home Space에 PC 화면이 열립니다.
+
+## 시스템 요구 사항
+
+- **Windows PC (호스트)**: Windows 10 / 11 (x64). NVIDIA GPU(NVENC 10-bit HEVC 권장) 또는 Intel/AMD Media Foundation 지원 GPU. 가상 모니터용 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)(설치 마법사/스크립트로 설치 가능).
+- **Android XR (클라이언트)**: Android 11 (API 30) 이상 / Android XR 기기(예: XREAL AURA).
+
+## 소스에서 빌드
+
+```powershell
+# 1. Windows 호스트 빌드 및 자가 테스트
+.\host-windows\build.bat
+.\host-windows\build\desk2xr-host.exe --self-test
+
+# 2. Android XR APK 빌드
+cd android-xr
+gradle assembleDebug
+
+# 3. 릴리스 ZIP / APK 패키징 (dist/)
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
+
+# 4. 개인정보 점검 실행
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
+```
+
+## 개인정보 보호 및 보안
+
+- 모든 영상, 오디오, 입력 및 클립보드 트래픽은 로컬 네트워크 또는 USB 케이블을 통해 사용자의 PC와 Android XR 기기 사이에서만 직접 전송됩니다.
+- 텔레메트리, 클라우드 릴레이, 분석 수집, 계정 가입이 전혀 없습니다.
+- 자세한 내용은 [PRIVACY.md](../../PRIVACY.md)를 참조하세요.
+
+## 기여 및 AI PR 정책
+
+- 본 프로젝트는 AI 코딩 에이전트와 함께 개발되며 검증된 AI 지원/작성 PR을 환영합니다.
+- 제출된 PR은 아키텍처 일관성과 간결함을 위해 부분 채택, 리팩터링 또는 재구현될 수 있습니다.
+- 자세한 내용은 [CONTRIBUTING.md](../../CONTRIBUTING.md)를 참조하세요.
+
+## 라이선스
+
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`) — 자세한 내용은 [LICENSE](../../LICENSE)를 참조하세요.

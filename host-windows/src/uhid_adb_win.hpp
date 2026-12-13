@@ -123,6 +123,8 @@ public:
             m_kbKeys.fill(0);
             m_mouseDirty = false;
             m_kbDirty = false;
+            m_lastSerial.clear();
+            m_prevDefaultIme.clear();
         }
 
         if (!open_hid_stream()) {
@@ -248,6 +250,75 @@ public:
         m_mouseDirty = true;
         m_kbDirty = true;
         m_cv.notify_one();
+    }
+
+    void activate_desk2xr_ime(const std::string& clientIp, const std::string& adbPathHint) {
+        std::string serial;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (m_clientIp.empty()) m_clientIp = clientIp;
+            if (m_adbPath.empty()) m_adbPath = adbPathHint.empty() ? find_adb_exe() : adbPathHint;
+            serial = m_lastSerial;
+        }
+        if (serial.empty()) {
+            serial = resolve_adb_serial();
+            if (!serial.empty()) {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_lastSerial = serial;
+            }
+        }
+        if (serial.empty()) return;
+
+        std::string curOut;
+        if (!exec_adb_shell_5037(
+                serial,
+                "pm grant com.k_root.desk2xr android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1; "
+                "settings get secure default_input_method",
+                curOut,
+                3000)) {
+            return;
+        }
+        while (!curOut.empty() && (curOut.back() == '\r' || curOut.back() == '\n' || curOut.back() == ' ' || curOut.back() == '\t')) {
+            curOut.pop_back();
+        }
+        size_t lead = 0;
+        while (lead < curOut.size() && (curOut[lead] == '\r' || curOut[lead] == '\n' || curOut[lead] == ' ' || curOut[lead] == '\t')) {
+            ++lead;
+        }
+        if (lead > 0) curOut.erase(0, lead);
+
+        if (is_safe_ime_id(curOut) && curOut.rfind("com.k_root.desk2xr/", 0) != 0) {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_prevDefaultIme = curOut;
+        }
+        if (curOut.rfind("com.k_root.desk2xr/", 0) != 0) {
+            std::string dummyOut;
+            exec_adb_shell_5037(
+                serial,
+                "ime enable com.k_root.desk2xr/.PcKeyboardImeService >/dev/null 2>&1; "
+                "ime set com.k_root.desk2xr/.PcKeyboardImeService >/dev/null 2>&1",
+                dummyOut,
+                2500);
+        }
+    }
+
+    void restore_previous_ime() {
+        std::string serial;
+        std::string prevIme;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            serial = m_lastSerial;
+            prevIme = m_prevDefaultIme;
+            m_prevDefaultIme.clear();
+        }
+        if (serial.empty() || !is_safe_ime_id(prevIme)) return;
+        std::string dummyOut;
+        exec_adb_shell_5037(
+            serial,
+            "cur=$(settings get secure default_input_method 2>/dev/null); "
+            "case \"$cur\" in com.k_root.desk2xr/*) ime set " + prevIme + " >/dev/null 2>&1 ;; esac",
+            dummyOut,
+            2500);
     }
 
 private:
@@ -400,6 +471,44 @@ private:
         return true;
     }
 
+    static bool is_safe_ime_id(const std::string& s) {
+        if (s.empty() || s == "null" || s.size() >= 160) return false;
+        for (unsigned char uc : s) {
+            char c = static_cast<char>(uc);
+            bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' || c == '/' || c == '$' || c == ':' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    static bool exec_adb_shell_5037(const std::string& serial, const std::string& shellCmd, std::string& outText, int timeoutMs = 2500) {
+        outText.clear();
+        if (serial.empty()) return false;
+        bool connRefused = false;
+        SOCKET s = connect_5037(timeoutMs, connRefused);
+        if (s == INVALID_SOCKET) return false;
+        std::string dummy;
+        if (!send_adb_cmd(s, "host:transport:" + serial) ||
+            !read_adb_status(s, dummy, false) ||
+            !send_adb_cmd(s, "shell:" + shellCmd) ||
+            !read_adb_status(s, dummy, false)) {
+            closesocket(s);
+            return false;
+        }
+        char buf[1024];
+        while (outText.size() < 32768) {
+            int n = recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            size_t cap = 32768 - outText.size();
+            outText.append(buf, std::min(static_cast<size_t>(n), cap));
+        }
+        closesocket(s);
+        return true;
+    }
+
     static std::string query_devices_list(const std::string& adbPath) {
         bool connRefused = false;
         SOCKET s = connect_5037(2000, connRefused);
@@ -508,11 +617,17 @@ private:
             return false;
         }
 
-        std::lock_guard<std::mutex> lk(m_sockMtx);
-        if (m_hidSock != INVALID_SOCKET) {
-            closesocket(m_hidSock);
+        {
+            std::lock_guard<std::mutex> lk(m_sockMtx);
+            if (m_hidSock != INVALID_SOCKET) {
+                closesocket(m_hidSock);
+            }
+            m_hidSock = s;
         }
-        m_hidSock = s;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_lastSerial = serial;
+        }
         std::printf("[uhid] Spatial Mouse + Keyboard registered via ADB (%s)\n", serial.c_str());
         std::fflush(stdout);
         return true;
@@ -620,6 +735,8 @@ private:
 
     std::string m_clientIp;
     std::string m_adbPath;
+    std::string m_lastSerial;
+    std::string m_prevDefaultIme;
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_connected{ false };
     std::thread m_worker;

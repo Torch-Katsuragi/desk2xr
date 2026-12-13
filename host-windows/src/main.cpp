@@ -267,8 +267,8 @@ int run_self_test() {
             std::fprintf(stderr, "FAIL [aspect]: portrait standard tier picked %dx%d\n", picked.width, picked.height);
             return 10;
         }
-        // Ultrawide drag at QHD tier (~3.68M px) -> must pick 3440x1440
-        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 21.0 / 9.0, 2560LL * 1440LL, 72, picked) ||
+        // Ultrawide drag at QHD tier (~3.68M px) -> must pick 3440x1440 (43:18)
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 43.0 / 18.0, 2560LL * 1440LL, 72, picked) ||
             picked.width != 3440 || picked.height != 1440) {
             std::fprintf(stderr, "FAIL [aspect]: ultrawide QHD tier picked %dx%d\n", picked.width, picked.height);
             return 10;
@@ -430,6 +430,7 @@ int main(int argc, char** argv) {
             CloseHandle(singletonMutex);
             rc = 0;
         } else {
+            desk2xr::ensure_vdd_extra_resolutions_xml(true);
             std::string dataDir = get_writable_data_dir(get_exe_dir());
             std::string cfgPath = dataDir + "\\host_config.json";
             desk2xr::HostConfig cfg = desk2xr::load_or_init_config(cfgPath, pinOverride);

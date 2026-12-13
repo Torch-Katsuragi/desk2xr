@@ -453,19 +453,77 @@ object Desk2XRProtocol {
         }
     }
 
-    fun setDisplayMode(ip: String, port: Int, token: String, arOnly: Boolean, virtualCount: Int): DisplayState {
+    fun setDisplayMode(
+        ip: String,
+        port: Int,
+        token: String,
+        arOnly: Boolean,
+        virtualCount: Int,
+        width: Int = 0,
+        height: Int = 0,
+        hz: Int = 0,
+        dpi: Int = 0,
+    ): DisplayState {
         val body = JSONObject().apply {
             put("ar_only", arOnly)
             put("virtual_count", virtualCount)
+            if (width >= 640 && height >= 480) {
+                put("width", width)
+                put("height", height)
+                if (hz >= 30) put("hz", hz)
+                if (dpi >= 100) put("dpi", dpi)
+            }
         }
         return postDisplayJson(ip, port, token, "/api/display/mode", body)
     }
 
-    fun setVirtualCount(ip: String, port: Int, token: String, count: Int): DisplayState {
+    fun setVirtualCount(
+        ip: String,
+        port: Int,
+        token: String,
+        count: Int,
+        width: Int = 0,
+        height: Int = 0,
+        hz: Int = 0,
+        dpi: Int = 0,
+    ): DisplayState {
         val body = JSONObject().apply {
             put("count", count)
+            if (width >= 640 && height >= 480) {
+                put("width", width)
+                put("height", height)
+                if (hz >= 30) put("hz", hz)
+                if (dpi >= 100) put("dpi", dpi)
+            }
         }
         return postDisplayJson(ip, port, token, "/api/display/virtual_count", body)
+    }
+
+    fun addVirtualMonitor(
+        ip: String,
+        port: Int,
+        token: String,
+        width: Int = 0,
+        height: Int = 0,
+        hz: Int = 0,
+        dpi: Int = 0
+    ): DisplayState {
+        val body = JSONObject().apply {
+            if (width >= 640 && height >= 480) {
+                put("width", width)
+                put("height", height)
+                if (hz >= 30) put("hz", hz)
+                if (dpi >= 100) put("dpi", dpi)
+            }
+        }
+        return postDisplayJson(ip, port, token, "/api/display/add_virtual", body)
+    }
+
+    fun removeVirtualMonitor(ip: String, port: Int, token: String, id: String): DisplayState {
+        val body = JSONObject().apply {
+            put("id", id)
+        }
+        return postDisplayJson(ip, port, token, "/api/display/remove_virtual", body)
     }
 
     fun setMonitorResolution(ip: String, port: Int, token: String, id: String, width: Int, height: Int, hz: Int, dpi: Int = 0): DisplayState {
@@ -731,7 +789,12 @@ object MonitorControlPrefs {
 
     fun isTouchEnabled(context: android.content.Context, type: String, id: String): Boolean {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-        return p.getBoolean("touch_on_${key(type, id)}", true)
+        val k = "touch_on_${key(type, id)}"
+        if (p.contains(k)) return p.getBoolean(k, true)
+        if (type == "monitor" && id.startsWith("VIRTUAL")) {
+            return getDefaultVirtualPreset(context).touchEnabled
+        }
+        return true
     }
 
     fun setTouchEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean) {
@@ -743,6 +806,9 @@ object MonitorControlPrefs {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
         val k = "prefer_touch_${key(type, id)}"
         if (p.contains(k)) return p.getBoolean(k, true)
+        if (type == "monitor" && id.startsWith("VIRTUAL")) {
+            return getDefaultVirtualPreset(context).preferTouchMode
+        }
         return p.getBoolean("prefer_touch_mode", true)
     }
 
@@ -758,12 +824,102 @@ object MonitorControlPrefs {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
         val k = "aspect_lock_${key(type, id)}"
         if (p.contains(k)) return p.getBoolean(k, true)
-        return !(type == "monitor" && id.startsWith("VIRTUAL"))
+        if (type == "monitor" && id.startsWith("VIRTUAL")) {
+            return getDefaultVirtualPreset(context).aspectLocked
+        }
+        return true
     }
 
     fun setAspectLocked(context: android.content.Context, type: String, id: String, locked: Boolean) {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean("aspect_lock_${key(type, id)}", locked).apply()
+    }
+
+    data class DefaultVirtualPreset(
+        val width: Int,
+        val height: Int,
+        val hz: Int,
+        val dpi: Int,
+        val aspectLocked: Boolean = false,
+        val touchEnabled: Boolean = true,
+        val preferTouchMode: Boolean = true,
+    )
+
+    fun getDefaultVirtualPreset(context: android.content.Context): DefaultVirtualPreset {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        return DefaultVirtualPreset(
+            width = p.getInt("default_virt_w", 1920),
+            height = p.getInt("default_virt_h", 1080),
+            hz = p.getInt("default_virt_hz", 72),
+            dpi = p.getInt("default_virt_dpi", 100),
+            aspectLocked = p.getBoolean("default_virt_aspect_lock", false),
+            touchEnabled = p.getBoolean("default_virt_touch_on", true),
+            preferTouchMode = p.getBoolean("default_virt_prefer_touch", p.getBoolean("prefer_touch_mode", true)),
+        )
+    }
+
+    fun setDefaultVirtualPreset(
+        context: android.content.Context,
+        width: Int,
+        height: Int,
+        hz: Int,
+        dpi: Int,
+        aspectLocked: Boolean? = null,
+        touchEnabled: Boolean? = null,
+        preferTouchMode: Boolean? = null,
+    ) {
+        val cur = getDefaultVirtualPreset(context)
+        saveDefaultVirtualPreset(
+            context,
+            cur.copy(
+                width = width,
+                height = height,
+                hz = hz,
+                dpi = dpi,
+                aspectLocked = aspectLocked ?: cur.aspectLocked,
+                touchEnabled = touchEnabled ?: cur.touchEnabled,
+                preferTouchMode = preferTouchMode ?: cur.preferTouchMode,
+            )
+        )
+    }
+
+    fun saveDefaultVirtualPreset(context: android.content.Context, preset: DefaultVirtualPreset) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putInt("default_virt_w", preset.width)
+            .putInt("default_virt_h", preset.height)
+            .putInt("default_virt_hz", preset.hz)
+            .putInt("default_virt_dpi", preset.dpi)
+            .putBoolean("default_virt_aspect_lock", preset.aspectLocked)
+            .putBoolean("default_virt_touch_on", preset.touchEnabled)
+            .putBoolean("default_virt_prefer_touch", preset.preferTouchMode)
+            .apply()
+    }
+
+    fun applyDefaultPresetToNewVirtualMonitor(
+        context: android.content.Context,
+        monitorId: String,
+        actualW: Int,
+        actualH: Int,
+    ) {
+        val preset = getDefaultVirtualPreset(context)
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("touch_on_${key("monitor", monitorId)}", preset.touchEnabled)
+            .putBoolean("prefer_touch_${key("monitor", monitorId)}", preset.preferTouchMode)
+            .putBoolean("aspect_lock_${key("monitor", monitorId)}", preset.aspectLocked)
+            .putLong("pref_px_area_$monitorId", actualW.toLong() * actualH.toLong())
+            .apply()
+    }
+
+    fun clearVirtualMonitorPrefs(context: android.content.Context, monitorId: String) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .remove("touch_on_${key("monitor", monitorId)}")
+            .remove("prefer_touch_${key("monitor", monitorId)}")
+            .remove("aspect_lock_${key("monitor", monitorId)}")
+            .remove("pref_px_area_$monitorId")
+            .apply()
     }
 
     fun getPreferredPixelArea(context: android.content.Context, id: String): Long {

@@ -1,9 +1,17 @@
 <resources>
     <style name="Theme.Desk2XR" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="android:windowBackground">#12161F</item>
-        <item name="colorPrimary">#38BDF8</item>
-        <item name="colorOnPrimary">#0B1120</item>
-        <item name="colorSurface">#1E293B</item>
-        <item name="colorOnSurface">#F8FAFC</item>
+        <item name="android:windowBackground">#111214</item>
+        <item name="colorPrimary">#E2E4E9</item>
+        <item name="colorOnPrimary">#111214</item>
+        <item name="colorPrimaryContainer">#2D3036</item>
+        <item name="colorOnPrimaryContainer">#F1F3F4</item>
+        <item name="colorSecondary">#B8BCC4</item>
+        <item name="colorOnSecondary">#111214</item>
+        <item name="colorSurface">#111214</item>
+        <item name="colorSurfaceContainer">#1B1C1F</item>
+        <item name="colorSurfaceContainerHigh">#25272B</item>
+        <item name="colorOnSurface">#F1F3F4</item>
+        <item name="colorOnSurfaceVariant">#9AA0A6</item>
+        <item name="colorOutline">#2C2E33</item>
     </style>
 </resources>

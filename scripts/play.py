@@ -91,6 +91,24 @@ class PlayClient:
         print('track %s <- release %r (%s)' % (track, release['name'], ', '.join(x['language'] for x in rn) or 'no notes'))
         self.finish(apply, hold)
 
+    def promote(self, version_code: int, track: str, notes: dict, apply: bool, hold: bool):
+        cur = self.edits.tracks().get(**self._kw(track=track)).execute()
+        prev = (cur.get('releases') or [{}])[0]
+        release = {
+            'name': notes.get('name') or str(version_code),
+            'versionCodes': [str(version_code)],
+            'status': 'completed',
+        }
+        if prev.get('countryTargeting'):
+            release['countryTargeting'] = prev['countryTargeting']
+        rn = [{'language': lang, 'text': text} for lang, text in notes.get('text', {}).items()]
+        if rn:
+            release['releaseNotes'] = rn
+        self.edits.tracks().update(**self._kw(track=track, body={'track': track, 'releases': [release]})).execute()
+        print('track %s <- versionCode=%s release %r (%s)' % (
+            track, version_code, release['name'], ', '.join(x['language'] for x in rn) or 'no notes'))
+        self.finish(apply, hold)
+
     def listing(self, lang: str, title: str | None, short: str | None, full: str | None, apply: bool):
         cur = {l['language']: l for l in self.edits.listings().list(**self._kw()).execute().get('listings', [])}
         body = dict(cur.get(lang, {'language': lang}))
@@ -136,6 +154,15 @@ def main(argv):
     u.add_argument('--apply', action='store_true')
     u.add_argument('--hold', action='store_true')
 
+    pr = sub.add_parser('promote')
+    pr.add_argument('version_code', type=int)
+    pr.add_argument('--track', default='alpha', help='internal / alpha / beta / production')
+    pr.add_argument('--name', help='Release name (default: versionCode)')
+    pr.add_argument('--notes-ja', help='Japanese release notes file')
+    pr.add_argument('--notes-en', help='English release notes file')
+    pr.add_argument('--apply', action='store_true')
+    pr.add_argument('--hold', action='store_true')
+
     l = sub.add_parser('listing')
     l.add_argument('--lang', default='ja-JP')
     l.add_argument('--title')
@@ -163,6 +190,13 @@ def main(argv):
             if a.notes_en:
                 notes['text']['en-US'] = Path(a.notes_en).read_text(encoding='utf-8').strip()[:500]
             play.upload(a.aab, a.track, notes, a.apply, a.hold)
+        elif a.cmd == 'promote':
+            notes = {'name': a.name, 'text': {}}
+            if a.notes_ja:
+                notes['text']['ja-JP'] = Path(a.notes_ja).read_text(encoding='utf-8').strip()[:500]
+            if a.notes_en:
+                notes['text']['en-US'] = Path(a.notes_en).read_text(encoding='utf-8').strip()[:500]
+            play.promote(a.version_code, a.track, notes, a.apply, a.hold)
         elif a.cmd == 'listing':
             full = Path(a.full).read_text(encoding='utf-8').strip() if a.full else None
             play.listing(a.lang, a.title, a.short, full, a.apply)

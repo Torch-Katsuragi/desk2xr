@@ -640,8 +640,12 @@ private:
         if (method == "POST" && path == "/api/display/mode") {
             bool arOnly = extract_json_bool(body, "ar_only", false);
             int virtCount = extract_json_int(body, "virtual_count", 1);
+            int reqW = extract_json_int(body, "width", 0);
+            int reqH = extract_json_int(body, "height", 0);
+            int reqHz = extract_json_int(body, "hz", 0);
+            int reqDpi = extract_json_int(body, "dpi", 0);
             std::string err;
-            if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err)) {
+            if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err, reqW, reqH, reqHz, reqDpi)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
@@ -651,10 +655,55 @@ private:
 
         if (method == "POST" && path == "/api/display/virtual_count") {
             int count = extract_json_int(body, "count", 1);
+            int reqW = extract_json_int(body, "width", 0);
+            int reqH = extract_json_int(body, "height", 0);
+            int reqHz = extract_json_int(body, "hz", 0);
+            int reqDpi = extract_json_int(body, "dpi", 0);
             std::string err;
-            if (!m_displayMgr.set_virtual_count(count, err)) {
+            if (!m_displayMgr.set_virtual_count(count, err, reqW, reqH, reqHz, reqDpi)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/add_virtual") {
+            int reqW = extract_json_int(body, "width", 0);
+            int reqH = extract_json_int(body, "height", 0);
+            int reqHz = extract_json_int(body, "hz", 0);
+            int reqDpi = extract_json_int(body, "dpi", 0);
+            std::string addedId;
+            std::string err;
+            if (!m_displayMgr.add_virtual_monitor(addedId, err, reqW, reqH, reqHz, reqDpi)) {
+                int code = (err == "max_virtual_monitors_reached" || err == "vdd_targets_unavailable") ? 400 : 500;
+                const char* statusText = (code == 400) ? "Bad Request" : "Internal Server Error";
+                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                m_thumbMgr.invalidate(addedId);
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/remove_virtual") {
+            std::string id = extract_json_string(body, "id");
+            std::string err;
+            if (id.empty()) {
+                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id\"}");
+            } else if (!m_displayMgr.remove_virtual_monitor(id, err)) {
+                int code = 500;
+                const char* statusText = "Internal Server Error";
+                if (err == "monitor_not_found") {
+                    code = 404;
+                    statusText = "Not Found";
+                } else if (err == "not_virtual_monitor" || err == "cannot_remove_last_in_ar_only" || err == "cannot_remove_last_headless_display") {
+                    code = 400;
+                    statusText = "Bad Request";
+                }
+                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                m_thumbMgr.invalidate(id);
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
             return;
@@ -960,7 +1009,7 @@ private:
                 std::chrono::steady_clock::now().time_since_epoch()
             ).count();
         };
-        std::atomic<bool> clientWindowFocused{ true };
+        std::atomic<bool> clientWindowFocused{ false };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         HeldKeysTracker heldKeys;
         const uint64_t streamSessionId = m_nextStreamSessionId.fetch_add(1);
@@ -1019,12 +1068,15 @@ private:
             ~StreamSessionGuard() {
                 alive.store(false);
                 if (registered) {
-                    std::lock_guard<std::mutex> lock(mtx);
-                    list.erase(
-                        std::remove_if(list.begin(), list.end(),
-                                       [&](const ActiveStream& a) { return a.alive == &alive; }),
-                        list.end()
-                    );
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        list.erase(
+                            std::remove_if(list.begin(), list.end(),
+                                           [&](const ActiveStream& a) { return a.alive == &alive; }),
+                            list.end()
+                        );
+                    }
+                    PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
                 shutdown(sock, SD_BOTH);
                 if (readerThread.joinable()) {
@@ -1058,7 +1110,7 @@ private:
                     forceIdrFlag.store(true);
                 } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
                     bool focusedNow = (pkt.button_or_delta != 0);
-                    clientWindowFocused.store(focusedNow);
+                    bool prevFocused = clientWindowFocused.exchange(focusedNow);
                     if (focusedNow) {
                         lastStreamInputMs.store(now_steady_ms());
                         std::lock_guard<std::mutex> lock(m_sessionsMutex);
@@ -1070,9 +1122,11 @@ private:
                             }
                         }
                     }
+                    if (prevFocused != focusedNow) {
+                        PcKeyboardBridgeSession::notify_stream_focus_changed();
+                    }
                 } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
                     lastStreamInputMs.store(now_steady_ms());
-                    clientWindowFocused.store(true);
                     if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
                         bool allowEnumFallback = (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL);
                         float inNx = pkt.norm_x;
@@ -1504,12 +1558,15 @@ private:
             ~AudioSessionGuard() {
                 alive.store(false);
                 if (registered) {
-                    std::lock_guard<std::mutex> lock(mtx);
-                    list.erase(
-                        std::remove_if(list.begin(), list.end(),
-                                       [&](const ActiveStream& a) { return a.alive == &alive; }),
-                        list.end()
-                    );
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        list.erase(
+                            std::remove_if(list.begin(), list.end(),
+                                           [&](const ActiveStream& a) { return a.alive == &alive; }),
+                            list.end()
+                        );
+                    }
+                    PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
                 shutdown(sock, SD_BOTH);
             }
@@ -1546,6 +1603,21 @@ private:
         return false;
     }
 
+    void clear_all_video_stream_focus() {
+        bool anyCleared = false;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (auto& st : m_activeStreams) {
+                if (st.isVideo && st.isFocused && st.isFocused->exchange(false)) {
+                    anyCleared = true;
+                }
+            }
+        }
+        if (anyCleared) {
+            PcKeyboardBridgeSession::notify_stream_focus_changed();
+        }
+    }
+
     void handle_kb_bridge_session(SOCKET s, const std::string& clientIp) {
         std::string resolvedLang = resolve_host_lang(ui_lang());
         std::string adbPath = m_usbBridge.status().adb_path;
@@ -1555,7 +1627,8 @@ private:
             resolvedLang,
             m_stop,
             [this]() { return is_any_video_stream_focused(); },
-            adbPath
+            adbPath,
+            [this]() { clear_all_video_stream_focus(); }
         );
     }
 

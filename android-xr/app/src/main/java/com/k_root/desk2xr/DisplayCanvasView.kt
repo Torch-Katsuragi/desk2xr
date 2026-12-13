@@ -320,6 +320,8 @@ class DisplayCanvasView(context: Context) : View(context) {
     var onMonitorLayoutChanged: ((List<MonitorPositionSpec>) -> Unit)? = null
     var onBoxesUpdated: ((Map<String, RectF>) -> Unit)? = null
 
+    fun getThumbnail(id: String): Bitmap? = thumbnails[id]?.takeIf { !it.isRecycled }
+
     private var dragCandidate: MonitorBox? = null
     private var isDragging = false
     private var downX = 0f
@@ -348,25 +350,25 @@ class DisplayCanvasView(context: Context) : View(context) {
     )
 
     private val stageBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#161E2E")
+        color = Color.parseColor("#16171A")
         style = Paint.Style.FILL
     }
     private val stageBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#26334D")
+        color = Color.parseColor("#2A2C30")
         style = Paint.Style.STROKE
         strokeWidth = dp(1.2f)
     }
     private val thumbPlaceholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1E293B")
+        color = Color.parseColor("#1E2024")
         style = Paint.Style.FILL
     }
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val dimVeilPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#780B101B")
+        color = Color.parseColor("#780B0C0E")
         style = Paint.Style.FILL
     }
     private val tapOverlayBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#72000000")
+        color = Color.parseColor("#880B0C0E")
         style = Paint.Style.FILL
     }
     private val tapOverlayBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -375,51 +377,70 @@ class DisplayCanvasView(context: Context) : View(context) {
         strokeWidth = dp(1f)
     }
     private val tapOverlayTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E6F8FAFC")
+        color = Color.parseColor("#F1F3F4")
         textSize = sp(13f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val resBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CC111214")
+        style = Paint.Style.FILL
+    }
+    private val resBadgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38FFFFFF")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(0.9f)
+    }
+    private val resBadgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E8EAED")
+        textSize = sp(10.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dp(7f)
+        strokeWidth = dp(6.5f)
     }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
     }
     private val legendTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#94A3B8")
+        color = Color.parseColor("#9AA0A6")
         textSize = sp(11f)
     }
     private val legendSwatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
     private val emptyTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#64748B")
+        color = Color.parseColor("#6E737B")
         textSize = sp(14f)
         textAlign = Paint.Align.CENTER
     }
     private val gearBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#D90F172A")
+        color = Color.parseColor("#D916171A")
+        style = Paint.Style.FILL
+    }
+    private val gearActiveBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E2E4E9")
         style = Paint.Style.FILL
     }
     private val gearBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#64748B")
+        color = Color.parseColor("#44474C")
         style = Paint.Style.STROKE
-        strokeWidth = dp(1.2f)
+        strokeWidth = dp(1.1f)
     }
     private val snapSlotFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2E38BDF8")
+        color = Color.parseColor("#2EE2E4E9")
         style = Paint.Style.FILL
     }
     private val snapSlotBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E638BDF8")
+        color = Color.parseColor("#E6E2E4E9")
         style = Paint.Style.STROKE
         strokeWidth = dp(2.2f)
         pathEffect = DashPathEffect(floatArrayOf(dp(8f), dp(5f)), 0f)
     }
     private val dragShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#88020617")
+        color = Color.parseColor("#88000000")
         style = Paint.Style.FILL
     }
 
@@ -442,6 +463,25 @@ class DisplayCanvasView(context: Context) : View(context) {
             val hit = findHit(e.x, e.y) ?: return false
             onMonitorTap?.invoke(hit.monitor)
             return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            if (isDragging) return
+            for (i in boxes.indices.reversed()) {
+                val b = boxes[i]
+                if (b.gearHitRect.contains(e.x, e.y)) {
+                    dragCandidate = null
+                    isDragging = false
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    onMonitorGearTap?.invoke(b.monitor)
+                    return
+                }
+            }
+            val hit = findHit(e.x, e.y) ?: return
+            dragCandidate = null
+            isDragging = false
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            onMonitorGearTap?.invoke(hit.monitor)
         }
     })
 
@@ -502,6 +542,9 @@ class DisplayCanvasView(context: Context) : View(context) {
                     if (!isDragging && hypot(dxView, dyView) > touchSlopPx) {
                         isDragging = true
                         parent?.requestDisallowInterceptTouchEvent(true)
+                        val cancelEv = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                        gestureDetector.onTouchEvent(cancelEv)
+                        cancelEv.recycle()
                         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     }
                     if (isDragging) {
@@ -666,7 +709,7 @@ class DisplayCanvasView(context: Context) : View(context) {
                 val shadowR = RectF(r).apply { offset(dp(3f), dp(5f)) }
                 canvas.drawRoundRect(shadowR, cardRadius, cardRadius, dragShadowPaint)
             } else if (isActive) {
-                glowPaint.color = Color.parseColor(if (m.isVirtual) "#4438BDF8" else "#44FBBF24")
+                glowPaint.color = Color.parseColor(if (m.isVirtual) "#33E2E4E9" else "#33BEB8AE")
                 canvas.drawRoundRect(r, cardRadius, cardRadius, glowPaint)
             }
 
@@ -689,28 +732,35 @@ class DisplayCanvasView(context: Context) : View(context) {
             canvas.restore()
 
             if (isDraggedCard) {
-                strokePaint.color = Color.parseColor("#F8FAFC")
-                strokePaint.strokeWidth = dp(3.2f)
+                strokePaint.color = Color.parseColor("#F1F3F4")
+                strokePaint.strokeWidth = dp(3.0f)
             } else {
                 if (m.isVirtual) {
-                    strokePaint.color = Color.parseColor(if (isActive) "#38BDF8" else "#1E4E68")
+                    strokePaint.color = Color.parseColor(if (isActive) "#E2E4E9" else "#49505B")
                 } else {
-                    strokePaint.color = Color.parseColor(if (isActive) "#FBBF24" else "#6B4C1B")
+                    strokePaint.color = Color.parseColor(if (isActive) "#BEB8AE" else "#57534C")
                 }
-                strokePaint.strokeWidth = dp(if (isActive) 3.8f else 1.6f)
+                strokePaint.strokeWidth = dp(if (isActive) 3.4f else 1.6f)
             }
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
 
-            if (showGearAndOverlay && !isActive && m.id != activeGearMonitorId && r.width() >= dp(52f) && r.height() >= dp(32f)) {
-                drawTapToDisplayOverlay(canvas, r, gearRect, s.tapToDisplay)
+            var resBadgeRect: RectF? = null
+            if (r.width() >= dp(46f) && r.height() >= dp(26f) && m.width > 0 && m.height > 0) {
+                resBadgeRect = drawResolutionBadge(canvas, r, "${m.width}x${m.height}")
             }
 
-            if (showGearAndOverlay && m.id != activeGearMonitorId) {
+            if (showGearAndOverlay && !isActive && r.width() >= dp(52f) && r.height() >= dp(32f)) {
+                drawTapToDisplayOverlay(canvas, r, gearRect, resBadgeRect, s.tapToDisplay)
+            }
+
+            if (showGearAndOverlay) {
+                val gearSelected = (m.id == activeGearMonitorId)
                 val gRad = dp(7f)
-                canvas.drawRoundRect(gearRect, gRad, gRad, gearBgPaint)
+                canvas.drawRoundRect(gearRect, gRad, gRad, if (gearSelected) gearActiveBgPaint else gearBgPaint)
                 canvas.drawRoundRect(gearRect, gRad, gRad, gearBorderPaint)
                 val iconR = (minOf(gearRect.width(), gearRect.height()) * 0.30f).coerceAtLeast(dp(4f))
-                GearIconDrawer.draw(canvas, gearRect.centerX(), gearRect.centerY(), iconR, Color.parseColor("#E2E8F0"))
+                val iconColor = if (gearSelected) Color.parseColor("#111214") else Color.parseColor("#E8EAED")
+                GearIconDrawer.draw(canvas, gearRect.centerX(), gearRect.centerY(), iconR, iconColor)
             }
         }
 
@@ -749,7 +799,43 @@ class DisplayCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun drawTapToDisplayOverlay(canvas: Canvas, r: RectF, gearRect: RectF, rawLabel: String) {
+    private fun drawResolutionBadge(canvas: Canvas, r: RectF, rawText: String): RectF {
+        val inset = dp(6f)
+        val maxBadgeW = (r.width() - inset * 2f).coerceAtLeast(dp(28f))
+        val maxTextW = (maxBadgeW - dp(10f)).coerceAtLeast(dp(16f))
+        var ts = sp(10.5f)
+        resBadgeTextPaint.textSize = ts
+        var textW = resBadgeTextPaint.measureText(rawText)
+        if (textW > maxTextW && textW > 0f) {
+            ts = (ts * (maxTextW / textW)).coerceAtLeast(sp(8f))
+            resBadgeTextPaint.textSize = ts
+            textW = resBadgeTextPaint.measureText(rawText)
+        }
+        val label = if (textW > maxTextW) {
+            TextUtils.ellipsize(rawText, resBadgeTextPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+        } else {
+            rawText
+        }
+        val finalW = resBadgeTextPaint.measureText(label)
+        val fm = resBadgeTextPaint.fontMetrics
+        val textH = fm.descent - fm.ascent
+        val pillW = (finalW + dp(10f)).coerceAtMost(maxBadgeW)
+        val pillH = (textH + dp(6f)).coerceAtMost((r.height() - inset * 2f).coerceAtLeast(dp(14f)))
+        val pillRect = RectF(
+            r.right - inset - pillW,
+            r.bottom - inset - pillH,
+            r.right - inset,
+            r.bottom - inset
+        )
+        val rad = dp(5f)
+        canvas.drawRoundRect(pillRect, rad, rad, resBadgeBgPaint)
+        canvas.drawRoundRect(pillRect, rad, rad, resBadgeBorderPaint)
+        val baseline = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, pillRect.centerX(), baseline, resBadgeTextPaint)
+        return pillRect
+    }
+
+    private fun drawTapToDisplayOverlay(canvas: Canvas, r: RectF, gearRect: RectF, resBadgeRect: RectF?, rawLabel: String) {
         val maxPillW = (r.width() - dp(10f)).coerceAtLeast(dp(32f))
         val maxTextW = (maxPillW - dp(20f)).coerceAtLeast(dp(16f))
         var ts = sp(13f)
@@ -779,6 +865,16 @@ class DisplayCanvasView(context: Context) : View(context) {
             val nudgedCy = (gearRect.bottom + dp(4f) + pillH * 0.5f)
             if (nudgedCy + pillH * 0.5f <= r.bottom - dp(4f)) {
                 cy = nudgedCy
+            }
+        }
+        if (resBadgeRect != null &&
+            cy + pillH * 0.5f > resBadgeRect.top - dp(3f) &&
+            pillRight > resBadgeRect.left - dp(2f) &&
+            pillLeft < resBadgeRect.right + dp(2f)
+        ) {
+            val nudgedUp = resBadgeRect.top - dp(4f) - pillH * 0.5f
+            if (nudgedUp - pillH * 0.5f >= gearRect.bottom + dp(2f)) {
+                cy = nudgedUp
             }
         }
         val pillRect = RectF(r.centerX() - pillW * 0.5f, cy - pillH * 0.5f, r.centerX() + pillW * 0.5f, cy + pillH * 0.5f)
@@ -819,13 +915,13 @@ class DisplayCanvasView(context: Context) : View(context) {
         x -= dp(12f) + virtW
         canvas.drawText(virtText, x, yText, legendTextPaint)
         x -= dp(4f) + swSize
-        legendSwatchPaint.color = Color.parseColor("#38BDF8")
+        legendSwatchPaint.color = Color.parseColor("#D0D7E2")
         canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
 
         x -= dp(10f) + physW
         canvas.drawText(physText, x, yText, legendTextPaint)
         x -= dp(4f) + swSize
-        legendSwatchPaint.color = Color.parseColor("#FBBF24")
+        legendSwatchPaint.color = Color.parseColor("#9E988E")
         canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
         legendTextPaint.textSize = origSize
     }

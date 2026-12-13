@@ -162,7 +162,35 @@ inline void map_norm_through_letterbox_to_rect(
     outCapNormY = std::clamp((py - static_cast<float>(viewport.top)) / static_cast<float>(vpH), 0.0f, 1.0f);
 }
 
-inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged) {
+inline bool has_vdd_target_available_ccd() {
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+        return false;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    paths.resize(numPaths);
+    for (const auto& p : paths) {
+        if (!p.targetInfo.targetAvailable) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+        tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tname.header.size = sizeof(tname);
+        tname.header.adapterId = p.targetInfo.adapterId;
+        tname.header.id = p.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tname.header) == ERROR_SUCCESS) {
+            if (wcsstr(tname.monitorDevicePath, L"MTT1337") != nullptr ||
+                wcsstr(tname.monitorFriendlyDeviceName, L"VDD") != nullptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged, int customW = 0, int customH = 0, int customHz = 0) {
     const wchar_t* xmlPath = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
     FILE* f = _wfopen(xmlPath, L"rb");
     if (!f) return false;
@@ -178,46 +206,136 @@ inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged) {
     std::fclose(f);
     xml.resize(readN);
 
-    size_t closePos = xml.find("</resolutions>");
-    if (closePos == std::string::npos) return false;
+    if (xml.find("<global>") == std::string::npos || xml.find("</global>") == std::string::npos ||
+        xml.find("<resolutions>") == std::string::npos || xml.find("</resolutions>") == std::string::npos) {
+        return false;
+    }
 
     struct ExtraRes { int w; int h; int hz; };
-    static constexpr ExtraRes extras[] = {
-        { 1600, 1200, 72 },
+    static constexpr ExtraRes kBaseResolutions[] = {
+        // 720p tier
+        { 1280,  720, 72 },
+        { 1280,  800, 72 },
+        { 1024,  768, 72 },
+        { 1720,  720, 72 },
+        // 900p tier
+        { 1600,  900, 72 },
+        { 1600, 1000, 72 },
         { 1280,  960, 72 },
-        { 2048, 1536, 72 },
-        { 1200, 1200, 72 },
-        { 1600, 1600, 72 },
+        { 2160,  900, 72 },
+        // 1080p tier
+        { 1920, 1080, 72 },
+        { 1920, 1200, 72 },
+        { 1440, 1080, 72 },
         { 2560, 1080, 72 },
+        // 1440p tier
+        { 2560, 1440, 72 },
+        { 2560, 1600, 72 },
+        { 1920, 1440, 72 },
         { 3440, 1440, 72 },
+        // Extra ratios for dynamic window aspect adaptation (3:2 & 1:1)
+        { 2880, 1920, 60 },
+        { 1600, 1600, 72 },
     };
 
-    std::string insertBlock;
-    for (const auto& er : extras) {
-        std::string needle = "<width>" + std::to_string(er.w) + "</width><height>" + std::to_string(er.h) + "</height>";
-        if (xml.find(needle) == std::string::npos) {
-            insertBlock += "        <resolution><width>" + std::to_string(er.w) +
-                           "</width><height>" + std::to_string(er.h) +
-                           "</height><refresh_rate>" + std::to_string(er.hz) +
-                           "</refresh_rate></resolution>\r\n";
+    const int landW = std::max(customW, customH);
+    const int landH = std::min(customW, customH);
+
+    const char* kMarker = "<!-- desk2xr-vdd-modes-v3 -->";
+    std::string customNeedle;
+    bool needCustom = false;
+    if (landW >= 640 && landH >= 480) {
+        customNeedle = "<width>" + std::to_string(landW) + "</width><height>" + std::to_string(landH) + "</height>";
+        bool inBase = false;
+        for (const auto& r : kBaseResolutions) {
+            if (r.w == landW && r.h == landH) {
+                inBase = true;
+                break;
+            }
+        }
+        if (!inBase && xml.find(customNeedle) == std::string::npos) {
+            needCustom = true;
         }
     }
-    if (insertBlock.empty()) return true;
 
-    xml.insert(closePos, insertBlock);
+    const bool hasGlobalRates =
+        xml.find("<g_refresh_rate>60</g_refresh_rate>") != std::string::npos &&
+        xml.find("<g_refresh_rate>72</g_refresh_rate>") != std::string::npos &&
+        xml.find("<g_refresh_rate>90</g_refresh_rate>") != std::string::npos &&
+        xml.find("<g_refresh_rate>120</g_refresh_rate>") == std::string::npos &&
+        xml.find("<g_refresh_rate>144</g_refresh_rate>") == std::string::npos &&
+        xml.find("<g_refresh_rate>165</g_refresh_rate>") == std::string::npos &&
+        xml.find("<g_refresh_rate>240</g_refresh_rate>") == std::string::npos;
+
+    if (hasGlobalRates && xml.find(kMarker) != std::string::npos && !needCustom) {
+        return true;
+    }
+
+    // Rewrite <global>...</global> with 3 refresh rates (60, 72, 90)
+    // so 18 base resolutions generate 54 modes (< 64 IddCx mode buffer limit).
+    size_t gOpen = xml.find("<global>");
+    size_t gClose = xml.find("</global>", gOpen);
+    if (gOpen == std::string::npos || gClose == std::string::npos) return false;
+    std::string newGlobal =
+        "<global>\r\n"
+        "        <g_refresh_rate>60</g_refresh_rate>\r\n"
+        "        <g_refresh_rate>72</g_refresh_rate>\r\n"
+        "        <g_refresh_rate>90</g_refresh_rate>\r\n"
+        "    </global>";
+    xml.replace(gOpen, (gClose + std::strlen("</global>")) - gOpen, newGlobal);
+
+    // Rewrite <resolutions>...</resolutions> with up to 19 curated resolutions (max 57 modes total)
+    size_t rOpen = xml.find("<resolutions>");
+    size_t rClose = xml.find("</resolutions>", rOpen);
+    if (rOpen == std::string::npos || rClose == std::string::npos) return false;
+    std::string newRes = "<resolutions>\r\n        " + std::string(kMarker) + "\r\n";
+    for (const auto& er : kBaseResolutions) {
+        newRes += "        <resolution><width>" + std::to_string(er.w) +
+                  "</width><height>" + std::to_string(er.h) +
+                  "</height><refresh_rate>" + std::to_string(er.hz) +
+                  "</refresh_rate></resolution>\r\n";
+    }
+    if (landW >= 640 && landH >= 480) {
+        bool inBase = false;
+        for (const auto& r : kBaseResolutions) {
+            if (r.w == landW && r.h == landH) {
+                inBase = true;
+                break;
+            }
+        }
+        if (!inBase) {
+            int safeHz = (customHz >= 30 && customHz <= 240) ? customHz : 72;
+            newRes += "        <resolution><width>" + std::to_string(landW) +
+                      "</width><height>" + std::to_string(landH) +
+                      "</height><refresh_rate>" + std::to_string(safeHz) +
+                      "</refresh_rate></resolution>\r\n";
+        }
+    }
+    newRes += "    </resolutions>";
+    xml.replace(rOpen, (rClose + std::strlen("</resolutions>")) - rOpen, newRes);
+
     FILE* fw = _wfopen(xmlPath, L"wb");
     if (!fw) return false;
     size_t written = std::fwrite(xml.data(), 1, xml.size(), fw);
     std::fclose(fw);
     if (written != xml.size()) return false;
 
-    if (reloadPipeIfChanged && WaitNamedPipeW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", 250)) {
-        HANDLE hPipe = CreateFileW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (reloadPipeIfChanged && WaitNamedPipeW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", 500)) {
+        HANDLE hPipe = CreateFileW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (hPipe != INVALID_HANDLE_VALUE) {
             const wchar_t* cmd = L"RELOAD_DRIVER";
             DWORD bw = 0;
-            WriteFile(hPipe, cmd, static_cast<DWORD>(std::wcslen(cmd) * sizeof(wchar_t)), &bw, nullptr);
+            WriteFile(hPipe, cmd, static_cast<DWORD>((std::wcslen(cmd) + 1) * sizeof(wchar_t)), &bw, nullptr);
+            FlushFileBuffers(hPipe);
             CloseHandle(hPipe);
+            Sleep(3000);
+            for (int i = 0; i < 20; ++i) {
+                if (WaitNamedPipeW(L"\\\\.\\pipe\\MTTVirtualDisplayPipe", 200) && has_vdd_target_available_ccd()) {
+                    Sleep(250);
+                    break;
+                }
+                Sleep(300);
+            }
         }
     }
     return true;

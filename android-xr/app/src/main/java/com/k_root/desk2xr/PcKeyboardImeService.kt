@@ -49,11 +49,16 @@ class PcKeyboardImeService : InputMethodService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        PcKeyboardBridge.sendEditorState(false)
+        PcKeyboardBridge.sendEditorState(false, externalWindowFocused = false)
         PcKeyboardBridge.removeListener(bridgeListener)
         if (activeInstance === this) {
             activeInstance = null
         }
+    }
+
+    private fun isExternalEditor(info: EditorInfo?): Boolean {
+        val pkg = info?.packageName ?: return false
+        return pkg.isNotEmpty() && pkg != packageName
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
@@ -125,15 +130,23 @@ class PcKeyboardImeService : InputMethodService() {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         hasActiveComposing = false
+        val externalApp = isExternalEditor(attribute)
+        if (externalApp) {
+            StreamWindowRegistry.notifyNonStreamWindowFocused()
+        }
         val editable = attribute != null && (attribute.inputType and InputType.TYPE_MASK_CLASS) != 0
-        PcKeyboardBridge.sendEditorState(editable)
+        PcKeyboardBridge.sendEditorState(editable, externalWindowFocused = externalApp)
     }
 
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(editorInfo, restarting)
+        val externalApp = isExternalEditor(editorInfo)
+        if (externalApp) {
+            StreamWindowRegistry.notifyNonStreamWindowFocused()
+        }
         val editable = editorInfo != null && (editorInfo.inputType and InputType.TYPE_MASK_CLASS) != 0
-        if (editable) {
-            PcKeyboardBridge.sendEditorState(true)
+        if (editable || externalApp) {
+            PcKeyboardBridge.sendEditorState(editable, externalWindowFocused = externalApp)
         }
         updateBarUi()
     }
@@ -141,7 +154,7 @@ class PcKeyboardImeService : InputMethodService() {
     override fun onFinishInput() {
         super.onFinishInput()
         hasActiveComposing = false
-        PcKeyboardBridge.sendEditorState(false)
+        PcKeyboardBridge.sendEditorState(false, externalWindowFocused = false)
     }
 
     private fun makeBarBtn(bgHex: String, textColor: Int, onClick: () -> Unit): Button {
@@ -368,11 +381,19 @@ class PcKeyboardImeService : InputMethodService() {
         ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, metaState))
     }
 
-    fun restorePreviousKeyboard() {
+    fun restorePreviousKeyboardQuietly(): Boolean {
         if (Build.VERSION.SDK_INT >= 28) {
-            if (switchToPreviousInputMethod()) return
+            if (switchToPreviousInputMethod()) return true
         }
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showInputMethodPicker()
+        return try {
+            switchToNextInputMethod(false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun restorePreviousKeyboard() {
+        if (PcKeyboardBridge.restorePreviousImeSilently(this)) return
+        restorePreviousKeyboardQuietly()
     }
 }

@@ -51,6 +51,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var imeCatcher: EditText
+    private var settingsPageCtrl: MonitorSettingsPageController? = null
+    private var settingsMonitorItem: MonitorItem? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stopFlag = AtomicBoolean(false)
@@ -84,6 +86,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastAppliedXrW = 0
     private var lastAppliedXrH = 0
     private var suppressAspectAdaptUntilMs = 0L
+    private var aspectSnapGeneration = 0
     private var lastUserDragW = 0
     private var lastUserDragH = 0
     private var pendingSnapToUserArea = false
@@ -171,7 +174,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         buildUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
-        applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked)
+        applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true)
         suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
@@ -194,24 +197,92 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    override fun onPause() {
+        super.onPause()
+        pushWindowFocusState(forceUnfocused = true)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
         mainHandler.removeCallbacks(aspectAdaptRunnable)
         onStateChanged = null
+        MonitorSettingsCoordinator.clearIfMatches(srcId)
         StreamWindowRegistry.unregister(streamUriStr, this)
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
     }
 
+    fun isSettingsOverlayVisible(): Boolean =
+        settingsPageCtrl?.rootView?.visibility == View.VISIBLE
+
+    fun showSettingsOverlay(monitor: MonitorItem) {
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            val ctrl = settingsPageCtrl ?: return@post
+            settingsMonitorItem = monitor
+            clearTouchSlots()
+            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            ctrl.bind(monitor, this, resetScroll = true)
+            ctrl.rootView.visibility = View.VISIBLE
+            ctrl.rootView.bringToFront()
+            MonitorSettingsCoordinator.setActiveMonitor(monitor.id)
+            pushWindowFocusState(forceUnfocused = true)
+        }
+    }
+
+    fun refreshSettingsOverlayIfOpen(monitors: List<MonitorItem>) {
+        mainHandler.post {
+            if (!isSettingsOverlayVisible()) return@post
+            val cur = monitors.firstOrNull { it.id == srcId || it.device == srcId }
+                ?: settingsMonitorItem
+                ?: return@post
+            settingsMonitorItem = cur
+            settingsPageCtrl?.bind(cur, this, resetScroll = false)
+        }
+    }
+
+    fun hideSettingsOverlay() {
+        mainHandler.post {
+            val view = settingsPageCtrl?.rootView ?: return@post
+            if (view.visibility != View.GONE) {
+                view.visibility = View.GONE
+            }
+            MonitorSettingsCoordinator.clearIfMatches(srcId)
+            pushWindowFocusState()
+        }
+    }
+
+    private fun refreshOpenOverlayButtons() {
+        if (!isSettingsOverlayVisible()) return
+        val cur = MonitorSettingsCoordinator.snapshot.monitors.firstOrNull { it.id == srcId || it.device == srcId }
+            ?: settingsMonitorItem
+            ?: return
+        settingsMonitorItem = cur
+        settingsPageCtrl?.bind(cur, this, resetScroll = false)
+    }
+
     private fun notifyStateChanged() {
-        val cb = onStateChanged ?: return
-        mainHandler.post { cb.invoke() }
+        val cb = onStateChanged
+        mainHandler.post {
+            refreshOpenOverlayButtons()
+            cb?.invoke()
+        }
     }
 
     private fun notifyStatsChanged(line: String) {
         latestStatsLine = line
-        notifyStateChanged()
+        val cb = onStateChanged
+        mainHandler.post {
+            if (isSettingsOverlayVisible()) {
+                val cur = MonitorSettingsCoordinator.snapshot.monitors.firstOrNull { it.id == srcId || it.device == srcId }
+                    ?: settingsMonitorItem
+                if (cur != null) {
+                    settingsPageCtrl?.updateHeaderStatsOnly(cur, this, true)
+                }
+            }
+            cb?.invoke()
+        }
     }
 
     fun isTouchEnabled(): Boolean = touchInputEnabled
@@ -255,6 +326,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    fun notifyExplicitResolutionRequested(targetW: Int, targetH: Int) {
+        mainHandler.post {
+            if (targetW <= 0 || targetH <= 0 || isFinishing || isDestroyed) return@post
+            pendingSnapToUserArea = false
+            mainHandler.removeCallbacks(aspectAdaptRunnable)
+            suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 3200L
+            requestXrSpatialPixelSize(targetW, targetH)
+            applyXrPreferredAspectRatio(targetW, targetH, aspectRatioLocked, snapNowIfUnlocked = true)
+        }
+    }
+
     fun isRightClickArmedNow(): Boolean = rightClickArmed
 
     fun setRightClickArmedFromControl(armed: Boolean) {
@@ -266,11 +348,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     fun applyNative1To1FromControl() {
         mainHandler.post {
-            if (codecWidth > 0 && codecHeight > 0) {
-                requestXrSpatialPixelSize(codecWidth, codecHeight)
-            } else {
-                requestXrSpatialPixelSize(initSrcW, initSrcH)
-            }
+            val w = if (codecWidth > 0) codecWidth else initSrcW
+            val h = if (codecHeight > 0) codecHeight else initSrcH
+            requestXrSpatialPixelSize(w, h)
+            applyXrPreferredAspectRatio(w, h, aspectRatioLocked, snapNowIfUnlocked = true)
         }
     }
 
@@ -289,9 +370,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    fun pushWindowFocusState(forceUnfocused: Boolean = false) {
+        val effectiveFocus = !forceUnfocused && !isFinishing && !isDestroyed && hasWindowFocus() && !isSettingsOverlayVisible()
+        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (effectiveFocus) 1 else 0, 0f, 0f)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (hasFocus) 1 else 0, 0f, 0f)
+        pushWindowFocusState(forceUnfocused = !hasFocus)
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
@@ -360,6 +446,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             })
         }
         rootFrame.addView(imeCatcher)
+
+        val ctrl = MonitorSettingsPageController(this) { hideSettingsOverlay() }
+        settingsPageCtrl = ctrl
+        ctrl.rootView.visibility = View.GONE
+        ctrl.rootView.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        rootFrame.addView(ctrl.rootView)
 
         rootFrame.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
             updateSurfaceAspectRatio()
@@ -449,7 +544,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @SuppressLint("ClickableViewAccessibility")
     private fun attachVideoInputListeners(targetView: View) {
         targetView.setOnTouchListener { v, ev ->
-            if (!touchInputEnabled) return@setOnTouchListener false
+            if (!touchInputEnabled || isSettingsOverlayVisible()) return@setOnTouchListener false
             softKbRequested = false
             val w = v.width.coerceAtLeast(1).toFloat()
             val h = v.height.coerceAtLeast(1).toFloat()
@@ -457,6 +552,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val hwMouse = isHardwareMouseEvent(ev)
 
             if (action == MotionEvent.ACTION_DOWN) {
+                if (!surfaceView.isFocused) {
+                    surfaceView.requestFocus()
+                }
+                pushWindowFocusState()
+                mainHandler.postDelayed({ pushWindowFocusState() }, 120L)
                 currentGestureIsTouch = preferTouchMode && !rightClickArmed && !hwMouse
                 val rawNx = (ev.getX(0) / w).coerceIn(0f, 1f)
                 val rawNy = (ev.getY(0) / h).coerceIn(0f, 1f)
@@ -584,7 +684,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         targetView.setOnGenericMotionListener { v, ev ->
-            if (!touchInputEnabled) return@setOnGenericMotionListener false
+            if (!touchInputEnabled || isSettingsOverlayVisible()) return@setOnGenericMotionListener false
             val w = v.width.coerceAtLeast(1).toFloat()
             val h = v.height.coerceAtLeast(1).toFloat()
             val nx = (ev.x / w).coerceIn(0f, 1f)
@@ -613,6 +713,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         enqueueKdi(Desk2XRProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
                     }
                     true
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    if (!hasWindowFocus()) {
+                        pushWindowFocusState(forceUnfocused = true)
+                    }
+                    false
                 }
                 else -> false
             }
@@ -676,6 +782,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (isSettingsOverlayVisible()) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    if (settingsPageCtrl?.handleBackPressed() != true) {
+                        hideSettingsOverlay()
+                    }
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
             val dev = event.device
             val isPhysicalKeyboard = event.deviceId > 0 && dev != null && !dev.isVirtual &&
@@ -851,7 +968,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         wasRestoredFromKill = false
                         needKeyframe = true
                         enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
-                        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (hasWindowFocus()) 1 else 0, 0f, 0f)
+                        pushWindowFocusState()
 
                         val hdrBytes = ByteArray(24)
                         var statBytes = 0L
@@ -1115,12 +1232,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun applyXrPreferredAspectRatio(rawW: Int, rawH: Int, locked: Boolean) {
-        val ratio = if (locked && rawW > 0 && rawH > 0) {
-            (rawW.toFloat() / rawH.toFloat()).coerceIn(0.1f, 10f)
-        } else {
-            0f
-        }
+    private fun sendXrHsmAspectConfig(ratioOrZero: Float, onComplete: (() -> Unit)? = null) {
+        val clamped = if (ratioOrZero > 0f) ratioOrZero.coerceIn(0.1f, 10f) else 0f
         try {
             val extClass = try {
                 Class.forName("android.extensions.xr.XrExtensions")
@@ -1128,6 +1241,41 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 Class.forName("com.android.extensions.xr.XrExtensions")
             }
             val ext = extClass.getDeclaredConstructor().newInstance()
+
+            val hsmMethod = extClass.methods.firstOrNull {
+                it.name == "setPreferredAspectRatioConfigInHsm" && it.parameterTypes.size == 4
+            }
+            if (hsmMethod != null) {
+                val cfgClass = hsmMethod.parameterTypes[1]
+                val cfgObj = if (clamped <= 0f) {
+                    cfgClass.getField("CLEARED").get(null)
+                } else {
+                    val bldrClass = Class.forName("${cfgClass.name}\$Builder")
+                    val bldr = bldrClass.getDeclaredConstructor().newInstance()
+                    bldrClass.getMethod("setAspectRatio", Float::class.javaPrimitiveType).invoke(bldr, clamped)
+                    val maintainArea = try {
+                        cfgClass.getField("ADJUSTMENT_MODE_PREFER_MAINTAIN_AREA").getInt(null)
+                    } catch (_: Throwable) {
+                        3
+                    }
+                    bldrClass.getMethod("setAdjustmentMode", Int::class.javaPrimitiveType).invoke(bldr, maintainArea)
+                    bldrClass.getMethod("build").invoke(bldr)
+                }
+                val consumerIface = hsmMethod.parameterTypes[3]
+                val consumerProxy = java.lang.reflect.Proxy.newProxyInstance(
+                    consumerIface.classLoader,
+                    arrayOf(consumerIface)
+                ) { _, method, args ->
+                    if (method.name == "accept") {
+                        android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatioConfigInHsm($clamped) -> ${args?.firstOrNull()}")
+                        onComplete?.invoke()
+                    }
+                    null
+                }
+                hsmMethod.invoke(ext, this, cfgObj, mainExecutor, consumerProxy)
+                return
+            }
+
             val setMethod = extClass.methods.firstOrNull {
                 it.name == "setPreferredAspectRatio" && it.parameterTypes.size == 4
             } ?: return
@@ -1137,13 +1285,45 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 arrayOf(consumerIface)
             ) { _, method, args ->
                 if (method.name == "accept") {
-                    android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatio($ratio) -> ${args?.firstOrNull()}")
+                    android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatio($clamped) -> ${args?.firstOrNull()}")
+                    onComplete?.invoke()
                 }
                 null
             }
-            setMethod.invoke(ext, this, ratio, mainExecutor, consumerProxy)
+            setMethod.invoke(ext, this, clamped, mainExecutor, consumerProxy)
         } catch (t: Throwable) {
-            android.util.Log.w("Desk2XR", "XrExtensions.setPreferredAspectRatio unavailable: ${t.message}")
+            android.util.Log.w("Desk2XR", "XrExtensions aspect config unavailable: ${t.message}")
+            onComplete?.invoke()
+        }
+    }
+
+    private fun applyXrPreferredAspectRatio(
+        rawW: Int,
+        rawH: Int,
+        locked: Boolean,
+        snapNowIfUnlocked: Boolean = false,
+    ) {
+        val gen = ++aspectSnapGeneration
+        val validRatio = if (rawW > 0 && rawH > 0) {
+            (rawW.toFloat() / rawH.toFloat()).coerceIn(0.1f, 10f)
+        } else {
+            0f
+        }
+        if (locked && validRatio > 0f) {
+            sendXrHsmAspectConfig(validRatio)
+        } else if (!locked && snapNowIfUnlocked && validRatio > 0f) {
+            mainHandler.removeCallbacks(aspectAdaptRunnable)
+            suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 2800L)
+            sendXrHsmAspectConfig(validRatio) {
+                mainHandler.postDelayed({
+                    if (!stopFlag.get() && !isFinishing && !isDestroyed && !aspectRatioLocked && aspectSnapGeneration == gen) {
+                        suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 1200L)
+                        sendXrHsmAspectConfig(0f)
+                    }
+                }, 320L)
+            }
+        } else {
+            sendXrHsmAspectConfig(0f)
         }
     }
 
@@ -1328,7 +1508,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (hadPrevSize) {
                     StreamWindowRegistry.notifySourceInvalidated(hostKey)
                 }
-                suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
+                mainHandler.removeCallbacks(aspectAdaptRunnable)
+                suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 2600L)
                 if (pendingSnapToUserArea && lastUserDragW > 0 && lastUserDragH > 0) {
                     pendingSnapToUserArea = false
                     val userArea = lastUserDragW.toDouble() * lastUserDragH.toDouble()
@@ -1339,7 +1520,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 } else {
                     requestXrSpatialPixelSize(w, h)
                 }
-                applyXrPreferredAspectRatio(w, h, aspectRatioLocked)
+                applyXrPreferredAspectRatio(w, h, aspectRatioLocked, snapNowIfUnlocked = true)
             }
         }
     }

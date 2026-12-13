@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object PcKeyboardBridge {
     private const val TAG = "Desk2XR-KB"
     private const val KDK1_MAGIC = 0x4B444B31
+    private const val PREF_PREV_DEFAULT_IME = "prev_non_desk2xr_ime"
 
     const val CMD_HEARTBEAT = 1
     const val CMD_COMMIT_TEXT = 2
@@ -35,6 +36,9 @@ object PcKeyboardBridge {
     const val CMD_SET_PC_CLIPBOARD = 7
     const val CMD_EDITOR_STATE = 8
     const val CMD_BRIDGE_CAPS = 9
+
+    const val EDITOR_FLAG_ACTIVE = 0x0001
+    const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
 
     const val MOD_SHIFT = 0x0100
     const val MOD_CTRL = 0x0200
@@ -75,6 +79,9 @@ object PcKeyboardBridge {
     @Volatile
     private var lastEditorActive: Boolean = false
 
+    @Volatile
+    private var lastExternalWindowFocused: Boolean = false
+
     private val stopFlag = AtomicBoolean(true)
     private var activeSock: Socket? = null
     private var netThread: Thread? = null
@@ -105,6 +112,85 @@ object PcKeyboardBridge {
         mainHandler.post {
             for (l in listeners) l.invoke()
         }
+    }
+
+    private fun desk2xrImeComponent(context: Context): ComponentName =
+        ComponentName(context, PcKeyboardImeService::class.java)
+
+    fun desk2xrImeId(context: Context): String =
+        desk2xrImeComponent(context).flattenToShortString()
+
+    fun hasWriteSecureSettings(context: Context): Boolean =
+        context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    fun saveCurrentImeIfExternal(context: Context) {
+        val cur = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        if (!cur.isNullOrBlank() && ComponentName.unflattenFromString(cur) != desk2xrImeComponent(context)) {
+            context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_PREV_DEFAULT_IME, cur)
+                .apply()
+        }
+    }
+
+    fun trySelectImeSilently(context: Context): Boolean {
+        saveCurrentImeIfExternal(context)
+        if (isImeSelected(context)) return true
+        if (!hasWriteSecureSettings(context)) return false
+        return try {
+            val cr = context.contentResolver
+            val imeComp = desk2xrImeComponent(context)
+            val imeId = desk2xrImeId(context)
+            val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
+            val alreadyEnabled = enabled.split(':').any {
+                ComponentName.unflattenFromString(it.substringBefore(';')) == imeComp
+            }
+            if (!alreadyEnabled) {
+                val nextEnabled = if (enabled.isBlank()) imeId else "$enabled:$imeId"
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_INPUT_METHODS, nextEnabled)
+            }
+            Settings.Secure.putString(cr, Settings.Secure.DEFAULT_INPUT_METHOD, imeId)
+            isImeSelected(context)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Silent IME select failed: ${t.message}")
+            false
+        }
+    }
+
+    fun restorePreviousImeSilently(context: Context? = null): Boolean {
+        val ctx = context ?: appCtx ?: return false
+        if (!isImeSelected(ctx)) return true
+        val saved = ctx.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            .getString(PREF_PREV_DEFAULT_IME, null)
+        if (hasWriteSecureSettings(ctx)) {
+            try {
+                val cr = ctx.contentResolver
+                val imeComp = desk2xrImeComponent(ctx)
+                val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
+                val candidates = enabled.split(':')
+                    .map { it.substringBefore(';').trim() }
+                    .filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                val target = when {
+                    !saved.isNullOrBlank() &&
+                        (candidates.isEmpty() || candidates.any {
+                            ComponentName.unflattenFromString(it) == ComponentName.unflattenFromString(saved)
+                        }) -> saved
+                    else -> candidates.firstOrNull()
+                }
+                if (!target.isNullOrBlank()) {
+                    Settings.Secure.putString(cr, Settings.Secure.DEFAULT_INPUT_METHOD, target)
+                    if (!isImeSelected(ctx)) return true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Silent IME restore failed: ${t.message}")
+            }
+        }
+        val ime = PcKeyboardImeService.activeInstance
+        if (ime != null && ime.restorePreviousKeyboardQuietly()) {
+            return true
+        }
+        return false
     }
 
     fun isImeEnabled(context: Context): Boolean {
@@ -193,10 +279,13 @@ object PcKeyboardBridge {
         sendQueue.offer(buildPacket(CMD_SET_PC_CLIPBOARD, 0, text.toByteArray(Charsets.UTF_8)))
     }
 
-    fun sendEditorState(active: Boolean) {
+    fun sendEditorState(active: Boolean, externalWindowFocused: Boolean = lastExternalWindowFocused) {
         lastEditorActive = active
+        lastExternalWindowFocused = externalWindowFocused
         if (!isRunning) return
-        sendQueue.offer(buildPacket(CMD_EDITOR_STATE, if (active) 1 else 0, ByteArray(0)))
+        val flags = (if (active) EDITOR_FLAG_ACTIVE else 0) or
+            (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0)
+        sendQueue.offer(buildPacket(CMD_EDITOR_STATE, flags, ByteArray(0)))
     }
 
     private fun stopSessionLocked(sendStopPacket: Boolean, restoreKeyboard: Boolean) {
@@ -223,7 +312,7 @@ object PcKeyboardBridge {
         sendQueue.clear()
         if (restoreKeyboard) {
             mainHandler.post {
-                PcKeyboardImeService.activeInstance?.restorePreviousKeyboard()
+                restorePreviousImeSilently(appCtx)
             }
         }
         notifyListeners()
@@ -293,7 +382,9 @@ object PcKeyboardBridge {
                     } catch (_: Exception) {}
                 }.apply { isDaemon = true; start() }
 
-                sendQueue.offer(buildPacket(CMD_EDITOR_STATE, if (lastEditorActive) 1 else 0, ByteArray(0)))
+                val initFlags = (if (lastEditorActive) EDITOR_FLAG_ACTIVE else 0) or
+                    (if (lastExternalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0)
+                sendQueue.offer(buildPacket(CMD_EDITOR_STATE, initFlags, ByteArray(0)))
 
                 while (!stopFlag.get()) {
                     if (!Desk2XRProtocol.readExact(input, hdrBuf, 12)) break
@@ -321,7 +412,7 @@ object PcKeyboardBridge {
                             if (ctx != null) {
                                 Toast.makeText(ctx, AppI18n.s(ctx).pcKbStoppedToast, Toast.LENGTH_SHORT).show()
                             }
-                            PcKeyboardImeService.activeInstance?.restorePreviousKeyboard()
+                            restorePreviousImeSilently(appCtx)
                         }
                         notifyListeners()
                         return

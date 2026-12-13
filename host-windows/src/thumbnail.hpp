@@ -242,6 +242,12 @@ public:
         }
     }
 
+    void invalidate(const std::string& monId) {
+        if (monId.empty()) return;
+        std::lock_guard<std::mutex> lock(m_cacheMutex);
+        m_cache.erase(monId);
+    }
+
     bool get_thumbnail_jpeg(const MonitorSource& mon, ULONG quality, std::vector<uint8_t>& outJpeg) {
         outJpeg.clear();
         if (mon.id.empty() || !mon.hmon || mon.width <= 0 || mon.height <= 0) return false;

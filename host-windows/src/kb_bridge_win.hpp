@@ -44,6 +44,9 @@ constexpr uint16_t KDK_CMD_SET_PC_CLIPBOARD = 7;
 constexpr uint16_t KDK_CMD_EDITOR_STATE     = 8;
 constexpr uint16_t KDK_CMD_BRIDGE_CAPS      = 9;
 
+constexpr uint16_t KDK_EDITOR_FLAG_ACTIVE          = 0x0001u;
+constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002u;
+
 constexpr uint16_t KDK_MOD_SHIFT = 0x0100u;
 constexpr uint16_t KDK_MOD_CTRL  = 0x0200u;
 constexpr uint16_t KDK_MOD_ALT   = 0x0400u;
@@ -110,18 +113,91 @@ inline bool test_kdk_protocol_roundtrip() {
     if (hdr.magic != KDK1_MAGIC || hdr.cmd != KDK_CMD_COMMIT_TEXT) return false;
     if (hdr.arg1 != (KDK_ACT_PASTE | KDK_MOD_CTRL) || hdr.payloadLen != sample.size()) return false;
     std::string decoded(reinterpret_cast<const char*>(pkt.data() + sizeof(KdkHeader)), hdr.payloadLen);
-    return decoded == sample;
+    if (decoded != sample) return false;
+
+    auto edPkt = serialize_kdk_packet(KDK_CMD_EDITOR_STATE, KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW, "");
+    if (edPkt.size() != sizeof(KdkHeader)) return false;
+    KdkHeader edHdr{};
+    if (!parse_kdk_header(edPkt.data(), edPkt.size(), edHdr)) return false;
+    return edHdr.cmd == KDK_CMD_EDITOR_STATE &&
+           edHdr.arg1 == (KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW) &&
+           edHdr.payloadLen == 0;
 }
 
 class PcKeyboardBridgeSession {
 public:
+    static constexpr UINT WM_BRIDGE_HOST_STOP      = WM_APP + 1;
+    static constexpr UINT WM_BRIDGE_EDITOR_CHANGED = WM_APP + 3;
+
+    static void set_host_gui_window(HWND guiHwnd, HWND stopBtnHwnd, UINT notifyMsg) {
+        std::lock_guard<std::mutex> lk(active_mutex());
+        host_gui_hwnd() = guiHwnd;
+        host_gui_stop_btn() = stopBtnHwnd;
+        host_gui_notify_msg() = notifyMsg;
+    }
+
+    static void notify_host_gui() {
+        HWND guiHw = nullptr;
+        UINT msg = 0;
+        {
+            std::lock_guard<std::mutex> lk(active_mutex());
+            guiHw = host_gui_hwnd();
+            msg = host_gui_notify_msg();
+        }
+        if (guiHw && msg != 0 && IsWindow(guiHw)) {
+            PostMessageW(guiHw, msg, 0, 0);
+        }
+    }
+
+    static bool is_session_active(bool* outUhidActive = nullptr) {
+        std::lock_guard<std::mutex> lk(active_mutex());
+        std::atomic<bool>* p = active_alive_ptr();
+        bool active = (p != nullptr && p->load());
+        if (outUhidActive) {
+            *outUhidActive = active && active_uhid_flag().load();
+        }
+        return active;
+    }
+
+    static void request_stop_from_host() {
+        HWND hw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(active_mutex());
+            hw = active_hwnd();
+        }
+        if (hw && IsWindow(hw)) {
+            PostMessageW(hw, WM_BRIDGE_HOST_STOP, 0, 0);
+        }
+    }
+
+    static void get_relay_labels(const std::string& lang, bool uhidOn, const wchar_t*& outLabel, const wchar_t*& outStopBtn) {
+        bool isJa = (lang == "ja");
+        outLabel = uhidOn
+            ? (isJa
+                ? L"XR \u3078\u30DE\u30A6\u30B9\u30FB\u30AD\u30FC\u8EE2\u9001\u4E2D (Ctrl+Alt+K \u3067\u7D42\u4E86)"
+                : L"Mouse & KB -> XR Active (Ctrl+Alt+K to stop)")
+            : (isJa
+                ? L"XR \u3078\u30AD\u30FC\u30DC\u30FC\u30C9\u5165\u529B\u4E2D (Ctrl+Alt+K \u3067\u7D42\u4E86)"
+                : L"Typing to XR (Ctrl+Alt+K to stop)");
+        outStopBtn = isJa ? L"\u505C\u6B62" : L"Stop";
+    }
+
+    static void notify_stream_focus_changed() {
+        std::lock_guard<std::mutex> lk(active_mutex());
+        HWND hw = active_hwnd();
+        if (hw && IsWindow(hw)) {
+            PostMessageW(hw, WM_BRIDGE_EDITOR_CHANGED, 0, 0);
+        }
+    }
+
     static void run(
         SOCKET s,
         const std::string& clientIp,
         const std::string& uiLang,
         std::atomic<bool>& serverStop,
         std::function<bool()> isStreamFocusedFn = nullptr,
-        const std::string& adbPath = ""
+        const std::string& adbPath = "",
+        std::function<void()> onExternalXrFocusFn = nullptr
     ) {
         std::atomic<bool> sessionAlive{ true };
         {
@@ -153,7 +229,7 @@ public:
         std::printf("[kb_bridge] Session started (%s)\n", clientIp.c_str());
         std::fflush(stdout);
 
-        SessionCtx ctx(s, clientIp, uiLang, sessionAlive, serverStop, std::move(isStreamFocusedFn), adbPath);
+        SessionCtx ctx(s, clientIp, uiLang, sessionAlive, serverStop, std::move(isStreamFocusedFn), adbPath, std::move(onExternalXrFocusFn));
         ctx.run_loop();
 
         clear_active_if(&sessionAlive);
@@ -174,11 +250,39 @@ private:
         static HWND hw = nullptr;
         return hw;
     }
+    static std::atomic<bool>& active_uhid_flag() {
+        static std::atomic<bool> f{ false };
+        return f;
+    }
+    static HWND& host_gui_hwnd() {
+        static HWND hw = nullptr;
+        return hw;
+    }
+    static HWND& host_gui_stop_btn() {
+        static HWND hw = nullptr;
+        return hw;
+    }
+    static UINT& host_gui_notify_msg() {
+        static UINT msg = 0;
+        return msg;
+    }
     static void clear_active_if(std::atomic<bool>* ptr) {
-        std::lock_guard<std::mutex> lk(active_mutex());
-        if (active_alive_ptr() == ptr) {
-            active_alive_ptr() = nullptr;
-            active_hwnd() = nullptr;
+        HWND guiHw = nullptr;
+        UINT msg = 0;
+        bool cleared = false;
+        {
+            std::lock_guard<std::mutex> lk(active_mutex());
+            if (active_alive_ptr() == ptr) {
+                active_alive_ptr() = nullptr;
+                active_hwnd() = nullptr;
+                active_uhid_flag().store(false);
+                cleared = true;
+            }
+            guiHw = host_gui_hwnd();
+            msg = host_gui_notify_msg();
+        }
+        if (cleared && guiHw && msg != 0 && IsWindow(guiHw)) {
+            PostMessageW(guiHw, msg, 0, 0);
         }
     }
 
@@ -190,6 +294,7 @@ private:
         std::atomic<bool>& serverStop;
         std::function<bool()> isStreamFocusedFn;
         std::string adbPath;
+        std::function<void()> onExternalXrFocusFn;
         std::mutex sendMtx;
         std::atomic<int64_t> lastClientActivityMs{ now_ms() };
         std::atomic<bool> xrEditorActive{ false };
@@ -202,7 +307,6 @@ private:
         bool isImeComposing = false;
         bool hadCompStr = false;
         wchar_t pendingHighSurrogate = 0;
-        RECT stopBtnRc{};
         uint8_t mouseButtonsMask = 0;
         int wheelAccum = 0;
         int hwheelAccum = 0;
@@ -210,9 +314,9 @@ private:
         bool uhidActive = false;
         std::thread readerThread;
 
-        static constexpr UINT WM_HOST_STOP       = WM_APP + 1;
+        static constexpr UINT WM_HOST_STOP       = WM_BRIDGE_HOST_STOP;
         static constexpr UINT WM_RECLAIM_FOCUS   = WM_APP + 2;
-        static constexpr UINT WM_EDITOR_CHANGED  = WM_APP + 3;
+        static constexpr UINT WM_EDITOR_CHANGED  = WM_BRIDGE_EDITOR_CHANGED;
         static constexpr UINT_PTR TIMER_ID       = 101;
 
         SessionCtx(
@@ -222,9 +326,11 @@ private:
             std::atomic<bool>& a,
             std::atomic<bool>& ss,
             std::function<bool()> focusFn,
-            const std::string& adb
+            const std::string& adb,
+            std::function<void()> extFocusFn = nullptr
         ) : sock(s), clientIp(ip), lang(l), alive(a), serverStop(ss),
-            isStreamFocusedFn(std::move(focusFn)), adbPath(adb) {}
+            isStreamFocusedFn(std::move(focusFn)), adbPath(adb),
+            onExternalXrFocusFn(std::move(extFocusFn)) {}
 
         static int64_t now_ms() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -357,18 +463,18 @@ private:
                     return CallNextHookEx(nullptr, nCode, wp, lp);
                 }
                 if (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP) {
-                    if (ctx->hwnd && IsWindow(ctx->hwnd)) {
-                        RECT wr{};
-                        if (GetWindowRect(ctx->hwnd, &wr)) {
-                            RECT stopScreen{
-                                wr.left + ctx->stopBtnRc.left,
-                                wr.top + ctx->stopBtnRc.top,
-                                wr.left + ctx->stopBtnRc.right,
-                                wr.top + ctx->stopBtnRc.bottom
-                            };
-                            if (PtInRect(&stopScreen, ms->pt)) {
-                                return CallNextHookEx(nullptr, nCode, wp, lp);
-                            }
+                    HWND stopBtn = nullptr;
+                    HWND guiWnd = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(active_mutex());
+                        stopBtn = host_gui_stop_btn();
+                        guiWnd = host_gui_hwnd();
+                    }
+                    if (stopBtn && IsWindow(stopBtn) && IsWindowVisible(stopBtn) &&
+                        (!guiWnd || !IsIconic(guiWnd))) {
+                        RECT sr{};
+                        if (GetWindowRect(stopBtn, &sr) && PtInRect(&sr, ms->pt)) {
+                            return CallNextHookEx(nullptr, nCode, wp, lp);
                         }
                     }
                 }
@@ -428,72 +534,6 @@ private:
             ImmReleaseContext(hwnd, hImc);
         }
 
-        void paint_pill(HWND hw) {
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hw, &ps);
-            RECT rc{};
-            GetClientRect(hw, &rc);
-
-            Gdiplus::Graphics g(hdc);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(255, 17, 24, 39));
-            g.FillRectangle(&bgBrush, 0, 0, rc.right, rc.bottom);
-
-            Gdiplus::Pen borderPen(Gdiplus::Color(255, 16, 185, 129), 2.0f);
-            g.DrawRectangle(&borderPen, 1, 1, rc.right - 2, rc.bottom - 2);
-
-            Gdiplus::SolidBrush dotBrush(Gdiplus::Color(255, 16, 185, 129));
-            int pad = std::max(10, static_cast<int>(rc.bottom) / 4);
-            int dotSz = std::max(8, static_cast<int>(rc.bottom) / 5);
-            g.FillEllipse(&dotBrush, pad, (static_cast<int>(rc.bottom) - dotSz) / 2, dotSz, dotSz);
-
-            bool isJa = (lang == "ja");
-            const wchar_t* label = uhidActive
-                ? (isJa
-                    ? L"XR \u3078\u30DE\u30A6\u30B9\u30FB\u30AD\u30FC\u8EE2\u9001\u4E2D (Ctrl+Alt+K \u3067\u7D42\u4E86)"
-                    : L"Mouse & KB -> XR Active (Ctrl+Alt+K to stop)")
-                : (isJa
-                    ? L"XR \u3078\u30AD\u30FC\u30DC\u30FC\u30C9\u5165\u529B\u4E2D (Ctrl+Alt+K \u3067\u7D42\u4E86)"
-                    : L"Typing to XR (Ctrl+Alt+K to stop)");
-            const wchar_t* btnText = isJa ? L"\u505C\u6B62" : L"Stop";
-
-            int btnW = std::max(64, static_cast<int>(rc.bottom) * 3 / 2);
-            int btnH = static_cast<int>(rc.bottom) - pad;
-            int btnX = static_cast<int>(rc.right) - btnW - (pad / 2);
-            int btnY = (static_cast<int>(rc.bottom) - btnH) / 2;
-            stopBtnRc = { btnX, btnY, btnX + btnW, btnY + btnH };
-
-            Gdiplus::SolidBrush btnBrush(Gdiplus::Color(255, 239, 68, 68));
-            g.FillRectangle(&btnBrush, btnX, btnY, btnW, btnH);
-
-            float fontPx = std::max(12.0f, static_cast<float>(rc.bottom) * 0.30f);
-            Gdiplus::FontFamily ff(L"Segoe UI");
-            Gdiplus::Font font(&ff, fontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 248, 250, 252));
-
-            Gdiplus::StringFormat sfLeft;
-            sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
-            sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            Gdiplus::RectF txtRc(
-                static_cast<float>(pad + dotSz + 8), 0.0f,
-                static_cast<float>(btnX - (pad + dotSz + 14)), static_cast<float>(rc.bottom)
-            );
-            g.DrawString(label, -1, &font, txtRc, &sfLeft, &whiteBrush);
-
-            Gdiplus::StringFormat sfCenter;
-            sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
-            sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            Gdiplus::RectF btnRcF(
-                static_cast<float>(btnX), static_cast<float>(btnY),
-                static_cast<float>(btnW), static_cast<float>(btnH)
-            );
-            g.DrawString(btnText, -1, &font, btnRcF, &sfCenter, &whiteBrush);
-
-            EndPaint(hw, &ps);
-        }
-
         static LRESULT CALLBACK CaptureWndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             if (msg == WM_NCCREATE) {
                 auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -504,17 +544,13 @@ private:
             if (!self) return DefWindowProcW(hw, msg, wp, lp);
 
             switch (msg) {
-                case WM_PAINT:
-                    self->paint_pill(hw);
-                    return 0;
+                case WM_ERASEBKGND:
+                    return 1;
 
-                case WM_LBUTTONDOWN: {
-                    POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
-                    if (PtInRect(&self->stopBtnRc, pt)) {
-                        PostMessageW(hw, WM_HOST_STOP, 0, 0);
-                        return 0;
-                    }
-                    self->claim_foreground_focus();
+                case WM_PAINT: {
+                    PAINTSTRUCT ps{};
+                    BeginPaint(hw, &ps);
+                    EndPaint(hw, &ps);
                     return 0;
                 }
 
@@ -737,9 +773,13 @@ private:
                             set_clipboard_utf8(payload, false, false);
                         }
                     } else if (hdr.cmd == KDK_CMD_EDITOR_STATE) {
-                        bool ed = (hdr.arg1 != 0);
+                        bool externalWin = (hdr.arg1 & KDK_EDITOR_FLAG_EXTERNAL_WINDOW) != 0;
+                        if (externalWin && onExternalXrFocusFn) {
+                            onExternalXrFocusFn();
+                        }
+                        bool ed = (hdr.arg1 & KDK_EDITOR_FLAG_ACTIVE) != 0;
                         bool prev = xrEditorActive.exchange(ed);
-                        if (ed != prev && hwnd) {
+                        if ((ed != prev || externalWin) && hwnd) {
                             PostMessageW(hwnd, WM_EDITOR_CHANGED, ed ? 1 : 0, 0);
                         }
                     }
@@ -757,35 +797,34 @@ private:
             wc.lpszClassName = clsName;
             RegisterClassExW(&wc);
 
-            UINT dpi = GetDpiForSystem();
-            if (dpi < 96) dpi = 96;
-            int w = MulDiv(420, static_cast<int>(dpi), 96);
-            int h = MulDiv(48, static_cast<int>(dpi), 96);
-            int primW = GetSystemMetrics(SM_CXSCREEN);
-            int x = std::max(0, (primW - w) / 2);
-            int y = MulDiv(16, static_cast<int>(dpi), 96);
-
             uhidActive = uhid.start(clientIp, adbPath);
+            active_uhid_flag().store(uhidActive);
+            std::thread imeInitThread([this]() {
+                uhid.activate_desk2xr_ime(clientIp, adbPath);
+            });
             send_packet(KDK_CMD_BRIDGE_CAPS, static_cast<uint16_t>(0x01u | (uhidActive ? 0x02u : 0x00u)));
 
             prevFg = GetForegroundWindow();
             prevNonSelfFg = prevFg;
             hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 clsName,
                 L"Desk2XR PC Keyboard Bridge",
                 WS_POPUP | WS_VISIBLE,
-                x, y, w, h,
+                0, 0, 1, 1,
                 nullptr, nullptr, hInst, this
             );
 
             if (hwnd) {
+                SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                SetWindowDisplayAffinity(hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
                 {
                     std::lock_guard<std::mutex> lk(active_mutex());
                     if (active_alive_ptr() == &alive) {
                         active_hwnd() = hwnd;
                     }
                 }
+                notify_host_gui();
                 ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
                 if (!uhidActive) {
                     claim_foreground_focus();
@@ -825,6 +864,10 @@ private:
                 rawMouseRegistered = false;
             }
             uhid.stop();
+            if (imeInitThread.joinable()) {
+                imeInitThread.join();
+            }
+            uhid.restore_previous_ime();
             if (hook) {
                 UnhookWindowsHookEx(hook);
                 hook = nullptr;

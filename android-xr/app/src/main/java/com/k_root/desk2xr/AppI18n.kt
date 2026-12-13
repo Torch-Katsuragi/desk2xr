@@ -6,12 +6,123 @@ import java.util.Locale
 
 data class LangOption(val code: String, val autonym: String)
 
+data class AppSettingsStrings(
+    val modeQuickNormalBtn: String = "Mode: Normal",
+    val modeQuickArOnlyBtn: String = "Mode: AR Only",
+    val micQuickOn: String = "Mic: ON",
+    val micQuickOff: String = "Mic: OFF",
+
+    val appSettingsTitle: String = "Settings",
+    val appSettingsCatDisplay: String = "Display & Streaming",
+    val defaultVirtResTitle: String = "Virtual Monitor Default Resolution",
+    val streamBitrateTitle: String = "Stream Bitrate",
+    val streamCodecTitle: String = "Video Codec",
+    val appSettingsCatAudioInput: String = "Audio & Input",
+    val pcAudioBoostTitle: String = "PC Audio Volume Boost",
+    val mutePcWhenPlayingTitle: String = "Mute PC Speakers During Streaming",
+    val mutePcWhenPlayingSummary: String = "Silences physical PC speakers while streaming audio to XR",
+    val pcKbSettingsTitle: String = "PC Keyboard & Mouse Relay Setup",
+    val pcKbSettingsSummary: String = "Configure Desk2XR PC Keyboard IME for forwarding PC keys",
+    val appSettingsCatGeneral: String = "Connection & General",
+    val languageTitle: String = "Language",
+    val connectedPcTitle: String = "PC Host Connection",
+    val connectedPcNotConnected: String = "Not connected (tap to scan or add IP)",
+    val versionTitle: String = "Version",
+
+    val monitorMasterSwitchTitle: String = "Show Display",
+    val monitorCatDisplay: String = "Display",
+    val monitorResRowTitle: String = "Resolution & Refresh Rate",
+    val monitorDpiRowTitle: String = "Display Scale (DPI)",
+    val monitorAspectLockSummary: String = "Keep desktop aspect ratio when resizing the spatial window",
+    val monitorCatInput: String = "Input & Control",
+    val monitorTouchEnableTitle: String = "Allow Screen Input",
+    val monitorTouchEnableSummary: String = "When off, this display is view-only and blocks input to PC",
+    val monitorInputModeTitle: String = "Pointer Input Mode",
+    val monitorInputModeTouchLabel: String = "Touch",
+    val monitorInputModeMouseLabel: String = "Mouse",
+    val monitorRightClickTitle: String = "Arm Next Tap as Right-Click",
+    val monitorRightClickSummary: String = "Converts the next single tap in Mouse mode to a right-click",
+    val monitorSoftKbSummary: String = "Show Android soft keyboard for typing into this monitor",
+    val monitorCatTools: String = "Windows & Tools",
+    val monitorFitWindowsSummary: String = "Move oversized windows inside this monitor's bounds",
+    val monitorNativeSizeSummary: String = "Resize this spatial window to pixel-exact 1:1 scale",
+    val monitorClipboardSummary: String = "Send or fetch clipboard text between AURA and PC",
+    val monitorResyncSummary: String = "Request a fresh keyframe from the PC encoder",
+    val monitorCatManage: String = "Virtual Monitor",
+    val deleteVirtualSummary: String = "Detach and remove this virtual monitor from Windows",
+
+    val appSettingsCatConnection: String = "PC Connection",
+    val appSettingsCatAbout: String = "Language & About",
+    val appSettingsSecStreaming: String = "Streaming Quality",
+    val appSettingsSecVirtual: String = "Virtual Monitors",
+    val appSettingsSecAudio: String = "PC Audio",
+    val appSettingsSecKeyboard: String = "Keyboard & Mouse Relay",
+    val appSettingsSecPcs: String = "Available & Saved PCs",
+    val appSettingsSecConnActions: String = "Connection Actions",
+    val appSettingsSecAbout: String = "About Desk2XR",
+    val qrPairMenuBtn: String = "Pair via QR Code",
+    val qrPairMenuSummary: String = "Scan the pairing QR code shown on Desk2XR Host",
+    val rescanPcsSummary: String = "Search local network and USB connections for PCs",
+    val manualIpSummary: String = "Connect directly by IPv4 or Tailscale IP address",
+    val imeStatusEnabled: String = "Status: Desk2XR PC Keyboard is enabled",
+    val imeStatusDisabled: String = "Status: Not enabled yet — open Android Keyboard Settings first",
+    val imeOpenAndroidSettingsSummary: String = "Enable \"Desk2XR PC Keyboard\" in system input settings",
+    val imePickMethodBtn: String = "Select Active Input Method (IME)",
+    val imePickMethodSummary: String = "Open the system keyboard switcher",
+    val monitorSecDisplayConfig: String = "Resolution & Sizing",
+    val monitorSecPointer: String = "Touch & Pointer",
+    val monitorSecKeyboard: String = "Keyboard",
+    val monitorSecUtilities: String = "Window & Stream Utilities",
+
+    val defaultVirtSettingsTitle: String = "Virtual Monitor Default Settings",
+    val defaultVirtPresetSubtitle: String = "Initial settings for newly added virtual monitors",
+    val defaultVirtPresetDesc: String = "Applied whenever you add a virtual monitor or switch to AR-Only mode.",
+    val monitorResTierRowTitle: String = "Resolution",
+    val monitorAspectRatioRowTitle: String = "Aspect Ratio",
+    val monitorPortraitTitle: String = "Portrait Orientation",
+    val monitorPortraitSummaryFmt: String = "Swap width and height for vertical layout (Current: %1\$d × %2\$d)",
+    val monitorRefreshRateRowTitle: String = "Refresh Rate",
+    val hz72Recommended: String = "72 Hz (Recommended for AURA)",
+    val resTier720p: String = "720p (Light)",
+    val resTier900p: String = "900p (Balanced)",
+    val resTier1080p: String = "1080p (Standard FHD)",
+    val resTier1440p: String = "1440p (High-Res WQHD)",
+    val aspect16x9: String = "16:9 (Standard Wide)",
+    val aspect16x10: String = "16:10 (Tall Wide)",
+    val aspect4x3: String = "4:3",
+    val aspect21x9: String = "21:9 (Ultrawide)",
+    val portraitShortBadge: String = "Portrait",
+    val aspectLockShortOn: String = "Aspect Lock",
+    val aspectLockShortOff: String = "Auto Aspect",
+
+    val appSettingsCatFeedback: String = "Feedback",
+    val appSettingsCatFeedbackSummary: String = "Feature requests & bug reports",
+    val feedbackIntroDesc: String = "Help us improve Desk2XR by sharing feature ideas, bug reports, or impressions. Opening the form automatically pre-fills your app version and device info in a language matching your settings.",
+    val feedbackSecSend: String = "Send Feedback",
+    val feedbackOpenFormBtn: String = "Open Feedback Form",
+    val feedbackOpenFormSummary: String = "Opens Google Form in browser with version & device info pre-filled",
+    val feedbackGithubIssuesBtn: String = "Report on GitHub Issues",
+    val feedbackGithubIssuesSummary: String = "Track or submit public bug reports and feature discussions on GitHub",
+    val feedbackSecTypes: String = "Feedback Categories",
+    val feedbackTypeFeature: String = "Feature Requests",
+    val feedbackTypeFeatureDesc: String = "Ideas for new features, workflow improvements, or display options",
+    val feedbackTypeBug: String = "Bug Reports",
+    val feedbackTypeBugDesc: String = "Connection issues, visual glitches, input problems, and steps to reproduce",
+    val feedbackTypeOther: String = "Impressions & Other",
+    val feedbackTypeOtherDesc: String = "Usability thoughts, questions, or general impressions",
+    val feedbackSecDiag: String = "Auto-Filled Diagnostic Info",
+    val feedbackDeviceInfoTitle: String = "Device & Environment",
+    val feedbackCopyDiagBtn: String = "Copy Diagnostic Info",
+    val feedbackCopyDiagSummary: String = "Copy version and device summary for pasting into GitHub Issues, etc.",
+    val feedbackDiagCopiedToast: String = "Diagnostic info copied to clipboard",
+)
+
 data class AppStrings(
     val tapToDisplay: String = "Tap to display",
     val loadingDisplays: String = "Loading display layout...",
     val legendPhysical: String = "Physical",
     val legendVirtual: String = "Virtual",
-    val legendHint: String = "Drag to rearrange • Thick = Active (Gear: settings)",
+    val legendHint: String = "Drag to rearrange • Thick = Active (Long-press / Gear: settings)",
 
     val appSubtitle: String = "  Android XR Multi-Window PC Streaming",
     val langBtnLabel: String = "Lang",
@@ -37,6 +148,10 @@ data class AppStrings(
 
     val modeNormalBtn: String = "Display: Physical + Virtual (Normal)",
     val modeArOnlyBtn: String = "Display: AR Only (Physical Off)",
+    val addVirtualMonitorBtn: String = "Add Virtual Monitor",
+    val addingVirtualMonitor: String = "Adding virtual monitor...",
+    val addVirtualMonitorErrorFmt: String = "Add virtual monitor error: %1\$s",
+    val maxVirtualMonitorsToast: String = "Up to 4 virtual monitors can be added",
     val virtScreensLabel: String = "  Virtual:",
     val monitorCountUnitFmt: String = "%1\$d",
     val virtCountZero: String = "0 (No virtual displays)",
@@ -146,6 +261,10 @@ data class AppStrings(
     val softKbBtn: String = "Soft KB",
     val clipboardBtn: String = "Clipboard",
     val resyncBtn: String = "Resync",
+    val deleteVirtualMonitorBtn: String = "Remove Virtual Monitor",
+    val deletingVirtualMonitorFmt: String = "Removing %1\$s...",
+    val deleteVirtualMonitorErrorFmt: String = "Remove virtual monitor error: %1\$s",
+    val cannotDeleteLastArOnlyToast: String = "Cannot remove the last virtual monitor in AR-only mode",
     val turnDisplayOnFirstToast: String = "Please turn this monitor ON first",
 
     val resChangeTitleFmt: String = "Virtual Display Resolution (%1\$s)",
@@ -208,7 +327,112 @@ data class AppStrings(
     val imeBarPasteBtn: String = "Paste",
     val imeBarEnterBtn: String = "Enter",
     val imeBarSwitchBackBtn: String = "Stop & Usual KB",
-)
+    val settingsExtra: AppSettingsStrings = AppSettingsStrings(),
+) {
+    val modeQuickNormalBtn: String get() = settingsExtra.modeQuickNormalBtn
+    val modeQuickArOnlyBtn: String get() = settingsExtra.modeQuickArOnlyBtn
+    val micQuickOn: String get() = settingsExtra.micQuickOn
+    val micQuickOff: String get() = settingsExtra.micQuickOff
+    val appSettingsTitle: String get() = settingsExtra.appSettingsTitle
+    val appSettingsCatDisplay: String get() = settingsExtra.appSettingsCatDisplay
+    val defaultVirtResTitle: String get() = settingsExtra.defaultVirtResTitle
+    val streamBitrateTitle: String get() = settingsExtra.streamBitrateTitle
+    val streamCodecTitle: String get() = settingsExtra.streamCodecTitle
+    val appSettingsCatAudioInput: String get() = settingsExtra.appSettingsCatAudioInput
+    val pcAudioBoostTitle: String get() = settingsExtra.pcAudioBoostTitle
+    val mutePcWhenPlayingTitle: String get() = settingsExtra.mutePcWhenPlayingTitle
+    val mutePcWhenPlayingSummary: String get() = settingsExtra.mutePcWhenPlayingSummary
+    val pcKbSettingsTitle: String get() = settingsExtra.pcKbSettingsTitle
+    val pcKbSettingsSummary: String get() = settingsExtra.pcKbSettingsSummary
+    val appSettingsCatGeneral: String get() = settingsExtra.appSettingsCatGeneral
+    val languageTitle: String get() = settingsExtra.languageTitle
+    val connectedPcTitle: String get() = settingsExtra.connectedPcTitle
+    val connectedPcNotConnected: String get() = settingsExtra.connectedPcNotConnected
+    val versionTitle: String get() = settingsExtra.versionTitle
+    val monitorMasterSwitchTitle: String get() = settingsExtra.monitorMasterSwitchTitle
+    val monitorCatDisplay: String get() = settingsExtra.monitorCatDisplay
+    val monitorResRowTitle: String get() = settingsExtra.monitorResRowTitle
+    val monitorDpiRowTitle: String get() = settingsExtra.monitorDpiRowTitle
+    val monitorAspectLockSummary: String get() = settingsExtra.monitorAspectLockSummary
+    val monitorCatInput: String get() = settingsExtra.monitorCatInput
+    val monitorTouchEnableTitle: String get() = settingsExtra.monitorTouchEnableTitle
+    val monitorTouchEnableSummary: String get() = settingsExtra.monitorTouchEnableSummary
+    val monitorInputModeTitle: String get() = settingsExtra.monitorInputModeTitle
+    val monitorInputModeTouchLabel: String get() = settingsExtra.monitorInputModeTouchLabel
+    val monitorInputModeMouseLabel: String get() = settingsExtra.monitorInputModeMouseLabel
+    val monitorRightClickTitle: String get() = settingsExtra.monitorRightClickTitle
+    val monitorRightClickSummary: String get() = settingsExtra.monitorRightClickSummary
+    val monitorSoftKbSummary: String get() = settingsExtra.monitorSoftKbSummary
+    val monitorCatTools: String get() = settingsExtra.monitorCatTools
+    val monitorFitWindowsSummary: String get() = settingsExtra.monitorFitWindowsSummary
+    val monitorNativeSizeSummary: String get() = settingsExtra.monitorNativeSizeSummary
+    val monitorClipboardSummary: String get() = settingsExtra.monitorClipboardSummary
+    val monitorResyncSummary: String get() = settingsExtra.monitorResyncSummary
+    val monitorCatManage: String get() = settingsExtra.monitorCatManage
+    val deleteVirtualSummary: String get() = settingsExtra.deleteVirtualSummary
+    val appSettingsCatConnection: String get() = settingsExtra.appSettingsCatConnection
+    val appSettingsCatAbout: String get() = settingsExtra.appSettingsCatAbout
+    val appSettingsSecStreaming: String get() = settingsExtra.appSettingsSecStreaming
+    val appSettingsSecVirtual: String get() = settingsExtra.appSettingsSecVirtual
+    val appSettingsSecAudio: String get() = settingsExtra.appSettingsSecAudio
+    val appSettingsSecKeyboard: String get() = settingsExtra.appSettingsSecKeyboard
+    val appSettingsSecPcs: String get() = settingsExtra.appSettingsSecPcs
+    val appSettingsSecConnActions: String get() = settingsExtra.appSettingsSecConnActions
+    val appSettingsSecAbout: String get() = settingsExtra.appSettingsSecAbout
+    val qrPairMenuBtn: String get() = settingsExtra.qrPairMenuBtn
+    val qrPairMenuSummary: String get() = settingsExtra.qrPairMenuSummary
+    val rescanPcsSummary: String get() = settingsExtra.rescanPcsSummary
+    val manualIpSummary: String get() = settingsExtra.manualIpSummary
+    val imeStatusEnabled: String get() = settingsExtra.imeStatusEnabled
+    val imeStatusDisabled: String get() = settingsExtra.imeStatusDisabled
+    val imeOpenAndroidSettingsSummary: String get() = settingsExtra.imeOpenAndroidSettingsSummary
+    val imePickMethodBtn: String get() = settingsExtra.imePickMethodBtn
+    val imePickMethodSummary: String get() = settingsExtra.imePickMethodSummary
+    val monitorSecDisplayConfig: String get() = settingsExtra.monitorSecDisplayConfig
+    val monitorSecPointer: String get() = settingsExtra.monitorSecPointer
+    val monitorSecKeyboard: String get() = settingsExtra.monitorSecKeyboard
+    val monitorSecUtilities: String get() = settingsExtra.monitorSecUtilities
+    val defaultVirtSettingsTitle: String get() = settingsExtra.defaultVirtSettingsTitle
+    val defaultVirtPresetSubtitle: String get() = settingsExtra.defaultVirtPresetSubtitle
+    val defaultVirtPresetDesc: String get() = settingsExtra.defaultVirtPresetDesc
+    val monitorResTierRowTitle: String get() = settingsExtra.monitorResTierRowTitle
+    val monitorAspectRatioRowTitle: String get() = settingsExtra.monitorAspectRatioRowTitle
+    val monitorPortraitTitle: String get() = settingsExtra.monitorPortraitTitle
+    val monitorPortraitSummaryFmt: String get() = settingsExtra.monitorPortraitSummaryFmt
+    val monitorRefreshRateRowTitle: String get() = settingsExtra.monitorRefreshRateRowTitle
+    val hz72Recommended: String get() = settingsExtra.hz72Recommended
+    val resTier720p: String get() = settingsExtra.resTier720p
+    val resTier900p: String get() = settingsExtra.resTier900p
+    val resTier1080p: String get() = settingsExtra.resTier1080p
+    val resTier1440p: String get() = settingsExtra.resTier1440p
+    val aspect16x9: String get() = settingsExtra.aspect16x9
+    val aspect16x10: String get() = settingsExtra.aspect16x10
+    val aspect4x3: String get() = settingsExtra.aspect4x3
+    val aspect21x9: String get() = settingsExtra.aspect21x9
+    val portraitShortBadge: String get() = settingsExtra.portraitShortBadge
+    val aspectLockShortOn: String get() = settingsExtra.aspectLockShortOn
+    val aspectLockShortOff: String get() = settingsExtra.aspectLockShortOff
+    val appSettingsCatFeedback: String get() = settingsExtra.appSettingsCatFeedback
+    val appSettingsCatFeedbackSummary: String get() = settingsExtra.appSettingsCatFeedbackSummary
+    val feedbackIntroDesc: String get() = settingsExtra.feedbackIntroDesc
+    val feedbackSecSend: String get() = settingsExtra.feedbackSecSend
+    val feedbackOpenFormBtn: String get() = settingsExtra.feedbackOpenFormBtn
+    val feedbackOpenFormSummary: String get() = settingsExtra.feedbackOpenFormSummary
+    val feedbackGithubIssuesBtn: String get() = settingsExtra.feedbackGithubIssuesBtn
+    val feedbackGithubIssuesSummary: String get() = settingsExtra.feedbackGithubIssuesSummary
+    val feedbackSecTypes: String get() = settingsExtra.feedbackSecTypes
+    val feedbackTypeFeature: String get() = settingsExtra.feedbackTypeFeature
+    val feedbackTypeFeatureDesc: String get() = settingsExtra.feedbackTypeFeatureDesc
+    val feedbackTypeBug: String get() = settingsExtra.feedbackTypeBug
+    val feedbackTypeBugDesc: String get() = settingsExtra.feedbackTypeBugDesc
+    val feedbackTypeOther: String get() = settingsExtra.feedbackTypeOther
+    val feedbackTypeOtherDesc: String get() = settingsExtra.feedbackTypeOtherDesc
+    val feedbackSecDiag: String get() = settingsExtra.feedbackSecDiag
+    val feedbackDeviceInfoTitle: String get() = settingsExtra.feedbackDeviceInfoTitle
+    val feedbackCopyDiagBtn: String get() = settingsExtra.feedbackCopyDiagBtn
+    val feedbackCopyDiagSummary: String get() = settingsExtra.feedbackCopyDiagSummary
+    val feedbackDiagCopiedToast: String get() = settingsExtra.feedbackDiagCopiedToast
+}
 
 object AppI18n {
     private const val PREFS_NAME = "desk2xr_prefs"
@@ -327,7 +551,7 @@ object AppI18n {
         loadingDisplays = "ディスプレイ情報を取得中...",
         legendPhysical = "物理",
         legendVirtual = "仮想",
-        legendHint = "ドラッグで配置変更・濃枠=表示中 (右上歯車で設定)",
+        legendHint = "ドラッグで配置変更・濃枠=表示中 (長押し/歯車で設定)",
         appSubtitle = "  Android XR マルチウィンドウPC配信",
         langBtnLabel = "言語",
         selectLanguageTitle = "表示言語 / Language",
@@ -349,6 +573,10 @@ object AppI18n {
         autoDiscoverIpBtn = "自動検索 / IP接続",
         modeNormalBtn = "表示モード: 物理＋仮想 (通常)",
         modeArOnlyBtn = "表示モード: AR専用 (物理消灯中)",
+        addVirtualMonitorBtn = "仮想モニタ追加",
+        addingVirtualMonitor = "仮想モニタを追加中...",
+        addVirtualMonitorErrorFmt = "仮想モニタ追加エラー: %1\$s",
+        maxVirtualMonitorsToast = "仮想モニタは最大4枚まで追加できます",
         virtScreensLabel = "  仮想画面:",
         monitorCountUnitFmt = "%1\$d枚",
         virtCountZero = "0枚 (仮想なし)",
@@ -452,6 +680,10 @@ object AppI18n {
         softKbBtn = "ソフトKB",
         clipboardBtn = "クリップボード",
         resyncBtn = "再同期",
+        deleteVirtualMonitorBtn = "この仮想モニタを削除",
+        deletingVirtualMonitorFmt = "%1\$s を削除中...",
+        deleteVirtualMonitorErrorFmt = "仮想モニタ削除エラー: %1\$s",
+        cannotDeleteLastArOnlyToast = "AR専用モード中は最後の仮想モニタを削除できません",
         turnDisplayOnFirstToast = "先にこのモニターを表示 ON にしてください",
         resChangeTitleFmt = "仮想画面 解像度変更 (%1\$s)",
         resPresetOpt16x10 = "1600 x 1000 @ 72Hz / 100% (AURA最適 16:10 等倍くっきり)",
@@ -510,6 +742,114 @@ object AppI18n {
         imeBarPasteBtn = "貼り付け",
         imeBarEnterBtn = "Enter",
         imeBarSwitchBackBtn = "終了・通常KBへ",
+        settingsExtra = AppSettingsStrings(
+            modeQuickNormalBtn = "モード: 通常",
+            modeQuickArOnlyBtn = "モード: AR専用",
+            micQuickOn = "マイク: ON",
+            micQuickOff = "マイク: OFF",
+
+            appSettingsTitle = "設定",
+            appSettingsCatDisplay = "映像と仮想モニタ",
+            defaultVirtResTitle = "仮想モニタのデフォルト解像度",
+            streamBitrateTitle = "映像ビットレート",
+            streamCodecTitle = "映像コーデック",
+            appSettingsCatAudioInput = "音声と入力",
+            pcAudioBoostTitle = "PC音声の音量ブースト",
+            mutePcWhenPlayingTitle = "PC音声再生時にPC本体を消音",
+            mutePcWhenPlayingSummary = "XRへ音声を流している間、PC本体のスピーカー出力を消音します",
+            pcKbSettingsTitle = "PCマウス・キーボード→XR 入力設定",
+            pcKbSettingsSummary = "PC側のIME変換やキー入力をXRへ送るためのキーボード設定を開きます",
+            appSettingsCatGeneral = "接続と一般",
+            languageTitle = "表示言語 / Language",
+            connectedPcTitle = "接続先PCの切替・手動IP追加",
+            connectedPcNotConnected = "未接続 (タップして検索またはIP入力)",
+            versionTitle = "バージョン",
+
+            monitorMasterSwitchTitle = "画面を表示",
+            monitorCatDisplay = "ディスプレイ",
+            monitorResRowTitle = "解像度とリフレッシュレート",
+            monitorDpiRowTitle = "表示スケール (DPI)",
+            monitorAspectLockSummary = "ウィンドウのサイズ変更時にアスペクト比を維持します",
+            monitorCatInput = "入力と操作",
+            monitorTouchEnableTitle = "画面操作を許可",
+            monitorTouchEnableSummary = "OFFにすると閲覧専用になり、PCへのタッチ・マウス送信を止めます",
+            monitorInputModeTitle = "入力モード",
+            monitorInputModeTouchLabel = "タッチ操作",
+            monitorInputModeMouseLabel = "マウス操作",
+            monitorRightClickTitle = "次回のタップを右クリックにする",
+            monitorRightClickSummary = "ONにすると次の1回だけ右クリックとして送信します",
+            monitorSoftKbSummary = "このモニターに入力するためのソフトキーボードを開きます",
+            monitorCatTools = "ウィンドウ調整・ツール",
+            monitorFitWindowsSummary = "画面からはみ出したPCウィンドウをこの枠内に収めます",
+            monitorNativeSizeSummary = "ウィンドウの大きさを等倍 (1:1) ピクセルサイズに合わせます",
+            monitorClipboardSummary = "AURA と Windows PC 間でクリップボードを送受信します",
+            monitorResyncSummary = "映像が乱れた場合にキーフレームを再要求します",
+            monitorCatManage = "仮想モニタ管理",
+            deleteVirtualSummary = "この仮想モニタをWindowsから切り離して削除します",
+
+            appSettingsCatConnection = "PC接続",
+            appSettingsCatAbout = "言語と情報",
+            appSettingsSecStreaming = "ストリーミング品質",
+            appSettingsSecVirtual = "仮想モニタ",
+            appSettingsSecAudio = "PC音声",
+            appSettingsSecKeyboard = "キーボード・マウス連携",
+            appSettingsSecPcs = "検出済み・保存済みのPC",
+            appSettingsSecConnActions = "接続とペアリング",
+            appSettingsSecAbout = "アプリ情報",
+            qrPairMenuBtn = "QRコードでペアリング",
+            qrPairMenuSummary = "PC側の Desk2XR Host に表示されたQRコードを読み取ります",
+            rescanPcsSummary = "同一Wi-FiやUSB接続上のPCを再検索します",
+            manualIpSummary = "IPアドレスやTailscale IPを直接指定して接続します",
+            imeStatusEnabled = "状態: Desk2XR PC Keyboard は有効化済みです",
+            imeStatusDisabled = "状態: 未有効 — 先にAndroidのキーボード設定で有効にしてください",
+            imeOpenAndroidSettingsSummary = "システムのキーボード設定を開いて「Desk2XR PC Keyboard」を有効化します",
+            imePickMethodBtn = "入力方法（IME）を選択",
+            imePickMethodSummary = "システムのキーボード切替メニューを開きます",
+            monitorSecDisplayConfig = "解像度と表示サイズ",
+            monitorSecPointer = "タッチ・ポインタ制御",
+            monitorSecKeyboard = "キーボード入力",
+            monitorSecUtilities = "ウィンドウ操作・同期",
+            defaultVirtSettingsTitle = "仮想モニタのデフォルト設定",
+            defaultVirtPresetSubtitle = "新規追加・AR専用モード時の初期値",
+            defaultVirtPresetDesc = "仮想モニタを追加したときや、AR専用モードへ切り替えたときに新規作成される仮想モニタへ適用されます。",
+            monitorResTierRowTitle = "解像度",
+            monitorAspectRatioRowTitle = "アスペクト比",
+            monitorPortraitTitle = "縦長画面（縦置き）",
+            monitorPortraitSummaryFmt = "幅と高さを入れ替えて縦長の画面にします（現在: %1\$d × %2\$d）",
+            monitorRefreshRateRowTitle = "リフレッシュレート",
+            hz72Recommended = "72 Hz (AURA最適)",
+            resTier720p = "720p (軽量)",
+            resTier900p = "900p (バランス)",
+            resTier1080p = "1080p (標準 FHD)",
+            resTier1440p = "1440p (高精細 WQHD)",
+            aspect16x9 = "16:9 (標準ワイド)",
+            aspect16x10 = "16:10 (縦広ワイド)",
+            aspect4x3 = "4:3",
+            aspect21x9 = "21:9 (ウルトラワイド)",
+            portraitShortBadge = "縦長",
+            aspectLockShortOn = "比率固定",
+            aspectLockShortOff = "比率自動",
+            appSettingsCatFeedback = "フィードバック",
+            appSettingsCatFeedbackSummary = "ご要望・バグ報告をお送りください",
+            feedbackIntroDesc = "Desk2XR をより使いやすくするため、機能の要望や不具合の報告、ご感想をお気軽にお送りください。フォームを開くと、現在の言語設定に合わせてアプリのバージョンやデバイス情報が自動入力されます。",
+            feedbackSecSend = "フィードバックを送る",
+            feedbackOpenFormBtn = "フィードバックフォームを開く",
+            feedbackOpenFormSummary = "バージョンとデバイス情報を自動入力してブラウザでフォームを開きます",
+            feedbackGithubIssuesBtn = "GitHub Issues で報告・確認する",
+            feedbackGithubIssuesSummary = "公開リポジトリの Issue 一覧や技術的な不具合報告を開きます",
+            feedbackSecTypes = "フィードバックの種類",
+            feedbackTypeFeature = "機能の要望・アイデア",
+            feedbackTypeFeatureDesc = "「こんな機能や設定があったら便利」というアイデア",
+            feedbackTypeBug = "バグ・不具合の報告",
+            feedbackTypeBugDesc = "接続できない、表示や入力がおかしい等の問題と再現手順",
+            feedbackTypeOther = "ご感想・その他",
+            feedbackTypeOtherDesc = "使い心地や分かりにくかった点など何でも",
+            feedbackSecDiag = "自動入力される環境情報",
+            feedbackDeviceInfoTitle = "デバイス・接続環境",
+            feedbackCopyDiagBtn = "環境情報をクリップボードにコピー",
+            feedbackCopyDiagSummary = "GitHub Issues 等へ貼り付けるためにバージョンと環境情報をコピーします",
+            feedbackDiagCopiedToast = "環境情報をクリップボードにコピーしました",
+        ),
     )
 
     private fun compact(
@@ -595,6 +935,8 @@ object AppI18n {
         showingOffBtn: String,
         streamConnecting: String,
         streamReconnecting: String,
+        addVirtualMonitorBtn: String,
+        deleteVirtualMonitorBtn: String,
     ) = AppStrings(
         tapToDisplay = tapToDisplay,
         loadingDisplays = loadingDisplays,
@@ -678,6 +1020,14 @@ object AppI18n {
         showingOffBtn = showingOffBtn,
         streamConnecting = streamConnecting,
         streamReconnecting = streamReconnecting,
+        addVirtualMonitorBtn = addVirtualMonitorBtn,
+        deleteVirtualMonitorBtn = deleteVirtualMonitorBtn,
+        settingsExtra = AppSettingsStrings(
+            appSettingsTitle = settingsBtn,
+            languageTitle = langBtnLabel,
+            appSettingsCatConnection = selectPcTitle,
+            qrPairMenuBtn = qrPairBtn,
+        ),
     )
 
     private val tables: Map<String, AppStrings> = mapOf(
@@ -701,7 +1051,8 @@ object AppI18n {
             "显示: 开启 (关闭)", "显示: 关闭 (打开)", "将超出窗口收进屏幕", "锁定纵横比: 开", "锁定纵横比: 关",
             "输入模式: 触控", "输入模式: 鼠标", "屏幕操作: 开", "屏幕操作: 关 (仅观看)",
             "右键: 已预备", "预备右键", "1:1 原生大小", "软键盘", "剪贴板", "重新同步",
-            "单个应用窗口 (%1\$d) %2\$s", "设置", "显示中 ON", "已关闭 OFF", "连接中...", "重连中..."
+            "单个应用窗口 (%1\$d) %2\$s", "设置", "显示中 ON", "已关闭 OFF", "连接中...", "重连中...",
+            "添加虚拟显示器", "删除此虚拟显示器"
         ),
         "zh-TW" to compact(
             "點擊顯示", "正在取得顯示器資訊...", "實體", "虛擬", "粗框=顯示中 (右上齒輪可個別設定)",
@@ -721,7 +1072,8 @@ object AppI18n {
             "顯示: 開啟 (關閉)", "顯示: 關閉 (開啟)", "將超出視窗收進螢幕", "鎖定長寬比: 開", "鎖定長寬比: 關",
             "輸入模式: 觸控", "輸入模式: 滑鼠", "螢幕操作: 開", "螢幕操作: 關 (僅觀看)",
             "右鍵: 已預約", "預約右鍵", "1:1 原生尺寸", "軟鍵盤", "剪貼簿", "重新同步",
-            "個別應用視窗 (%1\$d) %2\$s", "設定", "顯示中 ON", "已關閉 OFF", "連線中...", "重連中..."
+            "個別應用視窗 (%1\$d) %2\$s", "設定", "顯示中 ON", "已關閉 OFF", "連線中...", "重連中...",
+            "新增虛擬顯示器", "刪除此虛擬顯示器"
         ),
         "ko" to compact(
             "탭하여 표시", "디스플레이 정보를 불러오는 중...", "물리", "가상", "굵은 테두리=표시 중 (우측 상단 톱니바퀴로 설정)",
@@ -741,7 +1093,8 @@ object AppI18n {
             "표시: 켜짐 (닫기)", "표시: 꺼짐 (열기)", "벗어난 창을 화면 안에 맞추기", "화면 비율 고정: 켜짐", "화면 비율 고정: 꺼짐",
             "입력 모드: 터치", "입력 모드: 마우스", "화면 조작: 켜짐", "화면 조작: 꺼짐 (보기 전용)",
             "우클릭: 예약됨", "우클릭 예약", "1:1 원본 크기", "소프트 키보드", "클립보드", "재동기화",
-            "개별 앱 창 (%1\$d) %2\$s", "설정", "표시 중 ON", "꺼짐 OFF", "연결 중...", "재연결 중..."
+            "개별 앱 창 (%1\$d) %2\$s", "설정", "표시 중 ON", "꺼짐 OFF", "연결 중...", "재연결 중...",
+            "가상 모니터 추가", "이 가상 모니터 삭제"
         ),
         "de" to compact(
             "Zum Anzeigen tippen", "Anzeigen werden geladen...", "Physisch", "Virtuell", "Dicker Rahmen = Aktiv (Zahnrad oben rechts)",
@@ -761,7 +1114,8 @@ object AppI18n {
             "Anzeige: AN (Schließen)", "Anzeige: AUS (Öffnen)", "Überstehende Fenster einpassen", "Seitenverhältnis: AN", "Seitenverhältnis: AUS",
             "Eingabe: Touch", "Eingabe: Maus", "Steuerung: AN", "Steuerung: AUS (Nur Ansicht)",
             "Rechtsklick: Aktiv", "Rechtsklick", "Nativ 1:1", "Tastatur", "Zwischenablage", "Resync",
-            "App-Fenster (%1\$d) %2\$s", "Einst.", "Aktiv AN", "Aus OFF", "Verbinde...", "Neu verbinden..."
+            "App-Fenster (%1\$d) %2\$s", "Einst.", "Aktiv AN", "Aus OFF", "Verbinde...", "Neu verbinden...",
+            "Virtuellen Monitor hinzufügen", "Virtuellen Monitor entfernen"
         ),
         "fr" to compact(
             "Toucher pour afficher", "Chargement des écrans...", "Physique", "Virtuel", "Bord épais = Actif (Engrenage en haut à droite)",
@@ -781,7 +1135,8 @@ object AppI18n {
             "Affichage: ON (Fermer)", "Affichage: OFF (Ouvrir)", "Ajuster les fenêtres", "Ratio verrouillé: ON", "Ratio verrouillé: OFF",
             "Entrée: Tactile", "Entrée: Souris", "Contrôle: ON", "Contrôle: OFF (Lecture seule)",
             "Clic droit: Prêt", "Clic droit", "Taille 1:1", "Clavier", "Presse-papiers", "Resync",
-            "Fenêtres d'apps (%1\$d) %2\$s", "Réglages", "Actif ON", "Fermé OFF", "Connexion...", "Reconnexion..."
+            "Fenêtres d'apps (%1\$d) %2\$s", "Réglages", "Actif ON", "Fermé OFF", "Connexion...", "Reconnexion...",
+            "Ajouter écran virtuel", "Supprimer écran virtuel"
         ),
         "es" to compact(
             "Toca para mostrar", "Cargando pantallas...", "Físico", "Virtual", "Borde grueso = Activo (Engranaje arriba derecha)",
@@ -801,7 +1156,8 @@ object AppI18n {
             "Pantalla: ON (Cerrar)", "Pantalla: OFF (Abrir)", "Ajustar ventanas", "Fijar aspecto: ON", "Fijar aspecto: OFF",
             "Entrada: Táctil", "Entrada: Ratón", "Control: ON", "Control: OFF (Solo ver)",
             "Clic der.: Listo", "Clic derecho", "Tamaño 1:1", "Teclado", "Portapapeles", "Resincronizar",
-            "Ventanas de apps (%1\$d) %2\$s", "Ajustes", "Activo ON", "Cerrado OFF", "Conectando...", "Reconectando..."
+            "Ventanas de apps (%1\$d) %2\$s", "Ajustes", "Activo ON", "Cerrado OFF", "Conectando...", "Reconectando...",
+            "Añadir monitor virtual", "Eliminar monitor virtual"
         ),
         "it" to compact(
             "Tocca per mostrare", "Caricamento schermi...", "Fisico", "Virtuale", "Bordo spesso = Attivo (Ingranaggio in alto a destra)",
@@ -821,7 +1177,8 @@ object AppI18n {
             "Schermo: ON (Chiudi)", "Schermo: OFF (Apri)", "Adatta finestre", "Blocca proporzioni: ON", "Blocca proporzioni: OFF",
             "Input: Touch", "Input: Mouse", "Controllo: ON", "Controllo: OFF (Solo vista)",
             "Tasto destro: Pronto", "Tasto destro", "Dimensione 1:1", "Tastiera", "Appunti", "Risincronizza",
-            "Finestre app (%1\$d) %2\$s", "Impost.", "Attivo ON", "Chiuso OFF", "Connessione...", "Riconnessione..."
+            "Finestre app (%1\$d) %2\$s", "Impost.", "Attivo ON", "Chiuso OFF", "Connessione...", "Riconnessione...",
+            "Aggiungi monitor virtuale", "Rimuovi monitor virtuale"
         ),
         "pt" to compact(
             "Toque para exibir", "Carregando telas...", "Físico", "Virtual", "Borda espessa = Ativo (Engrenagem no topo)",
@@ -841,7 +1198,8 @@ object AppI18n {
             "Tela: ON (Fechar)", "Tela: OFF (Abrir)", "Ajustar janelas", "Travar proporção: ON", "Travar proporção: OFF",
             "Entrada: Toque", "Entrada: Mouse", "Controle: ON", "Controle: OFF (Só ver)",
             "Botão dir.: Pronto", "Botão direito", "Tamanho 1:1", "Teclado", "Área transf.", "Ressinc.",
-            "Janelas de apps (%1\$d) %2\$s", "Config.", "Ativo ON", "Fechado OFF", "Conectando...", "Reconectando..."
+            "Janelas de apps (%1\$d) %2\$s", "Config.", "Ativo ON", "Fechado OFF", "Conectando...", "Reconectando...",
+            "Adicionar monitor virtual", "Remover monitor virtual"
         ),
         "nl" to compact(
             "Tik om te tonen", "Schermen laden...", "Fysiek", "Virtueel", "Dikke rand = Actief (Tandwiel rechtsboven)",
@@ -861,7 +1219,8 @@ object AppI18n {
             "Scherm: AAN (Sluiten)", "Scherm: UIT (Openen)", "Vensters inpassen", "Beeldverhouding: AAN", "Beeldverhouding: UIT",
             "Invoer: Touch", "Invoer: Muis", "Bediening: AAN", "Bediening: UIT (Alleen zien)",
             "Rechterklik: Klaar", "Rechterklik", "Ware grootte 1:1", "Toetsenbord", "Klembord", "Hersync",
-            "App-vensters (%1\$d) %2\$s", "Inst.", "Actief AAN", "Uit UIT", "Verbinden...", "Opnieuw verbinden..."
+            "App-vensters (%1\$d) %2\$s", "Inst.", "Actief AAN", "Uit UIT", "Verbinden...", "Opnieuw verbinden...",
+            "Virtueel scherm toevoegen", "Virtueel scherm verwijderen"
         ),
         "ru" to compact(
             "Нажмите для показа", "Загрузка экранов...", "Физич.", "Вирт.", "Толстая рамка = Активен (Шестерёнка справа)",
@@ -881,7 +1240,8 @@ object AppI18n {
             "Экран: ВКЛ (Закрыть)", "Экран: ВЫКЛ (Открыть)", "Вместить окна", "Пропорции: ВКЛ", "Пропорции: ВЫКЛ",
             "Ввод: Касание", "Ввод: Мышь", "Управление: ВКЛ", "Управление: ВЫКЛ (Просмотр)",
             "ПКМ: Готово", "ПКМ", "Размер 1:1", "Клавиатура", "Буфер", "Синхр.",
-            "Окна программ (%1\$d) %2\$s", "Настр.", "Активен ON", "Закрыт OFF", "Подключение...", "Переподключение..."
+            "Окна программ (%1\$d) %2\$s", "Настр.", "Активен ON", "Закрыт OFF", "Подключение...", "Переподключение...",
+            "Добавить вирт. монитор", "Удалить вирт. монитор"
         ),
         "uk" to compact(
             "Натисніть для показу", "Завантаження екранів...", "Фізич.", "Вірт.", "Товста рамка = Активний (Шестерня праворуч)",
@@ -901,7 +1261,8 @@ object AppI18n {
             "Екран: УВІМК (Закрити)", "Екран: ВИМК (Відкрити)", "Вмістити вікна", "Пропорції: УВІМК", "Пропорції: ВИМК",
             "Ввід: Дотик", "Ввід: Миша", "Керування: УВІМК", "Керування: ВИМК (Перегляд)",
             "ПКМ: Готово", "ПКМ", "Розмір 1:1", "Клавіатура", "Буфер", "Синхр.",
-            "Вікна програм (%1\$d) %2\$s", "Налашт.", "Активний ON", "Закритий OFF", "Підключення...", "Перепідключення..."
+            "Вікна програм (%1\$d) %2\$s", "Налашт.", "Активний ON", "Закритий OFF", "Підключення...", "Перепідключення...",
+            "Додати вірт. монітор", "Видалити вірт. монітор"
         ),
         "pl" to compact(
             "Dotknij, aby wyświetlić", "Ładowanie ekranów...", "Fizyczny", "Wirtualny", "Gruba ramka = Aktywny (Koło zębate w rogu)",
@@ -921,7 +1282,8 @@ object AppI18n {
             "Ekran: WŁ. (Zamknij)", "Ekran: WYŁ. (Otwórz)", "Dopasuj okna", "Proporcje: WŁ.", "Proporcje: WYŁ.",
             "Wejście: Dotyk", "Wejście: Mysz", "Sterowanie: WŁ.", "Sterowanie: WYŁ. (Podgląd)",
             "Prawy klik: Gotowy", "Prawy klik", "Rozmiar 1:1", "Klawiatura", "Schowek", "Resync",
-            "Okna aplikacji (%1\$d) %2\$s", "Ustaw.", "Aktywny ON", "Zamkn. OFF", "Łączenie...", "Ponowne łączenie..."
+            "Okna aplikacji (%1\$d) %2\$s", "Ustaw.", "Aktywny ON", "Zamkn. OFF", "Łączenie...", "Ponowne łączenie...",
+            "Dodaj wirtualny monitor", "Usuń wirtualny monitor"
         ),
         "cs" to compact(
             "Klepnutím zobrazíte", "Načítání obrazovek...", "Fyzický", "Virtuální", "Silný rámeček = Aktivní (Ozubené kolo vpravo)",
@@ -941,7 +1303,8 @@ object AppI18n {
             "Obrazovka: ZAP (Zavřít)", "Obrazovka: VYP (Otevřít)", "Přizpůsobit okna", "Poměr stran: ZAP", "Poměr stran: VYP",
             "Vstup: Dotyk", "Vstup: Myš", "Ovládání: ZAP", "Ovládání: VYP (Jen náhled)",
             "Pravý klik: Připr.", "Pravý klik", "Velikost 1:1", "Klávesnice", "Schránka", "Resync",
-            "Okna aplikací (%1\$d) %2\$s", "Nastav.", "Aktivní ON", "Zavřeno OFF", "Připojování...", "Opětovné připojení..."
+            "Okna aplikací (%1\$d) %2\$s", "Nastav.", "Aktivní ON", "Zavřeno OFF", "Připojování...", "Opětovné připojení...",
+            "Přidat virtuální monitor", "Odebrat virtuální monitor"
         ),
         "sk" to compact(
             "Ťuknutím zobrazíte", "Načítavanie obrazoviek...", "Fyzický", "Virtuálny", "Hrubý rám = Aktívny (Ozubené koleso vpravo)",
@@ -961,7 +1324,8 @@ object AppI18n {
             "Obrazovka: ZAP (Zavrieť)", "Obrazovka: VYP (Otvoriť)", "Prispôsobiť okná", "Pomer strán: ZAP", "Pomer strán: VYP",
             "Vstup: Dotyk", "Vstup: Myš", "Ovládanie: ZAP", "Ovládanie: VYP (Len náhľad)",
             "Pravý klik: Pripr.", "Pravý klik", "Veľkosť 1:1", "Klávesnica", "Schránka", "Resync",
-            "Okná aplikácií (%1\$d) %2\$s", "Nastav.", "Aktívny ON", "Zavreté OFF", "Pripájanie...", "Opätovné pripájanie..."
+            "Okná aplikácií (%1\$d) %2\$s", "Nastav.", "Aktívny ON", "Zavreté OFF", "Pripájanie...", "Opätovné pripájanie...",
+            "Pridať virtuálny monitor", "Odstrániť virtuálny monitor"
         ),
         "hu" to compact(
             "Koppintson a megjelenítéshez", "Képernyők betöltése...", "Fizikai", "Virtuális", "Vastag keret = Aktív (Fogaskerék jobb felül)",
@@ -981,7 +1345,8 @@ object AppI18n {
             "Képernyő: BE (Bezárás)", "Képernyő: KI (Megnyitás)", "Ablakok igazítása", "Képarány rögzítés: BE", "Képarány rögzítés: KI",
             "Bevitel: Érintés", "Bevitel: Egér", "Vezérlés: BE", "Vezérlés: KI (Csak nézet)",
             "Jobb klikk: Kész", "Jobb klikk", "1:1 méret", "Billentyűzet", "Vágólap", "Szinkron",
-            "Alkalmazásablakok (%1\$d) %2\$s", "Beáll.", "Aktív ON", "Zárva OFF", "Csatlakozás...", "Újracsatlakozás..."
+            "Alkalmazásablakok (%1\$d) %2\$s", "Beáll.", "Aktív ON", "Zárva OFF", "Csatlakozás...", "Újracsatlakozás...",
+            "Virtuális monitor hozzáadása", "Virtuális monitor eltávolítása"
         ),
         "ro" to compact(
             "Atingeți pentru afișare", "Se încarcă ecranele...", "Fizic", "Virtual", "Chenar gros = Activ (Roată dreapta sus)",
@@ -1001,7 +1366,8 @@ object AppI18n {
             "Ecran: ON (Închide)", "Ecran: OFF (Deschide)", "Încadrează ferestrele", "Blocare aspect: ON", "Blocare aspect: OFF",
             "Intrare: Tactic", "Intrare: Mouse", "Control: ON", "Control: OFF (Doar citire)",
             "Clic dreapta: Preg.", "Clic dreapta", "Mărime 1:1", "Tastatură", "Clipboard", "Resync",
-            "Ferestre aplicații (%1\$d) %2\$s", "Setări", "Activ ON", "Închis OFF", "Conectare...", "Reconectare..."
+            "Ferestre aplicații (%1\$d) %2\$s", "Setări", "Activ ON", "Închis OFF", "Conectare...", "Reconectare...",
+            "Adaugă monitor virtual", "Elimină monitor virtual"
         ),
         "bg" to compact(
             "Докоснете за показване", "Зареждане на екраните...", "Физич.", "Вирт.", "Дебела рамка = Активен (Зъбно колело горе)",
@@ -1021,7 +1387,8 @@ object AppI18n {
             "Екран: ВКЛ (Затвори)", "Екран: ИЗКЛ (Отвори)", "Побери прозорците", "Пропорции: ВКЛ", "Пропорции: ИЗКЛ",
             "Вход: Докосване", "Вход: Мишка", "Контрол: ВКЛ", "Контрол: ИЗКЛ (Само преглед)",
             "Десен клик: Готов", "Десен клик", "Размер 1:1", "Клавиатура", "Клипборд", "Синхр.",
-            "Прозорци на прилож. (%1\$d) %2\$s", "Настр.", "Активен ON", "Затворен OFF", "Свързване...", "Повторно свързване..."
+            "Прозорци на прилож. (%1\$d) %2\$s", "Настр.", "Активен ON", "Затворен OFF", "Свързване...", "Повторно свързване...",
+            "Добави вирт. монитор", "Премахни вирт. монитор"
         ),
         "hr" to compact(
             "Dodirnite za prikaz", "Učitavanje zaslona...", "Fizički", "Virtualni", "Debeli rub = Aktivan (Zupčanik gore desno)",
@@ -1041,7 +1408,8 @@ object AppI18n {
             "Zaslon: UKLJ (Zatvori)", "Zaslon: ISKLJ (Otvori)", "Prilagodi prozore", "Omjer slike: UKLJ", "Omjer slike: ISKLJ",
             "Unos: Dodir", "Unos: Miš", "Upravljanje: UKLJ", "Upravljanje: ISKLJ (Pregled)",
             "Desni klik: Sprem.", "Desni klik", "Veličina 1:1", "Tipkovnica", "Međuspremnik", "Resync",
-            "Prozori aplikacija (%1\$d) %2\$s", "Postavke", "Aktivno ON", "Zatvoreno OFF", "Povezivanje...", "Ponovno povezivanje..."
+            "Prozori aplikacija (%1\$d) %2\$s", "Postavke", "Aktivno ON", "Zatvoreno OFF", "Povezivanje...", "Ponovno povezivanje...",
+            "Dodaj virtualni monitor", "Ukloni virtualni monitor"
         ),
         "sl" to compact(
             "Tapnite za prikaz", "Nalaganje zaslonov...", "Fizični", "Navidezni", "Debel rob = Aktiven (Zobnik zgoraj desno)",
@@ -1061,7 +1429,8 @@ object AppI18n {
             "Zaslon: VKL (Zapri)", "Zaslon: IZKL (Odpri)", "Prilagodi okna", "Razmerje: VKL", "Razmerje: IZKL",
             "Vnos: Dotik", "Vnos: Miška", "Nadzor: VKL", "Nadzor: IZKL (Samo ogled)",
             "Desni klik: Pripr.", "Desni klik", "Velikost 1:1", "Tipkovnica", "Odložišče", "Sinhron.",
-            "Okna aplikacij (%1\$d) %2\$s", "Nastav.", "Aktivno ON", "Zaprto OFF", "Povezovanje...", "Ponovno povezovanje..."
+            "Okna aplikacij (%1\$d) %2\$s", "Nastav.", "Aktivno ON", "Zaprto OFF", "Povezovanje...", "Ponovno povezovanje...",
+            "Dodaj navidezni zaslon", "Odstrani navidezni zaslon"
         ),
         "el" to compact(
             "Πατήστε για προβολή", "Φόρτωση οθονών...", "Φυσική", "Εικονική", "Παχύ πλαίσιο = Ενεργή (Γρανάζι πάνω δεξιά)",
@@ -1081,7 +1450,8 @@ object AppI18n {
             "Οθόνη: ON (Κλείσιμο)", "Οθόνη: OFF (Άνοιγμα)", "Προσαρμογή παραθύρων", "Κλείδωμα αναλογίας: ON", "Κλείδωμα αναλογίας: OFF",
             "Είσοδος: Αφή", "Είσοδος: Ποντίκι", "Έλεγχος: ON", "Έλεγχος: OFF (Μόνο προβολή)",
             "Δεξί κλικ: Έτοιμο", "Δεξί κλικ", "Μέγεθος 1:1", "Πληκτρολόγιο", "Πρόχειρο", "Συγχρ.",
-            "Παράθυρα εφαρμογών (%1\$d) %2\$s", "Ρυθμ.", "Ενεργό ON", "Κλειστό OFF", "Σύνδεση...", "Επανασύνδεση..."
+            "Παράθυρα εφαρμογών (%1\$d) %2\$s", "Ρυθμ.", "Ενεργό ON", "Κλειστό OFF", "Σύνδεση...", "Επανασύνδεση...",
+            "Προσθήκη εικονικής οθόνης", "Αφαίρεση εικονικής οθόνης"
         ),
         "sv" to compact(
             "Tryck för att visa", "Läser in skärmar...", "Fysisk", "Virtuell", "Tjock ram = Aktiv (Kugghjul uppe till höger)",
@@ -1101,7 +1471,8 @@ object AppI18n {
             "Skärm: PÅ (Stäng)", "Skärm: AV (Öppna)", "Anpassa fönster", "Lås proportioner: PÅ", "Lås proportioner: AV",
             "Inmatning: Peka", "Inmatning: Mus", "Styrning: PÅ", "Styrning: AV (Endast visa)",
             "Högerklick: Redo", "Högerklick", "Storlek 1:1", "Tangentbord", "Urklipp", "Synka om",
-            "Appfönster (%1\$d) %2\$s", "Inst.", "Aktiv ON", "Stängd OFF", "Ansluter...", "Återansluter..."
+            "Appfönster (%1\$d) %2\$s", "Inst.", "Aktiv ON", "Stängd OFF", "Ansluter...", "Återansluter...",
+            "Lägg till virtuell skärm", "Ta bort virtuell skärm"
         ),
         "da" to compact(
             "Tryk for at vise", "Indlæser skærme...", "Fysisk", "Virtuel", "Tyk kant = Aktiv (Tandhjul øverst til højre)",
@@ -1121,7 +1492,8 @@ object AppI18n {
             "Skærm: TIL (Luk)", "Skærm: FRA (Åbn)", "Tilpas vinduer", "Lås format: TIL", "Lås format: FRA",
             "Input: Tryk", "Input: Mus", "Styring: TIL", "Styring: FRA (Kun visning)",
             "Højreklik: Klar", "Højreklik", "Størrelse 1:1", "Tastatur", "Udklip", "Gensynk",
-            "App-vinduer (%1\$d) %2\$s", "Indst.", "Aktiv ON", "Lukket OFF", "Forbinder...", "Genopretter..."
+            "App-vinduer (%1\$d) %2\$s", "Indst.", "Aktiv ON", "Lukket OFF", "Forbinder...", "Genopretter...",
+            "Tilføj virtuel skærm", "Fjern virtuel skærm"
         ),
         "fi" to compact(
             "Napauta näyttääksesi", "Ladataan näyttöjä...", "Fyysinen", "Virtuaalinen", "Paksu kehys = Aktiivinen (Ratas oikealla ylhäällä)",
@@ -1141,7 +1513,8 @@ object AppI18n {
             "Näyttö: PÄÄLLÄ (Sulje)", "Näyttö: POIS (Avaa)", "Sovita ikkunat", "Lukitse kuvasuhde: PÄÄLLÄ", "Lukitse kuvasuhde: POIS",
             "Syöte: Kosketus", "Syöte: Hiiri", "Ohjaus: PÄÄLLÄ", "Ohjaus: POIS (Vain katselu)",
             "Oikea klikkaus: Valmis", "Oikea klikkaus", "Koko 1:1", "Näppäimistö", "Leikepöytä", "Synkronoi",
-            "Sovellusikkunat (%1\$d) %2\$s", "Aset.", "Käytössä ON", "Suljettu OFF", "Yhdistetään...", "Yhdistetään uudelleen..."
+            "Sovellusikkunat (%1\$d) %2\$s", "Aset.", "Käytössä ON", "Suljettu OFF", "Yhdistetään...", "Yhdistetään uudelleen...",
+            "Lisää virtuaalinäyttö", "Poista virtuaalinäyttö"
         ),
         "nb" to compact(
             "Trykk for å vise", "Laster skjermer...", "Fysisk", "Virtuell", "Tykk ramme = Aktiv (Tannhjul oppe til høyre)",
@@ -1161,7 +1534,8 @@ object AppI18n {
             "Skjerm: PÅ (Lukk)", "Skjerm: AV (Åpne)", "Tilpass vinduer", "Lås format: PÅ", "Lås format: AV",
             "Inndata: Berøring", "Inndata: Mus", "Styring: PÅ", "Styring: AV (Kun visning)",
             "Høyreklikk: Klar", "Høyreklikk", "Størrelse 1:1", "Tastatur", "Utklipp", "Synk",
-            "Appvinduer (%1\$d) %2\$s", "Innst.", "Aktiv ON", "Lukket OFF", "Kobler til...", "Kobler til på nytt..."
+            "Appvinduer (%1\$d) %2\$s", "Innst.", "Aktiv ON", "Lukket OFF", "Kobler til...", "Kobler til på nytt...",
+            "Legg til virtuell skjerm", "Fjern virtuell skjerm"
         ),
         "et" to compact(
             "Puudutage kuvamiseks", "Ekraanide laadimine...", "Füüsiline", "Virtuaalne", "Paks raam = Aktiivne (Hammasratas üleval)",
@@ -1181,7 +1555,8 @@ object AppI18n {
             "Ekraan: SEES (Sulge)", "Ekraan: VÄLJAS (Ava)", "Mahuta aknad", "Kuvasuhe lukus: SEES", "Kuvasuhe lukus: VÄLJAS",
             "Sisend: Puude", "Sisend: Hiir", "Juhtimine: SEES", "Juhtimine: VÄLJAS (Ainult vaade)",
             "Paremklõps: Valmis", "Paremklõps", "Suurus 1:1", "Klaviatuur", "Lõikelaud", "Sünkrooni",
-            "Rakenduse aknad (%1\$d) %2\$s", "Seaded", "Aktiivne ON", "Suletud OFF", "Ühendamine...", "Taasühendamine..."
+            "Rakenduse aknad (%1\$d) %2\$s", "Seaded", "Aktiivne ON", "Suletud OFF", "Ühendamine...", "Taasühendamine...",
+            "Lisa virtuaalne kuvar", "Eemalda virtuaalne kuvar"
         ),
         "lt" to compact(
             "Bakstelėkite, kad rodytų", "Įkeliami ekranai...", "Fizinis", "Virtualus", "Storas rėmas = Aktyvus (Krumpliaratis viršuje)",
@@ -1201,7 +1576,8 @@ object AppI18n {
             "Ekranas: ĮJ. (Uždaryti)", "Ekranas: IŠJ. (Atidaryti)", "Talpinti langus", "Proporcijos: ĮJ.", "Proporcijos: IŠJ.",
             "Įvestis: Lietimas", "Įvestis: Pelė", "Valdymas: ĮJ.", "Valdymas: IŠJ. (Tik peržiūra)",
             "Dešinys kl.: Paruošta", "Dešinys kl.", "Dydis 1:1", "Klaviatūra", "Iškarpinė", "Sinchron.",
-            "Programų langai (%1\$d) %2\$s", "Nustat.", "Aktyvus ON", "Uždarytas OFF", "Jungiamasi...", "Jungiamasi iš naujo..."
+            "Programų langai (%1\$d) %2\$s", "Nustat.", "Aktyvus ON", "Uždarytas OFF", "Jungiamasi...", "Jungiamasi iš naujo...",
+            "Pridėti virtualų ekraną", "Pašalinti virtualų ekraną"
         ),
         "lv" to compact(
             "Pieskarieties, lai rādītu", "Ielādē ekrānus...", "Fizisks", "Virtuāls", "Biezs rāmis = Aktīvs (Zobrats augšā pa labi)",
@@ -1221,7 +1597,8 @@ object AppI18n {
             "Ekrāns: IESL. (Aizvērt)", "Ekrāns: IZSL. (Atvērt)", "Ietilpināt logus", "Malu attiecība: IESL.", "Malu attiecība: IZSL.",
             "Ievade: Pieskāriens", "Ievade: Pele", "Vadība: IESL.", "Vadība: IZSL. (Tikai skats)",
             "Labais klikšķis: Gatavs", "Labais klikšķis", "Izmērs 1:1", "Tastatūra", "Starpliktuve", "Sinhron.",
-            "Lietotņu logi (%1\$d) %2\$s", "Iestat.", "Aktīvs ON", "Aizvērts OFF", "Savienojas...", "Atkārtoti savienojas..."
+            "Lietotņu logi (%1\$d) %2\$s", "Iestat.", "Aktīvs ON", "Aizvērts OFF", "Savienojas...", "Atkārtoti savienojas...",
+            "Pievienot virtuālo monitoru", "Noņemt virtuālo monitoru"
         ),
         "tr" to compact(
             "Göstermek için dokun", "Ekranlar yükleniyor...", "Fiziksel", "Sanal", "Kalın kenar = Etkin (Sağ üst dişli ile ayarlar)",
@@ -1241,7 +1618,8 @@ object AppI18n {
             "Ekran: AÇIK (Kapat)", "Ekran: KAPALI (Aç)", "Taşan Pencereleri Sığdır", "En-Boy Kilidi: AÇIK", "En-Boy Kilidi: KAPALI",
             "Giriş: Dokunmatik", "Giriş: Fare", "Kontrol: AÇIK", "Kontrol: KAPALI (Sadece İzle)",
             "Sağ Tık: Hazır", "Sağ Tıkla", "1:1 Gerçek Boyut", "Klavye", "Pano", "Eşitle",
-            "Uygulama Pencereleri (%1\$d) %2\$s", "Ayarlar", "Etkin ON", "Kapalı OFF", "Bağlanıyor...", "Yeniden bağlanıyor..."
+            "Uygulama Pencereleri (%1\$d) %2\$s", "Ayarlar", "Etkin ON", "Kapalı OFF", "Bağlanıyor...", "Yeniden bağlanıyor...",
+            "Sanal Monitör Ekle", "Sanal Monitörü Kaldır"
         ),
         "ar" to compact(
             "انقر للعرض", "جارٍ تحميل الشاشات...", "فعلي", "افتراضي", "إطار سميك = نشط (الترس أعلى اليمين)",
@@ -1261,7 +1639,8 @@ object AppI18n {
             "العرض: تشغيل (إغلاق)", "العرض: إيقاف (فتح)", "ملاءمة النوافذ", "قفل النسبة: تشغيل", "قفل النسبة: إيقاف",
             "الإدخال: لمس", "الإدخال: فأرة", "التحكم: تشغيل", "التحكم: إيقاف (عرض فقط)",
             "زر أيمن: جاهز", "زر أيمن", "حجم 1:1", "لوحة المفاتيح", "الحافظة", "مزامنة",
-            "نوافذ التطبيقات (%1\$d) %2\$s", "إعدادات", "نشط ON", "مغلق OFF", "جارٍ الاتصال...", "إعادة الاتصال..."
+            "نوافذ التطبيقات (%1\$d) %2\$s", "إعدادات", "نشط ON", "مغلق OFF", "جارٍ الاتصال...", "إعادة الاتصال...",
+            "إضافة شاشة افتراضية", "إزالة الشاشة الافتراضية"
         ),
         "hi" to compact(
             "दिखाने के लिए टैप करें", "डिस्प्ले लोड हो रहे हैं...", "भौतिक", "वर्चुअल", "मोटी सीमा = सक्रिय (ऊपर दाएँ गियर)",
@@ -1281,7 +1660,8 @@ object AppI18n {
             "डिस्प्ले: चालू (बंद करें)", "डिस्प्ले: बंद (खोलें)", "विंडो स्क्रीन में फिट करें", "आस्पेक्ट लॉक: चालू", "आस्पेक्ट लॉक: बंद",
             "इनपुट: टच", "इनपुट: माउस", "नियंत्रण: चालू", "नियंत्रण: बंद (केवल देखें)",
             "राइट-क्लिक: तैयार", "राइट-क्लिक", "1:1 मूल आकार", "कीबोर्ड", "क्लिपबोर्ड", "रीसिंक",
-            "ऐप विंडो (%1\$d) %2\$s", "सेटिंग्स", "सक्रिय ON", "बंद OFF", "कनेक्ट हो रहा है...", "पुनः कनेक्ट हो रहा है..."
+            "ऐप विंडो (%1\$d) %2\$s", "सेटिंग्स", "सक्रिय ON", "बंद OFF", "कनेक्ट हो रहा है...", "पुनः कनेक्ट हो रहा है...",
+            "वर्चुअल मॉनिटर जोड़ें", "वर्चुअल मॉनिटर हटाएँ"
         ),
         "th" to compact(
             "แตะเพื่อแสดง", "กำลังโหลดหน้าจอ...", "จอจริง", "จอเสมือน", "กรอบหนา = เปิดอยู่ (เฟืองมุมขวาบน)",
@@ -1301,7 +1681,8 @@ object AppI18n {
             "แสดงผล: เปิด (ปิด)", "แสดงผล: ปิด (เปิด)", "จัดหน้าต่างให้อยู่ในกรอบ", "ล็อกสัดส่วน: เปิด", "ล็อกสัดส่วน: ปิด",
             "อินพุต: สัมผัส", "อินพุต: เมาส์", "ควบคุม: เปิด", "ควบคุม: ปิด (ดูอย่างเดียว)",
             "คลิกขวา: พร้อม", "คลิกขวา", "ขนาดจริง 1:1", "คีย์บอร์ด", "คลิปบอร์ด", "ซิงค์ใหม่",
-            "หน้าต่างแอป (%1\$d) %2\$s", "ตั้งค่า", "เปิดอยู่ ON", "ปิด OFF", "กำลังเชื่อมต่อ...", "กำลังเชื่อมต่อใหม่..."
+            "หน้าต่างแอป (%1\$d) %2\$s", "ตั้งค่า", "เปิดอยู่ ON", "ปิด OFF", "กำลังเชื่อมต่อ...", "กำลังเชื่อมต่อใหม่...",
+            "เพิ่มจอเสมือน", "ลบจอเสมือนนี้"
         ),
         "vi" to compact(
             "Chạm để hiển thị", "Đang tải màn hình...", "Vật lý", "Ảo", "Viền đậm = Đang mở (Bánh răng góc trên)",
@@ -1321,7 +1702,8 @@ object AppI18n {
             "Hiển thị: BẬT (Đóng)", "Hiển thị: TẮT (Mở)", "Thu gọn cửa sổ vừa màn", "Khóa tỷ lệ: BẬT", "Khóa tỷ lệ: TẮT",
             "Nhập: Cảm ứng", "Nhập: Chuột", "Điều khiển: BẬT", "Điều khiển: TẮT (Chỉ xem)",
             "Chuột phải: Sẵn", "Chuột phải", "Cỡ gốc 1:1", "Bàn phím", "Bộ nhớ tạm", "Đồng bộ lại",
-            "Cửa sổ ứng dụng (%1\$d) %2\$s", "Cài đặt", "Đang mở ON", "Đã đóng OFF", "Đang kết nối...", "Đang kết nối lại..."
+            "Cửa sổ ứng dụng (%1\$d) %2\$s", "Cài đặt", "Đang mở ON", "Đã đóng OFF", "Đang kết nối...", "Đang kết nối lại...",
+            "Thêm màn hình ảo", "Xóa màn hình ảo"
         ),
         "id" to compact(
             "Ketuk untuk tampilkan", "Memuat layar...", "Fisik", "Virtual", "Bingkai tebal = Aktif (Roda gigi kanan atas)",
@@ -1341,7 +1723,8 @@ object AppI18n {
             "Tampilan: ON (Tutup)", "Tampilan: OFF (Buka)", "Paskan Jendela Meluber", "Kunci Rasio: ON", "Kunci Rasio: OFF",
             "Input: Sentuh", "Input: Mouse", "Kontrol: ON", "Kontrol: OFF (Lihat Saja)",
             "Klik Kanan: Siap", "Klik Kanan", "Ukuran Asli 1:1", "Keyboard", "Papan Klip", "Sinkron Ulang",
-            "Jendela Aplikasi (%1\$d) %2\$s", "Setelan", "Aktif ON", "Tutup OFF", "Menghubungkan...", "Menghubungkan ulang..."
+            "Jendela Aplikasi (%1\$d) %2\$s", "Setelan", "Aktif ON", "Tutup OFF", "Menghubungkan...", "Menghubungkan ulang...",
+            "Tambah Monitor Virtual", "Hapus Monitor Virtual"
         ),
     )
 }

@@ -10,7 +10,6 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -22,6 +21,7 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.InputMethodManager
@@ -29,12 +29,13 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,30 +49,40 @@ import kotlin.math.roundToInt
 
 class LauncherActivity : AppCompatActivity() {
 
+    companion object {
+        private const val FEEDBACK_FORM_JA_URL =
+            "https://docs.google.com/forms/d/e/1FAIpQLSeJwLOff_Mw5_TTG3bTZ2vJkb1cBo5um5NVtz4UeZhSwDbzmg/viewform"
+        private const val FEEDBACK_JA_ENTRY_VERSION = "entry.79499372"
+        private const val FEEDBACK_JA_ENTRY_DEVICE = "entry.521696023"
+
+        private const val FEEDBACK_FORM_EN_URL =
+            "https://docs.google.com/forms/d/e/1FAIpQLSfGSQEjYxlTLvzw17uX5Wx_HCnBXY7O8FDvBhTRwJTWnrAsNw/viewform"
+        private const val FEEDBACK_EN_ENTRY_VERSION = "entry.279621763"
+        private const val FEEDBACK_EN_ENTRY_DEVICE = "entry.1021052179"
+
+        private const val GITHUB_ISSUES_URL = "https://github.com/Torch-Katsuragi/desk2xr/issues"
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: android.content.SharedPreferences
 
     private lateinit var hostSelectorBtn: Button
-    private lateinit var langBtn: Button
+    private lateinit var appSettingsBtn: View
     private lateinit var statusText: TextView
     private lateinit var displayStageFrame: FrameLayout
     private lateinit var displayCanvas: DisplayCanvasView
     private lateinit var onboardingCard: LinearLayout
-    private lateinit var gearOverlayCard: LinearLayout
-    private lateinit var gearHeaderTitle: TextView
-    private lateinit var gearScrollView: ScrollView
-    private lateinit var gearListContainer: LinearLayout
+    private lateinit var appSettingsPage: SettingsTwoPaneView
+    private lateinit var monitorSettingsOverlay: FrameLayout
+    private lateinit var monitorPreviewImage: ImageView
+    private lateinit var monitorSettingsCtrl: MonitorSettingsPageController
     private lateinit var appWindowsToggleBtn: Button
     private lateinit var appWindowsScroll: ScrollView
     private lateinit var sourcesContainer: LinearLayout
-    private lateinit var bitrateBtn: Button
-    private lateinit var codecBtn: Button
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
-    private lateinit var virtCountBtn: Button
+    private lateinit var addVirtMonBtn: Button
     private lateinit var spkBtn: Button
-    private lateinit var boostBtn: Button
-    private lateinit var mutePcBtn: Button
     private lateinit var micBtn: Button
     private lateinit var pcKbBtn: Button
 
@@ -87,10 +98,10 @@ class LauncherActivity : AppCompatActivity() {
     private var isBusyTopology = false
     private var isAppWindowsExpanded = false
     private var isActivityVisible = false
-    private var pendingVirtCount: Int? = null
-    private var pendingVirtCountJob: Job? = null
-    private var openGearMonitorId: String? = null
-    private var observedStreamAct: StreamWindowActivity? = null
+    private var isAppSettingsOpen = false
+    private var savedAppSettingsCatId: String = "display"
+    private var savedAppSettingsSubPageId: String? = null
+    private var openStageMonitorId: String? = null
     private var isOnboardingShown = false
     private var pendingImePickerOnResume = false
     private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -111,6 +122,7 @@ class LauncherActivity : AppCompatActivity() {
         prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
         AppI18n.init(this)
         AudioBridge.setBoostDb(prefs.getInt("audio_boost_db", 6))
+        AudioBridge.setMutePcPref(prefs.getBoolean("mute_pc_on", true))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
         StreamWindowRegistry.purgeZombieTasks(this)
@@ -118,6 +130,26 @@ class LauncherActivity : AppCompatActivity() {
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
         StreamWindowRegistry.onSourceInvalidated = { syncSourcesQuietly() }
+        MonitorSettingsCoordinator.onActiveMonitorChanged = { mid ->
+            if (::displayCanvas.isInitialized) {
+                displayCanvas.activeGearMonitorId = mid
+            }
+        }
+        MonitorSettingsCoordinator.onRequestOpenDisplay = { m ->
+            val ip = currentHost?.ip ?: lastConnectedIp
+            if (ip.isNotEmpty()) {
+                openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
+                refreshToggleStates()
+            }
+        }
+        MonitorSettingsCoordinator.onRequestDeleteVirtual = { mid ->
+            deleteVirtualMonitor(mid)
+        }
+        MonitorSettingsCoordinator.onStatusMessage = { msg ->
+            if (::statusText.isInitialized) {
+                statusText.text = msg
+            }
+        }
         AudioBridge.addListener(audioListener)
         PcKeyboardBridge.addListener(pcKbListener)
         updateAudioControlUi()
@@ -168,15 +200,22 @@ class LauncherActivity : AppCompatActivity() {
         if (currentHost != null && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
             syncSourcesQuietly()
         }
+        if (isAppSettingsOpen) {
+            rebuildAppSettingsPage(preserveNavigation = true)
+        }
         if (pendingImePickerOnResume) {
             pendingImePickerOnResume = false
             if (PcKeyboardBridge.isImeEnabled(this)) {
+                PcKeyboardBridge.saveCurrentImeIfExternal(this)
+                val switched = PcKeyboardBridge.trySelectImeSilently(this)
                 startPcKbCapture(clipOnly = false)
-                if (!PcKeyboardBridge.isImeSelected(this)) {
+                if (!switched && !PcKeyboardBridge.isImeSelected(this)) {
                     Toast.makeText(this, AppI18n.s(this).pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
                     displayStageFrame.postDelayed({
-                        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-                        imm?.showInputMethodPicker()
+                        if (!PcKeyboardBridge.isImeSelected(this)) {
+                            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showInputMethodPicker()
+                        }
                     }, 200)
                 }
             }
@@ -187,6 +226,13 @@ class LauncherActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            StreamWindowRegistry.notifyNonStreamWindowFocused()
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         isActivityVisible = false
@@ -194,8 +240,10 @@ class LauncherActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        observedStreamAct?.onStateChanged = null
-        observedStreamAct = null
+        MonitorSettingsCoordinator.onActiveMonitorChanged = null
+        MonitorSettingsCoordinator.onRequestOpenDisplay = null
+        MonitorSettingsCoordinator.onRequestDeleteVirtual = null
+        MonitorSettingsCoordinator.onStatusMessage = null
         StreamWindowRegistry.onSourceInvalidated = null
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
@@ -209,10 +257,17 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun buildUi() {
         val s = AppI18n.s(this)
+        val outerFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE))
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#12161F"))
-            setPadding(dp(20), dp(16), dp(20), dp(16))
+            setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE))
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
 
         // Header
@@ -224,174 +279,142 @@ class LauncherActivity : AppCompatActivity() {
             text = "Desk2XR"
             textSize = 22f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
         }
         val subtitle = TextView(this).apply {
             text = s.appSubtitle
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
         }
         val headerSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        langBtn = makeButton("${s.langBtnLabel}: ${AppI18n.currentAutonym(this)} ▾", "#1E293B") {
-            showLanguagePickerDialog()
+        appSettingsBtn = object : View(this) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(MonochromeTokens.SURFACE_CARD_OPAQUE)
+                style = Paint.Style.FILL
+            }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(MonochromeTokens.BORDER_SUBTLE)
+                style = Paint.Style.STROKE
+                strokeWidth = dp(1).toFloat()
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val cx = width * 0.5f
+                val cy = height * 0.5f
+                val rad = minOf(width, height) * 0.46f
+                canvas.drawCircle(cx, cy, rad, fillPaint)
+                canvas.drawCircle(cx, cy, rad, strokePaint)
+                val iconR = (minOf(width, height) * 0.25f).coerceAtLeast(dp(6).toFloat())
+                GearIconDrawer.draw(canvas, cx, cy, iconR, Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            }
         }.apply {
-            textSize = 12f
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            contentDescription = s.appSettingsTitle
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { openAppSettings() }
         }
         header.addView(title)
         header.addView(subtitle)
         header.addView(headerSpacer)
-        header.addView(langBtn)
+        header.addView(appSettingsBtn)
         root.addView(header)
 
         // Connection bar (PC Selector - no manual IP entry required)
         val connRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, dp(8))
+            setPadding(0, dp(10), 0, dp(8))
         }
-        hostSelectorBtn = makeButton(s.pcSearchingBtn, "#1E293B", Color.parseColor("#F8FAFC")) {
+        hostSelectorBtn = makeButton(
+            s.pcSearchingBtn,
+            MonochromeTokens.SURFACE_CARD_OPAQUE,
+            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+            cornerDp = 12,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE
+        ) {
             showHostPickerDialog()
         }.apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnQr = makeButton(s.qrPairBtn, "#0284C7") { launchQrScanner() }
-        val btnScan = makeButton(s.switchPcBtn, "#334155") { showHostPickerDialog(autoRescan = true) }
-        val btnConnect = makeButton(s.reloadBtn, "#0284C7") { refreshOrAutoConnect() }
+        val btnQr = makeButton(
+            s.qrPairBtn,
+            MonochromeTokens.SURFACE_CONTAINER_HIGH,
+            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+            cornerDp = 12,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE
+        ) { launchQrScanner() }
+        val btnConnect = makeButton(
+            s.reloadBtn,
+            MonochromeTokens.SURFACE_CARD_OPAQUE,
+            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+            cornerDp = 12,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE
+        ) { refreshOrAutoConnect() }
         connRow.addView(hostSelectorBtn)
         connRow.addView(spacer(8))
         connRow.addView(btnQr)
         connRow.addView(spacer(8))
-        connRow.addView(btnScan)
-        connRow.addView(spacer(8))
         connRow.addView(btnConnect)
         root.addView(connRow)
 
-        // Row 1: Display mode, virtual monitor count, bulk toggle
-        val vddRow = LinearLayout(this).apply {
+        // Single Quick Settings Row (live session controls only)
+        val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(2), 0, dp(8))
         }
-        modeBtn = makeButton(s.modeNormalBtn, "#334155") {
+        modeBtn = makeButton(s.modeQuickNormalBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
             toggleDisplayMode()
         }
-        val virtLabel = TextView(this).apply {
-            text = s.virtScreensLabel
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(dp(8), 0, dp(6), 0)
+        addVirtMonBtn = makeButton(s.addVirtualMonitorBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
+            addVirtualMonitor()
         }
-        val btnVirtMinus = makeButton("-", "#1E293B") {
-            scheduleVirtualCountDelta(-1)
-        }
-        virtCountBtn = makeButton(AppI18n.fmt(s.monitorCountUnitFmt, 1), "#1E293B") {
-            promptVirtualCount()
-        }
-        val btnVirtPlus = makeButton("+", "#1E293B") {
-            scheduleVirtualCountDelta(+1)
-        }
-        btnAllMons = makeButton(s.expandAllMonitorsBtn, "#0EA5E9", Color.parseColor("#0B1120")) {
+        btnAllMons = makeButton(s.expandAllMonitorsBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
             toggleAllMonitors()
         }
-        pcKbBtn = makeButton(s.pcKbOffBtn, "#334155") {
-            onPcKbButtonClicked()
-        }
-        vddRow.addView(modeBtn)
-        vddRow.addView(virtLabel)
-        vddRow.addView(btnVirtMinus)
-        vddRow.addView(spacer(4))
-        vddRow.addView(virtCountBtn)
-        vddRow.addView(spacer(4))
-        vddRow.addView(btnVirtPlus)
-        vddRow.addView(spacer(10))
-        vddRow.addView(btnAllMons)
-        vddRow.addView(spacer(8))
-        vddRow.addView(pcKbBtn)
-        val vddScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(vddRow)
-        }
-        root.addView(vddScroll)
-
-        // Row 2: Audio & Stream quality controls
-        val audioRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-        spkBtn = makeButton(s.pcAudioOff, "#334155") {
+        spkBtn = makeButton(s.pcAudioOff, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
             applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
         }
-        boostBtn = makeButton(formatBoostLabel(AudioBridge.boostDb), "#1E293B") {
-            val next = when (AudioBridge.boostDb) {
-                0 -> 6
-                6 -> 12
-                else -> 0
-            }
-            prefs.edit().putInt("audio_boost_db", next).apply()
-            AudioBridge.setBoostDb(next)
-        }
-        mutePcBtn = makeButton(s.mutePcOn, "#0284C7") {
-            applyAudioToggle(AudioBridge.speakerOn, AudioBridge.micOn, !AudioBridge.mutePcOn)
-        }
-        micBtn = makeButton(s.auraMicOff, "#334155") {
+        micBtn = makeButton(s.micQuickOff, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
             if (!AudioBridge.micOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
             } else {
                 applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
             }
         }
-        bitrateBtn = makeButton(formatBitrateLabel(selectedBitrateMbps), "#1E293B") {
-            selectedBitrateMbps = when (selectedBitrateMbps) {
-                30 -> 50
-                50 -> 80
-                80 -> 120
-                120 -> 200
-                else -> 30
-            }
-            prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
-            bitrateBtn.text = formatBitrateLabel(selectedBitrateMbps)
+        pcKbBtn = makeButton(s.pcKbOffBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
+            onPcKbButtonClicked()
         }
-        codecBtn = makeButton(formatCodecLabel(selectedCodec), "#1E293B") {
-            selectedCodec = when (selectedCodec) {
-                "hevc10" -> "hevc"
-                "hevc" -> "h264"
-                else -> "hevc10"
-            }
-            prefs.edit().putString("selected_codec", selectedCodec).apply()
-            codecBtn.text = formatCodecLabel(selectedCodec)
-        }
-        audioRow.addView(spkBtn)
-        audioRow.addView(spacer(6))
-        audioRow.addView(boostBtn)
-        audioRow.addView(spacer(6))
-        audioRow.addView(mutePcBtn)
-        audioRow.addView(spacer(6))
-        audioRow.addView(micBtn)
-        audioRow.addView(spacer(10))
-        audioRow.addView(bitrateBtn)
-        audioRow.addView(spacer(6))
-        audioRow.addView(codecBtn)
-        val audioScroll = HorizontalScrollView(this).apply {
+        quickRow.addView(modeBtn)
+        quickRow.addView(spacer(6))
+        quickRow.addView(addVirtMonBtn)
+        quickRow.addView(spacer(6))
+        quickRow.addView(btnAllMons)
+        quickRow.addView(spacer(6))
+        quickRow.addView(spkBtn)
+        quickRow.addView(spacer(6))
+        quickRow.addView(micBtn)
+        quickRow.addView(spacer(6))
+        quickRow.addView(pcKbBtn)
+        val quickScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            addView(audioRow)
+            addView(quickRow)
         }
-        root.addView(audioScroll)
+        root.addView(quickScroll)
 
         statusText = TextView(this).apply {
             text = s.searchingHosts
-            textSize = 13f
-            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 12.5f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
             setPadding(0, 0, 0, dp(8))
         }
         root.addView(statusText)
 
-        // Main Centerpiece: 2D Spatial Display Topology Canvas + Inline Gear Settings Card
+        // Main Centerpiece: 2D Spatial Display Topology Canvas + Onboarding Card
         displayStageFrame = FrameLayout(this).apply {
             minimumHeight = dp(260)
             layoutParams = LinearLayout.LayoutParams(
@@ -410,23 +433,13 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
             onMonitorGearTap = { m ->
-                if (openGearMonitorId == m.id) {
-                    closeGearMenu()
-                } else {
-                    openGearMenu(m)
-                }
+                toggleMonitorSettings(m)
             }
             onOutsideGearTap = {
-                closeGearMenu()
+                closeAllMonitorSettings()
             }
             onMonitorLayoutChanged = { specs ->
                 applyMonitorLayoutFromCanvas(specs)
-            }
-            onBoxesUpdated = { _ ->
-                val gid = openGearMonitorId
-                if (gid != null) {
-                    displayStageFrame.post { positionGearOverlayCard(gid) }
-                }
             }
         }
         displayStageFrame.addView(displayCanvas)
@@ -436,9 +449,9 @@ class LauncherActivity : AppCompatActivity() {
             visibility = if (isOnboardingShown) View.VISIBLE else View.GONE
             setPadding(dp(20), dp(16), dp(20), dp(16))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E60F172A"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#334155"))
+                setColor(Color.parseColor("#EE18191C"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
             }
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -453,14 +466,14 @@ class LauncherActivity : AppCompatActivity() {
                 text = s.onboardingTitle
                 textSize = 17f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#F8FAFC"))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
                 setPadding(0, 0, 0, dp(8))
             })
 
             addView(TextView(this@LauncherActivity).apply {
                 text = AppI18n.fmt(s.onboardingStepsFmt, Desk2XRProtocol.PC_HOST_DISPLAY_URL)
                 textSize = 13f
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 setLineSpacing(dp(4).toFloat(), 1.0f)
                 setPadding(0, 0, 0, dp(12))
             })
@@ -469,13 +482,13 @@ class LauncherActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, 0, 0, dp(10))
             }
-            linkRow.addView(makeButton(s.copyUrlBtn, "#334155") {
+            linkRow.addView(makeButton(s.copyUrlBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10) {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR Host URL", Desk2XRProtocol.PC_HOST_DOWNLOAD_URL))
                 Toast.makeText(this@LauncherActivity, s.urlCopiedToast, Toast.LENGTH_SHORT).show()
             })
             linkRow.addView(spacer(8))
-            linkRow.addView(makeButton(s.openPageBtn, "#334155") {
+            linkRow.addView(makeButton(s.openPageBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10) {
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Desk2XRProtocol.PC_HOST_DOWNLOAD_URL)))
                 } catch (_: Exception) {
@@ -487,101 +500,28 @@ class LauncherActivity : AppCompatActivity() {
             val ctaRow = LinearLayout(this@LauncherActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            ctaRow.addView(makeButton(s.scanQrCtaBtn, "#0EA5E9", Color.parseColor("#0B1120")) {
+            ctaRow.addView(makeButton(s.scanQrCtaBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10) {
                 launchQrScanner()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             ctaRow.addView(spacer(8))
-            ctaRow.addView(makeButton(s.autoDiscoverIpBtn, "#334155") {
+            ctaRow.addView(makeButton(s.autoDiscoverIpBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10) {
                 showHostPickerDialog(autoRescan = false)
             })
             addView(ctaRow)
         }
         displayStageFrame.addView(onboardingCard)
-
-        gearOverlayCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            isClickable = true
-            isFocusable = true
-            clipToOutline = true
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F20F172A"))
-                cornerRadius = dp(9).toFloat()
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
-            }
-            layoutParams = FrameLayout.LayoutParams(dp(240), dp(220))
-        }
-
-        val gearHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#FF162238"))
-            setPadding(dp(8), dp(4), dp(6), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(32)
-            )
-        }
-        gearHeaderTitle = TextView(this).apply {
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F8FAFC"))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val gearCloseBtn = object : View(this) {
-            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#0284C7")
-                style = Paint.Style.FILL
-            }
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                val r = RectF(0f, 0f, width.toFloat(), height.toFloat())
-                canvas.drawRoundRect(r, dp(6).toFloat(), dp(6).toFloat(), bgPaint)
-                val iconR = (minOf(width, height) * 0.30f).coerceAtLeast(dp(4).toFloat())
-                GearIconDrawer.draw(canvas, width * 0.5f, height * 0.5f, iconR, Color.WHITE)
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(26), dp(24))
-            setOnClickListener { closeGearMenu() }
-        }
-        gearHeader.addView(gearHeaderTitle)
-        gearHeader.addView(spacer(4))
-        gearHeader.addView(gearCloseBtn)
-
-        gearListContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), dp(6), dp(6), dp(8))
-        }
-        gearScrollView = ScrollView(this).apply {
-            isScrollbarFadingEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            addView(gearListContainer)
-            setOnGenericMotionListener { _, ev ->
-                if (ev.actionMasked == MotionEvent.ACTION_SCROLL) {
-                    val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                    if (vScroll != 0f) {
-                        smoothScrollBy(0, (-vScroll * dp(48)).roundToInt())
-                        return@setOnGenericMotionListener true
-                    }
-                }
-                false
-            }
-        }
-        gearOverlayCard.addView(gearHeader)
-        gearOverlayCard.addView(gearScrollView)
-        displayStageFrame.addView(gearOverlayCard)
         root.addView(displayStageFrame)
 
         // Collapsible bottom strip for individual App Windows
-        appWindowsToggleBtn = makeButton(AppI18n.fmt(s.appWindowsToggleFmt, 0, "▾"), "#1E293B", Color.parseColor("#CBD5E1")) {
+        appWindowsToggleBtn = makeButton(
+            AppI18n.fmt(s.appWindowsToggleFmt, 0, "▾"),
+            MonochromeTokens.SURFACE_CARD_OPAQUE,
+            Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
+            cornerDp = 10,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE
+        ) {
             val st = AppI18n.s(this)
             isAppWindowsExpanded = !isAppWindowsExpanded
             appWindowsScroll.visibility = if (isAppWindowsExpanded) View.VISIBLE else View.GONE
@@ -606,22 +546,90 @@ class LauncherActivity : AppCompatActivity() {
         }
         appWindowsScroll.addView(sourcesContainer)
         root.addView(appWindowsScroll)
+        outerFrame.addView(root)
 
-        setContentView(root)
+        // Full-window App Settings page (opaque monochrome two-pane Android Settings)
+        appSettingsPage = SettingsTwoPaneView(this, translucent = false) {
+            closeAppSettings()
+        }
+        appSettingsPage.rootLayout.visibility = if (isAppSettingsOpen) View.VISIBLE else View.GONE
+        appSettingsPage.rootLayout.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        outerFrame.addView(appSettingsPage.rootLayout)
+        if (isAppSettingsOpen) {
+            rebuildAppSettingsPage(preserveNavigation = false, initialCategoryId = savedAppSettingsCatId)
+            val pendingSub = savedAppSettingsSubPageId
+            if (pendingSub != null) {
+                appSettingsPage.openRegisteredSubPage(pendingSub)
+            }
+        }
+
+        // Full-window Per-Monitor Settings page (for OFF monitors: preview background + 7% translucent Settings page)
+        monitorSettingsOverlay = FrameLayout(this).apply {
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            setBackgroundColor(Color.parseColor("#FF0B0C0E"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        monitorPreviewImage = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        monitorSettingsCtrl = MonitorSettingsPageController(this) {
+            closeStageSettingsOverlay()
+        }
+        monitorSettingsCtrl.rootView.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        monitorSettingsOverlay.addView(monitorPreviewImage)
+        monitorSettingsOverlay.addView(monitorSettingsCtrl.rootView)
+        outerFrame.addView(monitorSettingsOverlay)
+
+        setContentView(outerFrame)
+    }
+
+    private fun stylePillButton(
+        btn: Button,
+        bgHex: String,
+        fgColor: Int,
+        cornerDp: Int = 10,
+        strokeHex: String? = null
+    ) {
+        btn.setTextColor(fgColor)
+        btn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = dp(cornerDp).toFloat()
+            if (strokeHex != null) {
+                setStroke(dp(1), Color.parseColor(strokeHex))
+            }
+        }
     }
 
     private fun makeButton(
         label: String,
         bgHex: String,
-        fgColor: Int = Color.WHITE,
+        fgColor: Int = Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+        cornerDp: Int = 10,
+        strokeHex: String? = null,
         onClick: () -> Unit
     ): Button = Button(this).apply {
         text = label
         textSize = 13f
         isAllCaps = false
-        setTextColor(fgColor)
-        setBackgroundColor(Color.parseColor(bgHex))
-        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setPadding(dp(13), dp(8), dp(13), dp(8))
+        minimumHeight = dp(38)
+        minHeight = dp(38)
+        stylePillButton(this, bgHex, fgColor, cornerDp, strokeHex)
         setOnClickListener { onClick() }
     }
 
@@ -629,34 +637,454 @@ class LauncherActivity : AppCompatActivity() {
         layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1)
     }
 
-    private fun showLanguagePickerDialog() {
-        val s = AppI18n.s(this)
-        val sysCode = AppI18n.detectSystemLangCode(this)
-        val sysAutoLabel = "${s.langAutoSystem} (${AppI18n.autonymFor(sysCode)})"
-        val codes = ArrayList<String>(1 + AppI18n.supportedLanguages.size).apply {
-            add("auto")
-            for (opt in AppI18n.supportedLanguages) add(opt.code)
-        }
-        val labels = ArrayList<String>(1 + AppI18n.supportedLanguages.size).apply {
-            add(sysAutoLabel)
-            for (opt in AppI18n.supportedLanguages) add(opt.autonym)
-        }
-        val curPref = AppI18n.getSavedLangPref(this)
-        val checkedIdx = codes.indexOf(curPref).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle(s.selectLanguageTitle)
-            .setSingleChoiceItems(labels.toTypedArray(), checkedIdx) { dlg, which ->
-                val chosen = codes[which]
-                AppI18n.setSavedLangPref(this, chosen)
-                dlg.dismiss()
-                applyLanguageInPlace()
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (openStageMonitorId != null) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    if (!monitorSettingsCtrl.handleBackPressed()) {
+                        closeStageSettingsOverlay()
+                    }
+                }
+                return true
             }
-            .setNegativeButton(s.closeBtn, null)
-            .show()
+            if (isAppSettingsOpen) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    if (!appSettingsPage.handleBackPressed()) {
+                        closeAppSettings()
+                    }
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun openAppSettings(initialCategoryId: String? = null) {
+        closeAllMonitorSettings()
+        isAppSettingsOpen = true
+        rebuildAppSettingsPage(preserveNavigation = false, initialCategoryId = initialCategoryId)
+        appSettingsPage.rootLayout.visibility = View.VISIBLE
+        appSettingsPage.rootLayout.bringToFront()
+    }
+
+    private fun closeAppSettings() {
+        isAppSettingsOpen = false
+        savedAppSettingsSubPageId = null
+        if (::appSettingsPage.isInitialized) {
+            appSettingsPage.rootLayout.visibility = View.GONE
+        }
+    }
+
+    private fun getAppVersionPair(): Pair<String, Long> {
+        return try {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            val vName = pi.versionName ?: "0.3.0"
+            val vCode = pi.longVersionCode
+            vName to vCode
+        } catch (_: Exception) {
+            "0.3.0" to 12L
+        }
+    }
+
+    private fun getAppVersionFull(): String {
+        val (vName, vCode) = getAppVersionPair()
+        return "$vName+$vCode"
+    }
+
+    private fun buildFeedbackDeviceInfo(): String {
+        val mfr = Build.MANUFACTURER.orEmpty().trim()
+        val mdl = Build.MODEL.orEmpty().trim()
+        val deviceName = when {
+            mfr.isEmpty() -> mdl
+            mdl.startsWith(mfr, ignoreCase = true) -> mdl
+            else -> "$mfr $mdl"
+        }.ifEmpty { "Android Device" }
+        val langCode = AppI18n.resolvedCode(this)
+        val osStr = "Android ${Build.VERSION.RELEASE ?: "?"} (SDK ${Build.VERSION.SDK_INT})"
+        val host = currentHost
+        val st = lastDisplayState
+        val connState = if (host != null && lastConnectedIp.isNotEmpty()) {
+            val transport = when {
+                host.isUsbWired || lastConnectedIp == "127.0.0.1" -> "USB"
+                lastConnectedIp.startsWith("100.") -> "Tailscale"
+                else -> "Wi-Fi/LAN"
+            }
+            val modeTxt = if (st?.arOnlyMode == true) "AR-Only" else "Normal"
+            val virtCnt = st?.virtualCount ?: lastMonitors.count { it.isVirtual }
+            "$transport ($modeTxt, virt=$virtCnt, ${selectedCodec.uppercase()} ${selectedBitrateMbps}Mbps)"
+        } else {
+            "Disconnected (${selectedCodec.uppercase()} ${selectedBitrateMbps}Mbps)"
+        }
+        return "$deviceName | $osStr | lang=$langCode | $connState"
+    }
+
+    private fun buildFeedbackFormUri(): Uri {
+        val langCode = AppI18n.resolvedCode(this)
+        val googleHl = if (langCode == "nb") "no" else langCode
+        val isJa = (langCode == "ja")
+        val baseUrl = if (isJa) FEEDBACK_FORM_JA_URL else FEEDBACK_FORM_EN_URL
+        val verEntry = if (isJa) FEEDBACK_JA_ENTRY_VERSION else FEEDBACK_EN_ENTRY_VERSION
+        val devEntry = if (isJa) FEEDBACK_JA_ENTRY_DEVICE else FEEDBACK_EN_ENTRY_DEVICE
+        return Uri.parse(baseUrl).buildUpon()
+            .appendQueryParameter("hl", googleHl)
+            .appendQueryParameter("usp", "pp_url")
+            .appendQueryParameter(verEntry, getAppVersionFull())
+            .appendQueryParameter(devEntry, buildFeedbackDeviceInfo())
+            .build()
+    }
+
+    private fun openExternalBrowserUrl(uri: Uri) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, AppI18n.s(this).browserOpenFailedToast, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun rebuildAppSettingsPage(
+        preserveNavigation: Boolean = true,
+        initialCategoryId: String? = null,
+    ) {
+        if (!::appSettingsPage.isInitialized) return
+        val s = AppI18n.s(this)
+        appSettingsPage.setHeader(s.appSettingsTitle, "Desk2XR")
+
+        val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
+        val defPresetLabel = VirtualResolutionMatrix.formatPresetSummary(defPreset, s)
+
+        val hostSummary = currentHost?.let { h ->
+            "${h.name} (${AppI18n.localizeVia(s, h.via)})"
+        } ?: s.connectedPcNotConnected
+        val curPref = AppI18n.getSavedLangPref(this)
+        val langSummary = if (curPref == "auto") {
+            "${s.langAutoSystem} (${AppI18n.currentAutonym(this)})"
+        } else {
+            AppI18n.autonymFor(curPref)
+        }
+
+        val categories = listOf(
+            SettingsTwoPaneView.CategorySpec(
+                id = "display",
+                icon = SettingsIcon.DISPLAY,
+                title = s.appSettingsCatDisplay,
+                summary = "${formatBitrateLabel(selectedBitrateMbps)} • ${selectedCodec.uppercase()}"
+            ) { pane ->
+                pane.addSection(s.appSettingsSecStreaming) {
+                    val rates = listOf(30, 50, 80, 120, 200)
+                    addExpandableChoiceRow(
+                        id = "bitrate",
+                        title = s.streamBitrateTitle,
+                        summary = formatBitrateLabel(selectedBitrateMbps),
+                        choices = rates.map { rate ->
+                            ExpandableChoiceItem(
+                                title = formatBitrateLabel(rate),
+                                selected = (rate == selectedBitrateMbps)
+                            ) {
+                                selectedBitrateMbps = rate
+                                prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
+                                syncSettingsCoordinatorSnapshot()
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                    )
+                    val codecs = listOf("hevc10", "hevc", "h264")
+                    addExpandableChoiceRow(
+                        id = "codec",
+                        title = s.streamCodecTitle,
+                        summary = formatCodecLabel(selectedCodec),
+                        choices = codecs.map { codec ->
+                            ExpandableChoiceItem(
+                                title = formatCodecLabel(codec),
+                                selected = (codec == selectedCodec)
+                            ) {
+                                selectedCodec = codec
+                                prefs.edit().putString("selected_codec", selectedCodec).apply()
+                                syncSettingsCoordinatorSnapshot()
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                    )
+                }
+                pane.addSection(s.appSettingsSecVirtual) {
+                    addNavRow(
+                        title = s.defaultVirtSettingsTitle,
+                        summary = defPresetLabel
+                    ) {
+                        openDefaultVirtualPresetSettings()
+                    }
+                }
+            },
+            SettingsTwoPaneView.CategorySpec(
+                id = "audio_input",
+                icon = SettingsIcon.AUDIO,
+                title = s.appSettingsCatAudioInput,
+                summary = formatBoostLabel(AudioBridge.boostDb)
+            ) { pane ->
+                pane.addSection(s.appSettingsSecAudio) {
+                    val dbs = listOf(0, 6, 12)
+                    addExpandableChoiceRow(
+                        id = "audio_boost",
+                        title = s.pcAudioBoostTitle,
+                        summary = formatBoostLabel(AudioBridge.boostDb),
+                        choices = dbs.map { dbVal ->
+                            ExpandableChoiceItem(
+                                title = formatBoostLabel(dbVal),
+                                selected = (dbVal == AudioBridge.boostDb)
+                            ) {
+                                prefs.edit().putInt("audio_boost_db", dbVal).apply()
+                                AudioBridge.setBoostDb(dbVal)
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                    )
+                    addSwitchRow(
+                        title = s.mutePcWhenPlayingTitle,
+                        summary = s.mutePcWhenPlayingSummary,
+                        checked = AudioBridge.mutePcOn
+                    ) { next ->
+                        prefs.edit().putBoolean("mute_pc_on", next).apply()
+                        AudioBridge.setMutePcPref(next)
+                        if (AudioBridge.speakerOn || AudioBridge.micOn) {
+                            applyAudioToggle(AudioBridge.speakerOn, AudioBridge.micOn, next)
+                        }
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                }
+                pane.addSection(s.appSettingsSecKeyboard) {
+                    val imeEnabled = PcKeyboardBridge.isImeEnabled(this@LauncherActivity)
+                    addSubPageRow(
+                        id = "pc_kb_setup",
+                        title = s.pcKbSettingsTitle,
+                        summary = if (imeEnabled) s.imeStatusEnabled else s.pcKbSettingsSummary
+                    ) { sub ->
+                        val nowEnabled = PcKeyboardBridge.isImeEnabled(this@LauncherActivity)
+                        sub.addDescription(s.pcKbSetupMsg)
+                        sub.addSection(s.appSettingsSecKeyboard) {
+                            addInfoRow(
+                                title = "Desk2XR PC Keyboard",
+                                value = if (nowEnabled) s.imeStatusEnabled else s.imeStatusDisabled
+                            )
+                            addActionRow(
+                                title = s.pcKbOpenSettingsBtn,
+                                summary = s.imeOpenAndroidSettingsSummary
+                            ) {
+                                try {
+                                    startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                                } catch (_: Exception) {
+                                }
+                            }
+                            addActionRow(
+                                title = s.imePickMethodBtn,
+                                summary = s.imePickMethodSummary,
+                                enabled = nowEnabled
+                            ) {
+                                if (nowEnabled) {
+                                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                                    imm?.showInputMethodPicker()
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            SettingsTwoPaneView.CategorySpec(
+                id = "connection",
+                icon = SettingsIcon.CONNECTION,
+                title = s.appSettingsCatConnection,
+                summary = hostSummary
+            ) { pane ->
+                val saved = HostStore.loadAll(prefs)
+                val onlineIds = discoveredHosts.map { it.hostId }.toSet()
+                val offlineSaved = saved.filter { sh ->
+                    sh.hostId !in onlineIds && discoveredHosts.none { d -> sh.addresses.any { it in d.addresses } }
+                }
+                pane.addSection(s.appSettingsSecPcs) {
+                    if (discoveredHosts.isEmpty() && offlineSaved.isEmpty()) {
+                        addActionRow(
+                            title = s.connectedPcNotConnected,
+                            summary = s.noHostFoundMsg,
+                            enabled = false
+                        ) {}
+                    } else {
+                        for (h in discoveredHosts) {
+                            val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
+                            val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip
+                            val locVia = AppI18n.localizeVia(s, h.via)
+                            val badge = when {
+                                isCur -> AppI18n.fmt(s.badgeConnectedFmt, locVia)
+                                paired -> AppI18n.fmt(s.badgePairedFmt, locVia)
+                                else -> AppI18n.fmt(s.badgeUnpairedFmt, locVia)
+                            }
+                            addRadioRow(
+                                title = h.name,
+                                summary = badge,
+                                selected = isCur
+                            ) {
+                                connectToHost(h)
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                        for (sh in offlineSaved) {
+                            addActionRow(
+                                title = sh.name,
+                                summary = s.badgeSavedProbe
+                            ) {
+                                scope.launch {
+                                    val uiS = AppI18n.s(this@LauncherActivity)
+                                    statusText.text = AppI18n.fmt(uiS.tryingConnectFmt, sh.name)
+                                    val probed = HostDiscovery.probeSavedHostFast(sh, 1000)
+                                    if (probed != null) {
+                                        connectToHost(probed)
+                                        rebuildAppSettingsPage(preserveNavigation = true)
+                                    } else {
+                                        val failMsg = AppI18n.fmt(uiS.connectFailedFmt, sh.name)
+                                        statusText.text = failMsg
+                                        Toast.makeText(this@LauncherActivity, failMsg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pane.addSection(s.appSettingsSecConnActions) {
+                    addActionRow(
+                        title = s.rescanBtn,
+                        summary = s.rescanPcsSummary
+                    ) {
+                        statusText.text = s.rescanningPcs
+                        scope.launch {
+                            val allSaved = HostStore.loadAll(prefs)
+                            discoveredHosts = HostDiscovery.discoverAll(
+                                this@LauncherActivity,
+                                allSaved,
+                                includeSubnetSweepFallback = true
+                            )
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    addActionRow(
+                        title = s.manualIpBtn,
+                        summary = s.manualIpSummary
+                    ) {
+                        promptManualIpDialog()
+                    }
+                    addActionRow(
+                        title = s.qrPairMenuBtn,
+                        summary = s.qrPairMenuSummary
+                    ) {
+                        closeAppSettings()
+                        launchQrScanner()
+                    }
+                }
+            },
+            SettingsTwoPaneView.CategorySpec(
+                id = "feedback",
+                icon = SettingsIcon.FEEDBACK,
+                title = s.appSettingsCatFeedback,
+                summary = s.appSettingsCatFeedbackSummary
+            ) { pane ->
+                val verFull = getAppVersionFull()
+                val devInfo = buildFeedbackDeviceInfo()
+                pane.addDescription(s.feedbackIntroDesc)
+                pane.addSection(s.feedbackSecSend) {
+                    addActionRow(
+                        title = s.feedbackOpenFormBtn,
+                        summary = s.feedbackOpenFormSummary
+                    ) {
+                        openExternalBrowserUrl(buildFeedbackFormUri())
+                    }
+                    addActionRow(
+                        title = s.feedbackGithubIssuesBtn,
+                        summary = s.feedbackGithubIssuesSummary
+                    ) {
+                        openExternalBrowserUrl(Uri.parse(GITHUB_ISSUES_URL))
+                    }
+                }
+                pane.addSection(s.feedbackSecTypes) {
+                    addStaticRow(s.feedbackTypeFeature, s.feedbackTypeFeatureDesc)
+                    addStaticRow(s.feedbackTypeBug, s.feedbackTypeBugDesc)
+                    addStaticRow(s.feedbackTypeOther, s.feedbackTypeOtherDesc)
+                }
+                pane.addSection(s.feedbackSecDiag) {
+                    addInfoRow(s.versionTitle, verFull)
+                    addStaticRow(s.feedbackDeviceInfoTitle, devInfo)
+                    addActionRow(
+                        title = s.feedbackCopyDiagBtn,
+                        summary = s.feedbackCopyDiagSummary
+                    ) {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR", "Desk2XR $verFull\n$devInfo"))
+                        Toast.makeText(this@LauncherActivity, s.feedbackDiagCopiedToast, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            SettingsTwoPaneView.CategorySpec(
+                id = "about",
+                icon = SettingsIcon.LANGUAGE,
+                title = s.appSettingsCatAbout,
+                summary = langSummary
+            ) { pane ->
+                pane.addSection(s.languageTitle) {
+                    addSubPageRow(
+                        id = "language",
+                        title = s.languageTitle,
+                        summary = langSummary
+                    ) { sub ->
+                        val sysCode = AppI18n.detectSystemLangCode(this@LauncherActivity)
+                        val sysAutoLabel = "${s.langAutoSystem} (${AppI18n.autonymFor(sysCode)})"
+                        val currentSaved = AppI18n.getSavedLangPref(this@LauncherActivity)
+                        sub.addSection(s.selectLanguageTitle) {
+                            addRadioRow(
+                                title = sysAutoLabel,
+                                selected = (currentSaved == "auto")
+                            ) {
+                                appSettingsPage.popSubPage()
+                                savedAppSettingsCatId = appSettingsPage.selectedCategoryId
+                                savedAppSettingsSubPageId = null
+                                AppI18n.setSavedLangPref(this@LauncherActivity, "auto")
+                                applyLanguageInPlace()
+                            }
+                            for (opt in AppI18n.supportedLanguages) {
+                                addRadioRow(
+                                    title = opt.autonym,
+                                    summary = opt.code,
+                                    selected = (currentSaved == opt.code)
+                                ) {
+                                    appSettingsPage.popSubPage()
+                                    savedAppSettingsCatId = appSettingsPage.selectedCategoryId
+                                    savedAppSettingsSubPageId = null
+                                    AppI18n.setSavedLangPref(this@LauncherActivity, opt.code)
+                                    applyLanguageInPlace()
+                                }
+                            }
+                        }
+                    }
+                }
+                pane.addSection(s.appSettingsSecAbout) {
+                    val (vName, vCode) = getAppVersionPair()
+                    addInfoRow(s.versionTitle, "Desk2XR $vName ($vCode)")
+                    addInfoRow(s.connectedPcTitle, hostSummary)
+                }
+            }
+        )
+
+        appSettingsPage.setCategories(
+            list = categories,
+            initialCategoryId = initialCategoryId ?: savedAppSettingsCatId,
+            preserveNavigation = preserveNavigation
+        )
     }
 
     private fun applyLanguageInPlace() {
-        closeGearMenu()
+        val reopenAppSettings = isAppSettingsOpen
+        if (reopenAppSettings && ::appSettingsPage.isInitialized) {
+            savedAppSettingsCatId = appSettingsPage.selectedCategoryId
+            savedAppSettingsSubPageId = appSettingsPage.currentSubPageId
+        }
+        closeAllMonitorSettings()
         buildUi()
         updateAudioControlUi()
         updatePcKbControlUi()
@@ -685,6 +1113,11 @@ class LauncherActivity : AppCompatActivity() {
             statusText.text = if (isOnboardingShown) s.notConnectedHint else s.searchingHosts
         }
         displayCanvas.invalidate()
+        if (reopenAppSettings) {
+            isAppSettingsOpen = true
+            appSettingsPage.rootLayout.visibility = View.VISIBLE
+            appSettingsPage.rootLayout.bringToFront()
+        }
     }
 
     private fun updateHostSelectorUi(connected: Boolean) {
@@ -814,9 +1247,11 @@ class LauncherActivity : AppCompatActivity() {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
                 }
+                syncSettingsCoordinatorSnapshot()
                 renderSources(activeHost.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
+                refreshToggleStates()
                 val uiStr = AppI18n.s(this@LauncherActivity)
                 val modeStr = if (st?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
                 statusText.text = AppI18n.fmt(
@@ -884,7 +1319,7 @@ class LauncherActivity : AppCompatActivity() {
             })
         }
 
-        val builder = AlertDialog.Builder(this)
+        val builder = MaterialAlertDialogBuilder(this)
             .setTitle(s.selectPcTitle)
             .setNeutralButton(s.rescanBtn) { _, _ -> showHostPickerDialog(autoRescan = true) }
             .setNegativeButton(s.manualIpBtn) { _, _ -> promptManualIpDialog() }
@@ -906,7 +1341,7 @@ class LauncherActivity : AppCompatActivity() {
             hint = s.manualIpHint
             inputType = InputType.TYPE_CLASS_TEXT
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle(s.manualIpTitle)
             .setMessage(s.manualIpMsg)
             .setView(ipInput)
@@ -936,7 +1371,7 @@ class LauncherActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle(AppI18n.fmt(s.pairWithPcTitleFmt, host.name))
             .setMessage(s.pairPinMsg)
             .setView(pinInput)
@@ -1003,9 +1438,7 @@ class LauncherActivity : AppCompatActivity() {
         if (payload.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
             selectedCodec = payload.recommendedCodec!!
             prefs.edit().putString("selected_codec", selectedCodec).apply()
-            if (::codecBtn.isInitialized) {
-                codecBtn.text = formatCodecLabel(selectedCodec)
-            }
+            syncSettingsCoordinatorSnapshot()
         }
 
         statusText.text = AppI18n.fmt(AppI18n.s(this).connectingFromQrFmt, payload.name)
@@ -1058,9 +1491,7 @@ class LauncherActivity : AppCompatActivity() {
                 if (pr.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
                     selectedCodec = pr.recommendedCodec!!
                     prefs.edit().putString("selected_codec", selectedCodec).apply()
-                    if (::codecBtn.isInitialized) {
-                        codecBtn.text = formatCodecLabel(selectedCodec)
-                    }
+                    syncSettingsCoordinatorSnapshot()
                 }
                 HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
                 val uiS = AppI18n.s(this@LauncherActivity)
@@ -1088,36 +1519,17 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         if (AudioBridge.speakerOn) {
             spkBtn.text = s.pcAudioOn
-            spkBtn.setBackgroundColor(Color.parseColor("#0EA5E9"))
-            spkBtn.setTextColor(Color.parseColor("#0B1120"))
+            stylePillButton(spkBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
             spkBtn.text = s.pcAudioOff
-            spkBtn.setBackgroundColor(Color.parseColor("#334155"))
-            spkBtn.setTextColor(Color.WHITE)
-        }
-        if (::boostBtn.isInitialized) {
-            val db = AudioBridge.boostDb
-            boostBtn.text = formatBoostLabel(db)
-            boostBtn.setBackgroundColor(Color.parseColor(if (db > 0) "#0284C7" else "#334155"))
-            boostBtn.setTextColor(Color.WHITE)
-        }
-        if (AudioBridge.mutePcOn) {
-            mutePcBtn.text = s.mutePcOn
-            mutePcBtn.setBackgroundColor(Color.parseColor("#0284C7"))
-            mutePcBtn.setTextColor(Color.WHITE)
-        } else {
-            mutePcBtn.text = s.mutePcOff
-            mutePcBtn.setBackgroundColor(Color.parseColor("#334155"))
-            mutePcBtn.setTextColor(Color.parseColor("#CBD5E1"))
+            stylePillButton(spkBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
         if (AudioBridge.micOn) {
-            micBtn.text = s.auraMicOn
-            micBtn.setBackgroundColor(Color.parseColor("#10B981"))
-            micBtn.setTextColor(Color.parseColor("#0B1120"))
+            micBtn.text = s.micQuickOn
+            stylePillButton(micBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
-            micBtn.text = s.auraMicOff
-            micBtn.setBackgroundColor(Color.parseColor("#334155"))
-            micBtn.setTextColor(Color.WHITE)
+            micBtn.text = s.micQuickOff
+            stylePillButton(micBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
     }
 
@@ -1126,12 +1538,10 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         if (PcKeyboardBridge.isRunning) {
             pcKbBtn.text = if (PcKeyboardBridge.mouseActive) s.pcKbMouseOnBtn else s.pcKbOnBtn
-            pcKbBtn.setBackgroundColor(Color.parseColor("#10B981"))
-            pcKbBtn.setTextColor(Color.parseColor("#0B1120"))
+            stylePillButton(pcKbBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
             pcKbBtn.text = s.pcKbOffBtn
-            pcKbBtn.setBackgroundColor(Color.parseColor("#334155"))
-            pcKbBtn.setTextColor(Color.WHITE)
+            stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
     }
 
@@ -1160,30 +1570,41 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
-        if (!PcKeyboardBridge.isImeEnabled(this)) {
-            AlertDialog.Builder(this)
-                .setTitle(s.pcKbSetupTitle)
-                .setMessage(s.pcKbSetupMsg)
-                .setPositiveButton(s.pcKbOpenSettingsBtn) { _, _ ->
-                    pendingImePickerOnResume = true
-                    try {
-                        startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                    } catch (_: Exception) {
-                        pendingImePickerOnResume = false
-                    }
-                }
-                .setNeutralButton(s.pcKbClipOnlyBtn) { _, _ ->
-                    startPcKbCapture(clipOnly = true)
-                }
-                .setNegativeButton(s.cancelBtn, null)
-                .show()
-            return
-        }
+        PcKeyboardBridge.saveCurrentImeIfExternal(this)
+        val switchedNow = PcKeyboardBridge.trySelectImeSilently(this)
         startPcKbCapture(clipOnly = false)
-        if (!PcKeyboardBridge.isImeSelected(this)) {
-            Toast.makeText(this, s.pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showInputMethodPicker()
+        if (!switchedNow && !PcKeyboardBridge.isImeSelected(this)) {
+            displayStageFrame.postDelayed({
+                if (isFinishing || isDestroyed || !PcKeyboardBridge.isRunning || PcKeyboardBridge.clipboardOnly) {
+                    return@postDelayed
+                }
+                if (PcKeyboardBridge.isImeSelected(this) || PcKeyboardBridge.trySelectImeSilently(this)) {
+                    return@postDelayed
+                }
+                if (!PcKeyboardBridge.isImeEnabled(this)) {
+                    PcKeyboardBridge.stop(restoreKeyboard = false)
+                    MaterialAlertDialogBuilder(this)
+                        .setTitle(s.pcKbSetupTitle)
+                        .setMessage(s.pcKbSetupMsg)
+                        .setPositiveButton(s.pcKbOpenSettingsBtn) { _, _ ->
+                            pendingImePickerOnResume = true
+                            try {
+                                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                            } catch (_: Exception) {
+                                pendingImePickerOnResume = false
+                            }
+                        }
+                        .setNeutralButton(s.pcKbClipOnlyBtn) { _, _ ->
+                            startPcKbCapture(clipOnly = true)
+                        }
+                        .setNegativeButton(s.cancelBtn, null)
+                        .show()
+                } else {
+                    Toast.makeText(this, s.pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showInputMethodPicker()
+                }
+            }, 750L)
         }
     }
 
@@ -1214,20 +1635,24 @@ class LauncherActivity : AppCompatActivity() {
         )
     }
 
-    private fun scheduleVirtualCountDelta(delta: Int) {
-        val arOnly = lastDisplayState?.arOnlyMode == true
-        val minCount = if (arOnly) 1 else 0
-        val base = pendingVirtCount ?: lastDisplayState?.virtualCount ?: 1
-        val next = (base + delta).coerceIn(minCount, 4)
-        pendingVirtCount = next
-        virtCountBtn.text = AppI18n.fmt(AppI18n.s(this).monitorCountUnitFmt, next)
-        pendingVirtCountJob?.cancel()
-        pendingVirtCountJob = scope.launch {
-            delay(600)
-            val target = pendingVirtCount ?: return@launch
-            pendingVirtCount = null
-            changeVirtualCount(target)
-        }
+    private fun syncSettingsCoordinatorSnapshot() {
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken() ?: ""
+        val st = lastDisplayState
+        MonitorSettingsCoordinator.updateSession(
+            MonitorSettingsCoordinator.SessionSnapshot(
+                ip = ip,
+                port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT,
+                token = token,
+                hostKey = currentHostKey(),
+                arOnlyMode = st?.arOnlyMode ?: false,
+                virtualCount = st?.virtualCount ?: lastMonitors.count { it.isVirtual },
+                selectedFps = selectedFps,
+                selectedBitrateMbps = selectedBitrateMbps,
+                selectedCodec = selectedCodec,
+                monitors = lastMonitors,
+            )
+        )
     }
 
     private fun syncSourcesQuietly() {
@@ -1291,9 +1716,11 @@ class LauncherActivity : AppCompatActivity() {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
                 }
+                syncSettingsCoordinatorSnapshot()
                 renderSources(activeHost.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
+                refreshToggleStates()
                 if (geomChanged && isActivityVisible) {
                     refreshThumbnailsNow()
                 }
@@ -1395,16 +1822,21 @@ class LauncherActivity : AppCompatActivity() {
     private fun updateDisplayControlUi(st: DisplayState) {
         val s = AppI18n.s(this)
         if (st.arOnlyMode) {
-            modeBtn.text = s.modeArOnlyBtn
-            modeBtn.setBackgroundColor(Color.parseColor("#7C3AED"))
-            modeBtn.setTextColor(Color.WHITE)
+            modeBtn.text = s.modeQuickArOnlyBtn
+            stylePillButton(modeBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
-            modeBtn.text = s.modeNormalBtn
-            modeBtn.setBackgroundColor(Color.parseColor("#334155"))
-            modeBtn.setTextColor(Color.WHITE)
+            modeBtn.text = s.modeQuickNormalBtn
+            stylePillButton(modeBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
-        virtCountBtn.text = AppI18n.fmt(s.monitorCountUnitFmt, st.virtualCount)
         modeBtn.isEnabled = st.vddAvailable
+        val canAddVirt = st.vddAvailable && st.virtualCount < 4
+        addVirtMonBtn.text = s.addVirtualMonitorBtn
+        addVirtMonBtn.isEnabled = st.vddAvailable
+        if (canAddVirt) {
+            stylePillButton(addVirtMonBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = "#3A3D45")
+        } else {
+            stylePillButton(addVirtMonBtn, "#16171A", Color.parseColor(MonochromeTokens.TEXT_DISABLED), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+        }
     }
 
     private fun toggleDisplayMode() {
@@ -1419,11 +1851,24 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         isBusyTopology = true
         statusText.text = if (targetArOnly) s.switchingToArOnly else s.restoringNormalMode
+        val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
+        val prevVirtualIds = lastMonitors.filter { it.isVirtual }.map { it.id }.toSet()
+        val hadVirtualBefore = prevVirtualIds.isNotEmpty() || (cur?.virtualCount ?: 0) > 0
         scope.launch {
             try {
                 val oldPhysicalIds = lastMonitors.filter { !it.isVirtual }.map { it.id }
                 val st = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.setDisplayMode(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, targetArOnly, targetVirtCount)
+                    Desk2XRProtocol.setDisplayMode(
+                        ip,
+                        Desk2XRProtocol.DEFAULT_TCP_PORT,
+                        token,
+                        targetArOnly,
+                        targetVirtCount,
+                        defPreset.width,
+                        defPreset.height,
+                        defPreset.hz,
+                        defPreset.dpi
+                    )
                 }
                 lastDisplayState = st
                 updateDisplayControlUi(st)
@@ -1441,6 +1886,13 @@ class LauncherActivity : AppCompatActivity() {
                 val res = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
+                for (m in res.monitors) {
+                    if (m.isVirtual && (m.id !in prevVirtualIds || (!hadVirtualBefore && targetArOnly))) {
+                        MonitorControlPrefs.applyDefaultPresetToNewVirtualMonitor(
+                            this@LauncherActivity, m.id, m.width, m.height
+                        )
+                    }
+                }
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
@@ -1453,8 +1905,10 @@ class LauncherActivity : AppCompatActivity() {
                         }
                     }
                 }
+                syncSettingsCoordinatorSnapshot()
                 renderSources(ip, res)
                 updateBulkMonitorButton()
+                refreshToggleStates()
                 val uiS = AppI18n.s(this@LauncherActivity)
                 statusText.text = if (st.arOnlyMode) {
                     AppI18n.fmt(uiS.arOnlyRunningFmt, ip, st.virtualCount)
@@ -1469,161 +1923,111 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun promptVirtualCount() {
-        val s = AppI18n.s(this)
-        val options = arrayOf(
-            s.virtCountZero,
-            AppI18n.fmt(s.monitorCountUnitFmt, 1),
-            AppI18n.fmt(s.monitorCountUnitFmt, 2),
-            AppI18n.fmt(s.monitorCountUnitFmt, 3),
-            AppI18n.fmt(s.monitorCountUnitFmt, 4),
+    private fun applyTopologyRefreshResult(ip: String, st: DisplayState, res: SourcesResult) {
+        lastDisplayState = st
+        updateDisplayControlUi(st)
+        lastMonitors = res.monitors
+        lastSources = res
+        lastConnectedIp = ip
+        syncSettingsCoordinatorSnapshot()
+        StreamWindowRegistry.reconcileWithSources(this, currentHostKey(), res)
+        renderSources(ip, res)
+        updateBulkMonitorButton()
+        refreshToggleStates()
+        if (isActivityVisible) {
+            refreshThumbnailsNow()
+        }
+        val h = currentHost
+        val uiS = AppI18n.s(this)
+        val modeStr = if (st.arOnlyMode) uiS.modeShortArOnly else uiS.modeShortNormal
+        statusText.text = AppI18n.fmt(
+            uiS.connectedSummaryFmt,
+            h?.name ?: ip,
+            AppI18n.localizeVia(uiS, h?.via ?: "LAN"),
+            modeStr,
+            res.monitors.size,
+            res.windows.size
         )
-        AlertDialog.Builder(this)
-            .setTitle(s.virtCountDialogTitle)
-            .setItems(options) { _, which ->
-                changeVirtualCount(which)
-            }
-            .show()
     }
 
-    private fun changeVirtualCount(newCountRaw: Int) {
+    private fun addVirtualMonitor() {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
-        if (ip.isEmpty()) return
-        val token = currentToken() ?: return
-        val arOnly = lastDisplayState?.arOnlyMode == true
-        val minCount = if (arOnly) 1 else 0
-        val count = newCountRaw.coerceIn(minCount, 4)
+        val token = currentToken()
+        val s = AppI18n.s(this)
+        if (ip.isEmpty() || token.isNullOrEmpty()) {
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val curVirt = lastDisplayState?.virtualCount ?: lastMonitors.count { it.isVirtual }
+        if (curVirt >= 4) {
+            Toast.makeText(this, s.maxVirtualMonitorsToast, Toast.LENGTH_SHORT).show()
+            return
+        }
 
         isBusyTopology = true
-        statusText.text = AppI18n.fmt(AppI18n.s(this).changingVirtCountFmt, count)
+        statusText.text = s.addingVirtualMonitor
+        val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
+        val prevVirtualIds = lastMonitors.filter { it.isVirtual }.map { it.id }.toSet()
         scope.launch {
             try {
-                val oldMonitors = lastMonitors
                 val st = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.setVirtualCount(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, count)
+                    Desk2XRProtocol.addVirtualMonitor(
+                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
+                        defPreset.width, defPreset.height, defPreset.hz, defPreset.dpi
+                    )
                 }
-                lastDisplayState = st
-                updateDisplayControlUi(st)
                 val res = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
-                lastMonitors = res.monitors
-                lastSources = res
-                lastConnectedIp = ip
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
-                val activeIds = res.monitors.map { it.id }.toSet()
-                for (prevM in oldMonitors) {
-                    if (prevM.id !in activeIds) {
-                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(currentHostKey(), "monitor", prevM.id))
+                for (m in res.monitors) {
+                    if (m.isVirtual && m.id !in prevVirtualIds) {
+                        MonitorControlPrefs.applyDefaultPresetToNewVirtualMonitor(
+                            this@LauncherActivity, m.id, m.width, m.height
+                        )
                     }
                 }
-                renderSources(ip, res)
-                updateBulkMonitorButton()
-                val h = currentHost
-                val uiS = AppI18n.s(this@LauncherActivity)
-                val modeStr = if (st.arOnlyMode) uiS.modeShortArOnly else uiS.modeShortNormal
-                statusText.text = AppI18n.fmt(
-                    uiS.connectedSummaryFmt,
-                    h?.name ?: ip,
-                    AppI18n.localizeVia(uiS, h?.via ?: "LAN"),
-                    modeStr,
-                    res.monitors.size,
-                    res.windows.size
-                )
+                applyTopologyRefreshResult(ip, st, res)
             } catch (e: Exception) {
-                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).virtCountErrorFmt, e.message ?: "")
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).addVirtualMonitorErrorFmt, e.message ?: "")
             } finally {
                 isBusyTopology = false
             }
         }
     }
 
-    private fun promptVirtualResolution(ip: String, monitor: MonitorItem) {
-        promptVirtualResolutionForTargets(ip, monitor.id, listOf(monitor))
-    }
-
-    private fun promptVirtualResolutionForTargets(ip: String, titleLabel: String, targets: List<MonitorItem>) {
-        val token = currentToken() ?: return
+    private fun deleteVirtualMonitor(monitorId: String) {
+        if (isBusyTopology) return
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
         val s = AppI18n.s(this)
-        val presets = listOf(
-            DisplayModeOption(1600, 1000, 72, s.resPresetOpt16x10, 100),
-            DisplayModeOption(1600, 900, 72, s.resPresetOpt16x9, 100),
-            DisplayModeOption(1280, 800, 72, s.resPresetMultiLight, 100),
-            DisplayModeOption(2560, 1600, 72, s.resPresetHiDpi, 200),
-            DisplayModeOption(1920, 1200, 72, s.resPresetNative16x10, 100),
-            DisplayModeOption(1920, 1080, 72, "1920 x 1080 @ 72Hz / 100% (FHD 72fps)", 100),
-            DisplayModeOption(2560, 1440, 72, s.resPresetWQHDGame, 100),
-            DisplayModeOption(2560, 1440, 72, "2560 x 1440 @ 72Hz / 125% (WQHD 72fps)", 125),
-            DisplayModeOption(2880, 1920, 60, "2880 x 1920 @ 60Hz / 150% (3K 3:2)", 150),
-        )
-        AlertDialog.Builder(this)
-            .setTitle(AppI18n.fmt(s.resChangeTitleFmt, titleLabel))
-            .setItems(presets.map { it.label }.toTypedArray()) { _, idx ->
-                val opt = presets[idx]
-                statusText.text = AppI18n.fmt(AppI18n.s(this).changingResFmt, titleLabel, opt.width, opt.height, opt.hz)
-                scope.launch {
-                    try {
-                        var lastSt: DisplayState? = null
-                        withContext(Dispatchers.IO) {
-                            for (m in targets) {
-                                MonitorControlPrefs.setPreferredPixelArea(
-                                    this@LauncherActivity,
-                                    m.id,
-                                    opt.width.toLong() * opt.height.toLong()
-                                )
-                                lastSt = Desk2XRProtocol.setMonitorResolution(
-                                    ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
-                                    m.id, opt.width, opt.height, opt.hz, opt.dpi
-                                )
-                            }
-                        }
-                        selectedFps = if (opt.hz == 72) 72 else 60
-                        if (lastSt != null) {
-                            lastDisplayState = lastSt
-                            updateDisplayControlUi(lastSt!!)
-                        }
-                        refreshOrAutoConnect()
-                    } catch (e: Exception) {
-                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).resChangeErrorFmt, e.message ?: "")
-                    }
-                }
-            }
-            .show()
-    }
+        if (ip.isEmpty() || token.isNullOrEmpty()) return
+        val stNow = lastDisplayState
+        if (stNow?.arOnlyMode == true && stNow.virtualCount <= 1) {
+            Toast.makeText(this, s.cannotDeleteLastArOnlyToast, Toast.LENGTH_SHORT).show()
+            return
+        }
 
-    private fun promptVirtualDpi(ip: String, monitor: MonitorItem) {
-        val token = currentToken() ?: return
-        val s = AppI18n.s(this)
-        val options = listOf(
-            100 to s.dpi100Game,
-            125 to "125%",
-            150 to "150%",
-            175 to "175%",
-            200 to s.dpi200Crisp,
-        )
-        AlertDialog.Builder(this)
-            .setTitle(AppI18n.fmt(s.dpiDialogTitleFmt, monitor.id))
-            .setItems(options.map { it.second }.toTypedArray()) { _, idx ->
-                val selectedDpi = options[idx].first
-                statusText.text = AppI18n.fmt(AppI18n.s(this).changingDpiFmt, monitor.id, selectedDpi)
-                scope.launch {
-                    try {
-                        val st = withContext(Dispatchers.IO) {
-                            Desk2XRProtocol.setMonitorDpi(
-                                ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
-                                monitor.id, selectedDpi
-                            )
-                        }
-                        lastDisplayState = st
-                        updateDisplayControlUi(st)
-                        refreshOrAutoConnect()
-                    } catch (e: Exception) {
-                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).dpiChangeErrorFmt, e.message ?: "")
-                    }
+        closeAllMonitorSettings()
+        StreamWindowRegistry.close(this, StreamWindowRegistry.buildUri(currentHostKey(), "monitor", monitorId))
+        isBusyTopology = true
+        statusText.text = AppI18n.fmt(s.deletingVirtualMonitorFmt, monitorId)
+        scope.launch {
+            try {
+                val st = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.removeVirtualMonitor(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitorId)
                 }
+                val res = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                }
+                MonitorControlPrefs.clearVirtualMonitorPrefs(this@LauncherActivity, monitorId)
+                applyTopologyRefreshResult(ip, st, res)
+            } catch (e: Exception) {
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).deleteVirtualMonitorErrorFmt, e.message ?: "")
+            } finally {
+                isBusyTopology = false
             }
-            .show()
+        }
     }
 
     private fun applyMonitorLayoutFromCanvas(specs: List<MonitorPositionSpec>) {
@@ -1632,7 +2036,7 @@ class LauncherActivity : AppCompatActivity() {
         if (ip.isEmpty()) return
         val token = currentToken() ?: return
 
-        closeGearMenu()
+        closeAllMonitorSettings()
         isBusyTopology = true
         statusText.text = AppI18n.s(this).updatingLayout
         scope.launch {
@@ -1648,8 +2052,10 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                syncSettingsCoordinatorSnapshot()
                 renderSources(ip, res)
                 updateBulkMonitorButton()
+                refreshToggleStates()
                 val uiS = AppI18n.s(this@LauncherActivity)
                 val h = currentHost
                 val modeStr = if (st.arOnlyMode) uiS.modeShortArOnly else uiS.modeShortNormal
@@ -1674,36 +2080,6 @@ class LauncherActivity : AppCompatActivity() {
                 statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).layoutUpdateErrorFmt, e.message ?: "")
             } finally {
                 isBusyTopology = false
-            }
-        }
-    }
-
-    private fun triggerFitMonitorWindows(ip: String, monitor: MonitorItem) {
-        val token = currentToken() ?: return
-        scope.launch {
-            try {
-                val res = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.fitMonitorWindows(
-                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitor.id
-                    )
-                }
-                val uiS = AppI18n.s(this@LauncherActivity)
-                val msg = if (res.fittedCount > 0) {
-                    val names = res.titles.take(2).joinToString(", ")
-                    if (names.isNotEmpty()) {
-                        AppI18n.fmt(uiS.fittedWindowsWithNamesFmt, monitor.id, res.fittedCount, names)
-                    } else {
-                        AppI18n.fmt(uiS.fittedWindowsFmt, monitor.id, res.fittedCount)
-                    }
-                } else {
-                    AppI18n.fmt(uiS.noOverflowWindowsFmt, monitor.id)
-                }
-                statusText.text = msg
-                Toast.makeText(this@LauncherActivity, msg, Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                val err = AppI18n.fmt(AppI18n.s(this@LauncherActivity).fitWindowErrorFmt, e.message ?: "")
-                statusText.text = err
-                Toast.makeText(this@LauncherActivity, err, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1764,284 +2140,97 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 if (fetched.isNotEmpty() && isActivityVisible) {
                     displayCanvas.updateThumbnails(fetched)
+                    val curStageId = openStageMonitorId
+                    if (curStageId != null && fetched.containsKey(curStageId)) {
+                        monitorPreviewImage.setImageBitmap(fetched[curStageId])
+                    }
                 }
             }
         }
     }
 
-    private fun openGearMenu(monitor: MonitorItem) {
-        observedStreamAct?.onStateChanged = null
-        observedStreamAct = null
-        openGearMonitorId = monitor.id
-        displayCanvas.activeGearMonitorId = monitor.id
-        rebuildGearMenuRows(monitor)
-        positionGearOverlayCard(monitor.id)
-        gearOverlayCard.visibility = View.VISIBLE
-        gearScrollView.scrollTo(0, 0)
-    }
-
-    private fun closeGearMenu() {
-        observedStreamAct?.onStateChanged = null
-        observedStreamAct = null
-        openGearMonitorId = null
-        displayCanvas.activeGearMonitorId = null
-        if (::gearOverlayCard.isInitialized) {
-            gearOverlayCard.visibility = View.GONE
-        }
-    }
-
-    private fun positionGearOverlayCard(monitorId: String) {
-        if (!::gearOverlayCard.isInitialized || !::displayStageFrame.isInitialized) return
-        val r = displayCanvas.getMonitorRect(monitorId) ?: return
-        val stageW = displayStageFrame.width
-        val stageH = displayStageFrame.height
-        if (stageW <= 0 || stageH <= 0) return
-
-        val minW = dp(215)
-        val minH = dp(175)
-        val targetW: Int
-        val targetH: Int
-        var left: Int
-        var top: Int
-        if (r.width() >= dp(185) && r.height() >= dp(140)) {
-            targetW = r.width().roundToInt()
-            targetH = r.height().roundToInt()
-            left = r.left.roundToInt()
-            top = r.top.roundToInt()
+    private fun toggleMonitorSettings(monitor: MonitorItem) {
+        if (MonitorSettingsCoordinator.activeMonitorId == monitor.id) {
+            closeAllMonitorSettings()
         } else {
-            targetW = maxOf(r.width().roundToInt(), minW).coerceAtMost((stageW - dp(8)).coerceAtLeast(100))
-            targetH = maxOf(r.height().roundToInt(), minH).coerceAtMost((stageH - dp(8)).coerceAtLeast(100))
-            left = (r.centerX() - targetW * 0.5f).roundToInt()
-            top = (r.centerY() - targetH * 0.5f).roundToInt()
-        }
-        val minTop = dp(26)
-        val maxLeft = (stageW - targetW - dp(4)).coerceAtLeast(dp(4))
-        val maxTop = (stageH - targetH - dp(4)).coerceAtLeast(minTop)
-        left = left.coerceIn(dp(4), maxLeft)
-        top = top.coerceIn(minTop, maxTop)
-
-        val lp = gearOverlayCard.layoutParams as FrameLayout.LayoutParams
-        if (lp.width != targetW || lp.height != targetH || lp.leftMargin != left || lp.topMargin != top) {
-            lp.width = targetW
-            lp.height = targetH
-            lp.leftMargin = left
-            lp.topMargin = top
-            gearOverlayCard.layoutParams = lp
+            openMonitorSettings(monitor)
         }
     }
 
-    private fun makeGearBtn(label: String, bgHex: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        textSize = 11f
-        isAllCaps = false
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        setTextColor(Color.WHITE)
-        setBackgroundColor(Color.parseColor(bgHex))
-        setPadding(dp(8), dp(4), dp(8), dp(4))
-        minimumHeight = dp(30)
-        minHeight = dp(30)
-        setOnClickListener { onClick() }
-    }
-
-    private fun addGearFullRow(label: String, bgHex: String, onClick: () -> Unit) {
-        val btn = makeGearBtn(label, bgHex, onClick).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(4) }
-        }
-        gearListContainer.addView(btn)
-    }
-
-    private fun addGearMultiRow(items: List<Triple<String, String, () -> Unit>>) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(4) }
-        }
-        for (idx in items.indices) {
-            val (label, bgHex, fn) = items[idx]
-            val btn = makeGearBtn(label, bgHex, fn).apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < items.lastIndex) rightMargin = dp(4)
-                }
+    private fun openDefaultVirtualPresetSettings() {
+        StreamWindowRegistry.closeAllSettingsOverlays()
+        openStageMonitorId = MonitorSettingsPageController.PRESET_STAGE_ID
+        monitorPreviewImage.setImageDrawable(null)
+        monitorSettingsCtrl.bindDefaultVirtualPreset(resetScroll = true) {
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
             }
-            row.addView(btn)
         }
-        gearListContainer.addView(row)
+        monitorSettingsOverlay.visibility = View.VISIBLE
+        monitorSettingsOverlay.bringToFront()
     }
 
-    private fun rebuildGearMenuRows(monitor: MonitorItem) {
-        if (!::gearListContainer.isInitialized) return
-        val ip = currentHost?.ip ?: lastConnectedIp
+    private fun openMonitorSettings(monitor: MonitorItem) {
+        syncSettingsCoordinatorSnapshot()
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", monitor.id)
         val liveAct = StreamWindowRegistry.getActivity(uri)
-        val isOpen = liveAct != null || StreamWindowRegistry.isOpen(this, uri)
-
-        observedStreamAct?.onStateChanged = null
-        observedStreamAct = liveAct
-        liveAct?.onStateChanged = {
-            if (openGearMonitorId == monitor.id) {
-                val curMon = lastMonitors.firstOrNull { it.id == monitor.id } ?: monitor
-                rebuildGearMenuRows(curMon)
-            }
-        }
-
-        val s = AppI18n.s(this)
-        val statsSuffix = if (liveAct != null) " • ${liveAct.latestStatsLine}" else if (isOpen) " • ${s.gearStarting}" else ""
-        gearHeaderTitle.text = "${monitor.id} (${monitor.width}x${monitor.height})$statsSuffix"
-        gearListContainer.removeAllViews()
-
-        val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "monitor", monitor.id)
-        val preferTouch = liveAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(this, "monitor", monitor.id)
-        val aspectLocked = liveAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(this, "monitor", monitor.id)
-        val rightArmed = liveAct?.isRightClickArmedNow() ?: false
-
-        addGearFullRow(
-            if (isOpen) s.displayOnClose else s.displayOffOpen,
-            if (isOpen) "#0284C7" else "#334155"
-        ) {
-            if (ip.isNotEmpty()) {
-                toggleStreamWindow(ip, "monitor", monitor.id, monitor.name, monitor.width, monitor.height)
-            }
-        }
-
-        if (monitor.isVirtual && ip.isNotEmpty()) {
-            addGearFullRow(AppI18n.fmt(s.resolutionBtnFmt, monitor.width, monitor.height, monitor.refreshHz), "#1E293B") {
-                promptVirtualResolution(ip, monitor)
-            }
-            addGearFullRow(AppI18n.fmt(s.scaleDpiBtnFmt, monitor.dpiPercent), "#1E293B") {
-                promptVirtualDpi(ip, monitor)
-            }
-        }
-
-        if (ip.isNotEmpty()) {
-            addGearFullRow(s.fitOverflowWindowsBtn, "#1E293B") {
-                triggerFitMonitorWindows(ip, monitor)
-            }
-        }
-
-        addGearFullRow(
-            if (aspectLocked) s.aspectLockOn else s.aspectLockOff,
-            if (aspectLocked) "#0D9488" else "#334155"
-        ) {
-            val next = !aspectLocked
-            MonitorControlPrefs.setAspectLocked(this, "monitor", monitor.id, next)
-            liveAct?.setAspectLockedFromControl(next) ?: rebuildGearMenuRows(monitor)
-        }
-
-        addGearFullRow(
-            if (preferTouch) s.inputModeTouch else s.inputModeMouse,
-            if (preferTouch) "#0D9488" else "#475569"
-        ) {
-            val next = !preferTouch
-            MonitorControlPrefs.setPreferTouchMode(this, "monitor", monitor.id, next)
-            liveAct?.setPreferTouchModeFromControl(next) ?: rebuildGearMenuRows(monitor)
-        }
-
-        addGearFullRow(
-            if (touchOn) s.screenCtrlOn else s.screenCtrlOff,
-            if (touchOn) "#0284C7" else "#334155"
-        ) {
-            val next = !touchOn
-            MonitorControlPrefs.setTouchEnabled(this, "monitor", monitor.id, next)
-            liveAct?.setTouchEnabledFromControl(next) ?: rebuildGearMenuRows(monitor)
-        }
-
-        addGearMultiRow(
-            listOf(
-                Triple(
-                    if (rightArmed) s.rightClickArmed else s.rightClickArm,
-                    if (rightArmed) "#D97706" else "#334155"
-                ) {
-                    if (liveAct == null) {
-                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
-                    } else {
-                        liveAct.setRightClickArmedFromControl(!rightArmed)
-                    }
-                },
-                Triple(s.native1To1Size, "#334155") {
-                    if (liveAct == null) {
-                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
-                    } else {
-                        liveAct.applyNative1To1FromControl()
-                    }
-                }
-            )
-        )
-
-        addGearMultiRow(
-            listOf(
-                Triple(s.softKbBtn, "#334155") {
-                    if (liveAct == null) {
-                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
-                    } else {
-                        liveAct.openSoftKeyboardFromControl()
-                    }
-                },
-                Triple(s.clipboardBtn, "#334155") {
-                    showClipboardDialog()
-                },
-                Triple(s.resyncBtn, "#334155") {
-                    if (liveAct == null) {
-                        Toast.makeText(this, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
-                    } else {
-                        liveAct.requestIdrFromControl()
-                    }
-                }
-            )
-        )
-    }
-
-    private fun showClipboardDialog() {
-        val s = AppI18n.s(this)
-        val ip = currentHost?.ip ?: lastConnectedIp
-        val token = currentToken()
-        if (ip.isEmpty() || token.isNullOrEmpty()) {
-            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+        if (liveAct != null) {
+            closeStageSettingsOverlay(clearCoordinator = false)
+            StreamWindowRegistry.closeAllSettingsOverlays()
+            liveAct.showSettingsOverlay(monitor)
+            MonitorSettingsCoordinator.setActiveMonitor(monitor.id)
             return
         }
-        val options = arrayOf(s.clipAuraToPc, s.clipPcToAura)
-        AlertDialog.Builder(this)
-            .setTitle(s.clipboardTitle)
-            .setItems(options) { _, which ->
-                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                if (which == 0) {
-                    val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
-                    if (clipText.isNullOrEmpty()) {
-                        Toast.makeText(this, s.auraClipEmptyToast, Toast.LENGTH_SHORT).show()
-                    } else {
-                        scope.launch(Dispatchers.IO) {
-                            val ok = try {
-                                Desk2XRProtocol.pushHostClipboard(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, clipText, paste = true)
-                            } catch (_: Exception) { false }
-                            withContext(Dispatchers.Main) {
-                                val uiS = AppI18n.s(this@LauncherActivity)
-                                Toast.makeText(this@LauncherActivity, if (ok) uiS.pastedToPcToast else uiS.sendToPcFailedToast, Toast.LENGTH_SHORT).show()
-                            }
-                        }
+
+        StreamWindowRegistry.closeAllSettingsOverlays()
+        openStageMonitorId = monitor.id
+        val cachedBmp = displayCanvas.getThumbnail(monitor.id)
+        monitorPreviewImage.setImageBitmap(cachedBmp)
+        if (cachedBmp == null) {
+            val ip = currentHost?.ip ?: lastConnectedIp
+            val token = currentToken()
+            if (ip.isNotEmpty() && !token.isNullOrEmpty()) {
+                scope.launch {
+                    val bmp = withContext(Dispatchers.IO) {
+                        val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
+                            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitor.id, 512
+                        ) ?: return@withContext null
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     }
-                } else {
-                    scope.launch(Dispatchers.IO) {
-                        val txt = try {
-                            Desk2XRProtocol.fetchHostClipboard(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
-                        } catch (_: Exception) { null }
-                        withContext(Dispatchers.Main) {
-                            val uiS = AppI18n.s(this@LauncherActivity)
-                            if (txt == null) {
-                                Toast.makeText(this@LauncherActivity, uiS.fetchFromPcFailedToast, Toast.LENGTH_SHORT).show()
-                            } else {
-                                cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR", txt))
-                                Toast.makeText(this@LauncherActivity, AppI18n.fmt(uiS.copiedToAuraFmt, txt.length), Toast.LENGTH_SHORT).show()
-                            }
-                        }
+                    if (bmp != null && openStageMonitorId == monitor.id) {
+                        displayCanvas.updateThumbnails(mapOf(monitor.id to bmp))
+                        monitorPreviewImage.setImageBitmap(bmp)
                     }
                 }
             }
-            .show()
+        }
+        monitorSettingsCtrl.bind(monitor, null, resetScroll = true)
+        monitorSettingsOverlay.visibility = View.VISIBLE
+        monitorSettingsOverlay.bringToFront()
+        MonitorSettingsCoordinator.setActiveMonitor(monitor.id)
+    }
+
+    private fun closeStageSettingsOverlay(clearCoordinator: Boolean = true) {
+        val prevId = openStageMonitorId
+        openStageMonitorId = null
+        if (::monitorSettingsOverlay.isInitialized) {
+            monitorSettingsOverlay.visibility = View.GONE
+            monitorPreviewImage.setImageDrawable(null)
+        }
+        if (prevId == MonitorSettingsPageController.PRESET_STAGE_ID) {
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
+            return
+        }
+        if (clearCoordinator && prevId != null) {
+            MonitorSettingsCoordinator.clearIfMatches(prevId)
+        }
+    }
+
+    private fun closeAllMonitorSettings() {
+        closeStageSettingsOverlay(clearCoordinator = false)
+        MonitorSettingsCoordinator.closeEverywhere()
     }
 
     private fun showAppWindowSettingsDialog(w: WindowItem) {
@@ -2058,7 +2247,7 @@ class LauncherActivity : AppCompatActivity() {
             s.native1To1Size,
             s.videoResyncItem
         )
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle(AppI18n.fmt(s.winSettingsTitleFmt, w.title))
             .setItems(items) { _, idx ->
                 when (idx) {
@@ -2084,16 +2273,27 @@ class LauncherActivity : AppCompatActivity() {
     private fun refreshToggleStates() {
         val src = lastSources ?: return
         if (lastConnectedIp.isEmpty()) return
+        syncSettingsCoordinatorSnapshot()
         renderSources(lastConnectedIp, src)
         updateBulkMonitorButton()
-        val gid = openGearMonitorId
-        if (gid != null) {
-            val mon = src.monitors.firstOrNull { it.id == gid }
-            if (mon != null) {
-                rebuildGearMenuRows(mon)
-                positionGearOverlayCard(mon.id)
+        val stageId = openStageMonitorId
+        if (stageId != null && stageId != MonitorSettingsPageController.PRESET_STAGE_ID) {
+            val mon = src.monitors.firstOrNull { it.id == stageId }
+            val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", stageId)
+            if (mon == null || StreamWindowRegistry.getActivity(uri) != null) {
+                closeStageSettingsOverlay()
             } else {
-                closeGearMenu()
+                monitorSettingsCtrl.bind(mon, null, resetScroll = false)
+            }
+        }
+        val activeId = MonitorSettingsCoordinator.activeMonitorId
+        if (activeId != null) {
+            val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", activeId)
+            val liveAct = StreamWindowRegistry.getActivity(uri)
+            if (liveAct != null) {
+                liveAct.refreshSettingsOverlayIfOpen(src.monitors)
+            } else if (stageId != activeId) {
+                MonitorSettingsCoordinator.clearIfMatches(activeId)
             }
         }
     }
@@ -2147,7 +2347,11 @@ class LauncherActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor(if (isOpen) "#162B4D" else "#1E293B"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isOpen) MonochromeTokens.SURFACE_CONTAINER_HIGH else MonochromeTokens.SURFACE_CARD_OPAQUE))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor(if (isOpen) "#4A4E58" else MonochromeTokens.BORDER_SUBTLE))
+            }
             setPadding(dp(14), dp(10), dp(14), dp(10))
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2163,27 +2367,27 @@ class LauncherActivity : AppCompatActivity() {
         val tvTitle = TextView(this).apply {
             text = title
             textSize = 15f
-            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
             maxLines = 1
         }
         val tvSub = TextView(this).apply {
             text = sub
             textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
         }
         textCol.addView(tvTitle)
         textCol.addView(tvSub)
 
         val s = AppI18n.s(this)
         val btnToggle = if (isOpen) {
-            makeButton(s.showingOnBtn, "#0EA5E9", Color.parseColor("#0B1120")) { onClick() }
+            makeButton(s.showingOnBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10) { onClick() }
         } else {
-            makeButton(s.showingOffBtn, "#334155", Color.parseColor("#E2E8F0")) { onClick() }
+            makeButton(s.showingOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) { onClick() }
         }
         card.addView(textCol)
         if (extraBtnLabel != null && onExtraClick != null) {
             card.addView(spacer(8))
-            card.addView(makeButton(extraBtnLabel, "#475569") { onExtraClick() })
+            card.addView(makeButton(extraBtnLabel, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) { onExtraClick() })
         }
         card.addView(spacer(8))
         card.addView(btnToggle)
@@ -2203,12 +2407,10 @@ class LauncherActivity : AppCompatActivity() {
         val ip = currentHost?.ip ?: lastConnectedIp
         if (areAllMonitorsOpen(ip)) {
             btnAllMons.text = s.closeAllMonitorsBtn
-            btnAllMons.setBackgroundColor(Color.parseColor("#0284C7"))
-            btnAllMons.setTextColor(Color.WHITE)
+            stylePillButton(btnAllMons, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
             btnAllMons.text = s.expandAllMonitorsBtn
-            btnAllMons.setBackgroundColor(Color.parseColor("#0EA5E9"))
-            btnAllMons.setTextColor(Color.parseColor("#0B1120"))
+            stylePillButton(btnAllMons, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
     }
 

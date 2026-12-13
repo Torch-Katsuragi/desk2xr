@@ -371,6 +371,24 @@ private:
         closesocket(s);
     }
 
+    static void adb_grant_write_secure_settings(const std::string& serial) {
+        if (serial.empty()) return;
+        bool timedOut = false;
+        bool connRefused = false;
+        SOCKET s = adb_connect_5037(2000, timedOut, connRefused);
+        if (s == INVALID_SOCKET) return;
+        std::string dummy, err;
+        bool ok = adb_send_cmd(s, "host:transport:" + serial, timedOut) &&
+                  adb_read_reply(s, dummy, err, false, timedOut) &&
+                  adb_send_cmd(s, "shell:pm grant com.k_root.desk2xr android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1", timedOut) &&
+                  adb_read_reply(s, dummy, err, false, timedOut);
+        if (ok) {
+            char sink[256];
+            while (recv(s, sink, sizeof(sink), 0) > 0) {}
+        }
+        closesocket(s);
+    }
+
     void restart_adb_server(const std::string& adbPath) {
         if (adbPath.empty()) return;
         std::string cmdLine = "\"" + adbPath + "\" start-server";
@@ -518,6 +536,7 @@ private:
             if (!foundSerial.empty() && reverseActive) {
                 std::printf("[usb] Wired USB device connected (%s) -> adb reverse tcp:%d active\n",
                     foundSerial.c_str(), port_);
+                adb_grant_write_secure_settings(foundSerial);
             } else if (!foundSerial.empty()) {
                 std::printf("[usb] Wired USB device (%s) reverse failed: %s\n",
                     foundSerial.c_str(), lastErr.c_str());

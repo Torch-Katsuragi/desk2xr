@@ -25,7 +25,7 @@ if ($UnregisterAutoStart) {
 }
 
 if ($Stop) {
-    Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Where-Object { $_.Path -ne $null } | Stop-Process -Force -ErrorAction SilentlyContinue
     Write-Host "Stopped desk2xr-host.exe"
     exit 0
 }
@@ -62,7 +62,7 @@ if ($SelfTest) {
     exit 0
 }
 
-Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Where-Object { $_.Path -ne $null } | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 try {
     $fs = [IO.File]::Open($LogPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
@@ -99,7 +99,7 @@ Start-ScheduledTask -TaskName $taskName
 $proc = $null
 for ($i = 0; $i -lt 10; $i++) {
     Start-Sleep -Milliseconds 500
-    $proc = Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue
+    $proc = Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue | Where-Object { $_.Path -ne $null }
     if ($proc) { break }
 }
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue

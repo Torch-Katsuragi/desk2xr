@@ -69,6 +69,92 @@ if ($hadSettings) {
 $logPath = Join-Path $extractDir "install.log"
 $pnpOut = & pnputil.exe /add-driver "$($inf.FullName)" /install 2>&1
 $pnpExit = $LASTEXITCODE
+$nodeCreateOut = ""
+
+$hasNode = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains "Root\MttVDD" }).Count -gt 0
+if (-not $hasNode) {
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class Desk2XRVddDevNode {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SP_DEVINFO_DATA {
+        public uint cbSize;
+        public Guid ClassGuid;
+        public uint DevInst;
+        public IntPtr Reserved;
+    }
+
+    const uint DICD_GENERATE_ID = 0x00000001;
+    const uint SPDRP_HARDWAREID = 0x00000001;
+    const uint DIF_REGISTERDEVICE = 0x00000019;
+    const uint INSTALLFLAG_FORCE = 0x00000001;
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetupDiGetINFClassW(string InfName, out Guid ClassGuid, System.Text.StringBuilder ClassName, uint ClassNameSize, out uint RequiredSize);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid ClassGuid, IntPtr hwndParent);
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetupDiCreateDeviceInfoW(IntPtr DeviceInfoSet, string DeviceName, ref Guid ClassGuid, string DeviceDescription, IntPtr hwndParent, uint CreationFlags, ref SP_DEVINFO_DATA DeviceInfoData);
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData, uint Property, byte[] PropertyBuffer, uint PropertyBufferSize);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern bool SetupDiCallClassInstaller(uint InstallFunction, IntPtr DeviceInfoSet, ref SP_DEVINFO_DATA DeviceInfoData);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+
+    [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr hwndParent, string HardwareId, string FullInfPath, uint InstallFlags, out bool bRebootRequired);
+
+    public static string EnsureDeviceNode(string infPath, string hardwareId) {
+        Guid classGuid;
+        var className = new System.Text.StringBuilder(64);
+        uint req;
+        if (!SetupDiGetINFClassW(infPath, out classGuid, className, (uint)className.Capacity, out req)) {
+            return "SetupDiGetINFClassW failed: " + Marshal.GetLastWin32Error();
+        }
+        IntPtr devInfoSet = SetupDiCreateDeviceInfoList(ref classGuid, IntPtr.Zero);
+        if (devInfoSet == IntPtr.Zero || devInfoSet.ToInt64() == -1) {
+            return "SetupDiCreateDeviceInfoList failed: " + Marshal.GetLastWin32Error();
+        }
+        try {
+            var devData = new SP_DEVINFO_DATA();
+            devData.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+            if (!SetupDiCreateDeviceInfoW(devInfoSet, className.ToString(), ref classGuid, null, IntPtr.Zero, DICD_GENERATE_ID, ref devData)) {
+                return "SetupDiCreateDeviceInfoW failed: " + Marshal.GetLastWin32Error();
+            }
+            byte[] hwBytes = System.Text.Encoding.Unicode.GetBytes(hardwareId + "\0\0");
+            if (!SetupDiSetDeviceRegistryPropertyW(devInfoSet, ref devData, SPDRP_HARDWAREID, hwBytes, (uint)hwBytes.Length)) {
+                return "SetupDiSetDeviceRegistryPropertyW failed: " + Marshal.GetLastWin32Error();
+            }
+            if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, devInfoSet, ref devData)) {
+                return "SetupDiCallClassInstaller failed: " + Marshal.GetLastWin32Error();
+            }
+        } finally {
+            SetupDiDestroyDeviceInfoList(devInfoSet);
+        }
+        bool reboot;
+        if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hardwareId, infPath, INSTALLFLAG_FORCE, out reboot)) {
+            return "UpdateDriverForPlugAndPlayDevicesW failed: " + Marshal.GetLastWin32Error();
+        }
+        return "Created Root\\MttVDD node cleanly (reboot=" + reboot + ")";
+    }
+}
+"@ -ErrorAction SilentlyContinue
+        $nodeCreateOut = [Desk2XRVddDevNode]::EnsureDeviceNode($inf.FullName, "Root\MttVDD")
+    } catch {
+        $nodeCreateOut = "EnsureDeviceNode exception: $_"
+    }
+} else {
+    $nodeCreateOut = "Root\MttVDD node already present"
+}
 
 if ($hadSettings -and (Test-Path $backupPath)) {
     $needRestore = -not (Test-Path $settingsPath)
@@ -90,6 +176,7 @@ $drv = Get-CimInstance Win32_PnPSignedDriver |
 
 @(
     "PNPUTIL_EXIT=$pnpExit"
+    "DEVNODE=$nodeCreateOut"
     $pnpOut
     "--- Installed Driver ---"
     ($drv | Format-List | Out-String)

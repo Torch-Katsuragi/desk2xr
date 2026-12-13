@@ -65,6 +65,11 @@ object AudioBridge {
         notifyListeners()
     }
 
+    fun setMutePcPref(mute: Boolean) {
+        mutePcOn = mute
+        notifyListeners()
+    }
+
     private fun notifyListeners() {
         mainHandler.post {
             for (l in listeners) l.invoke()

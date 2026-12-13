@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -61,10 +62,79 @@ struct MonitorSource {
     int height = 0;
     int refresh_hz = 60;
     int dpi_percent = 100;
+    LUID ccd_adapter_id{};
     uint32_t ccd_target_id = 0;
     bool is_primary = false;
     bool is_virtual = false;
 };
+
+struct VddTargetKey {
+    LONG adapter_high = 0;
+    DWORD adapter_low = 0;
+    uint32_t target_id = 0;
+
+    bool operator<(const VddTargetKey& o) const {
+        if (adapter_high != o.adapter_high) return adapter_high < o.adapter_high;
+        if (adapter_low != o.adapter_low) return adapter_low < o.adapter_low;
+        return target_id < o.target_id;
+    }
+    bool operator==(const VddTargetKey& o) const {
+        return adapter_high == o.adapter_high && adapter_low == o.adapter_low && target_id == o.target_id;
+    }
+};
+
+inline bool is_vdd_ccd_target(LUID adapterId, UINT32 targetId) {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+    tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    tname.header.size = sizeof(tname);
+    tname.header.adapterId = adapterId;
+    tname.header.id = targetId;
+    if (DisplayConfigGetDeviceInfo(&tname.header) == ERROR_SUCCESS) {
+        if (wcsstr(tname.monitorDevicePath, L"MTT1337") != nullptr ||
+            wcsstr(tname.monitorFriendlyDeviceName, L"VDD") != nullptr) {
+            return true;
+        }
+    }
+    DISPLAYCONFIG_ADAPTER_NAME aname{};
+    aname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+    aname.header.size = sizeof(aname);
+    aname.header.adapterId = adapterId;
+    if (DisplayConfigGetDeviceInfo(&aname.header) == ERROR_SUCCESS) {
+        if (wcsstr(aname.adapterDevicePath, L"MttVDD") != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::vector<VddTargetKey> collect_sorted_vdd_targets() {
+    std::vector<VddTargetKey> result;
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+        return result;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return result;
+    }
+    paths.resize(numPaths);
+
+    std::set<VddTargetKey> seen;
+    for (const auto& p : paths) {
+        if (!p.targetInfo.targetAvailable) continue;
+        if (!is_vdd_ccd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+        VddTargetKey key{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart, p.targetInfo.id };
+        if (seen.insert(key).second) {
+            result.push_back(key);
+        }
+    }
+    std::sort(result.begin(), result.end(), [](const VddTargetKey& a, const VddTargetKey& b) {
+        if (a.target_id != b.target_id) return a.target_id < b.target_id;
+        return a < b;
+    });
+    return result;
+}
 
 struct WindowSource {
     std::string id;
@@ -88,6 +158,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         std::wstring friendlyName;
         std::wstring monitorPath;
         int dpiPercent = 100;
+        LUID adapterId{};
         UINT32 targetId = 0;
     };
     struct DpiScaleGet {
@@ -134,7 +205,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                     }
                 }
 
-                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct, paths[i].targetInfo.id });
+                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct, paths[i].targetInfo.adapterId, paths[i].targetInfo.id });
             }
         }
     }
@@ -193,6 +264,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                 if (ccd.dpiPercent >= 100) {
                     m.dpi_percent = ccd.dpiPercent;
                 }
+                m.ccd_adapter_id = ccd.adapterId;
                 m.ccd_target_id = ccd.targetId;
                 break;
             }
@@ -240,8 +312,28 @@ inline std::vector<MonitorSource> enumerate_monitors() {
     for (size_t i = 0; i < physList.size(); ++i) {
         physList[i]->id = "PHYSICAL" + std::to_string(i + 1);
     }
-    for (size_t i = 0; i < virtList.size(); ++i) {
-        virtList[i]->id = "VIRTUAL" + std::to_string(i + 1);
+    auto availVddTargets = collect_sorted_vdd_targets();
+    std::set<int> usedVirtNums;
+    for (auto* vm : virtList) {
+        if (vm->ccd_target_id != 0) {
+            VddTargetKey key{ vm->ccd_adapter_id.HighPart, vm->ccd_adapter_id.LowPart, vm->ccd_target_id };
+            for (size_t ti = 0; ti < availVddTargets.size(); ++ti) {
+                if (availVddTargets[ti] == key) {
+                    int num = static_cast<int>(ti + 1);
+                    if (usedVirtNums.insert(num).second) {
+                        vm->id = "VIRTUAL" + std::to_string(num);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (auto* vm : virtList) {
+        if (!vm->id.empty()) continue;
+        int num = 1;
+        while (usedVirtNums.count(num)) num++;
+        usedVirtNums.insert(num);
+        vm->id = "VIRTUAL" + std::to_string(num);
     }
 
     return list;
