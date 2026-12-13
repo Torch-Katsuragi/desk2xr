@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.3.1"
+  #define MyAppVersion "0.3.2"
 #endif
 
 [Setup]
@@ -97,6 +97,7 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "Setting up Virtual Display Driver (MttVDD)..."
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; Description: "{cm:LaunchProgram,Desk2XR Host}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--minimized"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "UninstallSysService"

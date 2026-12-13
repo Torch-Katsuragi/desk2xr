@@ -51,8 +51,8 @@ Google Play 封閉測試（`Alpha`）現已開放！加入即可直接透過 Pla
 
 ## 快速開始（5 步驟）
 
-1. 從 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載 `Desk2XR-AndroidXR-v0.3.1.apk`（或加入 [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)），安裝至 XREAL AURA / Android XR 裝置並啟動。
-2. 於同一 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 頁面下載並執行 Windows 安裝程式 `Desk2XR-Host-Setup-v0.3.1.exe`（精靈會設定開機啟動、防火牆、UAC 服務與選用 MttVDD 虛擬螢幕；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
+1. 從 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載 `Desk2XR-AndroidXR-v0.3.2.apk`（或加入 [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)），安裝至 XREAL AURA / Android XR 裝置並啟動。
+2. 於同一 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 頁面下載並執行 Windows 安裝程式 `Desk2XR-Host-Setup-v0.3.2.exe`（精靈會設定開機啟動、防火牆、UAC 服務與選用 MttVDD 虛擬螢幕；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
 3. 啟動 Desk2XR Host 後，電腦螢幕上會顯示配對用 QR Code。
 4. 在 XR App 中點擊 **QR 配對**，將相機對準電腦上的 QR Code。
 5. 連線自動設定完成後，點擊任一螢幕縮圖（或 **開啟全部顯示器**）即可在 Home Space 展開桌面。

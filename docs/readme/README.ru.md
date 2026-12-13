@@ -51,8 +51,8 @@
 
 ## Быстрый старт (5 шагов)
 
-1. Скачайте `Desk2XR-AndroidXR-v0.3.1.apk` со страницы [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (или присоединитесь через [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)), установите на XREAL AURA и запустите.
-2. На ПК Windows скачайте и запустите установщик `Desk2XR-Host-Setup-v0.3.1.exe` (мастер настроит автозапуск, брандмауэр, службу UAC и при необходимости MttVDD; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
+1. Скачайте `Desk2XR-AndroidXR-v0.3.2.apk` со страницы [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (или присоединитесь через [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)), установите на XREAL AURA и запустите.
+2. На ПК Windows скачайте и запустите установщик `Desk2XR-Host-Setup-v0.3.2.exe` (мастер настроит автозапуск, брандмауэр, службу UAC и при необходимости MttVDD; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
 3. После запуска Desk2XR Host на экране ПК появится QR-код.
 4. Нажмите **QR Pair** в XR-приложении и наведите камеру на QR-код.
 5. Подключение настроится автоматически; нажмите на миниатюру любого монитора, чтобы открыть его в Home Space.

@@ -51,8 +51,8 @@ Google Play のクローズドテスト（`Alpha`）を公開しました。Play
 
 ## かんたんセットアップ（5ステップ）
 
-1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.1.apk`（または [Google Play ベータ](https://torch-katsuragi.github.io/desk2xr/beta/)）を XREAL AURA / Android XR 端末にインストールして起動します。
-2. 同じ [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) ページから Windows PC 向けインストーラー `Desk2XR-Host-Setup-v0.3.1.exe` をダウンロードして実行します（ウィザードで自動起動・ファイアウォール・UAC サービス・任意の仮想画面 MttVDD をまとめて設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
+1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.2.apk`（または [Google Play ベータ](https://torch-katsuragi.github.io/desk2xr/beta/)）を XREAL AURA / Android XR 端末にインストールして起動します。
+2. 同じ [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) ページから Windows PC 向けインストーラー `Desk2XR-Host-Setup-v0.3.2.exe` をダウンロードして実行します（ウィザードで自動起動・ファイアウォール・UAC サービス・任意の仮想画面 MttVDD をまとめて設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
 3. 起動すると、PC 画面にペアリング用の QR コードが表示されます。
 4. XR アプリ側で「QRペアリング」を押し、PC 画面の QR コードをカメラで読み取ります。
 5. 接続設定が自動登録され、モニターのサムネイル（または「全モニターを展開」）をタップすると Home Space に PC 画面が開きます。

@@ -51,8 +51,8 @@ Google Play 封闭测试（`Alpha`）现已上线！加入测试即可直接通�
 
 ## 快速上手（5 步）
 
-1. 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v0.3.1.apk`（或加入 [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)），安装到 XREAL AURA / Android XR 设备并打开。
-2. 在同一 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 页面下载并运行 Windows 安装包 `Desk2XR-Host-Setup-v0.3.1.exe`（向导会自动配置启动项、防火墙、UAC 服务和可选 MttVDD 虚拟屏；也提供绿色版 `Desk2XRHost-Windows-x64.zip`）。
+1. 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v0.3.2.apk`（或加入 [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)），安装到 XREAL AURA / Android XR 设备并打开。
+2. 在同一 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 页面下载并运行 Windows 安装包 `Desk2XR-Host-Setup-v0.3.2.exe`（向导会自动配置启动项、防火墙、UAC 服务和可选 MttVDD 虚拟屏；也提供绿色版 `Desk2XRHost-Windows-x64.zip`）。
 3. 启动 Desk2XR Host 后，电脑屏幕会显示配对二维码。
 4. 在 XR 应用中点击 **QR 配对** 并对准电脑上的二维码扫描。
 5. 连接配置自动完成后，点击任意屏幕缩略图（或 **打开全部显示器**）即可在 Home Space 中打开电脑桌面。

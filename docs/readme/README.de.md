@@ -51,8 +51,8 @@ Der Google Play Closed Test (`Alpha`) ist jetzt aktiv! Folgen Sie unserer mehrsp
 
 ## Schnellstart (5 Schritte)
 
-1. Laden Sie `Desk2XR-AndroidXR-v0.3.1.apk` aus den [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) herunter (oder treten Sie über [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/) bei) und installieren Sie die App auf Ihrer XREAL AURA.
-2. Laden Sie auf Ihrem Windows-PC `Desk2XR-Host-Setup-v0.3.1.exe` herunter und führen Sie den Assistenten aus (richtet Autostart, Firewall, UAC-Dienst und optional MttVDD ein; alternativ als portables `Desk2XRHost-Windows-x64.zip`).
+1. Laden Sie `Desk2XR-AndroidXR-v0.3.2.apk` aus den [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) herunter (oder treten Sie über [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/) bei) und installieren Sie die App auf Ihrer XREAL AURA.
+2. Laden Sie auf Ihrem Windows-PC `Desk2XR-Host-Setup-v0.3.2.exe` herunter und führen Sie den Assistenten aus (richtet Autostart, Firewall, UAC-Dienst und optional MttVDD ein; alternativ als portables `Desk2XRHost-Windows-x64.zip`).
 3. Nach dem Start zeigt der Desk2XR Host einen QR-Code auf Ihrem PC-Bildschirm an.
 4. Tippen Sie in der XR-App auf **QR Pair** und richten Sie die Kamera auf den QR-Code.
 5. Alle Verbindungsparameter werden automatisch übernommen; tippen Sie auf ein Monitor-Vorschaubild, um den Bildschirm im Home Space zu öffnen.

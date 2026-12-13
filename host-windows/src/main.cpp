@@ -309,6 +309,12 @@ int run_self_test() {
     }
     std::printf("PASS [audio]: process loopback 48kHz stereo capture verified\n");
 
+    if (!desk2xr::test_updater_self_tests()) {
+        std::fprintf(stderr, "FAIL [updater]: semver/SHA-256/JSON parser self-test failed\n");
+        return 14;
+    }
+    std::printf("PASS [updater]: semver, SHA-256, and GitHub release JSON parser verified\n");
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

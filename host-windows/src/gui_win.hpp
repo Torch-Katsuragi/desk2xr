@@ -23,27 +23,31 @@
 namespace desk2xr {
 
 constexpr wchar_t DESK2XR_GUI_WND_CLASS[] = L"Desk2XRHostWindowClass";
-constexpr UINT WM_DESK2XR_PAIRED     = WM_APP + 1;
-constexpr UINT WM_DESK2XR_SHOW_EXIST = WM_APP + 2;
-constexpr UINT WM_DESK2XR_TRAY       = WM_APP + 3;
-constexpr UINT WM_DESK2XR_KB_STATE   = WM_APP + 4;
+constexpr UINT WM_DESK2XR_PAIRED       = WM_APP + 1;
+constexpr UINT WM_DESK2XR_SHOW_EXIST   = WM_APP + 2;
+constexpr UINT WM_DESK2XR_TRAY         = WM_APP + 3;
+constexpr UINT WM_DESK2XR_KB_STATE     = WM_APP + 4;
+constexpr UINT WM_DESK2XR_UPDATE_STATE = WM_APP + 5;
 
-constexpr UINT ID_TRAY_OPEN        = 1001;
-constexpr UINT ID_TRAY_REGEN_QR    = 1002;
-constexpr UINT ID_TRAY_AUTOSTART   = 1003;
-constexpr UINT ID_TRAY_RESTORE_MON = 1004;
-constexpr UINT ID_TRAY_EXIT        = 1005;
-constexpr UINT ID_TRAY_STOP_KB     = 1006;
+constexpr UINT ID_TRAY_OPEN         = 1001;
+constexpr UINT ID_TRAY_REGEN_QR     = 1002;
+constexpr UINT ID_TRAY_AUTOSTART    = 1003;
+constexpr UINT ID_TRAY_RESTORE_MON  = 1004;
+constexpr UINT ID_TRAY_EXIT         = 1005;
+constexpr UINT ID_TRAY_STOP_KB      = 1006;
+constexpr UINT ID_TRAY_UPDATE_HOST  = 1007;
+constexpr UINT ID_TRAY_CHECK_UPDATE = 1008;
 
-constexpr UINT ID_BTN_REGEN_QR     = 2001;
-constexpr UINT ID_BTN_QR_BRIGHT    = 2006;
-constexpr UINT ID_BTN_INSTALL      = 2002;
-constexpr UINT ID_BTN_VDD          = 2003;
-constexpr UINT ID_BTN_HIDE         = 2004;
-constexpr UINT ID_BTN_EXIT         = 2005;
-constexpr UINT ID_BTN_LANG         = 2007;
-constexpr UINT ID_BTN_CARD_NEW_QR  = 2008;
-constexpr UINT ID_BTN_STOP_KB      = 2009;
+constexpr UINT ID_BTN_REGEN_QR      = 2001;
+constexpr UINT ID_BTN_QR_BRIGHT     = 2006;
+constexpr UINT ID_BTN_INSTALL       = 2002;
+constexpr UINT ID_BTN_VDD           = 2003;
+constexpr UINT ID_BTN_HIDE          = 2004;
+constexpr UINT ID_BTN_EXIT          = 2005;
+constexpr UINT ID_BTN_LANG          = 2007;
+constexpr UINT ID_BTN_CARD_NEW_QR   = 2008;
+constexpr UINT ID_BTN_STOP_KB       = 2009;
+constexpr UINT ID_BTN_UPDATE_HOST   = 2010;
 
 constexpr UINT ID_LANG_AUTO        = 3000;
 constexpr UINT ID_LANG_FIRST       = 3001;
@@ -199,7 +203,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
                 RegSetValueExW(hUninst, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
             };
             setStr(L"DisplayName", L"Desk2XR Host");
-            setStr(L"DisplayVersion", L"0.3.1");
+            setStr(L"DisplayVersion", DESK2XR_HOST_VERSION_W);
             setStr(L"Publisher", L"Torch-Katsuragi");
             setStr(L"DisplayIcon", dstExe);
             setStr(L"InstallLocation", instDir);
@@ -416,6 +420,23 @@ private:
             std::wstring stopItem = std::wstring(kbLbl) + L" - " + stopLbl;
             AppendMenuW(menu, MF_STRING, ID_TRAY_STOP_KB, stopItem.c_str());
         }
+        auto upd = HostUpdater::instance().snapshot();
+        bool isJa = (active_lang() == "ja");
+        if (upd.update_available &&
+            upd.phase != HostUpdatePhase::Downloading &&
+            upd.phase != HostUpdatePhase::Verifying &&
+            upd.phase != HostUpdatePhase::Installing) {
+            std::wstring verW = utf8_to_wide_upd(upd.latest_version);
+            std::wstring lbl = isJa
+                ? (L"\u30A2\u30C3\u30D7\u30C7\u30FC\u30C8 v" + verW + L" \u3092\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB")
+                : (L"Install Update v" + verW);
+            AppendMenuW(menu, MF_STRING, ID_TRAY_UPDATE_HOST, lbl.c_str());
+        } else {
+            std::wstring lbl = isJa
+                ? (std::wstring(L"\u30A2\u30C3\u30D7\u30C7\u30FC\u30C8\u3092\u78BA\u8A8D (v") + DESK2XR_HOST_VERSION_W + L")")
+                : (std::wstring(L"Check for Updates (v") + DESK2XR_HOST_VERSION_W + L")");
+            AppendMenuW(menu, MF_STRING, ID_TRAY_CHECK_UPDATE, lbl.c_str());
+        }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
@@ -454,9 +475,57 @@ private:
             WS_CHILD | BS_PUSHBUTTON,
             0, 0, 68, 26, m_hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_BTN_STOP_KB)), hInst, nullptr
         );
+        m_btnUpdateHost = CreateWindowExW(
+            0, L"BUTTON", L"",
+            WS_CHILD | BS_PUSHBUTTON,
+            0, 0, 108, 26, m_hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_BTN_UPDATE_HOST)), hInst, nullptr
+        );
         PcKeyboardBridgeSession::set_host_gui_window(m_hwnd, m_btnStopKb, WM_DESK2XR_KB_STATE);
+        HostUpdater::instance().set_gui_notify_window(m_hwnd, WM_DESK2XR_UPDATE_STATE);
         refresh_fonts_and_labels();
         layout_controls();
+    }
+
+    bool should_show_update_banner(const HostUpdateSnapshot& upd) const {
+        return upd.update_available ||
+               upd.phase == HostUpdatePhase::Downloading ||
+               upd.phase == HostUpdatePhase::Verifying ||
+               upd.phase == HostUpdatePhase::Installing ||
+               (upd.phase == HostUpdatePhase::Error && (m_manualUpdateFeedback || !upd.latest_version.empty()));
+    }
+
+    void update_host_updater_controls() {
+        auto upd = HostUpdater::instance().snapshot();
+        bool showBtn = upd.update_available &&
+            upd.phase != HostUpdatePhase::Downloading &&
+            upd.phase != HostUpdatePhase::Verifying &&
+            upd.phase != HostUpdatePhase::Installing;
+        if (m_btnUpdateHost) {
+            bool isJa = (active_lang() == "ja");
+            SetWindowTextW(m_btnUpdateHost, isJa ? L"\u4ECA\u3059\u3050\u66F4\u65B0" : L"Update Now");
+            ShowWindow(m_btnUpdateHost, showBtn ? SW_SHOW : SW_HIDE);
+        }
+        if (m_hwnd) {
+            RECT rc{};
+            GetClientRect(m_hwnd, &rc);
+            int cw = rc.right - rc.left;
+            int ch = rc.bottom - rc.top;
+            int pad = scale_px(16);
+            int btnH = scale_px(32);
+            int gap = scale_px(8);
+            int row2Y = ch - pad - btnH;
+            int row1Y = row2Y - gap - btnH;
+            bool kbActive = PcKeyboardBridgeSession::is_session_active();
+            int kbBarH = scale_px(38);
+            int barTop = kbActive ? (row1Y - gap - kbBarH) : row1Y;
+            int updBarH = scale_px(38);
+            int updBarY = barTop - gap - updBarH;
+            if (m_btnUpdateHost) {
+                int uBtnW = scale_px(98);
+                int uBtnH = scale_px(26);
+                MoveWindow(m_btnUpdateHost, cw - pad - scale_px(8) - uBtnW, updBarY + (updBarH - uBtnH) / 2, uBtnW, uBtnH, TRUE);
+            }
+        }
     }
 
     void update_kb_relay_controls() {
@@ -505,7 +574,7 @@ private:
         m_hFontBody = CreateFontW(-scale_px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName);
 
-        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit, m_btnCardNewQr, m_btnStopKb };
+        HWND btns[] = { m_btnLang, m_btnRegen, m_btnQrBright, m_btnInstall, m_btnVdd, m_btnHide, m_btnExit, m_btnCardNewQr, m_btnStopKb, m_btnUpdateHost };
         for (HWND b : btns) {
             if (b) SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFontBody), TRUE);
         }
@@ -537,6 +606,7 @@ private:
         if (m_btnCardNewQr) SetWindowTextW(m_btnCardNewQr, s.trayRegenQr);
         update_qr_card_controls();
         update_kb_relay_controls();
+        update_host_updater_controls();
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
@@ -585,6 +655,7 @@ private:
         }
         update_qr_card_controls();
         update_kb_relay_controls();
+        update_host_updater_controls();
     }
 
     void on_paint() {
@@ -614,7 +685,8 @@ private:
         Gdiplus::SolidBrush cyanBrush(Gdiplus::Color(255, 56, 189, 248));
 
         int pad = scale_px(18);
-        g.DrawString(L"Desk2XR Host", -1, &titleFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(scale_px(12))), &whiteBrush);
+        std::wstring headerTitle = std::wstring(L"Desk2XR Host v") + DESK2XR_HOST_VERSION_W;
+        g.DrawString(headerTitle.c_str(), -1, &titleFont, Gdiplus::PointF(static_cast<float>(pad), static_cast<float>(scale_px(12))), &whiteBrush);
 
         bool paired = m_srv.has_paired_clients();
         size_t streams = m_srv.active_stream_count();
@@ -723,14 +795,16 @@ private:
         }
 
         bool kbUhid = false;
-        if (PcKeyboardBridgeSession::is_session_active(&kbUhid)) {
-            int ctrlPad = scale_px(16);
-            int btnH = scale_px(32);
-            int gap = scale_px(8);
-            int row2Y = ch - ctrlPad - btnH;
-            int row1Y = row2Y - gap - btnH;
-            int kbBarH = scale_px(38);
-            int kbBarY = row1Y - gap - kbBarH;
+        bool kbActive = PcKeyboardBridgeSession::is_session_active(&kbUhid);
+        int ctrlPad = scale_px(16);
+        int btnH = scale_px(32);
+        int gap = scale_px(8);
+        int row2Y = ch - ctrlPad - btnH;
+        int row1Y = row2Y - gap - btnH;
+        int kbBarH = scale_px(38);
+        int kbBarY = row1Y - gap - kbBarH;
+
+        if (kbActive) {
             int kbBarW = cw - ctrlPad * 2;
 
             Gdiplus::SolidBrush kbBg(Gdiplus::Color(255, 17, 24, 39));
@@ -758,6 +832,60 @@ private:
             Gdiplus::RectF kbTxtRc(txtX, static_cast<float>(kbBarY),
                                   std::max(10.0f, txtMaxX - txtX), static_cast<float>(kbBarH));
             g.DrawString(kbLbl, -1, &badgeFont, kbTxtRc, &sfKb, &whiteBrush);
+        }
+
+        auto upd = HostUpdater::instance().snapshot();
+        if (should_show_update_banner(upd)) {
+            int updBarH = scale_px(38);
+            int updBarY = (kbActive ? kbBarY : row1Y) - gap - updBarH;
+            int updBarW = cw - ctrlPad * 2;
+            Gdiplus::Color updBorderCol = (upd.phase == HostUpdatePhase::Error)
+                ? Gdiplus::Color(255, 239, 68, 68)
+                : Gdiplus::Color(255, 56, 189, 248);
+            Gdiplus::SolidBrush updBg(Gdiplus::Color(255, 17, 28, 45));
+            Gdiplus::Pen updBorder(updBorderCol, 1.5f);
+            g.FillRectangle(&updBg, ctrlPad, updBarY, updBarW, updBarH);
+            g.DrawRectangle(&updBorder, static_cast<float>(ctrlPad), static_cast<float>(updBarY),
+                            static_cast<float>(updBarW), static_cast<float>(updBarH));
+
+            bool isJa = (lang == "ja");
+            std::wstring verW = utf8_to_wide_upd(upd.latest_version);
+            std::wstring updText;
+            if (upd.phase == HostUpdatePhase::Downloading) {
+                updText = isJa
+                    ? (L"v" + verW + L" \u3092\u30C0\u30A6\u30F3\u30ED\u30FC\u30C9\u4E2D... (" + std::to_wstring(upd.progress_pct) + L"%)")
+                    : (L"Downloading update v" + verW + L"... (" + std::to_wstring(upd.progress_pct) + L"%)");
+            } else if (upd.phase == HostUpdatePhase::Verifying) {
+                updText = isJa ? L"\u30D5\u30A1\u30A4\u30EB\u7F72\u540D\u30FBSHA-256 \u3092\u691C\u8A3C\u4E2D..." : L"Verifying SHA-256 checksum...";
+            } else if (upd.phase == HostUpdatePhase::Installing) {
+                updText = isJa ? L"\u30A4\u30F3\u30B9\u30C8\u30FC\u30E9\u30FC\u3092\u8D77\u52D5\u4E2D\u3067\u3059 (UAC \u304C\u51FA\u305F\u3089\u300C\u306F\u3044\u300D\u3092\u62BC\u3057\u3066\u304F\u3060\u3055\u3044)..." : L"Launching installer (approve UAC if prompted)...";
+            } else if (upd.phase == HostUpdatePhase::Error) {
+                std::wstring errW = utf8_to_wide_upd(upd.last_error);
+                updText = isJa ? (L"\u66F4\u65B0\u30A8\u30E9\u30FC: " + errW) : (L"Update error: " + errW);
+            } else if (upd.last_error == "uac_cancelled") {
+                updText = isJa ? (L"UAC \u304C\u30AD\u30E3\u30F3\u30BB\u30EB\u3055\u308C\u307E\u3057\u305F (v" + verW + L")") : (L"UAC cancelled - v" + verW + L" ready");
+            } else {
+                updText = isJa
+                    ? (L"\u65B0\u3057\u3044\u30D0\u30FC\u30B8\u30E7\u30F3 v" + verW + L" \u304C\u3042\u308A\u307E\u3059")
+                    : (L"Update available: v" + verW);
+            }
+
+            bool showBtn = upd.update_available &&
+                upd.phase != HostUpdatePhase::Downloading &&
+                upd.phase != HostUpdatePhase::Verifying &&
+                upd.phase != HostUpdatePhase::Installing;
+            int rightReserve = showBtn ? (scale_px(98) + scale_px(14)) : scale_px(12);
+            Gdiplus::StringFormat sfUpd;
+            sfUpd.SetAlignment(Gdiplus::StringAlignmentNear);
+            sfUpd.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            sfUpd.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            Gdiplus::RectF updRc(
+                static_cast<float>(ctrlPad + scale_px(10)),
+                static_cast<float>(updBarY),
+                std::max(10.0f, static_cast<float>(cw - ctrlPad - rightReserve - (ctrlPad + scale_px(10)))),
+                static_cast<float>(updBarH)
+            );
+            g.DrawString(updText.c_str(), -1, &badgeFont, updRc, &sfUpd, &whiteBrush);
         }
 
         Gdiplus::Graphics screenG(hdc);
@@ -866,6 +994,35 @@ private:
                 update_kb_relay_controls();
                 InvalidateRect(m_hwnd, nullptr, FALSE);
                 break;
+            case ID_BTN_UPDATE_HOST:
+            case ID_TRAY_UPDATE_HOST:
+                m_manualUpdateFeedback = true;
+                HostUpdater::instance().start_apply_update_async();
+                update_host_updater_controls();
+                if (m_hwnd) {
+                    ShowWindow(m_hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(m_hwnd);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
+                break;
+            case ID_TRAY_CHECK_UPDATE: {
+                m_manualUpdateFeedback = true;
+                bool isJa = (active_lang() == "ja");
+                m_toastMsg = isJa ? L"\u30A2\u30C3\u30D7\u30C7\u30FC\u30C8\u3092\u78BA\u8A8D\u4E2D..." : L"Checking for updates...";
+                if (m_hwnd) {
+                    ShowWindow(m_hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(m_hwnd);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
+                HWND hw = m_hwnd;
+                std::thread([hw]() {
+                    HostUpdater::instance().check_now_blocking(8000);
+                    if (hw && IsWindow(hw)) {
+                        PostMessageW(hw, WM_DESK2XR_UPDATE_STATE, 1, 0);
+                    }
+                }).detach();
+                break;
+            }
             case ID_BTN_HIDE:
                 ShowWindow(m_hwnd, SW_HIDE);
                 break;
@@ -891,7 +1048,7 @@ private:
         switch (msg) {
             case WM_CREATE: {
                 int w = self->scale_px(500);
-                int h = self->scale_px(668);
+                int h = self->scale_px(684);
                 SetWindowPos(hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
                 self->create_controls();
                 return 0;
@@ -914,8 +1071,25 @@ private:
                 return 0;
             case WM_DESK2XR_KB_STATE:
                 self->update_kb_relay_controls();
+                self->update_host_updater_controls();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
+            case WM_DESK2XR_UPDATE_STATE: {
+                if (wParam == 1) {
+                    auto u = HostUpdater::instance().snapshot();
+                    bool isJa = (self->active_lang() == "ja");
+                    if (!u.update_available && u.phase == HostUpdatePhase::Idle) {
+                        self->m_toastMsg = isJa
+                            ? (std::wstring(L"\u6700\u65B0\u30D0\u30FC\u30B8\u30E7\u30F3 (v") + DESK2XR_HOST_VERSION_W + L") \u3067\u3059")
+                            : (std::wstring(L"Already up to date (v") + DESK2XR_HOST_VERSION_W + L")");
+                    } else if (u.update_available) {
+                        self->m_toastMsg.clear();
+                    }
+                }
+                self->update_host_updater_controls();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             case WM_COMMAND:
                 self->handle_command(LOWORD(wParam));
                 return 0;
@@ -949,6 +1123,7 @@ private:
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             case WM_DESTROY:
+                HostUpdater::instance().set_gui_notify_window(nullptr, 0);
                 PcKeyboardBridgeSession::set_host_gui_window(nullptr, nullptr, 0);
                 PostQuitMessage(0);
                 return 0;
@@ -968,6 +1143,7 @@ private:
     HWND m_btnExit = nullptr;
     HWND m_btnCardNewQr = nullptr;
     HWND m_btnStopKb = nullptr;
+    HWND m_btnUpdateHost = nullptr;
     HICON m_hIconSmall = nullptr;
     HICON m_hIconLarge = nullptr;
     HFONT m_hFontTitle = nullptr;
@@ -980,6 +1156,7 @@ private:
     int m_qrBrightness = 0; // 0: dimmed anti-bloom, 1: extra-dim, 2: bright
     bool m_justPairedNotice = false;
     bool m_forceShowQr = true;
+    bool m_manualUpdateFeedback = false;
     std::wstring m_toastMsg;
 };
 

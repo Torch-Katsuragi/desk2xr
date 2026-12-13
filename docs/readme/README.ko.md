@@ -51,8 +51,8 @@ Google Play 비공개 테스트(`Alpha`)가 정식 오픈되었습니다! Play �
 
 ## 빠른 시작 (5단계)
 
-1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.1.apk`를 받거나 [Google Play 베타](https://torch-katsuragi.github.io/desk2xr/beta/)로 XREAL AURA / Android XR 기기에 설치 후 실행합니다.
-2. 같은 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 페이지에서 Windows용 `Desk2XR-Host-Setup-v0.3.1.exe` 설치 마법사를 실행합니다(시작 메뉴, 자동 실행, 방화벽, UAC 서비스, MttVDD 가상 모니터 드라이버 일괄 설정 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
+1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.2.apk`를 받거나 [Google Play 베타](https://torch-katsuragi.github.io/desk2xr/beta/)로 XREAL AURA / Android XR 기기에 설치 후 실행합니다.
+2. 같은 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 페이지에서 Windows용 `Desk2XR-Host-Setup-v0.3.2.exe` 설치 마법사를 실행합니다(시작 메뉴, 자동 실행, 방화벽, UAC 서비스, MttVDD 가상 모니터 드라이버 일괄 설정 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
 3. Desk2XR Host가 실행되면 Windows 화면에 페어링 QR 코드가 표시됩니다.
 4. XR 앱에서 **QR 페어링**을 누르고 PC 화면의 QR 코드를 비춥니다.
 5. 연결 설정이 자동 완료되며, 모니터 썸네일(또는 **전체 모니터 열기**)을 탭하면 Home Space에 PC 화면이 열립니다.

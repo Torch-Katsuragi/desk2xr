@@ -18,6 +18,7 @@
 #include "discovery.hpp"
 #include "usb_bridge.hpp"
 #include "qos_win.hpp"
+#include "updater_win.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -337,6 +338,7 @@ public:
 
     void stop() {
         m_stop.store(true);
+        HostUpdater::instance().stop();
         m_usbBridge.stop();
         m_mdns.stop();
         m_thumbMgr.stop();
@@ -353,6 +355,7 @@ public:
     }
 
     bool run() {
+        HostUpdater::instance().start_background_checker();
         m_displayMgr.start();
         m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
         m_usbBridge.start(m_tcpPort);
@@ -454,7 +457,7 @@ private:
                 oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                     << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                     << "\"port\":" << m_tcpPort << ","
-                    << "\"version\":\"0.3.1\","
+                    << "\"version\":\"" << DESK2XR_HOST_VERSION << "\","
                     << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 std::string reply = oss.str();
                 sendto(m_udpSock, reply.data(), static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
@@ -563,10 +566,11 @@ private:
         if (method == "GET" && path == "/api/info") {
             auto addrs = get_local_ipv4_addresses();
             bool usbWired = is_wired_usb_client_ip(clientIp);
+            auto upd = HostUpdater::instance().snapshot();
             std::ostringstream oss;
             oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
-                << "\"version\":\"0.3.1\","
+                << upd.to_json_fields() << ","
                 << "\"port\":" << m_tcpPort << ","
                 << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
@@ -627,9 +631,29 @@ private:
         m_displayMgr.touch_activity();
 
         if (method == "GET" && path == "/api/ping") {
+            auto upd = HostUpdater::instance().snapshot();
             std::string json = std::string("{\"ok\":true,\"ar_only_mode\":") +
-                (m_displayMgr.is_ar_only_mode() ? "true}" : "false}");
+                (m_displayMgr.is_ar_only_mode() ? "true," : "false,") +
+                upd.to_json_fields() + "}";
             send_http_json(s, 200, "OK", json);
+            return;
+        }
+
+        if (method == "POST" && path == "/api/host/update/check") {
+            auto upd = HostUpdater::instance().check_now_blocking(4500);
+            send_http_json(s, 200, "OK", std::string("{\"ok\":true,") + upd.to_json_fields() + "}");
+            return;
+        }
+
+        if (method == "POST" && path == "/api/host/update/apply") {
+            bool started = HostUpdater::instance().start_apply_update_async();
+            auto upd = HostUpdater::instance().snapshot();
+            send_http_json(
+                s,
+                started ? 200 : 400,
+                started ? "OK" : "Bad Request",
+                std::string("{\"ok\":") + (started ? "true," : "false,") + upd.to_json_fields() + "}"
+            );
             return;
         }
 

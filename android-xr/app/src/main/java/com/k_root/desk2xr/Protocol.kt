@@ -13,6 +13,15 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+data class HostUpdateStatus(
+    val version: String = "",
+    val updateAvailable: Boolean = false,
+    val latestVersion: String = "",
+    val state: String = "idle",
+    val progress: Int = 0,
+    val error: String = "",
+)
+
 data class DiscoveredHost(
     val hostId: String,
     val ip: String,
@@ -21,6 +30,8 @@ data class DiscoveredHost(
     val addresses: List<String> = listOf(ip),
     val via: String = "LAN",
     val isUsbWired: Boolean = false,
+    val version: String = "",
+    val updateStatus: HostUpdateStatus = HostUpdateStatus(),
 )
 
 data class PairResult(
@@ -203,6 +214,8 @@ object Desk2XRProtocol {
                 addresses = addrs,
                 via = detectedVia,
                 isUsbWired = usbWired || ip == "127.0.0.1" || detectedVia.startsWith("USB"),
+                version = json.optString("version", ""),
+                updateStatus = parseHostUpdateStatus(json),
             )
         } catch (_: Exception) {
             null
@@ -368,7 +381,16 @@ object Desk2XRProtocol {
         )
     }
 
-    fun pingHost(ip: String, port: Int, token: String) {
+    fun parseHostUpdateStatus(json: JSONObject): HostUpdateStatus = HostUpdateStatus(
+        version = json.optString("version", ""),
+        updateAvailable = json.optBoolean("update_available", false),
+        latestVersion = json.optString("latest_version", ""),
+        state = json.optString("update_state", "idle"),
+        progress = json.optInt("update_progress", 0),
+        error = json.optString("update_error", ""),
+    )
+
+    fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
         val url = URL("http://$ip:$port/api/ping")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -380,11 +402,56 @@ object Desk2XRProtocol {
         try {
             val code = conn.responseCode
             if (code == 401) throw SecurityException("Unauthorized")
-            conn.inputStream?.close()
+            val text = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            return try {
+                if (text.isNotEmpty()) parseHostUpdateStatus(JSONObject(text)) else HostUpdateStatus()
+            } catch (_: Exception) {
+                HostUpdateStatus()
+            }
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}
         }
     }
+
+    private fun postHostUpdateAction(ip: String, port: Int, token: String, path: String, readTimeoutMs: Int): HostUpdateStatus {
+        val url = URL("http://$ip:$port$path")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 4000
+            readTimeout = readTimeoutMs
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) {
+                val parsedErr = try {
+                    parseHostUpdateStatus(JSONObject(text))
+                } catch (_: Exception) {
+                    HostUpdateStatus(state = "error", error = "HTTP $code")
+                }
+                if (parsedErr.error.isEmpty()) {
+                    return parsedErr.copy(state = "error", error = "HTTP $code")
+                }
+                return parsedErr
+            }
+            return parseHostUpdateStatus(JSONObject(text))
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun checkHostUpdate(ip: String, port: Int, token: String): HostUpdateStatus =
+        postHostUpdateAction(ip, port, token, "/api/host/update/check", 7000)
+
+    fun applyHostUpdate(ip: String, port: Int, token: String): HostUpdateStatus =
+        postHostUpdateAction(ip, port, token, "/api/host/update/apply", 5000)
 
     fun fetchDisplayState(ip: String, port: Int, token: String): DisplayState {
         val url = URL("http://$ip:$port/api/display/state")

@@ -86,6 +86,9 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var spkBtn: Button
     private lateinit var micBtn: Button
     private lateinit var pcKbBtn: Button
+    private lateinit var hostUpdateBanner: LinearLayout
+    private lateinit var hostUpdateBannerText: TextView
+    private lateinit var hostUpdateActionBtn: Button
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -96,6 +99,8 @@ class LauncherActivity : AppCompatActivity() {
     private var discoveredHosts: List<DiscoveredHost> = emptyList()
     private var lastConnectedIp: String = ""
     private var lastDisplayState: DisplayState? = null
+    private var hostUpdateStatus: HostUpdateStatus = HostUpdateStatus()
+    private var isHostUpdatePolling = false
     private var isBusyTopology = false
     private var isAppWindowsExpanded = false
     private var isActivityVisible = false
@@ -361,6 +366,44 @@ class LauncherActivity : AppCompatActivity() {
         connRow.addView(spacer(8))
         connRow.addView(btnConnect)
         root.addView(connRow)
+
+        // PC Host Self-Update Banner (shown when a newer Windows Host release is available or updating)
+        hostUpdateBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, dp(8))
+            layoutParams = lp
+            visibility = View.GONE
+        }
+        hostUpdateBannerText = TextView(this).apply {
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        hostUpdateActionBtn = makeButton(
+            s.hostUpdateNowBtn,
+            MonochromeTokens.ACCENT_LIGHT,
+            Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+            cornerDp = 8
+        ) {
+            startRemoteHostUpdate()
+        }
+        hostUpdateBanner.addView(hostUpdateBannerText)
+        hostUpdateBanner.addView(spacer(8))
+        hostUpdateBanner.addView(hostUpdateActionBtn)
+        root.addView(hostUpdateBanner)
+        updateHostUpdateBannerUi()
 
         // Single Quick Settings Row (live session controls only)
         val quickRow = LinearLayout(this).apply {
@@ -979,6 +1022,28 @@ class LauncherActivity : AppCompatActivity() {
                         closeAppSettings()
                         launchQrScanner()
                     }
+                    val curVerStr = hostUpdateStatus.version.ifEmpty { currentHost?.version ?: "" }
+                    val curVerDisplay = if (curVerStr.isNotEmpty()) "v$curVerStr" else s.notConnectedHint
+                    if (hostUpdateStatus.updateAvailable && !isHostUpdatePolling) {
+                        addActionRow(
+                            title = AppI18n.fmt(
+                                s.hostUpdateBannerFmt,
+                                hostUpdateStatus.latestVersion,
+                                curVerStr.ifEmpty { "?" }
+                            ),
+                            summary = s.hostUpdateNowBtn
+                        ) {
+                            closeAppSettings()
+                            startRemoteHostUpdate()
+                        }
+                    }
+                    addActionRow(
+                        title = s.hostUpdateCheckRowTitle,
+                        summary = AppI18n.fmt(s.hostUpdateCheckRowSummaryFmt, curVerDisplay),
+                        enabled = (currentHost != null && !isHostUpdatePolling)
+                    ) {
+                        checkHostUpdateFromSettings()
+                    }
                 }
             },
             SettingsTwoPaneView.CategorySpec(
@@ -1131,6 +1196,156 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateHostUpdateBannerUi() {
+        if (!::hostUpdateBanner.isInitialized) return
+        val s = AppI18n.s(this)
+        val u = hostUpdateStatus
+        val inProg = isHostUpdatePolling ||
+            u.state == "downloading" || u.state == "verifying" || u.state == "installing"
+        val show = u.updateAvailable || inProg || (u.state == "error" && u.error.isNotEmpty())
+        if (!show) {
+            hostUpdateBanner.visibility = View.GONE
+            return
+        }
+        hostUpdateBanner.visibility = View.VISIBLE
+        val targetVer = u.latestVersion.ifEmpty { "?" }
+        val curVer = u.version.ifEmpty { currentHost?.version ?: "?" }
+        hostUpdateBannerText.text = when (u.state) {
+            "downloading" -> AppI18n.fmt(s.hostUpdateDownloadingFmt, targetVer, u.progress)
+            "verifying", "installing" -> s.hostUpdateInstallingMsg
+            "error" -> AppI18n.fmt(s.hostUpdateFailedFmt, u.error)
+            else -> AppI18n.fmt(s.hostUpdateBannerFmt, targetVer, curVer)
+        }
+        val canClick = u.updateAvailable && !inProg
+        hostUpdateActionBtn.text = s.hostUpdateNowBtn
+        hostUpdateActionBtn.visibility = if (canClick) View.VISIBLE else View.GONE
+        hostUpdateActionBtn.isEnabled = canClick
+    }
+
+    private fun checkHostUpdateFromSettings() {
+        val h = currentHost ?: return
+        val tok = currentToken() ?: return
+        scope.launch {
+            val uiS = AppI18n.s(this@LauncherActivity)
+            try {
+                val u = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.checkHostUpdate(h.ip, h.port, tok)
+                }
+                hostUpdateStatus = u
+                updateHostUpdateBannerUi()
+                if (isAppSettingsOpen) {
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                val verStr = if (u.version.isNotEmpty()) "v${u.version}" else "?"
+                val msg = when {
+                    u.updateAvailable -> AppI18n.fmt(uiS.hostUpdateBannerFmt, u.latestVersion, u.version)
+                    u.state == "error" -> AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error)
+                    else -> AppI18n.fmt(uiS.hostUpdateUpToDateToastFmt, verStr)
+                }
+                Toast.makeText(this@LauncherActivity, msg, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this@LauncherActivity,
+                    AppI18n.fmt(uiS.hostUpdateFailedFmt, e.message ?: ""),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun startRemoteHostUpdate() {
+        val h = currentHost ?: return
+        val tok = currentToken() ?: return
+        if (isHostUpdatePolling) return
+        val targetVer = hostUpdateStatus.latestVersion
+        isHostUpdatePolling = true
+        hostUpdateStatus = hostUpdateStatus.copy(state = "downloading", progress = 0, error = "")
+        updateHostUpdateBannerUi()
+
+        scope.launch {
+            val uiS = AppI18n.s(this@LauncherActivity)
+            try {
+                val initRes = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.applyHostUpdate(h.ip, h.port, tok)
+                }
+                hostUpdateStatus = initRes
+                updateHostUpdateBannerUi()
+                if (initRes.state == "error") {
+                    isHostUpdatePolling = false
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        AppI18n.fmt(uiS.hostUpdateFailedFmt, initRes.error),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+
+                var sawDrop = false
+                var completedInfo: DiscoveredHost? = null
+                val deadline = System.currentTimeMillis() + 90_000L
+                while (isActive && System.currentTimeMillis() < deadline) {
+                    delay(700L)
+                    val info = withContext(Dispatchers.IO) {
+                        Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 900, h.via)
+                    }
+                    if (info == null) {
+                        sawDrop = true
+                        hostUpdateStatus = hostUpdateStatus.copy(state = "installing")
+                        updateHostUpdateBannerUi()
+                        continue
+                    }
+                    val u = info.updateStatus
+                    if (targetVer.isNotEmpty() && info.version == targetVer) {
+                        completedInfo = info
+                        break
+                    }
+                    if (sawDrop && u.state == "idle" && !u.updateAvailable) {
+                        completedInfo = info
+                        break
+                    }
+                    hostUpdateStatus = u
+                    updateHostUpdateBannerUi()
+                    if (u.state == "available" && u.error == "uac_cancelled") {
+                        isHostUpdatePolling = false
+                        updateHostUpdateBannerUi()
+                        return@launch
+                    }
+                    if (u.state == "error") {
+                        isHostUpdatePolling = false
+                        updateHostUpdateBannerUi()
+                        Toast.makeText(
+                            this@LauncherActivity,
+                            AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@launch
+                    }
+                }
+
+                isHostUpdatePolling = false
+                if (completedInfo != null) {
+                    hostUpdateStatus = completedInfo.updateStatus
+                    updateHostUpdateBannerUi()
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        AppI18n.fmt(
+                            AppI18n.s(this@LauncherActivity).hostUpdateDoneToastFmt,
+                            completedInfo.version.ifEmpty { targetVer }
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    connectToHost(completedInfo)
+                } else {
+                    updateHostUpdateBannerUi()
+                }
+            } catch (e: Exception) {
+                isHostUpdatePolling = false
+                hostUpdateStatus = hostUpdateStatus.copy(state = "error", error = e.message ?: "")
+                updateHostUpdateBannerUi()
+            }
+        }
+    }
+
     private fun refreshOrAutoConnect() {
         val h = currentHost
         if (h != null) {
@@ -1208,7 +1423,7 @@ class LauncherActivity : AppCompatActivity() {
             try {
                 var activeHost = host
                 var activeToken = token
-                val (res, st) = withContext(Dispatchers.IO) {
+                val (res, st, pingUpd) = withContext(Dispatchers.IO) {
                     try {
                         val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
                         val d = try {
@@ -1216,7 +1431,12 @@ class LauncherActivity : AppCompatActivity() {
                         } catch (_: Exception) {
                             null
                         }
-                        s to d
+                        val u = try {
+                            Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, activeToken)
+                        } catch (_: Exception) {
+                            activeHost.updateStatus
+                        }
+                        Triple(s, d, u)
                     } catch (firstErr: Exception) {
                         val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
                         val altHost = if (saved != null) HostDiscovery.probeSavedHostFast(saved, 900) else null
@@ -1230,7 +1450,12 @@ class LauncherActivity : AppCompatActivity() {
                             } catch (_: Exception) {
                                 null
                             }
-                            s to d
+                            val u = try {
+                                Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, activeToken)
+                            } catch (_: Exception) {
+                                activeHost.updateStatus
+                            }
+                            Triple(s, d, u)
                         } else {
                             throw firstErr
                         }
@@ -1261,6 +1486,10 @@ class LauncherActivity : AppCompatActivity() {
                     updateDisplayControlUi(st)
                 }
                 syncSettingsCoordinatorSnapshot()
+                if (!isHostUpdatePolling && (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable)) {
+                    hostUpdateStatus = pingUpd
+                    updateHostUpdateBannerUi()
+                }
                 renderSources(activeHost.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
@@ -1742,6 +1971,10 @@ class LauncherActivity : AppCompatActivity() {
                     updateDisplayControlUi(st)
                 }
                 syncSettingsCoordinatorSnapshot()
+                if (!isHostUpdatePolling && activeHost.version.isNotEmpty()) {
+                    hostUpdateStatus = activeHost.updateStatus
+                    updateHostUpdateBannerUi()
+                }
                 renderSources(activeHost.ip, res)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
@@ -1791,14 +2024,22 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
 
-                val pingOk = withContext(Dispatchers.IO) {
+                val pingUpd = withContext(Dispatchers.IO) {
                     try {
                         Desk2XRProtocol.pingHost(ip, h?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token)
-                        true
                     } catch (_: Exception) {
-                        false
+                        null
                     }
                 }
+                if (pingUpd != null && !isHostUpdatePolling &&
+                    (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable || hostUpdateStatus.state != "idle")
+                ) {
+                    if (pingUpd != hostUpdateStatus) {
+                        hostUpdateStatus = pingUpd
+                        updateHostUpdateBannerUi()
+                    }
+                }
+                val pingOk = (pingUpd != null)
                 if (!pingOk && h != null) {
                     val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == h.hostId }
                     if (saved != null) {

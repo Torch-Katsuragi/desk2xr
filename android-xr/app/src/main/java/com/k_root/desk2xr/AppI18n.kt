@@ -116,6 +116,15 @@ data class AppSettingsStrings(
     val feedbackCopyDiagSummary: String = "Copy version and device summary for pasting into GitHub Issues, etc.",
     val feedbackDiagCopiedToast: String = "Diagnostic info copied to clipboard",
     val headsetLowVolumeToastFmt: String = "Headset media volume is very low (%1\$d/%2\$d) — turn up AURA volume to hear PC audio",
+    val hostUpdateBannerFmt: String = "PC Host update available: v%1\$s (Current: v%2\$s)",
+    val hostUpdateNowBtn: String = "Update PC",
+    val hostUpdateDownloadingFmt: String = "Updating PC Host: downloading v%1\$s (%2\$d%%)...",
+    val hostUpdateInstallingMsg: String = "Installing update on PC (click Yes on UAC if prompted)...",
+    val hostUpdateDoneToastFmt: String = "PC Host updated to v%1\$s",
+    val hostUpdateCheckRowTitle: String = "Check PC Host Updates",
+    val hostUpdateCheckRowSummaryFmt: String = "Connected PC Host: %1\$s (tap to check for updates)",
+    val hostUpdateUpToDateToastFmt: String = "PC Host is up to date (%1\$s)",
+    val hostUpdateFailedFmt: String = "PC Host update failed: %1\$s",
 )
 
 data class AppStrings(
@@ -434,6 +443,15 @@ data class AppStrings(
     val feedbackCopyDiagSummary: String get() = settingsExtra.feedbackCopyDiagSummary
     val feedbackDiagCopiedToast: String get() = settingsExtra.feedbackDiagCopiedToast
     val headsetLowVolumeToastFmt: String get() = settingsExtra.headsetLowVolumeToastFmt
+    val hostUpdateBannerFmt: String get() = settingsExtra.hostUpdateBannerFmt
+    val hostUpdateNowBtn: String get() = settingsExtra.hostUpdateNowBtn
+    val hostUpdateDownloadingFmt: String get() = settingsExtra.hostUpdateDownloadingFmt
+    val hostUpdateInstallingMsg: String get() = settingsExtra.hostUpdateInstallingMsg
+    val hostUpdateDoneToastFmt: String get() = settingsExtra.hostUpdateDoneToastFmt
+    val hostUpdateCheckRowTitle: String get() = settingsExtra.hostUpdateCheckRowTitle
+    val hostUpdateCheckRowSummaryFmt: String get() = settingsExtra.hostUpdateCheckRowSummaryFmt
+    val hostUpdateUpToDateToastFmt: String get() = settingsExtra.hostUpdateUpToDateToastFmt
+    val hostUpdateFailedFmt: String get() = settingsExtra.hostUpdateFailedFmt
 }
 
 object AppI18n {
@@ -852,6 +870,15 @@ object AppI18n {
             feedbackCopyDiagSummary = "GitHub Issues 等へ貼り付けるためにバージョンと環境情報をコピーします",
             feedbackDiagCopiedToast = "環境情報をクリップボードにコピーしました",
             headsetLowVolumeToastFmt = "AURA本体のメディア音量が小さくなっています (%1\$d/%2\$d) — 音量を上げてください",
+            hostUpdateBannerFmt = "PCホストの更新があります: v%1\$s（現在 v%2\$s）",
+            hostUpdateNowBtn = "PCを更新",
+            hostUpdateDownloadingFmt = "PCホストを更新中: v%1\$s をダウンロードしています (%2\$d%%)...",
+            hostUpdateInstallingMsg = "PC側でインストール中（UACが出たら「はい」を押してください）...",
+            hostUpdateDoneToastFmt = "PCホストが v%1\$s に更新されました",
+            hostUpdateCheckRowTitle = "PCホストのアップデートを確認",
+            hostUpdateCheckRowSummaryFmt = "接続中のPCホスト: %1\$s（タップして更新を確認）",
+            hostUpdateUpToDateToastFmt = "PCホストは最新です (%1\$s)",
+            hostUpdateFailedFmt = "PCホストの更新に失敗しました: %1\$s",
         ),
     )
 

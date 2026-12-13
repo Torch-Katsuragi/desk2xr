@@ -10,6 +10,7 @@
 #include <windns.h>
 
 #include "sources.hpp"
+#include "updater_win.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -177,7 +178,7 @@ public:
         m_hostNameW = utf8_to_wide_disc(safeName + ".local");
         m_idW = utf8_to_wide_disc(hostId);
         m_nameW = utf8_to_wide_disc(serverName);
-        m_verW = L"0.3.1";
+        m_verW = DESK2XR_HOST_VERSION_W;
 
         PCWSTR keys[3] = { L"id", L"name", L"ver" };
         PCWSTR vals[3] = { m_idW.c_str(), m_nameW.c_str(), m_verW.c_str() };
