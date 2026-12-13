@@ -115,6 +115,7 @@ data class AppSettingsStrings(
     val feedbackCopyDiagBtn: String = "Copy Diagnostic Info",
     val feedbackCopyDiagSummary: String = "Copy version and device summary for pasting into GitHub Issues, etc.",
     val feedbackDiagCopiedToast: String = "Diagnostic info copied to clipboard",
+    val headsetLowVolumeToastFmt: String = "Headset media volume is very low (%1\$d/%2\$d) — turn up AURA volume to hear PC audio",
 )
 
 data class AppStrings(
@@ -432,6 +433,7 @@ data class AppStrings(
     val feedbackCopyDiagBtn: String get() = settingsExtra.feedbackCopyDiagBtn
     val feedbackCopyDiagSummary: String get() = settingsExtra.feedbackCopyDiagSummary
     val feedbackDiagCopiedToast: String get() = settingsExtra.feedbackDiagCopiedToast
+    val headsetLowVolumeToastFmt: String get() = settingsExtra.headsetLowVolumeToastFmt
 }
 
 object AppI18n {
@@ -849,6 +851,7 @@ object AppI18n {
             feedbackCopyDiagBtn = "環境情報をクリップボードにコピー",
             feedbackCopyDiagSummary = "GitHub Issues 等へ貼り付けるためにバージョンと環境情報をコピーします",
             feedbackDiagCopiedToast = "環境情報をクリップボードにコピーしました",
+            headsetLowVolumeToastFmt = "AURA本体のメディア音量が小さくなっています (%1\$d/%2\$d) — 音量を上げてください",
         ),
     )
 

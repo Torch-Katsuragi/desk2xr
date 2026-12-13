@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -1241,6 +1242,18 @@ class LauncherActivity : AppCompatActivity() {
                 lastSources = res
                 lastConnectedIp = activeHost.ip
                 lastSourcesSyncMs = System.currentTimeMillis()
+                val wantSpk = AudioBridge.speakerOn || prefs.getBoolean("speaker_on", false) || (st?.arOnlyMode == true)
+                if (wantSpk) {
+                    prefs.edit().putBoolean("speaker_on", true).apply()
+                }
+                if (wantSpk || AudioBridge.micOn) {
+                    AudioBridge.updateConfig(
+                        activeHost.ip, activeHost.port, activeToken ?: "",
+                        wantSpk, AudioBridge.micOn, AudioBridge.mutePcOn,
+                        context = this@LauncherActivity, hostId = activeHost.hostId
+                    )
+                    if (wantSpk) warnIfHeadsetMediaVolumeLow()
+                }
                 showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
                 if (st != null) {
@@ -1625,7 +1638,18 @@ class LauncherActivity : AppCompatActivity() {
         return null
     }
 
+    private fun warnIfHeadsetMediaVolumeLow() {
+        val am = getSystemService(AudioManager::class.java) ?: return
+        val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (max > 0 && vol <= (max / 5).coerceAtLeast(3)) {
+            val msg = AppI18n.fmt(AppI18n.s(this).headsetLowVolumeToastFmt, vol, max)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
+        prefs.edit().putBoolean("speaker_on", spk).apply()
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
         val token = currentToken() ?: ""
@@ -1633,6 +1657,7 @@ class LauncherActivity : AppCompatActivity() {
             ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
             context = this, hostId = currentHost?.hostId ?: ""
         )
+        if (spk) warnIfHeadsetMediaVolumeLow()
     }
 
     private fun syncSettingsCoordinatorSnapshot() {
@@ -1877,10 +1902,12 @@ class LauncherActivity : AppCompatActivity() {
                         StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", pid))
                     }
                     if (!AudioBridge.speakerOn) {
+                        prefs.edit().putBoolean("speaker_on", true).apply()
                         AudioBridge.updateConfig(
                             ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true,
                             context = this@LauncherActivity, hostId = currentHost?.hostId ?: ""
                         )
+                        warnIfHeadsetMediaVolumeLow()
                     }
                 }
                 val res = withContext(Dispatchers.IO) {

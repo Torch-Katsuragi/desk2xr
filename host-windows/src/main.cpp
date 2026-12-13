@@ -303,6 +303,12 @@ int run_self_test() {
     }
     std::printf("PASS [qos]: process priority & EcoQoS opt-out verified\n");
 
+    if (!desk2xr::test_audio_loopback_init()) {
+        std::fprintf(stderr, "FAIL [audio]: process loopback init failed\n");
+        return 13;
+    }
+    std::printf("PASS [audio]: process loopback 48kHz stereo capture verified\n");
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

@@ -43,10 +43,29 @@ object AudioBridge {
 
     @Volatile private var appCtx: Context? = null
     @Volatile private var lastActivityRef: WeakReference<Activity>? = null
+    @Volatile private var boundTrackCtxRef: WeakReference<Activity>? = null
+    private val rebindTrackFlag = AtomicBoolean(false)
     @Volatile private var currentHostId: String = ""
     @Volatile private var currentIp: String = ""
     @Volatile private var currentPort: Int = Desk2XRProtocol.DEFAULT_TCP_PORT
     @Volatile private var currentToken: String = ""
+
+    init {
+        StreamWindowRegistry.addListener { onStreamWindowsChanged() }
+    }
+
+    private fun preferredPanelActivity(): Activity? {
+        return StreamWindowRegistry.firstAliveActivity()
+            ?: lastActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+    }
+
+    private fun onStreamWindowsChanged() {
+        if (!speakerOn || stopFlag.get()) return
+        val preferred = preferredPanelActivity() ?: return
+        if (preferred !== boundTrackCtxRef?.get()) {
+            rebindTrackFlag.set(true)
+        }
+    }
 
     fun addListener(l: () -> Unit) {
         listeners.add(l)
@@ -86,10 +105,25 @@ object AudioBridge {
         mutePc: Boolean,
         context: Context? = null,
         hostId: String = "",
+        forceRestart: Boolean = false,
     ) {
         if (context != null) appCtx = context.applicationContext
         if (context is Activity) lastActivityRef = WeakReference(context)
         if (hostId.isNotEmpty()) currentHostId = hostId
+        val sameConfig = !forceRestart &&
+            ip == currentIp &&
+            port == currentPort &&
+            token == currentToken &&
+            spk == speakerOn &&
+            mic == micOn &&
+            mutePc == mutePcOn
+        if (sameConfig && (spk || mic) && !stopFlag.get() &&
+            (activeSock?.isClosed == false || netThread?.isAlive == true)
+        ) {
+            onStreamWindowsChanged()
+            notifyListeners()
+            return
+        }
         currentIp = ip
         currentPort = port
         currentToken = token
@@ -199,34 +233,8 @@ object AudioBridge {
                     if (headerDone && httpResp.contains("200 OK")) {
                         sessionSucceeded = true
                         if (spk) {
-                            val minBuf = AudioTrack.getMinBufferSize(
-                                SAMPLE_RATE,
-                                AudioFormat.CHANNEL_OUT_STEREO,
-                                AudioFormat.ENCODING_PCM_16BIT
-                            ).coerceAtLeast(3840 * 3)
-                            val tb = AudioTrack.Builder()
-                                .setAudioAttributes(
-                                    AudioAttributes.Builder()
-                                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .build()
-                                )
-                                .setAudioFormat(
-                                    AudioFormat.Builder()
-                                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                        .setSampleRate(SAMPLE_RATE)
-                                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                                        .build()
-                                )
-                                .setTransferMode(AudioTrack.MODE_STREAM)
-                                .setBufferSizeInBytes(minBuf)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                val panelCtx = StreamWindowRegistry.firstAliveActivity() ?: lastActivityRef?.get()
-                                if (panelCtx != null) {
-                                    tb.setContext(panelCtx)
-                                }
-                            }
-                            track = tb.build()
-                            track.play()
+                            rebindTrackFlag.set(false)
+                            track = buildAndPlayTrack()
                         }
 
                         if (mic) {
@@ -295,9 +303,17 @@ object AudioBridge {
                                 pcmBuf = ByteArray(plen)
                             }
                             if (plen > 0 && !Desk2XRProtocol.readExact(input, pcmBuf, plen)) break
-                            if (type == 1 && track != null && plen > 0) {
-                                applyStereoBoostAndLimit(pcmBuf, plen, boostDb, limiterEnv)
-                                track.write(pcmBuf, 0, plen)
+                            if (type == 1 && plen > 0) {
+                                if (spk && (track == null || rebindTrackFlag.compareAndSet(true, false))) {
+                                    try { track?.stop() } catch (_: Exception) {}
+                                    try { track?.release() } catch (_: Exception) {}
+                                    track = buildAndPlayTrack()
+                                }
+                                val curTrack = track
+                                if (curTrack != null) {
+                                    applyStereoBoostAndLimit(pcmBuf, plen, boostDb, limiterEnv)
+                                    curTrack.write(pcmBuf, 0, plen)
+                                }
                             }
                         }
                     } else {
@@ -358,6 +374,40 @@ object AudioBridge {
             isDaemon = true
             start()
         }
+    }
+
+    private fun buildAndPlayTrack(): AudioTrack {
+        val minBuf = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3840 * 3)
+        val tb = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+            )
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(minBuf)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val panelCtx = preferredPanelActivity()
+            if (panelCtx != null) {
+                tb.setContext(panelCtx)
+                boundTrackCtxRef = WeakReference(panelCtx)
+            } else {
+                boundTrackCtxRef = null
+            }
+        }
+        return tb.build().also { it.play() }
     }
 
     private fun applyStereoBoostAndLimit(buf: ByteArray, byteLen: Int, db: Int, envState: FloatArray) {

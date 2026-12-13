@@ -7,7 +7,9 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <mmreg.h>
 #include <winrt/base.h>
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,6 +36,181 @@ static_assert(sizeof(KdaHeader) == 8, "KdaHeader must be 8 bytes");
 #pragma pack(pop)
 
 constexpr uint32_t KDA1_MAGIC = 0x4B444131u;
+
+#ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+#define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
+#endif
+
+// Local ABI-identical definitions so process loopback builds regardless of NTDDI_VERSION.
+enum D2XR_PROCESS_LOOPBACK_MODE {
+    D2XR_PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0,
+    D2XR_PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1
+};
+struct D2XR_AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    DWORD TargetProcessId;
+    D2XR_PROCESS_LOOPBACK_MODE ProcessLoopbackMode;
+};
+enum D2XR_AUDIOCLIENT_ACTIVATION_TYPE {
+    D2XR_AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
+    D2XR_AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1
+};
+struct D2XR_AUDIOCLIENT_ACTIVATION_PARAMS {
+    D2XR_AUDIOCLIENT_ACTIVATION_TYPE ActivationType;
+    union {
+        D2XR_AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams;
+    };
+};
+
+struct ProcessLoopbackActivationHandler
+    : winrt::implements<ProcessLoopbackActivationHandler, IActivateAudioInterfaceCompletionHandler> {
+    HANDLE doneEvent = nullptr;
+    HRESULT activateHr = E_FAIL;
+    winrt::com_ptr<IAudioClient> client;
+
+    explicit ProcessLoopbackActivationHandler(HANDLE ev) : doneEvent(ev) {}
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) noexcept override {
+        if (op) {
+            HRESULT hrAct = E_FAIL;
+            winrt::com_ptr<IUnknown> unk;
+            if (SUCCEEDED(op->GetActivateResult(&hrAct, unk.put())) && SUCCEEDED(hrAct) && unk) {
+                unk.as(__uuidof(IAudioClient), client.put_void());
+                activateHr = client ? S_OK : E_NOINTERFACE;
+            } else {
+                activateHr = FAILED(hrAct) ? hrAct : E_FAIL;
+            }
+        }
+        if (doneEvent) {
+            SetEvent(doneEvent);
+        }
+        return S_OK;
+    }
+};
+
+// Opens pre-volume/pre-mute Windows 10/11 process loopback (48 kHz stereo float32) excluding this host process.
+inline bool try_open_process_loopback(
+    winrt::com_ptr<IAudioClient>& outClient,
+    winrt::com_ptr<IAudioCaptureClient>& outCap,
+    HANDLE& outSampleEvent
+) {
+    outClient = nullptr;
+    outCap = nullptr;
+    outSampleEvent = nullptr;
+
+    using ActivateAudioInterfaceAsyncFn = HRESULT(STDAPICALLTYPE*)(
+        LPCWSTR,
+        REFIID,
+        PROPVARIANT*,
+        IActivateAudioInterfaceCompletionHandler*,
+        IActivateAudioInterfaceAsyncOperation**
+    );
+    static ActivateAudioInterfaceAsyncFn fn = []() -> ActivateAudioInterfaceAsyncFn {
+        HMODULE hMod = LoadLibraryW(L"Mmdevapi.dll");
+        return hMod
+            ? reinterpret_cast<ActivateAudioInterfaceAsyncFn>(GetProcAddress(hMod, "ActivateAudioInterfaceAsync"))
+            : nullptr;
+    }();
+    if (!fn) return false;
+
+    D2XR_AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    params.ActivationType = D2XR_AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+    params.ProcessLoopbackParams.ProcessLoopbackMode = D2XR_PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(params);
+    pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+
+    HANDLE doneEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!doneEv) return false;
+
+    auto handler = winrt::make_self<ProcessLoopbackActivationHandler>(doneEv);
+    winrt::com_ptr<IActivateAudioInterfaceAsyncOperation> asyncOp;
+    HRESULT hr = fn(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        __uuidof(IAudioClient),
+        &pv,
+        handler.get(),
+        asyncOp.put()
+    );
+    if (FAILED(hr)) {
+        CloseHandle(doneEv);
+        return false;
+    }
+
+    DWORD waitRc = WaitForSingleObject(doneEv, 2000);
+    CloseHandle(doneEv);
+    if (waitRc != WAIT_OBJECT_0 || FAILED(handler->activateHr) || !handler->client) {
+        return false;
+    }
+
+    HANDLE sampleEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!sampleEv) return false;
+
+    WAVEFORMATEX wfx{};
+    wfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    wfx.nChannels = 2;
+    wfx.nSamplesPerSec = 48000;
+    wfx.wBitsPerSample = 32;
+    wfx.nBlockAlign = 8;
+    wfx.nAvgBytesPerSec = 48000 * 8;
+    wfx.cbSize = 0;
+
+    DWORD baseFlags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    HRESULT hrInit = handler->client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        baseFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        200000,
+        0,
+        &wfx,
+        nullptr
+    );
+    if (FAILED(hrInit)) {
+        hrInit = handler->client->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            baseFlags,
+            200000,
+            0,
+            &wfx,
+            nullptr
+        );
+    }
+    if (FAILED(hrInit)) {
+        CloseHandle(sampleEv);
+        return false;
+    }
+
+    if (FAILED(handler->client->SetEventHandle(sampleEv))) {
+        CloseHandle(sampleEv);
+        return false;
+    }
+
+    winrt::com_ptr<IAudioCaptureClient> cap;
+    if (FAILED(handler->client->GetService(IID_PPV_ARGS(cap.put()))) || !cap) {
+        CloseHandle(sampleEv);
+        return false;
+    }
+
+    outClient = handler->client;
+    outCap = cap;
+    outSampleEvent = sampleEv;
+    return true;
+}
+
+inline bool test_audio_loopback_init() {
+    winrt::com_ptr<IAudioClient> c;
+    winrt::com_ptr<IAudioCaptureClient> cap;
+    HANDLE ev = nullptr;
+    if (!try_open_process_loopback(c, cap, ev)) {
+        return false;
+    }
+    HRESULT hrStart = c->Start();
+    c->Stop();
+    if (ev) CloseHandle(ev);
+    return SUCCEEDED(hrStart);
+}
 
 // Undocumented Windows IPolicyConfig interface for switching default audio endpoints
 struct DECLSPEC_UUID("f8679f50-850a-41cf-9c72-430f290290c8") IPolicyConfig : public IUnknown {
@@ -129,6 +307,7 @@ public:
                 if (!curSpk.empty() && curSpk != steamSpk) {
                     if (set_default_endpoint_all_roles(steamSpk)) {
                         m_origRenderId = curSpk;
+                        m_usedVirtualSpeaker = true;
                         std::printf("[audio] Switched default speaker to Steam Streaming Speakers (PC muted)\n");
                     }
                 }
@@ -151,7 +330,56 @@ public:
 
     ~ScopedAudioEndpointSwitch() { restore_all(); }
 
+    void enable_endpoint_mute_fallback() {
+        std::lock_guard<std::mutex> lk(m_mu);
+        if (m_usedVirtualSpeaker || m_didMuteEndpoint) return;
+        winrt::com_ptr<IMMDeviceEnumerator> en;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
+            return;
+        }
+        std::wstring curId = get_default_endpoint_id(en.get(), eRender);
+        if (curId.empty()) return;
+        if (set_endpoint_mute(en.get(), curId, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
+            m_mutedRenderId = curId;
+            m_didMuteEndpoint = true;
+            std::printf("[audio] Muted physical PC speaker endpoint while streaming\n");
+            std::fflush(stdout);
+        }
+    }
+
+    void refresh_endpoint_mute_if_default_changed() {
+        std::lock_guard<std::mutex> lk(m_mu);
+        if (m_usedVirtualSpeaker || !m_didMuteEndpoint) return;
+        winrt::com_ptr<IMMDeviceEnumerator> en;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
+            return;
+        }
+        std::wstring curId = get_default_endpoint_id(en.get(), eRender);
+        if (curId.empty() || curId == m_mutedRenderId) return;
+        if (!m_mutedRenderId.empty()) {
+            set_endpoint_mute(en.get(), m_mutedRenderId, FALSE, /*onlyIfCurrentlyUnmuted=*/false);
+            m_mutedRenderId.clear();
+            m_didMuteEndpoint = false;
+        }
+        if (set_endpoint_mute(en.get(), curId, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
+            m_mutedRenderId = curId;
+            m_didMuteEndpoint = true;
+            std::printf("[audio] Muted newly selected physical PC speaker endpoint\n");
+            std::fflush(stdout);
+        }
+    }
+
     void restore_all() {
+        std::lock_guard<std::mutex> lk(m_mu);
+        if (m_didMuteEndpoint && !m_mutedRenderId.empty()) {
+            winrt::com_ptr<IMMDeviceEnumerator> en;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) && en) {
+                set_endpoint_mute(en.get(), m_mutedRenderId, FALSE, /*onlyIfCurrentlyUnmuted=*/false);
+                std::printf("[audio] Unmuted original PC speaker endpoint\n");
+            }
+            m_mutedRenderId.clear();
+            m_didMuteEndpoint = false;
+        }
         if (!m_origRenderId.empty()) {
             set_default_endpoint_all_roles(m_origRenderId);
             std::printf("[audio] Restored original PC speaker endpoint\n");
@@ -162,12 +390,34 @@ public:
             std::printf("[audio] Restored original PC mic endpoint\n");
             m_origCaptureId.clear();
         }
+        m_usedVirtualSpeaker = false;
         std::fflush(stdout);
     }
 
 private:
+    static bool set_endpoint_mute(IMMDeviceEnumerator* en, const std::wstring& devId, BOOL muteVal, bool onlyIfCurrentlyUnmuted) {
+        if (!en || devId.empty()) return false;
+        winrt::com_ptr<IMMDevice> dev;
+        if (FAILED(en->GetDevice(devId.c_str(), dev.put())) || !dev) return false;
+        winrt::com_ptr<IAudioEndpointVolume> epVol;
+        if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, epVol.put_void())) || !epVol) {
+            return false;
+        }
+        if (onlyIfCurrentlyUnmuted) {
+            BOOL curMute = FALSE;
+            if (SUCCEEDED(epVol->GetMute(&curMute)) && curMute) {
+                return false;
+            }
+        }
+        return SUCCEEDED(epVol->SetMute(muteVal, nullptr));
+    }
+
+    std::mutex m_mu;
     std::wstring m_origRenderId;
     std::wstring m_origCaptureId;
+    std::wstring m_mutedRenderId;
+    bool m_usedVirtualSpeaker = false;
+    bool m_didMuteEndpoint = false;
 };
 
 inline bool send_all_audio(SOCKET s, const void* data, size_t len) {
@@ -206,7 +456,7 @@ public:
             if (enableSpk) {
                 spkThread = std::thread([&]() {
                     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                    speaker_loopback_loop(s, sessionAlive, serverStop);
+                    speaker_loopback_loop(s, epSwitch, mutePc, sessionAlive, serverStop);
                     CoUninitialize();
                 });
             }
@@ -242,7 +492,168 @@ private:
         return static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
     }
 
-    static void speaker_loopback_loop(SOCKET s, std::atomic<bool>& sessionAlive, std::atomic<bool>& serverStop) {
+    static void append_pcm16_frames(
+        const BYTE* pData, UINT32 numFrames, bool silent,
+        uint32_t srcRate, uint16_t srcCh, bool isFloat,
+        std::vector<int16_t>& outPcm
+    ) {
+        if (numFrames == 0) return;
+        if (srcRate == 48000) {
+            for (UINT32 i = 0; i < numFrames; ++i) {
+                int16_t l = 0, r = 0;
+                if (!silent) {
+                    if (isFloat) {
+                        const float* fp = reinterpret_cast<const float*>(pData) + i * srcCh;
+                        l = float_to_pcm16(fp[0]);
+                        r = float_to_pcm16(srcCh > 1 ? fp[1] : fp[0]);
+                    } else {
+                        const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + i * srcCh;
+                        l = ip[0];
+                        r = (srcCh > 1) ? ip[1] : ip[0];
+                    }
+                }
+                outPcm.push_back(l);
+                outPcm.push_back(r);
+            }
+        } else {
+            uint32_t outCount = static_cast<uint32_t>((static_cast<uint64_t>(numFrames) * 48000ULL) / srcRate);
+            for (uint32_t j = 0; j < outCount; ++j) {
+                uint32_t si = std::min<uint32_t>(numFrames - 1, static_cast<uint32_t>((static_cast<uint64_t>(j) * srcRate) / 48000ULL));
+                int16_t l = 0, r = 0;
+                if (!silent) {
+                    if (isFloat) {
+                        const float* fp = reinterpret_cast<const float*>(pData) + si * srcCh;
+                        l = float_to_pcm16(fp[0]);
+                        r = float_to_pcm16(srcCh > 1 ? fp[1] : fp[0]);
+                    } else {
+                        const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + si * srcCh;
+                        l = ip[0];
+                        r = (srcCh > 1) ? ip[1] : ip[0];
+                    }
+                }
+                outPcm.push_back(l);
+                outPcm.push_back(r);
+            }
+        }
+    }
+
+    static bool flush_audio_chunks(
+        SOCKET s, std::vector<int16_t>& outPcm, std::atomic<bool>& sessionAlive,
+        std::chrono::steady_clock::time_point& lastPacketSentTime
+    ) {
+        while (outPcm.size() >= 960 * 2) {
+            const size_t chunkSamples = 960 * 2;
+            const uint16_t chunkBytes = static_cast<uint16_t>(chunkSamples * sizeof(int16_t));
+            KdaHeader hdr{ KDA1_MAGIC, 1, chunkBytes };
+            if (!send_all_audio(s, &hdr, sizeof(hdr)) || !send_all_audio(s, outPcm.data(), chunkBytes)) {
+                sessionAlive.store(false);
+                return false;
+            }
+            lastPacketSentTime = std::chrono::steady_clock::now();
+            outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
+        }
+        return true;
+    }
+
+    static bool maybe_send_audio_heartbeat(
+        SOCKET s, std::atomic<bool>& sessionAlive,
+        std::chrono::steady_clock::time_point& lastPacketSentTime
+    ) {
+        auto now = std::chrono::steady_clock::now();
+        if ((now - lastPacketSentTime) >= std::chrono::milliseconds(500)) {
+            KdaHeader hb{ KDA1_MAGIC, 0, 0 };
+            if (!send_all_audio(s, &hb, sizeof(hb))) {
+                sessionAlive.store(false);
+                return false;
+            }
+            lastPacketSentTime = now;
+        }
+        return true;
+    }
+
+    static void speaker_loopback_loop(
+        SOCKET s, ScopedAudioEndpointSwitch& epSwitch, bool mutePc,
+        std::atomic<bool>& sessionAlive, std::atomic<bool>& serverStop
+    ) {
+        // Primary path (Windows 10 20H1+ / Windows 11): pre-volume, pre-mute Process Loopback
+        while (sessionAlive.load() && !serverStop.load()) {
+            winrt::com_ptr<IAudioClient> procClient;
+            winrt::com_ptr<IAudioCaptureClient> procCap;
+            HANDLE hSampleEv = nullptr;
+            if (!try_open_process_loopback(procClient, procCap, hSampleEv)) {
+                break; // Fall back to endpoint loopback on older Windows builds
+            }
+            std::printf("[audio] Using Windows Process Loopback (pre-volume/pre-mute 48kHz stereo)\n");
+            std::fflush(stdout);
+            if (mutePc) {
+                epSwitch.enable_endpoint_mute_fallback();
+            }
+            if (FAILED(procClient->Start())) {
+                if (hSampleEv) CloseHandle(hSampleEv);
+                break;
+            }
+
+            std::vector<int16_t> outPcm;
+            outPcm.reserve(960 * 2);
+            auto lastPacketSentTime = std::chrono::steady_clock::now();
+            auto lastEpCheck = lastPacketSentTime;
+            bool shouldExit = false;
+
+            while (sessionAlive.load() && !serverStop.load()) {
+                WaitForSingleObject(hSampleEv, 100);
+                if (!sessionAlive.load() || serverStop.load()) {
+                    shouldExit = true;
+                    break;
+                }
+
+                UINT32 pktFrames = 0;
+                if (FAILED(procCap->GetNextPacketSize(&pktFrames))) {
+                    break; // Reopen process loopback
+                }
+                while (pktFrames > 0 && sessionAlive.load() && !serverStop.load()) {
+                    BYTE* pData = nullptr;
+                    UINT32 numFrames = 0;
+                    DWORD flags = 0;
+                    if (FAILED(procCap->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr))) {
+                        pktFrames = 0;
+                        break;
+                    }
+                    bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !pData;
+                    append_pcm16_frames(pData, numFrames, silent, 48000, 2, true, outPcm);
+                    procCap->ReleaseBuffer(numFrames);
+
+                    if (!flush_audio_chunks(s, outPcm, sessionAlive, lastPacketSentTime)) {
+                        shouldExit = true;
+                        break;
+                    }
+                    if (FAILED(procCap->GetNextPacketSize(&pktFrames))) {
+                        pktFrames = 0;
+                        break;
+                    }
+                }
+                if (!sessionAlive.load() || serverStop.load()) {
+                    shouldExit = true;
+                    break;
+                }
+                if (!maybe_send_audio_heartbeat(s, sessionAlive, lastPacketSentTime)) {
+                    shouldExit = true;
+                    break;
+                }
+                auto now = std::chrono::steady_clock::now();
+                if (mutePc && (now - lastEpCheck) >= std::chrono::seconds(1)) {
+                    lastEpCheck = now;
+                    epSwitch.refresh_endpoint_mute_if_default_changed();
+                }
+            }
+
+            procClient->Stop();
+            if (hSampleEv) CloseHandle(hSampleEv);
+            if (shouldExit || !sessionAlive.load() || serverStop.load()) {
+                return;
+            }
+        }
+
+        // Legacy fallback: IMMDevice default endpoint loopback capture
         winrt::com_ptr<IMMDeviceEnumerator> en;
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
             return;
@@ -318,6 +729,7 @@ private:
             std::vector<int16_t> outPcm;
             outPcm.reserve(960 * 2); // 20ms @ 48kHz stereo
             auto lastEpCheck = std::chrono::steady_clock::now();
+            auto lastPacketSentTime = lastEpCheck;
 
             while (sessionAlive.load() && !serverStop.load()) {
                 if (silenceClient && silenceRender) {
@@ -336,6 +748,7 @@ private:
                 UINT32 pktFrames = 0;
                 if (FAILED(capService->GetNextPacketSize(&pktFrames))) break;
                 if (pktFrames == 0) {
+                    if (!maybe_send_audio_heartbeat(s, sessionAlive, lastPacketSentTime)) break;
                     auto now = std::chrono::steady_clock::now();
                     if ((now - lastEpCheck) > std::chrono::seconds(1)) {
                         lastEpCheck = now;
@@ -357,59 +770,13 @@ private:
                     }
 
                     bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !pData;
-                    if (srcRate == 48000) {
-                        for (UINT32 i = 0; i < numFrames; ++i) {
-                            int16_t l = 0, r = 0;
-                            if (!silent) {
-                                if (isFloat) {
-                                    const float* fp = reinterpret_cast<const float*>(pData) + i * srcCh;
-                                    l = float_to_pcm16(fp[0]);
-                                    r = float_to_pcm16(srcCh > 1 ? fp[1] : fp[0]);
-                                } else {
-                                    const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + i * srcCh;
-                                    l = ip[0];
-                                    r = (srcCh > 1) ? ip[1] : ip[0];
-                                }
-                            }
-                            outPcm.push_back(l);
-                            outPcm.push_back(r);
-                        }
-                    } else {
-                        uint32_t outCount = static_cast<uint32_t>((static_cast<uint64_t>(numFrames) * 48000ULL) / srcRate);
-                        for (uint32_t j = 0; j < outCount; ++j) {
-                            uint32_t si = std::min<uint32_t>(numFrames - 1, static_cast<uint32_t>((static_cast<uint64_t>(j) * srcRate) / 48000ULL));
-                            int16_t l = 0, r = 0;
-                            if (!silent) {
-                                if (isFloat) {
-                                    const float* fp = reinterpret_cast<const float*>(pData) + si * srcCh;
-                                    l = float_to_pcm16(fp[0]);
-                                    r = float_to_pcm16(srcCh > 1 ? fp[1] : fp[0]);
-                                } else {
-                                    const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + si * srcCh;
-                                    l = ip[0];
-                                    r = (srcCh > 1) ? ip[1] : ip[0];
-                                }
-                            }
-                            outPcm.push_back(l);
-                            outPcm.push_back(r);
-                        }
-                    }
-
+                    append_pcm16_frames(pData, numFrames, silent, srcRate, srcCh, isFloat, outPcm);
                     capService->ReleaseBuffer(numFrames);
 
-                    while (outPcm.size() >= 960 * 2) {
-                        const size_t chunkSamples = 960 * 2;
-                        const uint16_t chunkBytes = static_cast<uint16_t>(chunkSamples * sizeof(int16_t));
-                        KdaHeader hdr{ KDA1_MAGIC, 1, chunkBytes };
-                        if (!send_all_audio(s, &hdr, sizeof(hdr)) || !send_all_audio(s, outPcm.data(), chunkBytes)) {
-                            sessionAlive.store(false);
-                            break;
-                        }
-                        outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
-                    }
-                    if (!sessionAlive.load()) break;
+                    if (!flush_audio_chunks(s, outPcm, sessionAlive, lastPacketSentTime)) break;
                     if (FAILED(capService->GetNextPacketSize(&pktFrames))) break;
                 }
+                if (!maybe_send_audio_heartbeat(s, sessionAlive, lastPacketSentTime)) break;
             }
 
             capClient->Stop();
