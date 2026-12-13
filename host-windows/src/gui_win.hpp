@@ -199,7 +199,7 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
                 RegSetValueExW(hUninst, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
             };
             setStr(L"DisplayName", L"Desk2XR Host");
-            setStr(L"DisplayVersion", L"0.3.0");
+            setStr(L"DisplayVersion", L"0.3.1");
             setStr(L"Publisher", L"Torch-Katsuragi");
             setStr(L"DisplayIcon", dstExe);
             setStr(L"InstallLocation", instDir);

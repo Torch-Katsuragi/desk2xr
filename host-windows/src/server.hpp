@@ -454,7 +454,7 @@ private:
                 oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                     << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                     << "\"port\":" << m_tcpPort << ","
-                    << "\"version\":\"0.1.0\","
+                    << "\"version\":\"0.3.1\","
                     << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 std::string reply = oss.str();
                 sendto(m_udpSock, reply.data(), static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
@@ -566,7 +566,7 @@ private:
             std::ostringstream oss;
             oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
-                << "\"version\":\"0.1.0\","
+                << "\"version\":\"0.3.1\","
                 << "\"port\":" << m_tcpPort << ","
                 << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","

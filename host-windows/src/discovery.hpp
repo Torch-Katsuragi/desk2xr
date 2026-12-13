@@ -177,7 +177,7 @@ public:
         m_hostNameW = utf8_to_wide_disc(safeName + ".local");
         m_idW = utf8_to_wide_disc(hostId);
         m_nameW = utf8_to_wide_disc(serverName);
-        m_verW = L"0.1.0";
+        m_verW = L"0.3.1";
 
         PCWSTR keys[3] = { L"id", L"name", L"ver" };
         PCWSTR vals[3] = { m_idW.c_str(), m_nameW.c_str(), m_verW.c_str() };

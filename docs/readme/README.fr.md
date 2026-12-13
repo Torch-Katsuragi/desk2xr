@@ -51,8 +51,8 @@ Le test fermé Google Play (`Alpha`) est désormais ouvert ! Rejoignez le progra
 
 ## Démarrage rapide (5 étapes)
 
-1. Téléchargez `Desk2XR-AndroidXR-v0.3.0.apk` depuis [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (ou rejoignez la [bêta Google Play](https://torch-katsuragi.github.io/desk2xr/beta/)), installez l'app sur votre XREAL AURA et lancez-la.
-2. Sur votre PC Windows, téléchargez et exécutez `Desk2XR-Host-Setup-v0.3.0.exe` (l'assistant configure le démarrage automatique, le pare-feu, le service UAC et MttVDD en option ; version portable `Desk2XRHost-Windows-x64.zip` également disponible).
+1. Téléchargez `Desk2XR-AndroidXR-v0.3.1.apk` depuis [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (ou rejoignez la [bêta Google Play](https://torch-katsuragi.github.io/desk2xr/beta/)), installez l'app sur votre XREAL AURA et lancez-la.
+2. Sur votre PC Windows, téléchargez et exécutez `Desk2XR-Host-Setup-v0.3.1.exe` (l'assistant configure le démarrage automatique, le pare-feu, le service UAC et MttVDD en option ; version portable `Desk2XRHost-Windows-x64.zip` également disponible).
 3. Au lancement de Desk2XR Host, un QR code apparaît sur l'écran du PC.
 4. Appuyez sur **QR Pair** dans l'app XR et visez le QR code.
 5. Les paramètres sont configurés automatiquement ; touchez une vignette d'écran pour l'ouvrir dans le Home Space.
