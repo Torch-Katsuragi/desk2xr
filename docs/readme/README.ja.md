@@ -21,6 +21,13 @@ Android XR（XREAL AURA 等）の **Home Space** 上に、Windows PC の物理�
 Full Space に閉じこもらず、YouTube XR やブラウザなど他の Android XR アプリと同居しながらマルチモニター作業・PC ゲームプレイが行えます。
 
 <p align="center">
+  <strong><a href="https://groups.google.com/g/desk2xr-testers">1. テスター用 Google グループに参加</a></strong> &rarr;
+  <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Google Play からインストール</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Windows ホスト (.exe) を取得</a></strong> &middot;
+  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35言語ガイド</a>
+</p>
+
+<p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA の Home Space 上で YouTube XR と複数の Windows 物理・仮想モニターを同時表示する Desk2XR" width="100%">
 </p>
 <details>
@@ -31,31 +38,30 @@ Full Space に閉じこもらず、YouTube XR やブラウザなど他の Androi
 </p>
 </details>
 
+## インストール ＆ クイックスタート（3ステップ）
+
+Google Play クローズドベータ（`Alpha`）は **招待待ち不要でその場ですぐ参加** できます。
+
+1. **XREAL AURA / Android XR に Desk2XR を導入**（自動アップデート対応の **Google Play ストア** を推奨）:
+   - まず、ヘッドセット側と同じ Google アカウントで [**テスター用 Google グループ**](https://groups.google.com/g/desk2xr-testers) に参加します。
+   - 続いて [**Google Play オプトイン＆インストールページ**](https://play.google.com/apps/testing/com.k_root.desk2xr) を開き、テストに参加して Play ストアからインストールします（詳しくは [35言語対応ベータ案内](https://torch-katsuragi.github.io/desk2xr/beta/)）。
+   - *（Google Play を使わず手動導入したい場合は、[Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.2.apk` を直接ダウンロードできます。）*
+2. **Windows 10 / 11 PC にホストを導入**:
+   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
+3. **QR を読み取ってモニターを開く**:
+   - PC で **Desk2XR Host** を起動し、XR アプリ側の **QRペアリング** で PC 画面の QR コードを読み取れば設定完了です。モニターのサムネイル（または **全モニターを展開**）をタップすると Home Space に PC 画面が開きます。
+
 ## 主な特徴
 
 - **Home Space マルチウィンドウ共存**: 他の XR アプリを隠さず、PC の各モニターや個別アプリウィンドウを独立パネルとして空間に並列配置可能
 - **QR コード一発ペアリング**: PC 側に表示される QR コードを XR 端末のカメラで読み取るだけで、IP・ポート・推奨コーデック・ワンタイム鍵を自動設定して接続
 - **USB 有線 ＆ Wi-Fi / Tailscale シームレス切替**: `adb reverse` による USB 有線ブリッジと LAN / Tailscale 接続を自動判別・自動復帰
-- **10-bit HEVC (`Main10`) 低遅延配信**: NVIDIA NVENC D3D11 ゼロコピー（および Intel Quick Sync / AMD 等の Media Foundation フォールバック）対応
+- **10-bit HEVC (`Main10`) 低遅延配信**: NVIDIA NVENC D3D11 ゼロコピー（および Intel Quick Sync / AMD 等の Media Foundation フォールバック）＋リアルタイム QoS 最適化に対応
 - **仮想モニター・空間ウィンドウ比率追従**: Virtual Display Driver (MttVDD) 連携により物理モニターを消灯（AR専用モード）したまま最大 4 枚の仮想画面を展開。「解像度 × アスペクト比 × 縦長画面」選択、仮想モニター既定プリセット設定、DPI 変更、アス比や角ドラッグに応じた XR 空間ウィンドウ自動追従、モニター配置ドラッグ変更に対応
 - **ポップアップ無し「PC操作→XR」連携・マルチタッチ入力**: PC のマウスと物理キーボード（Windows IME 変換や双方向クリップボード、および `WRITE_SECURE_SETTINGS` による無言 IME 切替）をそのまま XR 空間へ転送でき、モニターごとに 10 点マルチタッチ／マウスモードの切替も可能
 - **UAC / 管理者画面対応**: オプションの `Desk2XRHostService` により Windows の UAC 確認画面・セキュアデスクトップもそのまま表示・操作可能
-- **双方向音声**: PC 音声の XR 再生（ソフトリミッター付き音量ブースト・PC 自動消音対応）および XR マイクの PC 転送に対応
-- **2ペイン Android 風設定 UI ＆ 35 言語対応**: OS 言語の自動検出・35 言語の手動切替・言語別の設定内フィードバックフォームに対応
-
-## Google Play クローズドベータテスト参加
-
-Google Play のクローズドテスト（`Alpha`）を公開しました。Play ストアからの自動アップデート付きで試用いただけます（35 言語対応ガイド）:
-
-- テスター募集ページ: https://torch-katsuragi.github.io/desk2xr/beta/
-
-## かんたんセットアップ（5ステップ）
-
-1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.2.apk`（または [Google Play ベータ](https://torch-katsuragi.github.io/desk2xr/beta/)）を XREAL AURA / Android XR 端末にインストールして起動します。
-2. 同じ [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) ページから Windows PC 向けインストーラー `Desk2XR-Host-Setup-v0.3.2.exe` をダウンロードして実行します（ウィザードで自動起動・ファイアウォール・UAC サービス・任意の仮想画面 MttVDD をまとめて設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
-3. 起動すると、PC 画面にペアリング用の QR コードが表示されます。
-4. XR アプリ側で「QRペアリング」を押し、PC 画面の QR コードをカメラで読み取ります。
-5. 接続設定が自動登録され、モニターのサムネイル（または「全モニターを展開」）をタップすると Home Space に PC 画面が開きます。
+- **ドライバレス双方向音声**: Windows 11 Process Loopback により追加仮想オーディオドライバなしで PC 音声を XR へ配信（ソフトリミッター付き音量ブースト・PC 自動消音対応）、XR マイクの PC 転送にも対応
+- **AURA からのワンタップ PC 更新 ＆ 35 言語対応**: XR ホーム画面から Windows ホストの更新を検知して SHA-256 検証付きでワンタップ更新・自動再接続が可能。2ペイン Android 風モノクロ設定 UI・35 言語切替・言語別フィードバックフォームを備えます
 
 ## 動作要件
 

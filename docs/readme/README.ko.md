@@ -23,6 +23,13 @@ Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니�
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA Home Space에서 YouTube XR과 여러 Windows 물리/가상 모니터를 동시에 실행하는 Desk2XR" width="100%">
 </p>
+<p align="center">
+  <strong><a href="https://groups.google.com/g/desk2xr-testers">1. 테스터 Google 그룹 가입</a></strong> &rarr;
+  <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Google Play에서 설치</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Windows 호스트 (.exe) 받기</a></strong> &middot;
+  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35개 언어 베타 가이드</a>
+</p>
+
 <details>
 <summary>📸 추가 스크린샷 (QR 페어링 및 공간 모니터 배치)</summary>
 <br>
@@ -31,31 +38,30 @@ Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니�
 </p>
 </details>
 
+## 설치 및 빠른 시작 (3단계)
+
+Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 참여**할 수 있습니다.
+
+1. **XREAL AURA / Android XR에 Desk2XR 설치** *(자동 업데이트가 지원되는 Google Play 스토어 권장)*:
+   - 먼저 헤드셋과 동일한 Google 계정으로 [**테스터 Google 그룹**](https://groups.google.com/g/desk2xr-testers)에 가입합니다.
+   - 다음으로 [**Google Play 옵트인 및 설치 페이지**](https://play.google.com/apps/testing/com.k_root.desk2xr)를 열어 테스터로 참여하고 Google Play에서 설치합니다([35개 언어 베타 가이드](https://torch-katsuragi.github.io/desk2xr/beta/) 참조).
+   - *(Google Play 없이 직접 사이드로드하려면 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.2.apk`를 받을 수 있습니다.)*
+2. **Windows 10 / 11 PC에 호스트 설치**:
+   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드해 실행합니다(자동 실행, 방화벽, 선택적 UAC 시스템 서비스, MttVDD 가상 모니터, 원탭 호스트 자동 업데이트 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
+3. **QR 스캔 및 모니터 열기**:
+   - PC에서 **Desk2XR Host**를 실행한 뒤 XR 앱에서 **QR 페어링**을 눌러 PC 화면의 QR 코드를 비추세요. 모니터 썸네일(또는 **전체 모니터 열기**)을 탭하면 Home Space에 PC 화면이 열립니다.
+
 ## 주요 기능
 
 - **Home Space 멀티 윈도우 공존**: 다른 XR 앱을 가리지 않고 각 PC 모니터나 앱 창을 독립적인 공간 패널로 배치
 - **QR 코드 원스캔 페어링**: Windows 호스트의 QR 코드를 XR 카메라로 스캔하면 IP, 포트, 권장 코덱, 일회용 페어링 키를 자동 설정
 - **USB 유선 & Wi-Fi / Tailscale 자동 전환**: `adb reverse` 유선 브리지와 LAN / Tailscale 무선 연결을 자동 감지 및 무중단 전환
-- **10-bit HEVC (`Main10`) 저지연 스트리밍**: NVIDIA NVENC D3D11 제로 카피 및 Intel/AMD Media Foundation 하드웨어 폴백 지원
+- **10-bit HEVC (`Main10`) 저지연 스트리밍**: NVIDIA NVENC D3D11 제로 카피 및 Intel/AMD Media Foundation 하드웨어 폴백, 실시간 QoS 최적화 지원
 - **가상 모니터 & 화면 비율 자동 추종**: Virtual Display Driver(MttVDD)와 연동해 물리 모니터를 끈 상태(AR 전용 모드)에서도 최대 4개 가상 모니터 생성. 해상도 × 화면비 × 세로 화면 매트릭스, 기본 프리셋, DPI 조절, 화면비 변경 시 Home Space 창 자동 리사이즈 및 드래그 배치 지원
 - **팝업 없는 `PC 입력 -> XR` 전환, 터치 & 키보드**: PC 마우스와 물리 키보드(Windows IME 변환 및 `WRITE_SECURE_SETTINGS` 기반 무음 자동 IME 전환, 양방향 클립보드 포함)를 XR 공간으로 바로 전송하며, 모니터별로 10포인트 멀티터치/마우스 모드를 전환 가능
 - **UAC / 관리자 권한 창 지원**: 선택 설치되는 `Desk2XRHostService`를 통해 Windows UAC 프롬프트 및 보안 데스크톱 제어 가능
-- **양방향 오디오**: XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크의 PC 전송 지원
-- **모노크롬 Android 설정 UI & 35개 언어**: 2단 설정 UI, OS 언어 자동 인식 및 35개 언어 수동 전환, 다국어 피드백 폼 내장
-
-## Google Play 비공개 베타 테스트 참여
-
-Google Play 비공개 테스트(`Alpha`)가 정식 오픈되었습니다! Play 스토어 자동 업데이트를 받으려면 아래 안내 페이지(35개 언어 지원)를 참고하세요:
-
-- 베타 테스터 안내 페이지: https://torch-katsuragi.github.io/desk2xr/beta/
-
-## 빠른 시작 (5단계)
-
-1. [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.2.apk`를 받거나 [Google Play 베타](https://torch-katsuragi.github.io/desk2xr/beta/)로 XREAL AURA / Android XR 기기에 설치 후 실행합니다.
-2. 같은 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 페이지에서 Windows용 `Desk2XR-Host-Setup-v0.3.2.exe` 설치 마법사를 실행합니다(시작 메뉴, 자동 실행, 방화벽, UAC 서비스, MttVDD 가상 모니터 드라이버 일괄 설정 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
-3. Desk2XR Host가 실행되면 Windows 화면에 페어링 QR 코드가 표시됩니다.
-4. XR 앱에서 **QR 페어링**을 누르고 PC 화면의 QR 코드를 비춥니다.
-5. 연결 설정이 자동 완료되며, 모니터 썸네일(또는 **전체 모니터 열기**)을 탭하면 Home Space에 PC 화면이 열립니다.
+- **드라이버 없는 양방향 오디오**: Windows 11 Process Loopback으로 별도 가상 오디오 드라이버 없이 XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크 전송
+- **XR에서 원탭 PC 호스트 업데이트 & 35개 언어**: XR 홈 화면에서 Windows 호스트 업데이트를 감지해 SHA-256 검증 후 원탭 업데이트·자동 재연결 지원. 모노크롬 2단 Android 설정 UI 및 다국어 피드백 폼 내장
 
 ## 시스템 요구 사항
 

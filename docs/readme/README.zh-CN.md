@@ -23,6 +23,13 @@
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="在 XREAL AURA Home Space 中与原生 YouTube XR 同屏运行多个 Windows 物理与虚拟显示器的 Desk2XR" width="100%">
 </p>
+<p align="center">
+  <strong><a href="https://groups.google.com/g/desk2xr-testers">1. 加入测试者 Google 群组</a></strong> &rarr;
+  <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. 前往 Google Play 安装</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. 下载 Windows 主机 (.exe)</a></strong> &middot;
+  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35 种语言测试指南</a>
+</p>
+
 <details>
 <summary>📸 更多截图（一键扫码配对与空间显示器布局）</summary>
 <br>
@@ -31,31 +38,30 @@
 </p>
 </details>
 
+## 安装与快速上手（3 步）
+
+Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开发者手动邀请：
+
+1. **在 XREAL AURA / Android XR 设备安装 Desk2XR** *（推荐使用支持自动更新的 Google Play 商店）*：
+   - 首先使用与头显端相同的 Google 账号加入[**测试者 Google 群组**](https://groups.google.com/g/desk2xr-testers)。
+   - 接着打开 [**Google Play 加入测试与安装页面**](https://play.google.com/apps/testing/com.k_root.desk2xr)，成为测试员并直接从 Play 商店安装（详见[35 种语言指南](https://torch-katsuragi.github.io/desk2xr/beta/)）。
+   - *（如需不经 Play 商店手动安装，也可从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 直接下载 `Desk2XR-AndroidXR-v0.3.2.apk`。）*
+2. **在 Windows 10 / 11 PC 安装主机端**：
+   - 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载并运行 [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（向导可一键配置开机启动、防火墙、可选 UAC 系统服务、MttVDD 虚拟屏及一键自我更新；亦提供免安装 `Desk2XRHost-Windows-x64.zip`）。
+3. **扫码配对并展开显示器**：
+   - 在电脑运行 **Desk2XR Host**（屏幕会显示配对二维码），在 XR 应用内点击 **QR 配对** 扫码即可完成配置，点击任意屏幕缩略图（或 **打开全部显示器**）在 Home Space 展开电脑桌面。
+
 ## 核心特性
 
 - **Home Space 多窗口共存**：将每个电脑屏幕或应用窗口作为独立空间窗口显示，不遮挡其他 Android XR 应用
 - **扫码一键配对**：使用 XR 设备摄像头扫描 Windows 主机端二维码，自动配置 IP、端口、推荐编码器与一次性配对密钥
 - **USB 有线与 Wi-Fi / Tailscale 无缝切换**：自动识别并在 `adb reverse` USB 有线桥接与局域网 / Tailscale 之间热切换
-- **10-bit HEVC (`Main10`) 低延迟串流**：支持 NVIDIA NVENC D3D11 零拷贝编码，以及 Intel/AMD Media Foundation 硬件回退
+- **10-bit HEVC (`Main10`) 低延迟串流**：支持 NVIDIA NVENC D3D11 零拷贝编码、Intel/AMD Media Foundation 硬件回退及实时 QoS 帧率调度优化
 - **虚拟显示器与窗口比例自适应**：集成 Virtual Display Driver (MttVDD)，支持在关闭物理屏幕（仅 AR 模式）下展开最多 4 块虚拟屏；支持「分辨率 × 宽高比 × 竖屏」矩阵、默认预设、DPI 缩放、切换宽高比时 Home Space 空间窗口自动变形及拖拽调整多屏拓扑
 - **无弹窗「PC 键鼠 -> XR」控制与触控**：可将 PC 鼠标、实体键盘及系统输入法（通过 `WRITE_SECURE_SETTINGS` 实现无弹窗静默切换输入法）无缝转发至 XR 空间，并支持每块屏幕独立切换 10 点触控或鼠标模式与双向剪贴板同步
 - **UAC 与安全桌面支持**：可选安装 `Desk2XRHostService` 系统服务，直接显示并操作 Windows 管理员权限弹窗
-- **双向音频**：低延迟播放 PC 声音到 XR（带软限幅音量增益与 PC 自动静音），并将 XR 麦克风回传至 PC
-- **黑白双栏 Android 风格设置与 35 种语言**：自动跟随系统语言并支持 35 种语言切换，内置本地化反馈表单
-
-## 加入 Google Play 封闭测试
-
-Google Play 封闭测试（`Alpha`）现已上线！加入测试即可直接通过 Play 商店安装和接收自动更新（支持 35 种语言指南）：
-
-- 测试者招募页：https://torch-katsuragi.github.io/desk2xr/beta/
-
-## 快速上手（5 步）
-
-1. 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v0.3.2.apk`（或加入 [Google Play Beta](https://torch-katsuragi.github.io/desk2xr/beta/)），安装到 XREAL AURA / Android XR 设备并打开。
-2. 在同一 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 页面下载并运行 Windows 安装包 `Desk2XR-Host-Setup-v0.3.2.exe`（向导会自动配置启动项、防火墙、UAC 服务和可选 MttVDD 虚拟屏；也提供绿色版 `Desk2XRHost-Windows-x64.zip`）。
-3. 启动 Desk2XR Host 后，电脑屏幕会显示配对二维码。
-4. 在 XR 应用中点击 **QR 配对** 并对准电脑上的二维码扫描。
-5. 连接配置自动完成后，点击任意屏幕缩略图（或 **打开全部显示器**）即可在 Home Space 中打开电脑桌面。
+- **免驱动双向音频**：通过 Windows 11 Process Loopback 无需安装虚拟声卡即可低延迟播放 PC 声音到 XR（带软限幅音量增益与 PC 自动静音），并将 XR 麦克风回传至 PC
+- **XR 端一键更新 Windows 主机 & 35 种语言**：在 XR 首页自动检测主机新版并经 SHA-256 校验后一键更新重连；黑白双栏 Android 风格设置支持 35 种语言及内置本地化反馈表单
 
 ## 运行要求
 

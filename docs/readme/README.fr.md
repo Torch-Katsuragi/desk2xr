@@ -23,6 +23,13 @@ Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans ph
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR exécutant plusieurs moniteurs Windows aux côtés de YouTube XR dans XREAL AURA Home Space" width="100%">
 </p>
+<p align="center">
+  <strong><a href="https://groups.google.com/g/desk2xr-testers">1. Rejoindre le groupe Google testeurs</a></strong> &rarr;
+  <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Installer via Google Play</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Télécharger l'hôte Windows (.exe)</a></strong> &middot;
+  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">Guide bêta (35 langues)</a>
+</p>
+
 <details>
 <summary>📸 Plus de captures d'écran (appairage QR &amp; disposition spatiale)</summary>
 <br>
@@ -31,31 +38,30 @@ Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans ph
 </p>
 </details>
 
+## Installation & Démarrage rapide (3 étapes)
+
+La bêta fermée Google Play (`Alpha`) est **en libre-service immédiat** — aucune attente d'invitation manuelle :
+
+1. **Installer Desk2XR sur XREAL AURA / Android XR** *(Google Play Store recommandé pour les mises à jour automatiques)* :
+   - Rejoignez d'abord le [**groupe Google des testeurs**](https://groups.google.com/g/desk2xr-testers) avec le même compte Google que sur votre casque.
+   - Ouvrez ensuite la [**page d'inscription et d'installation Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) pour devenir testeur et installer Desk2XR depuis le Play Store (voir aussi le [guide en 35 langues](https://torch-katsuragi.github.io/desk2xr/beta/)).
+   - *(Vous préférez installer manuellement sans Play Store ? Téléchargez `Desk2XR-AndroidXR-v0.3.2.apk` depuis [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+2. **Installer l'hôte Windows sur PC Windows 10 / 11** :
+   - Téléchargez et exécutez [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configure démarrage automatique, pare-feu, service UAC optionnel, MttVDD et mise à jour intégrée ; archive portable `Desk2XRHost-Windows-x64.zip` aussi disponible).
+3. **Scanner le QR & ouvrir vos écrans** :
+   - Lancez **Desk2XR Host** sur le PC (affiche un QR code), appuyez sur **QR Pair** dans l'app XR pour le scanner, puis touchez une vignette d'écran pour l'ouvrir dans le Home Space.
+
 ## Fonctionnalités principales
 
 - **Cohabitation multi-fenêtre dans Home Space** : Affichez chaque écran ou application PC sous forme de fenêtre spatiale indépendante aux côtés des autres apps XR
 - **Appairage QR en un scan** : Scannez le QR code affiché par l'hôte Windows avec la caméra du casque XR pour configurer automatiquement IP, port, codec et clé à usage unique
 - **Bascule transparente USB & Wi-Fi / Tailscale** : Détection et bascule automatiques entre le pont filaire `adb reverse` USB et le réseau local / Tailscale
-- **Streaming faible latence HEVC 10 bits (`Main10`)** : Encodage NVIDIA NVENC D3D11 zéro-copie avec repli matériel Media Foundation (Intel/AMD)
+- **Streaming faible latence HEVC 10 bits (`Main10`)** : Encodage NVIDIA NVENC D3D11 zéro-copie avec repli matériel Media Foundation (Intel/AMD) et QoS temps réel
 - **Écrans virtuels et redimensionnement dynamique** : Intégration Virtual Display Driver (MttVDD) pour éteindre les écrans physiques (mode AR uniquement) avec jusqu'à 4 écrans virtuels ; matrice Résolution × Ratio × Portrait, préréglages par défaut, mise à l'échelle DPI, adaptation automatique de la fenêtre spatiale au changement de ratio et réorganisation par glisser-déposer
 - **Mode `PC Input -> XR` sans fenêtre contextuelle & tactile** : Utilisez la souris et le clavier physique du PC (IME Windows inclus, bascule IME silencieuse via `WRITE_SECURE_SETTINGS` et presse-papiers bidirectionnel) dans tout l'espace XR, ou alternez par écran entre multitouch 10 points et mode souris
 - **Support UAC et bureau sécurisé** : Le service optionnel `Desk2XRHostService` permet d'afficher et de contrôler les demandes d'élévation administrateur Windows
-- **Audio bidirectionnel** : Lecture audio du PC sur le casque XR (avec limiteur doux et coupure auto du son PC) et micro XR vers le PC
-- **Interface Android à deux panneaux & 35 langues** : Détection automatique de la langue système, choix manuel parmi 35 langues et formulaire de retour intégré
-
-## Rejoindre la bêta fermée Google Play
-
-Le test fermé Google Play (`Alpha`) est désormais ouvert ! Rejoignez le programme pour recevoir les mises à jour automatiques (guide en 35 langues) :
-
-- Page bêta : https://torch-katsuragi.github.io/desk2xr/beta/
-
-## Démarrage rapide (5 étapes)
-
-1. Téléchargez `Desk2XR-AndroidXR-v0.3.2.apk` depuis [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (ou rejoignez la [bêta Google Play](https://torch-katsuragi.github.io/desk2xr/beta/)), installez l'app sur votre XREAL AURA et lancez-la.
-2. Sur votre PC Windows, téléchargez et exécutez `Desk2XR-Host-Setup-v0.3.2.exe` (l'assistant configure le démarrage automatique, le pare-feu, le service UAC et MttVDD en option ; version portable `Desk2XRHost-Windows-x64.zip` également disponible).
-3. Au lancement de Desk2XR Host, un QR code apparaît sur l'écran du PC.
-4. Appuyez sur **QR Pair** dans l'app XR et visez le QR code.
-5. Les paramètres sont configurés automatiquement ; touchez une vignette d'écran pour l'ouvrir dans le Home Space.
+- **Audio bidirectionnel sans pilote tiers** : Audio du PC diffusé via Windows 11 Process Loopback sans pilote audio virtuel (limiteur doux et coupure auto du son PC) + micro XR vers le PC
+- **Mise à jour distante de l'hôte en un tap & 35 langues** : Détectez les mises à jour Windows Host depuis l'accueil XR avec vérification SHA-256 et reconnexion automatique ; interface Android à deux panneaux en 35 langues et formulaire de retour intégré
 
 ## Prérequis
 
