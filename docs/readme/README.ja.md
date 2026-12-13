@@ -20,6 +20,17 @@ Android XR（XREAL AURA 等）の **Home Space** 上に、Windows PC の物理�
 
 Full Space に閉じこもらず、YouTube XR やブラウザなど他の Android XR アプリと同居しながらマルチモニター作業・PC ゲームプレイが行えます。
 
+<p align="center">
+  <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA の Home Space 上で YouTube XR と複数の Windows 物理・仮想モニターを同時表示する Desk2XR" width="100%">
+</p>
+<details>
+<summary>📸 その他のスクリーンショット（QRペアリング・空間モニター配置）</summary>
+<br>
+<p align="center">
+  <img src="../assets/qr-pairing-layout.jpg" alt="Android XR Home Space 上の QR ペアリングと空間モニター配置画面" width="100%">
+</p>
+</details>
+
 ## 主な特徴
 
 - **Home Space マルチウィンドウ共存**: 他の XR アプリを隠さず、PC の各モニターや個別アプリウィンドウを独立パネルとして空間に並列配置可能

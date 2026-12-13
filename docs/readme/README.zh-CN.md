@@ -20,6 +20,17 @@
 
 无需被锁定在封闭的 Full Space 环境中，Desk2XR 让您可以将 Windows 物理显示器、虚拟显示器以及独立应用窗口与 YouTube XR、浏览器和其他 Android XR 应用并排摆放。
 
+<p align="center">
+  <img src="../assets/homespace-multimonitor.jpg" alt="在 XREAL AURA Home Space 中与原生 YouTube XR 同屏运行多个 Windows 物理与虚拟显示器的 Desk2XR" width="100%">
+</p>
+<details>
+<summary>📸 更多截图（一键扫码配对与空间显示器布局）</summary>
+<br>
+<p align="center">
+  <img src="../assets/qr-pairing-layout.jpg" alt="Android XR Home Space 中的扫码配对与空间显示器布局画面" width="100%">
+</p>
+</details>
+
 ## 核心特性
 
 - **Home Space 多窗口共存**：将每个电脑屏幕或应用窗口作为独立空间窗口显示，不遮挡其他 Android XR 应用

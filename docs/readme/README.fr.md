@@ -20,6 +20,17 @@ Un système de streaming multi-écran et multi-fenêtre à faible latence pour P
 
 Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans physiques Windows, écrans virtuels et fenêtres d'applications côte à côte avec YouTube XR, le navigateur et toute autre application Android XR.
 
+<p align="center">
+  <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR exécutant plusieurs moniteurs Windows aux côtés de YouTube XR dans XREAL AURA Home Space" width="100%">
+</p>
+<details>
+<summary>📸 Plus de captures d'écran (appairage QR &amp; disposition spatiale)</summary>
+<br>
+<p align="center">
+  <img src="../assets/qr-pairing-layout.jpg" alt="Appairage QR et disposition spatiale des moniteurs dans Android XR Home Space" width="100%">
+</p>
+</details>
+
 ## Fonctionnalités principales
 
 - **Cohabitation multi-fenêtre dans Home Space** : Affichez chaque écran ou application PC sous forme de fenêtre spatiale indépendante aux côtés des autres apps XR

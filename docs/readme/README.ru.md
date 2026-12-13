@@ -20,6 +20,17 @@
 
 В отличие от приложений, запирающих пользователя в изолированном Full Space, Desk2XR позволяет размещать физические и виртуальные мониторы Windows, а также отдельные окна программ рядом с YouTube XR, браузерами и любыми другими приложениями Android XR.
 
+<p align="center">
+  <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR с несколькими мониторами Windows рядом с YouTube XR в XREAL AURA Home Space" width="100%">
+</p>
+<details>
+<summary>📸 Другие скриншоты (QR-сопряжение и пространственное расположение мониторов)</summary>
+<br>
+<p align="center">
+  <img src="../assets/qr-pairing-layout.jpg" alt="QR-сопряжение и пространственное расположение мониторов в Android XR Home Space" width="100%">
+</p>
+</details>
+
 ## Основные возможности
 
 - **Многооконность в Home Space**: Каждый монитор или окно программы ПК открывается как независимое пространственное окно рядом с другими XR-приложениями
