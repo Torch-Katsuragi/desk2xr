@@ -1,5 +1,5 @@
 <details>
-<summary>🌐 <b>Language / 言語 / 语言 / 언어</b> (English · 日本語 · 한국어 · 简体中文 · 繁體中文 · Deutsch · Français · Español · Português · Русский)</summary>
+<summary>Language</summary>
 
 - **English** (Current)
 - [日本語 (Japanese)](docs/readme/README.ja.md)
