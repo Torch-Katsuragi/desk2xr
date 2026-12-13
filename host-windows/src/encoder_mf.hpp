@@ -104,6 +104,10 @@ public:
         m_vpInView = nullptr;
         m_vp = nullptr;
         m_vpEnum = nullptr;
+        m_lastInTex = nullptr;
+        m_lastInW = 0;
+        m_lastInH = 0;
+        if (m_context) m_context->Flush();
         m_videoCtx = nullptr;
         m_videoDev = nullptr;
         m_nv12Tex = nullptr;
@@ -250,6 +254,9 @@ private:
         m_codecApi = nullptr;
         m_mft = nullptr;
         m_dxgiMgr = nullptr;
+        m_reusableOutSample = nullptr;
+        m_reusableOutBuf = nullptr;
+        m_reusableOutCap = 0;
         m_useD3DManager = false;
         m_isAsync = false;
         m_pendingNeedInput = 0;
@@ -301,19 +308,22 @@ private:
     }
 
     bool convert_bgra_to_nv12(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH) {
-        if (texW != m_lastInW || texH != m_lastInH || !m_vpInView) {
+        if (bgraTex != m_lastInTex || texW != m_lastInW || texH != m_lastInH || !m_vpInView) {
             m_vpInView = nullptr;
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+            ivDesc.FourCC = 0;
+            ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ivDesc.Texture2D.MipSlice = 0;
+            ivDesc.Texture2D.ArraySlice = 0;
+            if (FAILED(m_videoDev->CreateVideoProcessorInputView(bgraTex, m_vpEnum.get(), &ivDesc, m_vpInView.put()))) {
+                m_lastInTex = nullptr;
+                m_lastInW = 0;
+                m_lastInH = 0;
+                return false;
+            }
+            m_lastInTex = bgraTex;
             m_lastInW = texW;
             m_lastInH = texH;
-        }
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
-        ivDesc.FourCC = 0;
-        ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ivDesc.Texture2D.MipSlice = 0;
-        ivDesc.Texture2D.ArraySlice = 0;
-        winrt::com_ptr<ID3D11VideoProcessorInputView> inView;
-        if (FAILED(m_videoDev->CreateVideoProcessorInputView(bgraTex, m_vpEnum.get(), &ivDesc, inView.put()))) {
-            return false;
         }
 
         RECT srcRect{ 0, 0, static_cast<LONG>(texW), static_cast<LONG>(texH) };
@@ -323,7 +333,7 @@ private:
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = inView.get();
+        stream.pInputSurface = m_vpInView.get();
         HRESULT hr = m_videoCtx->VideoProcessorBlt(m_vp.get(), m_vpOutView.get(), 0, 1, &stream);
         return SUCCEEDED(hr);
     }
@@ -665,13 +675,21 @@ private:
 
     bool pull_one_output(std::vector<uint8_t>& out) {
         MFT_OUTPUT_DATA_BUFFER odb{};
-        winrt::com_ptr<IMFSample> localSample;
         if (!m_mftProvidesOutput) {
-            if (FAILED(MFCreateSample(localSample.put()))) return false;
-            winrt::com_ptr<IMFMediaBuffer> buf;
-            if (FAILED(MFCreateMemoryBuffer(m_outBufMinSize, buf.put()))) return false;
-            localSample->AddBuffer(buf.get());
-            odb.pSample = localSample.get();
+            if (!m_reusableOutSample || !m_reusableOutBuf || m_reusableOutCap < m_outBufMinSize) {
+                m_reusableOutSample = nullptr;
+                m_reusableOutBuf = nullptr;
+                m_reusableOutCap = 0;
+                if (FAILED(MFCreateSample(m_reusableOutSample.put()))) return false;
+                if (FAILED(MFCreateMemoryBuffer(m_outBufMinSize, m_reusableOutBuf.put()))) {
+                    m_reusableOutSample = nullptr;
+                    return false;
+                }
+                m_reusableOutSample->AddBuffer(m_reusableOutBuf.get());
+                m_reusableOutCap = m_outBufMinSize;
+            }
+            m_reusableOutBuf->SetCurrentLength(0);
+            odb.pSample = m_reusableOutSample.get();
         }
         DWORD status = 0;
         HRESULT hr = m_mft->ProcessOutput(0, 1, &odb, &status);
@@ -680,6 +698,7 @@ private:
             return false;
         }
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (m_mftProvidesOutput && odb.pSample) odb.pSample->Release();
             winrt::com_ptr<IMFMediaType> newType;
             if (SUCCEEDED(m_mft->GetOutputAvailableType(0, 0, newType.put())) && newType) {
                 if (SUCCEEDED(m_mft->SetOutputType(0, newType.get(), 0))) {
@@ -695,6 +714,7 @@ private:
             return true;
         }
         if (FAILED(hr)) {
+            if (m_mftProvidesOutput && odb.pSample) odb.pSample->Release();
             if (odb.pEvents) odb.pEvents->Release();
             return false;
         }
@@ -831,6 +851,11 @@ private:
     winrt::com_ptr<IMFTransform> m_mft;
     winrt::com_ptr<ICodecAPI> m_codecApi;
     winrt::com_ptr<IMFMediaEventGenerator> m_eventGen;
+    winrt::com_ptr<IMFSample> m_reusableOutSample;
+    winrt::com_ptr<IMFMediaBuffer> m_reusableOutBuf;
+    DWORD m_reusableOutCap = 0;
+
+    ID3D11Texture2D* m_lastInTex = nullptr;
 
     LUID m_adapterLuid{};
     bool m_hasAdapterLuid = false;

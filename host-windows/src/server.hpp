@@ -17,6 +17,7 @@
 #include "thumbnail.hpp"
 #include "discovery.hpp"
 #include "usb_bridge.hpp"
+#include "qos_win.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1058,6 +1059,7 @@ private:
         struct StreamSessionGuard {
             std::mutex& mtx;
             std::vector<ActiveStream>& list;
+            std::atomic<bool>& anyFocusedFlag;
             std::atomic<bool>& alive;
             SOCKET sock;
             HeldKeysTracker& keys;
@@ -1075,6 +1077,14 @@ private:
                                            [&](const ActiveStream& a) { return a.alive == &alive; }),
                             list.end()
                         );
+                        bool any = false;
+                        for (const auto& a : list) {
+                            if (a.isVideo && a.alive && a.alive->load() && a.isFocused && a.isFocused->load()) {
+                                any = true;
+                                break;
+                            }
+                        }
+                        anyFocusedFlag.store(any, std::memory_order_relaxed);
                     }
                     PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
@@ -1085,7 +1095,7 @@ private:
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1095,10 +1105,13 @@ private:
                 }
             }
             m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused });
+            refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
         }
 
+        ScopedThreadQoS streamQos(THREAD_PRIORITY_ABOVE_NORMAL);
         sessionGuard.readerThread = std::thread([&]() {
+            ScopedThreadQoS inputReaderQos(THREAD_PRIORITY_HIGHEST);
             KdiPacket pkt{};
             while (sessionAlive.load()) {
                 if (!recv_exact(s, &pkt, sizeof(pkt))) {
@@ -1110,17 +1123,21 @@ private:
                     forceIdrFlag.store(true);
                 } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
                     bool focusedNow = (pkt.button_or_delta != 0);
-                    bool prevFocused = clientWindowFocused.exchange(focusedNow);
-                    if (focusedNow) {
-                        lastStreamInputMs.store(now_steady_ms());
+                    bool prevFocused = false;
+                    {
                         std::lock_guard<std::mutex> lock(m_sessionsMutex);
-                        std::string prefix = clientIp + "|";
-                        for (auto& other : m_activeStreams) {
-                            if (other.isVideo && other.isFocused && other.alive != &sessionAlive &&
-                                other.key.rfind(prefix, 0) == 0) {
-                                other.isFocused->store(false);
+                        prevFocused = clientWindowFocused.exchange(focusedNow);
+                        if (focusedNow) {
+                            lastStreamInputMs.store(now_steady_ms());
+                            std::string prefix = clientIp + "|";
+                            for (auto& other : m_activeStreams) {
+                                if (other.isVideo && other.isFocused && other.alive != &sessionAlive &&
+                                    other.key.rfind(prefix, 0) == 0) {
+                                    other.isFocused->store(false);
+                                }
                             }
                         }
+                        refresh_any_video_stream_focused_locked();
                     }
                     if (prevFocused != focusedNow) {
                         PcKeyboardBridgeSession::notify_stream_focus_changed();
@@ -1587,20 +1604,26 @@ private:
                     clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
         std::fflush(stdout);
 
+        ScopedThreadQoS audioQos(THREAD_PRIORITY_HIGHEST);
         AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
 
         std::printf("[audio] Session ended (%s)\n", clientIp.c_str());
         std::fflush(stdout);
     }
 
-    bool is_any_video_stream_focused() {
-        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+    void refresh_any_video_stream_focused_locked() {
+        bool any = false;
         for (const auto& st : m_activeStreams) {
             if (st.isVideo && st.alive && st.alive->load() && st.isFocused && st.isFocused->load()) {
-                return true;
+                any = true;
+                break;
             }
         }
-        return false;
+        m_anyVideoStreamFocused.store(any, std::memory_order_relaxed);
+    }
+
+    bool is_any_video_stream_focused() const {
+        return m_anyVideoStreamFocused.load(std::memory_order_relaxed);
     }
 
     void clear_all_video_stream_focus() {
@@ -1612,6 +1635,7 @@ private:
                     anyCleared = true;
                 }
             }
+            m_anyVideoStreamFocused.store(false, std::memory_order_relaxed);
         }
         if (anyCleared) {
             PcKeyboardBridgeSession::notify_stream_focus_changed();
@@ -1646,6 +1670,7 @@ private:
     };
     std::mutex m_sessionsMutex;
     std::vector<ActiveStream> m_activeStreams;
+    std::atomic<bool> m_anyVideoStreamFocused{ false };
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;

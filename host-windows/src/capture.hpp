@@ -185,6 +185,7 @@ public:
         }
         m_item = nullptr;
         m_latestTex = nullptr;
+        if (m_d3d.context) m_d3d.context->Flush();
         m_cv.notify_all();
     }
 

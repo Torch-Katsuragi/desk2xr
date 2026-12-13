@@ -25,6 +25,8 @@
 #include <thread>
 #include <vector>
 
+#include "qos_win.hpp"
+
 namespace desk2xr {
 
 inline uint8_t vk_to_hid_modifier(uint32_t vk) {
@@ -657,6 +659,7 @@ private:
     }
 
     void worker_loop() {
+        ScopedThreadQoS workerQos(THREAD_PRIORITY_HIGHEST);
         while (m_running.load()) {
             int dx = 0, dy = 0, w = 0, hw = 0;
             uint8_t btns = 0;

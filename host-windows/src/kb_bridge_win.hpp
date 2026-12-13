@@ -30,6 +30,7 @@
 #include "input.hpp"
 #include "i18n_win.hpp"
 #include "uhid_adb_win.hpp"
+#include "qos_win.hpp"
 
 namespace desk2xr {
 
@@ -130,18 +131,17 @@ public:
     static constexpr UINT WM_BRIDGE_EDITOR_CHANGED = WM_APP + 3;
 
     static void set_host_gui_window(HWND guiHwnd, HWND stopBtnHwnd, UINT notifyMsg) {
+        host_gui_hwnd().store(guiHwnd, std::memory_order_relaxed);
+        host_gui_stop_btn().store(stopBtnHwnd, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(active_mutex());
-        host_gui_hwnd() = guiHwnd;
-        host_gui_stop_btn() = stopBtnHwnd;
         host_gui_notify_msg() = notifyMsg;
     }
 
     static void notify_host_gui() {
-        HWND guiHw = nullptr;
+        HWND guiHw = host_gui_hwnd().load(std::memory_order_relaxed);
         UINT msg = 0;
         {
             std::lock_guard<std::mutex> lk(active_mutex());
-            guiHw = host_gui_hwnd();
             msg = host_gui_notify_msg();
         }
         if (guiHw && msg != 0 && IsWindow(guiHw)) {
@@ -254,12 +254,12 @@ private:
         static std::atomic<bool> f{ false };
         return f;
     }
-    static HWND& host_gui_hwnd() {
-        static HWND hw = nullptr;
+    static std::atomic<HWND>& host_gui_hwnd() {
+        static std::atomic<HWND> hw{ nullptr };
         return hw;
     }
-    static HWND& host_gui_stop_btn() {
-        static HWND hw = nullptr;
+    static std::atomic<HWND>& host_gui_stop_btn() {
+        static std::atomic<HWND> hw{ nullptr };
         return hw;
     }
     static UINT& host_gui_notify_msg() {
@@ -267,7 +267,7 @@ private:
         return msg;
     }
     static void clear_active_if(std::atomic<bool>* ptr) {
-        HWND guiHw = nullptr;
+        HWND guiHw = host_gui_hwnd().load(std::memory_order_relaxed);
         UINT msg = 0;
         bool cleared = false;
         {
@@ -278,7 +278,6 @@ private:
                 active_uhid_flag().store(false);
                 cleared = true;
             }
-            guiHw = host_gui_hwnd();
             msg = host_gui_notify_msg();
         }
         if (cleared && guiHw && msg != 0 && IsWindow(guiHw)) {
@@ -463,13 +462,8 @@ private:
                     return CallNextHookEx(nullptr, nCode, wp, lp);
                 }
                 if (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP) {
-                    HWND stopBtn = nullptr;
-                    HWND guiWnd = nullptr;
-                    {
-                        std::lock_guard<std::mutex> lk(active_mutex());
-                        stopBtn = host_gui_stop_btn();
-                        guiWnd = host_gui_hwnd();
-                    }
+                    HWND stopBtn = host_gui_stop_btn().load(std::memory_order_relaxed);
+                    HWND guiWnd = host_gui_hwnd().load(std::memory_order_relaxed);
                     if (stopBtn && IsWindow(stopBtn) && IsWindowVisible(stopBtn) &&
                         (!guiWnd || !IsIconic(guiWnd))) {
                         RECT sr{};
@@ -742,6 +736,7 @@ private:
         }
 
         void run_loop() {
+            ScopedThreadQoS hookThreadQos(THREAD_PRIORITY_TIME_CRITICAL);
             readerThread = std::thread([this]() {
                 uint8_t hdrBytes[sizeof(KdkHeader)]{};
                 std::string payload;

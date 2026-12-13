@@ -21,6 +21,7 @@
 #include "qr_encode.hpp"
 #include "gui_win.hpp"
 #include "sys_bridge_win.hpp"
+#include "qos_win.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -296,6 +297,12 @@ int run_self_test() {
         std::printf("PASS [sys_bridge]: letterbox & reverse click mapping verified\n");
     }
 
+    if (!test_qos_helpers()) {
+        std::fprintf(stderr, "FAIL [qos]: process/thread QoS self-test failed\n");
+        return 12;
+    }
+    std::printf("PASS [qos]: process priority & EcoQoS opt-out verified\n");
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }
@@ -328,6 +335,7 @@ std::string get_writable_data_dir(const std::string& exeDir) {
 int main(int argc, char** argv) {
     AttachConsole(ATTACH_PARENT_PROCESS);
     timeBeginPeriod(1);
+    desk2xr::harden_realtime_process_qos();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetConsoleOutputCP(CP_UTF8);
 
