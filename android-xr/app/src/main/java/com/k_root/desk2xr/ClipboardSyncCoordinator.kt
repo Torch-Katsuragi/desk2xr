@@ -1,0 +1,938 @@
+package com.k_root.desk2xr
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.ContentProvider
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
+import android.widget.Toast
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileNotFoundException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+class ClipboardImageProvider : ContentProvider() {
+    companion object {
+        const val AUTHORITY = "com.k_root.desk2xr.clipprovider"
+        private const val SUBDIR = "shared_clip"
+
+        fun sharedDir(context: Context): File =
+            File(context.cacheDir, SUBDIR).apply { mkdirs() }
+
+        fun buildUri(fileName: String): Uri =
+            Uri.Builder()
+                .scheme("content")
+                .authority(AUTHORITY)
+                .appendPath(fileName)
+                .build()
+    }
+
+    override fun onCreate(): Boolean = true
+
+    private fun resolveSafeFile(uri: Uri): File? {
+        val ctx = context ?: return null
+        val name = uri.lastPathSegment?.trim().orEmpty()
+        if (name.isEmpty() || name.contains('/') || name.contains('\\') || name.contains("..")) return null
+        val dir = sharedDir(ctx)
+        val file = File(dir, name)
+        return try {
+            val dirCanon = dir.canonicalPath + File.separator
+            if (file.canonicalPath.startsWith(dirCanon)) file else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun getType(uri: Uri): String = "image/png"
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
+    ): Cursor {
+        val file = resolveSafeFile(uri)
+        val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val cursor = MatrixCursor(cols, 1)
+        if (file != null && file.exists()) {
+            val row = arrayOfNulls<Any>(cols.size)
+            for (i in cols.indices) {
+                row[i] = when (cols[i]) {
+                    OpenableColumns.DISPLAY_NAME -> file.name
+                    OpenableColumns.SIZE -> file.length()
+                    else -> null
+                }
+            }
+            cursor.addRow(row)
+        }
+        return cursor
+    }
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val file = resolveSafeFile(uri)
+        if (file == null || !file.exists()) {
+            throw FileNotFoundException("Clipboard image not found")
+        }
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+}
+
+object ClipboardSyncCoordinator {
+    const val MAX_SYNC_BYTES = 10 * 1024 * 1024
+    const val PREF_AUTO_SYNC_SCREENSHOTS = "auto_sync_xr_screenshots"
+    private const val POLL_INTERVAL_MS = 1200L
+
+    data class SyncHostEndpoint(
+        val hostKey: String,
+        val ip: String,
+        val port: Int,
+        val token: String,
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "desk2xr-clipsync").apply { isDaemon = true }
+    }
+    private val initialized = AtomicBoolean(false)
+    private val screenshotObserverRegistered = AtomicBoolean(false)
+    private val syncLock = Any()
+    private val fileGen = AtomicLong(0L)
+    private val hostKnownHashes = ConcurrentHashMap<String, String>()
+    private val handledScreenshotIds = java.util.Collections.synchronizedSet(HashSet<Long>())
+
+    @Volatile
+    private var appCtx: Context? = null
+
+    @Volatile
+    private var baselineMaxMediaId: Long = 0L
+
+    @Volatile
+    private var lastHandledScreenshotId: Long = 0L
+
+    private var screenshotObserver: ContentObserver? = null
+
+    @Volatile
+    private var primaryEndpoint: SyncHostEndpoint? = null
+
+    @Volatile
+    private var lastGlobalHash: String = ""
+
+    @Volatile
+    private var lastWrittenXrUriStr: String = ""
+
+    @Volatile
+    private var lastWrittenXrImageUri: Uri? = null
+
+    private var pollThread: Thread? = null
+
+    fun init(context: Context) {
+        val app = context.applicationContext
+        appCtx = app
+        if (!initialized.compareAndSet(false, true)) return
+
+        mainHandler.post {
+            try {
+                val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.addPrimaryClipChangedListener {
+                    checkLocalXrClipboardNow(app)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        ensureScreenshotObserverRegistered(app)
+
+        pollThread = Thread({
+            while (true) {
+                try {
+                    val endpoints = collectActiveEndpoints()
+                    if (endpoints.isNotEmpty()) {
+                        for (ep in endpoints) {
+                            try {
+                                val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
+                                if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
+                                    handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false)
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    Thread.sleep(POLL_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }, "desk2xr-clip-poll").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun mediaPermissionName(): String =
+        if (Build.VERSION.SDK_INT >= 33) {
+            android.Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            android.Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+
+    fun hasMediaImagePermission(context: Context): Boolean =
+        context.checkSelfPermission(mediaPermissionName()) == PackageManager.PERMISSION_GRANTED
+
+    fun isAutoScreenshotSyncEnabled(context: Context): Boolean =
+        context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_AUTO_SYNC_SCREENSHOTS, true)
+
+    fun ensureScreenshotObserverRegistered(context: Context) {
+        val app = context.applicationContext
+        appCtx = app
+        if (!hasMediaImagePermission(app) || !isAutoScreenshotSyncEnabled(app)) return
+        if (!screenshotObserverRegistered.compareAndSet(false, true)) return
+
+        ioExecutor.execute {
+            baselineMaxMediaId = queryLatestMediaId(app)
+            if (lastHandledScreenshotId < baselineMaxMediaId) {
+                lastHandledScreenshotId = baselineMaxMediaId
+            }
+            mainHandler.post {
+                try {
+                    val obs = object : ContentObserver(mainHandler) {
+                        override fun onChange(selfChange: Boolean, uri: Uri?) {
+                            val ctxNow = appCtx ?: return
+                            if (!isAutoScreenshotSyncEnabled(ctxNow) || !hasMediaImagePermission(ctxNow)) return
+                            mainHandler.postDelayed({ ioExecutor.execute { scanForNewScreenshot(ctxNow) } }, 120L)
+                            mainHandler.postDelayed({ ioExecutor.execute { scanForNewScreenshot(ctxNow) } }, 500L)
+                            mainHandler.postDelayed({ ioExecutor.execute { scanForNewScreenshot(ctxNow) } }, 1050L)
+                        }
+                    }
+                    screenshotObserver = obs
+                    app.contentResolver.registerContentObserver(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        true,
+                        obs
+                    )
+                } catch (_: Exception) {
+                    screenshotObserverRegistered.set(false)
+                }
+            }
+        }
+    }
+
+    private fun queryLatestMediaId(context: Context): Long {
+        return try {
+            val args = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.Images.Media._ID} DESC")
+                putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+            }
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID),
+                args,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun scanForNewScreenshot(context: Context) {
+        if (!isAutoScreenshotSyncEnabled(context) || !hasMediaImagePermission(context)) return
+        val nowSec = System.currentTimeMillis() / 1000L
+        val proj = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.RELATIVE_PATH,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.IS_PENDING,
+        )
+        val args = Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${MediaStore.Images.Media._ID} DESC")
+            putInt(ContentResolver.QUERY_ARG_LIMIT, 6)
+        }
+        val candidates = ArrayList<Pair<Long, Uri>>()
+        try {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                proj,
+                args,
+                null
+            )?.use { c ->
+                val idxId = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val idxName = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                val idxRel = c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                val idxAdded = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+                val idxMod = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+                val idxSize = c.getColumnIndex(MediaStore.Images.Media.SIZE)
+                val idxPend = c.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idxId)
+                    if (id <= baselineMaxMediaId || id <= lastHandledScreenshotId || handledScreenshotIds.contains(id)) {
+                        continue
+                    }
+                    val pending = if (idxPend >= 0) c.getInt(idxPend) else 0
+                    val size = if (idxSize >= 0) c.getLong(idxSize) else 0L
+                    if (pending != 0 || size <= 0L || size > (MAX_SYNC_BYTES + 2 * 1024 * 1024).toLong()) {
+                        continue
+                    }
+                    val added = if (idxAdded >= 0) c.getLong(idxAdded) else 0L
+                    val modified = if (idxMod >= 0) c.getLong(idxMod) else 0L
+                    val ts = maxOf(added, modified)
+                    if (ts > 0L && (nowSec - ts) > 30L) {
+                        continue
+                    }
+                    val name = if (idxName >= 0) c.getString(idxName).orEmpty() else ""
+                    val rel = if (idxRel >= 0) c.getString(idxRel).orEmpty() else ""
+                    val isScreenshot = rel.contains("Screenshot", ignoreCase = true) ||
+                        name.contains("Screenshot", ignoreCase = true) ||
+                        name.startsWith("スクリーンショット")
+                    if (!isScreenshot) continue
+                    candidates.add(id to ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id))
+                }
+            }
+        } catch (_: Exception) {
+            return
+        }
+
+        for ((id, uri) in candidates) {
+            val pngBytes = readImageUriAsPngBytes(context, uri) ?: continue
+            if (pngBytes.isEmpty() || pngBytes.size > MAX_SYNC_BYTES) continue
+            handledScreenshotIds.add(id)
+            if (id > lastHandledScreenshotId) lastHandledScreenshotId = id
+            val hash = sha256Hex16("I:", pngBytes)
+            synchronized(syncLock) {
+                if (hash == lastGlobalHash) return
+                lastGlobalHash = hash
+            }
+            writePayloadToXrClipboard(context, "image/png", pngBytes)
+            var targets = collectActiveEndpoints()
+            if (targets.isEmpty()) {
+                targets = discoverReachableSavedEndpoints(context)
+            }
+            for (t in targets) {
+                hostKnownHashes[t.hostKey] = hash
+                try {
+                    Desk2XRProtocol.pushHostClipboardPayload(
+                        ip = t.ip,
+                        port = t.port,
+                        token = t.token,
+                        mimeType = "image/png",
+                        bytes = pngBytes,
+                        paste = false,
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            mainHandler.post {
+                try {
+                    Toast.makeText(context, AppI18n.s(context).autoSyncedScreenshotToast, Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                }
+            }
+            break
+        }
+    }
+
+    fun setPrimaryHost(hostKey: String, ip: String, port: Int, token: String) {
+        val cleanKey = hostKey.trim()
+        val cleanIp = ip.trim()
+        val cleanTok = token.trim()
+        if (cleanKey.isEmpty() || cleanIp.isEmpty() || cleanTok.isEmpty()) {
+            primaryEndpoint = null
+            return
+        }
+        val ep = SyncHostEndpoint(cleanKey, cleanIp, port, cleanTok)
+        val prev = primaryEndpoint
+        primaryEndpoint = ep
+        if (prev == null || prev.hostKey != ep.hostKey || prev.ip != ep.ip) {
+            ioExecutor.execute {
+                try {
+                    val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
+                    if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
+                        handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun collectActiveEndpoints(): List<SyncHostEndpoint> {
+        val byKey = LinkedHashMap<String, SyncHostEndpoint>()
+        fun addEp(ep: SyncHostEndpoint?) {
+            if (ep == null || ep.hostKey.isEmpty() || ep.ip.isEmpty() || ep.token.isEmpty()) return
+            val existing = byKey[ep.hostKey]
+            if (existing == null || (ep.ip == "127.0.0.1" && existing.ip != "127.0.0.1")) {
+                byKey[ep.hostKey] = ep
+            }
+        }
+        addEp(primaryEndpoint)
+        for (ep in StreamWindowRegistry.activeHostEndpoints()) {
+            addEp(ep)
+        }
+        addEp(PcKeyboardBridge.activeSyncEndpoint())
+        return ArrayList(byKey.values)
+    }
+
+    fun sha256Hex16(prefix: String, bytes: ByteArray): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        if (prefix.isNotEmpty()) {
+            md.update(prefix.toByteArray(Charsets.US_ASCII))
+        }
+        md.update(bytes)
+        val digest = md.digest()
+        val sb = StringBuilder(16)
+        for (i in 0 until 8) {
+            sb.append(String.format("%02x", digest[i].toInt() and 0xFF))
+        }
+        return sb.toString()
+    }
+
+    fun markTextWrittenToXr(text: String) {
+        if (text.isEmpty()) return
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_SYNC_BYTES) return
+        val hash = sha256Hex16("T:", bytes)
+        synchronized(syncLock) {
+            lastGlobalHash = hash
+        }
+    }
+
+    fun onInstantHostClipboardNotification(
+        hostKey: String,
+        ip: String,
+        port: Int,
+        token: String,
+        kind: String,
+        hash: String,
+    ) {
+        if (hostKey.isEmpty() || ip.isEmpty() || token.isEmpty() || hash.isEmpty() || kind == "none") return
+        val ep = SyncHostEndpoint(hostKey, ip, port, token)
+        ioExecutor.execute {
+            handleRemoteMeta(ep, kind, hash, isInstantPush = true)
+        }
+    }
+
+    private fun handleRemoteMeta(
+        host: SyncHostEndpoint,
+        kind: String,
+        hash: String,
+        isInstantPush: Boolean,
+    ) {
+        if (hash.isEmpty() || kind == "none") return
+        synchronized(syncLock) {
+            val prevHostHash = hostKnownHashes.put(host.hostKey, hash)
+            if (prevHostHash == null && !isInstantPush) {
+                if (lastGlobalHash.isEmpty()) {
+                    lastGlobalHash = hash
+                }
+                return
+            }
+            if (!isInstantPush && hash == prevHostHash) return
+            if (hash == lastGlobalHash) return
+        }
+
+        val payload = try {
+            Desk2XRProtocol.fetchHostClipboardPayload(host.ip, host.port, host.token, MAX_SYNC_BYTES)
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        if (payload.bytes.isEmpty() || payload.bytes.size > MAX_SYNC_BYTES) return
+        val isImage = payload.mimeType.startsWith("image/", ignoreCase = true)
+        val actualHash = payload.hash.ifEmpty {
+            sha256Hex16(if (isImage) "I:" else "T:", payload.bytes)
+        }
+        synchronized(syncLock) {
+            if (actualHash.isEmpty() || actualHash == lastGlobalHash) {
+                hostKnownHashes[host.hostKey] = actualHash
+                return
+            }
+            lastGlobalHash = actualHash
+            hostKnownHashes[host.hostKey] = actualHash
+        }
+
+        val ctx = appCtx
+        if (ctx != null) {
+            writePayloadToXrClipboard(ctx, payload.mimeType, payload.bytes)
+        }
+        fanOutToHosts(
+            mimeType = if (isImage) "image/png" else "text/plain; charset=utf-8",
+            bytes = payload.bytes,
+            hash = actualHash,
+            excludeHostKey = host.hostKey,
+        )
+    }
+
+    private fun fanOutToHosts(
+        mimeType: String,
+        bytes: ByteArray,
+        hash: String,
+        excludeHostKey: String? = null,
+    ) {
+        val targets = collectActiveEndpoints()
+        for (target in targets) {
+            if (excludeHostKey != null && target.hostKey == excludeHostKey) continue
+            hostKnownHashes[target.hostKey] = hash
+            try {
+                Desk2XRProtocol.pushHostClipboardPayload(
+                    ip = target.ip,
+                    port = target.port,
+                    token = target.token,
+                    mimeType = mimeType,
+                    bytes = bytes,
+                    paste = false,
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun isPngSignature(bytes: ByteArray): Boolean {
+        return bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() &&
+            bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() &&
+            bytes[7] == 0x0A.toByte()
+    }
+
+    private fun writePayloadToXrClipboard(context: Context, mimeType: String, bytes: ByteArray): Boolean {
+        val isImage = mimeType.startsWith("image/", ignoreCase = true)
+        return if (isImage) {
+            val dir = ClipboardImageProvider.sharedDir(context)
+            val gen = fileGen.incrementAndGet()
+            val file = File(dir, "clip_$gen.png")
+            try {
+                file.writeBytes(bytes)
+                dir.listFiles()?.forEach { old ->
+                    if (old.name.startsWith("clip_") && old.name != file.name && old.name != "clip_${gen - 1}.png") {
+                        old.delete()
+                    }
+                }
+            } catch (_: Exception) {
+                return false
+            }
+            val uri = ClipboardImageProvider.buildUri(file.name)
+            mainHandler.post {
+                try {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
+                    lastWrittenXrUriStr = uri.toString()
+                    lastWrittenXrImageUri = uri
+                    cm.setPrimaryClip(ClipData.newUri(context.contentResolver, "Desk2XR Image", uri))
+                } catch (_: Exception) {
+                }
+            }
+            true
+        } else {
+            val text = String(bytes, Charsets.UTF_8)
+            mainHandler.post {
+                try {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
+                    cm.setPrimaryClip(ClipData.newPlainText("Desk2XR", text))
+                } catch (_: Exception) {
+                }
+            }
+            true
+        }
+    }
+
+    fun checkLocalXrClipboardNow(context: Context) {
+        val ctx = context.applicationContext
+        appCtx = ctx
+        mainHandler.post {
+            try {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@post
+                val clip = cm.primaryClip ?: return@post
+                if (clip.itemCount <= 0) return@post
+                val item = clip.getItemAt(0) ?: return@post
+                val uri = item.uri
+                if (uri != null) {
+                    val uriStr = uri.toString()
+                    if (uriStr == lastWrittenXrUriStr) return@post
+                    val descType = (0 until clip.description.mimeTypeCount)
+                        .map { clip.description.getMimeType(it) }
+                        .firstOrNull { it.startsWith("image/", ignoreCase = true) }
+                    val resolvedType = try { ctx.contentResolver.getType(uri) } catch (_: Exception) { null }
+                    val isImg = (resolvedType?.startsWith("image/", ignoreCase = true) == true) || descType != null
+                    if (isImg) {
+                        ioExecutor.execute {
+                            val pngBytes = readImageUriAsPngBytes(ctx, uri) ?: return@execute
+                            val hash = sha256Hex16("I:", pngBytes)
+                            synchronized(syncLock) {
+                                if (hash == lastGlobalHash) return@execute
+                                lastGlobalHash = hash
+                            }
+                            fanOutToHosts("image/png", pngBytes, hash)
+                        }
+                    }
+                    return@post
+                }
+
+                val text = item.text?.toString()
+                    ?: item.coerceToText(ctx)?.toString()
+                    ?: return@post
+                if (text.isEmpty()) return@post
+                val utf8 = text.toByteArray(Charsets.UTF_8)
+                if (utf8.size > MAX_SYNC_BYTES) return@post
+                val hash = sha256Hex16("T:", utf8)
+                synchronized(syncLock) {
+                    if (hash == lastGlobalHash) return@post
+                    lastGlobalHash = hash
+                }
+                ioExecutor.execute {
+                    fanOutToHosts("text/plain; charset=utf-8", utf8, hash)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readImageUriAsPngBytes(context: Context, uri: Uri): ByteArray? {
+        val raw = try {
+            context.contentResolver.openInputStream(uri)?.use { ins ->
+                val bos = ByteArrayOutputStream()
+                val buf = ByteArray(16384)
+                var total = 0
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_SYNC_BYTES + 2 * 1024 * 1024) return null
+                    bos.write(buf, 0, n)
+                }
+                bos.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (raw.isEmpty()) return null
+        if (isPngSignature(raw) && raw.size <= MAX_SYNC_BYTES) {
+            return raw
+        }
+        val bmp = try {
+            BitmapFactory.decodeByteArray(raw, 0, raw.size)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        var curBmp: Bitmap = bmp
+        return try {
+            while (true) {
+                val out = ByteArrayOutputStream()
+                curBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                val png = out.toByteArray()
+                if (png.size <= MAX_SYNC_BYTES) {
+                    return png
+                }
+                if (curBmp.width < 128 || curBmp.height < 128) return null
+                val next = Bitmap.createScaledBitmap(
+                    curBmp,
+                    (curBmp.width * 3) / 4,
+                    (curBmp.height * 3) / 4,
+                    true
+                )
+                if (curBmp !== bmp) curBmp.recycle()
+                curBmp = next
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (curBmp !== bmp && !curBmp.isRecycled) curBmp.recycle()
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }
+
+    fun tryCommitCurrentImageToEditor(
+        context: Context,
+        ic: InputConnection,
+        editorInfo: EditorInfo?,
+    ): Boolean {
+        val uri = lastWrittenXrImageUri ?: return false
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        val primaryUri = try { cm.primaryClip?.getItemAt(0)?.uri } catch (_: Exception) { null }
+        if (primaryUri == null || primaryUri.toString() != uri.toString()) return false
+        val acceptedMimes = editorInfo?.contentMimeTypes ?: return false
+        val supportsPng = acceptedMimes.any {
+            ClipDescription.compareMimeTypes(it, "image/png") || ClipDescription.compareMimeTypes(it, "image/*")
+        }
+        if (!supportsPng) return false
+        return try {
+            val contentInfo = InputContentInfo(
+                uri,
+                ClipDescription("Desk2XR Image", arrayOf("image/png")),
+                null
+            )
+            ic.commitContent(contentInfo, InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun manualPasteAuraToHost(activity: Activity, ip: String, port: Int, token: String) {
+        val s = AppI18n.s(activity)
+        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = cm?.primaryClip
+        val item = if (clip != null && clip.itemCount > 0) clip.getItemAt(0) else null
+        if (item == null) {
+            Toast.makeText(activity, s.auraClipEmptyToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = item.uri
+        if (uri != null) {
+            ioExecutor.execute {
+                val pngBytes = readImageUriAsPngBytes(activity, uri)
+                val ok = if (pngBytes != null) {
+                    val hash = sha256Hex16("I:", pngBytes)
+                    synchronized(syncLock) { lastGlobalHash = hash }
+                    try {
+                        Desk2XRProtocol.pushHostClipboardPayload(ip, port, token, "image/png", pngBytes, paste = true)
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else {
+                    false
+                }
+                activity.runOnUiThread {
+                    val uiS = AppI18n.s(activity)
+                    Toast.makeText(
+                        activity,
+                        if (ok) uiS.pastedToPcToast else uiS.sendToPcFailedToast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            return
+        }
+
+        val clipText = (item.text ?: item.coerceToText(activity))?.toString()
+        if (clipText.isNullOrEmpty()) {
+            Toast.makeText(activity, s.auraClipEmptyToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        ioExecutor.execute {
+            val bytes = clipText.toByteArray(Charsets.UTF_8)
+            synchronized(syncLock) { lastGlobalHash = sha256Hex16("T:", bytes) }
+            val ok = try {
+                Desk2XRProtocol.pushHostClipboardPayload(ip, port, token, "text/plain; charset=utf-8", bytes, paste = true)
+            } catch (_: Exception) {
+                false
+            }
+            activity.runOnUiThread {
+                val uiS = AppI18n.s(activity)
+                Toast.makeText(
+                    activity,
+                    if (ok) uiS.pastedToPcToast else uiS.sendToPcFailedToast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun manualFetchHostToAura(activity: Activity, ip: String, port: Int, token: String) {
+        ioExecutor.execute {
+            val payload = try {
+                Desk2XRProtocol.fetchHostClipboardPayload(ip, port, token, MAX_SYNC_BYTES)
+            } catch (_: Exception) {
+                null
+            }
+            if (payload == null) {
+                activity.runOnUiThread {
+                    val uiS = AppI18n.s(activity)
+                    Toast.makeText(activity, uiS.fetchFromPcFailedToast, Toast.LENGTH_SHORT).show()
+                }
+                return@execute
+            }
+            val isImg = payload.mimeType.startsWith("image/", ignoreCase = true)
+            val hash = payload.hash.ifEmpty { sha256Hex16(if (isImg) "I:" else "T:", payload.bytes) }
+            synchronized(syncLock) {
+                if (hash.isNotEmpty()) lastGlobalHash = hash
+            }
+            writePayloadToXrClipboard(activity, payload.mimeType, payload.bytes)
+            activity.runOnUiThread {
+                val uiS = AppI18n.s(activity)
+                val msg = if (isImg) {
+                    "${uiS.copiedToAuraImageLabel} (${(payload.bytes.size / 1024).coerceAtLeast(1)} KB)"
+                } else {
+                    AppI18n.fmt(uiS.copiedToAuraFmt, String(payload.bytes, Charsets.UTF_8).length)
+                }
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun ingestSharedIntent(
+        context: Context,
+        intent: Intent,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        val ctx = context.applicationContext
+        init(ctx)
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        } ?: intent.clipData?.let { cd -> if (cd.itemCount > 0) cd.getItemAt(0)?.uri else null }
+
+        if (uri != null) {
+            ioExecutor.execute {
+                val pngBytes = readImageUriAsPngBytes(ctx, uri)
+                if (pngBytes == null || pngBytes.isEmpty()) {
+                    mainHandler.post { onComplete(false) }
+                    return@execute
+                }
+                val hash = sha256Hex16("I:", pngBytes)
+                synchronized(syncLock) {
+                    lastGlobalHash = hash
+                }
+                writePayloadToXrClipboard(ctx, "image/png", pngBytes)
+                var targets = collectActiveEndpoints()
+                if (targets.isEmpty()) {
+                    targets = discoverReachableSavedEndpoints(ctx)
+                }
+                if (targets.isNotEmpty()) {
+                    for (t in targets) {
+                        hostKnownHashes[t.hostKey] = hash
+                        try {
+                            Desk2XRProtocol.pushHostClipboardPayload(
+                                ip = t.ip,
+                                port = t.port,
+                                token = t.token,
+                                mimeType = "image/png",
+                                bytes = pngBytes,
+                                paste = false,
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                mainHandler.post { onComplete(true) }
+            }
+            return
+        }
+
+        val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            ?: intent.clipData?.let { cd -> if (cd.itemCount > 0) cd.getItemAt(0)?.text?.toString() else null }
+        if (!sharedText.isNullOrEmpty()) {
+            val bytes = sharedText.toByteArray(Charsets.UTF_8)
+            if (bytes.size <= MAX_SYNC_BYTES) {
+                ioExecutor.execute {
+                    val hash = sha256Hex16("T:", bytes)
+                    synchronized(syncLock) {
+                        lastGlobalHash = hash
+                    }
+                    writePayloadToXrClipboard(ctx, "text/plain; charset=utf-8", bytes)
+                    var targets = collectActiveEndpoints()
+                    if (targets.isEmpty()) {
+                        targets = discoverReachableSavedEndpoints(ctx)
+                    }
+                    for (t in targets) {
+                        hostKnownHashes[t.hostKey] = hash
+                        try {
+                            Desk2XRProtocol.pushHostClipboardPayload(
+                                ip = t.ip,
+                                port = t.port,
+                                token = t.token,
+                                mimeType = "text/plain; charset=utf-8",
+                                bytes = bytes,
+                                paste = false,
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                    mainHandler.post { onComplete(true) }
+                }
+                return
+            }
+        }
+        mainHandler.post { onComplete(false) }
+    }
+
+    private fun discoverReachableSavedEndpoints(context: Context): List<SyncHostEndpoint> {
+        val prefs = context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+        val saved = HostStore.loadAll(prefs)
+        val out = ArrayList<SyncHostEndpoint>()
+        for (sh in saved) {
+            val tok = sh.token
+            if (tok.isNullOrEmpty()) continue
+            var foundIp = ""
+            var foundPort = sh.port
+            var foundKey = sh.hostId
+            for (addr in sh.addresses) {
+                val disc = try {
+                    Desk2XRProtocol.fetchHostInfo(addr, sh.port, 900)
+                } catch (_: Exception) {
+                    null
+                }
+                if (disc != null) {
+                    foundIp = disc.ip
+                    foundPort = disc.port
+                    foundKey = disc.hostId.ifEmpty { sh.hostId }
+                    break
+                }
+            }
+            if (foundIp.isNotEmpty()) {
+                out.add(SyncHostEndpoint(foundKey, foundIp, foundPort, tok))
+            }
+        }
+        return out
+    }
+}
+
+class ShareToClipboardActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val incoming = intent
+        if (incoming == null || incoming.action != Intent.ACTION_SEND) {
+            finish()
+            return
+        }
+        ClipboardSyncCoordinator.ingestSharedIntent(this, incoming) { ok ->
+            val uiS = AppI18n.s(this)
+            val msg = if (ok) uiS.sharedToPcClipboardToast else uiS.sendToPcFailedToast
+            Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+            finish()
+        }
+    }
+}

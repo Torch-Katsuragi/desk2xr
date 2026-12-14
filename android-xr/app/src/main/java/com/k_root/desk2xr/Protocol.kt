@@ -20,6 +20,15 @@ data class HostUpdateStatus(
     val state: String = "idle",
     val progress: Int = 0,
     val error: String = "",
+    val clipSeq: Long = 0L,
+    val clipKind: String = "",
+    val clipHash: String = "",
+)
+
+data class HostClipboardPayload(
+    val mimeType: String,
+    val bytes: ByteArray,
+    val hash: String,
 )
 
 data class DiscoveredHost(
@@ -389,6 +398,9 @@ object Desk2XRProtocol {
         state = json.optString("update_state", "idle"),
         progress = json.optInt("update_progress", 0),
         error = json.optString("update_error", ""),
+        clipSeq = json.optLong("clip_seq", 0L),
+        clipKind = json.optString("clip_kind", ""),
+        clipHash = json.optString("clip_hash", ""),
     )
 
     fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
@@ -735,18 +747,80 @@ object Desk2XRProtocol {
     }
 
     fun pushHostClipboard(ip: String, port: Int, token: String, text: String, paste: Boolean, preserve: Boolean = false): Boolean {
+        return pushHostClipboardPayload(
+            ip = ip,
+            port = port,
+            token = token,
+            mimeType = "text/plain; charset=utf-8",
+            bytes = text.toByteArray(Charsets.UTF_8),
+            paste = paste,
+            preserve = preserve,
+        )
+    }
+
+    fun fetchHostClipboardPayload(
+        ip: String,
+        port: Int,
+        token: String,
+        maxBytes: Int = 10 * 1024 * 1024,
+    ): HostClipboardPayload? {
+        val url = URL("http://$ip:$port/api/clipboard?accept=any")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 3000
+            readTimeout = 8000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val contentLen = conn.contentLengthLong
+            if (contentLen > maxBytes.toLong()) return null
+            val mime = conn.getHeaderField("Content-Type")?.trim()?.ifEmpty { "text/plain; charset=utf-8" }
+                ?: "text/plain; charset=utf-8"
+            val hash = conn.getHeaderField("X-Desk2XR-Clip-Hash")?.trim() ?: ""
+            val bytes = conn.inputStream.use { ins ->
+                val bos = ByteArrayOutputStream()
+                val buf = ByteArray(16384)
+                var total = 0
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) return null
+                    bos.write(buf, 0, n)
+                }
+                bos.toByteArray()
+            }
+            return HostClipboardPayload(mimeType = mime, bytes = bytes, hash = hash)
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun pushHostClipboardPayload(
+        ip: String,
+        port: Int,
+        token: String,
+        mimeType: String,
+        bytes: ByteArray,
+        paste: Boolean,
+        preserve: Boolean = false,
+    ): Boolean {
         val url = URL("http://$ip:$port/api/clipboard?paste=${if (paste) 1 else 0}&preserve=${if (preserve) 1 else 0}")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 3000
-            readTimeout = 3000
+            readTimeout = 8000
             doOutput = true
             setRequestProperty("Authorization", "Bearer $token")
-            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            setRequestProperty("Content-Type", mimeType)
             setRequestProperty("Connection", "close")
         }
         try {
-            conn.outputStream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.outputStream.use { it.write(bytes) }
             return conn.responseCode in 200..299
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}

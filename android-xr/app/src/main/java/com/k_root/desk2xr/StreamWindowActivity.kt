@@ -136,6 +136,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     private var isCrossStreamSelected = false
 
+    private val crossDragLock = Any()
+    @Volatile
+    private var isCrossMonitorMouseDrag = false
+    @Volatile
+    private var cpmExtrapolatesOutOfBounds = false
+    private var dragVirtualNx = 0f
+    private var dragVirtualNy = 0f
+    private var prevMotionNx = 0f
+    private var prevMotionNy = 0f
+    @Volatile
+    private var dragDetachedByEdgeClamp = false
+    private var lastUnclampedMotionMs = 0L
+
     @Volatile
     var onStateChanged: (() -> Unit)? = null
 
@@ -198,6 +211,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
+        ClipboardSyncCoordinator.init(this)
         buildUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
         applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true)
@@ -207,6 +221,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     fun matchesHostKey(targetKey: String): Boolean {
         return targetKey.isNotEmpty() && (hostKey == targetKey || hostId == targetKey || hostIp == targetKey)
+    }
+
+    fun getSyncEndpointSnapshot(): ClipboardSyncCoordinator.SyncHostEndpoint? {
+        val key = hostKey.ifEmpty { hostIp }
+        val ip = hostIp
+        val tok = token
+        if (key.isEmpty() || ip.isEmpty() || tok.isEmpty()) return null
+        return ClipboardSyncCoordinator.SyncHostEndpoint(key, ip, hostPort, tok)
     }
 
     fun onTransportUpdated(newIp: String, newToken: String, isUsbWired: Boolean = newIp == "127.0.0.1") {
@@ -223,14 +245,24 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    private fun cancelCrossMonitorMouseDrag() {
+        synchronized(crossDragLock) {
+            isCrossMonitorMouseDrag = false
+            dragDetachedByEdgeClamp = false
+        }
+        StreamWindowRegistry.clearActiveMouseDragStream(this)
+    }
+
     override fun onPause() {
         super.onPause()
+        cancelCrossMonitorMouseDrag()
         pushWindowFocusState(forceUnfocused = true)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false
         PcKeyboardBridge.refreshRemoteStreamFocusState()
@@ -359,6 +391,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
             }
             if (!enabled) {
+                cancelCrossMonitorMouseDrag()
                 isCrossStreamSelected = false
                 clearTouchSlots()
                 enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
@@ -479,6 +512,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             markThisStreamInteracted()
+            ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
         } else {
             pushWindowFocusState(forceUnfocused = true)
         }
@@ -697,6 +731,39 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    fun onRawMouseDragDelta(dx: Int, dy: Int) {
+        if (!isCrossMonitorMouseDrag || srcType != "monitor") return
+        if (!touchInputEnabled || isSettingsOverlayVisible() || isFinishing || isDestroyed) return
+        val now = SystemClock.uptimeMillis()
+        var sendNx = 0f
+        var sendNy = 0f
+        var shouldSend = false
+        synchronized(crossDragLock) {
+            if (!isCrossMonitorMouseDrag) return
+            val motionFreshOutOfBounds = cpmExtrapolatesOutOfBounds && (now - lastUnclampedMotionMs) < 32L
+            if (motionFreshOutOfBounds) return
+            val nearEdgeX = (dragVirtualNx <= 0.01f && dx < 0) || (dragVirtualNx >= 0.99f && dx > 0)
+            val nearEdgeY = (dragVirtualNy <= 0.01f && dy < 0) || (dragVirtualNy >= 0.99f && dy > 0)
+            val motionStalled = (now - lastUnclampedMotionMs) >= 28L
+            if (dragDetachedByEdgeClamp || nearEdgeX || nearEdgeY || motionStalled) {
+                dragDetachedByEdgeClamp = true
+                val effW = (if (codecWidth > 0) codecWidth else initSrcW).coerceAtLeast(640).toFloat()
+                val effH = (if (codecHeight > 0) codecHeight else initSrcH).coerceAtLeast(480).toFloat()
+                dragVirtualNx = (dragVirtualNx + dx.toFloat() / effW).coerceIn(-8f, 9f)
+                dragVirtualNy = (dragVirtualNy + dy.toFloat() / effH).coerceIn(-8f, 9f)
+                if (dragVirtualNx in 0.015f..0.985f && dragVirtualNy in 0.015f..0.985f) {
+                    dragDetachedByEdgeClamp = false
+                }
+                sendNx = dragVirtualNx
+                sendNy = dragVirtualNy
+                shouldSend = true
+            }
+        }
+        if (shouldSend) {
+            enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, sendNx, sendNy)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun attachVideoInputListeners(targetView: View) {
         targetView.setOnTouchListener { v, ev ->
@@ -747,13 +814,30 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
                     else -> 1
                 }
+                if (srcType == "monitor") {
+                    synchronized(crossDragLock) {
+                        isCrossMonitorMouseDrag = true
+                        cpmExtrapolatesOutOfBounds = false
+                        dragDetachedByEdgeClamp = false
+                        prevMotionNx = stabNx
+                        prevMotionNy = stabNy
+                        dragVirtualNx = stabNx
+                        dragVirtualNy = stabNy
+                        lastUnclampedMotionMs = SystemClock.uptimeMillis()
+                    }
+                    StreamWindowRegistry.setActiveMouseDragStream(this)
+                } else {
+                    cancelCrossMonitorMouseDrag()
+                }
                 enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, activeTouchBtn, stabNx, stabNy)
                 return@setOnTouchListener true
             }
 
-            fun stabilizeSinglePointer(rawX: Float, rawY: Float): Pair<Float, Float> {
-                val rawNx = (rawX / w).coerceIn(0f, 1f)
-                val rawNy = (rawY / h).coerceIn(0f, 1f)
+            fun stabilizeSinglePointer(rawX: Float, rawY: Float, allowOutOfBounds: Boolean = false): Pair<Float, Float> {
+                val minBound = if (allowOutOfBounds) -8f else 0f
+                val maxBound = if (allowOutOfBounds) 9f else 1f
+                val rawNx = (rawX / w).coerceIn(minBound, maxBound)
+                val rawNy = (rawY / h).coerceIn(minBound, maxBound)
                 if (hwMouse) return rawNx to rawNy
                 if (!pinchDeadzoneBroken) {
                     val elapsed = ev.eventTime - pinchDownTimeMs
@@ -763,7 +847,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                     pinchDeadzoneBroken = true
                 }
-                return rawNx to rawNy
+                val outNx = if (allowOutOfBounds) (rawX / w).coerceIn(-8f, 9f) else rawNx.coerceIn(0f, 1f)
+                val outNy = if (allowOutOfBounds) (rawY / h).coerceIn(-8f, 9f) else rawNy.coerceIn(0f, 1f)
+                return outNx to outNy
             }
 
             if (currentGestureIsTouch) {
@@ -822,20 +908,81 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 return@setOnTouchListener true
             }
 
-            val (nx, ny) = stabilizeSinglePointer(ev.getX(0), ev.getY(0))
+            val allowCrossMonitor = (srcType == "monitor")
+            val (nx, ny) = stabilizeSinglePointer(ev.getX(0), ev.getY(0), allowOutOfBounds = allowCrossMonitor)
+            if (allowCrossMonitor && (nx < -0.04f || nx > 1.04f || ny < -0.04f || ny > 1.04f)) {
+                cpmExtrapolatesOutOfBounds = true
+            }
             when (action) {
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
                         twoFingerRightArmed = true
                     }
                 }
-                MotionEvent.ACTION_MOVE -> enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+                MotionEvent.ACTION_MOVE -> {
+                    var sendNx = nx
+                    var sendNy = ny
+                    var shouldSend = true
+                    if (allowCrossMonitor) {
+                        val now = SystemClock.uptimeMillis()
+                        synchronized(crossDragLock) {
+                            val motionAdvanced = kotlin.math.abs(nx - prevMotionNx) > 0.0003f ||
+                                kotlin.math.abs(ny - prevMotionNy) > 0.0003f
+                            prevMotionNx = nx
+                            prevMotionNy = ny
+                            if (cpmExtrapolatesOutOfBounds) {
+                                if (motionAdvanced) {
+                                    dragDetachedByEdgeClamp = false
+                                    dragVirtualNx = nx
+                                    dragVirtualNy = ny
+                                    lastUnclampedMotionMs = now
+                                } else if (dragDetachedByEdgeClamp) {
+                                    shouldSend = false
+                                }
+                            } else if (nx in 0.004f..0.996f && ny in 0.004f..0.996f) {
+                                if (motionAdvanced) {
+                                    lastUnclampedMotionMs = now
+                                }
+                                if (!dragDetachedByEdgeClamp || (dragVirtualNx in -0.02f..1.02f && dragVirtualNy in -0.02f..1.02f)) {
+                                    dragDetachedByEdgeClamp = false
+                                    dragVirtualNx = nx
+                                    dragVirtualNy = ny
+                                } else {
+                                    shouldSend = false
+                                }
+                            } else if (dragDetachedByEdgeClamp) {
+                                shouldSend = false
+                            } else {
+                                dragVirtualNx = nx
+                                dragVirtualNy = ny
+                            }
+                        }
+                    }
+                    if (shouldSend) {
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, sendNx, sendNy)
+                    }
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, nx, ny)
+                    var upNx = nx
+                    var upNy = ny
+                    if (allowCrossMonitor) {
+                        synchronized(crossDragLock) {
+                            if (dragDetachedByEdgeClamp && !cpmExtrapolatesOutOfBounds) {
+                                upNx = dragVirtualNx
+                                upNy = dragVirtualNy
+                            }
+                            isCrossMonitorMouseDrag = false
+                            dragDetachedByEdgeClamp = false
+                        }
+                        StreamWindowRegistry.clearActiveMouseDragStream(this)
+                    }
+                    enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, upNx, upNy)
                     if (twoFingerRightArmed) {
                         twoFingerRightArmed = false
-                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
-                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, nx, ny)
+                        val rcNx = upNx.coerceIn(-8f, 9f)
+                        val rcNy = upNy.coerceIn(-8f, 9f)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 2, rcNx, rcNy)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, rcNx, rcNy)
                     }
                     activeTouchBtn = 1
                 }

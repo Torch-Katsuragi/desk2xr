@@ -18,7 +18,7 @@ Key Features:
 - Home Space Multi-Window Coexistence: Place each PC monitor or app window as a separate spatial window
 - Virtual Displays & AR-Only Mode: Integrates with Virtual Display Driver (MttVDD) for up to 4 virtual screens with physical monitors turned off, plus drag-and-drop monitor layout rearrangement from XR
 - 10-bit HEVC (Main10) 60/72fps Low-Latency Streaming: NVIDIA NVENC D3D11 zero-copy with Media Foundation fallback
-- Multi-Touch, Mouse & PC Input-to-XR Bridge: 10-point multi-touch / mouse toggle, Bluetooth keyboard support, plus temporary PC mouse & physical keyboard (Windows IME conversion) forwarding ("PC Input -> XR") across native XR apps and streamed PC monitors with two-way clipboard sync
+- Multi-Touch, Mouse & PC Input-to-XR Bridge: 10-point multi-touch / mouse toggle, Bluetooth keyboard support, plus temporary PC mouse & physical keyboard (Windows IME conversion) forwarding ("PC Input -> XR") across native XR apps and streamed PC monitors with two-way text & image clipboard sync (including zero-touch XR screenshot-to-PC clipboard sync)
 - Two-Way Audio: PC audio playback on XR with volume boost and auto-mute PC, plus XR mic forwarding to PC
 - 35-Language UI Support: Auto-detects OS locale with manual switching
 

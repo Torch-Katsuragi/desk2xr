@@ -32,6 +32,8 @@ object AudioBridge {
         private set
     @Volatile var mutePcOn: Boolean = true
         private set
+    @Volatile var volumePercent: Int = 100
+        private set
     @Volatile var boostDb: Int = 6
         private set
 
@@ -78,11 +80,21 @@ object AudioBridge {
         listeners.remove(l)
     }
 
+    fun setVolumePercent(pct: Int) {
+        volumePercent = pct.coerceIn(0, 200)
+        notifyListeners()
+    }
+
     fun setBoostDb(db: Int) {
         boostDb = when {
             db >= 12 -> 12
             db >= 6 -> 6
             else -> 0
+        }
+        volumePercent = when (boostDb) {
+            12 -> 200
+            6 -> 135
+            else -> 100
         }
         notifyListeners()
     }
@@ -331,7 +343,7 @@ object AudioBridge {
                                 }
                                 val curTrack = track
                                 if (curTrack != null) {
-                                    applyStereoBoostAndLimit(pcmBuf, plen, boostDb, limiterEnv)
+                                    applyStereoVolumeAndLimit(pcmBuf, plen, volumePercent, limiterEnv)
                                     curTrack.write(pcmBuf, 0, plen)
                                 }
                             }
@@ -435,12 +447,36 @@ object AudioBridge {
         return tb.build().also { it.play() }
     }
 
-    private fun applyStereoBoostAndLimit(buf: ByteArray, byteLen: Int, db: Int, envState: FloatArray) {
-        if (db <= 0) {
+    private fun applyStereoVolumeAndLimit(buf: ByteArray, byteLen: Int, volPct: Int, envState: FloatArray) {
+        val pct = volPct.coerceIn(0, 200)
+        if (pct == 0) {
+            java.util.Arrays.fill(buf, 0, byteLen, 0.toByte())
             envState[0] = 1.0f
             return
         }
-        val linearGain = if (db >= 12) 4.0f else 2.0f
+        if (pct == 100) {
+            envState[0] = 1.0f
+            return
+        }
+        if (pct < 100) {
+            val norm = pct / 100f
+            val linearGain = norm * norm
+            envState[0] = 1.0f
+            var i = 0
+            while (i + 3 < byteLen) {
+                val sL = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
+                val sR = ((buf[i + 3].toInt() shl 8) or (buf[i + 2].toInt() and 0xFF)).toShort().toInt()
+                val outL = (sL * linearGain).toInt().coerceIn(-32767, 32767)
+                val outR = (sR * linearGain).toInt().coerceIn(-32767, 32767)
+                buf[i] = (outL and 0xFF).toByte()
+                buf[i + 1] = ((outL shr 8) and 0xFF).toByte()
+                buf[i + 2] = (outR and 0xFF).toByte()
+                buf[i + 3] = ((outR shr 8) and 0xFF).toByte()
+                i += 4
+            }
+            return
+        }
+        val linearGain = 1.0f + ((pct - 100) / 100f) * 3.0f
         var env = envState[0]
         val thresh = 27850f
         val ceiling = 32700f

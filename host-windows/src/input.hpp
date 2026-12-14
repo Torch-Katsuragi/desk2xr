@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -152,107 +153,67 @@ inline void inject_unicode_unit(uint16_t utf16Unit) {
     send_inputs_smart(inps, 2);
 }
 
-inline bool open_clipboard_retry() {
-    for (int i = 0; i < 5; ++i) {
-        if (OpenClipboard(nullptr)) return true;
-        Sleep(10);
-    }
-    return false;
-}
+} // namespace desk2xr
 
-inline bool get_clipboard_utf8(std::string& outText) {
-    outText.clear();
-    if (!open_clipboard_retry()) return false;
-    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-    if (hData) {
-        const wchar_t* ws = static_cast<const wchar_t*>(GlobalLock(hData));
-        if (ws) {
-            int wlen = static_cast<int>(std::wcslen(ws));
-            if (wlen > 0) {
-                int ulen = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
-                if (ulen > 0) {
-                    outText.resize(static_cast<size_t>(ulen));
-                    WideCharToMultiByte(CP_UTF8, 0, ws, wlen, outText.data(), ulen, nullptr, nullptr);
-                }
-            }
-            GlobalUnlock(hData);
-        }
-    }
-    CloseClipboard();
-    return true;
-}
+#include "clipboard_win.hpp"
 
-inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV, bool preservePrevious = false) {
-    std::string prevText;
-    bool hadPrev = false;
-    if (sendCtrlV && preservePrevious) {
-        hadPrev = get_clipboard_utf8(prevText);
-    }
+namespace desk2xr {
 
-    int wlen = utf8Text.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
-    if (!utf8Text.empty() && wlen <= 0) return false;
-
-    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(wlen + 1) * sizeof(wchar_t));
-    if (!hMem) return false;
-    wchar_t* dst = static_cast<wchar_t*>(GlobalLock(hMem));
-    if (!dst) {
-        GlobalFree(hMem);
-        return false;
-    }
-    if (wlen > 0) {
-        MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), dst, wlen);
-    }
-    dst[wlen] = L'\0';
-    GlobalUnlock(hMem);
-
-    if (!open_clipboard_retry()) {
-        GlobalFree(hMem);
-        return false;
-    }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
-        CloseClipboard();
-        GlobalFree(hMem);
-        return false;
-    }
-    CloseClipboard();
-
-    if (sendCtrlV) {
-        Sleep(15);
-        INPUT inps[4]{};
-        inps[0].type = INPUT_KEYBOARD;
-        inps[0].ki.wVk = VK_LCONTROL;
-        inps[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC));
-
-        inps[1].type = INPUT_KEYBOARD;
-        inps[1].ki.wVk = 'V';
-        inps[1].ki.wScan = static_cast<WORD>(MapVirtualKeyW('V', MAPVK_VK_TO_VSC));
-
-        inps[2] = inps[1];
-        inps[2].ki.dwFlags = KEYEVENTF_KEYUP;
-
-        inps[3] = inps[0];
-        inps[3].ki.dwFlags = KEYEVENTF_KEYUP;
-        send_inputs_smart(inps, 4);
-
-        if (preservePrevious && hadPrev && !prevText.empty()) {
-            std::thread([prev = std::move(prevText)]() {
-                Sleep(65);
-                set_clipboard_utf8(prev, false, false);
-            }).detach();
-        }
-    }
-    return true;
-}
-
-inline void inject_mouse_for_rect(uint16_t cmd, int16_t btnOrDelta, float normX, float normY, const RECT& targetRect) {
-    float cx = std::clamp(normX, 0.0f, 1.0f);
-    float cy = std::clamp(normY, 0.0f, 1.0f);
-
+inline bool compute_mouse_desktop_pixel(
+    float normX,
+    float normY,
+    const RECT& targetRect,
+    bool allowOutOfRect,
+    int& outPx,
+    int& outPy
+) {
+    if (!std::isfinite(normX) || !std::isfinite(normY)) return false;
+    float cx = allowOutOfRect ? std::clamp(normX, -8.0f, 9.0f) : std::clamp(normX, 0.0f, 1.0f);
+    float cy = allowOutOfRect ? std::clamp(normY, -8.0f, 9.0f) : std::clamp(normY, 0.0f, 1.0f);
     int rw = std::max<int>(1, targetRect.right - targetRect.left);
     int rh = std::max<int>(1, targetRect.bottom - targetRect.top);
-    int px = targetRect.left + static_cast<int>(cx * static_cast<float>(rw - 1));
-    int py = targetRect.top + static_cast<int>(cy * static_cast<float>(rh - 1));
+    outPx = targetRect.left + static_cast<int>(std::lround(static_cast<double>(cx) * static_cast<double>(rw - 1)));
+    outPy = targetRect.top + static_cast<int>(std::lround(static_cast<double>(cy) * static_cast<double>(rh - 1)));
+    return true;
+}
+
+inline bool test_cross_monitor_mouse_projection() {
+    RECT r1{ 0, 0, 2560, 1600 };
+    int px = 0, py = 0;
+    if (!compute_mouse_desktop_pixel(1.5f, -0.5f, r1, false, px, py)) return false;
+    if (px != 2559 || py != 0) return false;
+    if (!compute_mouse_desktop_pixel(1.5f, 0.5f, r1, true, px, py)) return false;
+    if (px < 3838 || px > 3840 || py < 799 || py > 801) return false;
+    if (!compute_mouse_desktop_pixel(-0.5f, 0.25f, r1, true, px, py)) return false;
+    if (px > -1279 || px < -1281) return false;
+    if (compute_mouse_desktop_pixel(std::numeric_limits<float>::quiet_NaN(), 0.5f, r1, true, px, py)) return false;
+    return true;
+}
+
+inline void inject_mouse_for_rect(
+    uint16_t cmd,
+    int16_t btnOrDelta,
+    float normX,
+    float normY,
+    const RECT& targetRect,
+    bool allowOutOfRect = false
+) {
+    int px = 0, py = 0;
+    if (!compute_mouse_desktop_pixel(normX, normY, targetRect, allowOutOfRect, px, py)) return;
+
+    if (allowOutOfRect && (normX < 0.0f || normX > 1.0f || normY < 0.0f || normY > 1.0f)) {
+        HMONITOR hmNear = MonitorFromPoint(POINT{ px, py }, MONITOR_DEFAULTTONEAREST);
+        if (hmNear) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hmNear, &mi) &&
+                mi.rcMonitor.right > mi.rcMonitor.left &&
+                mi.rcMonitor.bottom > mi.rcMonitor.top) {
+                px = std::clamp<int>(px, mi.rcMonitor.left, mi.rcMonitor.right - 1);
+                py = std::clamp<int>(py, mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
+            }
+        }
+    }
 
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);

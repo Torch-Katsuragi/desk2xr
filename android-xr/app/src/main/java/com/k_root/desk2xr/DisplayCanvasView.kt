@@ -313,6 +313,13 @@ class DisplayCanvasView(context: Context) : View(context) {
                 invalidate()
             }
         }
+    var drawOuterFrame: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
 
     var onMonitorTap: ((MonitorItem) -> Unit)? = null
     var onMonitorGearTap: ((MonitorItem) -> Unit)? = null
@@ -693,10 +700,12 @@ class DisplayCanvasView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val stageRect = RectF(dp(1f), dp(1f), w - dp(1f), h - dp(1f))
-        val stageRadius = dp(14f)
-        canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBgPaint)
-        canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBorderPaint)
+        if (drawOuterFrame) {
+            val stageRect = RectF(dp(1f), dp(1f), w - dp(1f), h - dp(1f))
+            val stageRadius = dp(14f)
+            canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBgPaint)
+            canvas.drawRoundRect(stageRect, stageRadius, stageRadius, stageBorderPaint)
+        }
 
         val s = AppI18n.s(context)
         drawLegend(canvas, w, s)

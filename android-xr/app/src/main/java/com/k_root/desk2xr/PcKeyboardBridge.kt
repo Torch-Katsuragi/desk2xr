@@ -37,6 +37,8 @@ object PcKeyboardBridge {
     const val CMD_EDITOR_STATE = 8
     const val CMD_BRIDGE_CAPS = 9
     const val CMD_RAW_KEY = 10
+    const val CMD_RAW_MOUSE_DELTA = 11
+    const val CMD_CLIPBOARD_CHANGED = 12
 
     const val EDITOR_FLAG_ACTIVE = 0x0001
     const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
@@ -293,6 +295,14 @@ object PcKeyboardBridge {
         }
     }
 
+    fun activeSyncEndpoint(): ClipboardSyncCoordinator.SyncHostEndpoint? {
+        val ip = currentIp
+        val tok = currentToken
+        val key = currentHostId.ifEmpty { ip }
+        if (!isRunning || key.isEmpty() || ip.isEmpty() || tok.isEmpty()) return null
+        return ClipboardSyncCoordinator.SyncHostEndpoint(key, ip, currentPort, tok)
+    }
+
     fun sendSetPcClipboard(text: String) {
         if (!isRunning || text.isEmpty()) return
         sendQueue.offer(buildPacket(CMD_SET_PC_CLIPBOARD, 0, text.toByteArray(Charsets.UTF_8)))
@@ -482,6 +492,36 @@ object PcKeyboardBridge {
                         continue
                     }
 
+                    if (cmd == CMD_RAW_MOUSE_DELTA) {
+                        if (payloadBytes.size >= 4) {
+                            val dbb = ByteBuffer.wrap(payloadBytes, 0, 4).order(ByteOrder.LITTLE_ENDIAN)
+                            val dx = dbb.short.toInt()
+                            val dy = dbb.short.toInt()
+                            if (dx != 0 || dy != 0) {
+                                StreamWindowRegistry.dispatchActiveDragMouseDelta(dx, dy)
+                            }
+                        }
+                        continue
+                    }
+
+                    if (cmd == CMD_CLIPBOARD_CHANGED) {
+                        val meta = String(payloadBytes, Charsets.UTF_8)
+                        val sep = meta.indexOf(':')
+                        if (sep > 0) {
+                            val kind = meta.substring(0, sep)
+                            val hash = meta.substring(sep + 1)
+                            ClipboardSyncCoordinator.onInstantHostClipboardNotification(
+                                hostKey = currentHostId.ifEmpty { currentIp },
+                                ip = currentIp,
+                                port = currentPort,
+                                token = currentToken,
+                                kind = kind,
+                                hash = hash,
+                            )
+                        }
+                        continue
+                    }
+
                     handleIncomingCommand(cmd, arg1, payloadBytes)
                 }
             } catch (e: Exception) {
@@ -540,6 +580,7 @@ object PcKeyboardBridge {
     private fun copyToXrClipboard(text: String) {
         if (text.isEmpty()) return
         val ctx = appCtx ?: return
+        ClipboardSyncCoordinator.markTextWrittenToXr(text)
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText("Desk2XR PC Keyboard", text))
     }

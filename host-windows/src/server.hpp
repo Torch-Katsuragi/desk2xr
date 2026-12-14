@@ -353,6 +353,7 @@ public:
 
     void stop() {
         m_stop.store(true);
+        ClipboardWatcher::instance().stop();
         HostUpdater::instance().stop();
         m_usbBridge.stop();
         m_mdns.stop();
@@ -371,6 +372,9 @@ public:
 
     bool run() {
         HostUpdater::instance().start_background_checker();
+        ClipboardWatcher::instance().start([](const ClipboardSnapshot&) {
+            PcKeyboardBridgeSession::notify_local_clipboard_changed();
+        });
         m_displayMgr.start();
         m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
         m_usbBridge.start(m_tcpPort);
@@ -510,7 +514,8 @@ private:
                                         std::chrono::steady_clock::now().time_since_epoch()
                                     ).count();
                                     target->lastInputMs.store(nowMs, std::memory_order_relaxed);
-                                    inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, kui.kdi.norm_x, kui.kdi.norm_y, liveRect);
+                                    bool allowOut = !target->isWindowStream.load(std::memory_order_relaxed);
+                                    inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, kui.kdi.norm_x, kui.kdi.norm_y, liveRect, allowOut);
                                 }
                             }
                         }
@@ -567,12 +572,19 @@ private:
         send_all(s, resp.data(), resp.size());
     }
 
-    void send_http_binary(SOCKET s, const char* contentType, const void* data, size_t len) {
+    void send_http_binary(
+        SOCKET s,
+        const char* contentType,
+        const void* data,
+        size_t len,
+        const std::string& extraHeaderLines = ""
+    ) {
         std::ostringstream oss;
         oss << "HTTP/1.1 200 OK\r\n"
             << "Content-Type: " << contentType << "\r\n"
             << "Content-Length: " << len << "\r\n"
             << "Cache-Control: no-cache\r\n"
+            << extraHeaderLines
             << "Connection: close\r\n\r\n";
         std::string hdr = oss.str();
         if (send_all(s, hdr.data(), hdr.size()) && len > 0) {
@@ -620,21 +632,33 @@ private:
         std::string method, target;
         lineIss >> method >> target;
 
+        std::string path = target;
+        size_t qPos = path.find('?');
+        if (qPos != std::string::npos) path = path.substr(0, qPos);
+
         size_t clPos = headerBlock.find("Content-Length:");
         if (clPos == std::string::npos) clPos = headerBlock.find("content-length:");
         if (clPos != std::string::npos) {
             size_t eol = headerBlock.find("\r\n", clPos);
-            int contentLen = std::atoi(headerBlock.substr(clPos + 15, eol - (clPos + 15)).c_str());
-            while (static_cast<int>(body.size()) < contentLen && body.size() < 65536) {
-                int n = recv(s, chBuf, sizeof(chBuf), 0);
-                if (n <= 0) break;
-                body.append(chBuf, n);
+            long long contentLen = std::atoll(headerBlock.substr(clPos + 15, eol - (clPos + 15)).c_str());
+            const size_t maxBodyBytes = (path == "/api/clipboard") ? MAX_CLIPBOARD_HTTP_BODY : 65536u;
+            if (contentLen > static_cast<long long>(maxBodyBytes)) {
+                send_http_json(s, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
+                return;
+            }
+            if (contentLen > 0) {
+                size_t want = static_cast<size_t>(contentLen);
+                body.reserve(want);
+                std::vector<char> bodyBuf(32768);
+                while (body.size() < want) {
+                    size_t rem = want - body.size();
+                    int toRead = static_cast<int>(std::min<size_t>(rem, bodyBuf.size()));
+                    int n = recv(s, bodyBuf.data(), toRead, 0);
+                    if (n <= 0) break;
+                    body.append(bodyBuf.data(), static_cast<size_t>(n));
+                }
             }
         }
-
-        std::string path = target;
-        size_t qPos = path.find('?');
-        if (qPos != std::string::npos) path = path.substr(0, qPos);
 
         if (method == "GET" && path == "/api/info") {
             auto addrs = get_local_ipv4_addresses();
@@ -729,10 +753,15 @@ private:
 
         if (method == "GET" && path == "/api/ping") {
             auto upd = HostUpdater::instance().snapshot();
-            std::string json = std::string("{\"ok\":true,\"ar_only_mode\":") +
-                (m_displayMgr.is_ar_only_mode() ? "true," : "false,") +
-                upd.to_json_fields() + "}";
-            send_http_json(s, 200, "OK", json);
+            auto clip = ClipboardWatcher::instance().snapshot();
+            std::ostringstream oss;
+            oss << "{\"ok\":true,\"ar_only_mode\":"
+                << (m_displayMgr.is_ar_only_mode() ? "true," : "false,")
+                << upd.to_json_fields()
+                << ",\"clip_seq\":" << clip.seq
+                << ",\"clip_kind\":\"" << json_escape(clip.kind) << "\""
+                << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\"}";
+            send_http_json(s, 200, "OK", oss.str());
             return;
         }
 
@@ -981,6 +1010,19 @@ private:
         }
 
         if (method == "GET" && path == "/api/clipboard") {
+            if (get_query_param(target, "accept") == "any") {
+                std::string mime;
+                std::vector<uint8_t> bytes;
+                std::string hash;
+                if (!ClipboardWatcher::instance().fetch_current_payload(mime, bytes, hash)) {
+                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
+                } else {
+                    std::string extraHdr = hash.empty() ? "" : ("X-Desk2XR-Clip-Hash: " + hash + "\r\n");
+                    send_http_binary(s, mime.empty() ? "text/plain; charset=utf-8" : mime.c_str(),
+                                     bytes.data(), bytes.size(), extraHdr);
+                }
+                return;
+            }
             std::string txt;
             if (!get_clipboard_utf8(txt)) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
@@ -993,7 +1035,25 @@ private:
         if (method == "POST" && path == "/api/clipboard") {
             bool doPaste = (get_query_param(target, "paste") == "1");
             bool preserve = (get_query_param(target, "preserve") == "1");
-            if (!set_clipboard_utf8(body, doPaste, preserve)) {
+            std::string ctLower;
+            {
+                std::string hdrLower = headerBlock;
+                std::transform(hdrLower.begin(), hdrLower.end(), hdrLower.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                size_t ctPos = hdrLower.find("content-type:");
+                if (ctPos != std::string::npos) {
+                    size_t ctEol = hdrLower.find("\r\n", ctPos);
+                    ctLower = hdrLower.substr(ctPos + 13, ctEol - (ctPos + 13));
+                }
+            }
+            bool ok = false;
+            if (ctLower.find("image/png") != std::string::npos) {
+                ok = set_clipboard_png(body.data(), body.size(), doPaste);
+            } else {
+                ok = set_clipboard_utf8(body, doPaste, preserve);
+            }
+            if (!ok) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_set_failed\"}");
             } else {
                 send_http_json(s, 200, "OK", "{\"ok\":true}");
@@ -1141,6 +1201,7 @@ private:
         };
         auto udpTarget = std::make_shared<UdpStreamTarget>();
         udpTarget->key = udpKey;
+        udpTarget->isWindowStream.store(isWindow, std::memory_order_relaxed);
         udpTarget->lastInputMs.store(now_steady_ms());
         {
             std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
@@ -1318,7 +1379,9 @@ private:
                                 }
                             }
                         }
-                        inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect);
+                        bool allowOut = !isWindow && !streamShowingSecure.load(std::memory_order_relaxed) &&
+                                        (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
+                        inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
                     } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
                         bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);
                         float inNx = pkt.norm_x;
@@ -1822,6 +1885,7 @@ private:
         std::atomic<uint32_t> lastSeq{ 0 };
         std::atomic<int64_t> lastInputMs{ 0 };
         std::atomic<bool> showingSecure{ false };
+        std::atomic<bool> isWindowStream{ false };
         std::mutex rectMtx;
         RECT liveRect{};
     };

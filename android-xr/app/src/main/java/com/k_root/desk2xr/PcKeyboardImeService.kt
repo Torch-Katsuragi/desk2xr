@@ -44,6 +44,7 @@ class PcKeyboardImeService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        ClipboardSyncCoordinator.init(this)
         PcKeyboardBridge.addListener(bridgeListener)
     }
 
@@ -148,6 +149,7 @@ class PcKeyboardImeService : InputMethodService() {
         if (editable || externalApp) {
             PcKeyboardBridge.sendEditorState(editable, externalWindowFocused = externalApp)
         }
+        ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
         updateBarUi()
     }
 
@@ -336,10 +338,11 @@ class PcKeyboardImeService : InputMethodService() {
                 ic.finishComposingText()
                 hasActiveComposing = false
                 if (payload.isNotEmpty()) {
+                    ClipboardSyncCoordinator.markTextWrittenToXr(payload)
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR PC Paste", payload))
                     ic.commitText(payload, 1)
-                } else {
+                } else if (!ClipboardSyncCoordinator.tryCommitCurrentImageToEditor(this, ic, currentInputEditorInfo)) {
                     ic.performContextMenuAction(android.R.id.paste)
                 }
                 return true
@@ -367,6 +370,7 @@ class PcKeyboardImeService : InputMethodService() {
 
     private fun syncXrClipboardBackToPc() {
         mainHandler.postDelayed({
+            ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@postDelayed
             val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: return@postDelayed
             if (text.isNotEmpty()) {

@@ -45,7 +45,9 @@ constexpr uint16_t KDK_CMD_CLIENT_STOP      = 6;
 constexpr uint16_t KDK_CMD_SET_PC_CLIPBOARD = 7;
 constexpr uint16_t KDK_CMD_EDITOR_STATE     = 8;
 constexpr uint16_t KDK_CMD_BRIDGE_CAPS      = 9;
-constexpr uint16_t KDK_CMD_RAW_KEY          = 10;
+constexpr uint16_t KDK_CMD_RAW_KEY           = 10;
+constexpr uint16_t KDK_CMD_RAW_MOUSE_DELTA   = 11;
+constexpr uint16_t KDK_CMD_CLIPBOARD_CHANGED = 12;
 
 constexpr uint16_t KDK_EDITOR_FLAG_ACTIVE          = 0x0001u;
 constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002u;
@@ -132,14 +134,21 @@ inline bool test_kdk_protocol_roundtrip() {
     auto rkPkt = serialize_kdk_packet(KDK_CMD_RAW_KEY, 0x01C0u, rawSc);
     KdkHeader rkHdr{};
     if (!parse_kdk_header(rkPkt.data(), rkPkt.size(), rkHdr)) return false;
-    return rkHdr.cmd == KDK_CMD_RAW_KEY && rkHdr.arg1 == 0x01C0u && rkHdr.payloadLen == 2 &&
-           static_cast<uint8_t>(rkPkt[sizeof(KdkHeader)]) == 0x1Au;
+    if (rkHdr.cmd != KDK_CMD_RAW_KEY || rkHdr.arg1 != 0x01C0u || rkHdr.payloadLen != 2 ||
+        static_cast<uint8_t>(rkPkt[sizeof(KdkHeader)]) != 0x1Au) {
+        return false;
+    }
+    auto ccPkt = serialize_kdk_packet(KDK_CMD_CLIPBOARD_CHANGED, 0, "image:0123456789abcdef");
+    KdkHeader ccHdr{};
+    if (!parse_kdk_header(ccPkt.data(), ccPkt.size(), ccHdr)) return false;
+    return ccHdr.cmd == KDK_CMD_CLIPBOARD_CHANGED && ccHdr.payloadLen == 22;
 }
 
 class PcKeyboardBridgeSession {
 public:
     static constexpr UINT WM_BRIDGE_HOST_STOP      = WM_APP + 1;
     static constexpr UINT WM_BRIDGE_EDITOR_CHANGED = WM_APP + 3;
+    static constexpr UINT WM_BRIDGE_CLIP_CHANGED   = WM_APP + 6;
 
     static void set_host_gui_window(HWND guiHwnd, HWND stopBtnHwnd, UINT notifyMsg) {
         host_gui_hwnd().store(guiHwnd, std::memory_order_relaxed);
@@ -198,6 +207,14 @@ public:
         HWND hw = active_hwnd();
         if (hw && IsWindow(hw)) {
             PostMessageW(hw, WM_BRIDGE_EDITOR_CHANGED, 0, 0);
+        }
+    }
+
+    static void notify_local_clipboard_changed() {
+        std::lock_guard<std::mutex> lk(active_mutex());
+        HWND hw = active_hwnd();
+        if (hw && IsWindow(hw)) {
+            PostMessageW(hw, WM_BRIDGE_CLIP_CHANGED, 0, 0);
         }
     }
 
@@ -322,6 +339,9 @@ private:
         uint8_t mouseButtonsMask = 0;
         int wheelAccum = 0;
         int hwheelAccum = 0;
+        int dragDeltaDx = 0;
+        int dragDeltaDy = 0;
+        int64_t lastDragDeltaMs = 0;
         UhidAdbBridge uhid;
         bool uhidActive = false;
         std::thread readerThread;
@@ -414,6 +434,22 @@ private:
                 off += static_cast<size_t>(n);
             }
             return true;
+        }
+
+        void flush_drag_delta(uint8_t btnMask) {
+            if (dragDeltaDx == 0 && dragDeltaDy == 0) return;
+            int16_t sdx = static_cast<int16_t>(std::clamp(dragDeltaDx, -32767, 32767));
+            int16_t sdy = static_cast<int16_t>(std::clamp(dragDeltaDy, -32767, 32767));
+            dragDeltaDx = 0;
+            dragDeltaDy = 0;
+            lastDragDeltaMs = now_ms();
+            char dbuf[4] = {
+                static_cast<char>(static_cast<uint16_t>(sdx) & 0xFFu),
+                static_cast<char>((static_cast<uint16_t>(sdx) >> 8) & 0xFFu),
+                static_cast<char>(static_cast<uint16_t>(sdy) & 0xFFu),
+                static_cast<char>((static_cast<uint16_t>(sdy) >> 8) & 0xFFu)
+            };
+            send_packet(KDK_CMD_RAW_MOUSE_DELTA, btnMask, std::string(dbuf, 4));
         }
 
         static bool recv_exact_sock(SOCKET s, void* buf, size_t len) {
@@ -614,7 +650,8 @@ private:
                     }
                     const RAWMOUSE& rm = raw->data.mouse;
                     USHORT bf = rm.usButtonFlags;
-                    uint8_t mask = self->mouseButtonsMask;
+                    uint8_t prevMask = self->mouseButtonsMask;
+                    uint8_t mask = prevMask;
                     if (bf & RI_MOUSE_LEFT_BUTTON_DOWN)   mask |= 0x01;
                     if (bf & RI_MOUSE_LEFT_BUTTON_UP)     mask &= static_cast<uint8_t>(~0x01);
                     if (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)  mask |= 0x02;
@@ -647,6 +684,19 @@ private:
                     }
                     if (dx != 0 || dy != 0 || wSteps != 0 || hwSteps != 0) {
                         self->uhid.push_mouse_delta(dx, dy, wSteps, hwSteps);
+                    }
+                    if ((mask & 0x07u) != 0) {
+                        if (dx != 0 || dy != 0) {
+                            self->dragDeltaDx += dx;
+                            self->dragDeltaDy += dy;
+                            if (now_ms() - self->lastDragDeltaMs >= 8) {
+                                self->flush_drag_delta(mask);
+                            }
+                        }
+                    } else if ((prevMask & 0x07u) != 0) {
+                        self->flush_drag_delta(prevMask);
+                        self->dragDeltaDx = 0;
+                        self->dragDeltaDy = 0;
                     }
                     return 0;
                 }
@@ -684,6 +734,14 @@ private:
                         self->claim_foreground_focus();
                     } else if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
                         SetForegroundWindow(self->prevNonSelfFg);
+                    }
+                    return 0;
+                }
+
+                case WM_BRIDGE_CLIP_CHANGED: {
+                    auto snap = ClipboardWatcher::instance().snapshot();
+                    if (!snap.hash.empty() && snap.kind != "none") {
+                        self->send_packet(KDK_CMD_CLIPBOARD_CHANGED, 0, snap.kind + ":" + snap.hash);
                     }
                     return 0;
                 }

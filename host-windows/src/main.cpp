@@ -239,10 +239,10 @@ int run_self_test() {
         }
     }
 
-    // KDK1 keyboard bridge protocol roundtrip self-test
+    // KDK1 keyboard bridge protocol & cross-monitor projection self-tests
     {
-        if (!test_kdk_protocol_roundtrip() || !test_vk_to_hid_mapping()) {
-            std::fprintf(stderr, "FAIL [kb_bridge]: KDK1/UHID protocol self-test failed\n");
+        if (!test_kdk_protocol_roundtrip() || !test_vk_to_hid_mapping() || !test_cross_monitor_mouse_projection()) {
+            std::fprintf(stderr, "FAIL [kb_bridge]: KDK1/UHID/mouse-projection self-test failed\n");
             return 9;
         }
         std::printf("PASS [kb_bridge]: KDK1 & UHID HID mapping verified\n");
@@ -351,6 +351,12 @@ int run_self_test() {
         }
         std::printf("PASS [scale+udp_input]: max_edge downscaling & KUI1 packet verified\n");
     }
+
+    if (!desk2xr::test_clipboard_png_dib_roundtrip()) {
+        std::fprintf(stderr, "FAIL [clipboard]: PNG <-> 32-bit DIB roundtrip or SHA-256 failed\n");
+        return 17;
+    }
+    std::printf("PASS [clipboard]: PNG <-> 32-bit DIB roundtrip & SHA-256 verified\n");
 
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;

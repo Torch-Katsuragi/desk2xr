@@ -24,6 +24,9 @@ object StreamWindowRegistry {
     private var lastInteractedUri: String = ""
 
     @Volatile
+    private var activeMouseDragRef: WeakReference<StreamWindowActivity>? = null
+
+    @Volatile
     var onSourceInvalidated: ((String) -> Unit)? = null
 
     fun notifySourceInvalidated(hostKey: String) {
@@ -116,6 +119,20 @@ object StreamWindowRegistry {
         return result
     }
 
+    fun activeHostEndpoints(): List<ClipboardSyncCoordinator.SyncHostEndpoint> {
+        val byKey = LinkedHashMap<String, ClipboardSyncCoordinator.SyncHostEndpoint>()
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (!isAlive(act)) continue
+            val ep = act.getSyncEndpointSnapshot() ?: continue
+            val existing = byKey[ep.hostKey]
+            if (existing == null || (ep.ip == "127.0.0.1" && existing.ip != "127.0.0.1")) {
+                byKey[ep.hostKey] = ep
+            }
+        }
+        return ArrayList(byKey.values)
+    }
+
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
     }
@@ -166,8 +183,29 @@ object StreamWindowRegistry {
         notifyListeners()
     }
 
+    fun setActiveMouseDragStream(activity: StreamWindowActivity) {
+        activeMouseDragRef = WeakReference(activity)
+    }
+
+    fun clearActiveMouseDragStream(activity: StreamWindowActivity) {
+        val cur = activeMouseDragRef?.get()
+        if (cur == null || cur === activity) {
+            activeMouseDragRef = null
+        }
+    }
+
+    fun dispatchActiveDragMouseDelta(dx: Int, dy: Int) {
+        val act = activeMouseDragRef?.get() ?: return
+        if (isAlive(act)) {
+            act.onRawMouseDragDelta(dx, dy)
+        } else {
+            activeMouseDragRef = null
+        }
+    }
+
     fun unregister(uriStr: String, activity: StreamWindowActivity) {
         if (uriStr.isEmpty()) return
+        clearActiveMouseDragStream(activity)
         if (lastInteractedUri == uriStr) {
             lastInteractedUri = ""
         }

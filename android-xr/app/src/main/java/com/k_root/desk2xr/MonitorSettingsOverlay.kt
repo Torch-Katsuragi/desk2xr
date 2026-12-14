@@ -668,52 +668,11 @@ class MonitorSettingsPageController(
     }
 
     private fun pushClipboardToPc(ip: String, port: Int, token: String) {
-        val s = AppI18n.s(activity)
-        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString()
-        if (clipText.isNullOrEmpty()) {
-            Toast.makeText(activity, s.auraClipEmptyToast, Toast.LENGTH_SHORT).show()
-            return
-        }
-        Thread {
-            val ok = try {
-                Desk2XRProtocol.pushHostClipboard(ip, port, token, clipText, paste = true)
-            } catch (_: Exception) {
-                false
-            }
-            activity.runOnUiThread {
-                val uiS = AppI18n.s(activity)
-                Toast.makeText(
-                    activity,
-                    if (ok) uiS.pastedToPcToast else uiS.sendToPcFailedToast,
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }.start()
+        ClipboardSyncCoordinator.manualPasteAuraToHost(activity, ip, port, token)
     }
 
     private fun fetchClipboardFromPc(ip: String, port: Int, token: String) {
-        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        Thread {
-            val txt = try {
-                Desk2XRProtocol.fetchHostClipboard(ip, port, token)
-            } catch (_: Exception) {
-                null
-            }
-            activity.runOnUiThread {
-                val uiS = AppI18n.s(activity)
-                if (txt == null) {
-                    Toast.makeText(activity, uiS.fetchFromPcFailedToast, Toast.LENGTH_SHORT).show()
-                } else {
-                    cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR", txt))
-                    Toast.makeText(
-                        activity,
-                        AppI18n.fmt(uiS.copiedToAuraFmt, txt.length),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        }.start()
+        ClipboardSyncCoordinator.manualFetchHostToAura(activity, ip, port, token)
     }
 
     private fun deleteVirtualMonitorFallback(

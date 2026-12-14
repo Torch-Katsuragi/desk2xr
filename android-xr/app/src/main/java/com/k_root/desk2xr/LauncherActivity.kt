@@ -95,8 +95,11 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var addVirtMonBtn: Button
-    private lateinit var spkBtn: Button
-    private lateinit var micBtn: Button
+    private lateinit var spkBtn: AudioIconButtonView
+    private lateinit var micBtn: AudioIconButtonView
+    private lateinit var otherAudioHostLabel: TextView
+    private lateinit var volumePctLabel: TextView
+    private lateinit var volumeBarView: VolumeBarView
     private lateinit var pcKbBtn: Button
     private lateinit var hostUpdateBanner: LinearLayout
     private lateinit var hostUpdateBannerText: TextView
@@ -152,7 +155,19 @@ class LauncherActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
         AppI18n.init(this)
-        AudioBridge.setBoostDb(prefs.getInt("audio_boost_db", 6))
+        ClipboardSyncCoordinator.init(this)
+        val initVolPct = if (prefs.contains("audio_volume_pct")) {
+            prefs.getInt("audio_volume_pct", 100)
+        } else {
+            val migrated = when (prefs.getInt("audio_boost_db", 6)) {
+                12 -> 200
+                0 -> 100
+                else -> 135
+            }
+            prefs.edit().putInt("audio_volume_pct", migrated).apply()
+            migrated
+        }
+        AudioBridge.setVolumePercent(initVolPct)
         AudioBridge.setMutePcPref(prefs.getBoolean("mute_pc_on", true))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
@@ -229,6 +244,8 @@ class LauncherActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isActivityVisible = true
+        ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this)
+        maybePromptScreenshotSyncPermission()
         StreamWindowRegistry.purgeZombieTasks(this)
         refreshToggleStates()
         updateAudioControlUi()
@@ -267,6 +284,7 @@ class LauncherActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             StreamWindowRegistry.notifyNonStreamWindowFocused()
+            ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
         }
     }
 
@@ -413,7 +431,7 @@ class LauncherActivity : AppCompatActivity() {
         updateHostTabsUi()
 
         val deckCornerPx = dp(12).toFloat()
-        val toolbarDeck = object : LinearLayout(this) {
+        val tabContentDeck = object : LinearLayout(this) {
             private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.parseColor(TAB_DECK_BG)
                 style = Paint.Style.FILL
@@ -425,11 +443,13 @@ class LauncherActivity : AppCompatActivity() {
             }
             private val fillPath = Path()
             private val borderPath = Path()
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
+            override fun dispatchDraw(canvas: Canvas) {
                 val w = width.toFloat()
                 val h = height.toFloat()
-                if (w <= 0f || h <= 0f) return
+                if (w <= 0f || h <= 0f) {
+                    super.dispatchDraw(canvas)
+                    return
+                }
                 val half = tabShelfStrokePx * 0.5f
                 val r = deckCornerPx.coerceAtMost(minOf(w, h) * 0.45f)
 
@@ -441,7 +461,12 @@ class LauncherActivity : AppCompatActivity() {
                 fillPath.lineTo(r, h)
                 fillPath.quadTo(0f, h, 0f, h - r)
                 fillPath.close()
+
+                val save = canvas.save()
+                canvas.clipPath(fillPath)
                 canvas.drawPath(fillPath, fillPaint)
+                super.dispatchDraw(canvas)
+                canvas.restoreToCount(save)
 
                 // Open top border so the tab shelf line and fused active tab form the top contour
                 borderPath.reset()
@@ -456,13 +481,22 @@ class LauncherActivity : AppCompatActivity() {
         }.apply {
             orientation = LinearLayout.VERTICAL
             setWillNotDraw(false)
-            setPadding(dp(10), dp(8), dp(10), dp(7))
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        val statusHeaderBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(TAB_DECK_BG))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(8)
-            }
+            )
         }
 
         // PC Host Self-Update Banner (shown when a newer Windows Host release is available or updating)
@@ -500,7 +534,7 @@ class LauncherActivity : AppCompatActivity() {
         hostUpdateBanner.addView(hostUpdateBannerText)
         hostUpdateBanner.addView(spacer(8))
         hostUpdateBanner.addView(hostUpdateActionBtn)
-        toolbarDeck.addView(hostUpdateBanner)
+        statusHeaderBox.addView(hostUpdateBanner)
         updateHostUpdateBannerUi()
 
         // Android XR App Play Store Update Banner
@@ -551,67 +585,224 @@ class LauncherActivity : AppCompatActivity() {
         appUpdateBanner.addView(appUpdateActionBtn)
         appUpdateBanner.addView(spacer(6))
         appUpdateBanner.addView(appUpdateDismissBtn)
-        toolbarDeck.addView(appUpdateBanner)
+        statusHeaderBox.addView(appUpdateBanner)
         updateAppUpdateBannerUi()
-
-        // Single Quick Settings Row (live session controls only)
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(6))
-        }
-        modeBtn = makeButton(s.modeQuickNormalBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            toggleDisplayMode()
-        }
-        addVirtMonBtn = makeButton(s.addVirtualMonitorBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            addVirtualMonitor()
-        }
-        btnAllMons = makeButton(s.expandAllMonitorsBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            toggleAllMonitors()
-        }
-        spkBtn = makeButton(s.pcAudioOff, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            onSpkButtonClicked()
-        }
-        micBtn = makeButton(s.micQuickOff, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            onMicButtonClicked()
-        }
-        pcKbBtn = makeButton(s.pcKbOffBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            onPcKbButtonClicked()
-        }
-        quickRow.addView(modeBtn)
-        quickRow.addView(spacer(6))
-        quickRow.addView(addVirtMonBtn)
-        quickRow.addView(spacer(6))
-        quickRow.addView(btnAllMons)
-        quickRow.addView(spacer(6))
-        quickRow.addView(spkBtn)
-        quickRow.addView(spacer(6))
-        quickRow.addView(micBtn)
-        quickRow.addView(spacer(6))
-        quickRow.addView(pcKbBtn)
-        val quickScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(quickRow)
-        }
-        toolbarDeck.addView(quickScroll)
 
         statusText = TextView(this).apply {
             text = s.searchingHosts
             textSize = 12f
             setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-            setPadding(dp(2), 0, dp(2), 0)
+            setPadding(0, 0, 0, 0)
         }
-        toolbarDeck.addView(statusText)
-        root.addView(toolbarDeck)
+        statusHeaderBox.addView(statusText)
+        tabContentDeck.addView(statusHeaderBox)
+        tabContentDeck.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#2E323C"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            )
+        })
+
+        // Main Workspace Split inside the Tab Content Sheet: Left Control Pane + Right Display Stage
+        val workspaceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+
+        val sidebarScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            isFillViewport = true
+            setBackgroundColor(Color.parseColor("#181A20"))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(168),
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val sidebarCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+        }
+
+        fun makeSidebarBtn(
+            label: String,
+            bgHex: String,
+            fgColor: Int,
+            strokeHex: String? = null,
+            onClick: () -> Unit,
+        ): Button = makeButton(label, bgHex, fgColor, cornerDp = 10, strokeHex = strokeHex, onClick = onClick).apply {
+            textSize = 12.5f
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        fun sidebarVSpace(heightDp: Int): View = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, dp(heightDp))
+        }
+
+        fun sidebarDivider(): View = View(this).apply {
+            setBackgroundColor(Color.parseColor("#282B33"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+
+        modeBtn = makeSidebarBtn(s.modeQuickNormalBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            toggleDisplayMode()
+        }
+        addVirtMonBtn = makeSidebarBtn(s.sidebarAddVirtBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            addVirtualMonitor()
+        }
+        btnAllMons = makeSidebarBtn(s.sidebarOpenAllBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            toggleAllMonitors()
+        }
+        pcKbBtn = makeSidebarBtn(s.pcKbShareShortBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            onPcKbButtonClicked()
+        }
+
+        val audioIconRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        spkBtn = AudioIconButtonView(isMic = false).apply {
+            contentDescription = s.pcAudioOn
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+            setOnClickListener { onSpkButtonClicked() }
+        }
+        micBtn = AudioIconButtonView(isMic = true).apply {
+            contentDescription = s.micQuickOn
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+            setOnClickListener { onMicButtonClicked() }
+        }
+        audioIconRow.addView(spkBtn)
+        audioIconRow.addView(spacer(8))
+        audioIconRow.addView(micBtn)
+
+        otherAudioHostLabel = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(5)
+            }
+        }
+
+        val volHdrRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        val volMiniIcon = object : View(this) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                drawSpeakerVector(
+                    canvas,
+                    width * 0.5f,
+                    height * 0.5f,
+                    minOf(width, height) * 0.85f,
+                    Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
+                    active = AudioBridge.volumePercent > 0,
+                    p = p
+                )
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15))
+        }
+        volumePctLabel = TextView(this).apply {
+            text = "${AudioBridge.volumePercent}%"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        volHdrRow.addView(volMiniIcon)
+        volHdrRow.addView(volumePctLabel)
+
+        volumeBarView = VolumeBarView().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(30)
+            ).apply {
+                topMargin = dp(2)
+            }
+        }
+
+        sidebarCol.addView(modeBtn)
+        sidebarCol.addView(sidebarVSpace(7))
+        sidebarCol.addView(addVirtMonBtn)
+        sidebarCol.addView(sidebarVSpace(7))
+        sidebarCol.addView(btnAllMons)
+        sidebarCol.addView(sidebarDivider())
+        sidebarCol.addView(pcKbBtn)
+        sidebarCol.addView(sidebarDivider())
+        sidebarCol.addView(audioIconRow)
+        sidebarCol.addView(otherAudioHostLabel)
+        sidebarCol.addView(volHdrRow)
+        sidebarCol.addView(volumeBarView)
+        sidebarCol.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
+        })
+
+        sidebarScroll.addView(sidebarCol)
+        workspaceRow.addView(sidebarScroll)
+        workspaceRow.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#2E323C"))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(1),
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+        })
+
+        val rightStageCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#13151A"))
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1f
+            )
+        }
 
         // Main Centerpiece: 2D Spatial Display Topology Canvas + Onboarding Card
         displayStageFrame = FrameLayout(this).apply {
-            minimumHeight = dp(260)
+            minimumHeight = dp(240)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
         }
         displayCanvas = DisplayCanvasView(this).apply {
+            drawOuterFrame = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -702,15 +893,23 @@ class LauncherActivity : AppCompatActivity() {
             addView(ctaRow)
         }
         displayStageFrame.addView(onboardingCard)
-        root.addView(displayStageFrame)
+        rightStageCol.addView(displayStageFrame)
 
-        // Collapsible bottom strip for individual App Windows
+        rightStageCol.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#282C35"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            )
+        })
+
+        // Collapsible bottom drawer bar for individual App Windows
         appWindowsToggleBtn = makeButton(
             AppI18n.fmt(s.appWindowsToggleFmt, 0, "▾"),
-            MonochromeTokens.SURFACE_CARD_OPAQUE,
+            "#181A20",
             Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
-            cornerDp = 10,
-            strokeHex = MonochromeTokens.BORDER_SUBTLE
+            cornerDp = 0,
+            strokeHex = null
         ) {
             val st = AppI18n.s(this)
             isAppWindowsExpanded = !isAppWindowsExpanded
@@ -718,24 +917,34 @@ class LauncherActivity : AppCompatActivity() {
             val cnt = lastSources?.windows?.size ?: 0
             appWindowsToggleBtn.text = AppI18n.fmt(st.appWindowsToggleFmt, cnt, if (isAppWindowsExpanded) "▴" else "▾")
         }.apply {
+            setBackgroundColor(Color.parseColor("#181A20"))
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            minimumHeight = dp(38)
+            minHeight = dp(38)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            )
         }
-        root.addView(appWindowsToggleBtn)
+        rightStageCol.addView(appWindowsToggleBtn)
 
         appWindowsScroll = ScrollView(this).apply {
             visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#15171D"))
+            setPadding(dp(10), dp(6), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(150)
-            ).apply { topMargin = dp(6) }
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(156)
+            )
         }
         sourcesContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         appWindowsScroll.addView(sourcesContainer)
-        root.addView(appWindowsScroll)
+        rightStageCol.addView(appWindowsScroll)
+        workspaceRow.addView(rightStageCol)
+        tabContentDeck.addView(workspaceRow)
+        root.addView(tabContentDeck)
         outerFrame.addView(root)
 
         // Full-window App Settings page (opaque monochrome two-pane Android Settings)
@@ -825,6 +1034,264 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun spacer(widthDp: Int): View = View(this).apply {
         layoutParams = LinearLayout.LayoutParams(dp(widthDp), 1)
+    }
+
+    private fun drawSpeakerVector(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        boxSize: Float,
+        color: Int,
+        active: Boolean,
+        p: Paint,
+    ) {
+        val u = boxSize * 0.48f
+        p.color = color
+        p.style = Paint.Style.FILL
+        val cone = Path().apply {
+            moveTo(cx - u * 0.85f, cy - u * 0.28f)
+            lineTo(cx - u * 0.42f, cy - u * 0.28f)
+            lineTo(cx + u * 0.08f, cy - u * 0.68f)
+            lineTo(cx + u * 0.08f, cy + u * 0.68f)
+            lineTo(cx - u * 0.42f, cy + u * 0.28f)
+            lineTo(cx - u * 0.85f, cy + u * 0.28f)
+            close()
+        }
+        canvas.drawPath(cone, p)
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = (boxSize * 0.095f).coerceAtLeast(1.8f)
+        p.strokeCap = Paint.Cap.ROUND
+        if (active) {
+            val r1 = u * 0.42f
+            canvas.drawArc(
+                RectF(cx + u * 0.05f - r1, cy - r1, cx + u * 0.05f + r1, cy + r1),
+                -45f, 90f, false, p
+            )
+            val r2 = u * 0.78f
+            canvas.drawArc(
+                RectF(cx + u * 0.05f - r2, cy - r2, cx + u * 0.05f + r2, cy + r2),
+                -48f, 96f, false, p
+            )
+        } else {
+            val xL = cx + u * 0.34f
+            val xR = cx + u * 0.82f
+            val yT = cy - u * 0.24f
+            val yB = cy + u * 0.24f
+            canvas.drawLine(xL, yT, xR, yB, p)
+            canvas.drawLine(xR, yT, xL, yB, p)
+        }
+    }
+
+    private fun drawMicVector(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        boxSize: Float,
+        color: Int,
+        active: Boolean,
+        p: Paint,
+    ) {
+        val u = boxSize * 0.48f
+        val sw = (boxSize * 0.09f).coerceAtLeast(1.8f)
+        p.color = color
+        p.style = Paint.Style.FILL
+        val capW = u * 0.32f
+        val capTop = cy - u * 0.78f
+        val capBot = cy + u * 0.14f
+        canvas.drawRoundRect(RectF(cx - capW, capTop, cx + capW, capBot), capW, capW, p)
+
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = sw
+        p.strokeCap = Paint.Cap.ROUND
+        val arcR = u * 0.56f
+        canvas.drawArc(
+            RectF(cx - arcR, cy - u * 0.36f, cx + arcR, cy + u * 0.48f),
+            0f, 180f, false, p
+        )
+        canvas.drawLine(cx, cy + u * 0.48f, cx, cy + u * 0.80f, p)
+        canvas.drawLine(cx - u * 0.34f, cy + u * 0.80f, cx + u * 0.34f, cy + u * 0.80f, p)
+
+        if (!active) {
+            p.strokeWidth = sw * 1.15f
+            canvas.drawLine(cx - u * 0.76f, cy + u * 0.66f, cx + u * 0.76f, cy - u * 0.66f, p)
+        }
+    }
+
+    private inner class AudioIconButtonView(private val isMic: Boolean) : View(this) {
+        var iconActive: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        var activeOnOtherHost: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        init {
+            isClickable = true
+            isFocusable = true
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val corner = dp(10).toFloat()
+            val rect = RectF(dp(1).toFloat(), dp(1).toFloat(), w - dp(1), h - dp(1))
+
+            val fgColor: Int
+            when {
+                iconActive && activeOnOtherHost -> {
+                    bgPaint.color = Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH)
+                    borderPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+                    borderPaint.strokeWidth = dp(1).toFloat() * 1.5f
+                    fgColor = Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
+                }
+                iconActive -> {
+                    bgPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+                    borderPaint.color = Color.TRANSPARENT
+                    borderPaint.strokeWidth = 0f
+                    fgColor = Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
+                }
+                else -> {
+                    bgPaint.color = Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH)
+                    borderPaint.color = Color.parseColor(MonochromeTokens.BORDER_SUBTLE)
+                    borderPaint.strokeWidth = dp(1).toFloat()
+                    fgColor = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
+                }
+            }
+            bgPaint.style = Paint.Style.FILL
+            canvas.drawRoundRect(rect, corner, corner, bgPaint)
+            if (borderPaint.strokeWidth > 0f) {
+                canvas.drawRoundRect(rect, corner, corner, borderPaint)
+            }
+
+            val box = minOf(w, h) * 0.56f
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            if (isMic) {
+                drawMicVector(canvas, cx, cy, box, fgColor, iconActive, iconPaint)
+            } else {
+                drawSpeakerVector(
+                    canvas, cx, cy, box, fgColor,
+                    active = iconActive && AudioBridge.volumePercent > 0,
+                    p = iconPaint
+                )
+            }
+        }
+    }
+
+    private inner class VolumeBarView : View(this) {
+        var percent: Int = 100
+            set(value) {
+                val c = value.coerceIn(0, 200)
+                if (field != c) {
+                    field = c
+                    invalidate()
+                }
+            }
+        var highlighted: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val thumbRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat() * 1.4f
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= dp(20) || h <= 0f) return
+            val pad = dp(8).toFloat()
+            val usableW = (w - pad * 2f).coerceAtLeast(1f)
+            val cy = h * 0.5f
+            val trackH = dp(6).toFloat()
+            val halfH = trackH * 0.5f
+
+            trackPaint.color = Color.parseColor("#2A2D35")
+            canvas.drawRoundRect(RectF(pad, cy - halfH, w - pad, cy + halfH), halfH, halfH, trackPaint)
+
+            // 100% unity reference notch at center
+            val midX = pad + usableW * 0.5f
+            tickPaint.color = Color.parseColor("#6B7280")
+            canvas.drawRoundRect(RectF(midX - dp(1), cy - dp(6), midX + dp(1), cy + dp(6)), dp(1).toFloat(), dp(1).toFloat(), tickPaint)
+
+            val frac = (percent / 200f).coerceIn(0f, 1f)
+            val thumbX = pad + usableW * frac
+            fillPaint.color = Color.parseColor(if (highlighted) MonochromeTokens.ACCENT_LIGHT else "#9CA3AF")
+            if (thumbX > pad + 1f) {
+                canvas.drawRoundRect(RectF(pad, cy - halfH, thumbX, cy + halfH), halfH, halfH, fillPaint)
+            }
+
+            val r = dp(7).toFloat()
+            thumbPaint.color = Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
+            thumbRingPaint.color = Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE)
+            canvas.drawCircle(thumbX, cy, r, thumbPaint)
+            canvas.drawCircle(thumbX, cy, r, thumbRingPaint)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val pad = dp(8).toFloat()
+            val usableW = (width.toFloat() - pad * 2f).coerceAtLeast(1f)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    updateFromX(event.x, pad, usableW, persist = false)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    updateFromX(event.x, pad, usableW, persist = false)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    updateFromX(event.x, pad, usableW, persist = true)
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        private fun updateFromX(x: Float, pad: Float, usableW: Float, persist: Boolean) {
+            val rawFrac = ((x - pad) / usableW).coerceIn(0f, 1f)
+            var pct = (rawFrac * 200f).roundToInt()
+            if (kotlin.math.abs(pct - 100) <= 3) pct = 100
+            percent = pct
+            if (::volumePctLabel.isInitialized) {
+                volumePctLabel.text = "${pct}%"
+            }
+            AudioBridge.setVolumePercent(pct)
+            if (persist) {
+                prefs.edit().putInt("audio_volume_pct", pct).apply()
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -1011,25 +1478,9 @@ class LauncherActivity : AppCompatActivity() {
                 id = "audio_input",
                 icon = SettingsIcon.AUDIO,
                 title = s.appSettingsCatAudioInput,
-                summary = formatBoostLabel(AudioBridge.boostDb)
+                summary = "${AudioBridge.volumePercent}%"
             ) { pane ->
                 pane.addSection(s.appSettingsSecAudio) {
-                    val dbs = listOf(0, 6, 12)
-                    addExpandableChoiceRow(
-                        id = "audio_boost",
-                        title = s.pcAudioBoostTitle,
-                        summary = formatBoostLabel(AudioBridge.boostDb),
-                        choices = dbs.map { dbVal ->
-                            ExpandableChoiceItem(
-                                title = formatBoostLabel(dbVal),
-                                selected = (dbVal == AudioBridge.boostDb)
-                            ) {
-                                prefs.edit().putInt("audio_boost_db", dbVal).apply()
-                                AudioBridge.setBoostDb(dbVal)
-                                rebuildAppSettingsPage(preserveNavigation = true)
-                            }
-                        }
-                    )
                     addSwitchRow(
                         title = s.mutePcWhenPlayingTitle,
                         summary = s.mutePcWhenPlayingSummary,
@@ -1077,6 +1528,25 @@ class LauncherActivity : AppCompatActivity() {
                                 }
                             }
                         }
+                    }
+                }
+                pane.addSection(s.appSettingsSecClipboard) {
+                    val hasPerm = ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)
+                    val autoSyncPref = ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this@LauncherActivity)
+                    addSwitchRow(
+                        title = s.xrScreenshotSyncTitle,
+                        summary = if (hasPerm) s.xrScreenshotSyncSummaryOn else s.xrScreenshotSyncSummaryNeedPerm,
+                        checked = autoSyncPref && hasPerm
+                    ) { next ->
+                        prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, next).apply()
+                        if (next) {
+                            if (!ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)) {
+                                requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
+                            } else {
+                                ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this@LauncherActivity)
+                            }
+                        }
+                        rebuildAppSettingsPage(preserveNavigation = true)
                     }
                 }
             },
@@ -1231,6 +1701,25 @@ class LauncherActivity : AppCompatActivity() {
                             ).show()
                             rebuildAppSettingsPage(preserveNavigation = true)
                         }
+                    }
+                }
+                pane.addSection(s.appSettingsSecClipboard) {
+                    val hasPerm = ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)
+                    val autoSyncPref = ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this@LauncherActivity)
+                    addSwitchRow(
+                        title = s.xrScreenshotSyncTitle,
+                        summary = if (hasPerm) s.xrScreenshotSyncSummaryOn else s.xrScreenshotSyncSummaryNeedPerm,
+                        checked = autoSyncPref && hasPerm
+                    ) { next ->
+                        prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, next).apply()
+                        if (next) {
+                            if (!ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)) {
+                                requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
+                            } else {
+                                ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this@LauncherActivity)
+                            }
+                        }
+                        rebuildAppSettingsPage(preserveNavigation = true)
                     }
                 }
             },
@@ -2671,7 +3160,34 @@ class LauncherActivity : AppCompatActivity() {
             QrScannerDialog(this) { payload -> pairWithQrPayload(payload) }.show()
         } else if (requestCode == 1002) {
             Toast.makeText(this, s.camPermRequiredToast, Toast.LENGTH_SHORT).show()
+        } else if (requestCode == 1003) {
+            if (ClipboardSyncCoordinator.hasMediaImagePermission(this)) {
+                prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, true).apply()
+                ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this)
+                if (isAppSettingsOpen) {
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            } else {
+                Toast.makeText(this, s.xrScreenshotPermNeedAllowAllToast, Toast.LENGTH_LONG).show()
+            }
         }
+    }
+
+    private fun maybePromptScreenshotSyncPermission() {
+        if (isFinishing || isDestroyed || isOnboardingShown) return
+        if (!ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this)) return
+        if (ClipboardSyncCoordinator.hasMediaImagePermission(this)) return
+        if (prefs.getBoolean("xr_screenshot_perm_prompted", false)) return
+        prefs.edit().putBoolean("xr_screenshot_perm_prompted", true).apply()
+        val s = AppI18n.s(this)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(s.xrScreenshotPermDialogTitle)
+            .setMessage(s.xrScreenshotPermDialogMsg)
+            .setPositiveButton(s.xrScreenshotPermAllowBtn) { _, _ ->
+                requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
+            }
+            .setNegativeButton(s.xrScreenshotPermLaterBtn, null)
+            .show()
     }
 
     private fun showOnboardingCard(show: Boolean) {
@@ -2842,27 +3358,32 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
         val otherAudio = AudioBridge.isActiveForOtherHost(curKey)
-        if (AudioBridge.speakerOn && otherAudio) {
-            val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
-            spkBtn.text = AppI18n.fmt(s.pcAudioOtherHostFmt, otherName)
-            stylePillButton(spkBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
-        } else if (AudioBridge.speakerOn) {
-            spkBtn.text = s.pcAudioOn
-            stylePillButton(spkBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-        } else {
-            spkBtn.text = s.pcAudioOff
-            stylePillButton(spkBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+        spkBtn.iconActive = AudioBridge.speakerOn
+        spkBtn.activeOnOtherHost = AudioBridge.speakerOn && otherAudio
+        spkBtn.contentDescription = if (AudioBridge.speakerOn) s.pcAudioOn else s.pcAudioOff
+
+        micBtn.iconActive = AudioBridge.micOn
+        micBtn.activeOnOtherHost = AudioBridge.micOn && otherAudio
+        micBtn.contentDescription = if (AudioBridge.micOn) s.micQuickOn else s.micQuickOff
+
+        if (::otherAudioHostLabel.isInitialized) {
+            if ((AudioBridge.speakerOn || AudioBridge.micOn) && otherAudio) {
+                val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
+                otherAudioHostLabel.text = "↳ $otherName"
+                otherAudioHostLabel.visibility = View.VISIBLE
+            } else {
+                otherAudioHostLabel.visibility = View.GONE
+            }
         }
-        if (AudioBridge.micOn && otherAudio) {
-            val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
-            micBtn.text = AppI18n.fmt(s.pcMicOtherHostFmt, otherName)
-            stylePillButton(micBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
-        } else if (AudioBridge.micOn) {
-            micBtn.text = s.micQuickOn
-            stylePillButton(micBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-        } else {
-            micBtn.text = s.micQuickOff
-            stylePillButton(micBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+        if (::volumeBarView.isInitialized) {
+            volumeBarView.percent = AudioBridge.volumePercent
+            volumeBarView.highlighted = AudioBridge.speakerOn
+        }
+        if (::volumePctLabel.isInitialized) {
+            volumePctLabel.text = "${AudioBridge.volumePercent}%"
+            volumePctLabel.setTextColor(
+                Color.parseColor(if (AudioBridge.speakerOn) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_SECONDARY)
+            )
         }
     }
 
@@ -2871,7 +3392,12 @@ class LauncherActivity : AppCompatActivity() {
         if (AudioBridge.isActiveForOtherHost(curKey)) {
             promptSwitchAudioSource(wantSpk = true, wantMic = AudioBridge.micOn)
         } else {
-            applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+            val nextSpk = !AudioBridge.speakerOn
+            if (nextSpk && AudioBridge.volumePercent == 0) {
+                AudioBridge.setVolumePercent(100)
+                prefs.edit().putInt("audio_volume_pct", 100).apply()
+            }
+            applyAudioToggle(nextSpk, AudioBridge.micOn, AudioBridge.mutePcOn)
         }
     }
 
@@ -2918,14 +3444,14 @@ class LauncherActivity : AppCompatActivity() {
         val curKey = currentHostKey()
         if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForOtherHost(curKey)) {
             val otherName = PcKeyboardBridge.currentHostName.ifEmpty { "PC" }
-            pcKbBtn.text = AppI18n.fmt(s.pcKbOtherHostFmt, otherName)
+            pcKbBtn.text = AppI18n.fmt(s.pcKbOtherShortFmt, otherName)
             stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
         } else if (PcKeyboardBridge.isRunning) {
-            pcKbBtn.text = if (PcKeyboardBridge.mouseActive) s.pcKbMouseOnBtn else s.pcKbOnBtn
+            pcKbBtn.text = s.pcKbShareShortBtn
             stylePillButton(pcKbBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
-            pcKbBtn.text = s.pcKbOffBtn
-            stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+            pcKbBtn.text = s.pcKbShareShortBtn
+            stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
     }
 
@@ -3072,14 +3598,17 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun syncSettingsCoordinatorSnapshot() {
         val ip = currentHost?.ip ?: lastConnectedIp
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         val token = currentToken() ?: ""
+        val hKey = currentHostKey()
+        ClipboardSyncCoordinator.setPrimaryHost(hKey, ip, port, token)
         val st = lastDisplayState
         MonitorSettingsCoordinator.updateSession(
             MonitorSettingsCoordinator.SessionSnapshot(
                 ip = ip,
-                port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT,
+                port = port,
                 token = token,
-                hostKey = currentHostKey(),
+                hostKey = hKey,
                 hostName = currentHost?.name ?: "",
                 arOnlyMode = st?.arOnlyMode ?: false,
                 virtualCount = st?.virtualCount ?: lastMonitors.count { it.isVirtual },
@@ -3274,11 +3803,6 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun formatBoostLabel(db: Int): String {
-        val s = AppI18n.s(this)
-        return if (db <= 0) s.boostStandard else AppI18n.fmt(s.boostPlusFmt, db)
-    }
-
     private fun formatBitrateLabel(mbps: Int): String {
         val s = AppI18n.s(this)
         return if (mbps >= 150) AppI18n.fmt(s.bitrateUsbFmt, mbps) else AppI18n.fmt(s.bitrateFmt, mbps)
@@ -3307,7 +3831,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         modeBtn.isEnabled = true
         val canAddVirt = st.vddAvailable && st.virtualCount < 4
-        addVirtMonBtn.text = s.addVirtualMonitorBtn
+        addVirtMonBtn.text = s.sidebarAddVirtBtn
         addVirtMonBtn.isEnabled = true
         if (canAddVirt) {
             stylePillButton(addVirtMonBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = "#3A3D45")
@@ -3904,10 +4428,10 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         if (areAllMonitorsOpen(ip)) {
-            btnAllMons.text = s.closeAllMonitorsBtn
+            btnAllMons.text = s.sidebarCloseAllBtn
             stylePillButton(btnAllMons, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
-            btnAllMons.text = s.expandAllMonitorsBtn
+            btnAllMons.text = s.sidebarOpenAllBtn
             stylePillButton(btnAllMons, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
     }

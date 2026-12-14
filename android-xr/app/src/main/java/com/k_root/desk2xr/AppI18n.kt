@@ -169,6 +169,23 @@ data class AppSettingsStrings(
     val streamFallbackH264Msg: String = "Retrying with H.264 compatibility mode...",
     val streamHostErrorFmt: String = "PC capture/encoder error (%1\$s) — retrying...",
     val streamCaptureBlockedMsg: String = "Cannot capture PC screen — PC may be on Lock Screen, in display sleep, or monitor powered off",
+    val pcKbShareShortBtn: String = "KB & Mouse",
+    val pcKbOtherShortFmt: String = "Input: %1\$s",
+    val sidebarAddVirtBtn: String = "+ Virtual",
+    val sidebarOpenAllBtn: String = "Open All",
+    val sidebarCloseAllBtn: String = "Close All",
+    val copiedToAuraImageLabel: String = "Image copied to AURA",
+    val sharedToPcClipboardToast: String = "Copied to clipboard & synced to PC",
+    val appSettingsSecClipboard: String = "Clipboard & Screenshot Sync",
+    val xrScreenshotSyncTitle: String = "Auto-Sync AURA Screenshots",
+    val xrScreenshotSyncSummaryOn: String = "Automatically copies new AURA screenshots to AURA & connected PCs",
+    val xrScreenshotSyncSummaryNeedPerm: String = "Tap to grant \"Allow all\" photo access for zero-touch screenshot sync",
+    val xrScreenshotPermDialogTitle: String = "Auto-Sync AURA Screenshots to PC",
+    val xrScreenshotPermDialogMsg: String = "To automatically copy screenshots taken on AURA directly to your PC's clipboard with zero extra taps, allow photo access and choose \"Allow all\" on the next screen.",
+    val xrScreenshotPermAllowBtn: String = "Allow Access",
+    val xrScreenshotPermLaterBtn: String = "Later",
+    val xrScreenshotPermNeedAllowAllToast: String = "Please select \"Allow all\" so new screenshots can be detected automatically",
+    val autoSyncedScreenshotToast: String = "Screenshot synced to clipboard",
 )
 
 data class AppStrings(
@@ -540,6 +557,23 @@ data class AppStrings(
     val streamFallbackH264Msg: String get() = settingsExtra.streamFallbackH264Msg
     val streamHostErrorFmt: String get() = settingsExtra.streamHostErrorFmt
     val streamCaptureBlockedMsg: String get() = settingsExtra.streamCaptureBlockedMsg
+    val pcKbShareShortBtn: String get() = settingsExtra.pcKbShareShortBtn
+    val pcKbOtherShortFmt: String get() = settingsExtra.pcKbOtherShortFmt
+    val sidebarAddVirtBtn: String get() = settingsExtra.sidebarAddVirtBtn
+    val sidebarOpenAllBtn: String get() = settingsExtra.sidebarOpenAllBtn
+    val sidebarCloseAllBtn: String get() = settingsExtra.sidebarCloseAllBtn
+    val copiedToAuraImageLabel: String get() = settingsExtra.copiedToAuraImageLabel
+    val sharedToPcClipboardToast: String get() = settingsExtra.sharedToPcClipboardToast
+    val appSettingsSecClipboard: String get() = settingsExtra.appSettingsSecClipboard
+    val xrScreenshotSyncTitle: String get() = settingsExtra.xrScreenshotSyncTitle
+    val xrScreenshotSyncSummaryOn: String get() = settingsExtra.xrScreenshotSyncSummaryOn
+    val xrScreenshotSyncSummaryNeedPerm: String get() = settingsExtra.xrScreenshotSyncSummaryNeedPerm
+    val xrScreenshotPermDialogTitle: String get() = settingsExtra.xrScreenshotPermDialogTitle
+    val xrScreenshotPermDialogMsg: String get() = settingsExtra.xrScreenshotPermDialogMsg
+    val xrScreenshotPermAllowBtn: String get() = settingsExtra.xrScreenshotPermAllowBtn
+    val xrScreenshotPermLaterBtn: String get() = settingsExtra.xrScreenshotPermLaterBtn
+    val xrScreenshotPermNeedAllowAllToast: String get() = settingsExtra.xrScreenshotPermNeedAllowAllToast
+    val autoSyncedScreenshotToast: String get() = settingsExtra.autoSyncedScreenshotToast
 }
 
 object AppI18n {
@@ -650,7 +684,68 @@ object AppI18n {
         else -> rawVia
     }
 
-    fun s(context: Context? = null): AppStrings = tables[resolvedCode(context)] ?: enStrings
+    private data class SidebarShortPack(
+        val kbShare: String,
+        val kbOtherFmt: String,
+        val addVirt: String,
+        val openAll: String,
+        val closeAll: String,
+        val clipImageCopied: String,
+    )
+
+    private val sidebarShortTables: Map<String, SidebarShortPack> = mapOf(
+        "ja" to SidebarShortPack("キーマウ共有", "キーマウ: %1\$s", "+ 仮想モニタ", "全画面展開", "全画面閉じる", "画像をAURAへコピーしました"),
+        "en" to SidebarShortPack("KB & Mouse", "Input: %1\$s", "+ Virtual", "Open All", "Close All", "Image copied to AURA"),
+        "zh-CN" to SidebarShortPack("键鼠共享", "键鼠: %1\$s", "+ 虚拟屏", "全部展开", "全部关闭", "已复制图片到 AURA"),
+        "zh-TW" to SidebarShortPack("鍵鼠共享", "鍵鼠: %1\$s", "+ 虛擬螢幕", "全部展開", "全部關閉", "已複製圖片至 AURA"),
+        "ko" to SidebarShortPack("키마 공유", "키마: %1\$s", "+ 가상 화면", "전체 열기", "전체 닫기", "이미지를 AURA에 복사했습니다"),
+        "de" to SidebarShortPack("Maus & Tast.", "Eingabe: %1\$s", "+ Virtuell", "Alle öffnen", "Alle schließen", "Bild in AURA kopiert"),
+        "fr" to SidebarShortPack("Clavier/Souris", "Saisie: %1\$s", "+ Virtuel", "Tout ouvrir", "Tout fermer", "Image copiée vers AURA"),
+        "es" to SidebarShortPack("Teclado/Ratón", "Entrada: %1\$s", "+ Virtual", "Abrir todo", "Cerrar todo", "Imagen copiada a AURA"),
+        "it" to SidebarShortPack("Tast./Mouse", "Input: %1\$s", "+ Virtuale", "Apri tutto", "Chiudi tutto", "Immagine copiata su AURA"),
+        "pt" to SidebarShortPack("Teclado/Mouse", "Entrada: %1\$s", "+ Virtual", "Abrir tudo", "Fechar tudo", "Imagem copiada para AURA"),
+        "nl" to SidebarShortPack("Muis & Toets.", "Invoer: %1\$s", "+ Virtueel", "Alles open", "Alles dicht", "Afbeelding naar AURA gekopieerd"),
+        "ru" to SidebarShortPack("Клав. и мышь", "Ввод: %1\$s", "+ Вирт. экран", "Открыть все", "Закрыть все", "Изображение скопировано в AURA"),
+        "uk" to SidebarShortPack("Клав. і миша", "Ввід: %1\$s", "+ Вірт. екран", "Відкрити всі", "Закрити всі", "Зображення скопійовано в AURA"),
+        "pl" to SidebarShortPack("Klaw. i mysz", "Wejście: %1\$s", "+ Wirtualny", "Otwórz wsz.", "Zamknij wsz.", "Obraz skopiowany do AURA"),
+        "cs" to SidebarShortPack("Kláv. a myš", "Vstup: %1\$s", "+ Virtuální", "Otevřít vše", "Zavřít vše", "Obrázek zkopírován do AURA"),
+        "sk" to SidebarShortPack("Kláv. a myš", "Vstup: %1\$s", "+ Virtuálny", "Otvoriť všetko", "Zavrieť všetko", "Obrázok skopírovaný do AURA"),
+        "hu" to SidebarShortPack("Bill. és egér", "Bevitel: %1\$s", "+ Virtuális", "Összes megny.", "Összes bezár.", "Kép másolva AURA-ra"),
+        "ro" to SidebarShortPack("Tast. și mouse", "Intrare: %1\$s", "+ Virtual", "Deschide tot", "Închide tot", "Imagine copiată în AURA"),
+        "bg" to SidebarShortPack("Клав. и мишка", "Вход: %1\$s", "+ Виртуален", "Отвори вс.", "Затвори вс.", "Изображението е копирано в AURA"),
+        "hr" to SidebarShortPack("Tipk. i miš", "Unos: %1\$s", "+ Virtualni", "Otvori sve", "Zatvori sve", "Slika kopirana na AURA"),
+        "sl" to SidebarShortPack("Tipk. in miška", "Vnos: %1\$s", "+ Navidezni", "Odpri vse", "Zapri vse", "Slika kopirana v AURA"),
+        "el" to SidebarShortPack("Πληκτρ./Ποντ.", "Είσοδος: %1\$s", "+ Εικονική", "Άνοιγμα όλων", "Κλείσιμο όλων", "Η εικόνα αντιγράφηκε στο AURA"),
+        "sv" to SidebarShortPack("Mus & tang.", "Inmatn.: %1\$s", "+ Virtuell", "Öppna alla", "Stäng alla", "Bild kopierad till AURA"),
+        "da" to SidebarShortPack("Mus & tast.", "Input: %1\$s", "+ Virtuel", "Åbn alle", "Luk alle", "Billede kopieret til AURA"),
+        "fi" to SidebarShortPack("Hiiri & näpp.", "Syöte: %1\$s", "+ Virtuaali", "Avaa kaikki", "Sulje kaikki", "Kuva kopioitu AURAan"),
+        "nb" to SidebarShortPack("Mus & tast.", "Inndata: %1\$s", "+ Virtuell", "Åpne alle", "Lukk alle", "Bilde kopiert til AURA"),
+        "et" to SidebarShortPack("Klav. ja hiir", "Sisend: %1\$s", "+ Virtuaalne", "Ava kõik", "Sulge kõik", "Pilt kopeeriti AURA-sse"),
+        "lt" to SidebarShortPack("Klav. ir pelė", "Įvestis: %1\$s", "+ Virtualus", "Atverti visus", "Užverti visus", "Vaizdas nukopijuotas į AURA"),
+        "lv" to SidebarShortPack("Tast. un pele", "Ievade: %1\$s", "+ Virtuālais", "Atvērt visus", "Aizvērt visus", "Attēls nokopēts uz AURA"),
+        "tr" to SidebarShortPack("Klavye & Fare", "Giriş: %1\$s", "+ Sanal", "Tümünü Aç", "Tümünü Kapat", "Görsel AURA'ya kopyalandı"),
+        "ar" to SidebarShortPack("لوحة وفأرة", "إدخال: %1\$s", "+ شاشة افتراضية", "فتح الكل", "إغلاق الكل", "تم نسخ الصورة إلى AURA"),
+        "hi" to SidebarShortPack("कीबोर्ड-माउस", "इनपुट: %1\$s", "+ वर्चुअल", "सभी खोलें", "सभी बंद", "छवि AURA में कॉपी हुई"),
+        "th" to SidebarShortPack("เมาส์และคีย์", "อินพุต: %1\$s", "+ จอเสมือน", "เปิดทั้งหมด", "ปิดทั้งหมด", "คัดลอกรูปไปยัง AURA แล้ว"),
+        "vi" to SidebarShortPack("Phím & Chuột", "Nhập: %1\$s", "+ Màn ảo", "Mở tất cả", "Đóng tất cả", "Đã chép ảnh sang AURA"),
+        "id" to SidebarShortPack("Key & Mouse", "Input: %1\$s", "+ Virtual", "Buka Semua", "Tutup Semua", "Gambar disalin ke AURA"),
+    )
+
+    fun s(context: Context? = null): AppStrings {
+        val code = resolvedCode(context)
+        val base = tables[code] ?: enStrings
+        val pack = sidebarShortTables[code] ?: return base
+        return base.copy(
+            settingsExtra = base.settingsExtra.copy(
+                pcKbShareShortBtn = pack.kbShare,
+                pcKbOtherShortFmt = pack.kbOtherFmt,
+                sidebarAddVirtBtn = pack.addVirt,
+                sidebarOpenAllBtn = pack.openAll,
+                sidebarCloseAllBtn = pack.closeAll,
+                copiedToAuraImageLabel = pack.clipImageCopied,
+            )
+        )
+    }
 
     private val enStrings = AppStrings()
 
@@ -1011,6 +1106,23 @@ object AppI18n {
             streamFallbackH264Msg = "H.264 互換モードへ切り替えて再接続中...",
             streamHostErrorFmt = "PC側の画面取得/エンコードエラー (%1\$s) — 再試行中...",
             streamCaptureBlockedMsg = "PC画面を取得できません（PCがロック画面・画面スリープ中、またはモニタ消灯中の可能性があります）",
+            pcKbShareShortBtn = "キーマウ共有",
+            pcKbOtherShortFmt = "キーマウ: %1\$s",
+            sidebarAddVirtBtn = "+ 仮想モニタ",
+            sidebarOpenAllBtn = "全画面展開",
+            sidebarCloseAllBtn = "全画面閉じる",
+            copiedToAuraImageLabel = "画像をAURAへコピーしました",
+            sharedToPcClipboardToast = "クリップボードへコピーし、接続中のPCへ送信しました",
+            appSettingsSecClipboard = "クリップボード・スクショ自動同期",
+            xrScreenshotSyncTitle = "AURAスクショの自動クリップボード同期",
+            xrScreenshotSyncSummaryOn = "AURAで撮影したスクショをノー操作でAURAと接続PCのクリップボードへ自動転送します",
+            xrScreenshotSyncSummaryNeedPerm = "タップして写真アクセス（「すべて許可」）を付与するとスクショ撮影時に自動転送します",
+            xrScreenshotPermDialogTitle = "AURAスクショの自動クリップボード同期",
+            xrScreenshotPermDialogMsg = "AURAでスクリーンショットを撮った瞬間にノー操作でPCのクリップボードへ自動転送するため、次の画面で写真へのアクセスを「すべて許可」にしてください。",
+            xrScreenshotPermAllowBtn = "許可画面を開く",
+            xrScreenshotPermLaterBtn = "あとで",
+            xrScreenshotPermNeedAllowAllToast = "スクショの自動検知には「すべて許可」を選択してください",
+            autoSyncedScreenshotToast = "スクショをクリップボードへ同期しました",
         ),
     )
 

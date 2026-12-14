@@ -23,7 +23,7 @@
 </div>
 
 <h1>Privacy Policy — Desk2XR</h1>
-<p>Last updated: 2026-12-13</p>
+<p>Last updated: 2026-12-14</p>
 
 <h2>English</h2>
 <p>Desk2XR ("the App") is open-source software licensed under the GNU General Public License v3.0 or later (<code>GPL-3.0-or-later</code>).</p>
@@ -40,6 +40,7 @@
   <li><code>INTERNET</code> / <code>ACCESS_NETWORK_STATE</code> / <code>ACCESS_WIFI_STATE</code> / <code>CHANGE_WIFI_MULTICAST_STATE</code>: Used solely to discover and connect to your Desk2XR Host on your local network or USB <code>adb reverse</code> bridge.</li>
   <li><code>CAMERA</code> (optional, requested on demand): Used solely on-device to scan the pairing QR code displayed on your Windows PC screen. Camera frames are processed transiently in memory and are never saved or transmitted.</li>
   <li><code>RECORD_AUDIO</code> (optional, requested on demand): Used solely when you explicitly enable microphone forwarding to stream voice input directly to your paired Windows PC. Audio is never written to storage or sent to external servers.</li>
+  <li><code>READ_MEDIA_IMAGES</code> (Android 13+) / <code>READ_EXTERNAL_STORAGE</code> (Android 12 and lower, optional, requested on demand): Used solely when you enable "Auto-Sync AURA Screenshots" to detect newly captured screenshots on your Android XR device via <code>MediaStore</code> and copy them directly to your paired Windows PC's clipboard over your local network or USB connection. Existing photo libraries are never scanned, indexed, or uploaded, and no image data is ever transmitted to external servers.</li>
 </ul>
 
 <h3>3. Contact</h3>
@@ -60,6 +61,7 @@
   <li><code>INTERNET</code> / <code>ACCESS_NETWORK_STATE</code> / <code>ACCESS_WIFI_STATE</code> / <code>CHANGE_WIFI_MULTICAST_STATE</code>: ローカルネットワークや USB 有線ブリッジ（<code>adb reverse</code>）経由で自身の PC ホストを検出・接続する目的のみに使用します。</li>
   <li><code>CAMERA</code>（任意・機能利用時に要求）: PC 画面に表示されたペアリング用 QR コードを端末内で読み取る目的のみに使用します。カメラ映像はメモリ上で一時処理されるのみで、保存や外部送信は一切行いません。</li>
   <li><code>RECORD_AUDIO</code>（任意・機能利用時に要求）: ユーザーが明示的に「AURAマイク」を ON にした際、自身のペアリング済み PC へ音声入力を直接転送する目的のみに使用します。音声データの録音保存や外部サーバーへの送信は一切行いません。</li>
+  <li><code>READ_MEDIA_IMAGES</code>（Android 13以降）／<code>READ_EXTERNAL_STORAGE</code>（Android 12以下、任意・機能利用時に要求）: ユーザーが「AURAスクショ自動同期」を有効にした際、XR端末上で新規に撮影されたスクリーンショットを <code>MediaStore</code> 経由で検知し、ペアリング済みの自身の Windows PC のクリップボードへローカルネットワークまたは USB 経由で直接コピーする目的のみに使用します。端末内の既存の写真ライブラリの走査・収集や、外部サーバーへの送信は一切行いません。</li>
 </ul>
 
 <h3>3. お問い合わせ</h3>
