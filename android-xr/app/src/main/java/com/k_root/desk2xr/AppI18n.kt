@@ -125,6 +125,26 @@ data class AppSettingsStrings(
     val hostUpdateCheckRowSummaryFmt: String = "Connected PC Host: %1\$s (tap to check for updates)",
     val hostUpdateUpToDateToastFmt: String = "PC Host is up to date (%1\$s)",
     val hostUpdateFailedFmt: String = "PC Host update failed: %1\$s",
+    val appSettingsSecHostProfile: String = "Per-PC Monitor Setup Memory",
+    val autoRestoreProfileTitle: String = "Auto-Restore Monitor Setup on Connect",
+    val autoRestoreProfileSavedFmt: String = "Saved: %1\$s • %2\$d virtual monitor(s)%3\$s",
+    val autoRestoreProfileNone: String = "No saved setup yet — automatically saved when you change mode, virtual monitors, or layout",
+    val saveCurrentProfileNowBtn: String = "Save Current Monitor Setup",
+    val saveCurrentProfileNowSummary: String = "Remember current display mode, virtual monitor resolutions, and layout for this PC",
+    val profileSavedToastFmt: String = "Saved monitor setup for %1\$s",
+    val restoreSavedProfileNowBtn: String = "Apply Saved Setup Now",
+    val restoringSavedProfileFmt: String = "Restoring saved monitor setup for %1\$s...",
+    val clearSavedProfileBtn: String = "Reset Saved Setup for This PC",
+    val profileClearedToastFmt: String = "Cleared saved monitor setup for %1\$s",
+    val pcAudioOtherHostFmt: String = "PC Audio: %1\$s",
+    val pcMicOtherHostFmt: String = "Mic -> %1\$s",
+    val pcKbOtherHostFmt: String = "PC Input->XR: %1\$s",
+    val switchRelayHostTitleFmt: String = "PC Input -> XR Active on %1\$s",
+    val switchRelayToThisPcFmt: String = "Switch Input Source to %1\$s",
+    val stopRelayBtn: String = "Stop PC Input -> XR",
+    val switchAudioHostTitleFmt: String = "PC Audio Active on %1\$s",
+    val switchAudioToThisPcFmt: String = "Switch Audio to %1\$s",
+    val stopAudioBtn: String = "Turn Off PC Audio",
 )
 
 data class AppStrings(
@@ -452,6 +472,26 @@ data class AppStrings(
     val hostUpdateCheckRowSummaryFmt: String get() = settingsExtra.hostUpdateCheckRowSummaryFmt
     val hostUpdateUpToDateToastFmt: String get() = settingsExtra.hostUpdateUpToDateToastFmt
     val hostUpdateFailedFmt: String get() = settingsExtra.hostUpdateFailedFmt
+    val appSettingsSecHostProfile: String get() = settingsExtra.appSettingsSecHostProfile
+    val autoRestoreProfileTitle: String get() = settingsExtra.autoRestoreProfileTitle
+    val autoRestoreProfileSavedFmt: String get() = settingsExtra.autoRestoreProfileSavedFmt
+    val autoRestoreProfileNone: String get() = settingsExtra.autoRestoreProfileNone
+    val saveCurrentProfileNowBtn: String get() = settingsExtra.saveCurrentProfileNowBtn
+    val saveCurrentProfileNowSummary: String get() = settingsExtra.saveCurrentProfileNowSummary
+    val profileSavedToastFmt: String get() = settingsExtra.profileSavedToastFmt
+    val restoreSavedProfileNowBtn: String get() = settingsExtra.restoreSavedProfileNowBtn
+    val restoringSavedProfileFmt: String get() = settingsExtra.restoringSavedProfileFmt
+    val clearSavedProfileBtn: String get() = settingsExtra.clearSavedProfileBtn
+    val profileClearedToastFmt: String get() = settingsExtra.profileClearedToastFmt
+    val pcAudioOtherHostFmt: String get() = settingsExtra.pcAudioOtherHostFmt
+    val pcMicOtherHostFmt: String get() = settingsExtra.pcMicOtherHostFmt
+    val pcKbOtherHostFmt: String get() = settingsExtra.pcKbOtherHostFmt
+    val switchRelayHostTitleFmt: String get() = settingsExtra.switchRelayHostTitleFmt
+    val switchRelayToThisPcFmt: String get() = settingsExtra.switchRelayToThisPcFmt
+    val stopRelayBtn: String get() = settingsExtra.stopRelayBtn
+    val switchAudioHostTitleFmt: String get() = settingsExtra.switchAudioHostTitleFmt
+    val switchAudioToThisPcFmt: String get() = settingsExtra.switchAudioToThisPcFmt
+    val stopAudioBtn: String get() = settingsExtra.stopAudioBtn
 }
 
 object AppI18n {
@@ -879,6 +919,26 @@ object AppI18n {
             hostUpdateCheckRowSummaryFmt = "接続中のPCホスト: %1\$s（タップして更新を確認）",
             hostUpdateUpToDateToastFmt = "PCホストは最新です (%1\$s)",
             hostUpdateFailedFmt = "PCホストの更新に失敗しました: %1\$s",
+            appSettingsSecHostProfile = "PCごとのモニタ構成保存",
+            autoRestoreProfileTitle = "再接続時にこのPCのモニタ構成を自動復元",
+            autoRestoreProfileSavedFmt = "保存済: %1\$s • 仮想%2\$d枚%3\$s",
+            autoRestoreProfileNone = "未保存（モード切替・仮想モニタ調整・配置変更時に自動保存されます）",
+            saveCurrentProfileNowBtn = "現在のモニタ構成をこのPC用に保存",
+            saveCurrentProfileNowSummary = "現在の表示モード・仮想モニタの解像度/アスペクト比/DPI・配置を記憶します",
+            profileSavedToastFmt = "%1\$s のモニタ構成を保存しました",
+            restoreSavedProfileNowBtn = "保存済みのモニタ構成を今すぐ適用",
+            restoringSavedProfileFmt = "%1\$s の保存済みモニタ構成を復元中...",
+            clearSavedProfileBtn = "このPCの保存済み構成をリセット",
+            profileClearedToastFmt = "%1\$s の保存済みモニタ構成をリセットしました",
+            pcAudioOtherHostFmt = "PC音声: %1\$s",
+            pcMicOtherHostFmt = "マイク -> %1\$s",
+            pcKbOtherHostFmt = "PC操作→XR: %1\$s",
+            switchRelayHostTitleFmt = "現在 %1\$s のキー・マウスを転送中",
+            switchRelayToThisPcFmt = "転送元をこのPC (%1\$s) に切り替える",
+            stopRelayBtn = "PC操作→XR を停止する",
+            switchAudioHostTitleFmt = "現在 %1\$s のPC音声を再生中",
+            switchAudioToThisPcFmt = "再生元をこのPC (%1\$s) に切り替える",
+            stopAudioBtn = "PC音声をOFFにする",
         ),
     )
 

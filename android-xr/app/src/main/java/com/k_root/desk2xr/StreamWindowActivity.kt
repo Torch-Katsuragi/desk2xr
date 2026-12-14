@@ -125,6 +125,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var hostIp = ""
     private var hostId = ""
     private var hostKey = ""
+    private var hostName = ""
     private var hostPort = Desk2XRProtocol.DEFAULT_TCP_PORT
     @Volatile
     private var token = ""
@@ -150,6 +151,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         hostIp = intent.getStringExtra("ip") ?: ""
         hostId = intent.getStringExtra("hostId") ?: ""
         hostKey = hostId.ifEmpty { hostIp }
+        hostName = intent.getStringExtra("hostName") ?: ""
         hostPort = intent.getIntExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
         token = intent.getStringExtra("token") ?: ""
         srcType = intent.getStringExtra("type") ?: "monitor"
@@ -161,15 +163,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
-        touchInputEnabled = MonitorControlPrefs.isTouchEnabled(this, srcType, srcId)
-        preferTouchMode = MonitorControlPrefs.isPreferTouchMode(this, srcType, srcId)
-        aspectRatioLocked = MonitorControlPrefs.isAspectLocked(this, srcType, srcId)
+        touchInputEnabled = MonitorControlPrefs.isTouchEnabled(this, srcType, srcId, hostKey)
+        preferTouchMode = MonitorControlPrefs.isPreferTouchMode(this, srcType, srcId, hostKey)
+        aspectRatioLocked = MonitorControlPrefs.isAspectLocked(this, srcType, srcId, hostKey)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
             return
         }
-        title = srcLabel
+        title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         buildUi()
@@ -207,10 +209,37 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         stopFlag.set(true)
         mainHandler.removeCallbacks(aspectAdaptRunnable)
         onStateChanged = null
-        MonitorSettingsCoordinator.clearIfMatches(srcId)
+        MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
         StreamWindowRegistry.unregister(streamUriStr, this)
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
+    }
+
+    fun buildHostSessionSnapshot(curMonitor: MonitorItem? = null): MonitorSettingsCoordinator.SessionSnapshot {
+        val globalSnap = MonitorSettingsCoordinator.snapshot
+        if (globalSnap.hostKey == hostKey) {
+            return globalSnap.copy(
+                ip = hostIp,
+                port = hostPort,
+                token = token,
+                hostKey = hostKey,
+                hostName = hostName.ifEmpty { globalSnap.hostName }
+            )
+        }
+        val savedProf = HostDisplayProfileStore.load(applicationContext, hostKey)
+        return MonitorSettingsCoordinator.SessionSnapshot(
+            ip = hostIp,
+            port = hostPort,
+            token = token,
+            hostKey = hostKey,
+            hostName = hostName,
+            arOnlyMode = savedProf?.arOnlyMode ?: false,
+            virtualCount = savedProf?.virtualMonitors?.size ?: 2,
+            selectedFps = reqFps,
+            selectedBitrateMbps = (reqBitrate / 1_000_000).coerceAtLeast(1),
+            selectedCodec = reqCodec,
+            monitors = listOfNotNull(curMonitor ?: settingsMonitorItem)
+        )
     }
 
     fun isSettingsOverlayVisible(): Boolean =
@@ -226,7 +255,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             ctrl.bind(monitor, this, resetScroll = true)
             ctrl.rootView.visibility = View.VISIBLE
             ctrl.rootView.bringToFront()
-            MonitorSettingsCoordinator.setActiveMonitor(monitor.id)
+            MonitorSettingsCoordinator.setActiveMonitor(monitor.id, hostKey)
             pushWindowFocusState(forceUnfocused = true)
         }
     }
@@ -248,14 +277,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (view.visibility != View.GONE) {
                 view.visibility = View.GONE
             }
-            MonitorSettingsCoordinator.clearIfMatches(srcId)
+            MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
             pushWindowFocusState()
         }
     }
 
     private fun refreshOpenOverlayButtons() {
         if (!isSettingsOverlayVisible()) return
-        val cur = MonitorSettingsCoordinator.snapshot.monitors.firstOrNull { it.id == srcId || it.device == srcId }
+        val cur = buildHostSessionSnapshot().monitors.firstOrNull { it.id == srcId || it.device == srcId }
             ?: settingsMonitorItem
             ?: return
         settingsMonitorItem = cur
@@ -275,10 +304,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val cb = onStateChanged
         mainHandler.post {
             if (isSettingsOverlayVisible()) {
-                val cur = MonitorSettingsCoordinator.snapshot.monitors.firstOrNull { it.id == srcId || it.device == srcId }
+                val cur = buildHostSessionSnapshot().monitors.firstOrNull { it.id == srcId || it.device == srcId }
                     ?: settingsMonitorItem
                 if (cur != null) {
-                    settingsPageCtrl?.updateHeaderStatsOnly(cur, this, true)
+                    settingsPageCtrl?.updateHeaderStatsOnly(cur, this, true, hostName)
                 }
             }
             cb?.invoke()
@@ -290,7 +319,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setTouchEnabledFromControl(enabled: Boolean) {
         mainHandler.post {
             touchInputEnabled = enabled
-            MonitorControlPrefs.setTouchEnabled(this, srcType, srcId, enabled)
+            MonitorControlPrefs.setTouchEnabled(this, srcType, srcId, enabled, hostKey)
+            if (srcType == "monitor" && srcId.startsWith("VIRTUAL")) {
+                HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
+            }
             if (!enabled) {
                 clearTouchSlots()
                 enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
@@ -304,7 +336,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setPreferTouchModeFromControl(preferTouch: Boolean) {
         mainHandler.post {
             preferTouchMode = preferTouch
-            MonitorControlPrefs.setPreferTouchMode(this, srcType, srcId, preferTouch)
+            MonitorControlPrefs.setPreferTouchMode(this, srcType, srcId, preferTouch, hostKey)
+            if (srcType == "monitor" && srcId.startsWith("VIRTUAL")) {
+                HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
+            }
             clearTouchSlots()
             enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
             notifyStateChanged()
@@ -316,7 +351,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setAspectLockedFromControl(locked: Boolean) {
         mainHandler.post {
             aspectRatioLocked = locked
-            MonitorControlPrefs.setAspectLocked(this, srcType, srcId, locked)
+            MonitorControlPrefs.setAspectLocked(this, srcType, srcId, locked, hostKey)
+            if (srcType == "monitor" && srcId.startsWith("VIRTUAL")) {
+                HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
+            }
             mainHandler.removeCallbacks(aspectAdaptRunnable)
             suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
             val w = if (codecWidth > 0) codecWidth else initSrcW
@@ -1470,7 +1508,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         lastUserDragW = nw
         lastUserDragH = nh
-        val savedArea = MonitorControlPrefs.getPreferredPixelArea(this, srcId)
+        val savedArea = MonitorControlPrefs.getPreferredPixelArea(this, srcId, hostKey)
         val anchorArea = if (savedArea > 0L) savedArea else (codecWidth.toLong() * codecHeight.toLong())
         suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 2600L
         pendingSnapToUserArea = true
@@ -1479,6 +1517,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             try {
                 val res = Desk2XRProtocol.adaptMonitorAspect(hostIp, hostPort, token, srcId, winRatio, anchorArea)
                 if (res.changed) {
+                    try {
+                        val s2 = Desk2XRProtocol.fetchSources(hostIp, hostPort, token)
+                        val d2 = Desk2XRProtocol.fetchDisplayState(hostIp, hostPort, token)
+                        HostDisplayProfileStore.saveFromLiveState(applicationContext, hostKey, d2.arOnlyMode, s2.monitors)
+                    } catch (_: Exception) {
+                    }
                     StreamWindowRegistry.notifySourceInvalidated(hostKey)
                     mainHandler.postDelayed({
                         if (!stopFlag.get()) {

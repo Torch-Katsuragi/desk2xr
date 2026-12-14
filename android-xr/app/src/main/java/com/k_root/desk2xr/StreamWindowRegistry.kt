@@ -41,8 +41,56 @@ object StreamWindowRegistry {
         }
     }
 
-    fun buildUri(ip: String, type: String, id: String): Uri =
-        Uri.parse("desk2xr://stream/$ip/$type/${Uri.encode(id)}")
+    fun buildUri(hostKey: String, type: String, id: String): Uri =
+        Uri.parse("desk2xr://stream/${Uri.encode(hostKey)}/$type/${Uri.encode(id)}")
+
+    fun extractHostKey(uri: Uri?): String {
+        if (uri?.scheme != "desk2xr" || uri.authority != "stream") return ""
+        return uri.pathSegments.firstOrNull() ?: ""
+    }
+
+    private fun matchesUriOrAct(keyStr: String, act: StreamWindowActivity?, targetHostKey: String): Boolean {
+        if (targetHostKey.isEmpty()) return false
+        val hKey = extractHostKey(try { Uri.parse(keyStr) } catch (_: Exception) { null })
+        if (hKey.isNotEmpty()) return hKey == targetHostKey
+        return act != null && act.matchesHostKey(targetHostKey)
+    }
+
+    fun openCountForHost(hostKey: String): Int {
+        if (hostKey.isEmpty()) return 0
+        val keys = HashSet<String>()
+        val now = System.currentTimeMillis()
+        for ((k, ref) in active.entries) {
+            val act = ref.get()
+            if (isAlive(act) && matchesUriOrAct(k, act, hostKey)) {
+                keys.add(k)
+            }
+        }
+        for ((k, p) in pendingLaunches.entries) {
+            if (now - p.timeMs <= LAUNCH_GRACE_MS && matchesUriOrAct(k, null, hostKey)) {
+                keys.add(k)
+            }
+        }
+        return keys.size
+    }
+
+    fun activeHostKeys(): Set<String> {
+        val result = LinkedHashSet<String>()
+        val now = System.currentTimeMillis()
+        for ((k, ref) in active.entries) {
+            if (isAlive(ref.get())) {
+                val h = extractHostKey(try { Uri.parse(k) } catch (_: Exception) { null })
+                if (h.isNotEmpty()) result.add(h)
+            }
+        }
+        for ((k, p) in pendingLaunches.entries) {
+            if (now - p.timeMs <= LAUNCH_GRACE_MS) {
+                val h = extractHostKey(try { Uri.parse(k) } catch (_: Exception) { null })
+                if (h.isNotEmpty()) result.add(h)
+            }
+        }
+        return result
+    }
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -221,19 +269,21 @@ object StreamWindowRegistry {
         }
     }
 
-    fun reconcileWithSources(context: Context, currentIp: String, res: SourcesResult) {
+    fun reconcileWithSources(context: Context, currentHostKey: String, res: SourcesResult) {
         purgeZombieTasks(context)
+        if (currentHostKey.isEmpty()) return
         val validUris = HashSet<String>()
         for (m in res.monitors) {
-            validUris.add(buildUri(currentIp, "monitor", m.id).toString())
+            validUris.add(buildUri(currentHostKey, "monitor", m.id).toString())
         }
         for (w in res.windows) {
-            validUris.add(buildUri(currentIp, "window", w.id).toString())
+            validUris.add(buildUri(currentHostKey, "window", w.id).toString())
         }
 
         val toClose = HashSet<String>()
-        for (uriStr in active.keys) {
-            if (uriStr !in validUris) {
+        for ((uriStr, ref) in active.entries) {
+            val act = ref.get()
+            if (matchesUriOrAct(uriStr, act, currentHostKey) && uriStr !in validUris) {
                 toClose.add(uriStr)
             }
         }
@@ -251,8 +301,14 @@ object StreamWindowRegistry {
             } ?: continue
             if (!isStreamTask(info)) continue
             val rawUri = info.baseIntent?.data
+            val taskHost = extractHostKey(rawUri)
             val uriStr = rawUri?.buildUpon()?.clearQuery()?.build()?.toString() ?: ""
-            if (uriStr.isEmpty() || (uriStr !in validUris && !isPendingLaunch(uriStr, now))) {
+            if (uriStr.isEmpty()) {
+                try {
+                    task.finishAndRemoveTask()
+                } catch (_: Exception) {
+                }
+            } else if (taskHost == currentHostKey && uriStr !in validUris && !isPendingLaunch(uriStr, now)) {
                 try {
                     task.finishAndRemoveTask()
                 } catch (_: Exception) {

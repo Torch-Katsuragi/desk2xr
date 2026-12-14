@@ -92,7 +92,11 @@ object PcKeyboardBridge {
     @Volatile
     private var appCtx: Context? = null
     @Volatile
-    private var currentHostId: String = ""
+    var currentHostId: String = ""
+        private set
+    @Volatile
+    var currentHostName: String = ""
+        private set
     @Volatile
     private var currentIp: String = ""
     @Volatile
@@ -209,6 +213,12 @@ object PcKeyboardBridge {
         return parsed == expected
     }
 
+    fun isActiveForHost(hostKey: String): Boolean =
+        isRunning && (currentHostId.isEmpty() || hostKey.isEmpty() || currentHostId == hostKey)
+
+    fun isActiveForOtherHost(hostKey: String): Boolean =
+        isRunning && currentHostId.isNotEmpty() && hostKey.isNotEmpty() && currentHostId != hostKey
+
     @Synchronized
     fun start(
         ip: String,
@@ -217,16 +227,19 @@ object PcKeyboardBridge {
         context: Context,
         hostId: String = "",
         clipOnly: Boolean = false,
+        hostName: String = "",
     ) {
         if (ip.isEmpty() || token.isEmpty()) return
         appCtx = context.applicationContext
-        if (hostId.isNotEmpty()) currentHostId = hostId
+
+        stopSessionLocked(sendStopPacket = true, restoreKeyboard = false)
+
+        currentHostId = hostId.ifEmpty { ip }
+        currentHostName = hostName.ifEmpty { ip }
         currentIp = ip
         currentPort = port
         currentToken = token
         clipboardOnly = clipOnly
-
-        stopSessionLocked(sendStopPacket = true, restoreKeyboard = false)
 
         stopFlag.set(false)
         isRunning = true
@@ -261,6 +274,7 @@ object PcKeyboardBridge {
         context: Context? = null,
         hostId: String = "",
     ) {
+        if (currentHostId.isNotEmpty() && hostId.isNotEmpty() && currentHostId != hostId) return
         if (context != null) appCtx = context.applicationContext
         if (hostId.isNotEmpty()) currentHostId = hostId
         if (newIp.isNotEmpty() && newIp != currentIp) {
@@ -292,6 +306,8 @@ object PcKeyboardBridge {
         stopFlag.set(true)
         isRunning = false
         mouseActive = false
+        currentHostId = ""
+        currentHostName = ""
         if (sendStopPacket) {
             val s = activeSock
             if (s != null && !s.isClosed) {

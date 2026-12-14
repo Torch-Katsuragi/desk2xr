@@ -68,6 +68,8 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
 
     private lateinit var hostSelectorBtn: Button
+    private lateinit var hostTabsScroll: HorizontalScrollView
+    private lateinit var hostTabsRow: LinearLayout
     private lateinit var appSettingsBtn: View
     private lateinit var statusText: TextView
     private lateinit var displayStageFrame: FrameLayout
@@ -112,15 +114,19 @@ class LauncherActivity : AppCompatActivity() {
     private var pendingImePickerOnResume = false
     private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastSourcesSyncMs = 0L
+    private val restoringHostKeys = HashSet<String>()
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
+        updateHostSwitcherChipsUi()
     }
     private val audioListener: () -> Unit = {
         updateAudioControlUi()
+        updateHostSwitcherChipsUi()
     }
     private val pcKbListener: () -> Unit = {
         updatePcKbControlUi()
+        updateHostSwitcherChipsUi()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -135,7 +141,12 @@ class LauncherActivity : AppCompatActivity() {
         handleControlIntent(intent)
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
-        StreamWindowRegistry.onSourceInvalidated = { syncSourcesQuietly() }
+        StreamWindowRegistry.onSourceInvalidated = { invalidatedKey ->
+            updateHostSwitcherChipsUi()
+            if (invalidatedKey.isEmpty() || invalidatedKey == currentHostKey()) {
+                syncSourcesQuietly()
+            }
+        }
         MonitorSettingsCoordinator.onActiveMonitorChanged = { mid ->
             if (::displayCanvas.isInitialized) {
                 displayCanvas.activeGearMonitorId = mid
@@ -367,6 +378,19 @@ class LauncherActivity : AppCompatActivity() {
         connRow.addView(btnConnect)
         root.addView(connRow)
 
+        hostTabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hostTabsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(6))
+            addView(hostTabsRow)
+        }
+        root.addView(hostTabsScroll)
+        updateHostSwitcherChipsUi()
+
         // PC Host Self-Update Banner (shown when a newer Windows Host release is available or updating)
         hostUpdateBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -421,14 +445,10 @@ class LauncherActivity : AppCompatActivity() {
             toggleAllMonitors()
         }
         spkBtn = makeButton(s.pcAudioOff, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+            onSpkButtonClicked()
         }
         micBtn = makeButton(s.micQuickOff, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
-            if (!AudioBridge.micOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
-            } else {
-                applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
-            }
+            onMicButtonClicked()
         }
         pcKbBtn = makeButton(s.pcKbOffBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
             onPcKbButtonClicked()
@@ -1045,6 +1065,73 @@ class LauncherActivity : AppCompatActivity() {
                         checkHostUpdateFromSettings()
                     }
                 }
+                if (currentHost != null || lastConnectedIp.isNotEmpty()) {
+                    val hKey = currentHostKey()
+                    val hName = currentHost?.name ?: hKey
+                    val savedProf = HostDisplayProfileStore.load(this@LauncherActivity, hKey)
+                    val autoRestoreOn = HostDisplayProfileStore.isAutoRestoreEnabled(this@LauncherActivity, hKey)
+                    val profSummary = if (savedProf == null) {
+                        s.autoRestoreProfileNone
+                    } else {
+                        val modeShort = if (savedProf.arOnlyMode) s.modeShortArOnly else s.modeShortNormal
+                        val resDetail = if (savedProf.virtualMonitors.isEmpty()) {
+                            ""
+                        } else {
+                            " (" + savedProf.virtualMonitors.joinToString(", ") { "${it.width}×${it.height}" } + ")"
+                        }
+                        AppI18n.fmt(s.autoRestoreProfileSavedFmt, modeShort, savedProf.virtualMonitors.size, resDetail)
+                    }
+                    pane.addSection(s.appSettingsSecHostProfile) {
+                        addSwitchRow(
+                            title = s.autoRestoreProfileTitle,
+                            summary = profSummary,
+                            checked = autoRestoreOn
+                        ) { next ->
+                            HostDisplayProfileStore.setAutoRestoreEnabled(this@LauncherActivity, hKey, next)
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                        addActionRow(
+                            title = s.saveCurrentProfileNowBtn,
+                            summary = s.saveCurrentProfileNowSummary,
+                            enabled = lastMonitors.isNotEmpty()
+                        ) {
+                            HostDisplayProfileStore.saveFromLiveState(
+                                this@LauncherActivity,
+                                hKey,
+                                lastDisplayState?.arOnlyMode ?: false,
+                                lastMonitors
+                            )
+                            Toast.makeText(
+                                this@LauncherActivity,
+                                AppI18n.fmt(s.profileSavedToastFmt, hName),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                        addActionRow(
+                            title = s.restoreSavedProfileNowBtn,
+                            summary = profSummary,
+                            enabled = (savedProf != null && lastDisplayState?.vddAvailable == true && !isBusyTopology)
+                        ) {
+                            closeAppSettings()
+                            applySavedProfileForCurrentHost()
+                        }
+                        addActionRow(
+                            title = s.clearSavedProfileBtn,
+                            summary = hName,
+                            destructive = true,
+                            enabled = (savedProf != null)
+                        ) {
+                            HostDisplayProfileStore.clear(this@LauncherActivity, hKey)
+                            Toast.makeText(
+                                this@LauncherActivity,
+                                AppI18n.fmt(s.profileClearedToastFmt, hName),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                }
             },
             SettingsTwoPaneView.CategorySpec(
                 id = "feedback",
@@ -1193,6 +1280,87 @@ class LauncherActivity : AppCompatActivity() {
             h != null && connected -> AppI18n.fmt(s.pcConnectedFmt, h.name, AppI18n.localizeVia(s, h.via))
             h != null -> AppI18n.fmt(s.pcDisconnectedFmt, h.name, AppI18n.localizeVia(s, h.via))
             else -> s.pcSelectPromptBtn
+        }
+        updateHostSwitcherChipsUi()
+    }
+
+    private fun updateHostSwitcherChipsUi() {
+        if (!::hostTabsScroll.isInitialized || !::hostTabsRow.isInitialized) return
+        val s = AppI18n.s(this)
+        val savedPaired = HostStore.loadAll(prefs).filter { !it.token.isNullOrEmpty() }
+        val merged = LinkedHashMap<String, Pair<DiscoveredHost?, SavedHost?>>()
+        val curH = currentHost
+        val curKey = currentHostKey()
+        if (curH != null && curKey.isNotEmpty() && !HostStore.findToken(prefs, curH).isNullOrEmpty()) {
+            merged[curKey] = curH to savedPaired.firstOrNull { it.hostId == curKey }
+        }
+        for (d in discoveredHosts) {
+            if (HostStore.findToken(prefs, d).isNullOrEmpty()) continue
+            val prev = merged[d.hostId]
+            merged[d.hostId] = d to (prev?.second ?: savedPaired.firstOrNull { it.hostId == d.hostId })
+        }
+        for (sh in savedPaired) {
+            if (!merged.containsKey(sh.hostId)) {
+                merged[sh.hostId] = null to sh
+            }
+        }
+        val activeKeys = StreamWindowRegistry.activeHostKeys()
+        if (merged.size < 2 && activeKeys.size < 2) {
+            hostTabsScroll.visibility = View.GONE
+            return
+        }
+        hostTabsScroll.visibility = View.VISIBLE
+        hostTabsRow.removeAllViews()
+        var first = true
+        for ((key, pair) in merged) {
+            if (!first) hostTabsRow.addView(spacer(6))
+            first = false
+            val disc = pair.first
+            val sav = pair.second
+            val baseName = disc?.name ?: sav?.name ?: key
+            val openCnt = StreamWindowRegistry.openCountForHost(key)
+            val hasMediaOrInput = (AudioBridge.isActiveForHost(key) && (AudioBridge.speakerOn || AudioBridge.micOn)) ||
+                (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
+            val isCur = (curKey == key)
+            val label = buildString {
+                append(baseName)
+                if (openCnt > 0) append(" ($openCnt)")
+                if (hasMediaOrInput) append(" •")
+            }
+            val bgHex = when {
+                isCur -> MonochromeTokens.ACCENT_LIGHT
+                openCnt > 0 || hasMediaOrInput -> MonochromeTokens.SURFACE_CONTAINER_HIGH
+                else -> MonochromeTokens.SURFACE_CARD_OPAQUE
+            }
+            val fgColor = when {
+                isCur -> Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
+                openCnt > 0 || hasMediaOrInput -> Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
+                else -> Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
+            }
+            val strokeHex = when {
+                isCur -> MonochromeTokens.ACCENT_LIGHT
+                openCnt > 0 || hasMediaOrInput -> MonochromeTokens.ACCENT_LIGHT
+                else -> MonochromeTokens.BORDER_SUBTLE
+            }
+            val chip = makeButton(label, bgHex, fgColor, cornerDp = 10, strokeHex = strokeHex) {
+                if (isCur) return@makeButton
+                if (disc != null) {
+                    connectToHost(disc)
+                } else if (sav != null) {
+                    scope.launch {
+                        statusText.text = AppI18n.fmt(s.tryingConnectFmt, sav.name)
+                        val probed = HostDiscovery.probeSavedHostFast(sav, 900)
+                        if (probed != null) {
+                            connectToHost(probed)
+                        } else {
+                            val failMsg = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectFailedFmt, sav.name)
+                            statusText.text = failMsg
+                            Toast.makeText(this@LauncherActivity, failMsg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            hostTabsRow.addView(chip)
         }
     }
 
@@ -1461,48 +1629,98 @@ class LauncherActivity : AppCompatActivity() {
                         }
                     }
                 }
+                val activeHostKey = activeHost.hostId.ifEmpty { activeHost.ip }
+                var finalRes = res
+                var finalSt = st
+                var didAutoRestore = false
+                if (finalSt != null && finalSt.vddAvailable && !isBusyTopology &&
+                    activeHostKey !in restoringHostKeys &&
+                    HostDisplayProfileStore.isAutoRestoreEnabled(this@LauncherActivity, activeHostKey)
+                ) {
+                    val prof = HostDisplayProfileStore.load(this@LauncherActivity, activeHostKey)
+                    if (prof != null && HostDisplayProfileStore.needsRestore(prof, finalSt, finalRes.monitors)) {
+                        restoringHostKeys.add(activeHostKey)
+                        isBusyTopology = true
+                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).restoringSavedProfileFmt, activeHost.name)
+                        try {
+                            val (rRes, rSt) = withContext(Dispatchers.IO) {
+                                HostDisplayProfileStore.applyProfileToHost(
+                                    this@LauncherActivity,
+                                    activeHost.ip,
+                                    activeHost.port,
+                                    activeToken ?: "",
+                                    prof,
+                                    finalSt!!,
+                                    finalRes.monitors
+                                )
+                            }
+                            finalRes = rRes
+                            finalSt = rSt
+                            didAutoRestore = true
+                        } catch (_: Exception) {
+                        } finally {
+                            isBusyTopology = false
+                            restoringHostKeys.remove(activeHostKey)
+                        }
+                    }
+                }
+
                 currentHost = activeHost
                 HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
-                lastMonitors = res.monitors
-                lastSources = res
+                lastMonitors = finalRes.monitors
+                lastSources = finalRes
                 lastConnectedIp = activeHost.ip
                 lastSourcesSyncMs = System.currentTimeMillis()
-                val wantSpk = AudioBridge.speakerOn || prefs.getBoolean("speaker_on", false) || (st?.arOnlyMode == true)
-                if (wantSpk) {
-                    prefs.edit().putBoolean("speaker_on", true).apply()
-                }
-                if (wantSpk || AudioBridge.micOn) {
-                    AudioBridge.updateConfig(
-                        activeHost.ip, activeHost.port, activeToken ?: "",
-                        wantSpk, AudioBridge.micOn, AudioBridge.mutePcOn,
-                        context = this@LauncherActivity, hostId = activeHost.hostId
-                    )
-                    if (wantSpk) warnIfHeadsetMediaVolumeLow()
+                val activeOtherAudio = AudioBridge.isActiveForOtherHost(activeHostKey)
+                if (!activeOtherAudio) {
+                    val wantSpk = AudioBridge.speakerOn || prefs.getBoolean("speaker_on", false) || (finalSt?.arOnlyMode == true)
+                    if (wantSpk) {
+                        prefs.edit().putBoolean("speaker_on", true).apply()
+                    }
+                    if (wantSpk || AudioBridge.micOn) {
+                        AudioBridge.updateConfig(
+                            activeHost.ip, activeHost.port, activeToken ?: "",
+                            wantSpk, AudioBridge.micOn, AudioBridge.mutePcOn,
+                            context = this@LauncherActivity, hostId = activeHostKey,
+                            hostName = activeHost.name
+                        )
+                        if (wantSpk) warnIfHeadsetMediaVolumeLow()
+                    }
                 }
                 showOnboardingCard(false)
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
-                if (st != null) {
-                    lastDisplayState = st
-                    updateDisplayControlUi(st)
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), finalRes)
+                if (didAutoRestore && finalSt?.arOnlyMode == true && StreamWindowRegistry.openCountForHost(activeHostKey) == 0) {
+                    for (m in finalRes.monitors.filter { it.isVirtual }) {
+                        val uri = StreamWindowRegistry.buildUri(activeHostKey, "monitor", m.id)
+                        if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
+                            openStreamWindow(activeHost.ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
+                        }
+                    }
+                }
+                if (finalSt != null) {
+                    lastDisplayState = finalSt
+                    updateDisplayControlUi(finalSt)
                 }
                 syncSettingsCoordinatorSnapshot()
                 if (!isHostUpdatePolling && (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable)) {
                     hostUpdateStatus = pingUpd
                     updateHostUpdateBannerUi()
                 }
-                renderSources(activeHost.ip, res)
+                renderSources(activeHost.ip, finalRes)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
+                updateAudioControlUi()
+                updatePcKbControlUi()
                 refreshToggleStates()
                 val uiStr = AppI18n.s(this@LauncherActivity)
-                val modeStr = if (st?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
+                val modeStr = if (finalSt?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
                 statusText.text = AppI18n.fmt(
                     uiStr.connectedSummaryFmt,
                     activeHost.name,
                     AppI18n.localizeVia(uiStr, activeHost.via),
                     modeStr,
-                    res.monitors.size,
-                    res.windows.size
+                    finalRes.monitors.size,
+                    finalRes.windows.size
                 )
             } catch (_: SecurityException) {
                 HostStore.clearToken(prefs, host)
@@ -1756,17 +1974,69 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun applySavedProfileForCurrentHost() {
+        val h = currentHost ?: return
+        val ip = h.ip.ifEmpty { lastConnectedIp }
+        val token = currentToken()
+        val st = lastDisplayState
+        if (ip.isEmpty() || token.isNullOrEmpty() || st == null || isBusyTopology) return
+        val hKey = currentHostKey()
+        val prof = HostDisplayProfileStore.load(this, hKey) ?: return
+        isBusyTopology = true
+        restoringHostKeys.add(hKey)
+        statusText.text = AppI18n.fmt(AppI18n.s(this).restoringSavedProfileFmt, h.name)
+        scope.launch {
+            try {
+                val (rRes, rSt) = withContext(Dispatchers.IO) {
+                    HostDisplayProfileStore.applyProfileToHost(
+                        this@LauncherActivity, ip, h.port, token, prof, st, lastMonitors
+                    )
+                }
+                if (rSt.arOnlyMode) {
+                    for (m in lastMonitors.filter { !it.isVirtual }) {
+                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(hKey, "monitor", m.id))
+                    }
+                }
+                applyTopologyRefreshResult(ip, rSt, rRes)
+                if (rSt.arOnlyMode) {
+                    for (m in rRes.monitors.filter { it.isVirtual }) {
+                        val uri = StreamWindowRegistry.buildUri(hKey, "monitor", m.id)
+                        if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
+                            openStreamWindow(ip, "monitor", m.id, "Monitor ${m.id}: ${m.name}", m.width, m.height)
+                        }
+                    }
+                    refreshToggleStates()
+                }
+            } catch (e: Exception) {
+                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).modeSwitchErrorFmt, e.message ?: "")
+            } finally {
+                isBusyTopology = false
+                restoringHostKeys.remove(hKey)
+            }
+        }
+    }
+
     private fun updateAudioControlUi() {
         if (!::spkBtn.isInitialized) return
         val s = AppI18n.s(this)
-        if (AudioBridge.speakerOn) {
+        val curKey = currentHostKey()
+        val otherAudio = AudioBridge.isActiveForOtherHost(curKey)
+        if (AudioBridge.speakerOn && otherAudio) {
+            val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
+            spkBtn.text = AppI18n.fmt(s.pcAudioOtherHostFmt, otherName)
+            stylePillButton(spkBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
+        } else if (AudioBridge.speakerOn) {
             spkBtn.text = s.pcAudioOn
             stylePillButton(spkBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
             spkBtn.text = s.pcAudioOff
             stylePillButton(spkBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_SECONDARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
-        if (AudioBridge.micOn) {
+        if (AudioBridge.micOn && otherAudio) {
+            val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
+            micBtn.text = AppI18n.fmt(s.pcMicOtherHostFmt, otherName)
+            stylePillButton(micBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
+        } else if (AudioBridge.micOn) {
             micBtn.text = s.micQuickOn
             stylePillButton(micBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
@@ -1775,10 +2045,61 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun onSpkButtonClicked() {
+        val curKey = currentHostKey()
+        if (AudioBridge.isActiveForOtherHost(curKey)) {
+            promptSwitchAudioSource(wantSpk = true, wantMic = AudioBridge.micOn)
+        } else {
+            applyAudioToggle(!AudioBridge.speakerOn, AudioBridge.micOn, AudioBridge.mutePcOn)
+        }
+    }
+
+    private fun onMicButtonClicked() {
+        if (!AudioBridge.micOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+            return
+        }
+        val curKey = currentHostKey()
+        if (AudioBridge.isActiveForOtherHost(curKey)) {
+            promptSwitchAudioSource(wantSpk = AudioBridge.speakerOn, wantMic = true)
+        } else {
+            applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
+        }
+    }
+
+    private fun promptSwitchAudioSource(wantSpk: Boolean, wantMic: Boolean) {
+        val s = AppI18n.s(this)
+        val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
+        val curName = currentHost?.name ?: currentHostKey()
+        MaterialAlertDialogBuilder(this)
+            .setTitle(AppI18n.fmt(s.switchAudioHostTitleFmt, otherName))
+            .setItems(
+                arrayOf(
+                    AppI18n.fmt(s.switchAudioToThisPcFmt, curName),
+                    s.stopAudioBtn
+                )
+            ) { _, idx ->
+                when (idx) {
+                    0 -> applyAudioToggle(wantSpk, wantMic, AudioBridge.mutePcOn)
+                    1 -> {
+                        prefs.edit().putBoolean("speaker_on", false).apply()
+                        AudioBridge.stopAll()
+                    }
+                }
+            }
+            .setNegativeButton(s.cancelBtn, null)
+            .show()
+    }
+
     private fun updatePcKbControlUi() {
         if (!::pcKbBtn.isInitialized) return
         val s = AppI18n.s(this)
-        if (PcKeyboardBridge.isRunning) {
+        val curKey = currentHostKey()
+        if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForOtherHost(curKey)) {
+            val otherName = PcKeyboardBridge.currentHostName.ifEmpty { "PC" }
+            pcKbBtn.text = AppI18n.fmt(s.pcKbOtherHostFmt, otherName)
+            stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
+        } else if (PcKeyboardBridge.isRunning) {
             pcKbBtn.text = if (PcKeyboardBridge.mouseActive) s.pcKbMouseOnBtn else s.pcKbOnBtn
             stylePillButton(pcKbBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
         } else {
@@ -1796,16 +2117,45 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
-        PcKeyboardBridge.start(ip, port, token, this, currentHost?.hostId ?: "", clipOnly = clipOnly)
+        PcKeyboardBridge.start(
+            ip, port, token, this, currentHostKey(),
+            clipOnly = clipOnly, hostName = currentHost?.name ?: ""
+        )
         Toast.makeText(this, s.pcKbStartedToast, Toast.LENGTH_SHORT).show()
     }
 
     private fun onPcKbButtonClicked() {
         val s = AppI18n.s(this)
+        val curKey = currentHostKey()
+        if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForOtherHost(curKey)) {
+            val otherName = PcKeyboardBridge.currentHostName.ifEmpty { "PC" }
+            val curName = currentHost?.name ?: curKey
+            MaterialAlertDialogBuilder(this)
+                .setTitle(AppI18n.fmt(s.switchRelayHostTitleFmt, otherName))
+                .setItems(
+                    arrayOf(
+                        AppI18n.fmt(s.switchRelayToThisPcFmt, curName),
+                        s.stopRelayBtn
+                    )
+                ) { _, idx ->
+                    when (idx) {
+                        0 -> activatePcKbForCurrentHost()
+                        1 -> PcKeyboardBridge.stop(restoreKeyboard = true)
+                    }
+                }
+                .setNegativeButton(s.cancelBtn, null)
+                .show()
+            return
+        }
         if (PcKeyboardBridge.isRunning) {
             PcKeyboardBridge.stop(restoreKeyboard = true)
             return
         }
+        activatePcKbForCurrentHost()
+    }
+
+    private fun activatePcKbForCurrentHost() {
+        val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
         if (ip.isEmpty() || token.isNullOrEmpty()) {
@@ -1883,8 +2233,8 @@ class LauncherActivity : AppCompatActivity() {
         if (ip.isEmpty()) return
         val token = currentToken() ?: ""
         AudioBridge.updateConfig(
-            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
-            context = this, hostId = currentHost?.hostId ?: ""
+            ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
+            context = this, hostId = currentHostKey(), hostName = currentHost?.name ?: ""
         )
         if (spk) warnIfHeadsetMediaVolumeLow()
     }
@@ -1899,6 +2249,7 @@ class LauncherActivity : AppCompatActivity() {
                 port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT,
                 token = token,
                 hostKey = currentHostKey(),
+                hostName = currentHost?.name ?: "",
                 arOnlyMode = st?.arOnlyMode ?: false,
                 virtualCount = st?.virtualCount ?: lastMonitors.count { it.isVirtual },
                 selectedFps = selectedFps,
@@ -1991,8 +2342,30 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun startHeartbeatLoop() {
         scope.launch {
+            var heartTick = 0
             while (isActive) {
                 delay(4000)
+                heartTick++
+                val curKey = currentHostKey()
+                if (heartTick % 3 == 0) {
+                    val bgKeys = StreamWindowRegistry.activeHostKeys().filter { it.isNotEmpty() && it != curKey }
+                    if (bgKeys.isNotEmpty()) {
+                        val allSaved = HostStore.loadAll(prefs)
+                        withContext(Dispatchers.IO) {
+                            for (bgKey in bgKeys) {
+                                val sh = allSaved.firstOrNull { it.hostId == bgKey } ?: continue
+                                val tok = sh.token ?: continue
+                                for (addr in sh.addresses) {
+                                    try {
+                                        Desk2XRProtocol.pingHost(addr, sh.port, tok)
+                                        break
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 val h = currentHost
                 val ip = h?.ip ?: lastConnectedIp
                 val token = currentToken()
@@ -2140,13 +2513,14 @@ class LauncherActivity : AppCompatActivity() {
                 updateDisplayControlUi(st)
                 if (targetArOnly) {
                     for (pid in oldPhysicalIds) {
-                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(ip, "monitor", pid))
+                        StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(currentHostKey(), "monitor", pid))
                     }
-                    if (!AudioBridge.speakerOn) {
+                    if (!AudioBridge.speakerOn && !AudioBridge.isActiveForOtherHost(currentHostKey())) {
                         prefs.edit().putBoolean("speaker_on", true).apply()
                         AudioBridge.updateConfig(
                             ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true,
-                            context = this@LauncherActivity, hostId = currentHost?.hostId ?: ""
+                            context = this@LauncherActivity, hostId = currentHostKey(),
+                            hostName = currentHost?.name ?: ""
                         )
                         warnIfHeadsetMediaVolumeLow()
                     }
@@ -2154,17 +2528,19 @@ class LauncherActivity : AppCompatActivity() {
                 val res = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
+                val hKey = currentHostKey()
                 for (m in res.monitors) {
                     if (m.isVirtual && (m.id !in prevVirtualIds || (!hadVirtualBefore && targetArOnly))) {
                         MonitorControlPrefs.applyDefaultPresetToNewVirtualMonitor(
-                            this@LauncherActivity, m.id, m.width, m.height
+                            this@LauncherActivity, m.id, m.width, m.height, hKey
                         )
                     }
                 }
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
+                HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, st.arOnlyMode, res.monitors)
+                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, hKey, res)
                 if (targetArOnly) {
                     for (m in res.monitors.filter { it.isVirtual }) {
                         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", m.id)
@@ -2248,13 +2624,15 @@ class LauncherActivity : AppCompatActivity() {
                 val res = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
+                val hKey = currentHostKey()
                 for (m in res.monitors) {
                     if (m.isVirtual && m.id !in prevVirtualIds) {
                         MonitorControlPrefs.applyDefaultPresetToNewVirtualMonitor(
-                            this@LauncherActivity, m.id, m.width, m.height
+                            this@LauncherActivity, m.id, m.width, m.height, hKey
                         )
                     }
                 }
+                HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, st.arOnlyMode, res.monitors)
                 applyTopologyRefreshResult(ip, st, res)
             } catch (e: Exception) {
                 statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).addVirtualMonitorErrorFmt, e.message ?: "")
@@ -2288,7 +2666,9 @@ class LauncherActivity : AppCompatActivity() {
                 val res = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
-                MonitorControlPrefs.clearVirtualMonitorPrefs(this@LauncherActivity, monitorId)
+                val hKey = currentHostKey()
+                MonitorControlPrefs.clearVirtualMonitorPrefs(this@LauncherActivity, monitorId, hKey)
+                HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, st.arOnlyMode, res.monitors)
                 applyTopologyRefreshResult(ip, st, res)
             } catch (e: Exception) {
                 statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).deleteVirtualMonitorErrorFmt, e.message ?: "")
@@ -2320,6 +2700,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = ip
+                HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, currentHostKey(), st.arOnlyMode, res.monitors)
                 syncSettingsCoordinatorSnapshot()
                 renderSources(ip, res)
                 updateBulkMonitorButton()
@@ -2503,11 +2884,12 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun showAppWindowSettingsDialog(w: WindowItem) {
         val s = AppI18n.s(this)
-        val uri = StreamWindowRegistry.buildUri(currentHostKey(), "window", w.id)
+        val hKey = currentHostKey()
+        val uri = StreamWindowRegistry.buildUri(hKey, "window", w.id)
         val liveAct = StreamWindowRegistry.getActivity(uri)
-        val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "window", w.id)
-        val preferTouch = liveAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(this, "window", w.id)
-        val aspectLocked = liveAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(this, "window", w.id)
+        val touchOn = liveAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(this, "window", w.id, hKey)
+        val preferTouch = liveAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(this, "window", w.id, hKey)
+        val aspectLocked = liveAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(this, "window", w.id, hKey)
         val items = arrayOf(
             if (aspectLocked) s.aspectLockOn else s.aspectLockOff,
             AppI18n.fmt(s.inputModeSwitchFmt, if (preferTouch) s.inputModeTouch else s.inputModeMouse),
@@ -2520,15 +2902,15 @@ class LauncherActivity : AppCompatActivity() {
             .setItems(items) { _, idx ->
                 when (idx) {
                     0 -> {
-                        MonitorControlPrefs.setAspectLocked(this, "window", w.id, !aspectLocked)
+                        MonitorControlPrefs.setAspectLocked(this, "window", w.id, !aspectLocked, hKey)
                         liveAct?.setAspectLockedFromControl(!aspectLocked)
                     }
                     1 -> {
-                        MonitorControlPrefs.setPreferTouchMode(this, "window", w.id, !preferTouch)
+                        MonitorControlPrefs.setPreferTouchMode(this, "window", w.id, !preferTouch, hKey)
                         liveAct?.setPreferTouchModeFromControl(!preferTouch)
                     }
                     2 -> {
-                        MonitorControlPrefs.setTouchEnabled(this, "window", w.id, !touchOn)
+                        MonitorControlPrefs.setTouchEnabled(this, "window", w.id, !touchOn, hKey)
                         liveAct?.setTouchEnabledFromControl(!touchOn)
                     }
                     3 -> liveAct?.applyNative1To1FromControl()
@@ -2555,13 +2937,14 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
         val activeId = MonitorSettingsCoordinator.activeMonitorId
-        if (activeId != null) {
+        val activeHKey = MonitorSettingsCoordinator.activeHostKey
+        if (activeId != null && (activeHKey.isNullOrEmpty() || activeHKey == currentHostKey())) {
             val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", activeId)
             val liveAct = StreamWindowRegistry.getActivity(uri)
             if (liveAct != null) {
                 liveAct.refreshSettingsOverlayIfOpen(src.monitors)
             } else if (stageId != activeId) {
-                MonitorSettingsCoordinator.clearIfMatches(activeId)
+                MonitorSettingsCoordinator.clearIfMatches(activeId, currentHostKey())
             }
         }
     }
@@ -2747,6 +3130,7 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("launchSeq", seq)
             putExtra("ip", liveIp)
             putExtra("hostId", currentHost?.hostId ?: "")
+            putExtra("hostName", currentHost?.name ?: "")
             putExtra("isUsbWired", currentHost?.isUsbWired == true || liveIp == "127.0.0.1")
             putExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)

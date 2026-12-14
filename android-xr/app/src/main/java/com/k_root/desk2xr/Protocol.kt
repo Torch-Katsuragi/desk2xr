@@ -854,52 +854,70 @@ object MonitorControlPrefs {
 
     private fun key(type: String, id: String) = "$type:$id"
 
-    fun isTouchEnabled(context: android.content.Context, type: String, id: String): Boolean {
+    private fun scopedKey(hostKey: String, type: String, id: String) =
+        if (hostKey.isNotEmpty()) "$hostKey|$type:$id" else "$type:$id"
+
+    private fun scopedAreaKey(hostKey: String, id: String) =
+        if (hostKey.isNotEmpty()) "pref_px_area_${hostKey}|$id" else "pref_px_area_$id"
+
+    fun isTouchEnabled(context: android.content.Context, type: String, id: String, hostKey: String = ""): Boolean {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-        val k = "touch_on_${key(type, id)}"
-        if (p.contains(k)) return p.getBoolean(k, true)
+        val sk = "touch_on_${scopedKey(hostKey, type, id)}"
+        if (p.contains(sk)) return p.getBoolean(sk, true)
+        if (hostKey.isNotEmpty()) {
+            val legacyK = "touch_on_${key(type, id)}"
+            if (p.contains(legacyK)) return p.getBoolean(legacyK, true)
+        }
         if (type == "monitor" && id.startsWith("VIRTUAL")) {
             return getDefaultVirtualPreset(context).touchEnabled
         }
         return true
     }
 
-    fun setTouchEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean) {
+    fun setTouchEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("touch_on_${key(type, id)}", enabled).apply()
+            .edit().putBoolean("touch_on_${scopedKey(hostKey, type, id)}", enabled).apply()
     }
 
-    fun isPreferTouchMode(context: android.content.Context, type: String, id: String): Boolean {
+    fun isPreferTouchMode(context: android.content.Context, type: String, id: String, hostKey: String = ""): Boolean {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-        val k = "prefer_touch_${key(type, id)}"
-        if (p.contains(k)) return p.getBoolean(k, true)
+        val sk = "prefer_touch_${scopedKey(hostKey, type, id)}"
+        if (p.contains(sk)) return p.getBoolean(sk, true)
+        if (hostKey.isNotEmpty()) {
+            val legacyK = "prefer_touch_${key(type, id)}"
+            if (p.contains(legacyK)) return p.getBoolean(legacyK, true)
+        }
         if (type == "monitor" && id.startsWith("VIRTUAL")) {
             return getDefaultVirtualPreset(context).preferTouchMode
         }
         return p.getBoolean("prefer_touch_mode", true)
     }
 
-    fun setPreferTouchMode(context: android.content.Context, type: String, id: String, preferTouch: Boolean) {
+    fun setPreferTouchMode(context: android.content.Context, type: String, id: String, preferTouch: Boolean, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit()
-            .putBoolean("prefer_touch_${key(type, id)}", preferTouch)
+            .putBoolean("prefer_touch_${scopedKey(hostKey, type, id)}", preferTouch)
             .putBoolean("prefer_touch_mode", preferTouch)
             .apply()
     }
 
-    fun isAspectLocked(context: android.content.Context, type: String, id: String): Boolean {
+    fun isAspectLocked(context: android.content.Context, type: String, id: String, hostKey: String = ""): Boolean {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-        val k = "aspect_lock_${key(type, id)}"
-        if (p.contains(k)) return p.getBoolean(k, true)
+        val sk = "aspect_lock_${scopedKey(hostKey, type, id)}"
+        if (p.contains(sk)) return p.getBoolean(sk, true)
+        if (hostKey.isNotEmpty()) {
+            val legacyK = "aspect_lock_${key(type, id)}"
+            if (p.contains(legacyK)) return p.getBoolean(legacyK, true)
+        }
         if (type == "monitor" && id.startsWith("VIRTUAL")) {
             return getDefaultVirtualPreset(context).aspectLocked
         }
         return true
     }
 
-    fun setAspectLocked(context: android.content.Context, type: String, id: String, locked: Boolean) {
+    fun setAspectLocked(context: android.content.Context, type: String, id: String, locked: Boolean, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("aspect_lock_${key(type, id)}", locked).apply()
+            .edit().putBoolean("aspect_lock_${scopedKey(hostKey, type, id)}", locked).apply()
     }
 
     data class DefaultVirtualPreset(
@@ -968,34 +986,377 @@ object MonitorControlPrefs {
         monitorId: String,
         actualW: Int,
         actualH: Int,
+        hostKey: String = "",
     ) {
         val preset = getDefaultVirtualPreset(context)
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit()
-            .putBoolean("touch_on_${key("monitor", monitorId)}", preset.touchEnabled)
-            .putBoolean("prefer_touch_${key("monitor", monitorId)}", preset.preferTouchMode)
-            .putBoolean("aspect_lock_${key("monitor", monitorId)}", preset.aspectLocked)
-            .putLong("pref_px_area_$monitorId", actualW.toLong() * actualH.toLong())
+            .putBoolean("touch_on_${scopedKey(hostKey, "monitor", monitorId)}", preset.touchEnabled)
+            .putBoolean("prefer_touch_${scopedKey(hostKey, "monitor", monitorId)}", preset.preferTouchMode)
+            .putBoolean("aspect_lock_${scopedKey(hostKey, "monitor", monitorId)}", preset.aspectLocked)
+            .putLong(scopedAreaKey(hostKey, monitorId), actualW.toLong() * actualH.toLong())
             .apply()
     }
 
-    fun clearVirtualMonitorPrefs(context: android.content.Context, monitorId: String) {
+    fun clearVirtualMonitorPrefs(context: android.content.Context, monitorId: String, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit()
-            .remove("touch_on_${key("monitor", monitorId)}")
-            .remove("prefer_touch_${key("monitor", monitorId)}")
-            .remove("aspect_lock_${key("monitor", monitorId)}")
-            .remove("pref_px_area_$monitorId")
+            .remove("touch_on_${scopedKey(hostKey, "monitor", monitorId)}")
+            .remove("prefer_touch_${scopedKey(hostKey, "monitor", monitorId)}")
+            .remove("aspect_lock_${scopedKey(hostKey, "monitor", monitorId)}")
+            .remove(scopedAreaKey(hostKey, monitorId))
             .apply()
     }
 
-    fun getPreferredPixelArea(context: android.content.Context, id: String): Long {
+    fun getPreferredPixelArea(context: android.content.Context, id: String, hostKey: String = ""): Long {
         val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-        return p.getLong("pref_px_area_$id", 0L)
+        val sk = scopedAreaKey(hostKey, id)
+        if (p.contains(sk)) return p.getLong(sk, 0L)
+        if (hostKey.isNotEmpty()) {
+            return p.getLong("pref_px_area_$id", 0L)
+        }
+        return 0L
     }
 
-    fun setPreferredPixelArea(context: android.content.Context, id: String, area: Long) {
+    fun setPreferredPixelArea(context: android.content.Context, id: String, area: Long, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putLong("pref_px_area_$id", area).apply()
+            .edit().putLong(scopedAreaKey(hostKey, id), area).apply()
+    }
+}
+
+data class SavedVirtualMonitorSpec(
+    val id: String,
+    val width: Int,
+    val height: Int,
+    val hz: Int,
+    val dpiPercent: Int,
+    val aspectLocked: Boolean,
+    val touchEnabled: Boolean,
+    val preferTouchMode: Boolean,
+)
+
+data class HostDisplayProfile(
+    val hostKey: String,
+    val arOnlyMode: Boolean,
+    val virtualMonitors: List<SavedVirtualMonitorSpec>,
+    val layoutPositions: List<MonitorPositionSpec>,
+    val updatedAtMs: Long,
+)
+
+object HostDisplayProfileStore {
+    private const val PREF_NAME = "desk2xr_prefs"
+    private const val KEY_PROFILES = "host_display_profiles_v1"
+
+    fun isAutoRestoreEnabled(context: android.content.Context, hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        return context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getBoolean("auto_restore_host_$hostKey", true)
+    }
+
+    fun setAutoRestoreEnabled(context: android.content.Context, hostKey: String, enabled: Boolean) {
+        if (hostKey.isEmpty()) return
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("auto_restore_host_$hostKey", enabled).apply()
+    }
+
+    private fun readRoot(context: android.content.Context): JSONObject {
+        val raw = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_PROFILES, null) ?: return JSONObject()
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun writeRoot(context: android.content.Context, root: JSONObject) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_PROFILES, root.toString()).apply()
+    }
+
+    fun load(context: android.content.Context, hostKey: String): HostDisplayProfile? {
+        if (hostKey.isEmpty()) return null
+        val o = readRoot(context).optJSONObject(hostKey) ?: return null
+        val vArr = o.optJSONArray("virtual_monitors")
+        val vList = ArrayList<SavedVirtualMonitorSpec>()
+        if (vArr != null) {
+            for (i in 0 until vArr.length()) {
+                val vo = vArr.optJSONObject(i) ?: continue
+                val id = vo.optString("id", "")
+                val w = vo.optInt("width", 0)
+                val h = vo.optInt("height", 0)
+                if (id.isEmpty() || w < 480 || h < 480) continue
+                vList.add(
+                    SavedVirtualMonitorSpec(
+                        id = id,
+                        width = w,
+                        height = h,
+                        hz = vo.optInt("hz", 72),
+                        dpiPercent = vo.optInt("dpi", 100),
+                        aspectLocked = vo.optBoolean("aspect_locked", false),
+                        touchEnabled = vo.optBoolean("touch_enabled", true),
+                        preferTouchMode = vo.optBoolean("prefer_touch", true),
+                    )
+                )
+            }
+        }
+        val lArr = o.optJSONArray("layout_positions")
+        val lList = ArrayList<MonitorPositionSpec>()
+        if (lArr != null) {
+            for (i in 0 until lArr.length()) {
+                val lo = lArr.optJSONObject(i) ?: continue
+                val id = lo.optString("id", "")
+                if (id.isNotEmpty()) {
+                    lList.add(MonitorPositionSpec(id, lo.optInt("x", 0), lo.optInt("y", 0)))
+                }
+            }
+        }
+        return HostDisplayProfile(
+            hostKey = hostKey,
+            arOnlyMode = o.optBoolean("ar_only", false),
+            virtualMonitors = vList.sortedBy { it.id },
+            layoutPositions = lList,
+            updatedAtMs = o.optLong("updated_at_ms", 0L),
+        )
+    }
+
+    fun clear(context: android.content.Context, hostKey: String) {
+        if (hostKey.isEmpty()) return
+        val root = readRoot(context)
+        if (root.has(hostKey)) {
+            root.remove(hostKey)
+            writeRoot(context, root)
+        }
+    }
+
+    private fun serializeProfile(profile: HostDisplayProfile): JSONObject {
+        val vArr = JSONArray()
+        for (vm in profile.virtualMonitors.sortedBy { it.id }) {
+            vArr.put(
+                JSONObject().apply {
+                    put("id", vm.id)
+                    put("width", vm.width)
+                    put("height", vm.height)
+                    put("hz", vm.hz)
+                    put("dpi", vm.dpiPercent)
+                    put("aspect_locked", vm.aspectLocked)
+                    put("touch_enabled", vm.touchEnabled)
+                    put("prefer_touch", vm.preferTouchMode)
+                }
+            )
+        }
+        val lArr = JSONArray()
+        for (lp in profile.layoutPositions) {
+            lArr.put(
+                JSONObject().apply {
+                    put("id", lp.id)
+                    put("x", lp.x)
+                    put("y", lp.y)
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("ar_only", profile.arOnlyMode)
+            put("virtual_monitors", vArr)
+            put("layout_positions", lArr)
+            put("updated_at_ms", profile.updatedAtMs)
+        }
+    }
+
+    @Synchronized
+    fun saveFromLiveState(
+        context: android.content.Context,
+        hostKey: String,
+        arOnlyMode: Boolean,
+        monitors: List<MonitorItem>,
+    ) {
+        if (hostKey.isEmpty() || monitors.isEmpty()) return
+        val vSpecs = monitors.filter { it.isVirtual }.sortedBy { it.id }.map { m ->
+            SavedVirtualMonitorSpec(
+                id = m.id,
+                width = m.width,
+                height = m.height,
+                hz = m.refreshHz,
+                dpiPercent = m.dpiPercent,
+                aspectLocked = MonitorControlPrefs.isAspectLocked(context, "monitor", m.id, hostKey),
+                touchEnabled = MonitorControlPrefs.isTouchEnabled(context, "monitor", m.id, hostKey),
+                preferTouchMode = MonitorControlPrefs.isPreferTouchMode(context, "monitor", m.id, hostKey),
+            )
+        }
+        val layout = monitors.map { MonitorPositionSpec(it.id, it.x, it.y) }
+        val profile = HostDisplayProfile(
+            hostKey = hostKey,
+            arOnlyMode = arOnlyMode,
+            virtualMonitors = vSpecs,
+            layoutPositions = layout,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        val root = readRoot(context)
+        root.put(hostKey, serializeProfile(profile))
+        writeRoot(context, root)
+    }
+
+    @Synchronized
+    fun updateVirtualMonitorInputPrefs(
+        context: android.content.Context,
+        hostKey: String,
+        monitorId: String,
+    ) {
+        if (hostKey.isEmpty() || !monitorId.startsWith("VIRTUAL")) return
+        val cur = load(context, hostKey) ?: return
+        var touched = false
+        val updatedVms = cur.virtualMonitors.map { vm ->
+            if (vm.id == monitorId) {
+                touched = true
+                vm.copy(
+                    aspectLocked = MonitorControlPrefs.isAspectLocked(context, "monitor", monitorId, hostKey),
+                    touchEnabled = MonitorControlPrefs.isTouchEnabled(context, "monitor", monitorId, hostKey),
+                    preferTouchMode = MonitorControlPrefs.isPreferTouchMode(context, "monitor", monitorId, hostKey),
+                )
+            } else {
+                vm
+            }
+        }
+        if (!touched) return
+        val root = readRoot(context)
+        root.put(hostKey, serializeProfile(cur.copy(virtualMonitors = updatedVms, updatedAtMs = System.currentTimeMillis())))
+        writeRoot(context, root)
+    }
+
+    private fun layoutDiffers(
+        saved: List<MonitorPositionSpec>,
+        liveMonitors: List<MonitorItem>,
+    ): Boolean {
+        if (saved.size < 2 || liveMonitors.size < 2) return false
+        val liveById = liveMonitors.associateBy { it.id }
+        val common = saved.filter { it.id in liveById }
+        if (common.size < 2) return false
+        val anchorId = liveMonitors.firstOrNull { m -> m.isPrimary && common.any { it.id == m.id } }?.id
+            ?: common.first().id
+        val sRef = common.first { it.id == anchorId }
+        val lRef = liveById[anchorId]!!
+        for (sp in common) {
+            val lm = liveById[sp.id] ?: continue
+            val sdx = sp.x - sRef.x
+            val sdy = sp.y - sRef.y
+            val ldx = lm.x - lRef.x
+            val ldy = lm.y - lRef.y
+            if (kotlin.math.abs(sdx - ldx) > 8 || kotlin.math.abs(sdy - ldy) > 8) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun needsRestore(
+        profile: HostDisplayProfile?,
+        st: DisplayState?,
+        monitors: List<MonitorItem>,
+    ): Boolean {
+        if (profile == null || st == null || !st.vddAvailable) return false
+        if (st.arOnlyMode != profile.arOnlyMode) return true
+        val liveVirt = monitors.filter { it.isVirtual }.sortedBy { it.id }
+        val profVirt = profile.virtualMonitors.sortedBy { it.id }
+        if (liveVirt.size != profVirt.size) return true
+        for (i in profVirt.indices) {
+            val lv = liveVirt[i]
+            val sp = profVirt[i]
+            if (lv.width != sp.width || lv.height != sp.height) return true
+            if (sp.dpiPercent in 100..300 && lv.dpiPercent in 100..300 && lv.dpiPercent != sp.dpiPercent) return true
+        }
+        if (layoutDiffers(profile.layoutPositions, monitors)) return true
+        return false
+    }
+
+    fun applyProfileToHost(
+        context: android.content.Context,
+        ip: String,
+        port: Int,
+        token: String,
+        profile: HostDisplayProfile,
+        initialState: DisplayState,
+        initialMonitors: List<MonitorItem>,
+    ): Pair<SourcesResult, DisplayState> {
+        for (sp in profile.virtualMonitors) {
+            MonitorControlPrefs.setAspectLocked(context, "monitor", sp.id, sp.aspectLocked, profile.hostKey)
+            MonitorControlPrefs.setTouchEnabled(context, "monitor", sp.id, sp.touchEnabled, profile.hostKey)
+            MonitorControlPrefs.setPreferTouchMode(context, "monitor", sp.id, sp.preferTouchMode, profile.hostKey)
+            MonitorControlPrefs.setPreferredPixelArea(
+                context, sp.id, sp.width.toLong() * sp.height.toLong(), profile.hostKey
+            )
+        }
+
+        val def = MonitorControlPrefs.getDefaultVirtualPreset(context)
+        val firstSpec = profile.virtualMonitors.minByOrNull { it.id }
+        val initW = firstSpec?.width ?: def.width
+        val initH = firstSpec?.height ?: def.height
+        val initHz = firstSpec?.hz ?: def.hz
+        val initDpi = firstSpec?.dpiPercent ?: def.dpi
+        val targetVirt = if (profile.arOnlyMode) {
+            maxOf(1, profile.virtualMonitors.size)
+        } else {
+            profile.virtualMonitors.size
+        }
+
+        var curSt = initialState
+        if (curSt.arOnlyMode != profile.arOnlyMode) {
+            curSt = Desk2XRProtocol.setDisplayMode(
+                ip, port, token, profile.arOnlyMode, targetVirt, initW, initH, initHz, initDpi
+            )
+        } else if (curSt.virtualCount != targetVirt) {
+            curSt = Desk2XRProtocol.setVirtualCount(
+                ip, port, token, targetVirt, initW, initH, initHz, initDpi
+            )
+        }
+
+        var curSrc = Desk2XRProtocol.fetchSources(ip, port, token)
+        val liveVirt = curSrc.monitors.filter { it.isVirtual }.sortedBy { it.id }
+        val profVirt = profile.virtualMonitors.sortedBy { it.id }
+        var anyModeChanged = false
+        for (i in 0 until minOf(liveVirt.size, profVirt.size)) {
+            val lv = liveVirt[i]
+            val sp = profVirt[i]
+            if (lv.id != sp.id) {
+                MonitorControlPrefs.setAspectLocked(context, "monitor", lv.id, sp.aspectLocked, profile.hostKey)
+                MonitorControlPrefs.setTouchEnabled(context, "monitor", lv.id, sp.touchEnabled, profile.hostKey)
+                MonitorControlPrefs.setPreferTouchMode(context, "monitor", lv.id, sp.preferTouchMode, profile.hostKey)
+                MonitorControlPrefs.setPreferredPixelArea(
+                    context, lv.id, sp.width.toLong() * sp.height.toLong(), profile.hostKey
+                )
+            }
+            val dimDiff = lv.width != sp.width || lv.height != sp.height || (sp.hz >= 30 && lv.refreshHz != sp.hz)
+            val dpiDiff = sp.dpiPercent in 100..300 && lv.dpiPercent != sp.dpiPercent
+            if (dimDiff) {
+                curSt = Desk2XRProtocol.setMonitorResolution(
+                    ip, port, token, lv.id, sp.width, sp.height, sp.hz.coerceAtLeast(60), sp.dpiPercent
+                )
+                anyModeChanged = true
+            } else if (dpiDiff) {
+                curSt = Desk2XRProtocol.setMonitorDpi(ip, port, token, lv.id, sp.dpiPercent)
+                anyModeChanged = true
+            }
+        }
+        if (anyModeChanged) {
+            curSrc = Desk2XRProtocol.fetchSources(ip, port, token)
+        }
+
+        if (profile.layoutPositions.size >= 2 && curSrc.monitors.size >= 2) {
+            val liveIds = curSrc.monitors.map { it.id }.toSet()
+            val matching = profile.layoutPositions.filter { it.id in liveIds }
+            if (matching.size >= 2 && layoutDiffers(matching, curSrc.monitors)) {
+                try {
+                    curSt = Desk2XRProtocol.setMonitorLayout(ip, port, token, matching)
+                    curSrc = Desk2XRProtocol.fetchSources(ip, port, token)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        curSt = try {
+            Desk2XRProtocol.fetchDisplayState(ip, port, token)
+        } catch (_: Exception) {
+            curSt
+        }
+        return curSrc to curSt
     }
 }

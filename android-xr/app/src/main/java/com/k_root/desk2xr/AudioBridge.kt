@@ -45,7 +45,10 @@ object AudioBridge {
     @Volatile private var lastActivityRef: WeakReference<Activity>? = null
     @Volatile private var boundTrackCtxRef: WeakReference<Activity>? = null
     private val rebindTrackFlag = AtomicBoolean(false)
-    @Volatile private var currentHostId: String = ""
+    @Volatile var currentHostId: String = ""
+        private set
+    @Volatile var currentHostName: String = ""
+        private set
     @Volatile private var currentIp: String = ""
     @Volatile private var currentPort: Int = Desk2XRProtocol.DEFAULT_TCP_PORT
     @Volatile private var currentToken: String = ""
@@ -95,6 +98,14 @@ object AudioBridge {
         }
     }
 
+    fun isActiveForHost(hostKey: String): Boolean =
+        (speakerOn || micOn) && !stopFlag.get() &&
+            (currentHostId.isEmpty() || hostKey.isEmpty() || currentHostId == hostKey)
+
+    fun isActiveForOtherHost(hostKey: String): Boolean =
+        (speakerOn || micOn) && !stopFlag.get() &&
+            currentHostId.isNotEmpty() && hostKey.isNotEmpty() && currentHostId != hostKey
+
     @Synchronized
     fun updateConfig(
         ip: String,
@@ -106,10 +117,12 @@ object AudioBridge {
         context: Context? = null,
         hostId: String = "",
         forceRestart: Boolean = false,
+        hostName: String = "",
     ) {
         if (context != null) appCtx = context.applicationContext
         if (context is Activity) lastActivityRef = WeakReference(context)
         if (hostId.isNotEmpty()) currentHostId = hostId
+        if (hostName.isNotEmpty()) currentHostName = hostName
         val sameConfig = !forceRestart &&
             ip == currentIp &&
             port == currentPort &&
@@ -133,6 +146,9 @@ object AudioBridge {
         stopSessionLocked()
         if ((spk || mic) && ip.isNotEmpty() && token.isNotEmpty()) {
             startSessionLocked(spk, mic, mutePc)
+        } else {
+            currentHostId = ""
+            currentHostName = ""
         }
         notifyListeners()
     }
@@ -143,6 +159,7 @@ object AudioBridge {
         context: Context? = null,
         hostId: String = "",
     ) {
+        if (currentHostId.isNotEmpty() && hostId.isNotEmpty() && currentHostId != hostId) return
         if (context != null) appCtx = context.applicationContext
         if (context is Activity) lastActivityRef = WeakReference(context)
         if (hostId.isNotEmpty()) currentHostId = hostId
@@ -161,6 +178,9 @@ object AudioBridge {
     fun stopAll() {
         speakerOn = false
         micOn = false
+        currentHostId = ""
+        currentHostName = ""
+        currentIp = ""
         stopSessionLocked()
         notifyListeners()
     }
