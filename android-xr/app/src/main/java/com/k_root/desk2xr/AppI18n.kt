@@ -145,6 +145,21 @@ data class AppSettingsStrings(
     val switchAudioHostTitleFmt: String = "PC Audio Active on %1\$s",
     val switchAudioToThisPcFmt: String = "Switch Audio to %1\$s",
     val stopAudioBtn: String = "Turn Off PC Audio",
+    val pcPickerScanningStatus: String = "Scanning local network...",
+    val pcPickerScanDoneFmt: String = "Online: %1\$d  •  Saved: %2\$d",
+    val pcSecActive: String = "CURRENTLY CONNECTED / OPEN",
+    val pcSecPaired: String = "PAIRED PCS",
+    val pcSecNearbyUnpaired: String = "NEARBY NEW PCS (UNPAIRED)",
+    val pcStatusCurrentTargetFmt: String = "Active Target  •  %1\$s",
+    val pcStatusWindowsOpenFmt: String = "%1\$d screen(s) open",
+    val pcStatusOnlineReadyFmt: String = "Online (%1\$s)  •  Tap to switch",
+    val pcStatusOfflineSavedFmt: String = "Offline  •  Last IP: %1\$s (Tap to retry)",
+    val pcStatusUnpairedTapFmt: String = "Unpaired (%1\$s)  •  Tap to pair with PIN",
+    val pcForgetConfirmTitleFmt: String = "Remove saved PC \"%1\$s\"?",
+    val pcForgetConfirmMsg: String = "Pairing info and saved IP history for this PC will be removed from this headset.",
+    val pcForgetBtn: String = "Remove",
+    val pcRemovedToastFmt: String = "Removed %1\$s",
+    val invalidIpFormatToast: String = "Please enter a valid IPv4 address or hostname",
 )
 
 data class AppStrings(
@@ -492,6 +507,21 @@ data class AppStrings(
     val switchAudioHostTitleFmt: String get() = settingsExtra.switchAudioHostTitleFmt
     val switchAudioToThisPcFmt: String get() = settingsExtra.switchAudioToThisPcFmt
     val stopAudioBtn: String get() = settingsExtra.stopAudioBtn
+    val pcPickerScanningStatus: String get() = settingsExtra.pcPickerScanningStatus
+    val pcPickerScanDoneFmt: String get() = settingsExtra.pcPickerScanDoneFmt
+    val pcSecActive: String get() = settingsExtra.pcSecActive
+    val pcSecPaired: String get() = settingsExtra.pcSecPaired
+    val pcSecNearbyUnpaired: String get() = settingsExtra.pcSecNearbyUnpaired
+    val pcStatusCurrentTargetFmt: String get() = settingsExtra.pcStatusCurrentTargetFmt
+    val pcStatusWindowsOpenFmt: String get() = settingsExtra.pcStatusWindowsOpenFmt
+    val pcStatusOnlineReadyFmt: String get() = settingsExtra.pcStatusOnlineReadyFmt
+    val pcStatusOfflineSavedFmt: String get() = settingsExtra.pcStatusOfflineSavedFmt
+    val pcStatusUnpairedTapFmt: String get() = settingsExtra.pcStatusUnpairedTapFmt
+    val pcForgetConfirmTitleFmt: String get() = settingsExtra.pcForgetConfirmTitleFmt
+    val pcForgetConfirmMsg: String get() = settingsExtra.pcForgetConfirmMsg
+    val pcForgetBtn: String get() = settingsExtra.pcForgetBtn
+    val pcRemovedToastFmt: String get() = settingsExtra.pcRemovedToastFmt
+    val invalidIpFormatToast: String get() = settingsExtra.invalidIpFormatToast
 }
 
 object AppI18n {
@@ -939,6 +969,21 @@ object AppI18n {
             switchAudioHostTitleFmt = "現在 %1\$s のPC音声を再生中",
             switchAudioToThisPcFmt = "再生元をこのPC (%1\$s) に切り替える",
             stopAudioBtn = "PC音声をOFFにする",
+            pcPickerScanningStatus = "ネットワーク上のPCをスキャン中...",
+            pcPickerScanDoneFmt = "オンライン %1\$d台  •  保存済み %2\$d台",
+            pcSecActive = "現在接続中・画面展開中",
+            pcSecPaired = "ペアリング済みのPC",
+            pcSecNearbyUnpaired = "近くの新規PC (未ペアリング)",
+            pcStatusCurrentTargetFmt = "操作対象  •  %1\$s",
+            pcStatusWindowsOpenFmt = "%1\$d画面を展開中",
+            pcStatusOnlineReadyFmt = "オンライン (%1\$s)  •  タップで切替",
+            pcStatusOfflineSavedFmt = "未検出  •  最終IP: %1\$s (タップで応答確認)",
+            pcStatusUnpairedTapFmt = "未ペアリング (%1\$s)  •  タップでPINペアリング",
+            pcForgetConfirmTitleFmt = "保存済みPC「%1\$s」を削除しますか？",
+            pcForgetConfirmMsg = "このPCのペアリング情報と接続履歴を一覧から削除します。",
+            pcForgetBtn = "削除",
+            pcRemovedToastFmt = "%1\$s を一覧から削除しました",
+            invalidIpFormatToast = "有効なIPアドレスまたはホスト名を入力してください",
         ),
     )
 

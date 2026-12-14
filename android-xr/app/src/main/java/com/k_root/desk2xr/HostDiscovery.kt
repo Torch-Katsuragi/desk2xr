@@ -35,7 +35,74 @@ object HostStore {
     private const val KEY_SAVED_HOSTS = "saved_hosts_v1"
     private const val KEY_LAST_HOST_ID = "last_host_id"
 
+    private val IPV4_SEG_REGEX = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+    private val HOSTNAME_REGEX = Regex("^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+
+    fun isValidHostAddress(raw: String): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty() || s.length > 253) return false
+        if (s.startsWith("id_", ignoreCase = true)) return false
+        if (s.any { it.isWhitespace() || it == '@' || it == '/' || it == '\\' || it == '?' || it == '&' || it == ':' }) {
+            return false
+        }
+        val m = IPV4_SEG_REGEX.matchEntire(s)
+        if (m != null) {
+            return (1..4).all { idx ->
+                val v = m.groupValues[idx].toIntOrNull()
+                v != null && v in 0..255
+            }
+        }
+        return HOSTNAME_REGEX.matches(s)
+    }
+
+    private fun isBogusSavedHost(hostId: String, name: String, addresses: List<String>): Boolean {
+        if (hostId.isEmpty() || hostId.contains('@')) return true
+        if (name.contains('@')) return true
+        if (hostId.startsWith("ip:id_", ignoreCase = true)) return true
+        if (hostId.startsWith("ip:") && name.startsWith("id_", ignoreCase = true)) return true
+        if (hostId.startsWith("ip:")) {
+            val suffix = hostId.removePrefix("ip:")
+            if (!isValidHostAddress(suffix) && addresses.none { isValidHostAddress(it) }) return true
+        }
+        return false
+    }
+
     fun loadAll(prefs: SharedPreferences): List<SavedHost> {
+        val raw = prefs.getString(KEY_SAVED_HOSTS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<SavedHost>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val addrs = ArrayList<String>()
+                val aArr = o.optJSONArray("addresses")
+                if (aArr != null) {
+                    for (j in 0 until aArr.length()) {
+                        val a = aArr.optString(j, "").trim()
+                        if (isValidHostAddress(a) && a !in addrs) addrs.add(a)
+                    }
+                }
+                val hid = o.optString("hostId", "").trim()
+                val hname = o.optString("name", hid).trim()
+                if (!isBogusSavedHost(hid, hname, addrs)) {
+                    list.add(
+                        SavedHost(
+                            hostId = hid,
+                            name = hname.ifEmpty { hid },
+                            port = o.optInt("port", Desk2XRProtocol.DEFAULT_TCP_PORT),
+                            addresses = addrs,
+                            token = o.optString("token", "").ifEmpty { null },
+                        )
+                    )
+                }
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun loadRawAll(prefs: SharedPreferences): List<SavedHost> {
         val raw = prefs.getString(KEY_SAVED_HOSTS, null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
@@ -84,13 +151,98 @@ object HostStore {
         prefs.edit().putString(KEY_SAVED_HOSTS, arr.toString()).apply()
     }
 
+    fun sanitizeSavedHosts(prefs: SharedPreferences) {
+        val rawList = loadRawAll(prefs)
+        val ed = prefs.edit()
+        var prefRemoved = false
+
+        val cleaned = ArrayList<SavedHost>(rawList.size)
+        for (h in rawList) {
+            val validAddrs = h.addresses.filter { isValidHostAddress(it) }.distinct()
+            if (isBogusSavedHost(h.hostId, h.name, validAddrs)) {
+                prefRemoved = true
+                if (h.hostId.startsWith("ip:")) {
+                    ed.remove("token_${h.hostId.removePrefix("ip:")}")
+                }
+                for (a in h.addresses) ed.remove("token_$a")
+                continue
+            }
+            if (validAddrs.size != h.addresses.size) {
+                prefRemoved = true
+            }
+            cleaned.add(h.copy(addresses = validAddrs))
+        }
+
+        // Merge legacy "ip:<addr>" ghosts into matching real SavedHost entries
+        val realHosts = cleaned.filter { !it.hostId.startsWith("ip:") }.toMutableList()
+        val legacyHosts = cleaned.filter { it.hostId.startsWith("ip:") }
+        var mergedAny = false
+        for (leg in legacyHosts) {
+            val realIdx = realHosts.indexOfFirst { r ->
+                leg.addresses.any { it in r.addresses }
+            }
+            if (realIdx >= 0) {
+                val r = realHosts[realIdx]
+                if (r.token.isNullOrEmpty() && !leg.token.isNullOrEmpty()) {
+                    realHosts[realIdx] = r.copy(token = leg.token)
+                }
+                mergedAny = true
+            } else {
+                realHosts.add(leg)
+            }
+        }
+
+        val lastId = prefs.getString(KEY_LAST_HOST_ID, null)
+        if (!lastId.isNullOrEmpty() && realHosts.none { it.hostId == lastId }) {
+            ed.remove(KEY_LAST_HOST_ID)
+        }
+        val lastIp = prefs.getString("last_ip", null)
+        if (!lastIp.isNullOrEmpty() && !isValidHostAddress(lastIp)) {
+            ed.remove("last_ip")
+        }
+
+        if (prefRemoved || mergedAny || realHosts.size != rawList.size) {
+            saveAll(prefs, realHosts)
+        }
+        ed.apply()
+    }
+
+    fun removeHost(prefs: SharedPreferences, hostId: String, addresses: List<String> = emptyList()) {
+        val list = loadRawAll(prefs).toMutableList()
+        val removed = list.filter { it.hostId == hostId || (hostId.startsWith("ip:") && it.addresses.any { a -> a in addresses }) }
+        list.removeAll { it.hostId == hostId }
+        saveAll(prefs, list)
+        val ed = prefs.edit()
+        if (hostId.isNotEmpty()) {
+            ed.remove("token_id_$hostId")
+            if (hostId.startsWith("ip:")) {
+                ed.remove("token_${hostId.removePrefix("ip:")}")
+            }
+        }
+        val allAddrs = (addresses + removed.flatMap { it.addresses }).distinct()
+        for (addr in allAddrs) {
+            if (addr.isNotEmpty()) {
+                ed.remove("token_$addr")
+            }
+        }
+        if (prefs.getString(KEY_LAST_HOST_ID, null) == hostId) {
+            ed.remove(KEY_LAST_HOST_ID)
+        }
+        ed.apply()
+    }
+
     fun migrateLegacyPrefs(prefs: SharedPreferences) {
-        val list = loadAll(prefs).toMutableList()
+        val list = loadRawAll(prefs).toMutableList()
         var changed = false
+        val ed = prefs.edit()
         for ((k, v) in prefs.all) {
             if (!k.startsWith("token_") || v !is String || v.isEmpty()) continue
+            if (k.startsWith("token_id_")) continue
             val ip = k.removePrefix("token_")
-            if (ip.isEmpty()) continue
+            if (!isValidHostAddress(ip)) {
+                ed.remove(k)
+                continue
+            }
             val alreadyKnown = list.any { ip in it.addresses }
             if (!alreadyKnown) {
                 list.add(
@@ -109,12 +261,14 @@ object HostStore {
         if (!legacyLastIp.isNullOrEmpty() && prefs.getString(KEY_LAST_HOST_ID, null).isNullOrEmpty()) {
             val matched = list.firstOrNull { legacyLastIp in it.addresses }
             if (matched != null) {
-                prefs.edit().putString(KEY_LAST_HOST_ID, matched.hostId).apply()
+                ed.putString(KEY_LAST_HOST_ID, matched.hostId)
             }
         }
+        ed.apply()
         if (changed) {
             saveAll(prefs, list)
         }
+        sanitizeSavedHosts(prefs)
     }
 
     fun getLastHost(prefs: SharedPreferences): SavedHost? {

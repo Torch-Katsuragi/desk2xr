@@ -19,6 +19,7 @@
 #include "usb_bridge.hpp"
 #include "qos_win.hpp"
 #include "updater_win.hpp"
+#include "logger_win.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -329,10 +330,13 @@ public:
         }
         std::ostringstream oss;
         oss << "desk2xr://pair?ip=" << url_encode_utf8(ipCsv)
+            << "&id=" << url_encode_utf8(m_cfg.host_id)
             << "&k=" << url_encode_utf8(otk);
         if (m_tcpPort != 49152) {
             oss << "&p=" << m_tcpPort;
         }
+        DESK2XR_LOG_INFO("[qr] generated pairing QR (id_prefix=%.8s, ips=%s, port=%u)",
+                         m_cfg.host_id.c_str(), ipCsv.c_str(), m_tcpPort);
         return oss.str();
     }
 
@@ -373,14 +377,24 @@ public:
         addr.sin_port = htons(m_tcpPort);
 
         if (bind(m_listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-            std::fprintf(stderr, "[server] TCP bind port %u failed (err=%d)\n", m_tcpPort, WSAGetLastError());
+            DESK2XR_LOG_ERR("[server] TCP bind port %u failed (err=%d)", m_tcpPort, WSAGetLastError());
             return false;
         }
-        if (listen(m_listenSock, SOMAXCONN) == SOCKET_ERROR) return false;
+        if (listen(m_listenSock, SOMAXCONN) == SOCKET_ERROR) {
+            DESK2XR_LOG_ERR("[server] TCP listen port %u failed (err=%d)", m_tcpPort, WSAGetLastError());
+            return false;
+        }
 
-        std::printf("[desk2xr-host] Listening TCP %u / UDP %u | Name=%s | PIN=%s\n",
-                    m_tcpPort, m_udpPort, m_cfg.server_name.c_str(), m_cfg.pairing_pin.c_str());
-        std::fflush(stdout);
+        auto localAddrs = get_local_ipv4_addresses();
+        std::string addrList;
+        for (size_t i = 0; i < localAddrs.size(); ++i) {
+            if (i > 0) addrList += ", ";
+            addrList += localAddrs[i];
+        }
+        DESK2XR_LOG_INFO("[server] Listening TCP %u / UDP %u | IPs=[%s] | vdd=%d | codec=%s",
+                         m_tcpPort, m_udpPort, addrList.c_str(),
+                         m_displayMgr.is_vdd_available() ? 1 : 0,
+                         detect_recommended_codec().c_str());
 
         while (!m_stop.load()) {
             sockaddr_in clientAddr{};
@@ -413,7 +427,7 @@ private:
         addr.sin_port = htons(m_udpPort);
 
         if (bind(m_udpSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-            std::fprintf(stderr, "[udp] bind port %u failed\n", m_udpPort);
+            DESK2XR_LOG_ERR("[udp] bind port %u failed (err=%d)", m_udpPort, WSAGetLastError());
             return;
         }
 
@@ -461,6 +475,11 @@ private:
                     << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 std::string reply = oss.str();
                 sendto(m_udpSock, reply.data(), static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+                char fromIpBuf[INET_ADDRSTRLEN]{};
+                inet_ntop(AF_INET, &from.sin_addr, fromIpBuf, sizeof(fromIpBuf));
+                if (HostLogger::instance().should_log_throttled(std::string("udp_disc:") + fromIpBuf, 5000)) {
+                    DESK2XR_LOG_INFO("[udp] DESK2XR_DISCOVER answered to %s", fromIpBuf);
+                }
             }
         }
     }
@@ -576,6 +595,10 @@ private:
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
                 << "\"requires_pair\":true}";
             send_http_json(s, 200, "OK", oss.str());
+            if (HostLogger::instance().should_log_throttled(
+                    std::string("info:") + clientIp + (usbWired ? ":usb" : ":lan"), 10000)) {
+                DESK2XR_LOG_INFO("[http] GET /api/info from=%s usb_wired=%d", clientIp.c_str(), usbWired ? 1 : 0);
+            }
             return;
         }
 
@@ -585,14 +608,22 @@ private:
             std::string devName = extract_json_string(body, "device_name");
             std::function<void(const std::string&)> onPairedCb;
             std::string respJson;
+            bool pairedOk = false;
+            bool usedOtk = false;
+            bool vddSnap = false;
+            std::string codecSnap;
             {
                 std::lock_guard<std::mutex> lock(m_cfgMutex);
                 bool otkValid = (!otk.empty() && otk == m_oneTimeKey);
                 bool pinValid = (!pin.empty() && pin == m_cfg.pairing_pin);
                 if (!otkValid && !pinValid) {
+                    DESK2XR_LOG_WARN("[pair] from=%s device=\"%s\" -> REJECTED 403 invalid_pin (otk_provided=%d, pin_provided=%d)",
+                                     clientIp.c_str(), devName.empty() ? "Android XR" : devName.c_str(),
+                                     !otk.empty() ? 1 : 0, !pin.empty() ? 1 : 0);
                     send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
                     return;
                 }
+                usedOtk = otkValid;
                 if (otkValid) {
                     m_oneTimeKey = random_hex(6);
                 }
@@ -606,6 +637,9 @@ private:
                 bool usbWired = is_wired_usb_client_ip(clientIp);
                 bool vdd = m_displayMgr.is_vdd_available();
                 std::string codec = detect_recommended_codec();
+                vddSnap = vdd;
+                codecSnap = codec;
+                pairedOk = true;
                 std::ostringstream oss;
                 oss << "{\"ok\":true,"
                     << "\"token\":\"" << token << "\","
@@ -617,6 +651,14 @@ private:
                     << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 respJson = oss.str();
             }
+            if (pairedOk) {
+                DESK2XR_LOG_INFO("[pair] from=%s device=\"%s\" method=%s -> SUCCESS (vdd=%d, codec=%s)",
+                                 clientIp.c_str(),
+                                 devName.empty() ? "Android XR" : devName.c_str(),
+                                 usedOtk ? "otk" : "pin",
+                                 vddSnap ? 1 : 0,
+                                 codecSnap.c_str());
+            }
             send_http_json(s, 200, "OK", respJson);
             if (onPairedCb) {
                 onPairedCb(devName.empty() ? "Android XR" : devName);
@@ -625,6 +667,7 @@ private:
         }
 
         if (!is_authorized(headerBlock, target)) {
+            DESK2XR_LOG_WARN("[http] 401 Unauthorized %s %s from=%s", method.c_str(), path.c_str(), clientIp.c_str());
             send_http_json(s, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
             return;
         }
@@ -671,8 +714,10 @@ private:
             int reqDpi = extract_json_int(body, "dpi", 0);
             std::string err;
             if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err, reqW, reqH, reqHz, reqDpi)) {
+                DESK2XR_LOG_WARN("[display] mode ar_only=%d virt=%d failed: %s", arOnly ? 1 : 0, virtCount, err.c_str());
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
+                DESK2XR_LOG_INFO("[display] mode ar_only=%d virt=%d OK", arOnly ? 1 : 0, virtCount);
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
             return;
@@ -686,8 +731,10 @@ private:
             int reqDpi = extract_json_int(body, "dpi", 0);
             std::string err;
             if (!m_displayMgr.set_virtual_count(count, err, reqW, reqH, reqHz, reqDpi)) {
+                DESK2XR_LOG_WARN("[display] virtual_count=%d failed: %s", count, err.c_str());
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
+                DESK2XR_LOG_INFO("[display] virtual_count=%d OK", count);
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
             return;
@@ -742,8 +789,10 @@ private:
             int dpi = extract_json_int(body, "dpi", 0);
             std::string err;
             if (!m_displayMgr.set_monitor_resolution(id, w, h, hz, err, dpi)) {
+                DESK2XR_LOG_WARN("[display] resolution %s %dx%d@%d failed: %s", id.c_str(), w, h, hz, err.c_str());
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             } else {
+                DESK2XR_LOG_INFO("[display] resolution %s %dx%d@%d dpi=%d OK", id.c_str(), w, h, hz, dpi);
                 send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             }
             return;
@@ -1001,14 +1050,13 @@ private:
             return;
         }
         enc.force_keyframe();
-        std::printf("[stream] %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
-                    type.c_str(), id.c_str(), clientIp.c_str(),
-                    isWiredUsb ? "USB" : "LAN",
-                    enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
-                    enc.is_hardware() ? 1 : 0,
-                    enc.encoder_name().c_str(),
-                    enc.enc_width(), enc.enc_height(), effectiveBitrate);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps",
+                         type.c_str(), id.c_str(), clientIp.c_str(),
+                         isWiredUsb ? "USB" : "LAN",
+                         enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
+                         enc.is_hardware() ? 1 : 0,
+                         enc.encoder_name().c_str(),
+                         enc.enc_width(), enc.enc_height(), effectiveBitrate);
 
         int sndBuf = 524288;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
@@ -1578,6 +1626,9 @@ private:
         sessionAlive.store(false);
         cap.stop();
         enc.shutdown();
+        DESK2XR_LOG_INFO("[stream] END %s:%s (%s) frames=%llu",
+                         type.c_str(), id.c_str(), clientIp.c_str(),
+                         static_cast<unsigned long long>(framesSent));
     }
 
     void handle_audio_session(SOCKET s, const std::string& target, const std::string& clientIp) {
@@ -1624,15 +1675,13 @@ private:
             audioGuard.registered = true;
         }
 
-        std::printf("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d\n",
-                    clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d",
+                         clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
 
         ScopedThreadQoS audioQos(THREAD_PRIORITY_HIGHEST);
         AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
 
-        std::printf("[audio] Session ended (%s)\n", clientIp.c_str());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[audio] Session ended (%s)", clientIp.c_str());
     }
 
     void refresh_any_video_stream_focused_locked() {

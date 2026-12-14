@@ -37,6 +37,7 @@ constexpr UINT ID_TRAY_EXIT         = 1005;
 constexpr UINT ID_TRAY_STOP_KB      = 1006;
 constexpr UINT ID_TRAY_UPDATE_HOST  = 1007;
 constexpr UINT ID_TRAY_CHECK_UPDATE = 1008;
+constexpr UINT ID_TRAY_OPEN_LOG     = 1009;
 
 constexpr UINT ID_BTN_REGEN_QR      = 2001;
 constexpr UINT ID_BTN_QR_BRIGHT     = 2006;
@@ -437,6 +438,8 @@ private:
                 : (std::wstring(L"Check for Updates (v") + DESK2XR_HOST_VERSION_W + L")");
             AppendMenuW(menu, MF_STRING, ID_TRAY_CHECK_UPDATE, lbl.c_str());
         }
+        std::wstring openLogLbl = isJa ? L"\u8A3A\u65AD\u30ED\u30B0\u3092\u958B\u304F" : L"Open Diagnostic Log";
+        AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LOG, openLogLbl.c_str());
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
@@ -1026,6 +1029,14 @@ private:
             case ID_BTN_HIDE:
                 ShowWindow(m_hwnd, SW_HIDE);
                 break;
+            case ID_TRAY_OPEN_LOG: {
+                std::wstring logPath = HostLogger::instance().log_path_w();
+                if (!logPath.empty()) {
+                    std::wstring quoted = L"\"" + logPath + L"\"";
+                    ShellExecuteW(m_hwnd, L"open", L"notepad.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+                break;
+            }
             case ID_TRAY_EXIT:
             case ID_BTN_EXIT:
                 DestroyWindow(m_hwnd);

@@ -20,6 +20,7 @@ import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -994,7 +995,10 @@ class LauncherActivity : AppCompatActivity() {
                         for (sh in offlineSaved) {
                             addActionRow(
                                 title = sh.name,
-                                summary = s.badgeSavedProbe
+                                summary = AppI18n.fmt(
+                                    s.pcStatusOfflineSavedFmt,
+                                    sh.addresses.firstOrNull() ?: sh.hostId
+                                )
                             ) {
                                 scope.launch {
                                     val uiS = AppI18n.s(this@LauncherActivity)
@@ -1006,7 +1010,21 @@ class LauncherActivity : AppCompatActivity() {
                                     } else {
                                         val failMsg = AppI18n.fmt(uiS.connectFailedFmt, sh.name)
                                         statusText.text = failMsg
-                                        Toast.makeText(this@LauncherActivity, failMsg, Toast.LENGTH_SHORT).show()
+                                        MaterialAlertDialogBuilder(this@LauncherActivity)
+                                            .setTitle(AppI18n.fmt(uiS.pcForgetConfirmTitleFmt, sh.name))
+                                            .setMessage(uiS.pcForgetConfirmMsg)
+                                            .setPositiveButton(uiS.pcForgetBtn) { _, _ ->
+                                                HostStore.removeHost(prefs, sh.hostId, sh.addresses)
+                                                Toast.makeText(
+                                                    this@LauncherActivity,
+                                                    AppI18n.fmt(uiS.pcRemovedToastFmt, sh.name),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                                updateHostSwitcherChipsUi()
+                                                rebuildAppSettingsPage(preserveNavigation = true)
+                                            }
+                                            .setNegativeButton(uiS.cancelBtn, null)
+                                            .show()
                                     }
                                 }
                             }
@@ -1734,72 +1752,407 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun showHostPickerDialog(autoRescan: Boolean = false) {
+    private fun showHostPickerDialog(autoRescan: Boolean = true) {
+        HostStore.migrateLegacyPrefs(prefs)
         val s = AppI18n.s(this)
-        if (autoRescan) {
-            statusText.text = s.rescanningPcs
-            scope.launch {
-                val saved = HostStore.loadAll(prefs)
-                discoveredHosts = HostDiscovery.discoverAll(this@LauncherActivity, saved, includeSubnetSweepFallback = true)
-                showHostPickerDialog(autoRescan = false)
-            }
-            return
+        var dialogRef: androidx.appcompat.app.AlertDialog? = null
+        var scanJob: Job? = null
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PANE_OPAQUE))
+            setPadding(dp(18), dp(14), dp(18), dp(10))
         }
 
-        val saved = HostStore.loadAll(prefs)
-        val onlineIds = discoveredHosts.map { it.hostId }.toSet()
-        val offlineSaved = saved.filter { sh ->
-            sh.hostId !in onlineIds && discoveredHosts.none { d -> sh.addresses.any { it in d.addresses } }
+        val scanStatusView = TextView(this).apply {
+            text = s.pcPickerScanningStatus
+            textSize = 12.5f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+            setPadding(0, 0, 0, dp(10))
         }
+        root.addView(scanStatusView)
 
-        val entries = ArrayList<Pair<String, () -> Unit>>()
-        for (h in discoveredHosts) {
-            val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
-            val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip
-            val locVia = AppI18n.localizeVia(s, h.via)
-            val badge = when {
-                isCur -> AppI18n.fmt(s.badgeConnectedFmt, locVia)
-                paired -> AppI18n.fmt(s.badgePairedFmt, locVia)
-                else -> AppI18n.fmt(s.badgeUnpairedFmt, locVia)
-            }
-            entries.add("${h.name}  [$badge]" to { connectToHost(h) })
+        val listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(340)
+            )
         }
-        for (sh in offlineSaved) {
-            entries.add("${sh.name}  [${s.badgeSavedProbe}]" to {
-                scope.launch {
-                    val uiS = AppI18n.s(this@LauncherActivity)
-                    statusText.text = AppI18n.fmt(uiS.tryingConnectFmt, sh.name)
-                    val probed = HostDiscovery.probeSavedHostFast(sh, 1000)
-                    if (probed != null) {
-                        connectToHost(probed)
-                    } else {
-                        statusText.text = AppI18n.fmt(uiS.connectFailedFmt, sh.name)
-                    }
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        listScroll.addView(listContainer)
+        root.addView(listScroll)
+
+        lateinit var renderPickerLists: () -> Unit
+
+        fun confirmForgetSavedHost(hostId: String, hostName: String, addresses: List<String>) {
+            val uiS = AppI18n.s(this)
+            MaterialAlertDialogBuilder(this)
+                .setTitle(AppI18n.fmt(uiS.pcForgetConfirmTitleFmt, hostName))
+                .setMessage(uiS.pcForgetConfirmMsg)
+                .setPositiveButton(uiS.pcForgetBtn) { _, _ ->
+                    HostStore.removeHost(prefs, hostId, addresses)
+                    Toast.makeText(
+                        this,
+                        AppI18n.fmt(uiS.pcRemovedToastFmt, hostName),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    updateHostSwitcherChipsUi()
+                    renderPickerLists()
                 }
+                .setNegativeButton(uiS.cancelBtn, null)
+                .show()
+        }
+
+        fun addSectionHeader(label: String) {
+            listContainer.addView(TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+                setPadding(dp(2), dp(8), dp(2), dp(6))
             })
         }
 
-        val builder = MaterialAlertDialogBuilder(this)
-            .setTitle(s.selectPcTitle)
-            .setNeutralButton(s.rescanBtn) { _, _ -> showHostPickerDialog(autoRescan = true) }
-            .setNegativeButton(s.manualIpBtn) { _, _ -> promptManualIpDialog() }
-            .setPositiveButton(s.closeBtn, null)
+        fun addHostRow(
+            title: String,
+            subtitle: String,
+            isActiveHighlight: Boolean,
+            dotColorHex: String,
+            onForget: (() -> Unit)? = null,
+            onSelect: () -> Unit
+        ) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(
+                        Color.parseColor(
+                            if (isActiveHighlight) MonochromeTokens.SURFACE_CONTAINER_HIGH
+                            else MonochromeTokens.SURFACE_CARD_OPAQUE
+                        )
+                    )
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(
+                        dp(1),
+                        Color.parseColor(
+                            if (isActiveHighlight) MonochromeTokens.ACCENT_LIGHT
+                            else MonochromeTokens.BORDER_SUBTLE
+                        )
+                    )
+                }
+                setPadding(dp(12), dp(10), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+                setOnClickListener {
+                    dialogRef?.dismiss()
+                    onSelect()
+                }
+            }
 
-        if (entries.isEmpty()) {
-            builder.setMessage(s.noHostFoundMsg)
-        } else {
-            builder.setItems(entries.map { it.first }.toTypedArray()) { _, idx ->
-                entries[idx].second.invoke()
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(dotColorHex))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+                    rightMargin = dp(10)
+                }
+            }
+            row.addView(dot)
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(this).apply {
+                text = title
+                textSize = 14.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            textCol.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            row.addView(textCol)
+
+            if (onForget != null) {
+                row.addView(spacer(6))
+                row.addView(
+                    makeButton(
+                        "✕",
+                        MonochromeTokens.BG_PANE_OPAQUE,
+                        Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
+                        cornerDp = 8,
+                        strokeHex = MonochromeTokens.BORDER_SUBTLE
+                    ) {
+                        onForget()
+                    }.apply {
+                        minWidth = dp(34)
+                        minimumWidth = dp(34)
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                    }
+                )
+            }
+            listContainer.addView(row)
+        }
+
+        renderPickerLists = {
+            val uiS = AppI18n.s(this)
+            listContainer.removeAllViews()
+            val saved = HostStore.loadAll(prefs)
+            val savedById = saved.associateBy { it.hostId }
+            val onlineIds = discoveredHosts.map { it.hostId }.toSet()
+            val curKey = currentHostKey()
+
+            val offlineSaved = saved.filter { sh ->
+                sh.hostId !in onlineIds && discoveredHosts.none { d -> sh.addresses.any { it in d.addresses } }
+            }
+
+            data class PickerEntry(
+                val key: String,
+                val name: String,
+                val disc: DiscoveredHost?,
+                val sav: SavedHost?,
+                val paired: Boolean,
+                val isCur: Boolean,
+                val openCnt: Int,
+            )
+
+            val merged = LinkedHashMap<String, PickerEntry>()
+            for (d in discoveredHosts) {
+                val sav = savedById[d.hostId] ?: saved.firstOrNull { sh -> d.addresses.any { it in sh.addresses } }
+                val paired = !HostStore.findToken(prefs, d).isNullOrEmpty()
+                val isCur = currentHost?.hostId == d.hostId && (lastConnectedIp == d.ip || lastConnectedIp.isEmpty())
+                val openCnt = StreamWindowRegistry.openCountForHost(d.hostId)
+                merged[d.hostId] = PickerEntry(d.hostId, d.name, d, sav, paired, isCur, openCnt)
+            }
+            for (sh in offlineSaved) {
+                val paired = !sh.token.isNullOrEmpty()
+                val isCur = curKey == sh.hostId && currentHost != null
+                val openCnt = StreamWindowRegistry.openCountForHost(sh.hostId)
+                merged[sh.hostId] = PickerEntry(sh.hostId, sh.name, null, sh, paired, isCur, openCnt)
+            }
+
+            val activeEntries = merged.values.filter { it.isCur || it.openCnt > 0 }
+            val pairedEntries = merged.values.filter { !it.isCur && it.openCnt == 0 && it.paired }
+            val unpairedEntries = merged.values.filter { !it.isCur && it.openCnt == 0 && !it.paired }
+
+            if (activeEntries.isNotEmpty()) {
+                addSectionHeader(uiS.pcSecActive)
+                for (e in activeEntries) {
+                    val d = e.disc
+                    val ipPart = d?.ip ?: e.sav?.addresses?.firstOrNull() ?: ""
+                    val routeStr = if (d != null) {
+                        val v = AppI18n.localizeVia(uiS, d.via)
+                        if (ipPart.isNotEmpty()) "$v • $ipPart" else v
+                    } else ipPart
+                    val statusParts = ArrayList<String>()
+                    if (e.isCur) {
+                        statusParts.add(AppI18n.fmt(uiS.pcStatusCurrentTargetFmt, routeStr))
+                    } else if (d != null) {
+                        statusParts.add(AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr))
+                    } else {
+                        statusParts.add(AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, ipPart))
+                    }
+                    if (e.openCnt > 0) {
+                        statusParts.add(AppI18n.fmt(uiS.pcStatusWindowsOpenFmt, e.openCnt))
+                    }
+                    addHostRow(
+                        title = e.name,
+                        subtitle = statusParts.joinToString("  |  "),
+                        isActiveHighlight = e.isCur,
+                        dotColorHex = if (d != null) "#34D399" else "#94A3B8",
+                        onForget = null
+                    ) {
+                        if (d != null) {
+                            connectToHost(d)
+                        } else if (e.sav != null) {
+                            scope.launch {
+                                statusText.text = AppI18n.fmt(uiS.tryingConnectFmt, e.sav.name)
+                                val probed = HostDiscovery.probeSavedHostFast(e.sav, 1000)
+                                if (probed != null) connectToHost(probed)
+                                else statusText.text = AppI18n.fmt(uiS.connectFailedFmt, e.sav.name)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (pairedEntries.isNotEmpty()) {
+                addSectionHeader(uiS.pcSecPaired)
+                for (e in pairedEntries) {
+                    val d = e.disc
+                    val sav = e.sav
+                    val ipPart = d?.ip ?: sav?.addresses?.firstOrNull() ?: ""
+                    val sub = if (d != null) {
+                        val v = AppI18n.localizeVia(uiS, d.via)
+                        val routeStr = if (ipPart.isNotEmpty()) "$v • $ipPart" else v
+                        AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr)
+                    } else {
+                        AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, ipPart.ifEmpty { e.key })
+                    }
+                    val forgetFn: (() -> Unit)? = if (sav != null || !e.key.isEmpty()) {
+                        {
+                            confirmForgetSavedHost(
+                                e.key,
+                                e.name,
+                                ((sav?.addresses ?: emptyList()) + listOfNotNull(d?.ip)).distinct()
+                            )
+                        }
+                    } else null
+                    addHostRow(
+                        title = e.name,
+                        subtitle = sub,
+                        isActiveHighlight = false,
+                        dotColorHex = if (d != null) "#38BDF8" else "#64748B",
+                        onForget = forgetFn
+                    ) {
+                        if (d != null) {
+                            connectToHost(d)
+                        } else if (sav != null) {
+                            scope.launch {
+                                val uS = AppI18n.s(this@LauncherActivity)
+                                statusText.text = AppI18n.fmt(uS.tryingConnectFmt, sav.name)
+                                val probed = HostDiscovery.probeSavedHostFast(sav, 1000)
+                                if (probed != null) {
+                                    connectToHost(probed)
+                                } else {
+                                    statusText.text = AppI18n.fmt(uS.connectFailedFmt, sav.name)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (unpairedEntries.isNotEmpty()) {
+                addSectionHeader(uiS.pcSecNearbyUnpaired)
+                for (e in unpairedEntries) {
+                    val d = e.disc ?: continue
+                    val v = AppI18n.localizeVia(uiS, d.via)
+                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
+                    addHostRow(
+                        title = e.name,
+                        subtitle = AppI18n.fmt(uiS.pcStatusUnpairedTapFmt, routeStr),
+                        isActiveHighlight = false,
+                        dotColorHex = "#FBBF24",
+                        onForget = null
+                    ) {
+                        connectToHost(d)
+                    }
+                }
+            }
+
+            if (activeEntries.isEmpty() && pairedEntries.isEmpty() && unpairedEntries.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = uiS.noHostFoundMsg
+                    textSize = 13f
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+                    setPadding(dp(4), dp(14), dp(4), dp(14))
+                })
             }
         }
-        builder.show()
+
+        fun runLiveScan() {
+            val uiS = AppI18n.s(this)
+            scanStatusView.text = uiS.pcPickerScanningStatus
+            scanJob?.cancel()
+            scanJob = scope.launch {
+                val saved = HostStore.loadAll(prefs)
+                discoveredHosts = HostDiscovery.discoverAll(
+                    this@LauncherActivity,
+                    saved,
+                    includeSubnetSweepFallback = true
+                )
+                val updatedSaved = HostStore.loadAll(prefs)
+                scanStatusView.text = AppI18n.fmt(
+                    AppI18n.s(this@LauncherActivity).pcPickerScanDoneFmt,
+                    discoveredHosts.size,
+                    updatedSaved.size
+                )
+                renderPickerLists()
+            }
+        }
+
+        val actionStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        actionStrip.addView(
+            makeButton(
+                s.qrPairBtn,
+                MonochromeTokens.ACCENT_LIGHT,
+                Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+                cornerDp = 10
+            ) {
+                dialogRef?.dismiss()
+                launchQrScanner()
+            }
+        )
+        actionStrip.addView(spacer(6))
+        actionStrip.addView(
+            makeButton(
+                s.rescanBtn,
+                MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                cornerDp = 10,
+                strokeHex = MonochromeTokens.BORDER_SUBTLE
+            ) {
+                runLiveScan()
+            }
+        )
+        actionStrip.addView(spacer(6))
+        actionStrip.addView(
+            makeButton(
+                s.manualIpBtn,
+                MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                cornerDp = 10,
+                strokeHex = MonochromeTokens.BORDER_SUBTLE
+            ) {
+                dialogRef?.dismiss()
+                promptManualIpDialog()
+            }
+        )
+        root.addView(actionStrip)
+
+        renderPickerLists()
+
+        val dlg = MaterialAlertDialogBuilder(this)
+            .setTitle(s.selectPcTitle)
+            .setView(root)
+            .setPositiveButton(s.closeBtn, null)
+            .create()
+        dialogRef = dlg
+        dlg.setOnDismissListener { scanJob?.cancel() }
+        dlg.show()
+
+        if (autoRescan || discoveredHosts.isEmpty()) {
+            runLiveScan()
+        } else {
+            val savedNow = HostStore.loadAll(prefs)
+            scanStatusView.text = AppI18n.fmt(s.pcPickerScanDoneFmt, discoveredHosts.size, savedNow.size)
+            runLiveScan()
+        }
     }
 
     private fun promptManualIpDialog() {
         val s = AppI18n.s(this)
         val ipInput = EditText(this).apply {
             hint = s.manualIpHint
-            inputType = InputType.TYPE_CLASS_TEXT
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
         MaterialAlertDialogBuilder(this)
             .setTitle(s.manualIpTitle)
@@ -1808,6 +2161,10 @@ class LauncherActivity : AppCompatActivity() {
             .setPositiveButton(s.connectBtn) { _, _ ->
                 val ip = ipInput.text.toString().trim()
                 if (ip.isEmpty()) return@setPositiveButton
+                if (!HostStore.isValidHostAddress(ip)) {
+                    Toast.makeText(this, AppI18n.s(this).invalidIpFormatToast, Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
                 statusText.text = AppI18n.fmt(AppI18n.s(this).checkingIpFmt, ip)
                 scope.launch {
                     val info = withContext(Dispatchers.IO) {
@@ -1901,6 +2258,10 @@ class LauncherActivity : AppCompatActivity() {
             syncSettingsCoordinatorSnapshot()
         }
 
+        Log.i(
+            "Desk2XR",
+            "QR pair start: name=${payload.name}, id=${payload.hostId.ifEmpty { "<empty>" }}, ips=${payload.ips}, port=${payload.port}"
+        )
         statusText.text = AppI18n.fmt(AppI18n.s(this).connectingFromQrFmt, payload.name)
         scope.launch {
             try {
@@ -1909,7 +2270,23 @@ class LauncherActivity : AppCompatActivity() {
                     val found = ArrayList<DiscoveredHost>()
                     for (cand in cands) {
                         val info = Desk2XRProtocol.fetchHostInfo(cand, payload.port, 900)
-                        if (info != null && (payload.hostId.isEmpty() || info.hostId == payload.hostId)) {
+                        if (info == null) {
+                            Log.d("Desk2XR", "QR probe $cand:${payload.port} -> no response")
+                            continue
+                        }
+                        val idMatches = if (payload.hostId.isNotEmpty()) {
+                            info.hostId == payload.hostId
+                        } else if (cand == "127.0.0.1") {
+                            // Do not let another USB-tethered PC hijack QR pairing meant for a LAN PC
+                            payload.ips.isEmpty() || info.addresses.any { it in payload.ips }
+                        } else {
+                            true
+                        }
+                        Log.i(
+                            "Desk2XR",
+                            "QR probe $cand -> host=${info.name} id=${info.hostId} addrs=${info.addresses} accepted=$idMatches"
+                        )
+                        if (idMatches) {
                             found.add(info)
                         }
                     }
@@ -1919,9 +2296,11 @@ class LauncherActivity : AppCompatActivity() {
                 val targetHost = reached ?: run {
                     val fallbackIp = payload.ips.firstOrNull()
                     if (fallbackIp.isNullOrEmpty()) {
+                        Log.w("Desk2XR", "QR pair aborted: no reachable IP in payload")
                         statusText.text = AppI18n.s(this@LauncherActivity).qrIpUnreachableMsg
                         return@launch
                     }
+                    Log.w("Desk2XR", "QR probe found no verified match; falling back to first QR IP $fallbackIp")
                     DiscoveredHost(
                         hostId = payload.hostId.ifEmpty { "ip:$fallbackIp" },
                         ip = fallbackIp,
@@ -1933,6 +2312,7 @@ class LauncherActivity : AppCompatActivity() {
 
                 val useOtk = payload.otk.isNotEmpty()
                 val secret = if (useOtk) payload.otk else payload.pin
+                Log.i("Desk2XR", "QR pairing POST /api/pair to ${targetHost.ip}:${targetHost.port} (${targetHost.name})")
                 val pr = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.pair(
                         targetHost.ip,
@@ -1969,6 +2349,7 @@ class LauncherActivity : AppCompatActivity() {
                 ).show()
                 connectToHost(updatedHost)
             } catch (e: Exception) {
+                Log.w("Desk2XR", "QR pairing failed", e)
                 statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).qrPairFailedFmt, e.message ?: "")
             }
         }

@@ -22,6 +22,7 @@
 #include "gui_win.hpp"
 #include "sys_bridge_win.hpp"
 #include "qos_win.hpp"
+#include "logger_win.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -315,6 +316,13 @@ int run_self_test() {
     }
     std::printf("PASS [updater]: semver, SHA-256, and GitHub release JSON parser verified\n");
 
+    if (!desk2xr::test_logger_self_test()) {
+        std::fprintf(stderr, "FAIL [logger]: logger arch detection / rotation self-test failed\n");
+        return 15;
+    }
+    std::printf("PASS [logger]: host diagnostic logger verified (%s)\n",
+                desk2xr::HostLogger::detect_arch_summary().c_str());
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }
@@ -376,6 +384,7 @@ int main(int argc, char** argv) {
     bool systemAgentFlag = false;
     bool installServiceFlag = false;
     bool uninstallServiceFlag = false;
+    bool openLogFlag = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -401,6 +410,8 @@ int main(int argc, char** argv) {
             installServiceFlag = true;
         } else if (arg == "--uninstall-service") {
             uninstallServiceFlag = true;
+        } else if (arg == "--open-log") {
+            openLogFlag = true;
         } else if (arg == "--pin" && i + 1 < argc) {
             pinOverride = argv[++i];
         }
@@ -435,6 +446,13 @@ int main(int argc, char** argv) {
         bool ok = mgr.set_ar_only_mode(false, 0, err);
         std::printf("Restore displays: %s (%s)\n", ok ? "OK" : "FAILED", err.c_str());
         rc = ok ? 0 : 1;
+    } else if (openLogFlag) {
+        std::string dataDir = get_writable_data_dir(get_exe_dir());
+        desk2xr::HostLogger::instance().init(dataDir);
+        std::wstring logPath = desk2xr::HostLogger::instance().log_path_w();
+        std::wstring quoted = L"\"" + logPath + L"\"";
+        ShellExecuteW(nullptr, L"open", L"notepad.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
+        rc = 0;
     } else if (selfTest) {
         rc = run_self_test();
     } else {
@@ -452,6 +470,13 @@ int main(int argc, char** argv) {
         } else {
             desk2xr::ensure_vdd_extra_resolutions_xml(true);
             std::string dataDir = get_writable_data_dir(get_exe_dir());
+            desk2xr::HostLogger::instance().init(dataDir);
+            DESK2XR_LOG_INFO("============================================================");
+            DESK2XR_LOG_INFO("[boot] Desk2XR Host v%s starting | %s",
+                             desk2xr::DESK2XR_HOST_VERSION,
+                             desk2xr::HostLogger::detect_arch_summary().c_str());
+            DESK2XR_LOG_INFO("[boot] data_dir=%s | headless=%d | minimized=%d",
+                             dataDir.c_str(), headlessFlag ? 1 : 0, minimizedFlag ? 1 : 0);
             std::string cfgPath = dataDir + "\\host_config.json";
             desk2xr::HostConfig cfg = desk2xr::load_or_init_config(cfgPath, pinOverride);
             bool startMin = minimizedFlag && !showUiFlag && !cfg.paired_tokens.empty();

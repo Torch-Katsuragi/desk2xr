@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+#include "logger_win.hpp"
+
 #pragma comment(lib, "ws2_32.lib")
 
 namespace desk2xr {
@@ -421,13 +423,27 @@ private:
 
     void poll_once() {
         std::string adbPath;
+        bool logMissingAdb = false;
+        std::string foundAdbNow;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (status_.adb_path.empty()) {
                 status_.adb_path = find_adb_path();
                 status_.adb_found = !status_.adb_path.empty();
+                if (!status_.adb_found && !loggedMissingAdb_) {
+                    loggedMissingAdb_ = true;
+                    logMissingAdb = true;
+                } else if (status_.adb_found && !loggedFoundAdb_) {
+                    loggedFoundAdb_ = true;
+                    foundAdbNow = status_.adb_path;
+                }
             }
             adbPath = status_.adb_path;
+        }
+        if (logMissingAdb) {
+            DESK2XR_LOG_INFO("[usb] adb.exe not found; USB wired ADB bridge disabled until platform-tools is available");
+        } else if (!foundAdbNow.empty()) {
+            DESK2XR_LOG_INFO("[usb] adb.exe found: %s", foundAdbNow.c_str());
         }
         if (adbPath.empty()) return;
 
@@ -438,8 +454,7 @@ private:
             if (timedOut) {
                 hungStreak_++;
                 if (hungStreak_ >= 4) {
-                    std::printf("[usb] ADB server hung (%d), killing adb.exe and restarting...\n", hungStreak_);
-                    std::fflush(stdout);
+                    DESK2XR_LOG_WARN("[usb] ADB server hung (%d), killing adb.exe and restarting...", hungStreak_);
                     kill_all_adb_processes();
                     hungStreak_ = 0;
                     restart_adb_server(adbPath);
@@ -482,8 +497,7 @@ private:
                 adb_reconnect_offline();
             }
             if (offlineStreak_ == 8) {
-                std::printf("[usb] USB device stuck offline, restarting adb server...\n");
-                std::fflush(stdout);
+                DESK2XR_LOG_WARN("[usb] USB device stuck offline, restarting adb server...");
                 kill_all_adb_processes();
                 restart_adb_server(adbPath);
             }
@@ -519,12 +533,16 @@ private:
         }
 
         bool changed = false;
+        bool errChanged = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (status_.usb_connected != (!foundSerial.empty()) ||
                 status_.reverse_active != reverseActive ||
                 status_.device_serial != foundSerial) {
                 changed = true;
+            }
+            if (!lastErr.empty() && lastErr != "no usb device" && status_.last_error != lastErr) {
+                errChanged = true;
             }
             status_.usb_connected = !foundSerial.empty();
             status_.reverse_active = reverseActive;
@@ -534,18 +552,20 @@ private:
 
         if (changed) {
             if (!foundSerial.empty() && reverseActive) {
-                std::printf("[usb] Wired USB device connected (%s) -> adb reverse tcp:%d active\n",
-                    foundSerial.c_str(), port_);
+                DESK2XR_LOG_INFO("[usb] Wired USB device connected -> adb reverse tcp:%d active", port_);
                 adb_grant_write_secure_settings(foundSerial);
             } else if (!foundSerial.empty()) {
-                std::printf("[usb] Wired USB device (%s) reverse failed: %s\n",
-                    foundSerial.c_str(), lastErr.c_str());
+                DESK2XR_LOG_WARN("[usb] Wired USB device reverse failed: %s", lastErr.c_str());
             } else {
-                std::printf("[usb] Wired USB device disconnected\n");
+                DESK2XR_LOG_INFO("[usb] Wired USB device disconnected");
             }
-            std::fflush(stdout);
+        } else if (errChanged) {
+            DESK2XR_LOG_WARN("[usb] bridge status: %s", lastErr.c_str());
         }
     }
+
+    bool loggedMissingAdb_ = false;
+    bool loggedFoundAdb_ = false;
 
     void run_loop() {
         while (running_.load()) {
