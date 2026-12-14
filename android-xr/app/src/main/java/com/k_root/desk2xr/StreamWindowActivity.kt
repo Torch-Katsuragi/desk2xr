@@ -1249,8 +1249,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         for (id in InputDevice.getDeviceIds()) {
             if (id <= 0) continue
             val d = InputDevice.getDevice(id) ?: continue
-            val hasMouse = (d.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
-            val hasTouch = (d.sources and (InputDevice.SOURCE_TOUCHPAD or InputDevice.SOURCE_TOUCHSCREEN)) != 0
+            val hasMouse = d.supportsSource(InputDevice.SOURCE_MOUSE)
+            val hasTouch = d.supportsSource(InputDevice.SOURCE_TOUCHPAD) ||
+                d.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)
             if (hasMouse && !hasTouch) {
                 found = true
                 break
@@ -1261,7 +1262,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun isHardwareMouseEvent(ev: MotionEvent): Boolean {
-        if ((ev.source and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
+        if (ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || ev.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             return false
         }
         if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
@@ -1269,14 +1270,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         if (ev.deviceId > 0) {
             val dev = InputDevice.getDevice(ev.deviceId) ?: return false
-            if ((dev.sources and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
+            if (dev.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) ||
+                dev.supportsSource(InputDevice.SOURCE_TOUCHPAD)) {
                 return false
             }
         } else {
             if (!hasExternalMouseDeviceCached()) return false
         }
         if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return true
-        if ((ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true
+        if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) return true
         return (ev.buttonState and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY)) != 0
     }
 
