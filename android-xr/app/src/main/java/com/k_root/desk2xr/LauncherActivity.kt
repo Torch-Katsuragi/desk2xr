@@ -14,7 +14,6 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -2697,7 +2696,6 @@ class LauncherActivity : AppCompatActivity() {
                             context = this@LauncherActivity, hostId = activeHostKey,
                             hostName = activeHost.name
                         )
-                        if (wantSpk) warnIfHeadsetMediaVolumeLow()
                     }
                 }
                 showOnboardingCard(false)
@@ -3586,16 +3584,6 @@ class LauncherActivity : AppCompatActivity() {
         return null
     }
 
-    private fun warnIfHeadsetMediaVolumeLow() {
-        val am = getSystemService(AudioManager::class.java) ?: return
-        val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        if (max > 0 && vol <= (max / 5).coerceAtLeast(3)) {
-            val msg = AppI18n.fmt(AppI18n.s(this).headsetLowVolumeToastFmt, vol, max)
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        }
-    }
-
     private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
         prefs.edit().putBoolean("speaker_on", spk).apply()
         val ip = currentHost?.ip ?: lastConnectedIp
@@ -3605,7 +3593,6 @@ class LauncherActivity : AppCompatActivity() {
             ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
             context = this, hostId = currentHostKey(), hostName = currentHost?.name ?: ""
         )
-        if (spk) warnIfHeadsetMediaVolumeLow()
     }
 
     private fun syncSettingsCoordinatorSnapshot() {
@@ -3900,7 +3887,6 @@ class LauncherActivity : AppCompatActivity() {
                             context = this@LauncherActivity, hostId = currentHostKey(),
                             hostName = currentHost?.name ?: ""
                         )
-                        warnIfHeadsetMediaVolumeLow()
                     }
                 }
                 val res = withContext(Dispatchers.IO) {
