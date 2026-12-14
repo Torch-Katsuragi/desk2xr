@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
+</p>
 <details>
 <summary>Language</summary>
 
@@ -45,9 +48,9 @@ Die Google Play Closed Beta (`Alpha`) ist **sofort per Selbstbeitritt zugänglic
 1. **Desk2XR auf XREAL AURA / Android XR installieren** *(Google Play Store empfohlen, inkl. automatischer Updates)*:
    - Treten Sie zunächst der [**Tester-Google-Gruppe**](https://groups.google.com/g/desk2xr-testers) mit demselben Google-Konto bei, das auf Ihrem Headset angemeldet ist.
    - Öffnen Sie anschließend die [**Google-Play-Opt-in- & Installationsseite**](https://play.google.com/apps/testing/com.k_root.desk2xr), werden Sie Tester und installieren Sie Desk2XR direkt aus dem Play Store (siehe auch [Beta-Guide in 35 Sprachen](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Manuelles Sideloading ohne Play Store bevorzugt? Laden Sie `Desk2XR-AndroidXR-v0.3.2.apk` direkt unter [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) herunter.)*
+   - *(Manuelles Sideloading ohne Play Store bevorzugt? Laden Sie `Desk2XR-AndroidXR-v0.3.6.apk` direkt unter [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) herunter.)*
 2. **Windows Host auf Windows 10 / 11 PC installieren**:
-   - Laden Sie [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) herunter und starten Sie den Assistenten (richtet Autostart, Firewall, optionalen UAC-Systemdienst `Desk2XRHostService`, MttVDD-Displays und Ein-Klick-Selbstupdates ein; portables `Desk2XRHost-Windows-x64.zip` ebenfalls verfügbar).
+   - Laden Sie [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) herunter und starten Sie den Assistenten (richtet Autostart, Firewall, optionalen UAC-Systemdienst `Desk2XRHostService`, MttVDD-Displays und Ein-Klick-Selbstupdates ein; portables `Desk2XRHost-Windows-x64.zip` ebenfalls verfügbar).
 3. **QR scannen & Monitore öffnen**:
    - Starten Sie **Desk2XR Host** auf dem PC (zeigt einen QR-Code), tippen Sie in der XR-App auf **QR Pair**, scannen Sie den Code und tippen Sie auf ein Monitor-Vorschaubild, um Ihren Desktop im Home Space zu öffnen.
 

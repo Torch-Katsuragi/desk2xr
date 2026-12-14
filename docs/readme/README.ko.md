@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
+</p>
 <details>
 <summary>Language</summary>
 
@@ -45,9 +48,9 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 1. **XREAL AURA / Android XR에 Desk2XR 설치** *(자동 업데이트가 지원되는 Google Play 스토어 권장)*:
    - 먼저 헤드셋과 동일한 Google 계정으로 [**테스터 Google 그룹**](https://groups.google.com/g/desk2xr-testers)에 가입합니다.
    - 다음으로 [**Google Play 옵트인 및 설치 페이지**](https://play.google.com/apps/testing/com.k_root.desk2xr)를 열어 테스터로 참여하고 Google Play에서 설치합니다([35개 언어 베타 가이드](https://torch-katsuragi.github.io/desk2xr/beta/) 참조).
-   - *(Google Play 없이 직접 사이드로드하려면 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.2.apk`를 받을 수 있습니다.)*
+   - *(Google Play 없이 직접 사이드로드하려면 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.6.apk`를 받을 수 있습니다.)*
 2. **Windows 10 / 11 PC에 호스트 설치**:
-   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드해 실행합니다(자동 실행, 방화벽, 선택적 UAC 시스템 서비스, MttVDD 가상 모니터, 원탭 호스트 자동 업데이트 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
+   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드해 실행합니다(자동 실행, 방화벽, 선택적 UAC 시스템 서비스, MttVDD 가상 모니터, 원탭 호스트 자동 업데이트 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
 3. **QR 스캔 및 모니터 열기**:
    - PC에서 **Desk2XR Host**를 실행한 뒤 XR 앱에서 **QR 페어링**을 눌러 PC 화면의 QR 코드를 비추세요. 모니터 썸네일(또는 **전체 모니터 열기**)을 탭하면 Home Space에 PC 화면이 열립니다.
 

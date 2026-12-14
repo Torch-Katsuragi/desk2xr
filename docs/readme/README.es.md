@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
+</p>
 <details>
 <summary>Language</summary>
 
@@ -45,9 +48,9 @@ La beta cerrada en Google Play (`Alpha`) es **de acceso inmediato y autoservicio
 1. **Instalar Desk2XR en XREAL AURA / Android XR** *(Se recomienda Google Play Store por sus actualizaciones automáticas)*:
    - Primero únete al [**Grupo Google de testers**](https://groups.google.com/g/desk2xr-testers) con la misma cuenta de Google iniciada en tu visor.
    - Después abre la [**página de suscripción e instalación de Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) para participar e instalar Desk2XR desde Play Store (consulta también la [guía en 35 idiomas](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(¿Prefieres instalar manualmente sin Play Store? Descarga `Desk2XR-AndroidXR-v0.3.2.apk` desde [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(¿Prefieres instalar manualmente sin Play Store? Descarga `Desk2XR-AndroidXR-v0.3.6.apk` desde [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Instalar Host Windows en tu PC Windows 10 / 11**:
-   - Descarga y ejecuta [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configura inicio automático, firewall, servicio UAC opcional, pantallas MttVDD y autoactualización; también disponible `Desk2XRHost-Windows-x64.zip`).
+   - Descarga y ejecuta [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configura inicio automático, firewall, servicio UAC opcional, pantallas MttVDD y autoactualización; también disponible `Desk2XRHost-Windows-x64.zip`).
 3. **Escanear QR y abrir tus monitores**:
    - Inicia **Desk2XR Host** en el PC (muestra un QR), pulsa **QR Pair** en la app XR para escanearlo y toca cualquier miniatura de pantalla para abrirla en Home Space.
 

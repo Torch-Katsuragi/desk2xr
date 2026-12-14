@@ -90,7 +90,7 @@ foreach ($rel in $tracked) {
     $full = Join-Path $RepoRoot $rel
     if (-not (Test-Path $full -PathType Leaf)) { continue }
     $ext = [IO.Path]::GetExtension($rel).ToLowerInvariant()
-    if ($ext -in @('.png', '.jpg', '.jpeg', '.webp', '.ico', '.exe', '.dll', '.lib', '.jar', '.zip', '.apk', '.aab')) { continue }
+    if ($ext -in @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.exe', '.dll', '.lib', '.jar', '.zip', '.apk', '.aab')) { continue }
 
     $lines = Get-Content $full -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $lines) { continue }

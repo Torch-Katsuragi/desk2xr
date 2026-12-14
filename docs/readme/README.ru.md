@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
+</p>
 <details>
 <summary>Language</summary>
 
@@ -45,9 +48,9 @@
 1. **Установите Desk2XR на XREAL AURA / Android XR** *(рекомендуется Google Play Store для автообновлений)*:
    - Сначала вступите в [**Google-группу тестеров**](https://groups.google.com/g/desk2xr-testers) под тем же Google-аккаунтом, который используется на гарнитуре.
    - Затем откройте [**страницу участия и установки Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr), нажмите «Стать тестировщиком» и установите приложение из Play Store (также доступна [инструкция на 35 языках](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Предпочитаете ручную установку без Play Store? Скачайте `Desk2XR-AndroidXR-v0.3.2.apk` из [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(Предпочитаете ручную установку без Play Store? Скачайте `Desk2XR-AndroidXR-v0.3.6.apk` из [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Установите Windows-хост на ПК Windows 10 / 11**:
-   - Скачайте и запустите [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (мастер настроит автозапуск, брандмауэр, опциональную службу UAC, MttVDD и встроенное обновление в 1 клик; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
+   - Скачайте и запустите [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (мастер настроит автозапуск, брандмауэр, опциональную службу UAC, MttVDD и встроенное обновление в 1 клик; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
 3. **Отсканируйте QR-код и откройте мониторы**:
    - Запустите **Desk2XR Host** на ПК (на экране появится QR-код), нажмите **QR Pair** в XR-приложении и наведите камеру, затем нажмите на миниатюру любого монитора для открытия в Home Space.
 

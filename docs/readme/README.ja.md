@@ -28,11 +28,14 @@ Full Space に閉じこもらず、YouTube XR やブラウザなど他の Androi
 </p>
 
 <p align="center">
-  <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA の Home Space 上で YouTube XR と複数の Windows 物理・仮想モニターを同時表示する Desk2XR" width="100%">
+  <img src="../assets/demo.gif" alt="XREAL AURA の Home Space 上で複数 PC 固有色枠・OS横断キーマウ入力・AURA スクショ自動 PC 貼付を実演する Desk2XR デモ" width="100%">
 </p>
 <details>
 <summary>📸 その他のスクリーンショット（QRペアリング・空間モニター配置）</summary>
 <br>
+<p align="center">
+  <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA の Home Space 上で YouTube XR と複数の Windows 物理・仮想モニターを同時表示する Desk2XR" width="100%">
+</p>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="Android XR Home Space 上の QR ペアリングと空間モニター配置画面" width="100%">
 </p>
@@ -45,9 +48,9 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
 1. **XREAL AURA / Android XR に Desk2XR を導入**（自動アップデート対応の **Google Play ストア** を推奨）:
    - まず、ヘッドセット側と同じ Google アカウントで [**テスター用 Google グループ**](https://groups.google.com/g/desk2xr-testers) に参加します。
    - 続いて [**Google Play オプトイン＆インストールページ**](https://play.google.com/apps/testing/com.k_root.desk2xr) を開き、テストに参加して Play ストアからインストールします（詳しくは [35言語対応ベータ案内](https://torch-katsuragi.github.io/desk2xr/beta/)）。
-   - *（Google Play を使わず手動導入したい場合は、[Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.2.apk` を直接ダウンロードできます。）*
+   - *（Google Play を使わず手動導入したい場合は、[Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.6.apk` を直接ダウンロードできます。）*
 2. **Windows 10 / 11 PC にホストを導入**:
-   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
+   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
 3. **QR を読み取ってモニターを開く**:
    - PC で **Desk2XR Host** を起動し、XR アプリ側の **QRペアリング** で PC 画面の QR コードを読み取れば設定完了です。モニターのサムネイル（または **全モニターを展開**）をタップすると Home Space に PC 画面が開きます。
 

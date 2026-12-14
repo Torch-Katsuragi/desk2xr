@@ -28,11 +28,14 @@ Instead of locking you inside an isolated Full Space environment, Desk2XR lets y
 </p>
 
 <p align="center">
-  <img src="docs/assets/homespace-multimonitor.jpg" alt="Desk2XR running multiple Windows 11 physical and virtual monitors alongside native YouTube XR in XREAL AURA Home Space" width="100%">
+  <img src="docs/assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
 </p>
 <details>
 <summary>📸 More Screenshots (One-Scan QR Pairing &amp; Spatial Monitor Layout)</summary>
 <br>
+<p align="center">
+  <img src="docs/assets/homespace-multimonitor.jpg" alt="Desk2XR running multiple Windows 11 physical and virtual monitors alongside native YouTube XR in XREAL AURA Home Space" width="100%">
+</p>
 <p align="center">
   <img src="docs/assets/qr-pairing-layout.jpg" alt="Desk2XR QR Pairing and Spatial Monitor Layout Canvas in Android XR Home Space" width="100%">
 </p>
@@ -45,9 +48,9 @@ Google Play Closed Beta (`Alpha`) is **self-serve with instant access** — no w
 1. **Install Desk2XR on XREAL AURA / Android XR** *(Google Play Store — recommended, with automatic updates)*:
    - First, join the [**Tester Google Group**](https://groups.google.com/g/desk2xr-testers) using the same Google account signed in on your headset.
    - Next, open the [**Google Play Opt-in & Install Page**](https://play.google.com/apps/testing/com.k_root.desk2xr) to become a tester and install Desk2XR from Google Play (see also the [35-language Beta Guide](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Prefer manual sideloading without Google Play? Download `Desk2XR-AndroidXR-v0.3.2.apk` directly from [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(Prefer manual sideloading without Google Play? Download `Desk2XR-AndroidXR-v0.3.6.apk` directly from [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Install Windows Host on your Windows 10 / 11 PC**:
-   - Download and run [**`Desk2XR-Host-Setup-v0.3.2.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (the wizard sets up Start Menu, auto-start, Windows Firewall, optional `Desk2XRHostService` UAC access, MttVDD virtual displays, and built-in one-tap updates; a portable `Desk2XRHost-Windows-x64.zip` is also available).
+   - Download and run [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (the wizard sets up Start Menu, auto-start, Windows Firewall, optional `Desk2XRHostService` UAC access, MttVDD virtual displays, and built-in one-tap updates; a portable `Desk2XRHost-Windows-x64.zip` is also available).
 3. **Scan QR & Open Your Monitors**:
    - Launch **Desk2XR Host** on your PC (a pairing QR code appears), tap **QR Pair** in Desk2XR on your headset to scan it, and tap any monitor thumbnail (or **Open All Monitors**) to float your Windows screens in Home Space.
 
