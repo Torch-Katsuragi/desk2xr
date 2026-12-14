@@ -328,8 +328,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             if (inR <= inL || inB <= inT) return
 
-            val outerR = 32.5f * density
-            val innerR = (outerR - pad).coerceAtLeast(4f * density)
+            val minEdge = minOf(bw, bh)
+            val outerR = maxOf(minEdge * 0.0345f, 41.5f * density)
+            val innerR = (outerR - pad).coerceAtLeast(6f * density)
 
             fullRect.set(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
             innerRect.set(inL, inT, inR, inB)
@@ -717,11 +718,21 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (surfaceView.pointerIcon != desired) {
             surfaceView.pointerIcon = desired
         }
+        if (::rootFrame.isInitialized && rootFrame.pointerIcon != desired) {
+            rootFrame.pointerIcon = desired
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
-        rootFrame = FrameLayout(this).apply {
+        rootFrame = object : FrameLayout(this) {
+            override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
+                if (shouldHideXrCursor(event)) {
+                    return resolveNullPointerIcon()
+                }
+                return super.onResolvePointerIcon(event, pointerIndex)
+            }
+        }.apply {
             setBackgroundColor(Color.BLACK)
         }
 
@@ -1212,6 +1223,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     surfaceView.pointerIcon = null
+                    if (::rootFrame.isInitialized) {
+                        rootFrame.pointerIcon = null
+                    }
                     if (!hasWindowFocus()) {
                         pushWindowFocusState(forceUnfocused = true)
                     }
@@ -1237,7 +1251,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val d = InputDevice.getDevice(id) ?: continue
             val hasMouse = (d.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
             val hasTouch = (d.sources and (InputDevice.SOURCE_TOUCHPAD or InputDevice.SOURCE_TOUCHSCREEN)) != 0
-            if (d.isExternal && hasMouse && !hasTouch) {
+            if (hasMouse && !hasTouch) {
                 found = true
                 break
             }
@@ -1250,15 +1264,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if ((ev.source and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
             return false
         }
-        if (ev.pointerCount > 0) {
-            val tt = ev.getToolType(0)
-            if (tt == MotionEvent.TOOL_TYPE_FINGER || tt == MotionEvent.TOOL_TYPE_STYLUS) {
-                return false
-            }
+        if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+            return false
         }
         if (ev.deviceId > 0) {
             val dev = InputDevice.getDevice(ev.deviceId) ?: return false
-            if (!dev.isExternal) return false
             if ((dev.sources and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
                 return false
             }
