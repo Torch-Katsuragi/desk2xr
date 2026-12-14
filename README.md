@@ -94,8 +94,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 
 ## Contributing & AI PR Policy
 
-- Desk2XR is built with AI coding agents and welcomes verified, high-quality AI-assisted / AI-authored PRs.
-- Submitted PRs may be adopted partially, refactored, or re-implemented before merging to preserve simplicity and architectural fit.
+- Desk2XR is built with AI coding agents and welcomes verified, high-quality AI-assisted / AI-authored PRs — no real-name DCO sign-off or prior Issue required for small changes, and English, Japanese, or AI-translated PRs are all welcome.
+- Point AI agents to [`AGENTS.md`](AGENTS.md) for architecture rules and build/test commands.
+- Submitted PRs may be adopted partially, refactored, or re-implemented before merging to preserve simplicity and architectural fit, with contributor credit in release notes and Acknowledgments.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines.
 
 ## License
