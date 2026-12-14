@@ -186,6 +186,8 @@ data class AppSettingsStrings(
     val xrScreenshotPermLaterBtn: String = "Later",
     val xrScreenshotPermNeedAllowAllToast: String = "Please select \"Allow all\" so new screenshots can be detected automatically",
     val autoSyncedScreenshotToast: String = "Screenshot synced to clipboard",
+    val multiPcColorBorderTitle: String = "Color-Code Monitors Across Multiple PCs",
+    val multiPcColorBorderSummary: String = "Assigns each paired PC a unique border color, shown only while monitors from 2 or more PCs are open at once",
 )
 
 data class AppStrings(
@@ -574,6 +576,8 @@ data class AppStrings(
     val xrScreenshotPermLaterBtn: String get() = settingsExtra.xrScreenshotPermLaterBtn
     val xrScreenshotPermNeedAllowAllToast: String get() = settingsExtra.xrScreenshotPermNeedAllowAllToast
     val autoSyncedScreenshotToast: String get() = settingsExtra.autoSyncedScreenshotToast
+    val multiPcColorBorderTitle: String get() = settingsExtra.multiPcColorBorderTitle
+    val multiPcColorBorderSummary: String get() = settingsExtra.multiPcColorBorderSummary
 }
 
 object AppI18n {
@@ -1123,6 +1127,8 @@ object AppI18n {
             xrScreenshotPermLaterBtn = "あとで",
             xrScreenshotPermNeedAllowAllToast = "スクショの自動検知には「すべて許可」を選択してください",
             autoSyncedScreenshotToast = "スクショをクリップボードへ同期しました",
+            multiPcColorBorderTitle = "複数PC同時表示時のモニター固有色枠",
+            multiPcColorBorderSummary = "ペアリング済みPCごとに重複しない固有色を割り当て、2台以上のPCのモニターを同時表示しているときだけ枠を表示します",
         ),
     )
 

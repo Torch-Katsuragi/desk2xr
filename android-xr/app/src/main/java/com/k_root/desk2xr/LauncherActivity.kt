@@ -1635,6 +1635,15 @@ class LauncherActivity : AppCompatActivity() {
                     ) {
                         checkHostUpdateFromSettings()
                     }
+                    addSwitchRow(
+                        title = s.multiPcColorBorderTitle,
+                        summary = s.multiPcColorBorderSummary,
+                        checked = HostColorStore.isMultiPcBorderEnabled(this@LauncherActivity)
+                    ) { next ->
+                        HostColorStore.setMultiPcBorderEnabled(this@LauncherActivity, next)
+                        updateHostTabsUi()
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
                 }
                 if (currentHost != null || lastConnectedIp.isNotEmpty()) {
                     val hKey = currentHostKey()
@@ -2241,7 +2250,10 @@ class LauncherActivity : AppCompatActivity() {
                     if (hasMediaOrInput) append(" •")
                 }
 
+                val multiPcActive = HostColorStore.isMultiPcBorderEnabled(this) &&
+                    StreamWindowRegistry.activeHostKeys().size >= 2
                 val iconColorHex = when {
+                    multiPcActive && openCnt > 0 -> HostColorStore.colorHexForHost(this, key)
                     isCur || openCnt > 0 -> "#34D399"
                     paired -> "#94A3B8"
                     else -> "#FBBF24"

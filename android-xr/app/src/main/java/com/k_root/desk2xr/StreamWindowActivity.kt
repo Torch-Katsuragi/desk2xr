@@ -211,12 +211,47 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
+        StreamWindowRegistry.addListener(multiPcBorderListener)
         ClipboardSyncCoordinator.init(this)
         buildUi()
+        updateMultiPcBorderUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
         applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true)
         suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
+    }
+
+    fun hostKeyForRegistry(): String = hostKey.ifEmpty { hostIp }
+
+    private val multiPcBorderListener: () -> Unit = {
+        runOnUiThread { updateMultiPcBorderUi() }
+    }
+
+    private fun updateMultiPcBorderUi() {
+        if (!::rootFrame.isInitialized || isFinishing || isDestroyed) return
+        val showBorder = HostColorStore.isMultiPcBorderEnabled(this) &&
+            StreamWindowRegistry.activeHostKeys().size >= 2
+        if (!showBorder) {
+            if (rootFrame.paddingLeft != 0 || rootFrame.paddingTop != 0) {
+                rootFrame.setPadding(0, 0, 0, 0)
+            }
+            rootFrame.setBackgroundColor(Color.BLACK)
+            return
+        }
+        val pad = dp(3)
+        if (rootFrame.paddingLeft != pad || rootFrame.paddingTop != pad) {
+            rootFrame.setPadding(pad, pad, pad, pad)
+        }
+        val accent = HostColorStore.colorIntForHost(this, hostKeyForRegistry())
+        rootFrame.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(accent)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateMultiPcBorderUi()
     }
 
     fun matchesHostKey(targetKey: String): Boolean {
@@ -269,6 +304,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.removeCallbacks(aspectAdaptRunnable)
         onStateChanged = null
         MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
+        StreamWindowRegistry.removeListener(multiPcBorderListener)
         StreamWindowRegistry.unregister(streamUriStr, this)
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()

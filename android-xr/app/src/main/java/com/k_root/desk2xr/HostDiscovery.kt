@@ -229,6 +229,7 @@ object HostStore {
             ed.remove(KEY_LAST_HOST_ID)
         }
         ed.apply()
+        HostColorStore.releaseHostColor(prefs, hostId)
     }
 
     fun migrateLegacyPrefs(prefs: SharedPreferences) {
@@ -377,6 +378,142 @@ object HostStore {
             ed.remove("token_$addr")
         }
         ed.apply()
+    }
+}
+
+object HostColorStore {
+    const val PREF_MULTI_PC_BORDER = "multi_pc_color_border"
+    private const val KEY_HOST_COLORS = "host_color_map_v1"
+
+    val PALETTE = listOf(
+        "#38BDF8", // Sky Blue
+        "#34D399", // Emerald Green
+        "#F59E0B", // Amber Orange
+        "#F472B6", // Rose Pink
+        "#A78BFA", // Violet
+        "#2DD4BF", // Teal
+        "#FB7185", // Coral Red
+        "#FACC15", // Gold Yellow
+    )
+
+    private fun loadColorMap(prefs: SharedPreferences): MutableMap<String, Int> {
+        val out = LinkedHashMap<String, Int>()
+        val raw = prefs.getString(KEY_HOST_COLORS, null) ?: return out
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val idx = obj.optInt(k, -1)
+                if (k.isNotEmpty() && idx in PALETTE.indices) {
+                    out[k] = idx
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun saveColorMap(prefs: SharedPreferences, map: Map<String, Int>) {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, v)
+        }
+        prefs.edit().putString(KEY_HOST_COLORS, obj.toString()).apply()
+    }
+
+    @Synchronized
+    fun releaseHostColor(prefs: SharedPreferences, hostKey: String) {
+        val k = hostKey.trim()
+        if (k.isEmpty()) return
+        val map = loadColorMap(prefs)
+        if (map.remove(k) != null) {
+            saveColorMap(prefs, map)
+        }
+    }
+
+    @Synchronized
+    fun colorIndexForHost(prefs: SharedPreferences, rawHostKey: String): Int {
+        val hostKey = rawHostKey.trim()
+        if (hostKey.isEmpty()) return 0
+
+        val savedIds = HostStore.loadAll(prefs).map { it.hostId }
+        val activeKeys = StreamWindowRegistry.activeHostKeys()
+        val keepKeys = LinkedHashSet<String>(savedIds.size + activeKeys.size + 1).apply {
+            addAll(savedIds)
+            addAll(activeKeys)
+            add(hostKey)
+        }
+
+        val existing = loadColorMap(prefs)
+        val assigned = LinkedHashMap<String, Int>()
+        val usedIndices = HashSet<Int>()
+        var dirty = false
+
+        for (k in existing.keys) {
+            if (k !in keepKeys) {
+                dirty = true
+            }
+        }
+
+        fun assignUniqueFor(key: String) {
+            if (key.isEmpty() || assigned.containsKey(key)) return
+            val prev = existing[key]
+            if (prev != null && prev in PALETTE.indices && !usedIndices.contains(prev)) {
+                assigned[key] = prev
+                usedIndices.add(prev)
+                return
+            }
+            var chosen = -1
+            for (i in PALETTE.indices) {
+                if (!usedIndices.contains(i)) {
+                    chosen = i
+                    break
+                }
+            }
+            if (chosen < 0) {
+                chosen = kotlin.math.abs(key.hashCode()) % PALETTE.size
+            }
+            if (prev != chosen) {
+                dirty = true
+            }
+            assigned[key] = chosen
+            usedIndices.add(chosen)
+        }
+
+        for (id in savedIds) {
+            assignUniqueFor(id)
+        }
+        for (k in activeKeys) {
+            assignUniqueFor(k)
+        }
+        assignUniqueFor(hostKey)
+
+        if (dirty || assigned != existing) {
+            saveColorMap(prefs, assigned)
+        }
+        return assigned[hostKey] ?: 0
+    }
+
+    fun colorHexForHost(context: Context, hostKey: String): String {
+        val prefs = context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+        val idx = colorIndexForHost(prefs, hostKey).coerceIn(PALETTE.indices)
+        return PALETTE[idx]
+    }
+
+    fun colorIntForHost(context: Context, hostKey: String): Int =
+        android.graphics.Color.parseColor(colorHexForHost(context, hostKey))
+
+    fun isMultiPcBorderEnabled(context: Context): Boolean =
+        context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_MULTI_PC_BORDER, true)
+
+    fun setMultiPcBorderEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_MULTI_PC_BORDER, enabled)
+            .apply()
+        StreamWindowRegistry.notifyMultiPcBorderChanged()
     }
 }
 

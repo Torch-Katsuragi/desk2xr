@@ -105,8 +105,10 @@ object StreamWindowRegistry {
         val result = LinkedHashSet<String>()
         val now = System.currentTimeMillis()
         for ((k, ref) in active.entries) {
-            if (isAlive(ref.get())) {
+            val act = ref.get()
+            if (isAlive(act)) {
                 val h = extractHostKey(try { Uri.parse(k) } catch (_: Exception) { null })
+                    .ifEmpty { act?.hostKeyForRegistry().orEmpty() }
                 if (h.isNotEmpty()) result.add(h)
             }
         }
@@ -117,6 +119,10 @@ object StreamWindowRegistry {
             }
         }
         return result
+    }
+
+    fun notifyMultiPcBorderChanged() {
+        notifyListeners()
     }
 
     fun activeHostEndpoints(): List<ClipboardSyncCoordinator.SyncHostEndpoint> {
