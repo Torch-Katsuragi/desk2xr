@@ -236,43 +236,33 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun computeMultiPcBorderPx(): Int {
         val density = resources.displayMetrics.density
-        val minPx = (5f * density).toInt().coerceAtLeast(5)
-        val maxPx = (11f * density).toInt().coerceAtLeast(minPx)
+        val minPx = (7f * density).toInt().coerceAtLeast(7)
+        val maxPx = (17f * density).toInt().coerceAtLeast(minPx)
         val w = if (::rootFrame.isInitialized && rootFrame.width > 0) rootFrame.width else initSrcW
         val h = if (::rootFrame.isInitialized && rootFrame.height > 0) rootFrame.height else initSrcH
         val minEdge = minOf(w, h).coerceAtLeast(1)
-        return (minEdge * 0.0055f).toInt().coerceIn(minPx, maxPx)
+        return (minEdge * 0.008f).toInt().coerceIn(minPx, maxPx)
     }
 
     private fun updateMultiPcBorderUi() {
         if (!::rootFrame.isInitialized || isFinishing || isDestroyed) return
         rootFrame.setBackgroundColor(Color.BLACK)
-        val showBorder = HostColorStore.isMultiPcBorderEnabled(this) &&
-            StreamWindowRegistry.activeHostKeys().size >= 2
-        if (!showBorder) {
-            if (rootFrame.paddingLeft != 0 || rootFrame.paddingTop != 0 ||
-                rootFrame.paddingRight != 0 || rootFrame.paddingBottom != 0) {
-                rootFrame.setPadding(0, 0, 0, 0)
-                updateSurfaceAspectRatio()
-            }
-            if (rootFrame.foreground != null) {
-                rootFrame.foreground = null
-            }
-            return
-        }
         val pad = computeMultiPcBorderPx()
         if (rootFrame.paddingLeft != pad || rootFrame.paddingTop != pad ||
             rootFrame.paddingRight != pad || rootFrame.paddingBottom != pad) {
             rootFrame.setPadding(pad, pad, pad, pad)
             updateSurfaceAspectRatio()
         }
+        val showBorder = HostColorStore.isMultiPcBorderEnabled(this) &&
+            StreamWindowRegistry.activeHostKeys().size >= 2
         val accent = HostColorStore.colorIntForHost(this, hostKeyForRegistry())
+        val density = resources.displayMetrics.density
         val existing = rootFrame.foreground as? MultiPcBorderDrawable
-        if (existing != null && existing.accentColor == accent) {
+        if (existing != null && existing.accentColor == accent && existing.isColored == showBorder) {
             existing.padPx = pad
             existing.invalidateSelf()
         } else {
-            rootFrame.foreground = MultiPcBorderDrawable(accent, pad) {
+            rootFrame.foreground = MultiPcBorderDrawable(accent, showBorder, pad, density) {
                 if (::surfaceView.isInitialized) surfaceView else null
             }
         }
@@ -280,22 +270,33 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private class MultiPcBorderDrawable(
         val accentColor: Int,
+        val isColored: Boolean,
         var padPx: Int,
+        private val density: Float,
         private val surfaceProvider: () -> View?,
     ) : Drawable() {
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = accentColor
         }
+        private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.BLACK
+        }
         private val innerKeylinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1f
+            strokeWidth = 1.5f
             color = Color.argb(150, 0, 0, 0)
+        }
+        private val maskPath = Path().apply {
+            fillType = Path.FillType.EVEN_ODD
         }
         private val ringPath = Path().apply {
             fillType = Path.FillType.EVEN_ODD
         }
-        private val keyRect = RectF()
+        private val outerRect = RectF()
+        private val innerRect = RectF()
+        private val fullRect = RectF()
 
         override fun draw(canvas: Canvas) {
             val bw = bounds.width().toFloat()
@@ -320,18 +321,38 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             if (inR <= inL || inB <= inT) return
 
+            val minEdge = minOf(bw, bh)
+            val outerR = (minEdge * 0.026f).coerceIn(24f * density, 48f * density)
+            val innerR = (outerR - pad).coerceAtLeast(4f * density)
+
+            fullRect.set(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
+            innerRect.set(inL, inT, inR, inB)
+
+            if (!isColored) {
+                maskPath.reset()
+                maskPath.addRect(fullRect, Path.Direction.CW)
+                maskPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
+                canvas.drawPath(maskPath, maskPaint)
+                return
+            }
+
             val outL = (inL - pad).coerceAtLeast(bounds.left.toFloat())
             val outT = (inT - pad).coerceAtLeast(bounds.top.toFloat())
             val outR = (inR + pad).coerceAtMost(bounds.right.toFloat())
             val outB = (inB + pad).coerceAtMost(bounds.bottom.toFloat())
+            outerRect.set(outL, outT, outR, outB)
+
+            maskPath.reset()
+            maskPath.addRect(fullRect, Path.Direction.CW)
+            maskPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+            canvas.drawPath(maskPath, maskPaint)
 
             ringPath.reset()
-            ringPath.addRect(outL, outT, outR, outB, Path.Direction.CW)
-            ringPath.addRect(inL, inT, inR, inB, Path.Direction.CW)
+            ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+            ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
             canvas.drawPath(ringPath, borderPaint)
 
-            keyRect.set(inL - 0.5f, inT - 0.5f, inR + 0.5f, inB + 0.5f)
-            canvas.drawRect(keyRect, innerKeylinePaint)
+            canvas.drawRoundRect(innerRect, innerR, innerR, innerKeylinePaint)
         }
 
         override fun setAlpha(alpha: Int) {

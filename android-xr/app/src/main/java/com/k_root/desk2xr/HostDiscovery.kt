@@ -383,18 +383,32 @@ object HostStore {
 
 object HostColorStore {
     const val PREF_MULTI_PC_BORDER = "multi_pc_color_border"
-    private const val KEY_HOST_COLORS = "host_color_map_v1"
+    private const val KEY_HOST_COLORS = "host_color_map_v2"
+    private const val KEY_HOST_COLORS_LEGACY = "host_color_map_v1"
 
     val PALETTE = listOf(
-        "#38BDF8", // Sky Blue
-        "#34D399", // Emerald Green
-        "#F59E0B", // Amber Orange
-        "#F472B6", // Rose Pink
-        "#A78BFA", // Violet
-        "#2DD4BF", // Teal
-        "#FB7185", // Coral Red
-        "#FACC15", // Gold Yellow
+        "#3B82F6", // Royal Blue (~217 deg)
+        "#F97316", // Vivid Orange (~25 deg, opposite Blue)
+        "#22C55E", // Vivid Green (~142 deg)
+        "#EC4899", // Hot Magenta-Pink (~330 deg, opposite Green)
+        "#FACC15", // Bright Gold Yellow (~48 deg)
+        "#A855F7", // Electric Violet (~271 deg, opposite Yellow)
+        "#06B6D4", // Bright Cyan (~189 deg)
+        "#EF4444", // Coral Red (~0 deg, opposite Cyan)
     )
+
+    private val PALETTE_HUES: FloatArray by lazy {
+        FloatArray(PALETTE.size) { i ->
+            val hsv = FloatArray(3)
+            android.graphics.Color.colorToHSV(android.graphics.Color.parseColor(PALETTE[i]), hsv)
+            hsv[0]
+        }
+    }
+
+    private fun hueDistanceDeg(h1: Float, h2: Float): Float {
+        val d = kotlin.math.abs(h1 - h2) % 360f
+        return if (d > 180f) 360f - d else d
+    }
 
     private fun loadColorMap(prefs: SharedPreferences): MutableMap<String, Int> {
         val out = LinkedHashMap<String, Int>()
@@ -419,7 +433,10 @@ object HostColorStore {
         for ((k, v) in map) {
             obj.put(k, v)
         }
-        prefs.edit().putString(KEY_HOST_COLORS, obj.toString()).apply()
+        prefs.edit()
+            .putString(KEY_HOST_COLORS, obj.toString())
+            .remove(KEY_HOST_COLORS_LEGACY)
+            .apply()
     }
 
     @Synchronized
@@ -448,12 +465,35 @@ object HostColorStore {
         val existing = loadColorMap(prefs)
         val assigned = LinkedHashMap<String, Int>()
         val usedIndices = HashSet<Int>()
-        var dirty = false
+        var dirty = prefs.contains(KEY_HOST_COLORS_LEGACY)
 
         for (k in existing.keys) {
             if (k !in keepKeys) {
                 dirty = true
             }
+        }
+
+        fun pickWidestHueIndex(): Int {
+            if (usedIndices.isEmpty()) return 0
+            val activeUsed = activeKeys.mapNotNull { assigned[it] }.toSet()
+            var bestIdx = -1
+            var bestScore = -1f
+            for (cand in PALETTE.indices) {
+                if (usedIndices.contains(cand)) continue
+                val candHue = PALETTE_HUES[cand]
+                val minAll = usedIndices.minOf { hueDistanceDeg(candHue, PALETTE_HUES[it]) }
+                val minActive = if (activeUsed.isNotEmpty()) {
+                    activeUsed.minOf { hueDistanceDeg(candHue, PALETTE_HUES[it]) }
+                } else {
+                    minAll
+                }
+                val score = minActive * 1000f + minAll
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = cand
+                }
+            }
+            return if (bestIdx >= 0) bestIdx else (kotlin.math.abs(hostKey.hashCode()) % PALETTE.size)
         }
 
         fun assignUniqueFor(key: String) {
@@ -464,16 +504,7 @@ object HostColorStore {
                 usedIndices.add(prev)
                 return
             }
-            var chosen = -1
-            for (i in PALETTE.indices) {
-                if (!usedIndices.contains(i)) {
-                    chosen = i
-                    break
-                }
-            }
-            if (chosen < 0) {
-                chosen = kotlin.math.abs(key.hashCode()) % PALETTE.size
-            }
+            val chosen = pickWidestHueIndex()
             if (prev != chosen) {
                 dirty = true
             }
@@ -481,11 +512,11 @@ object HostColorStore {
             usedIndices.add(chosen)
         }
 
-        for (id in savedIds) {
-            assignUniqueFor(id)
-        }
         for (k in activeKeys) {
             assignUniqueFor(k)
+        }
+        for (id in savedIds) {
+            assignUniqueFor(id)
         }
         assignUniqueFor(hostKey)
 
