@@ -155,6 +155,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     private var dragDetachedByEdgeClamp = false
     private var lastUnclampedMotionMs = 0L
+    private var cachedHasExternalMouse = false
+    private var lastExtMouseCheckMs = 0L
+    private val kbBridgeCursorListener: () -> Unit = {
+        mainHandler.post { refreshSurfacePointerIcon() }
+    }
 
     @Volatile
     var onStateChanged: (() -> Unit)? = null
@@ -219,6 +224,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         StreamWindowRegistry.addListener(multiPcBorderListener)
+        PcKeyboardBridge.addListener(kbBridgeCursorListener)
         ClipboardSyncCoordinator.init(this)
         buildUi()
         updateMultiPcBorderUi()
@@ -285,8 +291,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         private val innerKeylinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.5f
-            color = Color.argb(150, 0, 0, 0)
+            strokeWidth = 1f
+            color = Color.argb(115, 0, 0, 0)
         }
         private val maskPath = Path().apply {
             fillType = Path.FillType.EVEN_ODD
@@ -296,6 +302,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         private val outerRect = RectF()
         private val innerRect = RectF()
+        private val keyRect = RectF()
         private val fullRect = RectF()
 
         override fun draw(canvas: Canvas) {
@@ -321,8 +328,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             if (inR <= inL || inB <= inT) return
 
-            val minEdge = minOf(bw, bh)
-            val outerR = (minEdge * 0.026f).coerceIn(24f * density, 48f * density)
+            val outerR = 32.5f * density
             val innerR = (outerR - pad).coerceAtLeast(4f * density)
 
             fullRect.set(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
@@ -342,17 +348,27 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val outB = (inB + pad).coerceAtMost(bounds.bottom.toFloat())
             outerRect.set(outL, outT, outR, outB)
 
-            maskPath.reset()
-            maskPath.addRect(fullRect, Path.Direction.CW)
-            maskPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
-            canvas.drawPath(maskPath, maskPaint)
+            val fullSpanOuter = outL <= bounds.left + 1f &&
+                outT <= bounds.top + 1f &&
+                outR >= bounds.right - 1f &&
+                outB >= bounds.bottom - 1f
 
             ringPath.reset()
-            ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+            if (fullSpanOuter) {
+                ringPath.addRect(outerRect, Path.Direction.CW)
+            } else {
+                maskPath.reset()
+                maskPath.addRect(fullRect, Path.Direction.CW)
+                maskPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+                canvas.drawPath(maskPath, maskPaint)
+                ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+            }
             ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
             canvas.drawPath(ringPath, borderPaint)
 
-            canvas.drawRoundRect(innerRect, innerR, innerR, innerKeylinePaint)
+            keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
+            val keyR = (innerR - 0.5f).coerceAtLeast(1f)
+            canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
         }
 
         override fun setAlpha(alpha: Int) {
@@ -424,6 +440,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.removeCallbacks(aspectAdaptRunnable)
         onStateChanged = null
         MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
+        PcKeyboardBridge.removeListener(kbBridgeCursorListener)
         StreamWindowRegistry.removeListener(multiPcBorderListener)
         StreamWindowRegistry.unregister(streamUriStr, this)
         try { streamSocket?.close() } catch (_: Exception) {}
@@ -690,7 +707,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun shouldHideXrCursor(ev: MotionEvent? = null): Boolean {
         if (!touchInputEnabled || isSettingsOverlayVisible() || !hasRenderedFirstFrame.get()) return false
         if (!preferTouchMode) return true
-        return ev != null && isHardwareMouseEvent(ev)
+        if (ev != null) return isHardwareMouseEvent(ev)
+        return PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive && !PcKeyboardBridge.clipboardOnly
     }
 
     private fun refreshSurfacePointerIcon(ev: MotionEvent? = null) {
@@ -1204,15 +1222,48 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun hasExternalMouseDeviceCached(): Boolean {
+        if (PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive && !PcKeyboardBridge.clipboardOnly) {
+            return true
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastExtMouseCheckMs < 1000L) {
+            return cachedHasExternalMouse
+        }
+        lastExtMouseCheckMs = now
+        var found = false
+        for (id in InputDevice.getDeviceIds()) {
+            if (id <= 0) continue
+            val d = InputDevice.getDevice(id) ?: continue
+            val hasMouse = (d.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+            val hasTouch = (d.sources and (InputDevice.SOURCE_TOUCHPAD or InputDevice.SOURCE_TOUCHSCREEN)) != 0
+            if (d.isExternal && hasMouse && !hasTouch) {
+                found = true
+                break
+            }
+        }
+        cachedHasExternalMouse = found
+        return found
+    }
+
     private fun isHardwareMouseEvent(ev: MotionEvent): Boolean {
-        if (ev.deviceId <= 0) return false
         if ((ev.source and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
             return false
         }
-        val dev = InputDevice.getDevice(ev.deviceId) ?: return false
-        if (!dev.isExternal) return false
-        if ((dev.sources and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
-            return false
+        if (ev.pointerCount > 0) {
+            val tt = ev.getToolType(0)
+            if (tt == MotionEvent.TOOL_TYPE_FINGER || tt == MotionEvent.TOOL_TYPE_STYLUS) {
+                return false
+            }
+        }
+        if (ev.deviceId > 0) {
+            val dev = InputDevice.getDevice(ev.deviceId) ?: return false
+            if (!dev.isExternal) return false
+            if ((dev.sources and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
+                return false
+            }
+        } else {
+            if (!hasExternalMouseDeviceCached()) return false
         }
         if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return true
         if ((ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true

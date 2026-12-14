@@ -2249,13 +2249,9 @@ class LauncherActivity : AppCompatActivity() {
                     if (hasMediaOrInput) append(" •")
                 }
 
-                val multiPcActive = HostColorStore.isMultiPcBorderEnabled(this) &&
-                    StreamWindowRegistry.activeHostKeys().size >= 2
                 val iconColorHex = when {
-                    multiPcActive && openCnt > 0 -> HostColorStore.colorHexForHost(this, key)
-                    isCur || openCnt > 0 -> "#34D399"
-                    paired -> "#94A3B8"
-                    else -> "#FBBF24"
+                    isCur || openCnt > 0 || paired -> HostColorStore.colorHexForHost(this, key)
+                    else -> "#94A3B8"
                 }
                 val transportKind = if (disc.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
 
@@ -2271,6 +2267,10 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 )
             }
+        }
+
+        if (::displayCanvas.isInitialized && curKey.isNotEmpty()) {
+            displayCanvas.setHostAccentColor(HostColorStore.colorIntForHost(this, curKey))
         }
 
         hostTabsRow.addView(
@@ -2949,7 +2949,7 @@ class LauncherActivity : AppCompatActivity() {
                         title = e.name,
                         subtitle = statusParts.joinToString("  |  "),
                         isActiveHighlight = e.isCur,
-                        dotColorHex = "#34D399",
+                        dotColorHex = HostColorStore.colorHexForHost(this, d.hostId.ifEmpty { d.ip }),
                         onForget = null
                     ) {
                         connectToHost(d)
@@ -2967,7 +2967,7 @@ class LauncherActivity : AppCompatActivity() {
                         title = e.name,
                         subtitle = AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr),
                         isActiveHighlight = false,
-                        dotColorHex = "#38BDF8",
+                        dotColorHex = HostColorStore.colorHexForHost(this, d.hostId.ifEmpty { d.ip }),
                         onForget = null
                     ) {
                         connectToHost(d)
@@ -4324,7 +4324,8 @@ class LauncherActivity : AppCompatActivity() {
             .filter { StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id)) }
             .map { it.id }
             .toSet()
-        displayCanvas.setState(res.monitors, openMonIds)
+        val accentColor = HostColorStore.colorIntForHost(this, hostKey)
+        displayCanvas.setState(res.monitors, openMonIds, accentColor)
 
         val s = AppI18n.s(this)
         appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, res.windows.size, if (isAppWindowsExpanded) "▴" else "▾")

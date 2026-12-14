@@ -303,6 +303,7 @@ class DisplayCanvasView(context: Context) : View(context) {
 
     private var monitors: List<MonitorItem> = emptyList()
     private var openIds: Set<String> = emptySet()
+    private var hostAccentColor: Int = Color.parseColor("#3B82F6")
     private val thumbnails = HashMap<String, Bitmap>()
     private var boxes: List<MonitorBox> = emptyList()
 
@@ -411,13 +412,23 @@ class DisplayCanvasView(context: Context) : View(context) {
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
     }
+    private val cardVirtualDash = DashPathEffect(floatArrayOf(dp(8.5f), dp(5.5f)), 0f)
+    private val legendVirtualDash = DashPathEffect(floatArrayOf(dp(3.4f), dp(2.4f)), 0f)
     private val legendTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#9AA0A6")
         textSize = sp(11f)
     }
-    private val legendSwatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
+    private val legendStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.8f)
     }
+
+    private fun withAlpha(color: Int, alpha: Int): Int = Color.argb(
+        alpha.coerceIn(0, 255),
+        Color.red(color),
+        Color.green(color),
+        Color.blue(color)
+    )
     private val emptyTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#6E737B")
         textSize = sp(14f)
@@ -492,8 +503,9 @@ class DisplayCanvasView(context: Context) : View(context) {
         }
     })
 
-    fun setState(newMonitors: List<MonitorItem>, newOpenIds: Set<String>) {
+    fun setState(newMonitors: List<MonitorItem>, newOpenIds: Set<String>, accentColor: Int = hostAccentColor) {
         openIds = newOpenIds
+        hostAccentColor = accentColor
         if (isDragging) {
             invalidate()
             return
@@ -511,6 +523,13 @@ class DisplayCanvasView(context: Context) : View(context) {
         monitors = newMonitors
         computeRects()
         invalidate()
+    }
+
+    fun setHostAccentColor(accentColor: Int) {
+        if (hostAccentColor != accentColor) {
+            hostAccentColor = accentColor
+            invalidate()
+        }
     }
 
     fun updateThumbnails(updated: Map<String, Bitmap>) {
@@ -725,7 +744,7 @@ class DisplayCanvasView(context: Context) : View(context) {
                 val shadowR = RectF(r).apply { offset(dp(3f), dp(5f)) }
                 canvas.drawRoundRect(shadowR, cardRadius, cardRadius, dragShadowPaint)
             } else if (isActive) {
-                glowPaint.color = Color.parseColor(if (m.isVirtual) "#4438BDF8" else "#44FBBF24")
+                glowPaint.color = withAlpha(hostAccentColor, 72)
                 canvas.drawRoundRect(r, cardRadius, cardRadius, glowPaint)
             }
 
@@ -748,17 +767,16 @@ class DisplayCanvasView(context: Context) : View(context) {
             canvas.restore()
 
             if (isDraggedCard) {
+                strokePaint.pathEffect = null
                 strokePaint.color = Color.parseColor("#F1F3F4")
                 strokePaint.strokeWidth = dp(3.0f)
             } else {
-                if (m.isVirtual) {
-                    strokePaint.color = Color.parseColor(if (isActive) "#38BDF8" else "#235A78")
-                } else {
-                    strokePaint.color = Color.parseColor(if (isActive) "#FBBF24" else "#7A561E")
-                }
-                strokePaint.strokeWidth = dp(if (isActive) 3.6f else 1.8f)
+                strokePaint.color = if (isActive) hostAccentColor else withAlpha(hostAccentColor, 130)
+                strokePaint.strokeWidth = dp(if (isActive) 3.4f else 2.0f)
+                strokePaint.pathEffect = if (m.isVirtual) cardVirtualDash else null
             }
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
+            strokePaint.pathEffect = null
 
             var resBadgeRect: RectF? = null
             if (r.width() >= dp(46f) && r.height() >= dp(26f) && m.width > 0 && m.height > 0) {
@@ -791,6 +809,8 @@ class DisplayCanvasView(context: Context) : View(context) {
                 projectMonitorRect(pos.first, pos.second, m.width, m.height, tmpRect)
                 drawMonitorCard(m, tmpRect, emptyGear, showGearAndOverlay = false, isDraggedCard = false)
             }
+            snapSlotFillPaint.color = withAlpha(hostAccentColor, 46)
+            snapSlotBorderPaint.color = withAlpha(hostAccentColor, 230)
             canvas.drawRoundRect(dragSnappedRect, cardRadius, cardRadius, snapSlotFillPaint)
             canvas.drawRoundRect(dragSnappedRect, cardRadius, cardRadius, snapSlotBorderPaint)
 
@@ -903,8 +923,9 @@ class DisplayCanvasView(context: Context) : View(context) {
 
     private fun drawLegend(canvas: Canvas, viewWidth: Float, s: AppStrings) {
         val yText = dp(18f)
-        val swSize = dp(9f)
-        val ySw = yText - swSize + dp(1f)
+        val swW = dp(14f)
+        val swH = dp(9.5f)
+        val ySw = yText - swH + dp(1f)
 
         val hint = s.legendHint
         val virtText = s.legendVirtual
@@ -913,7 +934,7 @@ class DisplayCanvasView(context: Context) : View(context) {
         val origSize = legendTextPaint.textSize
         var ts = sp(11f)
         legendTextPaint.textSize = ts
-        val fixedSpacing = dp(14f) + dp(12f) + dp(4f) + swSize + dp(10f) + dp(4f) + swSize + dp(10f)
+        val fixedSpacing = dp(14f) + dp(12f) + dp(4f) + swW + dp(10f) + dp(4f) + swW + dp(10f)
         val totalTextW = legendTextPaint.measureText(hint) + legendTextPaint.measureText(virtText) + legendTextPaint.measureText(physText)
         if (totalTextW + fixedSpacing > viewWidth && totalTextW > 0f) {
             val availForText = (viewWidth - fixedSpacing).coerceAtLeast(dp(40f))
@@ -930,15 +951,17 @@ class DisplayCanvasView(context: Context) : View(context) {
 
         x -= dp(12f) + virtW
         canvas.drawText(virtText, x, yText, legendTextPaint)
-        x -= dp(4f) + swSize
-        legendSwatchPaint.color = Color.parseColor("#38BDF8")
-        canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
+        x -= dp(4f) + swW
+        legendStrokePaint.color = hostAccentColor
+        legendStrokePaint.pathEffect = legendVirtualDash
+        canvas.drawRoundRect(RectF(x, ySw, x + swW, ySw + swH), dp(2.2f), dp(2.2f), legendStrokePaint)
 
         x -= dp(10f) + physW
         canvas.drawText(physText, x, yText, legendTextPaint)
-        x -= dp(4f) + swSize
-        legendSwatchPaint.color = Color.parseColor("#FBBF24")
-        canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
+        x -= dp(4f) + swW
+        legendStrokePaint.color = hostAccentColor
+        legendStrokePaint.pathEffect = null
+        canvas.drawRoundRect(RectF(x, ySw, x + swW, ySw + swH), dp(2.2f), dp(2.2f), legendStrokePaint)
         legendTextPaint.textSize = origSize
     }
 }
