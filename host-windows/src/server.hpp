@@ -21,18 +21,20 @@
 #include "updater_win.hpp"
 #include "logger_win.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <iomanip>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
-#include <algorithm>
 
 namespace desk2xr {
 
@@ -56,10 +58,19 @@ struct KdiPacket {
     float norm_y;
 };
 static_assert(sizeof(KdiPacket) == 16, "KdiPacket must be 16 bytes");
+
+struct KuiPacket {
+    uint32_t magic;       // 0x4B554931 ("KUI1")
+    uint64_t session_key;
+    uint32_t seq;
+    KdiPacket kdi;
+};
+static_assert(sizeof(KuiPacket) == 32, "KuiPacket must be 32 bytes");
 #pragma pack(pop)
 
 constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
 constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
+constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
 
 struct HostConfig {
     std::string host_id;
@@ -414,6 +425,7 @@ public:
 
 private:
     void udp_discovery_loop() {
+        ScopedThreadQoS udpQos(THREAD_PRIORITY_HIGHEST);
         m_udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (m_udpSock == INVALID_SOCKET) return;
 
@@ -463,6 +475,48 @@ private:
                     join_multicast_interfaces();
                 }
                 continue;
+            }
+            if (n == static_cast<int>(sizeof(KuiPacket))) {
+                KuiPacket kui{};
+                std::memcpy(&kui, buf, sizeof(kui));
+                if (kui.magic == KUI1_MAGIC && kui.session_key != 0 && kui.kdi.magic == KDI1_MAGIC &&
+                    (kui.kdi.cmd == 0 || kui.kdi.cmd == KDI_CMD_MOUSE_MOVE)) {
+                    std::shared_ptr<UdpStreamTarget> target;
+                    {
+                        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                        for (const auto& st : m_activeStreams) {
+                            if (st.isVideo && st.udpTarget && st.udpTarget->key == kui.session_key &&
+                                st.alive && st.alive->load(std::memory_order_relaxed)) {
+                                target = st.udpTarget;
+                                break;
+                            }
+                        }
+                    }
+                    if (target && target->alive.load(std::memory_order_relaxed)) {
+                        if (kui.kdi.cmd == 0) {
+                            static const char kAck[] = "KUI1OK";
+                            sendto(m_udpSock, kAck, 6, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+                        } else {
+                            uint32_t prev = target->lastSeq.load(std::memory_order_relaxed);
+                            if (prev == 0 || static_cast<int32_t>(kui.seq - prev) > 0) {
+                                target->lastSeq.store(kui.seq, std::memory_order_relaxed);
+                                if (!target->showingSecure.load(std::memory_order_relaxed)) {
+                                    RECT liveRect{};
+                                    {
+                                        std::lock_guard<std::mutex> rlk(target->rectMtx);
+                                        liveRect = target->liveRect;
+                                    }
+                                    int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch()
+                                    ).count();
+                                    target->lastInputMs.store(nowMs, std::memory_order_relaxed);
+                                    inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, kui.kdi.norm_x, kui.kdi.norm_y, liveRect);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             buf[n] = '\0';
             if (std::string(buf).find("DESK2XR_DISCOVER") != std::string::npos) {
@@ -975,8 +1029,10 @@ private:
         bool preferHevc = prefer10Bit || (codecReq == "hevc");
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
+        int maxEdgeReq = std::atoi(get_query_param(target, "max_edge").c_str());
         uint32_t fps = (fpsReq == 72) ? 72u : 60u;
         uint32_t bitrate = (brReq >= 2000000 && brReq <= 250000000) ? static_cast<uint32_t>(brReq) : 50000000u;
+        uint32_t maxEdge = (maxEdgeReq >= 512 && maxEdgeReq <= 8192) ? static_cast<uint32_t>(maxEdgeReq) : 0u;
 
         bool isWindow = (type == "window");
         HMONITOR targetHmon = nullptr;
@@ -1045,43 +1101,66 @@ private:
         uint64_t initSeq = 0;
         if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq) ||
             !enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
-                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit)) {
+                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
         }
         enc.force_keyframe();
-        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps",
+        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps (max_edge=%u)",
                          type.c_str(), id.c_str(), clientIp.c_str(),
                          isWiredUsb ? "USB" : "LAN",
                          enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
                          enc.is_hardware() ? 1 : 0,
                          enc.encoder_name().c_str(),
-                         enc.enc_width(), enc.enc_height(), effectiveBitrate);
+                         enc.enc_width(), enc.enc_height(), effectiveBitrate, maxEdge);
 
-        int sndBuf = 524288;
+        int sndBuf = isWiredUsb ? 524288 : 131072;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
 
-        const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-h264\r\nCache-Control: no-cache\r\n\r\n";
-        if (!send_all(s, okHdr, std::strlen(okHdr))) return;
+        uint64_t udpKey = 0;
+        try {
+            udpKey = std::stoull(random_hex(8), nullptr, 16);
+        } catch (...) {}
+        if (udpKey == 0) udpKey = 1;
+
+        std::ostringstream okHdrOss;
+        okHdrOss << "HTTP/1.1 200 OK\r\n"
+                 << "Content-Type: application/x-desk2xr-h264\r\n"
+                 << "Cache-Control: no-cache\r\n"
+                 << "X-Desk2XR-Udp-Input: " << m_udpPort << ","
+                 << std::hex << std::setw(16) << std::setfill('0') << udpKey << std::dec << "\r\n\r\n";
+        std::string okHdrStr = okHdrOss.str();
+        if (!send_all(s, okHdrStr.data(), okHdrStr.size())) return;
 
         std::atomic<bool> sessionAlive{ true };
         std::atomic<bool> forceIdrFlag{ false };
+        auto now_steady_ms = []() -> int64_t {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count();
+        };
+        auto udpTarget = std::make_shared<UdpStreamTarget>();
+        udpTarget->key = udpKey;
+        udpTarget->lastInputMs.store(now_steady_ms());
+        {
+            std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
+            udpTarget->liveRect = targetRect;
+        }
         std::mutex rectMutex;
         auto getLiveRect = [&]() -> RECT {
             std::lock_guard<std::mutex> lk(rectMutex);
             return targetRect;
         };
         auto setLiveRect = [&](const RECT& r) {
-            std::lock_guard<std::mutex> lk(rectMutex);
-            targetRect = r;
+            {
+                std::lock_guard<std::mutex> lk(rectMutex);
+                targetRect = r;
+            }
+            std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
+            udpTarget->liveRect = r;
         };
 
         std::string streamKey = clientIp + "|" + type + "|" + id;
-        auto now_steady_ms = []() -> int64_t {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()
-            ).count();
-        };
         std::atomic<bool> clientWindowFocused{ false };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         HeldKeysTracker heldKeys;
@@ -1137,10 +1216,12 @@ private:
             HeldKeysTracker& keys;
             TouchInjector& touch;
             uint64_t touchSessionId;
+            std::shared_ptr<UdpStreamTarget> udpTarget;
             std::thread readerThread;
             bool registered = false;
             ~StreamSessionGuard() {
                 alive.store(false);
+                if (udpTarget) udpTarget->alive.store(false);
                 if (registered) {
                     {
                         std::lock_guard<std::mutex> lock(mtx);
@@ -1167,7 +1248,7 @@ private:
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, udpTarget };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1176,7 +1257,7 @@ private:
                     shutdown(existing.sock, SD_BOTH);
                 }
             }
-            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused });
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, udpTarget });
             refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
         }
@@ -1266,7 +1347,10 @@ private:
                         uint16_t vk = raw & 0xFFu;
                         bool isDown = (raw & 0x0100u) != 0;
                         bool isExt = (raw & 0x0200u) != 0;
-                        inject_key_event(vk, isDown, isExt, heldKeys);
+                        uint16_t rawScan = (pkt.norm_x > 0.5f && pkt.norm_x < 256.0f)
+                            ? static_cast<uint16_t>(pkt.norm_x + 0.5f)
+                            : 0u;
+                        inject_key_event(vk, isDown, isExt, heldKeys, rawScan);
                     } else if (pkt.cmd == KDI_CMD_UNICODE_CHAR) {
                         inject_unicode_unit(static_cast<uint16_t>(pkt.button_or_delta));
                     }
@@ -1310,6 +1394,7 @@ private:
                     wasSecure = true;
                     checkSecureRebind = false;
                     streamShowingSecure.store(true);
+                    udpTarget->showingSecure.store(true);
                     forceIdrFlag.store(true);
                     lastSecureShmSeq = 0;
                 }
@@ -1360,6 +1445,7 @@ private:
             if (wasSecure) {
                 wasSecure = false;
                 streamShowingSecure.store(false);
+                udpTarget->showingSecure.store(false);
                 lastSeq = 0;
                 forceIdrFlag.store(true);
                 checkSecureRebind = true;
@@ -1494,7 +1580,8 @@ private:
                     }
                     bool cursorHit = GetCursorPos(&pt) && PtInRect(&curLiveRect, pt) &&
                         (!isWindow || GetForegroundWindow() == targetHwnd);
-                    int64_t inputAgeMs = now_steady_ms() - lastStreamInputMs.load();
+                    int64_t lastInp = std::max(lastStreamInputMs.load(), udpTarget->lastInputMs.load(std::memory_order_relaxed));
+                    int64_t inputAgeMs = now_steady_ms() - lastInp;
                     isFg = clientWindowFocused.load() || (inputAgeMs < 3000) || cursorHit || (fgStreams == 0);
                 }
                 if (isFg) {
@@ -1545,7 +1632,7 @@ private:
             if (!encoderReady || w != curW || h != curH) {
                 effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
                 if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
-                              d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit)) {
+                              d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
                     break;
                 }
                 std::printf("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
@@ -1729,6 +1816,16 @@ private:
         );
     }
 
+    struct UdpStreamTarget {
+        uint64_t key = 0;
+        std::atomic<bool> alive{ true };
+        std::atomic<uint32_t> lastSeq{ 0 };
+        std::atomic<int64_t> lastInputMs{ 0 };
+        std::atomic<bool> showingSecure{ false };
+        std::mutex rectMtx;
+        RECT liveRect{};
+    };
+
     HostConfig m_cfg;
     std::string m_oneTimeKey;
     std::string m_lastPairedDevice;
@@ -1740,6 +1837,7 @@ private:
         SOCKET sock;
         bool isVideo = false;
         std::atomic<bool>* isFocused = nullptr;
+        std::shared_ptr<UdpStreamTarget> udpTarget;
     };
     std::mutex m_sessionsMutex;
     std::vector<ActiveStream> m_activeStreams;

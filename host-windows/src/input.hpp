@@ -13,6 +13,7 @@
 #include <dwmapi.h>
 #include "sys_bridge_win.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -39,11 +40,14 @@ constexpr uint16_t KDI_TOUCH_FLAG_FLUSH = 0x0100u;
 
 class HeldKeysTracker {
 public:
-    void set_key(uint16_t vk, bool isDown, bool isExtended) {
+    void set_key(uint16_t vk, bool isDown, bool isExtended, uint16_t scanCode = 0, bool useScanCode = false) {
+        uint32_t id = useScanCode
+            ? (0x10000u | (static_cast<uint32_t>(scanCode) & 0xFFu) | (isExtended ? 0x100u : 0u))
+            : static_cast<uint32_t>(vk);
         std::lock_guard<std::mutex> lk(m_mtx);
-        auto it = std::find_if(m_held.begin(), m_held.end(), [vk](const Entry& e) { return e.vk == vk; });
+        auto it = std::find_if(m_held.begin(), m_held.end(), [id](const Entry& e) { return e.id == id; });
         if (isDown) {
-            if (it == m_held.end()) m_held.push_back({ vk, isExtended });
+            if (it == m_held.end()) m_held.push_back({ id, vk, scanCode, isExtended, useScanCode });
         } else if (it != m_held.end()) {
             m_held.erase(it);
         }
@@ -60,9 +64,15 @@ public:
         for (const auto& e : toRelease) {
             INPUT inp{};
             inp.type = INPUT_KEYBOARD;
-            inp.ki.wVk = e.vk;
-            inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(e.vk, MAPVK_VK_TO_VSC));
-            inp.ki.dwFlags = KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+            if (e.useScanCode && e.scanCode > 0) {
+                inp.ki.wVk = 0;
+                inp.ki.wScan = e.scanCode;
+                inp.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+            } else {
+                inp.ki.wVk = e.vk;
+                inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(e.vk, MAPVK_VK_TO_VSC));
+                inp.ki.dwFlags = KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+            }
             if (!useSys || !SysBridgeClient::instance().send_inputs(&inp, 1)) {
                 SendInput(1, &inp, sizeof(INPUT));
             }
@@ -71,8 +81,11 @@ public:
 
 private:
     struct Entry {
+        uint32_t id;
         uint16_t vk;
+        uint16_t scanCode;
         bool extended;
+        bool useScanCode;
     };
     std::mutex m_mtx;
     std::vector<Entry> m_held;
@@ -87,13 +100,41 @@ inline void send_inputs_smart(const INPUT* inps, UINT count) {
     SendInput(count, const_cast<LPINPUT>(inps), sizeof(INPUT));
 }
 
-inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeysTracker& tracker) {
+inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeysTracker& tracker, uint16_t rawScanCode = 0) {
+    if ((vk == 0 || vk > 255) && (rawScanCode == 0 || rawScanCode > 0xFF)) return;
+
+    // Hardware ScanCode-first injection: lets the target OS keyboard layout driver
+    // (JIS, US, Korean, European ISO/Dead-Keys/AltGr, etc.) process the physical key natively.
+    // Exclude VK_PAUSE (0x13) and VK_NUMLOCK (0x90) which share PS/2 Set 1 scanCode 0x45.
+    bool useHardwareScan = (rawScanCode > 0 && rawScanCode <= 0xFF &&
+                            vk != VK_PAUSE && vk != VK_NUMLOCK);
+    if (useHardwareScan) {
+        tracker.set_key(vk, isDown, isExtended, rawScanCode, true);
+        INPUT inp{};
+        inp.type = INPUT_KEYBOARD;
+        inp.ki.wVk = 0;
+        inp.ki.wScan = static_cast<WORD>(rawScanCode);
+        inp.ki.dwFlags = KEYEVENTF_SCANCODE |
+                         (isDown ? 0 : KEYEVENTF_KEYUP) |
+                         (isExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+        send_inputs_smart(&inp, 1);
+        return;
+    }
+
     if (vk == 0 || vk > 255) return;
-    tracker.set_key(vk, isDown, isExtended);
+    HWND fg = GetForegroundWindow();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    HKL fgHkl = GetKeyboardLayout(fgTid);
+    WORD scan = static_cast<WORD>(
+        fgHkl ? MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, fgHkl)
+              : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
+    );
+
+    tracker.set_key(vk, isDown, isExtended, scan, false);
     INPUT inp{};
     inp.type = INPUT_KEYBOARD;
     inp.ki.wVk = vk;
-    inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    inp.ki.wScan = scan;
     inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (isExtended ? KEYEVENTF_EXTENDEDKEY : 0);
     send_inputs_smart(&inp, 1);
 }
@@ -331,35 +372,43 @@ public:
             int idx = alloc_slot_locked();
             if (idx < 0) return;
 
-            bool hasNegativeVirtualOrigin = (m_virtualRect.left < 0 || m_virtualRect.top < 0);
             bool insideDeviceRect = !m_hasDeviceRect ||
                 (px >= m_deviceDisplayRect.left && px < m_deviceDisplayRect.right &&
                  py >= m_deviceDisplayRect.top && py < m_deviceDisplayRect.bottom);
-            bool forceMouse = !m_device || !insideDeviceRect || hasNegativeVirtualOrigin ||
+            bool forceMouse = !m_device || !insideDeviceRect ||
                 (m_forceMouseOnNegativeCoords && (px < 0 || py < 0)) ||
                 (m_forceMouseOnNonPrimary && !is_point_on_primary(px, py)) ||
                 (SysBridgeClient::instance().is_available() &&
                  SysBridgeClient::instance().is_point_or_fg_elevated(px, py));
 
             if (forceMouse && count_active_touch_slots_locked() == 0 && count_active_mouse_fallback_slots_locked() == 0) {
-                m_slots[idx] = { true, true, sessionId, clientSlot, px, py, normX, normY, targetRect };
-                inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, normX, normY, targetRect);
+                init_mouse_fallback_slot_locked(idx, sessionId, clientSlot, px, py, normX, normY, targetRect);
                 return;
             }
 
             if (!m_device) return;
 
-            m_slots[idx] = { true, false, sessionId, clientSlot, px, py, normX, normY, targetRect };
+            m_slots[idx] = {};
+            m_slots[idx].active = true;
+            m_slots[idx].mouseFallback = false;
+            m_slots[idx].sessionId = sessionId;
+            m_slots[idx].clientSlot = clientSlot;
+            m_slots[idx].px = px;
+            m_slots[idx].py = py;
+            m_slots[idx].normX = normX;
+            m_slots[idx].normY = normY;
+            m_slots[idx].targetRect = targetRect;
             if (!inject_batch_locked(idx, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)) {
                 m_slots[idx].active = false;
                 if (count_active_touch_slots_locked() == 0 && count_active_mouse_fallback_slots_locked() == 0) {
-                    m_slots[idx] = { true, true, sessionId, clientSlot, px, py, normX, normY, targetRect };
-                    inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, normX, normY, targetRect);
+                    init_mouse_fallback_slot_locked(idx, sessionId, clientSlot, px, py, normX, normY, targetRect);
                 }
             }
         } else if (cmd == KDI_CMD_TOUCH_MOVE) {
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx < 0) return;
+            int prevPx = m_slots[idx].px;
+            int prevPy = m_slots[idx].py;
             m_slots[idx].px = px;
             m_slots[idx].py = py;
             m_slots[idx].normX = normX;
@@ -367,7 +416,41 @@ public:
             m_slots[idx].targetRect = targetRect;
 
             if (m_slots[idx].mouseFallback) {
-                inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, normX, normY, targetRect);
+                int totalDx = px - m_slots[idx].startPx;
+                int totalDy = py - m_slots[idx].startPy;
+                int distSq = totalDx * totalDx + totalDy * totalDy;
+                uint64_t elapsedMs = GetTickCount64() - m_slots[idx].downTickMs;
+                if (m_slots[idx].gesture == FallbackGesture::Pending) {
+                    if (distSq > FALLBACK_SLOP_PX * FALLBACK_SLOP_PX) {
+                        if (elapsedMs >= FALLBACK_HOLD_DRAG_MS) {
+                            m_slots[idx].gesture = FallbackGesture::LeftDrag;
+                            m_slots[idx].leftDownSent = true;
+                            inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
+                        } else {
+                            m_slots[idx].gesture = FallbackGesture::Scroll;
+                        }
+                    }
+                }
+                if (m_slots[idx].gesture == FallbackGesture::LeftDrag) {
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, normX, normY, targetRect);
+                } else if (m_slots[idx].gesture == FallbackGesture::Scroll) {
+                    int stepDx = px - prevPx;
+                    int stepDy = py - prevPy;
+                    m_slots[idx].wheelRemY += static_cast<float>(stepDy) * FALLBACK_WHEEL_PER_PX;
+                    m_slots[idx].wheelRemX += static_cast<float>(-stepDx) * FALLBACK_WHEEL_PER_PX;
+                    int wy = static_cast<int>(m_slots[idx].wheelRemY);
+                    int wx = static_cast<int>(m_slots[idx].wheelRemX);
+                    if (wy != 0) {
+                        m_slots[idx].wheelRemY -= static_cast<float>(wy);
+                        wy = std::clamp(wy, -3600, 3600);
+                        inject_mouse_for_rect(KDI_CMD_MOUSE_WHEEL, static_cast<int16_t>(wy), m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
+                    }
+                    if (wx != 0) {
+                        m_slots[idx].wheelRemX -= static_cast<float>(wx);
+                        wx = std::clamp(wx, -3600, 3600);
+                        inject_mouse_for_rect(KDI_CMD_MOUSE_HWHEEL, static_cast<int16_t>(wx), m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
+                    }
+                }
                 return;
             }
 
@@ -378,27 +461,75 @@ public:
         } else if (cmd == KDI_CMD_TOUCH_UP) {
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx < 0) return;
+            bool movedBeforeUp = (px != m_slots[idx].px || py != m_slots[idx].py);
             m_slots[idx].px = px;
             m_slots[idx].py = py;
             m_slots[idx].normX = normX;
             m_slots[idx].normY = normY;
             m_slots[idx].targetRect = targetRect;
+            if (!m_slots[idx].mouseFallback && movedBeforeUp) {
+                inject_batch_locked(-1, 0);
+            }
             release_slot_locked(idx, false);
         }
     }
 
 private:
+    static constexpr int FALLBACK_SLOP_PX = 14;
+    static constexpr uint64_t FALLBACK_HOLD_DRAG_MS = 280;
+    static constexpr uint64_t FALLBACK_LONG_PRESS_MS = 550;
+    static constexpr float FALLBACK_WHEEL_PER_PX = 2.5f;
+
+    enum class FallbackGesture : uint8_t {
+        Pending = 0,
+        Scroll = 1,
+        LeftDrag = 2,
+    };
+
     struct Slot {
         bool active = false;
         bool mouseFallback = false;
+        FallbackGesture gesture = FallbackGesture::Pending;
+        bool leftDownSent = false;
         uint64_t sessionId = 0;
         int clientSlot = -1;
         int px = 0;
         int py = 0;
+        int startPx = 0;
+        int startPy = 0;
         float normX = 0.0f;
         float normY = 0.0f;
+        float startNormX = 0.0f;
+        float startNormY = 0.0f;
+        float wheelRemX = 0.0f;
+        float wheelRemY = 0.0f;
+        uint64_t downTickMs = 0;
         RECT targetRect{};
     };
+
+    void init_mouse_fallback_slot_locked(int idx, uint64_t sessionId, int clientSlot,
+                                         int px, int py, float normX, float normY, const RECT& targetRect) {
+        m_slots[idx] = {};
+        m_slots[idx].active = true;
+        m_slots[idx].mouseFallback = true;
+        m_slots[idx].gesture = FallbackGesture::Pending;
+        m_slots[idx].leftDownSent = false;
+        m_slots[idx].sessionId = sessionId;
+        m_slots[idx].clientSlot = clientSlot;
+        m_slots[idx].px = px;
+        m_slots[idx].py = py;
+        m_slots[idx].startPx = px;
+        m_slots[idx].startPy = py;
+        m_slots[idx].normX = normX;
+        m_slots[idx].normY = normY;
+        m_slots[idx].startNormX = normX;
+        m_slots[idx].startNormY = normY;
+        m_slots[idx].wheelRemX = 0.0f;
+        m_slots[idx].wheelRemY = 0.0f;
+        m_slots[idx].downTickMs = GetTickCount64();
+        m_slots[idx].targetRect = targetRect;
+        inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, normX, normY, targetRect);
+    }
 
     static RECT query_virtual_desktop_rect() {
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -539,8 +670,20 @@ private:
     void release_slot_locked(int idx, bool canceled) {
         if (idx < 0 || idx >= MAX_SLOTS || !m_slots[idx].active) return;
         if (m_slots[idx].mouseFallback) {
-            inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[idx].normX, m_slots[idx].normY, m_slots[idx].targetRect);
+            if (canceled) {
+                if (m_slots[idx].leftDownSent) {
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[idx].normX, m_slots[idx].normY, m_slots[idx].targetRect);
+                }
+            } else if (m_slots[idx].gesture == FallbackGesture::Pending) {
+                uint64_t elapsedMs = GetTickCount64() - m_slots[idx].downTickMs;
+                int16_t btn = (elapsedMs >= FALLBACK_LONG_PRESS_MS) ? 2 : 1;
+                inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, btn, m_slots[idx].startNormX, m_slots[idx].startNormY, m_slots[idx].targetRect);
+                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, btn, m_slots[idx].startNormX, m_slots[idx].startNormY, m_slots[idx].targetRect);
+            } else if (m_slots[idx].leftDownSent) {
+                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[idx].normX, m_slots[idx].normY, m_slots[idx].targetRect);
+            }
             m_slots[idx].active = false;
+            m_slots[idx].leftDownSent = false;
             return;
         }
         POINTER_FLAGS flags = POINTER_FLAG_UP | (canceled ? POINTER_FLAG_CANCELED : 0);
@@ -595,8 +738,11 @@ private:
         for (int i = 0; i < MAX_SLOTS; ++i) {
             if (!m_slots[i].active || m_slots[i].sessionId != sessionId) continue;
             if (m_slots[i].mouseFallback) {
-                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[i].normX, m_slots[i].normY, m_slots[i].targetRect);
+                if (m_slots[i].leftDownSent) {
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[i].normX, m_slots[i].normY, m_slots[i].targetRect);
+                }
                 m_slots[i].active = false;
+                m_slots[i].leftDownSent = false;
                 continue;
             }
             if (m_device) {
@@ -618,8 +764,11 @@ private:
         for (int i = 0; i < MAX_SLOTS; ++i) {
             if (!m_slots[i].active) continue;
             if (m_slots[i].mouseFallback) {
-                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[i].normX, m_slots[i].normY, m_slots[i].targetRect);
+                if (m_slots[i].leftDownSent) {
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[i].normX, m_slots[i].normY, m_slots[i].targetRect);
+                }
                 m_slots[i].active = false;
+                m_slots[i].leftDownSent = false;
                 continue;
             }
             if (m_device) {

@@ -27,8 +27,8 @@
 
 namespace desk2xr {
 
-inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.2";
-inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.2";
+inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.3";
+inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.3";
 
 inline constexpr const char* DESK2XR_RELEASES_API_URL =
     "https://api.github.com/repos/Torch-Katsuragi/desk2xr/releases/latest";

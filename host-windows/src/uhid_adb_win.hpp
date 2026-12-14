@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -43,7 +44,24 @@ inline uint8_t vk_to_hid_modifier(uint32_t vk) {
     }
 }
 
-inline uint8_t vk_to_hid_usage(uint32_t vk) {
+inline bool is_jis_toggle_tap_vk(uint32_t vk) {
+    switch (vk) {
+        case 0x15: // VK_KANA / VK_HANGUL
+        case 0x16: // VK_IME_ON
+        case 0x19: // VK_KANJI
+        case 0x1A: // VK_IME_OFF
+        case 0xF0: // VK_DBE_ALPHANUMERIC (Eisu)
+        case 0xF1: // VK_DBE_KATAKANA
+        case 0xF2: // VK_DBE_HIRAGANA
+        case 0xF3: // VK_OEM_AUTO (Hankaku/Zenkaku)
+        case 0xF4: // VK_OEM_ENLW (Hankaku/Zenkaku)
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline uint8_t vk_to_hid_usage(uint32_t vk, uint32_t scanCode = 0) {
     if (vk >= 'A' && vk <= 'Z') {
         return static_cast<uint8_t>(0x04 + (vk - 'A'));
     }
@@ -53,6 +71,9 @@ inline uint8_t vk_to_hid_usage(uint32_t vk) {
     if (vk == '0') return 0x27;
     if (vk >= VK_F1 && vk <= VK_F12) {
         return static_cast<uint8_t>(0x3A + (vk - VK_F1));
+    }
+    if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9) {
+        return static_cast<uint8_t>(0x59 + (vk - VK_NUMPAD1));
     }
     switch (vk) {
         case VK_RETURN:    return 0x28;
@@ -64,10 +85,10 @@ inline uint8_t vk_to_hid_usage(uint32_t vk) {
         case VK_OEM_PLUS:  return 0x2E;
         case VK_OEM_4:     return 0x2F; // [
         case VK_OEM_6:     return 0x30; // ]
-        case VK_OEM_5:     return 0x31; // backslash
-        case VK_OEM_1:     return 0x33; // ;
-        case VK_OEM_7:     return 0x34; // '
-        case VK_OEM_3:     return 0x35; // `
+        case VK_OEM_5:     return (scanCode == 0x7Du) ? 0x89 : 0x31; // JIS Yen/Pipe vs US Backslash
+        case VK_OEM_1:     return 0x33; // ; / JIS :
+        case VK_OEM_7:     return 0x34; // ' / JIS ^
+        case VK_OEM_3:     return (scanCode == 0x1Au) ? 0x67 : 0x35; // JIS @/` via Keypad= vs US Grave
         case VK_OEM_COMMA: return 0x36;
         case VK_OEM_PERIOD:return 0x37;
         case VK_OEM_2:     return 0x38; // /
@@ -86,7 +107,25 @@ inline uint8_t vk_to_hid_usage(uint32_t vk) {
         case VK_DOWN:      return 0x51;
         case VK_UP:        return 0x52;
         case VK_NUMLOCK:   return 0x53;
+        case VK_DIVIDE:    return 0x54;
+        case VK_MULTIPLY:  return 0x55;
+        case VK_SUBTRACT:  return 0x56;
+        case VK_ADD:       return 0x57;
+        case VK_NUMPAD0:   return 0x62;
+        case VK_DECIMAL:   return 0x63;
         case VK_APPS:      return 0x65;
+        case VK_OEM_102:   return 0x87; // JIS Ro (backslash / underscore)
+        case 0x15:         // VK_KANA
+        case 0x16:         // VK_IME_ON
+        case 0xF1:         // VK_DBE_KATAKANA
+        case 0xF2:         return 0xB7; // Safe XR tunnel via KEYCODE_NUMPAD_RIGHT_PAREN (IME ON)
+        case 0x1C:         return 0x8A; // VK_CONVERT (Henkan)
+        case 0x1D:         return 0x8B; // VK_NONCONVERT (Muhenkan)
+        case 0xF0:         // VK_DBE_ALPHANUMERIC (Eisu)
+        case 0x1A:         return 0x85; // Safe XR tunnel via KEYCODE_NUMPAD_COMMA (IME OFF)
+        case 0x19:         // VK_KANJI
+        case 0xF3:         // VK_OEM_AUTO
+        case 0xF4:         return 0xB6; // Safe XR tunnel via KEYCODE_NUMPAD_LEFT_PAREN (Hankaku/Zenkaku)
         default:           return 0x00;
     }
 }
@@ -98,6 +137,11 @@ inline bool test_vk_to_hid_mapping() {
     if (vk_to_hid_usage(VK_LEFT) != 0x50 || vk_to_hid_usage(VK_UP) != 0x52) return false;
     if (vk_to_hid_usage(VK_F1) != 0x3A || vk_to_hid_usage(VK_F12) != 0x45) return false;
     if (vk_to_hid_modifier(VK_LCONTROL) != 0x01 || vk_to_hid_modifier(VK_RSHIFT) != 0x20) return false;
+    if (vk_to_hid_usage(0xF3) != 0xB6 || vk_to_hid_usage(0xF4) != 0xB6) return false;
+    if (vk_to_hid_usage(0xF0) != 0x85 || vk_to_hid_usage(0x16) != 0xB7) return false;
+    if (vk_to_hid_usage(VK_OEM_102) != 0x87) return false;
+    if (vk_to_hid_usage(VK_OEM_3, 0x1A) != 0x67 || vk_to_hid_usage(VK_OEM_3, 0x29) != 0x35) return false;
+    if (vk_to_hid_usage(VK_NUMPAD0) != 0x62 || vk_to_hid_usage(VK_NUMPAD9) != 0x61) return false;
     return true;
 }
 
@@ -124,9 +168,10 @@ public:
             m_kbModifiers = 0;
             m_kbKeys.fill(0);
             m_mouseDirty = false;
-            m_kbDirty = false;
+            m_kbQueue.clear();
             m_lastSerial.clear();
             m_prevDefaultIme.clear();
+            m_lastJisToggleTapMs = 0;
         }
 
         if (!open_hid_stream()) {
@@ -176,10 +221,10 @@ public:
         }
     }
 
-    void set_keyboard_key(uint32_t vkCode, bool isDown) {
+    void set_keyboard_key(uint32_t vkCode, bool isDown, uint32_t scanCode = 0) {
         if (!m_running.load()) return;
         std::lock_guard<std::mutex> lk(m_mtx);
-        bool changed = false;
+        bool notify = false;
 
         if (vkCode == VK_SHIFT) vkCode = VK_LSHIFT;
         else if (vkCode == VK_CONTROL) vkCode = VK_LCONTROL;
@@ -190,37 +235,64 @@ public:
             uint8_t nextMod = isDown ? static_cast<uint8_t>(m_kbModifiers | mod) : static_cast<uint8_t>(m_kbModifiers & ~mod);
             if (nextMod != m_kbModifiers) {
                 m_kbModifiers = nextMod;
-                changed = true;
+                enqueue_kb_state_locked(m_kbModifiers, m_kbKeys);
+                notify = true;
             }
         } else {
-            uint8_t usage = vk_to_hid_usage(vkCode);
+            uint8_t usage = vk_to_hid_usage(vkCode, scanCode);
             if (usage != 0) {
-                if (isDown) {
-                    bool exists = false;
-                    for (uint8_t k : m_kbKeys) {
-                        if (k == usage) { exists = true; break; }
-                    }
-                    if (!exists) {
-                        for (size_t i = 0; i < m_kbKeys.size(); ++i) {
-                            if (m_kbKeys[i] == 0) {
-                                m_kbKeys[i] = usage;
-                                changed = true;
-                                break;
-                            }
-                        }
-                    }
-                } else {
+                if (is_jis_toggle_tap_vk(vkCode)) {
                     for (size_t i = 0; i < m_kbKeys.size(); ++i) {
                         if (m_kbKeys[i] == usage) {
                             m_kbKeys[i] = 0;
-                            changed = true;
                         }
+                    }
+                    uint64_t nowMs = GetTickCount64();
+                    if (nowMs - m_lastJisToggleTapMs >= 150u) {
+                        m_lastJisToggleTapMs = nowMs;
+                        std::array<uint8_t, 6> tapKeys = m_kbKeys;
+                        for (size_t i = 0; i < tapKeys.size(); ++i) {
+                            if (tapKeys[i] == 0) {
+                                tapKeys[i] = usage;
+                                break;
+                            }
+                        }
+                        enqueue_kb_state_locked(m_kbModifiers, tapKeys);
+                        enqueue_kb_state_locked(m_kbModifiers, m_kbKeys);
+                        notify = true;
+                    }
+                } else {
+                    bool changed = false;
+                    if (isDown) {
+                        bool exists = false;
+                        for (uint8_t k : m_kbKeys) {
+                            if (k == usage) { exists = true; break; }
+                        }
+                        if (!exists) {
+                            for (size_t i = 0; i < m_kbKeys.size(); ++i) {
+                                if (m_kbKeys[i] == 0) {
+                                    m_kbKeys[i] = usage;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for (size_t i = 0; i < m_kbKeys.size(); ++i) {
+                            if (m_kbKeys[i] == usage) {
+                                m_kbKeys[i] = 0;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (changed) {
+                        enqueue_kb_state_locked(m_kbModifiers, m_kbKeys);
+                        notify = true;
                     }
                 }
             }
         }
-        if (changed) {
-            m_kbDirty = true;
+        if (notify) {
             m_cv.notify_one();
         }
     }
@@ -228,14 +300,15 @@ public:
     void release_keyboard() {
         if (!m_running.load()) return;
         std::lock_guard<std::mutex> lk(m_mtx);
-        bool anyHeld = (m_kbModifiers != 0);
+        bool anyHeld = (m_kbModifiers != 0) || !m_kbQueue.empty();
         for (uint8_t k : m_kbKeys) {
             if (k != 0) { anyHeld = true; break; }
         }
         if (anyHeld) {
+            m_kbQueue.clear();
             m_kbModifiers = 0;
             m_kbKeys.fill(0);
-            m_kbDirty = true;
+            enqueue_kb_state_locked(0, m_kbKeys);
             m_cv.notify_one();
         }
     }
@@ -247,10 +320,11 @@ public:
         m_pendingWheel = 0;
         m_pendingHwheel = 0;
         m_mouseButtons = 0;
+        m_kbQueue.clear();
         m_kbModifiers = 0;
         m_kbKeys.fill(0);
         m_mouseDirty = true;
-        m_kbDirty = true;
+        enqueue_kb_state_locked(0, m_kbKeys);
         m_cv.notify_one();
     }
 
@@ -612,7 +686,7 @@ private:
             "5,12,10,56,2,21,129,37,127,117,8,149,1,129,6,192,192]}\n"
             "{\"id\":2,\"command\":\"register\",\"name\":\"Desk2XR Spatial Keyboard\",\"vid\":6353,\"pid\":20480,\"bus\":\"usb\","
             "\"descriptor\":[5,1,9,6,161,1,5,7,25,224,41,231,21,0,37,1,117,1,149,8,129,2,149,1,117,8,129,1,"
-            "149,6,117,8,21,0,37,101,5,7,25,0,41,101,129,0,192]}\n";
+            "149,6,117,8,21,0,38,255,0,5,7,25,0,42,255,0,129,0,192]}\n";
 
         if (!send_all_raw(s, regJson, std::strlen(regJson))) {
             closesocket(s);
@@ -658,6 +732,18 @@ private:
         return false;
     }
 
+    struct KbReportState {
+        uint8_t mods = 0;
+        std::array<uint8_t, 6> keys{};
+    };
+
+    void enqueue_kb_state_locked(uint8_t mods, const std::array<uint8_t, 6>& keys) {
+        if (m_kbQueue.size() >= 64) {
+            m_kbQueue.pop_front();
+        }
+        m_kbQueue.push_back({ mods, keys });
+    }
+
     void worker_loop() {
         ScopedThreadQoS workerQos(THREAD_PRIORITY_HIGHEST);
         while (m_running.load()) {
@@ -667,11 +753,12 @@ private:
             uint8_t mods = 0;
             std::array<uint8_t, 6> keys{};
             bool sendKb = false;
+            bool moreKb = false;
 
             {
                 std::unique_lock<std::mutex> lk(m_mtx);
                 m_cv.wait_for(lk, std::chrono::milliseconds(5), [this]() {
-                    return !m_running.load() || m_kbDirty ||
+                    return !m_running.load() || !m_kbQueue.empty() ||
                            (m_mouseDirty && m_mouseButtons != m_lastSentMouseButtons);
                 });
                 if (!m_running.load()) break;
@@ -690,11 +777,13 @@ private:
                     m_mouseDirty = false;
                     sendMouse = true;
                 }
-                if (m_kbDirty) {
-                    mods = m_kbModifiers;
-                    keys = m_kbKeys;
-                    m_kbDirty = false;
+                if (!m_kbQueue.empty()) {
+                    const KbReportState& front = m_kbQueue.front();
+                    mods = front.mods;
+                    keys = front.keys;
+                    m_kbQueue.pop_front();
                     sendKb = true;
+                    moreKb = !m_kbQueue.empty();
                 }
             }
 
@@ -733,6 +822,9 @@ private:
                     break;
                 }
             }
+            if (moreKb && m_running.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            }
         }
     }
 
@@ -757,7 +849,8 @@ private:
     bool m_mouseDirty = false;
     uint8_t m_kbModifiers = 0;
     std::array<uint8_t, 6> m_kbKeys{};
-    bool m_kbDirty = false;
+    std::deque<KbReportState> m_kbQueue;
+    uint64_t m_lastJisToggleTapMs = 0;
 };
 
 } // namespace desk2xr

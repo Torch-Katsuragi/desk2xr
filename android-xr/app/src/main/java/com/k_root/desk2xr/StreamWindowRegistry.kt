@@ -21,6 +21,9 @@ object StreamWindowRegistry {
     private const val LAUNCH_GRACE_MS = 6500L
 
     @Volatile
+    private var lastInteractedUri: String = ""
+
+    @Volatile
     var onSourceInvalidated: ((String) -> Unit)? = null
 
     fun notifySourceInvalidated(hostKey: String) {
@@ -28,10 +31,31 @@ object StreamWindowRegistry {
         mainHandler.post { cb.invoke(hostKey) }
     }
 
+    fun clearInteractedStreamFocus() {
+        notifyNonStreamWindowFocused()
+    }
+
     fun notifyNonStreamWindowFocused() {
+        lastInteractedUri = ""
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (isAlive(act)) {
+                act.runOnUiThread {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.pushWindowFocusState(forceUnfocused = true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun notifyStreamWindowInteracted(target: StreamWindowActivity, uriStr: String) {
+        if (uriStr.isNotEmpty()) {
+            lastInteractedUri = uriStr
+        }
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (act !== target && isAlive(act) && act.isEffectiveWindowFocused) {
                 act.runOnUiThread {
                     if (!act.isFinishing && !act.isDestroyed) {
                         act.pushWindowFocusState(forceUnfocused = true)
@@ -144,6 +168,9 @@ object StreamWindowRegistry {
 
     fun unregister(uriStr: String, activity: StreamWindowActivity) {
         if (uriStr.isEmpty()) return
+        if (lastInteractedUri == uriStr) {
+            lastInteractedUri = ""
+        }
         val cur = active[uriStr]?.get()
         if (cur == null || cur === activity) {
             active.remove(uriStr)
@@ -177,6 +204,30 @@ object StreamWindowRegistry {
 
     fun firstAliveActivity(): StreamWindowActivity? =
         active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) }
+
+    fun findFocusedRemoteStream(excludeHostKey: String): StreamWindowActivity? {
+        if (PcKeyboardBridge.isExternalEditorActiveNow()) return null
+        val prefUri = lastInteractedUri
+        if (prefUri.isNotEmpty()) {
+            val preferred = active[prefUri]?.get()
+            if (isAlive(preferred) && preferred!!.isEligibleForKeyboardInput()) {
+                return if (excludeHostKey.isNotEmpty() && preferred.matchesHostKey(excludeHostKey)) {
+                    null
+                } else {
+                    preferred
+                }
+            }
+        }
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (!isAlive(act)) continue
+            if (excludeHostKey.isNotEmpty() && act.matchesHostKey(excludeHostKey)) continue
+            if (act.isEffectiveWindowFocused) {
+                return act
+            }
+        }
+        return null
+    }
 
     fun closeAllSettingsOverlays() {
         for (ref in active.values) {

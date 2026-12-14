@@ -364,7 +364,12 @@ object AudioBridge {
                             val matches = ArrayList<DiscoveredHost>()
                             for (cand in cands) {
                                 val info = Desk2XRProtocol.fetchHostInfo(cand, currentPort, 400)
-                                if (info != null && (hid.startsWith("ip:") || info.hostId == hid)) {
+                                val matchesHost = if (hid.startsWith("ip:")) {
+                                    cand == hid.removePrefix("ip:")
+                                } else {
+                                    info?.hostId == hid
+                                }
+                                if (info != null && matchesHost) {
                                     matches.add(info)
                                 }
                             }

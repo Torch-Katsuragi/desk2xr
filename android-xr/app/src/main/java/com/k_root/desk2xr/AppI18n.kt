@@ -125,6 +125,8 @@ data class AppSettingsStrings(
     val hostUpdateCheckRowSummaryFmt: String = "Connected PC Host: %1\$s (tap to check for updates)",
     val hostUpdateUpToDateToastFmt: String = "PC Host is up to date (%1\$s)",
     val hostUpdateFailedFmt: String = "PC Host update failed: %1\$s",
+    val appUpdateBannerFmt: String = "AURA app update available: v%1\$s (Current: v%2\$s)",
+    val appUpdateOpenPlayBtn: String = "Google Play",
     val appSettingsSecHostProfile: String = "Per-PC Monitor Setup Memory",
     val autoRestoreProfileTitle: String = "Auto-Restore Monitor Setup on Connect",
     val autoRestoreProfileSavedFmt: String = "Saved: %1\$s • %2\$d virtual monitor(s)%3\$s",
@@ -160,6 +162,13 @@ data class AppSettingsStrings(
     val pcForgetBtn: String = "Remove",
     val pcRemovedToastFmt: String = "Removed %1\$s",
     val invalidIpFormatToast: String = "Please enter a valid IPv4 address or hostname",
+    val noOnlinePcTab: String = "No Online PC",
+    val tabUnpairedSuffix: String = "Unpaired",
+    val pcPickerOnlineOnlyFmt: String = "Online PCs: %1\$d",
+    val vddRequiredForModeToast: String = "Virtual Display Driver (VDD) is not active on this PC — AR-Only mode and virtual monitors are unavailable (physical monitors only)",
+    val streamFallbackH264Msg: String = "Retrying with H.264 compatibility mode...",
+    val streamHostErrorFmt: String = "PC capture/encoder error (%1\$s) — retrying...",
+    val streamCaptureBlockedMsg: String = "Cannot capture PC screen — PC may be on Lock Screen, in display sleep, or monitor powered off",
 )
 
 data class AppStrings(
@@ -487,6 +496,8 @@ data class AppStrings(
     val hostUpdateCheckRowSummaryFmt: String get() = settingsExtra.hostUpdateCheckRowSummaryFmt
     val hostUpdateUpToDateToastFmt: String get() = settingsExtra.hostUpdateUpToDateToastFmt
     val hostUpdateFailedFmt: String get() = settingsExtra.hostUpdateFailedFmt
+    val appUpdateBannerFmt: String get() = settingsExtra.appUpdateBannerFmt
+    val appUpdateOpenPlayBtn: String get() = settingsExtra.appUpdateOpenPlayBtn
     val appSettingsSecHostProfile: String get() = settingsExtra.appSettingsSecHostProfile
     val autoRestoreProfileTitle: String get() = settingsExtra.autoRestoreProfileTitle
     val autoRestoreProfileSavedFmt: String get() = settingsExtra.autoRestoreProfileSavedFmt
@@ -522,6 +533,13 @@ data class AppStrings(
     val pcForgetBtn: String get() = settingsExtra.pcForgetBtn
     val pcRemovedToastFmt: String get() = settingsExtra.pcRemovedToastFmt
     val invalidIpFormatToast: String get() = settingsExtra.invalidIpFormatToast
+    val noOnlinePcTab: String get() = settingsExtra.noOnlinePcTab
+    val tabUnpairedSuffix: String get() = settingsExtra.tabUnpairedSuffix
+    val pcPickerOnlineOnlyFmt: String get() = settingsExtra.pcPickerOnlineOnlyFmt
+    val vddRequiredForModeToast: String get() = settingsExtra.vddRequiredForModeToast
+    val streamFallbackH264Msg: String get() = settingsExtra.streamFallbackH264Msg
+    val streamHostErrorFmt: String get() = settingsExtra.streamHostErrorFmt
+    val streamCaptureBlockedMsg: String get() = settingsExtra.streamCaptureBlockedMsg
 }
 
 object AppI18n {
@@ -949,6 +967,8 @@ object AppI18n {
             hostUpdateCheckRowSummaryFmt = "接続中のPCホスト: %1\$s（タップして更新を確認）",
             hostUpdateUpToDateToastFmt = "PCホストは最新です (%1\$s)",
             hostUpdateFailedFmt = "PCホストの更新に失敗しました: %1\$s",
+            appUpdateBannerFmt = "AURAアプリの更新があります: v%1\$s（現在 v%2\$s）",
+            appUpdateOpenPlayBtn = "Playストアを開く",
             appSettingsSecHostProfile = "PCごとのモニタ構成保存",
             autoRestoreProfileTitle = "再接続時にこのPCのモニタ構成を自動復元",
             autoRestoreProfileSavedFmt = "保存済: %1\$s • 仮想%2\$d枚%3\$s",
@@ -984,6 +1004,13 @@ object AppI18n {
             pcForgetBtn = "削除",
             pcRemovedToastFmt = "%1\$s を一覧から削除しました",
             invalidIpFormatToast = "有効なIPアドレスまたはホスト名を入力してください",
+            noOnlinePcTab = "オンラインのPCなし",
+            tabUnpairedSuffix = "未ペアリング",
+            pcPickerOnlineOnlyFmt = "オンラインのPC: %1\$d台",
+            vddRequiredForModeToast = "このPCでは仮想ディスプレイドライバ (VDD) が未有効のため、AR専用モードと仮想モニタ追加は利用できません（ARM版Windows等では物理モニタ表示をご利用ください）",
+            streamFallbackH264Msg = "H.264 互換モードへ切り替えて再接続中...",
+            streamHostErrorFmt = "PC側の画面取得/エンコードエラー (%1\$s) — 再試行中...",
+            streamCaptureBlockedMsg = "PC画面を取得できません（PCがロック画面・画面スリープ中、またはモニタ消灯中の可能性があります）",
         ),
     )
 

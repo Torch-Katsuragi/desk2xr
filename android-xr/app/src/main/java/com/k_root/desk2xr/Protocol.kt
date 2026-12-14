@@ -114,6 +114,7 @@ object Desk2XRProtocol {
     const val DEFAULT_UDP_PORT = 49153
     const val KDV1_MAGIC = 0x4B445631
     const val KDI1_MAGIC = 0x4B444931
+    const val KUI1_MAGIC = 0x4B554931
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2
@@ -762,6 +763,21 @@ object Desk2XRProtocol {
         return bb.array()
     }
 
+    fun buildKuiPacket(sessionKey: Long, seq: Int, kdi16: ByteArray, dst32: ByteArray? = null): ByteArray {
+        val out = if (dst32 != null && dst32.size >= 32) dst32 else ByteArray(32)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(KUI1_MAGIC)
+        bb.putLong(sessionKey)
+        bb.putInt(seq)
+        bb.put(kdi16, 0, 16)
+        return out
+    }
+
+    fun peekKdiCmd(pkt: ByteArray): Short {
+        if (pkt.size < 6) return 0
+        return ((pkt[4].toInt() and 0xFF) or ((pkt[5].toInt() and 0xFF) shl 8)).toShort()
+    }
+
     fun readExact(input: BufferedInputStream, dst: ByteArray, len: Int = dst.size): Boolean {
         var off = 0
         while (off < len) {
@@ -846,6 +862,25 @@ object Desk2XRProtocol {
             write(sps)
             write(pps)
         }.toByteArray()
+    }
+
+    fun parseSemverTriple(raw: String): IntArray? {
+        val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-')
+        val parts = cleaned.split('.')
+        if (parts.size < 2) return null
+        val major = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val minor = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
+        return intArrayOf(major, minor, patch)
+    }
+
+    fun isNewerSemver(currentVer: String, candidateVer: String): Boolean {
+        val cur = parseSemverTriple(currentVer) ?: return false
+        val cand = parseSemverTriple(candidateVer) ?: return false
+        for (i in 0..2) {
+            if (cand[i] != cur[i]) return cand[i] > cur[i]
+        }
+        return false
     }
 }
 

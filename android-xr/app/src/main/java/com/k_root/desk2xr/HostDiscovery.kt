@@ -479,7 +479,9 @@ object HostDiscovery {
                     Desk2XRProtocol.fetchHostInfo(addr, host.port, timeoutMs)
                 }
             }
-            val results = (listOf(usbJob.await()) + addrJobs.awaitAll()).filterNotNull()
+            val results = (listOf(usbJob.await()) + addrJobs.awaitAll())
+                .filterNotNull()
+                .filter { host.hostId.startsWith("ip:") || it.hostId == host.hostId }
             results.minByOrNull { transportRank(it) }
         }
     }

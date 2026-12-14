@@ -5,10 +5,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$url = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip"
+$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$isArm64 = ($rawArch -eq "ARM64")
+if (-not $isArm64) {
+    try {
+        $osArch = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).OSArchitecture
+        if ($osArch -match "ARM\s*64|ARM64") { $isArm64 = $true }
+    } catch {}
+}
+$vddArch = if ($isArm64) { "ARM64" } else { "x64" }
+
+$url = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-$vddArch.Driver.Only.zip"
 $downloadsDir = Join-Path $env:USERPROFILE "Downloads"
-$zipPath = Join-Path $downloadsDir "VirtualDisplayDriver-26.12.3-x64.zip"
-$extractDir = Join-Path $downloadsDir "VirtualDisplayDriver-26.12.3-x64"
+$zipPath = Join-Path $downloadsDir "VirtualDisplayDriver-26.12.3-$vddArch.zip"
+$extractDir = Join-Path $downloadsDir "VirtualDisplayDriver-26.12.3-$vddArch"
 
 if (-not (Test-Path $zipPath)) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12

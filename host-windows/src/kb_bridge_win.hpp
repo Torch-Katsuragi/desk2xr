@@ -29,6 +29,7 @@
 
 #include "input.hpp"
 #include "i18n_win.hpp"
+#include "logger_win.hpp"
 #include "uhid_adb_win.hpp"
 #include "qos_win.hpp"
 
@@ -44,9 +45,11 @@ constexpr uint16_t KDK_CMD_CLIENT_STOP      = 6;
 constexpr uint16_t KDK_CMD_SET_PC_CLIPBOARD = 7;
 constexpr uint16_t KDK_CMD_EDITOR_STATE     = 8;
 constexpr uint16_t KDK_CMD_BRIDGE_CAPS      = 9;
+constexpr uint16_t KDK_CMD_RAW_KEY          = 10;
 
 constexpr uint16_t KDK_EDITOR_FLAG_ACTIVE          = 0x0001u;
 constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002u;
+constexpr uint16_t KDK_EDITOR_FLAG_REMOTE_STREAM   = 0x0004u;
 
 constexpr uint16_t KDK_MOD_SHIFT = 0x0100u;
 constexpr uint16_t KDK_MOD_CTRL  = 0x0200u;
@@ -116,13 +119,21 @@ inline bool test_kdk_protocol_roundtrip() {
     std::string decoded(reinterpret_cast<const char*>(pkt.data() + sizeof(KdkHeader)), hdr.payloadLen);
     if (decoded != sample) return false;
 
-    auto edPkt = serialize_kdk_packet(KDK_CMD_EDITOR_STATE, KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW, "");
+    auto edPkt = serialize_kdk_packet(KDK_CMD_EDITOR_STATE, KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW | KDK_EDITOR_FLAG_REMOTE_STREAM, "");
     if (edPkt.size() != sizeof(KdkHeader)) return false;
     KdkHeader edHdr{};
     if (!parse_kdk_header(edPkt.data(), edPkt.size(), edHdr)) return false;
-    return edHdr.cmd == KDK_CMD_EDITOR_STATE &&
-           edHdr.arg1 == (KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW) &&
-           edHdr.payloadLen == 0;
+    if (edHdr.cmd != KDK_CMD_EDITOR_STATE ||
+        edHdr.arg1 != (KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW | KDK_EDITOR_FLAG_REMOTE_STREAM) ||
+        edHdr.payloadLen != 0) {
+        return false;
+    }
+    const std::string rawSc("\x1A\x00", 2);
+    auto rkPkt = serialize_kdk_packet(KDK_CMD_RAW_KEY, 0x01C0u, rawSc);
+    KdkHeader rkHdr{};
+    if (!parse_kdk_header(rkPkt.data(), rkPkt.size(), rkHdr)) return false;
+    return rkHdr.cmd == KDK_CMD_RAW_KEY && rkHdr.arg1 == 0x01C0u && rkHdr.payloadLen == 2 &&
+           static_cast<uint8_t>(rkPkt[sizeof(KdkHeader)]) == 0x1Au;
 }
 
 class PcKeyboardBridgeSession {
@@ -297,6 +308,8 @@ private:
         std::mutex sendMtx;
         std::atomic<int64_t> lastClientActivityMs{ now_ms() };
         std::atomic<bool> xrEditorActive{ false };
+        std::atomic<bool> xrRemoteStreamFocused{ false };
+        std::atomic<uint8_t> hookModMask{ 0 };
         HWND hwnd = nullptr;
         HWND prevFg = nullptr;
         HWND prevNonSelfFg = nullptr;
@@ -316,6 +329,7 @@ private:
         static constexpr UINT WM_HOST_STOP       = WM_BRIDGE_HOST_STOP;
         static constexpr UINT WM_RECLAIM_FOCUS   = WM_APP + 2;
         static constexpr UINT WM_EDITOR_CHANGED  = WM_BRIDGE_EDITOR_CHANGED;
+        static constexpr UINT WM_SEND_RAW_KEY    = WM_APP + 4;
         static constexpr UINT_PTR TIMER_ID       = 101;
 
         SessionCtx(
@@ -422,9 +436,27 @@ private:
                 }
                 bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
                 bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+                if (isDown || isUp) {
+                    uint8_t bit = 0;
+                    if (kb->vkCode == VK_LSHIFT) bit = 0x01;
+                    else if (kb->vkCode == VK_RSHIFT) bit = 0x02;
+                    else if (kb->vkCode == VK_SHIFT) bit = 0x03;
+                    else if (kb->vkCode == VK_LCONTROL) bit = 0x04;
+                    else if (kb->vkCode == VK_RCONTROL) bit = 0x08;
+                    else if (kb->vkCode == VK_CONTROL) bit = 0x0C;
+                    else if (kb->vkCode == VK_LMENU) bit = 0x10;
+                    else if (kb->vkCode == VK_RMENU) bit = 0x20;
+                    else if (kb->vkCode == VK_MENU) bit = 0x30;
+                    if (bit != 0) {
+                        uint8_t cur = ctx->hookModMask.load(std::memory_order_relaxed);
+                        uint8_t next = isDown ? static_cast<uint8_t>(cur | bit) : static_cast<uint8_t>(cur & ~bit);
+                        ctx->hookModMask.store(next, std::memory_order_relaxed);
+                    }
+                }
                 if (isDown) {
-                    bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                    bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                    uint8_t mods = ctx->hookModMask.load(std::memory_order_relaxed);
+                    bool ctrl = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) || ((mods & 0x0Cu) != 0);
+                    bool alt = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) || ((mods & 0x30u) != 0);
                     if (kb->vkCode == 'K' && ctrl && alt) {
                         if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_HOST_STOP, 0, 0);
                         return 1;
@@ -434,6 +466,19 @@ private:
                 bool streamFocused = (ctx->isStreamFocusedFn && ctx->isStreamFocusedFn());
                 if (streamFocused) {
                     return CallNextHookEx(nullptr, nCode, wp, lp);
+                }
+
+                if (ctx->xrRemoteStreamFocused.load()) {
+                    if (isDown || isUp) {
+                        uint32_t vk = kb->vkCode & 0xFFu;
+                        uint32_t sc = kb->scanCode & 0xFFu;
+                        bool ext = (kb->flags & LLKHF_EXTENDED) != 0;
+                        WPARAM packed = static_cast<WPARAM>(vk | (sc << 8) | (isDown ? 0x10000u : 0u) | (ext ? 0x20000u : 0u));
+                        if (ctx->hwnd) {
+                            PostMessageW(ctx->hwnd, WM_SEND_RAW_KEY, packed, 0);
+                        }
+                        return 1;
+                    }
                 }
 
                 bool editorActive = ctx->xrEditorActive.load();
@@ -447,7 +492,7 @@ private:
                 }
 
                 if (isDown || isUp) {
-                    ctx->uhid.set_keyboard_key(kb->vkCode, isDown);
+                    ctx->uhid.set_keyboard_key(kb->vkCode, isDown, kb->scanCode);
                     return 1;
                 }
             }
@@ -606,6 +651,20 @@ private:
                     return 0;
                 }
 
+                case WM_SEND_RAW_KEY: {
+                    uint16_t vk = static_cast<uint16_t>(wp & 0xFFu);
+                    uint16_t sc = static_cast<uint16_t>((wp >> 8) & 0xFFu);
+                    bool isDown = (wp & 0x10000u) != 0;
+                    bool isExt = (wp & 0x20000u) != 0;
+                    if (is_jis_toggle_tap_vk(vk)) {
+                        DESK2XR_LOG_INFO("[kb] raw ime key vk=0x%02X sc=0x%02X down=%d", vk, sc, isDown ? 1 : 0);
+                    }
+                    uint16_t arg1 = static_cast<uint16_t>(vk | (isDown ? 0x0100u : 0u) | (isExt ? 0x0200u : 0u));
+                    char scBuf[2] = { static_cast<char>(sc & 0xFFu), static_cast<char>((sc >> 8) & 0xFFu) };
+                    self->send_packet(KDK_CMD_RAW_KEY, arg1, std::string(scBuf, 2));
+                    return 0;
+                }
+
                 case WM_RECLAIM_FOCUS:
                     self->claim_foreground_focus();
                     if (uint16_t act = map_nav_vk(wp)) {
@@ -615,7 +674,12 @@ private:
 
                 case WM_EDITOR_CHANGED: {
                     bool streamFocused = (self->isStreamFocusedFn && self->isStreamFocusedFn());
-                    if (!streamFocused && (self->xrEditorActive.load() || !self->uhid.is_connected())) {
+                    if (self->xrRemoteStreamFocused.load()) {
+                        self->uhid.release_keyboard();
+                        if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
+                            SetForegroundWindow(self->prevNonSelfFg);
+                        }
+                    } else if (!streamFocused && (self->xrEditorActive.load() || !self->uhid.is_connected())) {
                         self->uhid.release_keyboard();
                         self->claim_foreground_focus();
                     } else if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
@@ -769,12 +833,14 @@ private:
                         }
                     } else if (hdr.cmd == KDK_CMD_EDITOR_STATE) {
                         bool externalWin = (hdr.arg1 & KDK_EDITOR_FLAG_EXTERNAL_WINDOW) != 0;
+                        bool remoteStream = (hdr.arg1 & KDK_EDITOR_FLAG_REMOTE_STREAM) != 0;
                         if (externalWin && onExternalXrFocusFn) {
                             onExternalXrFocusFn();
                         }
                         bool ed = (hdr.arg1 & KDK_EDITOR_FLAG_ACTIVE) != 0;
                         bool prev = xrEditorActive.exchange(ed);
-                        if ((ed != prev || externalWin) && hwnd) {
+                        bool prevRemote = xrRemoteStreamFocused.exchange(remoteStream);
+                        if ((ed != prev || remoteStream != prevRemote || externalWin) && hwnd) {
                             PostMessageW(hwnd, WM_EDITOR_CHANGED, ed ? 1 : 0, 0);
                         }
                     }

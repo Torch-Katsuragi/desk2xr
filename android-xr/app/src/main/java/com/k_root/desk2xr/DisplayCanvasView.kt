@@ -430,11 +430,11 @@ class DisplayCanvasView(context: Context) : View(context) {
         strokeWidth = dp(1.1f)
     }
     private val snapSlotFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2EE2E4E9")
+        color = Color.parseColor("#2E38BDF8")
         style = Paint.Style.FILL
     }
     private val snapSlotBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E6E2E4E9")
+        color = Color.parseColor("#E638BDF8")
         style = Paint.Style.STROKE
         strokeWidth = dp(2.2f)
         pathEffect = DashPathEffect(floatArrayOf(dp(8f), dp(5f)), 0f)
@@ -509,6 +509,13 @@ class DisplayCanvasView(context: Context) : View(context) {
     fun updateThumbnails(updated: Map<String, Bitmap>) {
         thumbnails.putAll(updated)
         invalidate()
+    }
+
+    fun clearThumbnails() {
+        if (thumbnails.isNotEmpty()) {
+            thumbnails.clear()
+            invalidate()
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -709,7 +716,7 @@ class DisplayCanvasView(context: Context) : View(context) {
                 val shadowR = RectF(r).apply { offset(dp(3f), dp(5f)) }
                 canvas.drawRoundRect(shadowR, cardRadius, cardRadius, dragShadowPaint)
             } else if (isActive) {
-                glowPaint.color = Color.parseColor(if (m.isVirtual) "#33E2E4E9" else "#33BEB8AE")
+                glowPaint.color = Color.parseColor(if (m.isVirtual) "#4438BDF8" else "#44FBBF24")
                 canvas.drawRoundRect(r, cardRadius, cardRadius, glowPaint)
             }
 
@@ -736,11 +743,11 @@ class DisplayCanvasView(context: Context) : View(context) {
                 strokePaint.strokeWidth = dp(3.0f)
             } else {
                 if (m.isVirtual) {
-                    strokePaint.color = Color.parseColor(if (isActive) "#E2E4E9" else "#49505B")
+                    strokePaint.color = Color.parseColor(if (isActive) "#38BDF8" else "#235A78")
                 } else {
-                    strokePaint.color = Color.parseColor(if (isActive) "#BEB8AE" else "#57534C")
+                    strokePaint.color = Color.parseColor(if (isActive) "#FBBF24" else "#7A561E")
                 }
-                strokePaint.strokeWidth = dp(if (isActive) 3.4f else 1.6f)
+                strokePaint.strokeWidth = dp(if (isActive) 3.6f else 1.8f)
             }
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
 
@@ -915,13 +922,13 @@ class DisplayCanvasView(context: Context) : View(context) {
         x -= dp(12f) + virtW
         canvas.drawText(virtText, x, yText, legendTextPaint)
         x -= dp(4f) + swSize
-        legendSwatchPaint.color = Color.parseColor("#D0D7E2")
+        legendSwatchPaint.color = Color.parseColor("#38BDF8")
         canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
 
         x -= dp(10f) + physW
         canvas.drawText(physText, x, yText, legendTextPaint)
         x -= dp(4f) + swSize
-        legendSwatchPaint.color = Color.parseColor("#9E988E")
+        legendSwatchPaint.color = Color.parseColor("#FBBF24")
         canvas.drawRoundRect(RectF(x, ySw, x + swSize, ySw + swSize), dp(2f), dp(2f), legendSwatchPaint)
         legendTextPaint.textSize = origSize
     }

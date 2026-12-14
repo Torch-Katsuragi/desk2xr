@@ -36,9 +36,11 @@ object PcKeyboardBridge {
     const val CMD_SET_PC_CLIPBOARD = 7
     const val CMD_EDITOR_STATE = 8
     const val CMD_BRIDGE_CAPS = 9
+    const val CMD_RAW_KEY = 10
 
     const val EDITOR_FLAG_ACTIVE = 0x0001
     const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
+    const val EDITOR_FLAG_REMOTE_STREAM = 0x0004
 
     const val MOD_SHIFT = 0x0100
     const val MOD_CTRL = 0x0200
@@ -81,6 +83,9 @@ object PcKeyboardBridge {
 
     @Volatile
     private var lastExternalWindowFocused: Boolean = false
+
+    @Volatile
+    private var lastRemoteStreamFocused: Boolean = false
 
     private val stopFlag = AtomicBoolean(true)
     private var activeSock: Socket? = null
@@ -293,12 +298,31 @@ object PcKeyboardBridge {
         sendQueue.offer(buildPacket(CMD_SET_PC_CLIPBOARD, 0, text.toByteArray(Charsets.UTF_8)))
     }
 
+    fun isExternalEditorActiveNow(): Boolean =
+        lastEditorActive && lastExternalWindowFocused
+
+    fun refreshRemoteStreamFocusState() {
+        val remoteFocused = !isExternalEditorActiveNow() && StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
+        if (remoteFocused != lastRemoteStreamFocused) {
+            lastRemoteStreamFocused = remoteFocused
+            if (!isRunning) return
+            sendEditorState(lastEditorActive, lastExternalWindowFocused)
+        }
+    }
+
     fun sendEditorState(active: Boolean, externalWindowFocused: Boolean = lastExternalWindowFocused) {
         lastEditorActive = active
         lastExternalWindowFocused = externalWindowFocused
+        if (active && externalWindowFocused) {
+            StreamWindowRegistry.clearInteractedStreamFocus()
+        }
+        val remoteFocused = !(active && externalWindowFocused) &&
+            StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
+        lastRemoteStreamFocused = remoteFocused
         if (!isRunning) return
         val flags = (if (active) EDITOR_FLAG_ACTIVE else 0) or
-            (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0)
+            (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
+            (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0)
         sendQueue.offer(buildPacket(CMD_EDITOR_STATE, flags, ByteArray(0)))
     }
 
@@ -306,6 +330,7 @@ object PcKeyboardBridge {
         stopFlag.set(true)
         isRunning = false
         mouseActive = false
+        lastRemoteStreamFocused = false
         currentHostId = ""
         currentHostName = ""
         if (sendStopPacket) {
@@ -398,8 +423,11 @@ object PcKeyboardBridge {
                     } catch (_: Exception) {}
                 }.apply { isDaemon = true; start() }
 
+                val remoteFocused = StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
+                lastRemoteStreamFocused = remoteFocused
                 val initFlags = (if (lastEditorActive) EDITOR_FLAG_ACTIVE else 0) or
-                    (if (lastExternalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0)
+                    (if (lastExternalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
+                    (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0)
                 sendQueue.offer(buildPacket(CMD_EDITOR_STATE, initFlags, ByteArray(0)))
 
                 while (!stopFlag.get()) {
@@ -437,6 +465,20 @@ object PcKeyboardBridge {
                     if (cmd == CMD_BRIDGE_CAPS) {
                         mouseActive = (arg1 and 0x02) != 0
                         notifyListeners()
+                        continue
+                    }
+
+                    if (cmd == CMD_RAW_KEY) {
+                        val vk = arg1 and 0xFF
+                        val isDown = (arg1 and 0x0100) != 0
+                        val isExt = (arg1 and 0x0200) != 0
+                        val scanCode = if (payloadBytes.size >= 2) {
+                            (payloadBytes[0].toInt() and 0xFF) or ((payloadBytes[1].toInt() and 0xFF) shl 8)
+                        } else {
+                            0
+                        }
+                        StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                            ?.handleForwardedPcRawKey(vk, scanCode, isDown, isExt)
                         continue
                     }
 

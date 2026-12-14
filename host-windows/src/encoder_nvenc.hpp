@@ -27,7 +27,7 @@ public:
 
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              bool preferHevc = true, bool prefer10Bit = false) {
+              bool preferHevc = true, bool prefer10Bit = false, uint32_t maxEdge = 0) {
         shutdown();
         if (!d3dDevice || !d3dContext) return false;
 
@@ -66,8 +66,7 @@ public:
         m_context.copy_from(d3dContext);
         m_srcW = srcW;
         m_srcH = srcH;
-        m_encW = std::max<uint32_t>(256, srcW & ~1u);
-        m_encH = std::max<uint32_t>(256, srcH & ~1u);
+        compute_scaled_encode_size(srcW, srcH, maxEdge, m_encW, m_encH);
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
 
@@ -128,6 +127,7 @@ public:
         m_lastVpW = 0;
         m_lastVpH = 0;
         m_use10BitSurface = false;
+        m_useVp = false;
         m_inputTex = nullptr;
         m_context = nullptr;
         m_device = nullptr;
@@ -173,16 +173,16 @@ public:
     bool encode_bgra(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH,
                      uint64_t ptsUs, EncodedFrame& outFrame) {
         if (!m_enc || !m_inputTex || !m_registeredRes || !m_bitstreamBuf || !bgraTex) return false;
+        if (texW == 0 || texH == 0) return false;
 
-        uint32_t copyW = std::min(texW, m_encW);
-        uint32_t copyH = std::min(texH, m_encH);
-        if (copyW == 0 || copyH == 0) return false;
-
-        if (m_use10BitSurface) {
-            if (!convert_bgra_to_10bit(bgraTex, texW, texH, copyW, copyH)) {
+        if (m_useVp) {
+            if (!convert_bgra_with_vp(bgraTex, texW, texH)) {
                 return false;
             }
         } else {
+            uint32_t copyW = std::min(texW, m_encW);
+            uint32_t copyH = std::min(texH, m_encH);
+            if (copyW == 0 || copyH == 0) return false;
             D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
             m_context->CopySubresourceRegion(m_inputTex.get(), 0, 0, 0, 0, bgraTex, 0, &box);
         }
@@ -299,17 +299,17 @@ private:
         return val > 0;
     }
 
-    bool init_10bit_video_processor() {
+    bool init_video_processor_for_input() {
         if (FAILED(m_device->QueryInterface(IID_PPV_ARGS(m_videoDev.put())))) return false;
         if (FAILED(m_context->QueryInterface(IID_PPV_ARGS(m_videoCtx.put())))) return false;
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        desc.InputWidth = m_encW;
-        desc.InputHeight = m_encH;
+        desc.InputWidth = m_srcW;
+        desc.InputHeight = m_srcH;
         desc.OutputWidth = m_encW;
         desc.OutputHeight = m_encH;
-        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
 
         if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&desc, m_vpEnum.put()))) return false;
         if (FAILED(m_videoDev->CreateVideoProcessor(m_vpEnum.get(), 0, m_vp.put()))) return false;
@@ -323,7 +323,7 @@ private:
         return true;
     }
 
-    bool convert_bgra_to_10bit(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH, uint32_t copyW, uint32_t copyH) {
+    bool convert_bgra_with_vp(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH) {
         if (!m_videoDev || !m_videoCtx || !m_vp || !m_vpEnum || !m_vpOutView) return false;
         if (texW != m_lastVpW || texH != m_lastVpH || !m_vpInView) {
             m_vpInView = nullptr;
@@ -337,8 +337,8 @@ private:
             m_lastVpW = texW;
             m_lastVpH = texH;
         }
-        RECT srcRect{ 0, 0, static_cast<LONG>(copyW), static_cast<LONG>(copyH) };
-        RECT dstRect{ 0, 0, static_cast<LONG>(copyW), static_cast<LONG>(copyH) };
+        RECT srcRect{ 0, 0, static_cast<LONG>(texW), static_cast<LONG>(texH) };
+        RECT dstRect{ 0, 0, static_cast<LONG>(m_encW), static_cast<LONG>(m_encH) };
         m_videoCtx->VideoProcessorSetStreamSourceRect(m_vp.get(), 0, TRUE, &srcRect);
         m_videoCtx->VideoProcessorSetStreamDestRect(m_vp.get(), 0, TRUE, &dstRect);
 
@@ -436,6 +436,7 @@ private:
         }
 
         m_use10BitSurface = (useHevc && use10Bit && use10BitSurface);
+        m_useVp = m_use10BitSurface || (m_encW != m_srcW) || (m_encH != m_srcH);
         D3D11_TEXTURE2D_DESC td{};
         td.Width = m_encW;
         td.Height = m_encH;
@@ -449,7 +450,7 @@ private:
             return false;
         }
 
-        if (m_use10BitSurface && !init_10bit_video_processor()) {
+        if (m_useVp && !init_video_processor_for_input()) {
             return false;
         }
 
@@ -504,6 +505,7 @@ private:
     bool m_isHevc = false;
     bool m_is10Bit = false;
     bool m_use10BitSurface = false;
+    bool m_useVp = false;
     bool m_firstFrame = true;
     std::atomic<bool> m_forceIdr{ false };
 };
@@ -512,14 +514,15 @@ class VideoEncoder {
 public:
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              const LUID* adapterLuid = nullptr, bool preferHevc = true, bool prefer10Bit = false) {
+              const LUID* adapterLuid = nullptr, bool preferHevc = true,
+              bool prefer10Bit = false, uint32_t maxEdge = 0) {
         shutdown();
-        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, preferHevc, prefer10Bit)) {
+        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, preferHevc, prefer10Bit, maxEdge)) {
             m_useNvenc = true;
             return true;
         }
         m_nvenc.shutdown();
-        if (m_mf.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, adapterLuid, preferHevc)) {
+        if (m_mf.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, adapterLuid, preferHevc, maxEdge)) {
             m_useNvenc = false;
             return true;
         }

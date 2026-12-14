@@ -14,16 +14,32 @@
 #include <strmif.h>
 #include <winrt/base.h>
 
-#include <vector>
-#include <cstdint>
-#include <cstring>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
-#include <chrono>
+#include <vector>
 
 namespace desk2xr {
+
+inline void compute_scaled_encode_size(uint32_t srcW, uint32_t srcH, uint32_t maxEdge,
+                                       uint32_t& outW, uint32_t& outH) {
+    uint32_t w = std::max<uint32_t>(256u, srcW);
+    uint32_t h = std::max<uint32_t>(256u, srcH);
+    if (maxEdge >= 512u && (w > maxEdge || h > maxEdge)) {
+        double scale = (w >= h)
+            ? (static_cast<double>(maxEdge) / static_cast<double>(w))
+            : (static_cast<double>(maxEdge) / static_cast<double>(h));
+        w = static_cast<uint32_t>(std::lround(static_cast<double>(w) * scale));
+        h = static_cast<uint32_t>(std::lround(static_cast<double>(h) * scale));
+    }
+    outW = std::max<uint32_t>(256u, w & ~1u);
+    outH = std::max<uint32_t>(256u, h & ~1u);
+}
 
 struct EncodedFrame {
     std::vector<uint8_t> data;
@@ -42,15 +58,15 @@ public:
 
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              const LUID* adapterLuid = nullptr, bool preferHevc = true) {
+              const LUID* adapterLuid = nullptr, bool preferHevc = true,
+              uint32_t maxEdge = 0) {
         shutdown();
 
         m_device.copy_from(d3dDevice);
         m_context.copy_from(d3dContext);
         m_srcW = srcW;
         m_srcH = srcH;
-        m_encW = std::max<uint32_t>(256, srcW & ~1u);
-        m_encH = std::max<uint32_t>(256, srcH & ~1u);
+        compute_scaled_encode_size(srcW, srcH, maxEdge, m_encW, m_encH);
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
         if (adapterLuid) {
@@ -247,8 +263,10 @@ public:
 private:
     void shutdown_mft() {
         if (m_mft) {
-            try { m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0); } catch (...) {}
-            try { m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0); } catch (...) {}
+            try { m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); } catch (...) {}
+            try { m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0); } catch (...) {}
+            try { m_mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0); } catch (...) {}
+            try { MFShutdownObject(m_mft.get()); } catch (...) {}
         }
         m_eventGen = nullptr;
         m_codecApi = nullptr;
@@ -276,7 +294,7 @@ private:
         desc.InputHeight = m_srcH;
         desc.OutputWidth = m_encW;
         desc.OutputHeight = m_encH;
-        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
 
         if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&desc, m_vpEnum.put()))) return false;
         if (FAILED(m_videoDev->CreateVideoProcessor(m_vpEnum.get(), 0, m_vp.put()))) return false;
@@ -373,7 +391,7 @@ private:
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = 50;
+        v.ulVal = 0;
         m_codecApi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
         VariantInit(&v);
@@ -497,6 +515,7 @@ private:
 
         winrt::com_ptr<IMFAttributes> attrs;
         if (SUCCEEDED(mft->GetAttributes(attrs.put()))) {
+            attrs->SetUINT32(MF_LOW_LATENCY, 1);
             UINT32 asyncVal = 0;
             if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncVal)) && asyncVal == 1) {
                 attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, 1);
@@ -614,9 +633,21 @@ private:
             return true;
         }
         if (!m_eventGen) return false;
-        for (int tries = 0; tries < 64; ++tries) {
+        int noEventWaits = 0;
+        for (int tries = 0; tries < 320; ++tries) {
             winrt::com_ptr<IMFMediaEvent> ev;
-            if (FAILED(m_eventGen->GetEvent(0, ev.put()))) return false;
+            HRESULT hr = m_eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+                if (noEventWaits >= 250) return false;
+                noEventWaits++;
+                if (noEventWaits <= 3) {
+                    SwitchToThread();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                continue;
+            }
+            if (FAILED(hr) || !ev) return false;
             MediaEventType met = MEUnknown;
             ev->GetType(&met);
             if (met == METransformNeedInput) {
@@ -641,12 +672,11 @@ private:
         }
         if (!m_eventGen) return false;
         int noEventWaits = 0;
-        for (int tries = 0; tries < 64; ++tries) {
-            DWORD flags = (m_pendingNeedInput > 0) ? MF_EVENT_FLAG_NO_WAIT : 0;
+        for (int tries = 0; tries < 96; ++tries) {
             winrt::com_ptr<IMFMediaEvent> ev;
-            HRESULT hr = m_eventGen->GetEvent(flags, ev.put());
+            HRESULT hr = m_eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
             if (hr == MF_E_NO_EVENTS_AVAILABLE) {
-                if (noEventWaits >= 25) break;
+                if (noEventWaits >= 45) break;
                 noEventWaits++;
                 if (noEventWaits <= 3) {
                     SwitchToThread();

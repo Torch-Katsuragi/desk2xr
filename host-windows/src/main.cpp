@@ -323,6 +323,35 @@ int run_self_test() {
     std::printf("PASS [logger]: host diagnostic logger verified (%s)\n",
                 desk2xr::HostLogger::detect_arch_summary().c_str());
 
+    {
+        uint32_t sw = 0, sh = 0;
+        desk2xr::compute_scaled_encode_size(3840, 2160, 2560, sw, sh);
+        if (sw != 2560 || sh != 1440) {
+            std::fprintf(stderr, "FAIL [scale]: 3840x2160@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(1440, 2560, 2560, sw, sh);
+        if (sw != 1440 || sh != 2560) {
+            std::fprintf(stderr, "FAIL [scale]: 1440x2560@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(2196, 1464, 2560, sw, sh);
+        if (sw != 2196 || sh != 1464) {
+            std::fprintf(stderr, "FAIL [scale]: 2196x1464@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(1921, 1081, 0, sw, sh);
+        if ((sw & 1u) != 0 || (sh & 1u) != 0) {
+            std::fprintf(stderr, "FAIL [scale]: odd align %ux%u\n", sw, sh);
+            return 16;
+        }
+        if (sizeof(desk2xr::KuiPacket) != 32) {
+            std::fprintf(stderr, "FAIL [udp_input]: KuiPacket size %zu\n", sizeof(desk2xr::KuiPacket));
+            return 16;
+        }
+        std::printf("PASS [scale+udp_input]: max_edge downscaling & KUI1 packet verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

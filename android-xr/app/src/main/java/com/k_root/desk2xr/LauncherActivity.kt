@@ -10,6 +10,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
@@ -63,12 +65,19 @@ class LauncherActivity : AppCompatActivity() {
         private const val FEEDBACK_EN_ENTRY_DEVICE = "entry.1021052179"
 
         private const val GITHUB_ISSUES_URL = "https://github.com/Torch-Katsuragi/desk2xr/issues"
+
+        private const val TAB_DECK_BG = "#1E2026"
+        private const val TAB_DECK_BORDER = "#383C47"
+        private const val TAB_ACTIVE_BORDER = "#4A505E"
+        private const val TAB_INACTIVE_BG = "#15171C"
+        private const val TAB_INACTIVE_BORDER = "#282B33"
     }
+
+    private enum class TabTransportKind { NONE, USB, WIFI }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: android.content.SharedPreferences
 
-    private lateinit var hostSelectorBtn: Button
     private lateinit var hostTabsScroll: HorizontalScrollView
     private lateinit var hostTabsRow: LinearLayout
     private lateinit var appSettingsBtn: View
@@ -92,6 +101,10 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var hostUpdateBanner: LinearLayout
     private lateinit var hostUpdateBannerText: TextView
     private lateinit var hostUpdateActionBtn: Button
+    private lateinit var appUpdateBanner: LinearLayout
+    private lateinit var appUpdateBannerText: TextView
+    private lateinit var appUpdateActionBtn: Button
+    private var dismissedAppUpdateVer: String = ""
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -104,6 +117,7 @@ class LauncherActivity : AppCompatActivity() {
     private var lastDisplayState: DisplayState? = null
     private var hostUpdateStatus: HostUpdateStatus = HostUpdateStatus()
     private var isHostUpdatePolling = false
+    private val autoHostUpdateCheckMs = HashMap<String, Long>()
     private var isBusyTopology = false
     private var isAppWindowsExpanded = false
     private var isActivityVisible = false
@@ -114,20 +128,24 @@ class LauncherActivity : AppCompatActivity() {
     private var isOnboardingShown = false
     private var pendingImePickerOnResume = false
     private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastSourcesSyncMs = 0L
     private val restoringHostKeys = HashSet<String>()
+    private var isCurrentHostConnected = false
+    private var isInitialHostSearching = true
+    private val tabOrderKeys = ArrayList<String>()
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
-        updateHostSwitcherChipsUi()
+        updateHostTabsUi()
     }
     private val audioListener: () -> Unit = {
         updateAudioControlUi()
-        updateHostSwitcherChipsUi()
+        updateHostTabsUi()
     }
     private val pcKbListener: () -> Unit = {
         updatePcKbControlUi()
-        updateHostSwitcherChipsUi()
+        updateHostTabsUi()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -143,7 +161,7 @@ class LauncherActivity : AppCompatActivity() {
         buildUi()
         StreamWindowRegistry.addListener(registryListener)
         StreamWindowRegistry.onSourceInvalidated = { invalidatedKey ->
-            updateHostSwitcherChipsUi()
+            updateHostTabsUi()
             if (invalidatedKey.isEmpty() || invalidatedKey == currentHostKey()) {
                 syncSourcesQuietly()
             }
@@ -218,6 +236,7 @@ class LauncherActivity : AppCompatActivity() {
         if (currentHost != null && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
             syncSourcesQuietly()
         }
+        refreshOnlineHostsQuietly(includeSubnetSweep = false)
         if (isAppSettingsOpen) {
             rebuildAppSettingsPage(preserveNavigation = true)
         }
@@ -338,59 +357,113 @@ class LauncherActivity : AppCompatActivity() {
         header.addView(appSettingsBtn)
         root.addView(header)
 
-        // Connection bar (PC Selector - no manual IP entry required)
-        val connRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(8))
-        }
-        hostSelectorBtn = makeButton(
-            s.pcSearchingBtn,
-            MonochromeTokens.SURFACE_CARD_OPAQUE,
-            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
-            cornerDp = 12,
-            strokeHex = MonochromeTokens.BORDER_SUBTLE
-        ) {
-            showHostPickerDialog()
+        // Chrome-style Browser Tab Strip + Connected Toolbar Deck
+        val tabShelfStrokePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1f, resources.displayMetrics)
+        val tabBarContainer = object : LinearLayout(this) {
+            private val shelfPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(TAB_DECK_BORDER)
+                style = Paint.Style.STROKE
+                strokeWidth = tabShelfStrokePx
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val y = height.toFloat() - tabShelfStrokePx * 0.5f
+                canvas.drawLine(0f, y, width.toFloat(), y, shelfPaint)
+            }
         }.apply {
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            clipChildren = false
+            clipToPadding = false
+            setWillNotDraw(false)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
         }
-        val btnQr = makeButton(
-            s.qrPairBtn,
-            MonochromeTokens.SURFACE_CONTAINER_HIGH,
-            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
-            cornerDp = 12,
-            strokeHex = MonochromeTokens.BORDER_SUBTLE
-        ) { launchQrScanner() }
-        val btnConnect = makeButton(
-            s.reloadBtn,
-            MonochromeTokens.SURFACE_CARD_OPAQUE,
-            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
-            cornerDp = 12,
-            strokeHex = MonochromeTokens.BORDER_SUBTLE
-        ) { refreshOrAutoConnect() }
-        connRow.addView(hostSelectorBtn)
-        connRow.addView(spacer(8))
-        connRow.addView(btnQr)
-        connRow.addView(spacer(8))
-        connRow.addView(btnConnect)
-        root.addView(connRow)
-
         hostTabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.BOTTOM
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(8), 0, dp(4), 0)
         }
         hostTabsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            visibility = View.GONE
-            setPadding(0, 0, 0, dp(6))
+            clipChildren = false
+            clipToPadding = false
+            visibility = View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addView(hostTabsRow)
         }
-        root.addView(hostTabsScroll)
-        updateHostSwitcherChipsUi()
+        val btnReloadIcon = makeReloadCircleButton(s.reloadBtn) {
+            refreshOrAutoConnect()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                leftMargin = dp(6)
+                rightMargin = dp(4)
+                bottomMargin = dp(5)
+            }
+        }
+        tabBarContainer.addView(hostTabsScroll)
+        tabBarContainer.addView(btnReloadIcon)
+        root.addView(tabBarContainer)
+        updateHostTabsUi()
+
+        val deckCornerPx = dp(12).toFloat()
+        val toolbarDeck = object : LinearLayout(this) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(TAB_DECK_BG)
+                style = Paint.Style.FILL
+            }
+            private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(TAB_DECK_BORDER)
+                style = Paint.Style.STROKE
+                strokeWidth = tabShelfStrokePx
+            }
+            private val fillPath = Path()
+            private val borderPath = Path()
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) return
+                val half = tabShelfStrokePx * 0.5f
+                val r = deckCornerPx.coerceAtMost(minOf(w, h) * 0.45f)
+
+                fillPath.reset()
+                fillPath.moveTo(0f, 0f)
+                fillPath.lineTo(w, 0f)
+                fillPath.lineTo(w, h - r)
+                fillPath.quadTo(w, h, w - r, h)
+                fillPath.lineTo(r, h)
+                fillPath.quadTo(0f, h, 0f, h - r)
+                fillPath.close()
+                canvas.drawPath(fillPath, fillPaint)
+
+                // Open top border so the tab shelf line and fused active tab form the top contour
+                borderPath.reset()
+                borderPath.moveTo(half, 0f)
+                borderPath.lineTo(half, h - r)
+                borderPath.quadTo(half, h - half, r, h - half)
+                borderPath.lineTo(w - r, h - half)
+                borderPath.quadTo(w - half, h - half, w - half, h - r)
+                borderPath.lineTo(w - half, 0f)
+                canvas.drawPath(borderPath, borderPaint)
+            }
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            setWillNotDraw(false)
+            setPadding(dp(10), dp(8), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
 
         // PC Host Self-Update Banner (shown when a newer Windows Host release is available or updating)
         hostUpdateBanner = LinearLayout(this).apply {
@@ -427,14 +500,65 @@ class LauncherActivity : AppCompatActivity() {
         hostUpdateBanner.addView(hostUpdateBannerText)
         hostUpdateBanner.addView(spacer(8))
         hostUpdateBanner.addView(hostUpdateActionBtn)
-        root.addView(hostUpdateBanner)
+        toolbarDeck.addView(hostUpdateBanner)
         updateHostUpdateBannerUi()
+
+        // Android XR App Play Store Update Banner
+        appUpdateBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, dp(8))
+            layoutParams = lp
+            visibility = View.GONE
+        }
+        appUpdateBannerText = TextView(this).apply {
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        appUpdateActionBtn = makeButton(
+            s.appUpdateOpenPlayBtn,
+            MonochromeTokens.ACCENT_LIGHT,
+            Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+            cornerDp = 8
+        ) {
+            openPlayStoreForAppUpdate()
+        }
+        val appUpdateDismissBtn = makeButton(
+            "✕",
+            MonochromeTokens.SURFACE_CARD_OPAQUE,
+            Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
+            cornerDp = 8
+        ) {
+            dismissedAppUpdateVer = resolveNewestKnownReleaseVer()
+            updateAppUpdateBannerUi()
+        }.apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        appUpdateBanner.addView(appUpdateBannerText)
+        appUpdateBanner.addView(spacer(8))
+        appUpdateBanner.addView(appUpdateActionBtn)
+        appUpdateBanner.addView(spacer(6))
+        appUpdateBanner.addView(appUpdateDismissBtn)
+        toolbarDeck.addView(appUpdateBanner)
+        updateAppUpdateBannerUi()
 
         // Single Quick Settings Row (live session controls only)
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
         }
         modeBtn = makeButton(s.modeQuickNormalBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE) {
             toggleDisplayMode()
@@ -469,15 +593,16 @@ class LauncherActivity : AppCompatActivity() {
             isHorizontalScrollBarEnabled = false
             addView(quickRow)
         }
-        root.addView(quickScroll)
+        toolbarDeck.addView(quickScroll)
 
         statusText = TextView(this).apply {
             text = s.searchingHosts
-            textSize = 12.5f
+            textSize = 12f
             setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-            setPadding(0, 0, 0, dp(8))
+            setPadding(dp(2), 0, dp(2), 0)
         }
-        root.addView(statusText)
+        toolbarDeck.addView(statusText)
+        root.addView(toolbarDeck)
 
         // Main Centerpiece: 2D Spatial Display Topology Canvas + Onboarding Card
         displayStageFrame = FrameLayout(this).apply {
@@ -961,13 +1086,8 @@ class LauncherActivity : AppCompatActivity() {
                 title = s.appSettingsCatConnection,
                 summary = hostSummary
             ) { pane ->
-                val saved = HostStore.loadAll(prefs)
-                val onlineIds = discoveredHosts.map { it.hostId }.toSet()
-                val offlineSaved = saved.filter { sh ->
-                    sh.hostId !in onlineIds && discoveredHosts.none { d -> sh.addresses.any { it in d.addresses } }
-                }
                 pane.addSection(s.appSettingsSecPcs) {
-                    if (discoveredHosts.isEmpty() && offlineSaved.isEmpty()) {
+                    if (discoveredHosts.isEmpty()) {
                         addActionRow(
                             title = s.connectedPcNotConnected,
                             summary = s.noHostFoundMsg,
@@ -976,7 +1096,7 @@ class LauncherActivity : AppCompatActivity() {
                     } else {
                         for (h in discoveredHosts) {
                             val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
-                            val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip
+                            val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip && isCurrentHostConnected
                             val locVia = AppI18n.localizeVia(s, h.via)
                             val badge = when {
                                 isCur -> AppI18n.fmt(s.badgeConnectedFmt, locVia)
@@ -990,43 +1110,6 @@ class LauncherActivity : AppCompatActivity() {
                             ) {
                                 connectToHost(h)
                                 rebuildAppSettingsPage(preserveNavigation = true)
-                            }
-                        }
-                        for (sh in offlineSaved) {
-                            addActionRow(
-                                title = sh.name,
-                                summary = AppI18n.fmt(
-                                    s.pcStatusOfflineSavedFmt,
-                                    sh.addresses.firstOrNull() ?: sh.hostId
-                                )
-                            ) {
-                                scope.launch {
-                                    val uiS = AppI18n.s(this@LauncherActivity)
-                                    statusText.text = AppI18n.fmt(uiS.tryingConnectFmt, sh.name)
-                                    val probed = HostDiscovery.probeSavedHostFast(sh, 1000)
-                                    if (probed != null) {
-                                        connectToHost(probed)
-                                        rebuildAppSettingsPage(preserveNavigation = true)
-                                    } else {
-                                        val failMsg = AppI18n.fmt(uiS.connectFailedFmt, sh.name)
-                                        statusText.text = failMsg
-                                        MaterialAlertDialogBuilder(this@LauncherActivity)
-                                            .setTitle(AppI18n.fmt(uiS.pcForgetConfirmTitleFmt, sh.name))
-                                            .setMessage(uiS.pcForgetConfirmMsg)
-                                            .setPositiveButton(uiS.pcForgetBtn) { _, _ ->
-                                                HostStore.removeHost(prefs, sh.hostId, sh.addresses)
-                                                Toast.makeText(
-                                                    this@LauncherActivity,
-                                                    AppI18n.fmt(uiS.pcRemovedToastFmt, sh.name),
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                                updateHostSwitcherChipsUi()
-                                                rebuildAppSettingsPage(preserveNavigation = true)
-                                            }
-                                            .setNegativeButton(uiS.cancelBtn, null)
-                                            .show()
-                                    }
-                                }
                             }
                         }
                     }
@@ -1292,98 +1375,455 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun updateHostSelectorUi(connected: Boolean) {
-        val s = AppI18n.s(this)
-        val h = currentHost
-        hostSelectorBtn.text = when {
-            h != null && connected -> AppI18n.fmt(s.pcConnectedFmt, h.name, AppI18n.localizeVia(s, h.via))
-            h != null -> AppI18n.fmt(s.pcDisconnectedFmt, h.name, AppI18n.localizeVia(s, h.via))
-            else -> s.pcSelectPromptBtn
+        isCurrentHostConnected = connected
+        if (connected) {
+            isInitialHostSearching = false
         }
-        updateHostSwitcherChipsUi()
+        updateHostTabsUi()
     }
 
-    private fun updateHostSwitcherChipsUi() {
-        if (!::hostTabsScroll.isInitialized || !::hostTabsRow.isInitialized) return
-        val s = AppI18n.s(this)
-        val savedPaired = HostStore.loadAll(prefs).filter { !it.token.isNullOrEmpty() }
-        val merged = LinkedHashMap<String, Pair<DiscoveredHost?, SavedHost?>>()
-        val curH = currentHost
-        val curKey = currentHostKey()
-        if (curH != null && curKey.isNotEmpty() && !HostStore.findToken(prefs, curH).isNullOrEmpty()) {
-            merged[curKey] = curH to savedPaired.firstOrNull { it.hostId == curKey }
+    private fun upsertOnlineHost(host: DiscoveredHost) {
+        val list = discoveredHosts.toMutableList()
+        val idx = list.indexOfFirst { it.hostId == host.hostId }
+        if (idx >= 0) {
+            list[idx] = host
+        } else {
+            list.add(host)
         }
-        for (d in discoveredHosts) {
-            if (HostStore.findToken(prefs, d).isNullOrEmpty()) continue
-            val prev = merged[d.hostId]
-            merged[d.hostId] = d to (prev?.second ?: savedPaired.firstOrNull { it.hostId == d.hostId })
-        }
-        for (sh in savedPaired) {
-            if (!merged.containsKey(sh.hostId)) {
-                merged[sh.hostId] = null to sh
+        discoveredHosts = list
+        isInitialHostSearching = false
+        updateHostTabsUi()
+    }
+
+    private fun refreshOnlineHostsQuietly(includeSubnetSweep: Boolean = false) {
+        if (!onlineScanInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val allSaved = HostStore.loadAll(prefs)
+                val found = HostDiscovery.discoverAll(
+                    this@LauncherActivity,
+                    allSaved,
+                    includeSubnetSweepFallback = includeSubnetSweep
+                )
+                discoveredHosts = found
+                isInitialHostSearching = false
+                updateHostTabsUi()
+                if (isAppSettingsOpen) {
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            } catch (_: Exception) {
+            } finally {
+                onlineScanInFlight.set(false)
             }
         }
-        val activeKeys = StreamWindowRegistry.activeHostKeys()
-        if (merged.size < 2 && activeKeys.size < 2) {
-            hostTabsScroll.visibility = View.GONE
-            return
+    }
+
+    private fun makeReloadCircleButton(desc: String, onClick: () -> Unit): View = object : View(this) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#17191F")
+            style = Paint.Style.FILL
         }
-        hostTabsScroll.visibility = View.VISIBLE
-        hostTabsRow.removeAllViews()
-        var first = true
-        for ((key, pair) in merged) {
-            if (!first) hostTabsRow.addView(spacer(6))
-            first = false
-            val disc = pair.first
-            val sav = pair.second
-            val baseName = disc?.name ?: sav?.name ?: key
-            val openCnt = StreamWindowRegistry.openCountForHost(key)
-            val hasMediaOrInput = (AudioBridge.isActiveForHost(key) && (AudioBridge.speakerOn || AudioBridge.micOn)) ||
-                (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
-            val isCur = (curKey == key)
-            val label = buildString {
-                append(baseName)
-                if (openCnt > 0) append(" ($openCnt)")
-                if (hasMediaOrInput) append(" •")
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2C303A")
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat()
+        }
+        private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1.7f.roundToInt()).coerceAtLeast(3).toFloat() * 0.7f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            style = Paint.Style.FILL
+        }
+        private val arcRect = RectF()
+        private val arrowPath = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val rad = minOf(w, h) * 0.46f
+            canvas.drawCircle(cx, cy, rad, bgPaint)
+            canvas.drawCircle(cx, cy, rad, borderPaint)
+
+            val rIcon = minOf(w, h) * 0.24f
+            arcRect.set(cx - rIcon, cy - rIcon, cx + rIcon, cy + rIcon)
+            iconPaint.strokeWidth = rIcon * 0.25f
+            canvas.drawArc(arcRect, -40f, 285f, false, iconPaint)
+
+            // Small arrowhead at the -40 deg tip
+            val tipRad = Math.toRadians(-38.0)
+            val tx = cx + (kotlin.math.cos(tipRad) * rIcon).toFloat()
+            val ty = cy + (kotlin.math.sin(tipRad) * rIcon).toFloat()
+            val aw = rIcon * 0.46f
+            arrowPath.reset()
+            arrowPath.moveTo(tx + aw * 0.25f, ty + aw * 0.35f)
+            arrowPath.lineTo(tx - aw * 0.65f, ty + aw * 0.10f)
+            arrowPath.lineTo(tx + aw * 0.15f, ty - aw * 0.72f)
+            arrowPath.close()
+            canvas.drawPath(arrowPath, arrowPaint)
+        }
+    }.apply {
+        contentDescription = desc
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+
+    private fun createTabTransportIconView(kind: TabTransportKind, colorHex: String): View =
+        object : View(this) {
+            private val strokeW = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, 1.5f, resources.displayMetrics
+            )
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(colorHex)
+                style = Paint.Style.STROKE
+                strokeWidth = strokeW
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
             }
-            val bgHex = when {
-                isCur -> MonochromeTokens.ACCENT_LIGHT
-                openCnt > 0 || hasMediaOrInput -> MonochromeTokens.SURFACE_CONTAINER_HIGH
-                else -> MonochromeTokens.SURFACE_CARD_OPAQUE
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(colorHex)
+                style = Paint.Style.FILL
             }
-            val fgColor = when {
-                isCur -> Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
-                openCnt > 0 || hasMediaOrInput -> Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
-                else -> Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
-            }
-            val strokeHex = when {
-                isCur -> MonochromeTokens.ACCENT_LIGHT
-                openCnt > 0 || hasMediaOrInput -> MonochromeTokens.ACCENT_LIGHT
-                else -> MonochromeTokens.BORDER_SUBTLE
-            }
-            val chip = makeButton(label, bgHex, fgColor, cornerDp = 10, strokeHex = strokeHex) {
-                if (isCur) return@makeButton
-                if (disc != null) {
-                    connectToHost(disc)
-                } else if (sav != null) {
-                    scope.launch {
-                        statusText.text = AppI18n.fmt(s.tryingConnectFmt, sav.name)
-                        val probed = HostDiscovery.probeSavedHostFast(sav, 900)
-                        if (probed != null) {
-                            connectToHost(probed)
-                        } else {
-                            val failMsg = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectFailedFmt, sav.name)
-                            statusText.text = failMsg
-                            Toast.makeText(this@LauncherActivity, failMsg, Toast.LENGTH_SHORT).show()
-                        }
+            private val arcRect = RectF()
+            private val plugRect = RectF()
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) return
+                val cx = w * 0.5f
+                when (kind) {
+                    TabTransportKind.USB -> {
+                        val pxOffset = w * 0.14f
+                        canvas.drawLine(cx - pxOffset, h * 0.10f, cx - pxOffset, h * 0.31f, strokePaint)
+                        canvas.drawLine(cx + pxOffset, h * 0.10f, cx + pxOffset, h * 0.31f, strokePaint)
+                        plugRect.set(cx - w * 0.28f, h * 0.31f, cx + w * 0.28f, h * 0.66f)
+                        val r = dp(2).toFloat()
+                        canvas.drawRoundRect(plugRect, r, r, strokePaint)
+                        canvas.drawLine(cx, h * 0.66f, cx, h * 0.92f, strokePaint)
                     }
+                    TabTransportKind.WIFI -> {
+                        val baseY = h * 0.79f
+                        canvas.drawCircle(cx, baseY, w * 0.095f, fillPaint)
+                        val r1 = w * 0.26f
+                        arcRect.set(cx - r1, baseY - r1, cx + r1, baseY + r1)
+                        canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
+                        val r2 = w * 0.44f
+                        arcRect.set(cx - r2, baseY - r2, cx + r2, baseY + r2)
+                        canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
+                    }
+                    TabTransportKind.NONE -> {}
                 }
             }
-            hostTabsRow.addView(chip)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15)).apply {
+                rightMargin = dp(7)
+            }
+        }
+
+    private fun createBrowserTabView(
+        labelText: String,
+        transportKind: TabTransportKind,
+        iconColorHex: String,
+        isActive: Boolean,
+        isClickableTab: Boolean,
+        onClick: () -> Unit
+    ): View {
+        val flarePx = dp(6).toFloat()
+        val topRadiusPx = dp(if (isActive) 10 else 8).toFloat()
+        val tabStrokePx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            if (isActive) 1.1f else 1.0f,
+            resources.displayMetrics
+        )
+        val tabInsetX = dp(2).toFloat()
+
+        val container = object : LinearLayout(this) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (isActive) TAB_DECK_BG else TAB_INACTIVE_BG)
+                style = Paint.Style.FILL
+            }
+            private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (isActive) TAB_ACTIVE_BORDER else TAB_INACTIVE_BORDER)
+                style = Paint.Style.STROKE
+                strokeWidth = tabStrokePx
+            }
+            private val fillPath = Path()
+            private val strokePath = Path()
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= flarePx * 2f + 4f || h <= 4f) return
+
+                if (isActive) {
+                    val f = flarePx
+                    val tr = topRadiusPx.coerceAtMost((w - f * 2f) * 0.35f)
+                    val topY = tabStrokePx * 0.55f
+                    val botY = h
+
+                    fillPath.reset()
+                    fillPath.moveTo(0f, botY)
+                    fillPath.quadTo(f, botY, f, botY - f)
+                    fillPath.lineTo(f, topY + tr)
+                    fillPath.quadTo(f, topY, f + tr, topY)
+                    fillPath.lineTo(w - f - tr, topY)
+                    fillPath.quadTo(w - f, topY, w - f, topY + tr)
+                    fillPath.lineTo(w - f, botY - f)
+                    fillPath.quadTo(w - f, botY, w, botY)
+                    fillPath.close()
+                    canvas.drawPath(fillPath, fillPaint)
+
+                    strokePath.reset()
+                    strokePath.moveTo(0f, botY - tabStrokePx * 0.4f)
+                    strokePath.quadTo(f, botY - tabStrokePx * 0.4f, f, botY - f)
+                    strokePath.lineTo(f, topY + tr)
+                    strokePath.quadTo(f, topY, f + tr, topY)
+                    strokePath.lineTo(w - f - tr, topY)
+                    strokePath.quadTo(w - f, topY, w - f, topY + tr)
+                    strokePath.lineTo(w - f, botY - f)
+                    strokePath.quadTo(w - f, botY - tabStrokePx * 0.4f, w, botY - tabStrokePx * 0.4f)
+                    canvas.drawPath(strokePath, borderPaint)
+                } else {
+                    val l = tabInsetX
+                    val r = w - tabInsetX
+                    val topY = dp(4).toFloat()
+                    val botY = h - tabStrokePx
+                    val tr = topRadiusPx.coerceAtMost((r - l) * 0.35f)
+
+                    fillPath.reset()
+                    fillPath.moveTo(l, botY)
+                    fillPath.lineTo(l, topY + tr)
+                    fillPath.quadTo(l, topY, l + tr, topY)
+                    fillPath.lineTo(r - tr, topY)
+                    fillPath.quadTo(r, topY, r, topY + tr)
+                    fillPath.lineTo(r, botY)
+                    fillPath.close()
+                    canvas.drawPath(fillPath, fillPaint)
+
+                    strokePath.reset()
+                    strokePath.moveTo(l, botY)
+                    strokePath.lineTo(l, topY + tr)
+                    strokePath.quadTo(l, topY, l + tr, topY)
+                    strokePath.lineTo(r - tr, topY)
+                    strokePath.quadTo(r, topY, r, topY + tr)
+                    strokePath.lineTo(r, botY)
+                    canvas.drawPath(strokePath, borderPaint)
+                }
+            }
+        }.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setWillNotDraw(false)
+            minimumHeight = dp(38)
+            val topPad = dp(if (isActive) 8 else 10)
+            val botPad = dp(if (isActive) 8 else 7)
+            setPadding(dp(15), topPad, dp(15), botPad)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            if (isClickableTab) {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+        if (transportKind != TabTransportKind.NONE) {
+            container.addView(createTabTransportIconView(transportKind, iconColorHex))
+        }
+
+        container.addView(TextView(this).apply {
+            text = labelText
+            textSize = 13f
+            setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(
+                Color.parseColor(
+                    if (isActive) "#F8FAFC" else MonochromeTokens.TEXT_SECONDARY
+                )
+            )
+            maxLines = 1
+        })
+        return container
+    }
+
+    private fun createPlusTabButton(desc: String, onTap: () -> Unit, onLongPress: () -> Unit): View =
+        object : View(this) {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#181B22")
+                style = Paint.Style.FILL
+            }
+            private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#2E323C")
+                style = Paint.Style.STROKE
+                strokeWidth = dp(1).toFloat()
+            }
+            private val plusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#E2E8F0")
+                style = Paint.Style.STROKE
+                strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.8f, resources.displayMetrics)
+                strokeCap = Paint.Cap.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) return
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val rad = minOf(w, h) * 0.45f
+                canvas.drawCircle(cx, cy, rad, bgPaint)
+                canvas.drawCircle(cx, cy, rad, borderPaint)
+                val arm = minOf(w, h) * 0.21f
+                canvas.drawLine(cx - arm, cy, cx + arm, cy, plusPaint)
+                canvas.drawLine(cx, cy - arm, cx, cy + arm, plusPaint)
+            }
+        }.apply {
+            contentDescription = desc
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+                leftMargin = dp(4)
+                bottomMargin = dp(4)
+            }
+            setOnClickListener { onTap() }
+            setOnLongClickListener {
+                onLongPress()
+                true
+            }
+        }
+
+    private fun updateHostTabsUi() {
+        if (!::hostTabsScroll.isInitialized || !::hostTabsRow.isInitialized) return
+        val s = AppI18n.s(this)
+        val onlineMap = LinkedHashMap<String, DiscoveredHost>()
+        for (d in discoveredHosts) {
+            onlineMap[d.hostId] = d
+        }
+        val curH = currentHost
+        val curKey = currentHostKey()
+        if (curH != null && curKey.isNotEmpty() && isCurrentHostConnected) {
+            onlineMap[curKey] = curH
+        }
+        for (k in onlineMap.keys) {
+            if (k !in tabOrderKeys) tabOrderKeys.add(k)
+        }
+        val orderedHosts = tabOrderKeys.mapNotNull { onlineMap[it] }
+
+        hostTabsScroll.visibility = View.VISIBLE
+        hostTabsRow.removeAllViews()
+
+        if (orderedHosts.isEmpty()) {
+            val emptyLabel = if (isInitialHostSearching) s.pcSearchingBtn else s.noOnlinePcTab
+            hostTabsRow.addView(
+                createBrowserTabView(
+                    labelText = emptyLabel,
+                    transportKind = TabTransportKind.NONE,
+                    iconColorHex = "#94A3B8",
+                    isActive = false,
+                    isClickableTab = false
+                ) {}
+            )
+        } else {
+            for (disc in orderedHosts) {
+                val key = disc.hostId
+                val paired = !HostStore.findToken(prefs, disc).isNullOrEmpty()
+                val isCur = (curKey == key && isCurrentHostConnected)
+                val openCnt = StreamWindowRegistry.openCountForHost(key)
+                val hasMediaOrInput = (AudioBridge.isActiveForHost(key) && (AudioBridge.speakerOn || AudioBridge.micOn)) ||
+                    (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
+
+                val labelText = buildString {
+                    append(disc.name)
+                    if (!paired) append(" [${s.tabUnpairedSuffix}]")
+                    if (openCnt > 0) append(" ($openCnt)")
+                    if (hasMediaOrInput) append(" •")
+                }
+
+                val iconColorHex = when {
+                    isCur || openCnt > 0 -> "#34D399"
+                    paired -> "#94A3B8"
+                    else -> "#FBBF24"
+                }
+                val transportKind = if (disc.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
+
+                hostTabsRow.addView(
+                    createBrowserTabView(
+                        labelText = labelText,
+                        transportKind = transportKind,
+                        iconColorHex = iconColorHex,
+                        isActive = isCur,
+                        isClickableTab = !isCur
+                    ) {
+                        connectToHost(disc)
+                    }
+                )
+            }
+        }
+
+        hostTabsRow.addView(
+            createPlusTabButton(
+                desc = s.qrPairBtn,
+                onTap = { launchQrScanner() },
+                onLongPress = { showHostPickerDialog() }
+            )
+        )
+    }
+
+    private fun maybeAutoCheckOlderHostUpdate() {
+        if (isHostUpdatePolling || hostUpdateStatus.updateAvailable) return
+        if (hostUpdateStatus.state == "checking" ||
+            hostUpdateStatus.state == "downloading" ||
+            hostUpdateStatus.state == "verifying" ||
+            hostUpdateStatus.state == "installing"
+        ) return
+        val h = currentHost ?: return
+        val tok = currentToken() ?: return
+        val hostVer = hostUpdateStatus.version.ifEmpty { h.version }
+        val appVer = installedAppVersionName()
+        if (hostVer.isEmpty() || appVer.isEmpty()) return
+        if (!Desk2XRProtocol.isNewerSemver(hostVer, appVer)) return
+
+        val key = h.hostId.ifEmpty { h.ip }
+        if (key.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val lastMs = autoHostUpdateCheckMs[key] ?: 0L
+        if (now - lastMs < 60_000L) return
+        autoHostUpdateCheckMs[key] = now
+
+        val snapIp = h.ip
+        val snapPort = h.port
+        scope.launch {
+            try {
+                val u = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.checkHostUpdate(snapIp, snapPort, tok)
+                }
+                val cur = currentHost
+                val curKey = cur?.hostId?.ifEmpty { cur.ip } ?: ""
+                if (!isHostUpdatePolling && curKey == key) {
+                    hostUpdateStatus = u
+                    updateHostUpdateBannerUi()
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 
     private fun updateHostUpdateBannerUi() {
         if (!::hostUpdateBanner.isInitialized) return
+        maybeAutoCheckOlderHostUpdate()
         val s = AppI18n.s(this)
         val u = hostUpdateStatus
         val inProg = isHostUpdatePolling ||
@@ -1406,6 +1846,61 @@ class LauncherActivity : AppCompatActivity() {
         hostUpdateActionBtn.text = s.hostUpdateNowBtn
         hostUpdateActionBtn.visibility = if (canClick) View.VISIBLE else View.GONE
         hostUpdateActionBtn.isEnabled = canClick
+        updateAppUpdateBannerUi()
+    }
+
+    private fun installedAppVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun resolveNewestKnownReleaseVer(): String {
+        val candidates = listOf(
+            hostUpdateStatus.latestVersion,
+            hostUpdateStatus.version,
+            currentHost?.version ?: ""
+        )
+        var best = ""
+        for (c in candidates) {
+            if (Desk2XRProtocol.parseSemverTriple(c) == null) continue
+            if (best.isEmpty() || Desk2XRProtocol.isNewerSemver(best, c)) {
+                best = c.trim().removePrefix("v").removePrefix("V")
+            }
+        }
+        return best
+    }
+
+    private fun openPlayStoreForAppUpdate() {
+        val pkg = packageName
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg")))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun updateAppUpdateBannerUi() {
+        if (!::appUpdateBanner.isInitialized) return
+        val s = AppI18n.s(this)
+        val myVer = installedAppVersionName()
+        val newest = resolveNewestKnownReleaseVer()
+        val show = myVer.isNotEmpty() &&
+            newest.isNotEmpty() &&
+            newest != dismissedAppUpdateVer &&
+            Desk2XRProtocol.isNewerSemver(myVer, newest)
+        if (!show) {
+            appUpdateBanner.visibility = View.GONE
+            return
+        }
+        appUpdateBanner.visibility = View.VISIBLE
+        appUpdateBannerText.text = AppI18n.fmt(s.appUpdateBannerFmt, newest, myVer)
+        appUpdateActionBtn.text = s.appUpdateOpenPlayBtn
     }
 
     private fun checkHostUpdateFromSettings() {
@@ -1536,6 +2031,7 @@ class LauncherActivity : AppCompatActivity() {
         val h = currentHost
         if (h != null) {
             connectToHost(h)
+            refreshOnlineHostsQuietly(includeSubnetSweep = true)
         } else {
             autoDiscoverAndLoad()
         }
@@ -1544,7 +2040,8 @@ class LauncherActivity : AppCompatActivity() {
     private fun autoDiscoverAndLoad() {
         val s = AppI18n.s(this)
         HostStore.migrateLegacyPrefs(prefs)
-        hostSelectorBtn.text = s.pcSearchingBtn
+        isInitialHostSearching = true
+        updateHostTabsUi()
         statusText.text = s.searchingHosts
         scope.launch {
             val lastSaved = HostStore.getLastHost(prefs)
@@ -1552,15 +2049,9 @@ class LauncherActivity : AppCompatActivity() {
                 val fastHost = HostDiscovery.probeSavedHostFast(lastSaved, 650)
                 if (fastHost != null) {
                     HostStore.upsertHost(prefs, fastHost, lastSaved.token, setAsLast = true)
+                    upsertOnlineHost(fastHost)
                     connectToHost(fastHost)
-                    // Quietly refresh nearby hosts cache for picker
-                    launch {
-                        val allSaved = HostStore.loadAll(prefs)
-                        val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = false)
-                        if (found.isNotEmpty()) {
-                            discoveredHosts = found
-                        }
-                    }
+                    refreshOnlineHostsQuietly(includeSubnetSweep = false)
                     return@launch
                 }
             }
@@ -1568,6 +2059,7 @@ class LauncherActivity : AppCompatActivity() {
             val allSaved = HostStore.loadAll(prefs)
             val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = true)
             discoveredHosts = found
+            isInitialHostSearching = false
 
             val st = AppI18n.s(this@LauncherActivity)
             if (found.isEmpty()) {
@@ -1596,6 +2088,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun connectToHost(host: DiscoveredHost) {
+        val prevHostKey = currentHostKey()
         currentHost = host
         val token = HostStore.findToken(prefs, host)
         if (token.isNullOrEmpty()) {
@@ -1685,6 +2178,7 @@ class LauncherActivity : AppCompatActivity() {
 
                 currentHost = activeHost
                 HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
+                upsertOnlineHost(activeHost)
                 lastMonitors = finalRes.monitors
                 lastSources = finalRes
                 lastConnectedIp = activeHost.ip
@@ -1724,12 +2218,16 @@ class LauncherActivity : AppCompatActivity() {
                     hostUpdateStatus = pingUpd
                     updateHostUpdateBannerUi()
                 }
+                if (activeHostKey != prevHostKey) {
+                    displayCanvas.clearThumbnails()
+                }
                 renderSources(activeHost.ip, finalRes)
                 updateBulkMonitorButton()
                 updateHostSelectorUi(connected = true)
                 updateAudioControlUi()
                 updatePcKbControlUi()
                 refreshToggleStates()
+                refreshThumbnailsNow()
                 val uiStr = AppI18n.s(this@LauncherActivity)
                 val modeStr = if (finalSt?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
                 statusText.text = AppI18n.fmt(
@@ -1745,7 +2243,9 @@ class LauncherActivity : AppCompatActivity() {
                 updateHostSelectorUi(connected = false)
                 promptForPin(host)
             } catch (e: Exception) {
+                discoveredHosts = discoveredHosts.filterNot { it.hostId == host.hostId }
                 updateHostSelectorUi(connected = false)
+                refreshOnlineHostsQuietly(includeSubnetSweep = false)
                 if (lastMonitors.isEmpty()) showOnboardingCard(true)
                 statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectErrorFmt, host.name, e.message ?: "")
             }
@@ -1798,7 +2298,7 @@ class LauncherActivity : AppCompatActivity() {
                         AppI18n.fmt(uiS.pcRemovedToastFmt, hostName),
                         Toast.LENGTH_SHORT
                     ).show()
-                    updateHostSwitcherChipsUi()
+                    updateHostTabsUi()
                     renderPickerLists()
                 }
                 .setNegativeButton(uiS.cancelBtn, null)
@@ -1909,20 +2409,11 @@ class LauncherActivity : AppCompatActivity() {
         renderPickerLists = {
             val uiS = AppI18n.s(this)
             listContainer.removeAllViews()
-            val saved = HostStore.loadAll(prefs)
-            val savedById = saved.associateBy { it.hostId }
-            val onlineIds = discoveredHosts.map { it.hostId }.toSet()
-            val curKey = currentHostKey()
-
-            val offlineSaved = saved.filter { sh ->
-                sh.hostId !in onlineIds && discoveredHosts.none { d -> sh.addresses.any { it in d.addresses } }
-            }
 
             data class PickerEntry(
                 val key: String,
                 val name: String,
-                val disc: DiscoveredHost?,
-                val sav: SavedHost?,
+                val disc: DiscoveredHost,
                 val paired: Boolean,
                 val isCur: Boolean,
                 val openCnt: Int,
@@ -1930,17 +2421,10 @@ class LauncherActivity : AppCompatActivity() {
 
             val merged = LinkedHashMap<String, PickerEntry>()
             for (d in discoveredHosts) {
-                val sav = savedById[d.hostId] ?: saved.firstOrNull { sh -> d.addresses.any { it in sh.addresses } }
                 val paired = !HostStore.findToken(prefs, d).isNullOrEmpty()
-                val isCur = currentHost?.hostId == d.hostId && (lastConnectedIp == d.ip || lastConnectedIp.isEmpty())
+                val isCur = currentHost?.hostId == d.hostId && (lastConnectedIp == d.ip || lastConnectedIp.isEmpty()) && isCurrentHostConnected
                 val openCnt = StreamWindowRegistry.openCountForHost(d.hostId)
-                merged[d.hostId] = PickerEntry(d.hostId, d.name, d, sav, paired, isCur, openCnt)
-            }
-            for (sh in offlineSaved) {
-                val paired = !sh.token.isNullOrEmpty()
-                val isCur = curKey == sh.hostId && currentHost != null
-                val openCnt = StreamWindowRegistry.openCountForHost(sh.hostId)
-                merged[sh.hostId] = PickerEntry(sh.hostId, sh.name, null, sh, paired, isCur, openCnt)
+                merged[d.hostId] = PickerEntry(d.hostId, d.name, d, paired, isCur, openCnt)
             }
 
             val activeEntries = merged.values.filter { it.isCur || it.openCnt > 0 }
@@ -1951,18 +2435,13 @@ class LauncherActivity : AppCompatActivity() {
                 addSectionHeader(uiS.pcSecActive)
                 for (e in activeEntries) {
                     val d = e.disc
-                    val ipPart = d?.ip ?: e.sav?.addresses?.firstOrNull() ?: ""
-                    val routeStr = if (d != null) {
-                        val v = AppI18n.localizeVia(uiS, d.via)
-                        if (ipPart.isNotEmpty()) "$v • $ipPart" else v
-                    } else ipPart
+                    val v = AppI18n.localizeVia(uiS, d.via)
+                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
                     val statusParts = ArrayList<String>()
                     if (e.isCur) {
                         statusParts.add(AppI18n.fmt(uiS.pcStatusCurrentTargetFmt, routeStr))
-                    } else if (d != null) {
-                        statusParts.add(AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr))
                     } else {
-                        statusParts.add(AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, ipPart))
+                        statusParts.add(AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr))
                     }
                     if (e.openCnt > 0) {
                         statusParts.add(AppI18n.fmt(uiS.pcStatusWindowsOpenFmt, e.openCnt))
@@ -1971,19 +2450,10 @@ class LauncherActivity : AppCompatActivity() {
                         title = e.name,
                         subtitle = statusParts.joinToString("  |  "),
                         isActiveHighlight = e.isCur,
-                        dotColorHex = if (d != null) "#34D399" else "#94A3B8",
+                        dotColorHex = "#34D399",
                         onForget = null
                     ) {
-                        if (d != null) {
-                            connectToHost(d)
-                        } else if (e.sav != null) {
-                            scope.launch {
-                                statusText.text = AppI18n.fmt(uiS.tryingConnectFmt, e.sav.name)
-                                val probed = HostDiscovery.probeSavedHostFast(e.sav, 1000)
-                                if (probed != null) connectToHost(probed)
-                                else statusText.text = AppI18n.fmt(uiS.connectFailedFmt, e.sav.name)
-                            }
-                        }
+                        connectToHost(d)
                     }
                 }
             }
@@ -1992,45 +2462,16 @@ class LauncherActivity : AppCompatActivity() {
                 addSectionHeader(uiS.pcSecPaired)
                 for (e in pairedEntries) {
                     val d = e.disc
-                    val sav = e.sav
-                    val ipPart = d?.ip ?: sav?.addresses?.firstOrNull() ?: ""
-                    val sub = if (d != null) {
-                        val v = AppI18n.localizeVia(uiS, d.via)
-                        val routeStr = if (ipPart.isNotEmpty()) "$v • $ipPart" else v
-                        AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr)
-                    } else {
-                        AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, ipPart.ifEmpty { e.key })
-                    }
-                    val forgetFn: (() -> Unit)? = if (sav != null || !e.key.isEmpty()) {
-                        {
-                            confirmForgetSavedHost(
-                                e.key,
-                                e.name,
-                                ((sav?.addresses ?: emptyList()) + listOfNotNull(d?.ip)).distinct()
-                            )
-                        }
-                    } else null
+                    val v = AppI18n.localizeVia(uiS, d.via)
+                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
                     addHostRow(
                         title = e.name,
-                        subtitle = sub,
+                        subtitle = AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr),
                         isActiveHighlight = false,
-                        dotColorHex = if (d != null) "#38BDF8" else "#64748B",
-                        onForget = forgetFn
+                        dotColorHex = "#38BDF8",
+                        onForget = null
                     ) {
-                        if (d != null) {
-                            connectToHost(d)
-                        } else if (sav != null) {
-                            scope.launch {
-                                val uS = AppI18n.s(this@LauncherActivity)
-                                statusText.text = AppI18n.fmt(uS.tryingConnectFmt, sav.name)
-                                val probed = HostDiscovery.probeSavedHostFast(sav, 1000)
-                                if (probed != null) {
-                                    connectToHost(probed)
-                                } else {
-                                    statusText.text = AppI18n.fmt(uS.connectFailedFmt, sav.name)
-                                }
-                            }
-                        }
+                        connectToHost(d)
                     }
                 }
             }
@@ -2038,7 +2479,7 @@ class LauncherActivity : AppCompatActivity() {
             if (unpairedEntries.isNotEmpty()) {
                 addSectionHeader(uiS.pcSecNearbyUnpaired)
                 for (e in unpairedEntries) {
-                    val d = e.disc ?: continue
+                    val d = e.disc
                     val v = AppI18n.localizeVia(uiS, d.via)
                     val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
                     addHostRow(
@@ -2074,11 +2515,11 @@ class LauncherActivity : AppCompatActivity() {
                     saved,
                     includeSubnetSweepFallback = true
                 )
-                val updatedSaved = HostStore.loadAll(prefs)
+                isInitialHostSearching = false
+                updateHostTabsUi()
                 scanStatusView.text = AppI18n.fmt(
-                    AppI18n.s(this@LauncherActivity).pcPickerScanDoneFmt,
-                    discoveredHosts.size,
-                    updatedSaved.size
+                    AppI18n.s(this@LauncherActivity).pcPickerOnlineOnlyFmt,
+                    discoveredHosts.size
                 )
                 renderPickerLists()
             }
@@ -2141,8 +2582,7 @@ class LauncherActivity : AppCompatActivity() {
         if (autoRescan || discoveredHosts.isEmpty()) {
             runLiveScan()
         } else {
-            val savedNow = HostStore.loadAll(prefs)
-            scanStatusView.text = AppI18n.fmt(s.pcPickerScanDoneFmt, discoveredHosts.size, savedNow.size)
+            scanStatusView.text = AppI18n.fmt(s.pcPickerOnlineOnlyFmt, discoveredHosts.size)
             runLiveScan()
         }
     }
@@ -2497,6 +2937,11 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
+        if (lastDisplayState?.vddAvailable == false) {
+            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+            statusText.text = s.vddRequiredForModeToast
+            return
+        }
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         PcKeyboardBridge.start(
             ip, port, token, this, currentHostKey(),
@@ -2541,6 +2986,11 @@ class LauncherActivity : AppCompatActivity() {
         val token = currentToken()
         if (ip.isEmpty() || token.isNullOrEmpty()) {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (lastDisplayState?.vddAvailable == false) {
+            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+            statusText.text = s.vddRequiredForModeToast
             return
         }
         PcKeyboardBridge.saveCurrentImeIfExternal(this)
@@ -2689,6 +3139,7 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 currentHost = activeHost
                 HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
+                upsertOnlineHost(activeHost)
                 lastMonitors = res.monitors
                 lastSources = res
                 lastConnectedIp = activeHost.ip
@@ -2729,6 +3180,9 @@ class LauncherActivity : AppCompatActivity() {
                 heartTick++
                 val curKey = currentHostKey()
                 if (heartTick % 3 == 0) {
+                    if (isActivityVisible) {
+                        refreshOnlineHostsQuietly(includeSubnetSweep = false)
+                    }
                     val bgKeys = StreamWindowRegistry.activeHostKeys().filter { it.isNotEmpty() && it != curKey }
                     if (bgKeys.isNotEmpty()) {
                         val allSaved = HostStore.loadAll(prefs)
@@ -2844,14 +3298,17 @@ class LauncherActivity : AppCompatActivity() {
         if (st.arOnlyMode) {
             modeBtn.text = s.modeQuickArOnlyBtn
             stylePillButton(modeBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-        } else {
+        } else if (st.vddAvailable) {
             modeBtn.text = s.modeQuickNormalBtn
             stylePillButton(modeBtn, MonochromeTokens.SURFACE_CARD_OPAQUE, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+        } else {
+            modeBtn.text = s.modeQuickNormalBtn
+            stylePillButton(modeBtn, "#16171A", Color.parseColor(MonochromeTokens.TEXT_DISABLED), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
-        modeBtn.isEnabled = st.vddAvailable
+        modeBtn.isEnabled = true
         val canAddVirt = st.vddAvailable && st.virtualCount < 4
         addVirtMonBtn.text = s.addVirtualMonitorBtn
-        addVirtMonBtn.isEnabled = st.vddAvailable
+        addVirtMonBtn.isEnabled = true
         if (canAddVirt) {
             stylePillButton(addVirtMonBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = "#3A3D45")
         } else {
@@ -2865,10 +3322,14 @@ class LauncherActivity : AppCompatActivity() {
         if (ip.isEmpty()) return
         val token = currentToken() ?: return
         val cur = lastDisplayState
+        val s = AppI18n.s(this)
+        if (cur?.vddAvailable == false && !cur.arOnlyMode) {
+            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+            statusText.text = s.vddRequiredForModeToast
+            return
+        }
         val targetArOnly = !(cur?.arOnlyMode ?: false)
         val targetVirtCount = maxOf(1, cur?.virtualCount ?: 1)
-
-        val s = AppI18n.s(this)
         isBusyTopology = true
         statusText.text = if (targetArOnly) s.switchingToArOnly else s.restoringNormalMode
         val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
@@ -2982,6 +3443,11 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         if (ip.isEmpty() || token.isNullOrEmpty()) {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (lastDisplayState?.vddAvailable == false) {
+            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+            statusText.text = s.vddRequiredForModeToast
             return
         }
         val curVirt = lastDisplayState?.virtualCount ?: lastMonitors.count { it.isVirtual }
