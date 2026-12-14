@@ -358,6 +358,12 @@ int run_self_test() {
     }
     std::printf("PASS [clipboard]: PNG <-> 32-bit DIB roundtrip & SHA-256 verified\n");
 
+    if (!desk2xr::test_touch_cursor_visibility()) {
+        std::fprintf(stderr, "FAIL [cursor_vis]: TouchCursorVisibility self-test failed\n");
+        return 18;
+    }
+    std::printf("PASS [TouchCursorVisibility]: touch cursor suppression verified\n");
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

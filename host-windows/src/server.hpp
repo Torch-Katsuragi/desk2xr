@@ -12,6 +12,7 @@
 #include "capture.hpp"
 #include "encoder_nvenc.hpp"
 #include "input.hpp"
+#include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
 #include "thumbnail.hpp"
@@ -515,6 +516,7 @@ private:
                                     ).count();
                                     target->lastInputMs.store(nowMs, std::memory_order_relaxed);
                                     bool allowOut = !target->isWindowStream.load(std::memory_order_relaxed);
+                                    TouchCursorVisibility::instance().on_explicit_mouse_input();
                                     inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, kui.kdi.norm_x, kui.kdi.norm_y, liveRect, allowOut);
                                 }
                             }
@@ -1381,6 +1383,7 @@ private:
                         }
                         bool allowOut = !isWindow && !streamShowingSecure.load(std::memory_order_relaxed) &&
                                         (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
+                        TouchCursorVisibility::instance().on_explicit_mouse_input();
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
                     } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
                         bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);

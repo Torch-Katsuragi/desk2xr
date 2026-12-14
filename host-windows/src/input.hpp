@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include "sys_bridge_win.hpp"
+#include "cursor_vis_win.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -306,12 +307,18 @@ public:
         if (cmd == KDI_CMD_TOUCH_CANCEL) {
             if (rawParam < 0) {
                 cancel_session_locked(sessionId);
+                if (total_active_slots_locked() == 0) {
+                    TouchCursorVisibility::instance().on_touch_cancel_all();
+                }
                 return;
             }
             int clientSlot = static_cast<uint16_t>(rawParam) & 0xFFu;
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx >= 0) {
                 release_slot_locked(idx, true);
+            }
+            if (total_active_slots_locked() == 0) {
+                TouchCursorVisibility::instance().on_touch_cancel_all();
             }
             return;
         }
@@ -344,6 +351,7 @@ public:
 
             if (forceMouse && count_active_touch_slots_locked() == 0 && count_active_mouse_fallback_slots_locked() == 0) {
                 init_mouse_fallback_slot_locked(idx, sessionId, clientSlot, px, py, normX, normY, targetRect);
+                TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
                 return;
             }
 
@@ -365,6 +373,7 @@ public:
                     init_mouse_fallback_slot_locked(idx, sessionId, clientSlot, px, py, normX, normY, targetRect);
                 }
             }
+            TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
         } else if (cmd == KDI_CMD_TOUCH_MOVE) {
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx < 0) return;
@@ -412,13 +421,13 @@ public:
                         inject_mouse_for_rect(KDI_CMD_MOUSE_HWHEEL, static_cast<int16_t>(wx), m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
                     }
                 }
-                return;
+            } else {
+                int actTouchCnt = count_active_touch_slots_locked();
+                if (flush || actTouchCnt <= 1) {
+                    inject_batch_locked(-1, 0);
+                }
             }
-
-            int actTouchCnt = count_active_touch_slots_locked();
-            if (flush || actTouchCnt <= 1) {
-                inject_batch_locked(-1, 0);
-            }
+            TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
         } else if (cmd == KDI_CMD_TOUCH_UP) {
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx < 0) return;
@@ -432,6 +441,7 @@ public:
                 inject_batch_locked(-1, 0);
             }
             release_slot_locked(idx, false);
+            TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
         }
     }
 
@@ -610,6 +620,10 @@ private:
             if (m_slots[i].active && m_slots[i].mouseFallback) cnt++;
         }
         return cnt;
+    }
+
+    int total_active_slots_locked() const {
+        return count_active_touch_slots_locked() + count_active_mouse_fallback_slots_locked();
     }
 
     int find_slot_locked(uint64_t sessionId, int clientSlot) const {

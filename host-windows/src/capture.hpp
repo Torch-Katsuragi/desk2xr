@@ -8,6 +8,7 @@
 #include <dxgi1_2.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
+#include "cursor_vis_win.hpp"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
@@ -275,6 +276,7 @@ private:
             );
             m_token = m_framePool.FrameArrived({ this, &WgcCapture::on_frame_arrived });
             m_session = m_framePool.CreateCaptureSession(m_item);
+            m_cursorCaptureEnabled = true;
             try { m_session.IsCursorCaptureEnabled(true); } catch (...) {}
             try { m_session.IsBorderRequired(false); } catch (...) {}
             m_session.StartCapture();
@@ -301,8 +303,18 @@ private:
             uint32_t cw = static_cast<uint32_t>(contentSize.Width);
             uint32_t ch = static_cast<uint32_t>(contentSize.Height);
 
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(CURSORINFO);
+            DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
+            bool wantCursor = TouchCursorVisibility::instance().should_capture_cursor(cFlags, ci.ptScreenPos);
+
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stopped) return;
+
+            if (m_session && wantCursor != m_cursorCaptureEnabled) {
+                m_cursorCaptureEnabled = wantCursor;
+                try { m_session.IsCursorCaptureEnabled(wantCursor); } catch (...) {}
+            }
 
             if (!m_latestTex || m_width != cw || m_height != ch) {
                 D3D11_TEXTURE2D_DESC desc{};
@@ -359,6 +371,7 @@ private:
     uint32_t m_dstW = 0;
     uint32_t m_dstH = 0;
     uint64_t m_seq = 0;
+    bool m_cursorCaptureEnabled = true;
     bool m_stopped = false;
     bool m_closed = false;
 };

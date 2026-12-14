@@ -2,7 +2,13 @@ package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -229,24 +235,86 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun updateMultiPcBorderUi() {
         if (!::rootFrame.isInitialized || isFinishing || isDestroyed) return
+        if (rootFrame.paddingLeft != 0 || rootFrame.paddingTop != 0 ||
+            rootFrame.paddingRight != 0 || rootFrame.paddingBottom != 0) {
+            rootFrame.setPadding(0, 0, 0, 0)
+        }
+        rootFrame.setBackgroundColor(Color.BLACK)
         val showBorder = HostColorStore.isMultiPcBorderEnabled(this) &&
             StreamWindowRegistry.activeHostKeys().size >= 2
         if (!showBorder) {
-            if (rootFrame.paddingLeft != 0 || rootFrame.paddingTop != 0) {
-                rootFrame.setPadding(0, 0, 0, 0)
+            if (rootFrame.foreground != null) {
+                rootFrame.foreground = null
             }
-            rootFrame.setBackgroundColor(Color.BLACK)
             return
         }
-        val pad = dp(3)
-        if (rootFrame.paddingLeft != pad || rootFrame.paddingTop != pad) {
-            rootFrame.setPadding(pad, pad, pad, pad)
-        }
         val accent = HostColorStore.colorIntForHost(this, hostKeyForRegistry())
-        rootFrame.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            setColor(accent)
+        val existing = rootFrame.foreground as? MultiPcBorderDrawable
+        if (existing != null && existing.accentColor == accent) {
+            existing.invalidateSelf()
+        } else {
+            rootFrame.foreground = MultiPcBorderDrawable(accent, resources.displayMetrics.density)
         }
+    }
+
+    private class MultiPcBorderDrawable(
+        val accentColor: Int,
+        private val density: Float,
+    ) : Drawable() {
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = accentColor
+        }
+        private val innerKeylinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(190, 0, 0, 0)
+        }
+        private val rect = RectF()
+
+        override fun draw(canvas: Canvas) {
+            val bw = bounds.width().toFloat()
+            val bh = bounds.height().toFloat()
+            if (bw <= 0f || bh <= 0f) return
+            val minEdge = minOf(bw, bh)
+            val strokeW = (minEdge * 0.016f).coerceIn(14f * density, 34f * density)
+            val cornerR = (minEdge * 0.026f).coerceIn(24f * density, 48f * density)
+            val half = strokeW * 0.5f
+            rect.set(
+                bounds.left + half,
+                bounds.top + half,
+                bounds.right - half,
+                bounds.bottom - half,
+            )
+            borderPaint.strokeWidth = strokeW
+            canvas.drawRoundRect(rect, cornerR, cornerR, borderPaint)
+
+            val keyW = (2f * density).coerceAtLeast(2f)
+            val keyInset = strokeW + keyW * 0.5f
+            if (bw > keyInset * 2f && bh > keyInset * 2f) {
+                rect.set(
+                    bounds.left + keyInset,
+                    bounds.top + keyInset,
+                    bounds.right - keyInset,
+                    bounds.bottom - keyInset,
+                )
+                innerKeylinePaint.strokeWidth = keyW
+                val innerR = (cornerR - strokeW * 0.65f).coerceAtLeast(6f * density)
+                canvas.drawRoundRect(rect, innerR, innerR, innerKeylinePaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            borderPaint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            borderPaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     override fun onResume() {
@@ -1075,10 +1143,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun isHardwareMouseEvent(ev: MotionEvent): Boolean {
+        if (ev.deviceId <= 0) return false
+        if ((ev.source and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
+            return false
+        }
+        val dev = InputDevice.getDevice(ev.deviceId) ?: return false
+        if (!dev.isExternal) return false
+        if ((dev.sources and (InputDevice.SOURCE_TOUCHSCREEN or InputDevice.SOURCE_TOUCHPAD)) != 0) {
+            return false
+        }
         if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return true
-        val isMouseSrc = (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE &&
-            (ev.source and InputDevice.SOURCE_TOUCHSCREEN) == 0
-        if (isMouseSrc) return true
+        if ((ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true
         return (ev.buttonState and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY)) != 0
     }
 
