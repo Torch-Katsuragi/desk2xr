@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
@@ -233,74 +234,104 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         runOnUiThread { updateMultiPcBorderUi() }
     }
 
+    private fun computeMultiPcBorderPx(): Int {
+        val density = resources.displayMetrics.density
+        val minPx = (5f * density).toInt().coerceAtLeast(5)
+        val maxPx = (11f * density).toInt().coerceAtLeast(minPx)
+        val w = if (::rootFrame.isInitialized && rootFrame.width > 0) rootFrame.width else initSrcW
+        val h = if (::rootFrame.isInitialized && rootFrame.height > 0) rootFrame.height else initSrcH
+        val minEdge = minOf(w, h).coerceAtLeast(1)
+        return (minEdge * 0.0055f).toInt().coerceIn(minPx, maxPx)
+    }
+
     private fun updateMultiPcBorderUi() {
         if (!::rootFrame.isInitialized || isFinishing || isDestroyed) return
-        if (rootFrame.paddingLeft != 0 || rootFrame.paddingTop != 0 ||
-            rootFrame.paddingRight != 0 || rootFrame.paddingBottom != 0) {
-            rootFrame.setPadding(0, 0, 0, 0)
-        }
         rootFrame.setBackgroundColor(Color.BLACK)
         val showBorder = HostColorStore.isMultiPcBorderEnabled(this) &&
             StreamWindowRegistry.activeHostKeys().size >= 2
         if (!showBorder) {
+            if (rootFrame.paddingLeft != 0 || rootFrame.paddingTop != 0 ||
+                rootFrame.paddingRight != 0 || rootFrame.paddingBottom != 0) {
+                rootFrame.setPadding(0, 0, 0, 0)
+                updateSurfaceAspectRatio()
+            }
             if (rootFrame.foreground != null) {
                 rootFrame.foreground = null
             }
             return
         }
+        val pad = computeMultiPcBorderPx()
+        if (rootFrame.paddingLeft != pad || rootFrame.paddingTop != pad ||
+            rootFrame.paddingRight != pad || rootFrame.paddingBottom != pad) {
+            rootFrame.setPadding(pad, pad, pad, pad)
+            updateSurfaceAspectRatio()
+        }
         val accent = HostColorStore.colorIntForHost(this, hostKeyForRegistry())
         val existing = rootFrame.foreground as? MultiPcBorderDrawable
         if (existing != null && existing.accentColor == accent) {
+            existing.padPx = pad
             existing.invalidateSelf()
         } else {
-            rootFrame.foreground = MultiPcBorderDrawable(accent, resources.displayMetrics.density)
+            rootFrame.foreground = MultiPcBorderDrawable(accent, pad) {
+                if (::surfaceView.isInitialized) surfaceView else null
+            }
         }
     }
 
     private class MultiPcBorderDrawable(
         val accentColor: Int,
-        private val density: Float,
+        var padPx: Int,
+        private val surfaceProvider: () -> View?,
     ) : Drawable() {
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
+            style = Paint.Style.FILL
             color = accentColor
         }
         private val innerKeylinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            color = Color.argb(190, 0, 0, 0)
+            strokeWidth = 1f
+            color = Color.argb(150, 0, 0, 0)
         }
-        private val rect = RectF()
+        private val ringPath = Path().apply {
+            fillType = Path.FillType.EVEN_ODD
+        }
+        private val keyRect = RectF()
 
         override fun draw(canvas: Canvas) {
             val bw = bounds.width().toFloat()
             val bh = bounds.height().toFloat()
             if (bw <= 0f || bh <= 0f) return
-            val minEdge = minOf(bw, bh)
-            val strokeW = (minEdge * 0.016f).coerceIn(14f * density, 34f * density)
-            val cornerR = (minEdge * 0.026f).coerceIn(24f * density, 48f * density)
-            val half = strokeW * 0.5f
-            rect.set(
-                bounds.left + half,
-                bounds.top + half,
-                bounds.right - half,
-                bounds.bottom - half,
-            )
-            borderPaint.strokeWidth = strokeW
-            canvas.drawRoundRect(rect, cornerR, cornerR, borderPaint)
-
-            val keyW = (2f * density).coerceAtLeast(2f)
-            val keyInset = strokeW + keyW * 0.5f
-            if (bw > keyInset * 2f && bh > keyInset * 2f) {
-                rect.set(
-                    bounds.left + keyInset,
-                    bounds.top + keyInset,
-                    bounds.right - keyInset,
-                    bounds.bottom - keyInset,
-                )
-                innerKeylinePaint.strokeWidth = keyW
-                val innerR = (cornerR - strokeW * 0.65f).coerceAtLeast(6f * density)
-                canvas.drawRoundRect(rect, innerR, innerR, innerKeylinePaint)
+            val pad = padPx.coerceAtLeast(1).toFloat()
+            val sv = surfaceProvider()
+            val inL: Float
+            val inT: Float
+            val inR: Float
+            val inB: Float
+            if (sv != null && sv.width > 0 && sv.height > 0) {
+                inL = sv.left.toFloat()
+                inT = sv.top.toFloat()
+                inR = sv.right.toFloat()
+                inB = sv.bottom.toFloat()
+            } else {
+                inL = bounds.left + pad
+                inT = bounds.top + pad
+                inR = bounds.right - pad
+                inB = bounds.bottom - pad
             }
+            if (inR <= inL || inB <= inT) return
+
+            val outL = (inL - pad).coerceAtLeast(bounds.left.toFloat())
+            val outT = (inT - pad).coerceAtLeast(bounds.top.toFloat())
+            val outR = (inR + pad).coerceAtMost(bounds.right.toFloat())
+            val outB = (inB + pad).coerceAtMost(bounds.bottom.toFloat())
+
+            ringPath.reset()
+            ringPath.addRect(outL, outT, outR, outB, Path.Direction.CW)
+            ringPath.addRect(inL, inT, inR, inB, Path.Direction.CW)
+            canvas.drawPath(ringPath, borderPaint)
+
+            keyRect.set(inL - 0.5f, inT - 0.5f, inR + 0.5f, inB + 0.5f)
+            canvas.drawRect(keyRect, innerKeylinePaint)
         }
 
         override fun setAlpha(alpha: Int) {
@@ -751,14 +782,18 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         rootFrame.addView(ctrl.rootView)
 
         rootFrame.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
-            updateSurfaceAspectRatio()
             val nw = r - l
             val nh = b - t
             val ow = or_ - ol
             val obh = ob - ot
             if (nw != ow || nh != obh) {
+                updateMultiPcBorderUi()
+                updateSurfaceAspectRatio()
                 scheduleAspectAdaptIfNeeded(nw, nh)
+            } else {
+                updateSurfaceAspectRatio()
             }
+            rootFrame.foreground?.invalidateSelf()
         }
 
         setContentView(rootFrame)
@@ -768,17 +803,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val pw = rootFrame.width
         val ph = rootFrame.height
         if (pw <= 0 || ph <= 0 || codecWidth <= 0 || codecHeight <= 0) return
+        val innerW = (pw - rootFrame.paddingLeft - rootFrame.paddingRight).coerceAtLeast(1)
+        val innerH = (ph - rootFrame.paddingTop - rootFrame.paddingBottom).coerceAtLeast(1)
 
         val videoRatio = codecWidth.toFloat() / codecHeight.toFloat()
-        val parentRatio = pw.toFloat() / ph.toFloat()
+        val innerRatio = innerW.toFloat() / innerH.toFloat()
         val targetW: Int
         val targetH: Int
-        if (videoRatio > parentRatio) {
-            targetW = pw
-            targetH = (pw / videoRatio).toInt().coerceAtLeast(1)
+        if (kotlin.math.abs(videoRatio - innerRatio) / videoRatio.coerceAtLeast(0.01f) <= 0.02f) {
+            targetW = innerW
+            targetH = innerH
+        } else if (videoRatio > innerRatio) {
+            targetW = innerW
+            targetH = (innerW / videoRatio).toInt().coerceAtLeast(1)
         } else {
-            targetH = ph
-            targetW = (ph * videoRatio).toInt().coerceAtLeast(1)
+            targetH = innerH
+            targetW = (innerH * videoRatio).toInt().coerceAtLeast(1)
         }
         val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
         if (lp.width != targetW || lp.height != targetH) {
@@ -787,6 +827,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             lp.gravity = Gravity.CENTER
             surfaceView.layoutParams = lp
         }
+        rootFrame.foreground?.invalidateSelf()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
