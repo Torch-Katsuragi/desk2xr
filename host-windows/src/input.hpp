@@ -143,6 +143,44 @@ inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeys
 
 inline void inject_unicode_unit(uint16_t utf16Unit) {
     if (utf16Unit == 0) return;
+    if (SysBridgeClient::instance().is_secure_desktop_active() &&
+        utf16Unit >= 0x20 && utf16Unit <= 0x7E) {
+        SHORT vks = VkKeyScanW(static_cast<WCHAR>(utf16Unit));
+        if (vks != -1 && ((vks >> 8) & 0x06) == 0) {
+            UINT vk = static_cast<UINT>(vks & 0xFF);
+            WORD scan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+            if (scan != 0) {
+                bool needShift = ((vks >> 8) & 0x01) != 0;
+                WORD shiftScan = needShift ? static_cast<WORD>(MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC)) : 0;
+                INPUT inps[4]{};
+                UINT n = 0;
+                if (needShift && shiftScan != 0) {
+                    inps[n].type = INPUT_KEYBOARD;
+                    inps[n].ki.wScan = shiftScan;
+                    inps[n].ki.dwFlags = KEYEVENTF_SCANCODE;
+                    ++n;
+                }
+                inps[n].type = INPUT_KEYBOARD;
+                inps[n].ki.wScan = scan;
+                inps[n].ki.dwFlags = KEYEVENTF_SCANCODE;
+                ++n;
+
+                inps[n].type = INPUT_KEYBOARD;
+                inps[n].ki.wScan = scan;
+                inps[n].ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                ++n;
+
+                if (needShift && shiftScan != 0) {
+                    inps[n].type = INPUT_KEYBOARD;
+                    inps[n].ki.wScan = shiftScan;
+                    inps[n].ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                    ++n;
+                }
+                send_inputs_smart(inps, n);
+                return;
+            }
+        }
+    }
     INPUT inps[2]{};
     inps[0].type = INPUT_KEYBOARD;
     inps[0].ki.wScan = utf16Unit;

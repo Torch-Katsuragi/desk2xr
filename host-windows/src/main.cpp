@@ -364,6 +364,83 @@ int run_self_test() {
     }
     std::printf("PASS [TouchCursorVisibility]: touch cursor suppression verified\n");
 
+    // AES-256-GCM input packet encryption + replay/tamper rejection + deterministic vector test
+    {
+        std::array<uint8_t, 32> key{};
+        if (!desk2xr::derive_input_aes256_key("test-token-123", "00112233445566778899aabbccddeeff", key)) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: derive_input_aes256_key failed\n");
+            return 19;
+        }
+        desk2xr::InputAesGcmCipher tcpEnc, tcpDec, udpEnc, udpDec;
+        if (!tcpEnc.init(key) || !tcpDec.init(key) || !udpEnc.init(key) || !udpDec.init(key)) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: cipher init failed\n");
+            return 19;
+        }
+        uint8_t plain[12]{};
+        uint16_t cmd = desk2xr::KDI_CMD_MOUSE_DOWN;
+        int16_t btn = 1;
+        float nx = 0.25f, ny = 0.75f;
+        std::memcpy(plain + 0, &cmd, 2);
+        std::memcpy(plain + 2, &btn, 2);
+        std::memcpy(plain + 4, &nx, 4);
+        std::memcpy(plain + 8, &ny, 4);
+
+        desk2xr::KdePacket kde{};
+        uint8_t decPlain[12]{};
+        if (!tcpEnc.encrypt_kde(1, plain, kde) || !tcpDec.decrypt_kde(kde, decPlain) ||
+            std::memcmp(plain, decPlain, 12) != 0) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: KDE1 round-trip failed\n");
+            return 19;
+        }
+        if (tcpDec.decrypt_kde(kde, decPlain)) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: KDE1 replay accepted\n");
+            return 19;
+        }
+        desk2xr::KdePacket tampered = kde;
+        tampered.seq = 2;
+        tampered.ciphertext[0] ^= 0x55;
+        if (tcpDec.decrypt_kde(tampered, decPlain)) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: KDE1 tamper accepted\n");
+            return 19;
+        }
+
+        desk2xr::KuePacket kue{};
+        if (!udpEnc.encrypt_kue(0x1122334455667788ULL, 1, plain, kue) ||
+            !udpDec.decrypt_kue(kue, decPlain) ||
+            std::memcmp(plain, decPlain, 12) != 0) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: KUE1 round-trip failed\n");
+            return 19;
+        }
+        if (udpDec.decrypt_kue(kue, decPlain)) {
+            std::fprintf(stderr, "FAIL [InputCrypto]: KUE1 replay accepted\n");
+            return 19;
+        }
+        if (!desk2xr::constant_time_equals("abcdef", "abcdef") ||
+            desk2xr::constant_time_equals("abcdef", "abcdeg") ||
+            desk2xr::constant_time_equals("abc", "abcd")) {
+            std::fprintf(stderr, "FAIL [PairGuard]: constant_time_equals failed\n");
+            return 19;
+        }
+        std::printf("PASS [InputCrypto]: KDE1 (%zuB) + KUE1 (%zuB) AES-256-GCM + replay/tamper/const-time verified | vec_kde_ct=%02x%02x%02x%02x\n",
+                    sizeof(desk2xr::KdePacket), sizeof(desk2xr::KuePacket),
+                    kde.ciphertext[0], kde.ciphertext[1], kde.tag[0], kde.tag[1]);
+    }
+
+    // WinlogonCapturer DXGI OutputDuplication + non-black WAIT_TIMEOUT cache verification
+    {
+        int w = 0, h = 0;
+        bool nonBlack = false;
+        bool timeoutCachedOk = false;
+        long hr = 0;
+        bool ok = desk2xr::test_winlogon_capturer_dxgi_once(w, h, nonBlack, timeoutCachedOk, hr);
+        if (!ok) {
+            std::fprintf(stderr, "FAIL [WinlogonDXGI]: w=%d h=%d nonBlack=%d timeoutCachedOk=%d hr=0x%08lX\n",
+                         w, h, nonBlack ? 1 : 0, timeoutCachedOk ? 1 : 0, hr);
+            return 20;
+        }
+        std::printf("PASS [WinlogonDXGI]: DXGI captured %dx%d nonBlack=true timeoutCached=true\n", w, h);
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }
@@ -394,6 +471,7 @@ std::string get_writable_data_dir(const std::string& exeDir) {
 } // namespace
 
 int main(int argc, char** argv) {
+    SetDllDirectoryW(L"");
     AttachConsole(ATTACH_PARENT_PROCESS);
     timeBeginPeriod(1);
     desk2xr::harden_realtime_process_qos();

@@ -12,6 +12,7 @@
 #include "capture.hpp"
 #include "encoder_nvenc.hpp"
 #include "input.hpp"
+#include "input_crypto_win.hpp"
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
@@ -78,6 +79,7 @@ struct HostConfig {
     std::string server_name;
     std::string pairing_pin;
     std::string ui_lang = "auto";
+    bool allow_lock_screen_input = true;
     std::vector<std::string> paired_tokens;
     std::string config_path;
 };
@@ -122,6 +124,76 @@ inline std::string extract_json_string(const std::string& json, const std::strin
     return json.substr(pos + 1, end - pos - 1);
 }
 
+inline bool constant_time_equals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+inline std::string extract_header_value(const std::string& headers, const std::string& headerNameLower) {
+    std::string lower = headers;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    std::string needle = "\n" + headerNameLower + ":";
+    size_t pos = lower.find(needle);
+    size_t valStart = 0;
+    if (pos != std::string::npos) {
+        valStart = pos + needle.size();
+    } else if (lower.rfind(headerNameLower + ":", 0) == 0) {
+        valStart = headerNameLower.size() + 1;
+    } else {
+        return {};
+    }
+    size_t eol = headers.find("\r\n", valStart);
+    if (eol == std::string::npos) eol = headers.size();
+    std::string val = headers.substr(valStart, eol - valStart);
+    size_t first = val.find_first_not_of(" \t");
+    if (first == std::string::npos) return {};
+    size_t last = val.find_last_not_of(" \t");
+    return val.substr(first, last - first + 1);
+}
+
+inline bool is_host_currently_locked() {
+    if (SysBridgeClient::instance().is_raw_secure_desktop_active()) return true;
+    HDESK hd = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (hd) {
+        wchar_t deskName[128]{};
+        DWORD needed = 0;
+        bool nonDefault = GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed) &&
+                          (_wcsicmp(deskName, L"Default") != 0);
+        CloseDesktop(hd);
+        if (nonDefault) return true;
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        return true;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                wchar_t exePath[MAX_PATH * 2]{};
+                DWORD cch = ARRAYSIZE(exePath);
+                bool lockProc = false;
+                if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
+                    const wchar_t* base = std::wcsrchr(exePath, L'\\');
+                    base = base ? (base + 1) : exePath;
+                    lockProc = (_wcsicmp(base, L"LockApp.exe") == 0 ||
+                                _wcsicmp(base, L"LogonUI.exe") == 0);
+                }
+                CloseHandle(hProc);
+                if (lockProc) return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline void save_host_config(const HostConfig& cfg) {
     std::ofstream ofs(cfg.config_path, std::ios::trunc | std::ios::binary);
     if (!ofs) return;
@@ -130,6 +202,7 @@ inline void save_host_config(const HostConfig& cfg) {
         << "  \"server_name\": \"" << json_escape(cfg.server_name) << "\",\n"
         << "  \"pairing_pin\": \"" << json_escape(cfg.pairing_pin) << "\",\n"
         << "  \"ui_lang\": \"" << json_escape(cfg.ui_lang.empty() ? "auto" : cfg.ui_lang) << "\",\n"
+        << "  \"allow_lock_screen_input\": " << (cfg.allow_lock_screen_input ? "true" : "false") << ",\n"
         << "  \"paired_tokens\": [";
     for (size_t i = 0; i < cfg.paired_tokens.size(); ++i) {
         if (i > 0) ofs << ", ";
@@ -156,6 +229,20 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
         if (!name.empty()) cfg.server_name = name;
         std::string lang = extract_json_string(content, "ui_lang");
         if (!lang.empty()) cfg.ui_lang = lang;
+        {
+            std::string pat = "\"allow_lock_screen_input\"";
+            size_t bPos = content.find(pat);
+            if (bPos != std::string::npos) {
+                size_t col = content.find(':', bPos + pat.size());
+                if (col != std::string::npos) {
+                    size_t valPos = content.find_first_not_of(" \t\r\n", col + 1);
+                    if (valPos != std::string::npos) {
+                        if (content.compare(valPos, 5, "false") == 0) cfg.allow_lock_screen_input = false;
+                        else if (content.compare(valPos, 4, "true") == 0) cfg.allow_lock_screen_input = true;
+                    }
+                }
+            }
+        }
         if (pinOverride.empty()) {
             std::string pin = extract_json_string(content, "pairing_pin");
             if (pin.size() == 6) cfg.pairing_pin = pin;
@@ -266,7 +353,9 @@ public:
           m_displayMgr(std::move(exeDir), [this]() -> size_t {
               std::lock_guard<std::mutex> l(m_sessionsMutex);
               return m_activeStreams.size();
-          }) {}
+          }) {
+        SysBridgeClient::instance().set_secure_desktop_control_allowed(m_cfg.allow_lock_screen_input);
+    }
 
     ~Desk2XRHostServer() { stop(); }
 
@@ -294,6 +383,20 @@ public:
         std::lock_guard<std::mutex> lock(m_cfgMutex);
         m_cfg.ui_lang = lang.empty() ? "auto" : lang;
         save_host_config(m_cfg);
+    }
+
+    bool allow_lock_screen_input() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_cfg.allow_lock_screen_input;
+    }
+
+    void set_allow_lock_screen_input(bool v) {
+        {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            m_cfg.allow_lock_screen_input = v;
+            save_host_config(m_cfg);
+        }
+        SysBridgeClient::instance().set_secure_desktop_control_allowed(v);
     }
 
     uint16_t tcp_port() const { return m_tcpPort; }
@@ -481,49 +584,103 @@ private:
                 }
                 continue;
             }
-            if (n == static_cast<int>(sizeof(KuiPacket))) {
-                KuiPacket kui{};
-                std::memcpy(&kui, buf, sizeof(kui));
-                if (kui.magic == KUI1_MAGIC && kui.session_key != 0 && kui.kdi.magic == KDI1_MAGIC &&
-                    (kui.kdi.cmd == 0 || kui.kdi.cmd == KDI_CMD_MOUSE_MOVE)) {
-                    std::shared_ptr<UdpStreamTarget> target;
-                    {
-                        std::lock_guard<std::mutex> lock(m_sessionsMutex);
-                        for (const auto& st : m_activeStreams) {
-                            if (st.isVideo && st.udpTarget && st.udpTarget->key == kui.session_key &&
-                                st.alive && st.alive->load(std::memory_order_relaxed)) {
-                                target = st.udpTarget;
-                                break;
-                            }
+            if (n == static_cast<int>(sizeof(KuePacket)) || n == static_cast<int>(sizeof(KuiPacket))) {
+                KdiPacket kdi{};
+                uint64_t sessKey = 0;
+                uint32_t pktSeq = 0;
+                bool isEncrypted = (n == static_cast<int>(sizeof(KuePacket)));
+                KuePacket kue{};
+                if (isEncrypted) {
+                    std::memcpy(&kue, buf, sizeof(kue));
+                    if (kue.magic != KUE1_MAGIC || kue.session_key == 0 || kue.seq == 0) {
+                        continue;
+                    }
+                    sessKey = kue.session_key;
+                    pktSeq = kue.seq;
+                } else {
+                    KuiPacket kui{};
+                    std::memcpy(&kui, buf, sizeof(kui));
+                    if (kui.magic != KUI1_MAGIC || kui.session_key == 0 || kui.kdi.magic != KDI1_MAGIC ||
+                        (kui.kdi.cmd != 0 && kui.kdi.cmd != KDI_CMD_MOUSE_MOVE)) {
+                        continue;
+                    }
+                    sessKey = kui.session_key;
+                    pktSeq = kui.seq;
+                    kdi = kui.kdi;
+                }
+
+                std::shared_ptr<UdpStreamTarget> target;
+                {
+                    std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                    for (const auto& st : m_activeStreams) {
+                        if (st.isVideo && st.udpTarget && st.udpTarget->key == sessKey &&
+                            st.alive && st.alive->load(std::memory_order_relaxed)) {
+                            target = st.udpTarget;
+                            break;
                         }
                     }
-                    if (target && target->alive.load(std::memory_order_relaxed)) {
-                        if (kui.kdi.cmd == 0) {
-                            static const char kAck[] = "KUI1OK";
-                            sendto(m_udpSock, kAck, 6, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
-                        } else {
-                            uint32_t prev = target->lastSeq.load(std::memory_order_relaxed);
-                            if (prev == 0 || static_cast<int32_t>(kui.seq - prev) > 0) {
-                                target->lastSeq.store(kui.seq, std::memory_order_relaxed);
-                                if (!target->showingSecure.load(std::memory_order_relaxed)) {
-                                    RECT liveRect{};
-                                    {
-                                        std::lock_guard<std::mutex> rlk(target->rectMtx);
-                                        liveRect = target->liveRect;
-                                    }
-                                    int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now().time_since_epoch()
-                                    ).count();
-                                    target->lastInputMs.store(nowMs, std::memory_order_relaxed);
-                                    bool allowOut = !target->isWindowStream.load(std::memory_order_relaxed);
-                                    TouchCursorVisibility::instance().on_explicit_mouse_input();
-                                    inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, kui.kdi.norm_x, kui.kdi.norm_y, liveRect, allowOut);
+                }
+                if (target && target->alive.load(std::memory_order_relaxed)) {
+                    if (target->encEnabled) {
+                        if (!isEncrypted) {
+                            // Anti-downgrade: drop plaintext KUI1 once AES-256-GCM was negotiated
+                            continue;
+                        }
+                        uint8_t plain12[12]{};
+                        {
+                            std::lock_guard<std::mutex> clk(target->udpCryptoMtx);
+                            if (!target->udpCipher.decrypt_kue(kue, plain12)) {
+                                continue;
+                            }
+                        }
+                        kdi.magic = KDI1_MAGIC;
+                        std::memcpy(&kdi.cmd, plain12, 12);
+                        if (kdi.cmd != 0 && kdi.cmd != KDI_CMD_MOUSE_MOVE) {
+                            continue;
+                        }
+                    } else if (isEncrypted) {
+                        continue;
+                    }
+
+                    if (kdi.cmd == 0) {
+                        static const char kAck[] = "KUI1OK";
+                        sendto(m_udpSock, kAck, 6, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+                    } else {
+                        uint32_t prev = target->lastSeq.load(std::memory_order_relaxed);
+                        if (isEncrypted || prev == 0 || static_cast<int32_t>(pktSeq - prev) > 0) {
+                            target->lastSeq.store(pktSeq, std::memory_order_relaxed);
+                            bool secNow = target->showingSecure.load(std::memory_order_relaxed);
+                            if (secNow && !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
+                                continue;
+                            }
+                            RECT liveRect{};
+                            float inNx = kdi.norm_x;
+                            float inNy = kdi.norm_y;
+                            {
+                                std::lock_guard<std::mutex> rlk(target->rectMtx);
+                                liveRect = target->liveRect;
+                                if (secNow && target->secureCapRect.right > target->secureCapRect.left &&
+                                    target->secureStreamW > 0 && target->secureStreamH > 0) {
+                                    map_norm_through_letterbox_to_rect(
+                                        kdi.norm_x, kdi.norm_y,
+                                        static_cast<int>(target->secureStreamW),
+                                        static_cast<int>(target->secureStreamH),
+                                        target->secureViewport, target->secureCapRect, inNx, inNy
+                                    );
+                                    liveRect = target->secureCapRect;
                                 }
                             }
+                            int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()
+                            ).count();
+                            target->lastInputMs.store(nowMs, std::memory_order_relaxed);
+                            bool allowOut = !secNow && !target->isWindowStream.load(std::memory_order_relaxed);
+                            TouchCursorVisibility::instance().on_explicit_mouse_input();
+                            inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, inNx, inNy, liveRect, allowOut);
                         }
                     }
-                    continue;
                 }
+                continue;
             }
             buf[n] = '\0';
             if (std::string(buf).find("DESK2XR_DISCOVER") != std::string::npos) {
@@ -545,7 +702,7 @@ private:
         }
     }
 
-    bool is_authorized(const std::string& headers, const std::string& target) {
+    bool is_authorized(const std::string& headers, const std::string& target, std::string* outMatchedToken = nullptr) {
         std::string tok = get_query_param(target, "token");
         if (tok.empty()) {
             size_t pos = headers.find("Authorization:");
@@ -560,7 +717,13 @@ private:
         }
         if (tok.empty()) return false;
         std::lock_guard<std::mutex> lock(m_cfgMutex);
-        return std::find(m_cfg.paired_tokens.begin(), m_cfg.paired_tokens.end(), tok) != m_cfg.paired_tokens.end();
+        for (const auto& t : m_cfg.paired_tokens) {
+            if (constant_time_equals(t, tok)) {
+                if (outMatchedToken) *outMatchedToken = tok;
+                return true;
+            }
+        }
+        return false;
     }
 
     void send_http_json(SOCKET s, int code, const std::string& status, const std::string& json) {
@@ -683,6 +846,11 @@ private:
         }
 
         if (method == "POST" && path == "/api/pair") {
+            if (is_host_currently_locked()) {
+                DESK2XR_LOG_WARN("[pair] from=%s -> REJECTED 403 host_locked", clientIp.c_str());
+                send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"host_locked\"}");
+                return;
+            }
             std::string pin = extract_json_string(body, "pin");
             std::string otk = extract_json_string(body, "otk");
             std::string devName = extract_json_string(body, "device_name");
@@ -694,15 +862,28 @@ private:
             std::string codecSnap;
             {
                 std::lock_guard<std::mutex> lock(m_cfgMutex);
-                bool otkValid = (!otk.empty() && otk == m_oneTimeKey);
-                bool pinValid = (!pin.empty() && pin == m_cfg.pairing_pin);
+                auto nowTP = std::chrono::steady_clock::now();
+                if (nowTP < m_pairLockoutUntil) {
+                    DESK2XR_LOG_WARN("[pair] from=%s -> REJECTED 429 too_many_attempts", clientIp.c_str());
+                    send_http_json(s, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"too_many_attempts\"}");
+                    return;
+                }
+                bool otkValid = (!otk.empty() && constant_time_equals(otk, m_oneTimeKey));
+                bool pinValid = (!pin.empty() && constant_time_equals(pin, m_cfg.pairing_pin));
                 if (!otkValid && !pinValid) {
+                    m_pairFailCount++;
+                    if (m_pairFailCount >= 5) {
+                        m_pairLockoutUntil = nowTP + std::chrono::seconds(60);
+                        m_pairFailCount = 0;
+                        m_oneTimeKey = random_hex(6);
+                    }
                     DESK2XR_LOG_WARN("[pair] from=%s device=\"%s\" -> REJECTED 403 invalid_pin (otk_provided=%d, pin_provided=%d)",
                                      clientIp.c_str(), devName.empty() ? "Android XR" : devName.c_str(),
                                      !otk.empty() ? 1 : 0, !pin.empty() ? 1 : 0);
                     send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
                     return;
                 }
+                m_pairFailCount = 0;
                 usedOtk = otkValid;
                 if (otkValid) {
                     m_oneTimeKey = random_hex(6);
@@ -746,7 +927,8 @@ private:
             return;
         }
 
-        if (!is_authorized(headerBlock, target)) {
+        std::string authToken;
+        if (!is_authorized(headerBlock, target, &authToken)) {
             DESK2XR_LOG_WARN("[http] 401 Unauthorized %s %s from=%s", method.c_str(), path.c_str(), clientIp.c_str());
             send_http_json(s, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
             return;
@@ -1064,7 +1246,12 @@ private:
         }
 
         if (method == "GET" && path == "/stream") {
-            handle_stream_session(s, target, clientIp);
+            std::string encHdr = extract_header_value(headerBlock, "x-desk2xr-input-enc");
+            std::transform(encHdr.begin(), encHdr.end(), encHdr.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            bool reqAesGcm = (encHdr.find("aes256gcm") != std::string::npos);
+            handle_stream_session(s, target, clientIp, authToken, reqAesGcm);
             return;
         }
 
@@ -1083,7 +1270,8 @@ private:
         }
     }
 
-    void handle_stream_session(SOCKET s, const std::string& target, const std::string& clientIp) {
+    void handle_stream_session(SOCKET s, const std::string& target, const std::string& clientIp,
+                               const std::string& authToken = "", bool reqAesGcm = false) {
         std::string type = get_query_param(target, "type");
         std::string id = get_query_param(target, "id");
         std::string codecReq = get_query_param(target, "codec");
@@ -1148,12 +1336,14 @@ private:
             return;
         }
 
+        bool secureCapReady = !isWindow &&
+            SysBridgeClient::instance().is_secure_desktop_control_allowed() &&
+            SysBridgeClient::instance().is_secure_desktop_active();
+
         WgcCapture cap;
         bool started = isWindow ? cap.start_window(d3d, targetHwnd) : cap.start_monitor(d3d, targetHmon);
-        if (!started || !cap.wait_first_frame(3000)) {
-            send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"capture_start_failed\"}");
-            return;
-        }
+        bool gotWgcFrame = started && cap.wait_first_frame(secureCapReady ? 700 : 3000);
+        bool wgcNeedsInitialBind = false;
 
         bool isWiredUsb = is_wired_usb_client_ip(clientIp);
         uint32_t effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
@@ -1161,8 +1351,30 @@ private:
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
         uint64_t initSeq = 0;
-        if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq) ||
-            !enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
+        if (gotWgcFrame && cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq)) {
+            // WGC frame ready
+        } else if (secureCapReady) {
+            curW = static_cast<uint32_t>(std::max<LONG>(64, targetRect.right - targetRect.left));
+            curH = static_cast<uint32_t>(std::max<LONG>(64, targetRect.bottom - targetRect.top));
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = curW;
+            td.Height = curH;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(d3d.device->CreateTexture2D(&td, nullptr, frameCopy.put()))) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"d3d_init_failed\"}");
+                return;
+            }
+            wgcNeedsInitialBind = true;
+        } else {
+            send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"capture_start_failed\"}");
+            return;
+        }
+        if (!enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
                       d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
@@ -1185,12 +1397,25 @@ private:
         } catch (...) {}
         if (udpKey == 0) udpKey = 1;
 
+        bool encEnabled = false;
+        std::string encNonceHex;
+        std::array<uint8_t, 32> aesKey{};
+        InputAesGcmCipher tcpCipher;
+        if (reqAesGcm && !authToken.empty() && generate_random_nonce_hex(encNonceHex) &&
+            derive_input_aes256_key(authToken, encNonceHex, aesKey) && tcpCipher.init(aesKey)) {
+            encEnabled = true;
+        }
+
         std::ostringstream okHdrOss;
         okHdrOss << "HTTP/1.1 200 OK\r\n"
                  << "Content-Type: application/x-desk2xr-h264\r\n"
                  << "Cache-Control: no-cache\r\n"
                  << "X-Desk2XR-Udp-Input: " << m_udpPort << ","
-                 << std::hex << std::setw(16) << std::setfill('0') << udpKey << std::dec << "\r\n\r\n";
+                 << std::hex << std::setw(16) << std::setfill('0') << udpKey << std::dec << "\r\n";
+        if (encEnabled) {
+            okHdrOss << "X-Desk2XR-Input-Nonce: " << encNonceHex << "\r\n";
+        }
+        okHdrOss << "\r\n";
         std::string okHdrStr = okHdrOss.str();
         if (!send_all(s, okHdrStr.data(), okHdrStr.size())) return;
 
@@ -1205,6 +1430,13 @@ private:
         udpTarget->key = udpKey;
         udpTarget->isWindowStream.store(isWindow, std::memory_order_relaxed);
         udpTarget->lastInputMs.store(now_steady_ms());
+        if (encEnabled) {
+            std::lock_guard<std::mutex> clk(udpTarget->udpCryptoMtx);
+            if (udpTarget->udpCipher.init(aesKey)) {
+                udpTarget->encEnabled = true;
+            }
+        }
+        std::fill(aesKey.begin(), aesKey.end(), 0);
         {
             std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
             udpTarget->liveRect = targetRect;
@@ -1330,11 +1562,29 @@ private:
             ScopedThreadQoS inputReaderQos(THREAD_PRIORITY_HIGHEST);
             KdiPacket pkt{};
             while (sessionAlive.load()) {
-                if (!recv_exact(s, &pkt, sizeof(pkt))) {
-                    sessionAlive.store(false);
-                    break;
+                if (encEnabled) {
+                    KdePacket encPkt{};
+                    if (!recv_exact(s, &encPkt, sizeof(encPkt))) {
+                        sessionAlive.store(false);
+                        break;
+                    }
+                    if (encPkt.magic != KDE1_MAGIC) {
+                        sessionAlive.store(false);
+                        break;
+                    }
+                    uint8_t plain12[12]{};
+                    if (!tcpCipher.decrypt_kde(encPkt, plain12)) {
+                        continue;
+                    }
+                    pkt.magic = KDI1_MAGIC;
+                    std::memcpy(&pkt.cmd, plain12, 12);
+                } else {
+                    if (!recv_exact(s, &pkt, sizeof(pkt))) {
+                        sessionAlive.store(false);
+                        break;
+                    }
+                    if (pkt.magic != KDI1_MAGIC) continue;
                 }
-                if (pkt.magic != KDI1_MAGIC) continue;
                 if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
                     forceIdrFlag.store(true);
                 } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
@@ -1386,6 +1636,30 @@ private:
                         TouchCursorVisibility::instance().on_explicit_mouse_input();
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
                     } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
+                        if (streamShowingSecure.load()) {
+                            int slotIdx = static_cast<int>(pkt.button_or_delta & 0xFF);
+                            if (slotIdx == 0 && SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
+                                float inNx = pkt.norm_x;
+                                float inNy = pkt.norm_y;
+                                RECT capRectCopy{};
+                                {
+                                    std::lock_guard<std::mutex> lk(secureGeomMtx);
+                                    map_norm_through_letterbox_to_rect(
+                                        pkt.norm_x, pkt.norm_y,
+                                        static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
+                                        secureViewport, secureCapRect, inNx, inNy
+                                    );
+                                    capRectCopy = secureCapRect;
+                                }
+                                uint16_t mouseCmd = KDI_CMD_MOUSE_MOVE;
+                                int16_t btn = 0;
+                                if (pkt.cmd == KDI_CMD_TOUCH_DOWN) { mouseCmd = KDI_CMD_MOUSE_DOWN; btn = 1; }
+                                else if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) { mouseCmd = KDI_CMD_MOUSE_UP; btn = 1; }
+                                TouchCursorVisibility::instance().on_explicit_mouse_input();
+                                inject_mouse_for_rect(mouseCmd, btn, inNx, inNy, capRectCopy, false);
+                            }
+                            continue;
+                        }
                         bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);
                         float inNx = pkt.norm_x;
                         float inNy = pkt.norm_y;
@@ -1454,6 +1728,7 @@ private:
         uint64_t lastSecureShmSeq = 0;
 
         while (sessionAlive.load() && !m_stop.load()) {
+            bool needRebind = false;
             if (!isWindow && SysBridgeClient::instance().is_secure_desktop_active()) {
                 auto secNow = std::chrono::steady_clock::now();
                 if (!wasSecure) {
@@ -1465,7 +1740,7 @@ private:
                     lastSecureShmSeq = 0;
                 }
                 if (encoderReady && curW > 0 && curH > 0 &&
-                    ((secNow - lastEncode) >= std::chrono::milliseconds(30))) {
+                    ((secNow - lastEncode) >= std::chrono::milliseconds(16))) {
                     uint64_t shmSeq = 0;
                     RECT vp{}, capRc{};
                     if (SysBridgeClient::instance().copy_secure_letterboxed(
@@ -1477,6 +1752,13 @@ private:
                             secureCapRect = capRc;
                             secureStreamW.store(curW);
                             secureStreamH.store(curH);
+                        }
+                        {
+                            std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
+                            udpTarget->secureViewport = vp;
+                            udpTarget->secureCapRect = capRc;
+                            udpTarget->secureStreamW = curW;
+                            udpTarget->secureStreamH = curH;
                         }
                         d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
                         if (forceIdrFlag.exchange(false)) {
@@ -1514,14 +1796,20 @@ private:
                 udpTarget->showingSecure.store(false);
                 lastSeq = 0;
                 forceIdrFlag.store(true);
-                checkSecureRebind = true;
+                checkSecureRebind = !wgcNeedsInitialBind;
+                if (wgcNeedsInitialBind) {
+                    needRebind = true;
+                    wgcNeedsInitialBind = false;
+                }
                 secureExitTime = std::chrono::steady_clock::now();
                 secureExitSeq = cap.latest_seq();
+            } else if (wgcNeedsInitialBind) {
+                needRebind = true;
+                wgcNeedsInitialBind = false;
             }
 
             uint64_t curEpoch = m_displayMgr.topology_epoch();
             bool epochChanged = (!isWindow && curEpoch != seenEpoch);
-            bool needRebind = false;
             if (checkSecureRebind) {
                 if (cap.latest_seq() != secureExitSeq) {
                     checkSecureRebind = false;
@@ -1889,13 +2177,22 @@ private:
         std::atomic<int64_t> lastInputMs{ 0 };
         std::atomic<bool> showingSecure{ false };
         std::atomic<bool> isWindowStream{ false };
+        bool encEnabled = false;
+        std::mutex udpCryptoMtx;
+        InputAesGcmCipher udpCipher;
         std::mutex rectMtx;
         RECT liveRect{};
+        RECT secureViewport{};
+        RECT secureCapRect{};
+        uint32_t secureStreamW = 0;
+        uint32_t secureStreamH = 0;
     };
 
     HostConfig m_cfg;
     std::string m_oneTimeKey;
     std::string m_lastPairedDevice;
+    int m_pairFailCount = 0;
+    std::chrono::steady_clock::time_point m_pairLockoutUntil{};
     std::function<void(const std::string&)> m_onPairedCallback;
     std::mutex m_cfgMutex;
     struct ActiveStream {

@@ -38,6 +38,7 @@ constexpr UINT ID_TRAY_STOP_KB      = 1006;
 constexpr UINT ID_TRAY_UPDATE_HOST  = 1007;
 constexpr UINT ID_TRAY_CHECK_UPDATE = 1008;
 constexpr UINT ID_TRAY_OPEN_LOG     = 1009;
+constexpr UINT ID_TRAY_ALLOW_LOCK   = 1010;
 
 constexpr UINT ID_BTN_REGEN_QR      = 2001;
 constexpr UINT ID_BTN_QR_BRIGHT     = 2006;
@@ -440,6 +441,11 @@ private:
         }
         std::wstring openLogLbl = isJa ? L"\u8A3A\u65AD\u30ED\u30B0\u3092\u958B\u304F" : L"Open Diagnostic Log";
         AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LOG, openLogLbl.c_str());
+        std::wstring allowLockLbl = isJa
+            ? L"XR\u304B\u3089\u306E\u30ED\u30C3\u30AF\u753B\u9762\u30FB" L"UAC\u64CD\u4F5C\u3092\u8A31\u53EF"
+            : L"Allow Lock Screen & UAC Control from XR";
+        AppendMenuW(menu, MF_STRING | (m_srv.allow_lock_screen_input() ? MF_CHECKED : 0),
+                    ID_TRAY_ALLOW_LOCK, allowLockLbl.c_str());
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
@@ -1035,6 +1041,10 @@ private:
                     std::wstring quoted = L"\"" + logPath + L"\"";
                     ShellExecuteW(m_hwnd, L"open", L"notepad.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
                 }
+                break;
+            }
+            case ID_TRAY_ALLOW_LOCK: {
+                m_srv.set_allow_lock_screen_input(!m_srv.allow_lock_screen_input());
                 break;
             }
             case ID_TRAY_EXIT:

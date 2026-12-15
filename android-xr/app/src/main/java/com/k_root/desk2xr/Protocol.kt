@@ -12,6 +12,10 @@ import java.net.InetAddress
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 data class HostUpdateStatus(
     val version: String = "",
@@ -124,6 +128,8 @@ object Desk2XRProtocol {
     const val KDV1_MAGIC = 0x4B445631
     const val KDI1_MAGIC = 0x4B444931
     const val KUI1_MAGIC = 0x4B554931
+    const val KDE1_MAGIC = 0x4B444531
+    const val KUE1_MAGIC = 0x4B554531
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2
@@ -844,6 +850,78 @@ object Desk2XRProtocol {
         bb.putLong(sessionKey)
         bb.putInt(seq)
         bb.put(kdi16, 0, 16)
+        return out
+    }
+
+    fun deriveInputAesKey(authToken: String, nonceHex: String): SecretKeySpec? {
+        if (authToken.isEmpty() || nonceHex.isEmpty()) return null
+        val material = "Desk2XR-Input-AES256GCM-v1|$authToken|$nonceHex".toByteArray(Charsets.UTF_8)
+        val keyBytes = MessageDigest.getInstance("SHA-256").digest(material)
+        return SecretKeySpec(keyBytes, "AES")
+    }
+
+    fun buildKdePacket(
+        key: SecretKeySpec,
+        seq: Long,
+        kdi16: ByteArray,
+        dst40: ByteArray? = null,
+    ): ByteArray {
+        val out = if (dst40 != null && dst40.size >= 40) dst40 else ByteArray(40)
+        val iv = ByteArray(12)
+        iv[0] = 'T'.code.toByte()
+        iv[1] = 'C'.code.toByte()
+        iv[2] = 'P'.code.toByte()
+        iv[3] = '1'.code.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+
+        val aad = ByteArray(12)
+        ByteBuffer.wrap(aad).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(KDE1_MAGIC)
+            putLong(seq)
+        }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        val encAndTag = cipher.doFinal(kdi16, 4, 12) // 12B ciphertext + 16B tag
+
+        System.arraycopy(aad, 0, out, 0, 12)
+        System.arraycopy(encAndTag, 0, out, 12, 28)
+        return out
+    }
+
+    fun buildKuePacket(
+        key: SecretKeySpec,
+        sessionKey: Long,
+        seq: Int,
+        kdi16: ByteArray,
+        dst44: ByteArray? = null,
+    ): ByteArray {
+        val out = if (dst44 != null && dst44.size >= 44) dst44 else ByteArray(44)
+        val iv = ByteArray(12)
+        iv[0] = 'U'.code.toByte()
+        iv[1] = 'D'.code.toByte()
+        iv[2] = 'P'.code.toByte()
+        iv[3] = '1'.code.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt((sessionKey and 0xFFFFFFFFL).toInt())
+            putInt(seq)
+        }
+
+        val aad = ByteArray(16)
+        ByteBuffer.wrap(aad).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(KUE1_MAGIC)
+            putLong(sessionKey)
+            putInt(seq)
+        }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        val encAndTag = cipher.doFinal(kdi16, 4, 12)
+
+        System.arraycopy(aad, 0, out, 0, 16)
+        System.arraycopy(encAndTag, 0, out, 16, 28)
         return out
     }
 

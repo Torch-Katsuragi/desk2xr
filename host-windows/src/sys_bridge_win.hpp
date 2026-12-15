@@ -14,15 +14,18 @@
 #include <sddl.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <winrt/base.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,22 +62,29 @@ struct SysDesktopShmHeader {
 
 struct SysInputMsg {
     uint32_t magic;
-    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow
+    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow, 3 = Duplicate SHM handle
     uint64_t hwndVal;
     uint32_t count;
     uint32_t reserved;
     INPUT inputs[8];
 };
+
+struct SysPipeReply {
+    uint8_t ack;
+    uint8_t reserved[7];
+    uint64_t handleVal;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(SysDesktopShmHeader) == 256, "SysDesktopShmHeader must be 256 bytes");
+static_assert(sizeof(SysPipeReply) == 16, "SysPipeReply must be 16 bytes");
 
 struct ScopedSddlSecurity {
     SECURITY_ATTRIBUTES sa{};
     PSECURITY_DESCRIPTOR sd = nullptr;
     bool valid = false;
 
-    explicit ScopedSddlSecurity(const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)") {
+    explicit ScopedSddlSecurity(const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)") {
         if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
             sa.nLength = sizeof(sa);
             sa.lpSecurityDescriptor = sd;
@@ -383,13 +393,26 @@ public:
         return m_shmHdr != nullptr && m_pipe != INVALID_HANDLE_VALUE;
     }
 
-    bool is_secure_desktop_active() {
+    void set_secure_desktop_control_allowed(bool allowed) {
+        m_allowSecureControl.store(allowed, std::memory_order_release);
+    }
+
+    bool is_secure_desktop_control_allowed() const {
+        return m_allowSecureControl.load(std::memory_order_acquire);
+    }
+
+    bool is_raw_secure_desktop_active() {
         std::lock_guard<std::mutex> lk(m_mtx);
         ensure_shm_locked();
         if (m_shmHdr && m_shmHdr->magic == SYS_SHM_MAGIC) {
             return m_shmHdr->secureDesktopActive.load(std::memory_order_acquire) != 0;
         }
         return false;
+    }
+
+    bool is_secure_desktop_active() {
+        if (!is_secure_desktop_control_allowed()) return false;
+        return is_raw_secure_desktop_active();
     }
 
     bool is_point_or_fg_elevated(int px, int py) {
@@ -492,28 +515,55 @@ private:
         ).count();
     }
 
-    void ensure_shm_locked() {
-        if (m_shmHdr) return;
+    bool ensure_shm_locked() {
+        if (m_shmHdr) return true;
         int64_t now = now_ms();
-        if (now - m_lastShmTryMs < 1500) return;
+        if (now - m_lastShmTryMs < 800) return false;
         m_lastShmTryMs = now;
 
-        HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, SYS_SHM_LOCAL_NAME);
-        if (!hMap) hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, SYS_SHM_GLOBAL_NAME);
-        if (!hMap) return;
+        ensure_pipe_locked();
+        if (m_pipe == INVALID_HANDLE_VALUE) return false;
+
+        SysInputMsg msg{};
+        msg.magic = SYS_INPUT_MAGIC;
+        msg.cmd = 3; // Request duplicated read-only handle to unnamed SHM
+        uint64_t hVal = 0;
+        if (!transact_msg_raw_locked(msg, &hVal) || hVal == 0) {
+            return false;
+        }
+        HANDLE hMap = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(hVal));
         void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SysDesktopShmHeader) + SYS_MAX_FRAME_BYTES);
         if (!view) {
             CloseHandle(hMap);
-            return;
+            return false;
+        }
+        auto* hdr = reinterpret_cast<const SysDesktopShmHeader*>(view);
+        if (hdr->magic != SYS_SHM_MAGIC) {
+            UnmapViewOfFile(view);
+            CloseHandle(hMap);
+            return false;
         }
         m_hMap = hMap;
-        m_shmHdr = reinterpret_cast<const SysDesktopShmHeader*>(view);
+        m_shmHdr = hdr;
+        return true;
+    }
+
+    void close_shm_locked() {
+        if (m_shmHdr) {
+            UnmapViewOfFile(m_shmHdr);
+            m_shmHdr = nullptr;
+        }
+        if (m_hMap) {
+            CloseHandle(m_hMap);
+            m_hMap = nullptr;
+        }
+        m_lastShmTryMs = -2000;
     }
 
     void ensure_pipe_locked() {
         if (m_pipe != INVALID_HANDLE_VALUE) return;
         int64_t now = now_ms();
-        if (now - m_lastPipeTryMs < 1500) return;
+        if (now - m_lastPipeTryMs < 800) return;
         m_lastPipeTryMs = now;
 
         HANDLE h = CreateFileW(SYS_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -524,31 +574,38 @@ private:
     }
 
     void ensure_connected_locked() {
-        ensure_shm_locked();
         ensure_pipe_locked();
+        ensure_shm_locked();
     }
 
-    bool transact_msg_locked(const SysInputMsg& msg) {
-        ensure_pipe_locked();
+    bool transact_msg_raw_locked(const SysInputMsg& msg, uint64_t* outHandleVal = nullptr) {
         if (m_pipe == INVALID_HANDLE_VALUE) return false;
         DWORD bw = 0;
         DWORD br = 0;
-        uint8_t ack = 0;
+        SysPipeReply rep{};
         if (!WriteFile(m_pipe, &msg, sizeof(msg), &bw, nullptr) || bw != sizeof(msg) ||
-            !ReadFile(m_pipe, &ack, 1, &br, nullptr) || br != 1) {
+            !ReadFile(m_pipe, &rep, sizeof(rep), &br, nullptr) || br != sizeof(rep)) {
             CloseHandle(m_pipe);
             m_pipe = INVALID_HANDLE_VALUE;
-            m_lastPipeTryMs = 0;
+            close_shm_locked();
+            m_lastPipeTryMs = -2000;
             ensure_pipe_locked();
             if (m_pipe == INVALID_HANDLE_VALUE) return false;
             if (!WriteFile(m_pipe, &msg, sizeof(msg), &bw, nullptr) || bw != sizeof(msg) ||
-                !ReadFile(m_pipe, &ack, 1, &br, nullptr) || br != 1) {
+                !ReadFile(m_pipe, &rep, sizeof(rep), &br, nullptr) || br != sizeof(rep)) {
                 CloseHandle(m_pipe);
                 m_pipe = INVALID_HANDLE_VALUE;
+                close_shm_locked();
                 return false;
             }
         }
-        return ack == 1;
+        if (outHandleVal) *outHandleVal = rep.handleVal;
+        return rep.ack == 1;
+    }
+
+    bool transact_msg_locked(const SysInputMsg& msg, uint64_t* outHandleVal = nullptr) {
+        ensure_pipe_locked();
+        return transact_msg_raw_locked(msg, outHandleVal);
     }
 
     void close_all() {
@@ -557,16 +614,10 @@ private:
             CloseHandle(m_pipe);
             m_pipe = INVALID_HANDLE_VALUE;
         }
-        if (m_shmHdr) {
-            UnmapViewOfFile(m_shmHdr);
-            m_shmHdr = nullptr;
-        }
-        if (m_hMap) {
-            CloseHandle(m_hMap);
-            m_hMap = nullptr;
-        }
+        close_shm_locked();
     }
 
+    std::atomic<bool> m_allowSecureControl{ true };
     std::mutex m_mtx;
     HANDLE m_hMap = nullptr;
     const SysDesktopShmHeader* m_shmHdr = nullptr;
@@ -578,13 +629,205 @@ private:
 
 namespace detail {
 
-inline bool attach_thread_to_input_desktop() {
+inline bool attach_thread_to_input_desktop(std::wstring* outDeskName = nullptr) {
     HDESK hd = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     if (!hd) return false;
+    if (outDeskName) {
+        wchar_t deskName[128]{};
+        DWORD needed = 0;
+        if (GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed)) {
+            *outDeskName = deskName;
+        }
+    }
     BOOL ok = SetThreadDesktop(hd);
     CloseDesktop(hd);
     return ok != FALSE;
 }
+
+inline bool query_current_input_desktop_name(std::wstring& outName, bool& outIsSecure) {
+    outName.clear();
+    outIsSecure = false;
+    HDESK hd = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
+    if (!hd) hd = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    if (!hd) return false;
+    wchar_t deskName[128]{};
+    DWORD needed = 0;
+    bool ok = GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed) != FALSE;
+    CloseDesktop(hd);
+    if (!ok) return false;
+    outName = deskName;
+    outIsSecure = (_wcsicmp(deskName, L"Default") != 0);
+    return true;
+}
+
+inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc) {
+    outClientProc = nullptr;
+    ULONG clientPid = 0;
+    if (!GetNamedPipeClientProcessId(hPipe, &clientPid) || clientPid == 0) {
+        return false;
+    }
+    DWORD clientSid = 0;
+    DWORD selfSid = 0;
+    if (!ProcessIdToSessionId(clientPid, &clientSid) ||
+        !ProcessIdToSessionId(GetCurrentProcessId(), &selfSid) ||
+        clientSid != selfSid) {
+        return false;
+    }
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE, FALSE, clientPid);
+    if (!hProc) {
+        return false;
+    }
+    wchar_t clientPath[MAX_PATH * 2]{};
+    DWORD clientCch = ARRAYSIZE(clientPath);
+    wchar_t selfPath[MAX_PATH * 2]{};
+    DWORD selfCch = ARRAYSIZE(selfPath);
+    bool match = QueryFullProcessImageNameW(hProc, 0, clientPath, &clientCch) &&
+                 QueryFullProcessImageNameW(GetCurrentProcess(), 0, selfPath, &selfCch) &&
+                 (_wcsicmp(clientPath, selfPath) == 0);
+    if (!match) {
+        CloseHandle(hProc);
+        return false;
+    }
+    outClientProc = hProc;
+    return true;
+}
+
+class DesktopInputDispatcher {
+public:
+    ~DesktopInputDispatcher() { stop(); }
+
+    void stop() {
+        std::thread toJoin;
+        {
+            std::lock_guard<std::mutex> lk(m_execMtx);
+            stop_worker_locked(toJoin);
+        }
+        if (toJoin.joinable()) toJoin.join();
+    }
+
+    bool dispatch(const SysInputMsg& msg) {
+        std::lock_guard<std::mutex> execLk(m_execMtx);
+        std::wstring curDesk;
+        bool isSec = false;
+        query_current_input_desktop_name(curDesk, isSec);
+
+        if (!m_workerThread.joinable() || (!curDesk.empty() && _wcsicmp(curDesk.c_str(), m_workerDesk.c_str()) != 0)) {
+            std::thread oldThread;
+            stop_worker_locked(oldThread);
+            if (oldThread.joinable()) oldThread.join();
+            start_worker_locked(curDesk);
+        }
+
+        auto runOnce = [&]() -> std::pair<bool, bool> {
+            std::unique_lock<std::mutex> lk(m_mtx);
+            m_req = msg;
+            m_hasReq = true;
+            m_done = false;
+            m_resultAck = false;
+            m_needReattach = false;
+            m_cvReq.notify_one();
+            m_cvDone.wait(lk, [&]() { return m_done || m_workerStop; });
+            return { m_resultAck, m_needReattach };
+        };
+
+        auto [ack, needReattach] = runOnce();
+        if (needReattach) {
+            std::thread oldThread;
+            stop_worker_locked(oldThread);
+            if (oldThread.joinable()) oldThread.join();
+            query_current_input_desktop_name(curDesk, isSec);
+            start_worker_locked(curDesk);
+            ack = runOnce().first;
+        }
+        return ack;
+    }
+
+private:
+    void stop_worker_locked(std::thread& outThread) {
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_workerStop = true;
+            m_hasReq = false;
+            m_cvReq.notify_all();
+        }
+        if (m_workerThread.joinable()) {
+            outThread = std::move(m_workerThread);
+        }
+    }
+
+    void start_worker_locked(const std::wstring& deskName) {
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_workerStop = false;
+            m_hasReq = false;
+            m_done = false;
+            m_workerDesk = deskName;
+        }
+        m_workerThread = std::thread([this]() { worker_loop(); });
+    }
+
+    void worker_loop() {
+        std::wstring attachedDesk;
+        attach_thread_to_input_desktop(&attachedDesk);
+
+        for (;;) {
+            SysInputMsg req{};
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cvReq.wait(lk, [&]() { return m_workerStop || m_hasReq; });
+                if (m_workerStop) {
+                    m_done = true;
+                    m_cvDone.notify_all();
+                    break;
+                }
+                req = m_req;
+                m_hasReq = false;
+            }
+
+            std::wstring curDesk;
+            bool okAck = false;
+            bool reattachNeeded = false;
+            if (!attach_thread_to_input_desktop(&curDesk)) {
+                reattachNeeded = true;
+            } else if (!attachedDesk.empty() && !curDesk.empty() &&
+                       _wcsicmp(attachedDesk.c_str(), curDesk.c_str()) != 0) {
+                reattachNeeded = true;
+            } else {
+                attachedDesk = curDesk;
+                if (req.cmd == 1 && req.count >= 1 && req.count <= 8) {
+                    UINT sent = SendInput(req.count, req.inputs, sizeof(INPUT));
+                    okAck = (sent > 0);
+                } else if (req.cmd == 2 && req.hwndVal != 0) {
+                    HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
+                    if (IsWindow(hw)) {
+                        okAck = (SetForegroundWindow(hw) != FALSE);
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_resultAck = okAck;
+                m_needReattach = reattachNeeded;
+                m_done = true;
+            }
+            m_cvDone.notify_all();
+        }
+    }
+
+    std::mutex m_execMtx;
+    std::mutex m_mtx;
+    std::condition_variable m_cvReq;
+    std::condition_variable m_cvDone;
+    std::thread m_workerThread;
+    std::wstring m_workerDesk;
+    SysInputMsg m_req{};
+    bool m_hasReq = false;
+    bool m_done = false;
+    bool m_resultAck = false;
+    bool m_needReattach = false;
+    bool m_workerStop = false;
+};
 
 class WinlogonCapturer {
 public:
@@ -597,6 +840,16 @@ public:
         m_device = nullptr;
         m_dupW = 0;
         m_dupH = 0;
+        m_dupLeft = 0;
+        m_dupTop = 0;
+        m_stagingFmt = DXGI_FORMAT_UNKNOWN;
+        m_lastBasePixels.clear();
+        m_lastW = 0;
+        m_lastH = 0;
+        m_lastLeft = 0;
+        m_lastTop = 0;
+        m_dxgiNoFrameTicks = 0;
+        m_sentInitialNudge = false;
         if (m_dibBmp) { DeleteObject(m_dibBmp); m_dibBmp = nullptr; }
         if (m_memDc) { DeleteDC(m_memDc); m_memDc = nullptr; }
         m_dibBits = nullptr;
@@ -604,18 +857,137 @@ public:
         m_dibH = 0;
     }
 
-    bool capture_primary_bgra(std::vector<uint8_t>& outPixels, int& outW, int& outH) {
-        if (capture_dxgi(outPixels, outW, outH)) {
-            return true;
+    static bool is_bgra_mostly_nonblack(const uint8_t* bgra, int w, int h, size_t strideBytes) {
+        if (!bgra || w <= 0 || h <= 0 || strideBytes < static_cast<size_t>(w) * 4u) return false;
+        int litCount = 0;
+        const int cols = 24;
+        const int rows = 16;
+        for (int ry = 0; ry < rows; ++ry) {
+            int y = (ry * h + h / 2) / rows;
+            y = std::clamp(y, 0, h - 1);
+            const uint8_t* row = bgra + static_cast<size_t>(y) * strideBytes;
+            for (int rx = 0; rx < cols; ++rx) {
+                int x = (rx * w + w / 2) / cols;
+                x = std::clamp(x, 0, w - 1);
+                const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+                if (px[0] > 4 || px[1] > 4 || px[2] > 4) {
+                    if (++litCount >= 3) return true;
+                }
+            }
         }
-        return capture_gdi(outPixels, outW, outH);
+        return false;
     }
 
+    bool capture_primary_bgra(
+        std::vector<uint8_t>& outPixels,
+        int& outW,
+        int& outH,
+        int& outLeft,
+        int& outTop,
+        bool* outWasTimeoutCached = nullptr
+    ) {
+        if (outWasTimeoutCached) *outWasTimeoutCached = false;
+        if (capture_dxgi(outPixels, outW, outH, outLeft, outTop, outWasTimeoutCached)) {
+            m_dxgiNoFrameTicks = 0;
+            return true;
+        }
+        if (m_dup && m_dxgiNoFrameTicks < 16) {
+            // Wait for DXGI initial frame instead of falling back to blank GDI BitBlt on Lock/LogonUI
+            ++m_dxgiNoFrameTicks;
+            return false;
+        }
+        return capture_gdi(outPixels, outW, outH, outLeft, outTop);
+    }
+
+    HRESULT last_dxgi_hr() const { return m_lastHr; }
+    bool has_dxgi() const { return m_dup != nullptr; }
+
 private:
+    bool create_staging_for_format(DXGI_FORMAT fmt, int w, int h) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(w);
+        td.Height = static_cast<UINT>(h);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        m_staging = nullptr;
+        if (FAILED(m_device->CreateTexture2D(&td, nullptr, m_staging.put()))) {
+            m_stagingFmt = DXGI_FORMAT_UNKNOWN;
+            return false;
+        }
+        m_stagingFmt = fmt;
+        return true;
+    }
+
+    bool try_duplicate_with_adapter(IDXGIAdapter1* devAdapter, IDXGIOutput* targetOut, HRESULT& outHr) {
+        outHr = E_FAIL;
+        if (!devAdapter || !targetOut) return false;
+
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL fl{};
+        winrt::com_ptr<ID3D11Device> dev;
+        winrt::com_ptr<ID3D11DeviceContext> ctx;
+        HRESULT hr = D3D11CreateDevice(
+            devAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
+            D3D11_SDK_VERSION, dev.put(), &fl, ctx.put()
+        );
+        if (FAILED(hr) || !dev) {
+            outHr = hr;
+            return false;
+        }
+
+        winrt::com_ptr<IDXGIOutputDuplication> dup;
+        winrt::com_ptr<IDXGIOutput5> out5;
+        if (SUCCEEDED(targetOut->QueryInterface(IID_PPV_ARGS(out5.put())))) {
+            const DXGI_FORMAT fmts[] = { DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM };
+            hr = out5->DuplicateOutput1(dev.get(), 0, ARRAYSIZE(fmts), fmts, dup.put());
+        } else {
+            hr = E_NOINTERFACE;
+        }
+        if (FAILED(hr) || !dup) {
+            winrt::com_ptr<IDXGIOutput1> out1;
+            HRESULT hr1 = targetOut->QueryInterface(IID_PPV_ARGS(out1.put()));
+            if (SUCCEEDED(hr1) && out1) {
+                hr = out1->DuplicateOutput(dev.get(), dup.put());
+            } else if (SUCCEEDED(hr)) {
+                hr = hr1;
+            }
+        }
+        if (FAILED(hr) || !dup) {
+            outHr = hr;
+            return false;
+        }
+
+        m_device = dev;
+        m_context = ctx;
+        m_dup = dup;
+        outHr = S_OK;
+        return true;
+    }
+
     bool ensure_dxgi() {
         if (m_dup) return true;
         winrt::com_ptr<IDXGIFactory1> factory;
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put())))) return false;
+        HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory.put()));
+        if (FAILED(hr)) {
+            m_lastHr = hr;
+            return false;
+        }
+
+        winrt::com_ptr<IDXGIAdapter1> originAdapter;
+        winrt::com_ptr<IDXGIOutput> originOut;
+        DXGI_OUTPUT_DESC originDesc{};
+
+        winrt::com_ptr<IDXGIAdapter1> fallbackAdapter;
+        winrt::com_ptr<IDXGIOutput> fallbackOut;
+        DXGI_OUTPUT_DESC fallbackDesc{};
+
+        winrt::com_ptr<IDXGIAdapter1> bestRenderAdapter;
+        SIZE_T bestScore = 0;
 
         for (UINT ai = 0; ; ++ai) {
             winrt::com_ptr<IDXGIAdapter1> adapter;
@@ -623,69 +995,112 @@ private:
             DXGI_ADAPTER_DESC1 ad{};
             if (FAILED(adapter->GetDesc1(&ad)) || (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
 
+            bool knownGpuVendor = (ad.VendorId == 0x10DE || ad.VendorId == 0x1002 || ad.VendorId == 0x8086);
+            SIZE_T score = (ad.DedicatedVideoMemory > 0)
+                ? ad.DedicatedVideoMemory
+                : (knownGpuVendor ? (ad.SharedSystemMemory / 4 + 1) : 0);
+            if (knownGpuVendor && score >= bestScore) {
+                bestScore = score;
+                bestRenderAdapter = adapter;
+            }
+
             for (UINT oi = 0; ; ++oi) {
                 winrt::com_ptr<IDXGIOutput> output;
                 if (adapter->EnumOutputs(oi, output.put()) == DXGI_ERROR_NOT_FOUND) break;
                 DXGI_OUTPUT_DESC od{};
                 if (FAILED(output->GetDesc(&od)) || !od.AttachedToDesktop) continue;
-                if (od.DesktopCoordinates.left != 0 || od.DesktopCoordinates.top != 0) continue;
-
-                D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-                D3D_FEATURE_LEVEL fl{};
-                winrt::com_ptr<ID3D11Device> dev;
-                winrt::com_ptr<ID3D11DeviceContext> ctx;
-                if (FAILED(D3D11CreateDevice(adapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
-                                             D3D11_SDK_VERSION, dev.put(), &fl, ctx.put()))) {
-                    continue;
+                if (!fallbackOut) {
+                    fallbackAdapter = adapter;
+                    fallbackOut = output;
+                    fallbackDesc = od;
                 }
-                winrt::com_ptr<IDXGIOutput1> out1;
-                if (FAILED(output->QueryInterface(IID_PPV_ARGS(out1.put())))) continue;
-                winrt::com_ptr<IDXGIOutputDuplication> dup;
-                if (FAILED(out1->DuplicateOutput(dev.get(), dup.put()))) continue;
-
-                m_device = dev;
-                m_context = ctx;
-                m_dup = dup;
-                m_dupW = std::clamp<int>(od.DesktopCoordinates.right - od.DesktopCoordinates.left, 1, static_cast<int>(SYS_MAX_FRAME_W));
-                m_dupH = std::clamp<int>(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top, 1, static_cast<int>(SYS_MAX_FRAME_H));
-
-                D3D11_TEXTURE2D_DESC td{};
-                td.Width = static_cast<UINT>(m_dupW);
-                td.Height = static_cast<UINT>(m_dupH);
-                td.MipLevels = 1;
-                td.ArraySize = 1;
-                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                td.SampleDesc.Count = 1;
-                td.Usage = D3D11_USAGE_STAGING;
-                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                if (FAILED(m_device->CreateTexture2D(&td, nullptr, m_staging.put()))) {
-                    reset();
-                    return false;
+                if (od.DesktopCoordinates.left <= 0 && od.DesktopCoordinates.right > 0 &&
+                    od.DesktopCoordinates.top <= 0 && od.DesktopCoordinates.bottom > 0 && !originOut) {
+                    originAdapter = adapter;
+                    originOut = output;
+                    originDesc = od;
                 }
-                return true;
             }
         }
-        return false;
+
+        winrt::com_ptr<IDXGIAdapter1> targetOwner = originOut ? originAdapter : fallbackAdapter;
+        winrt::com_ptr<IDXGIOutput> targetOut = originOut ? originOut : fallbackOut;
+        const DXGI_OUTPUT_DESC& targetDesc = originOut ? originDesc : fallbackDesc;
+        if (!targetOut || !targetOwner) {
+            m_lastHr = DXGI_ERROR_NOT_FOUND;
+            return false;
+        }
+
+        HRESULT tryHr = E_FAIL;
+        bool ok = try_duplicate_with_adapter(targetOwner.get(), targetOut.get(), tryHr);
+        if (!ok && bestRenderAdapter && bestRenderAdapter.get() != targetOwner.get()) {
+            HRESULT fallbackHr = E_FAIL;
+            ok = try_duplicate_with_adapter(bestRenderAdapter.get(), targetOut.get(), fallbackHr);
+            if (!ok) tryHr = fallbackHr;
+        }
+        if (!ok) {
+            m_lastHr = tryHr;
+            return false;
+        }
+
+        m_dupLeft = targetDesc.DesktopCoordinates.left;
+        m_dupTop = targetDesc.DesktopCoordinates.top;
+        m_dupW = std::clamp<int>(targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left, 1, static_cast<int>(SYS_MAX_FRAME_W));
+        m_dupH = std::clamp<int>(targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top, 1, static_cast<int>(SYS_MAX_FRAME_H));
+
+        if (!create_staging_for_format(DXGI_FORMAT_B8G8R8A8_UNORM, m_dupW, m_dupH)) {
+            reset();
+            return false;
+        }
+        m_sentInitialNudge = false;
+        m_lastHr = S_OK;
+        return true;
     }
 
-    bool capture_dxgi(std::vector<uint8_t>& outPixels, int& outW, int& outH) {
+    bool capture_dxgi(
+        std::vector<uint8_t>& outPixels,
+        int& outW,
+        int& outH,
+        int& outLeft,
+        int& outTop,
+        bool* outWasTimeoutCached = nullptr
+    ) {
         if (!ensure_dxgi()) return false;
+        if (!m_sentInitialNudge) {
+            m_sentInitialNudge = true;
+            INPUT nudge{};
+            nudge.type = INPUT_MOUSE;
+            nudge.mi.dwFlags = MOUSEEVENTF_MOVE;
+            SendInput(1, &nudge, sizeof(nudge));
+        }
         DXGI_OUTDUPL_FRAME_INFO fi{};
         winrt::com_ptr<IDXGIResource> res;
-        HRESULT hr = m_dup->AcquireNextFrame(16, &fi, res.put());
+        HRESULT hr = m_dup->AcquireNextFrame(25, &fi, res.put());
+        m_lastHr = hr;
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
             m_dup = nullptr;
             m_staging = nullptr;
+            m_stagingFmt = DXGI_FORMAT_UNKNOWN;
             return false;
         }
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (!m_lastBasePixels.empty() && m_lastW > 0 && m_lastH > 0) {
+                outW = m_lastW;
+                outH = m_lastH;
+                outLeft = m_lastLeft;
+                outTop = m_lastTop;
+                outPixels = m_lastBasePixels;
+                overlay_software_cursor(outPixels.data(), outW, outH, outLeft, outTop);
+                if (outWasTimeoutCached) *outWasTimeoutCached = true;
+                return true;
+            }
             return false;
         }
         if (FAILED(hr) || !res) return false;
 
         winrt::com_ptr<ID3D11Texture2D> frameTex;
         bool ok = SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(frameTex.put())));
+        DXGI_FORMAT srcFmt = m_stagingFmt;
         if (ok) {
             D3D11_TEXTURE2D_DESC fdesc{};
             frameTex->GetDesc(&fdesc);
@@ -693,6 +1108,12 @@ private:
                 m_dup->ReleaseFrame();
                 m_dup = nullptr;
                 m_staging = nullptr;
+                m_stagingFmt = DXGI_FORMAT_UNKNOWN;
+                return false;
+            }
+            srcFmt = fdesc.Format;
+            if (srcFmt != m_stagingFmt && !create_staging_for_format(srcFmt, m_dupW, m_dupH)) {
+                m_dup->ReleaseFrame();
                 return false;
             }
             m_context->CopyResource(m_staging.get(), frameTex.get());
@@ -704,23 +1125,41 @@ private:
         if (FAILED(m_context->Map(m_staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
         outW = m_dupW;
         outH = m_dupH;
-        outPixels.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4ull);
+        outLeft = m_dupLeft;
+        outTop = m_dupTop;
+        const size_t totalBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4ull;
+        m_lastBasePixels.resize(totalBytes);
+        bool isRgba = (srcFmt == DXGI_FORMAT_R8G8B8A8_UNORM || srcFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
         for (int y = 0; y < outH; ++y) {
-            std::memcpy(outPixels.data() + static_cast<size_t>(y) * outW * 4,
-                        static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
-                        static_cast<size_t>(outW) * 4);
+            const uint8_t* srcRow = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
+            uint8_t* dstRow = m_lastBasePixels.data() + static_cast<size_t>(y) * outW * 4;
+            if (!isRgba) {
+                std::memcpy(dstRow, srcRow, static_cast<size_t>(outW) * 4);
+            } else {
+                for (int x = 0; x < outW; ++x) {
+                    dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
+                    dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+                    dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
+                    dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+                }
+            }
         }
         m_context->Unmap(m_staging.get(), 0);
-        overlay_software_cursor(outPixels.data(), outW, outH);
+        m_lastW = outW;
+        m_lastH = outH;
+        m_lastLeft = outLeft;
+        m_lastTop = outTop;
+        outPixels = m_lastBasePixels;
+        overlay_software_cursor(outPixels.data(), outW, outH, outLeft, outTop);
         return true;
     }
 
-    static void overlay_software_cursor(uint8_t* bgra, int w, int h) {
+    static void overlay_software_cursor(uint8_t* bgra, int w, int h, int capLeft, int capTop) {
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0) return;
-        int cx = ci.ptScreenPos.x;
-        int cy = ci.ptScreenPos.y;
+        int cx = ci.ptScreenPos.x - capLeft;
+        int cy = ci.ptScreenPos.y - capTop;
         for (int dy = 0; dy < 16; ++dy) {
             int py = cy + dy;
             if (py < 0 || py >= h) continue;
@@ -735,7 +1174,7 @@ private:
         }
     }
 
-    bool capture_gdi(std::vector<uint8_t>& outPixels, int& outW, int& outH) {
+    bool capture_gdi(std::vector<uint8_t>& outPixels, int& outW, int& outH, int& outLeft, int& outTop) {
         int pw = std::clamp(GetSystemMetrics(SM_CXSCREEN), 1, static_cast<int>(SYS_MAX_FRAME_W));
         int ph = std::clamp(GetSystemMetrics(SM_CYSCREEN), 1, static_cast<int>(SYS_MAX_FRAME_H));
         HDC scrDc = GetDC(nullptr);
@@ -764,6 +1203,9 @@ private:
         BOOL ok = BitBlt(m_memDc, 0, 0, pw, ph, scrDc, 0, 0, SRCCOPY | CAPTUREBLT);
         ReleaseDC(nullptr, scrDc);
         if (!ok) return false;
+        if (!is_bgra_mostly_nonblack(static_cast<const uint8_t*>(m_dibBits), pw, ph, static_cast<size_t>(pw) * 4u)) {
+            return false;
+        }
 
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
@@ -779,6 +1221,8 @@ private:
         }
         outW = pw;
         outH = ph;
+        outLeft = 0;
+        outTop = 0;
         outPixels.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4ull);
         std::memcpy(outPixels.data(), m_dibBits, outPixels.size());
         return true;
@@ -788,8 +1232,19 @@ private:
     winrt::com_ptr<ID3D11DeviceContext> m_context;
     winrt::com_ptr<IDXGIOutputDuplication> m_dup;
     winrt::com_ptr<ID3D11Texture2D> m_staging;
+    DXGI_FORMAT m_stagingFmt = DXGI_FORMAT_UNKNOWN;
     int m_dupW = 0;
     int m_dupH = 0;
+    int m_dupLeft = 0;
+    int m_dupTop = 0;
+    std::vector<uint8_t> m_lastBasePixels;
+    int m_lastW = 0;
+    int m_lastH = 0;
+    int m_lastLeft = 0;
+    int m_lastTop = 0;
+    int m_dxgiNoFrameTicks = 0;
+    bool m_sentInitialNudge = false;
+    HRESULT m_lastHr = S_OK;
     HDC m_memDc = nullptr;
     HBITMAP m_dibBmp = nullptr;
     void* m_dibBits = nullptr;
@@ -797,32 +1252,77 @@ private:
     int m_dibH = 0;
 };
 
-inline void handle_sys_pipe_client(HANDLE hPipe) {
+inline void handle_sys_pipe_client(HANDLE hPipe, HANDLE hShmMap, DesktopInputDispatcher* dispatcher) {
+    HANDLE hClientProc = nullptr;
+    if (!verify_and_open_pipe_client(hPipe, hClientProc)) {
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+        return;
+    }
+
     SysInputMsg msg{};
     DWORD br = 0;
     while (ReadFile(hPipe, &msg, sizeof(msg), &br, nullptr)) {
         if (br != sizeof(msg) || msg.magic != SYS_INPUT_MAGIC) break;
-        uint8_t ack = 0;
-        attach_thread_to_input_desktop();
-        if (msg.cmd == 1 && msg.count >= 1 && msg.count <= 8) {
-            SendInput(msg.count, msg.inputs, sizeof(INPUT));
-            ack = 1;
-        } else if (msg.cmd == 2 && msg.hwndVal != 0) {
-            HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(msg.hwndVal));
-            if (IsWindow(hw)) {
-                SetForegroundWindow(hw);
-                ack = 1;
+        SysPipeReply rep{};
+        if (msg.cmd == 3 && hShmMap) {
+            HANDLE dupMap = nullptr;
+            if (DuplicateHandle(GetCurrentProcess(), hShmMap, hClientProc, &dupMap, FILE_MAP_READ, FALSE, 0) && dupMap) {
+                rep.ack = 1;
+                rep.handleVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dupMap));
             }
+        } else if ((msg.cmd == 1 || msg.cmd == 2) && dispatcher) {
+            rep.ack = dispatcher->dispatch(msg) ? 1 : 0;
         }
         DWORD bw = 0;
-        if (!WriteFile(hPipe, &ack, 1, &bw, nullptr)) break;
+        if (!WriteFile(hPipe, &rep, sizeof(rep), &bw, nullptr) || bw != sizeof(rep)) break;
     }
     FlushFileBuffers(hPipe);
     DisconnectNamedPipe(hPipe);
     CloseHandle(hPipe);
+    CloseHandle(hClientProc);
 }
 
 } // namespace detail
+
+inline bool test_winlogon_capturer_dxgi_once(
+    int& outW,
+    int& outH,
+    bool& outNonBlack,
+    bool& outTimeoutCachedOk,
+    long& outHr
+) {
+    outW = 0;
+    outH = 0;
+    outNonBlack = false;
+    outTimeoutCachedOk = false;
+    outHr = 0;
+    detail::WinlogonCapturer cap;
+    std::vector<uint8_t> buf;
+    int cl = 0, ct = 0;
+    for (int i = 0; i < 20; ++i) {
+        bool cached = false;
+        if (cap.capture_primary_bgra(buf, outW, outH, cl, ct, &cached) && !buf.empty()) {
+            outNonBlack = detail::WinlogonCapturer::is_bgra_mostly_nonblack(
+                buf.data(), outW, outH, static_cast<size_t>(outW) * 4u);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    outHr = static_cast<long>(cap.last_dxgi_hr());
+    if (!cap.has_dxgi() || outW <= 0 || outH <= 0) {
+        return false;
+    }
+    // Verify subsequent WAIT_TIMEOUT returns cached frame instead of overwriting with black GDI
+    std::vector<uint8_t> buf2;
+    int w2 = 0, h2 = 0, l2 = 0, t2 = 0;
+    bool cached2 = false;
+    if (cap.capture_primary_bgra(buf2, w2, h2, l2, t2, &cached2) && !buf2.empty() && w2 == outW && h2 == outH) {
+        outTimeoutCachedOk = detail::WinlogonCapturer::is_bgra_mostly_nonblack(
+            buf2.data(), w2, h2, static_cast<size_t>(w2) * 4u);
+    }
+    return outNonBlack && outTimeoutCachedOk;
+}
 
 inline int run_system_agent() {
     ScopedSddlSecurity sec;
@@ -833,9 +1333,9 @@ inline int run_system_agent() {
 
     const size_t shmSize = sizeof(SysDesktopShmHeader) + SYS_MAX_FRAME_BYTES;
     HANDLE hMap = CreateFileMappingW(
-        INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
         static_cast<DWORD>(shmSize >> 32), static_cast<DWORD>(shmSize & 0xFFFFFFFFu),
-        SYS_SHM_LOCAL_NAME
+        nullptr
     );
     if (!hMap) {
         if (hStop) CloseHandle(hStop);
@@ -854,6 +1354,7 @@ inline int run_system_agent() {
     hdr->agentAliveTick.store(1, std::memory_order_release);
     uint8_t* shmPixels = reinterpret_cast<uint8_t*>(shmRaw) + sizeof(SysDesktopShmHeader);
 
+    detail::DesktopInputDispatcher inputDispatcher;
     std::atomic<bool> running{ true };
     std::thread pipeServer([&]() {
         while (running.load()) {
@@ -870,15 +1371,25 @@ inline int run_system_agent() {
             }
             BOOL connected = ConnectNamedPipe(hPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
             if (connected && running.load()) {
-                std::thread(detail::handle_sys_pipe_client, hPipe).detach();
+                std::thread(detail::handle_sys_pipe_client, hPipe, hMap, &inputDispatcher).detach();
             } else {
                 CloseHandle(hPipe);
             }
         }
     });
 
-    detail::WinlogonCapturer cap;
-    std::vector<uint8_t> capBuf;
+    std::atomic<bool> capStop{ false };
+    std::thread capThread;
+    std::wstring capDeskName;
+    auto stopCapThread = [&]() {
+        capStop.store(true);
+        if (capThread.joinable()) capThread.join();
+        capStop.store(false);
+        capDeskName.clear();
+        hdr->secureDesktopActive.store(0, std::memory_order_release);
+        hdr->frameSeq.store(0, std::memory_order_release);
+    };
+
     uint32_t tick = 1;
     while (running.load()) {
         if (hStop && WaitForSingleObject(hStop, 0) == WAIT_OBJECT_0) {
@@ -886,46 +1397,53 @@ inline int run_system_agent() {
         }
         hdr->agentAliveTick.store(++tick, std::memory_order_release);
 
+        std::wstring activeDesk;
         bool isSecure = false;
-        HDESK hd = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-        if (hd) {
-            wchar_t deskName[128]{};
-            DWORD needed = 0;
-            if (GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed)) {
-                isSecure = (_wcsicmp(deskName, L"Default") != 0);
-            }
-            if (isSecure) {
-                SetThreadDesktop(hd);
-            }
-            CloseDesktop(hd);
-        }
+        detail::query_current_input_desktop_name(activeDesk, isSecure);
 
         if (!isSecure) {
-            hdr->secureDesktopActive.store(0, std::memory_order_release);
-            cap.reset();
-            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            if (capThread.joinable()) {
+                stopCapThread();
+            } else {
+                hdr->secureDesktopActive.store(0, std::memory_order_release);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
             continue;
         }
 
-        hdr->secureDesktopActive.store(1, std::memory_order_release);
-        int cw = 0, ch = 0;
-        if (cap.capture_primary_bgra(capBuf, cw, ch) && !capBuf.empty()) {
-            uint64_t seq = hdr->frameSeq.load(std::memory_order_relaxed);
-            if ((seq & 1ULL) != 0) seq++;
-            hdr->frameSeq.store(seq + 1, std::memory_order_release);
-            hdr->capLeft = 0;
-            hdr->capTop = 0;
-            hdr->capWidth = cw;
-            hdr->capHeight = ch;
-            hdr->strideBytes = static_cast<uint32_t>(cw * 4);
-            std::memcpy(shmPixels, capBuf.data(), std::min(capBuf.size(), SYS_MAX_FRAME_BYTES));
-            std::atomic_thread_fence(std::memory_order_release);
-            hdr->frameSeq.store(seq + 2, std::memory_order_release);
+        if (!capThread.joinable() || _wcsicmp(activeDesk.c_str(), capDeskName.c_str()) != 0) {
+            stopCapThread();
+            capDeskName = activeDesk;
+            hdr->secureDesktopActive.store(1, std::memory_order_release);
+            capThread = std::thread([&]() {
+                detail::attach_thread_to_input_desktop();
+                detail::WinlogonCapturer cap;
+                std::vector<uint8_t> capBuf;
+                while (running.load() && !capStop.load()) {
+                    int cw = 0, ch = 0, cl = 0, ct = 0;
+                    if (cap.capture_primary_bgra(capBuf, cw, ch, cl, ct) && !capBuf.empty()) {
+                        uint64_t seq = hdr->frameSeq.load(std::memory_order_relaxed);
+                        if ((seq & 1ULL) != 0) seq++;
+                        hdr->frameSeq.store(seq + 1, std::memory_order_release);
+                        hdr->capLeft = cl;
+                        hdr->capTop = ct;
+                        hdr->capWidth = cw;
+                        hdr->capHeight = ch;
+                        hdr->strideBytes = static_cast<uint32_t>(cw * 4);
+                        std::memcpy(shmPixels, capBuf.data(), std::min(capBuf.size(), SYS_MAX_FRAME_BYTES));
+                        std::atomic_thread_fence(std::memory_order_release);
+                        hdr->frameSeq.store(seq + 2, std::memory_order_release);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                }
+            });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
     }
 
     running.store(false);
+    stopCapThread();
+    inputDispatcher.stop();
     // Wake ConnectNamedPipe by briefly touching the pipe if waiting
     HANDLE hWake = CreateFileW(SYS_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (hWake != INVALID_HANDLE_VALUE) CloseHandle(hWake);

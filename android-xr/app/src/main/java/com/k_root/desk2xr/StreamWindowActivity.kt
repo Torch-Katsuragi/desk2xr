@@ -1533,7 +1533,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val reqMaxEdge = if (isUsbNow) 0 else 2560
                     val req = (
                         "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&max_edge=$reqMaxEdge&token=$encTok HTTP/1.1\r\n" +
-                            "Host: $hostIp:$hostPort\r\n\r\n"
+                            "Host: $hostIp:$hostPort\r\n" +
+                            "X-Desk2XR-Input-Enc: aes256gcm\r\n\r\n"
                         ).toByteArray(Charsets.US_ASCII)
                     val out: OutputStream = s.getOutputStream()
                     out.write(req)
@@ -1615,11 +1616,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         } catch (_: Exception) {
                             0L
                         }
+                        val nonceMatch = Regex("(?im)^X-Desk2XR-Input-Nonce:\\s*([0-9a-fA-F]{32})").find(httpResp)
+                        val inputNonceHex = nonceMatch?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+                        val inputAesKey = if (inputNonceHex.length == 32) {
+                            Desk2XRProtocol.deriveInputAesKey(token, inputNonceHex)
+                        } else {
+                            null
+                        }
                         val udpTargetAddr = if (!isUsbNow && udpInputPort > 0 && udpInputKey != 0L) {
                             try { InetAddress.getByName(hostIp) } catch (_: Exception) { null }
                         } else {
                             null
                         }
+                        val udpCryptoSeq = AtomicInteger(1)
                         val udpVerified = AtomicBoolean(false)
                         if (udpTargetAddr != null && udpInputPort > 0 && udpInputKey != 0L) {
                             Thread({
@@ -1627,11 +1636,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 try {
                                     probeSock = DatagramSocket().apply { soTimeout = 250 }
                                     val pingKdi = Desk2XRProtocol.buildKdiPacket(0, 0, 0f, 0f)
-                                    val pingKui = Desk2XRProtocol.buildKuiPacket(udpInputKey, 0, pingKdi)
                                     val recvBuf = ByteArray(16)
                                     for (attempt in 0 until 3) {
                                         if (stopFlag.get() || !connAlive.get() || s.isClosed) break
-                                        probeSock.send(DatagramPacket(pingKui, pingKui.size, udpTargetAddr, udpInputPort))
+                                        val pingBytes = if (inputAesKey != null) {
+                                            Desk2XRProtocol.buildKuePacket(
+                                                inputAesKey,
+                                                udpInputKey,
+                                                udpCryptoSeq.getAndIncrement(),
+                                                pingKdi,
+                                            )
+                                        } else {
+                                            Desk2XRProtocol.buildKuiPacket(udpInputKey, 0, pingKdi)
+                                        }
+                                        probeSock.send(DatagramPacket(pingBytes, pingBytes.size, udpTargetAddr, udpInputPort))
                                         val ackPkt = DatagramPacket(recvBuf, recvBuf.size)
                                         try {
                                             probeSock.receive(ackPkt)
@@ -1639,7 +1657,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                                 String(ackPkt.data, 0, 6, Charsets.US_ASCII) == "KUI1OK"
                                             ) {
                                                 udpVerified.set(true)
-                                                android.util.Log.i("Desk2XR", "UDP input fast-path verified [$hostIp:$udpInputPort]")
+                                                android.util.Log.i("Desk2XR", "UDP input fast-path verified [$hostIp:$udpInputPort enc=${inputAesKey != null}]")
                                                 break
                                             }
                                         } catch (_: SocketTimeoutException) {
@@ -1658,10 +1676,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             if (udpTargetAddr != null && udpInputPort > 0 && udpInputKey != 0L) {
                                 try { udpSock = DatagramSocket() } catch (_: Exception) {}
                             }
-                            var udpSeq = 0
+                            var udpPlainSeq = 0
+                            var tcpCryptoSeq = 1L
                             val rawBatch = ArrayList<ByteArray>(128)
-                            val tcpBatchBuf = ByteArray(128 * 16)
-                            val kuiBuf = ByteArray(32)
+                            val pktSize = if (inputAesKey != null) 40 else 16
+                            val tcpBatchBuf = ByteArray(128 * pktSize)
+                            val tcpEncTmp = ByteArray(40)
+                            val kuiBuf = ByteArray(if (inputAesKey != null) 44 else 32)
                             try {
                                 while (!stopFlag.get() && connAlive.get() && !s.isClosed) {
                                     val first = sendQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
@@ -1683,20 +1704,35 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                             continue
                                         }
                                         if (cmd == Desk2XRProtocol.CMD_MOUSE_MOVE && udpVerified.get() && udpSock != null && udpTargetAddr != null) {
-                                            udpSeq++
-                                            Desk2XRProtocol.buildKuiPacket(udpInputKey, udpSeq, pkt, kuiBuf)
                                             try {
-                                                udpSock.send(DatagramPacket(kuiBuf, 32, udpTargetAddr, udpInputPort))
+                                                val udpBytes = if (inputAesKey != null) {
+                                                    Desk2XRProtocol.buildKuePacket(
+                                                        inputAesKey,
+                                                        udpInputKey,
+                                                        udpCryptoSeq.getAndIncrement(),
+                                                        pkt,
+                                                        kuiBuf,
+                                                    )
+                                                } else {
+                                                    udpPlainSeq++
+                                                    Desk2XRProtocol.buildKuiPacket(udpInputKey, udpPlainSeq, pkt, kuiBuf)
+                                                }
+                                                udpSock.send(DatagramPacket(udpBytes, udpBytes.size, udpTargetAddr, udpInputPort))
                                                 continue
                                             } catch (_: Exception) {
                                             }
                                         }
-                                        if (tcpLen + pkt.size > tcpBatchBuf.size) {
+                                        if (tcpLen + pktSize > tcpBatchBuf.size) {
                                             out.write(tcpBatchBuf, 0, tcpLen)
                                             tcpLen = 0
                                         }
-                                        System.arraycopy(pkt, 0, tcpBatchBuf, tcpLen, pkt.size)
-                                        tcpLen += pkt.size
+                                        if (inputAesKey != null) {
+                                            Desk2XRProtocol.buildKdePacket(inputAesKey, tcpCryptoSeq++, pkt, tcpEncTmp)
+                                            System.arraycopy(tcpEncTmp, 0, tcpBatchBuf, tcpLen, 40)
+                                        } else {
+                                            System.arraycopy(pkt, 0, tcpBatchBuf, tcpLen, 16)
+                                        }
+                                        tcpLen += pktSize
                                     }
                                     if (tcpLen > 0) {
                                         out.write(tcpBatchBuf, 0, tcpLen)

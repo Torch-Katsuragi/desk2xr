@@ -9,6 +9,7 @@
 
 #include "sources.hpp"
 #include "capture.hpp"
+#include "sys_bridge_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -273,6 +274,52 @@ public:
 
         winrt::com_ptr<ID3D11Texture2D>& frameCopy = mon.is_virtual ? m_virtFrameCopy : m_physFrameCopy;
         GpuThumbResources& gpuRes = mon.is_virtual ? m_virtGpuRes : m_physGpuRes;
+
+        if (SysBridgeClient::instance().is_secure_desktop_active()) {
+            std::vector<uint8_t> secBgra;
+            uint64_t shmSeq = 0;
+            RECT vp{}, capRc{};
+            int sw = std::clamp(mon.width, 64, 3840);
+            int sh = std::clamp(mon.height, 64, 2160);
+            if (SysBridgeClient::instance().copy_secure_letterboxed(sw, sh, secBgra, shmSeq, vp, capRc) &&
+                encode_bgra_buffer_to_jpeg(secBgra.data(), sw, sh, sw * 4, quality, outJpeg)) {
+                // Downscale by sampling via existing GpuThumbResources if texture upload is cheap,
+                // or upload to GPU mip chain to keep launcher thumbnail small and fast.
+                if (frameCopy) {
+                    D3D11_TEXTURE2D_DESC fd{};
+                    frameCopy->GetDesc(&fd);
+                    if (static_cast<int>(fd.Width) != sw || static_cast<int>(fd.Height) != sh) {
+                        frameCopy = nullptr;
+                    }
+                }
+                if (!frameCopy) {
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = static_cast<UINT>(sw);
+                    td.Height = static_cast<UINT>(sh);
+                    td.MipLevels = 1;
+                    td.ArraySize = 1;
+                    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    d3d.device->CreateTexture2D(&td, nullptr, frameCopy.put());
+                }
+                if (frameCopy) {
+                    std::vector<uint8_t> scaledJpeg;
+                    d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secBgra.data(), static_cast<UINT>(sw * 4), 0);
+                    if (downscale_texture_to_jpeg(d3d.device.get(), d3d.context.get(), frameCopy.get(),
+                                                  static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
+                                                  gpuRes, quality, scaledJpeg)) {
+                        outJpeg = std::move(scaledJpeg);
+                    }
+                }
+                std::lock_guard<std::mutex> cLock(m_cacheMutex);
+                auto& entry = m_cache[mon.id];
+                entry.jpeg = outJpeg;
+                entry.updatedAt = std::chrono::steady_clock::now();
+                return true;
+            }
+        }
 
         WgcCapture cap;
         if (!cap.start_monitor(d3d, mon.hmon) || !cap.wait_first_frame(300)) {
