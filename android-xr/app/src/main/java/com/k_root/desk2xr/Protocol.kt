@@ -135,6 +135,8 @@ object Desk2XRProtocol {
     const val FLAG_RES_CHANGED = 2
     const val FLAG_HEVC = 4
     const val FLAG_10BIT = 8
+    const val FLAG_HOST_SHUTDOWN = 16
+    const val FLAG_HOST_SHUTDOWN_CANCELLED = 32
 
     const val CMD_REQUEST_IDR: Short = 1
     const val CMD_MOUSE_MOVE: Short = 2
@@ -471,6 +473,55 @@ object Desk2XRProtocol {
 
     fun applyHostUpdate(ip: String, port: Int, token: String): HostUpdateStatus =
         postHostUpdateAction(ip, port, token, "/api/host/update/apply", 5000)
+
+    fun disconnectHostSession(ip: String, port: Int, token: String): DisplayState? {
+        val url = URL("http://$ip:$port/api/session/disconnect")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 3000
+            readTimeout = 3500
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        val code: Int
+        val text: String
+        try {
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            code = conn.responseCode
+            text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+        if (code == 401) throw SecurityException("Unauthorized")
+        if (code in 200..299) {
+            return try {
+                parseDisplayState(text)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (code == 404) {
+            // Backward compatibility with v0.3.6 hosts without /api/session/disconnect
+            return try {
+                val st = setDisplayMode(ip, port, token, arOnly = false, virtualCount = 1)
+                if (st.physicalActiveCount > 0 && st.virtualCount > 0) {
+                    try {
+                        setVirtualCount(ip, port, token, 0)
+                    } catch (_: Exception) {
+                        st
+                    }
+                } else {
+                    st
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
+    }
 
     fun fetchDisplayState(ip: String, port: Int, token: String): DisplayState {
         val url = URL("http://$ip:$port/api/display/state")

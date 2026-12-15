@@ -73,6 +73,8 @@ static_assert(sizeof(KuiPacket) == 32, "KuiPacket must be 32 bytes");
 constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
 constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
 constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
+constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;
+constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN_CANCELLED = 0x0020u;
 
 struct HostConfig {
     std::string host_id;
@@ -355,9 +357,27 @@ public:
               return m_activeStreams.size();
           }) {
         SysBridgeClient::instance().set_secure_desktop_control_allowed(m_cfg.allow_lock_screen_input);
+        m_displayMgr.set_on_system_shutdown_callback([this](bool queryPhase, bool confirmedEnd) {
+            notify_system_session_ending(queryPhase, confirmedEnd);
+        });
     }
 
     ~Desk2XRHostServer() { stop(); }
+
+    void notify_system_session_ending(bool queryPhase, bool confirmedEnd) {
+        if (queryPhase) {
+            m_hostShutdownAnnounced.store(true, std::memory_order_release);
+            DESK2XR_LOG_INFO("[power] WM_QUERYENDSESSION -> announcing host shutdown to active streams");
+        } else if (!confirmedEnd) {
+            m_hostShutdownAnnounced.store(false, std::memory_order_release);
+            m_hostShutdownConfirmed.store(false, std::memory_order_release);
+            DESK2XR_LOG_INFO("[power] WM_ENDSESSION(cancelled) -> clearing shutdown state");
+        } else {
+            m_hostShutdownAnnounced.store(true, std::memory_order_release);
+            m_hostShutdownConfirmed.store(true, std::memory_order_release);
+            DESK2XR_LOG_INFO("[power] WM_ENDSESSION(confirmed) -> ending active streams");
+        }
+    }
 
     void set_on_paired_callback(std::function<void(const std::string&)> cb) {
         std::lock_guard<std::mutex> lock(m_cfgMutex);
@@ -1161,6 +1181,54 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/session/disconnect") {
+            clear_all_video_stream_focus();
+            PcKeyboardBridgeSession::request_stop_from_host();
+            std::string err;
+            m_displayMgr.disconnect_to_normal_physical(err);
+            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            return;
+        }
+
+        if (method == "GET" && path == "/api/host/logs") {
+            int maxLines = std::atoi(get_query_param(target, "lines").c_str());
+            if (maxLines <= 0) maxLines = 200;
+            maxLines = std::clamp(maxLines, 10, 1000);
+
+            std::string pdDir = get_programdata_desk2xr_dir();
+            std::wstring pdDirW = utf8_to_wide_log(pdDir);
+            std::string hostTail = read_log_file_tail_utf8(HostLogger::instance().log_path_w(), static_cast<size_t>(maxLines));
+            std::string sysTail = pdDirW.empty() ? std::string()
+                : read_log_file_tail_utf8(pdDirW + L"\\logs\\desk2xr-sysbridge.log", static_cast<size_t>(maxLines));
+            std::string svcTail = pdDirW.empty() ? std::string()
+                : read_log_file_tail_utf8(pdDirW + L"\\logs\\desk2xr-service.log", static_cast<size_t>(maxLines));
+
+            std::ostringstream oss;
+            oss << "=== desk2xr-host.log ===\n" << (hostTail.empty() ? "(empty)\n" : hostTail)
+                << "\n=== desk2xr-sysbridge.log ===\n" << (sysTail.empty() ? "(empty)\n" : sysTail)
+                << "\n=== desk2xr-service.log ===\n" << (svcTail.empty() ? "(empty)\n" : svcTail);
+            std::string combined = oss.str();
+
+            std::vector<std::string> secrets;
+            {
+                std::lock_guard<std::mutex> lock(m_cfgMutex);
+                if (m_cfg.pairing_pin.size() >= 4) secrets.push_back(m_cfg.pairing_pin);
+                if (m_oneTimeKey.size() >= 4) secrets.push_back(m_oneTimeKey);
+                for (const auto& tok : m_cfg.paired_tokens) {
+                    if (tok.size() >= 4) secrets.push_back(tok);
+                }
+            }
+            for (const auto& sec : secrets) {
+                size_t p = 0;
+                while ((p = combined.find(sec, p)) != std::string::npos) {
+                    combined.replace(p, sec.size(), "[REDACTED]");
+                    p += 10;
+                }
+            }
+            send_http_binary(s, "text/plain; charset=utf-8", combined.data(), combined.size());
+            return;
+        }
+
         if (method == "GET" && path == "/api/sources") {
             auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
             auto wins = enumerate_windows();
@@ -1727,8 +1795,35 @@ private:
         std::vector<uint8_t> secureBgra;
         uint64_t lastSecureShmSeq = 0;
 
+        bool sentShutdownFlag = false;
         while (sessionAlive.load() && !m_stop.load()) {
+            if (m_hostShutdownAnnounced.load(std::memory_order_acquire) && !sentShutdownFlag) {
+                KdvHeader shHdr{};
+                shHdr.magic = KDV1_MAGIC;
+                shHdr.flags = KDV_FLAG_HOST_SHUTDOWN;
+                if (!send_all(s, &shHdr, sizeof(shHdr))) {
+                    sessionAlive.store(false);
+                    break;
+                }
+                sentShutdownFlag = true;
+            } else if (!m_hostShutdownAnnounced.load(std::memory_order_acquire) && sentShutdownFlag) {
+                KdvHeader caHdr{};
+                caHdr.magic = KDV1_MAGIC;
+                caHdr.flags = KDV_FLAG_HOST_SHUTDOWN_CANCELLED;
+                if (!send_all(s, &caHdr, sizeof(caHdr))) {
+                    sessionAlive.store(false);
+                    break;
+                }
+                sentShutdownFlag = false;
+            }
+            if (m_hostShutdownConfirmed.load(std::memory_order_acquire)) {
+                shutdown(s, SD_BOTH);
+                sessionAlive.store(false);
+                break;
+            }
+
             bool needRebind = false;
+            bool fallThroughToWgc = false;
             if (!isWindow && SysBridgeClient::instance().is_secure_desktop_active()) {
                 auto secNow = std::chrono::steady_clock::now();
                 if (!wasSecure) {
@@ -1739,13 +1834,16 @@ private:
                     forceIdrFlag.store(true);
                     lastSecureShmSeq = 0;
                 }
-                if (encoderReady && curW > 0 && curH > 0 &&
-                    ((secNow - lastEncode) >= std::chrono::milliseconds(16))) {
+                if (encoderReady && curW > 0 && curH > 0) {
                     uint64_t shmSeq = 0;
                     RECT vp{}, capRc{};
-                    if (SysBridgeClient::instance().copy_secure_letterboxed(
-                            static_cast<int>(curW), static_cast<int>(curH),
-                            secureBgra, shmSeq, vp, capRc) && frameCopy) {
+                    bool gotSys = SysBridgeClient::instance().copy_secure_letterboxed(
+                        static_cast<int>(curW), static_cast<int>(curH),
+                        secureBgra, shmSeq, vp, capRc);
+                    bool nonBlackSys = gotSys && detail::WinlogonCapturer::is_bgra_mostly_nonblack(
+                        secureBgra.data(), static_cast<int>(curW), static_cast<int>(curH),
+                        static_cast<size_t>(curW) * 4u);
+                    if (nonBlackSys && frameCopy) {
                         {
                             std::lock_guard<std::mutex> lk(secureGeomMtx);
                             secureViewport = vp;
@@ -1760,37 +1858,61 @@ private:
                             udpTarget->secureStreamW = curW;
                             udpTarget->secureStreamH = curH;
                         }
-                        d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
-                        if (forceIdrFlag.exchange(false)) {
-                            enc.force_keyframe();
-                        }
-                        uint64_t ptsUs = static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(secNow - tStart).count()
-                        );
-                        EncodedFrame ef;
-                        if (enc.encode_bgra(frameCopy.get(), curW, curH, ptsUs, ef)) {
-                            KdvHeader hdr{};
-                            hdr.magic = KDV1_MAGIC;
-                            hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
-                            hdr.width = ef.width;
-                            hdr.height = ef.height;
-                            hdr.reserved = 0;
-                            hdr.pts_us = ef.pts_us;
-                            hdr.payload_len = static_cast<uint32_t>(ef.data.size());
-                            if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
-                                sessionAlive.store(false);
-                                break;
+                        if ((secNow - lastEncode) >= std::chrono::milliseconds(16)) {
+                            d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
+                            if (forceIdrFlag.exchange(false)) {
+                                enc.force_keyframe();
                             }
-                            framesSent++;
-                            lastEncode = secNow;
+                            uint64_t ptsUs = static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::microseconds>(secNow - tStart).count()
+                            );
+                            EncodedFrame ef;
+                            if (enc.encode_bgra(frameCopy.get(), curW, curH, ptsUs, ef)) {
+                                KdvHeader hdr{};
+                                hdr.magic = KDV1_MAGIC;
+                                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
+                                hdr.width = ef.width;
+                                hdr.height = ef.height;
+                                hdr.reserved = 0;
+                                hdr.pts_us = ef.pts_us;
+                                hdr.payload_len = static_cast<uint32_t>(ef.data.size());
+                                if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
+                                    sessionAlive.store(false);
+                                    break;
+                                }
+                                framesSent++;
+                                lastEncode = secNow;
+                            }
+                            lastSecureShmSeq = shmSeq;
                         }
-                        lastSecureShmSeq = shmSeq;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                        continue;
+                    }
+                    if (!wgcNeedsInitialBind) {
+                        RECT monRc = resolveRealtimeTargetRect(false);
+                        RECT fullVp{ 0, 0, static_cast<LONG>(curW), static_cast<LONG>(curH) };
+                        {
+                            std::lock_guard<std::mutex> lk(secureGeomMtx);
+                            secureViewport = fullVp;
+                            secureCapRect = monRc;
+                            secureStreamW.store(curW);
+                            secureStreamH.store(curH);
+                        }
+                        {
+                            std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
+                            udpTarget->secureViewport = fullVp;
+                            udpTarget->secureCapRect = monRc;
+                            udpTarget->secureStreamW = curW;
+                            udpTarget->secureStreamH = curH;
+                        }
+                        fallThroughToWgc = true;
                     }
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                continue;
-            }
-            if (wasSecure) {
+                if (!fallThroughToWgc) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    continue;
+                }
+            } else if (wasSecure) {
                 wasSecure = false;
                 streamShowingSecure.store(false);
                 udpTarget->showingSecure.store(false);
@@ -1892,12 +2014,11 @@ private:
                                 lastSeq = 0;
                                 enc.force_keyframe();
                                 forceIdrFlag.store(true);
-                                std::printf("[stream] monitor:%s rebound after topology change (%ldx%ld at %ld,%ld)\n",
-                                            targetLogicalId.c_str(),
-                                            foundRect.right - foundRect.left,
-                                            foundRect.bottom - foundRect.top,
-                                            foundRect.left, foundRect.top);
-                                std::fflush(stdout);
+                                DESK2XR_LOG_INFO("[stream] monitor:%s rebound after topology change (%ldx%ld at %ld,%ld)",
+                                                 targetLogicalId.c_str(),
+                                                 foundRect.right - foundRect.left,
+                                                 foundRect.bottom - foundRect.top,
+                                                 foundRect.left, foundRect.top);
                                 reconnected = true;
                                 break;
                             }
@@ -1989,14 +2110,13 @@ private:
                               d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
                     break;
                 }
-                std::printf("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps\n",
-                            type.c_str(), id.c_str(),
-                            isWiredUsb ? "USB" : "LAN",
-                            enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
-                            enc.is_hardware() ? 1 : 0,
-                            enc.encoder_name().c_str(),
-                            enc.enc_width(), enc.enc_height(), effectiveBitrate);
-                std::fflush(stdout);
+                DESK2XR_LOG_INFO("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps",
+                                 type.c_str(), id.c_str(),
+                                 isWiredUsb ? "USB" : "LAN",
+                                 enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
+                                 enc.is_hardware() ? 1 : 0,
+                                 enc.encoder_name().c_str(),
+                                 enc.enc_width(), enc.enc_height(), effectiveBitrate);
                 resChanged = encoderReady;
                 encoderReady = true;
                 curW = w;
@@ -2046,13 +2166,14 @@ private:
                     double wgcFps = (seq >= perfLastSeq) ? ((seq - perfLastSeq) / sec) : 0.0;
                     double avgEncMs = perfFrames ? (perfEncUs / 1000.0 / perfFrames) : 0.0;
                     double avgSendMs = perfFrames ? (perfSendUs / 1000.0 / perfFrames) : 0.0;
-                    std::printf("[perf] %s:%s (%s) tier=%s target_mbps=%.1f enc_fps=%.1f wgc_fps=%.1f avg_enc_ms=%.2f avg_send_ms=%.2f\n",
-                                type.c_str(), id.c_str(),
-                                enc.encoder_name().c_str(),
-                                curIsFg ? "FG" : "BG",
-                                effectiveBitrate / 1000000.0,
-                                encFps, wgcFps, avgEncMs, avgSendMs);
-                    std::fflush(stdout);
+                    if (HostLogger::instance().should_log_throttled("perf:" + streamKey, 15000)) {
+                        DESK2XR_LOG_INFO("[perf] %s:%s (%s) tier=%s target_mbps=%.1f enc_fps=%.1f wgc_fps=%.1f avg_enc_ms=%.2f avg_send_ms=%.2f",
+                                         type.c_str(), id.c_str(),
+                                         enc.encoder_name().c_str(),
+                                         curIsFg ? "FG" : "BG",
+                                         effectiveBitrate / 1000000.0,
+                                         encFps, wgcFps, avgEncMs, avgSendMs);
+                    }
                     perfWinStart = tSend1;
                     perfLastSeq = seq;
                     perfFrames = 0;
@@ -2218,6 +2339,8 @@ private:
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;
     std::atomic<bool> m_stop{ false };
+    std::atomic<bool> m_hostShutdownAnnounced{ false };
+    std::atomic<bool> m_hostShutdownConfirmed{ false };
 };
 
 } // namespace desk2xr

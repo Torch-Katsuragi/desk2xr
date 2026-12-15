@@ -35,7 +35,11 @@ namespace {
 desk2xr::Desk2XRHostServer* g_server = nullptr;
 
 BOOL WINAPI console_ctrl_handler(DWORD ctrlType) {
+    DESK2XR_LOG_INFO("[power] console_ctrl_handler ctrlType=%lu", static_cast<unsigned long>(ctrlType));
     if (g_server) {
+        if (ctrlType == CTRL_SHUTDOWN_EVENT || ctrlType == CTRL_LOGOFF_EVENT) {
+            g_server->notify_system_session_ending(false, true);
+        }
         g_server->stop();
     }
     return TRUE;
@@ -538,8 +542,10 @@ int main(int argc, char** argv) {
 
     int rc = 0;
     if (serviceFlag) {
+        desk2xr::HostLogger::instance().init(desk2xr::get_programdata_desk2xr_dir(), L"desk2xr-service");
         rc = desk2xr::run_system_service();
     } else if (systemAgentFlag) {
+        desk2xr::HostLogger::instance().init(desk2xr::get_programdata_desk2xr_dir(), L"desk2xr-sysbridge");
         rc = desk2xr::run_system_agent();
     } else if (installServiceFlag) {
         bool ok = desk2xr::install_system_service();

@@ -7,6 +7,7 @@
 
 #include "sources.hpp"
 #include "sys_bridge_win.hpp"
+#include "logger_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -338,8 +339,7 @@ public:
             ifs.close();
             load_saved_state_from_disk();
             m_preArVirtualCount = 0;
-            std::printf("[display] Found stale ar_only_active.json on startup; restoring physical displays...\n");
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[display] Found stale ar_only_active.json on startup; restoring physical displays...");
             std::string err;
             set_ar_only_mode(false, 0, err);
         }
@@ -487,8 +487,7 @@ public:
         recompact_layout_after_resize_locked();
         bump_topology_epoch();
         outAddedId = "VIRTUAL" + std::to_string(nextSlot + 1);
-        std::printf("[display] Added virtual monitor %s (active=%zu)\n", outAddedId.c_str(), nextSlots.size());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Added virtual monitor %s (active=%zu)", outAddedId.c_str(), nextSlots.size());
         return true;
     }
 
@@ -545,8 +544,7 @@ public:
         m_virtualSlots[targetSlot] = m_defaultVirtualSpec.customized ? m_defaultVirtualSpec : VirtualModeSpec{};
         recompact_layout_after_resize_locked();
         bump_topology_epoch();
-        std::printf("[display] Removed virtual monitor %s (remaining=%zu)\n", removedId.c_str(), nextSlots.size());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Removed virtual monitor %s (remaining=%zu)", removedId.c_str(), nextSlots.size());
         return true;
     }
 
@@ -600,10 +598,9 @@ public:
                 m_virtualSlots[idx] = { width, height, hz, savedDpi, true };
             }
         }
-        std::printf("[display] Resolution changed: %s (%s) -> %dx%d @ %dHz (dpi=%d applied=%d)\n",
-                    target->id.c_str(), target->device_name.c_str(), width, height, hz,
-                    dpiPercent, dpiApplied ? 1 : 0);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Resolution changed: %s (%s) -> %dx%d @ %dHz (dpi=%d applied=%d)",
+                         target->id.c_str(), target->device_name.c_str(), width, height, hz,
+                         dpiPercent, dpiApplied ? 1 : 0);
         return true;
     }
 
@@ -640,9 +637,8 @@ public:
             }
         }
         bump_topology_epoch();
-        std::printf("[display] DPI changed: %s (%s) -> %d%%\n",
-                    target->id.c_str(), target->device_name.c_str(), dpiPercent);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] DPI changed: %s (%s) -> %d%%",
+                         target->id.c_str(), target->device_name.c_str(), dpiPercent);
         return true;
     }
 
@@ -771,9 +767,8 @@ public:
             }
         }
         outChanged = true;
-        std::printf("[display] Aspect adapted: %s -> %dx%d @ %dHz (ratio=%.3f)\n",
-                    target->id.c_str(), best.width, best.height, best.hz, targetRatio);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Aspect adapted: %s -> %dx%d @ %dHz (ratio=%.3f)",
+                         target->id.c_str(), best.width, best.height, best.hz, targetRatio);
         return true;
     }
 
@@ -818,8 +813,7 @@ public:
             m_savedLayoutById[s.id] = { s.x, s.y };
         }
         bump_topology_epoch();
-        std::printf("[display] Applied custom monitor layout (%zu monitors)\n", solved.size());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Applied custom monitor layout (%zu monitors)", solved.size());
         return true;
     }
 
@@ -992,8 +986,7 @@ public:
         }, reinterpret_cast<LPARAM>(&ctx));
 
         res.ok = true;
-        std::printf("[display] Fit windows on %s: fitted=%d\n", target->id.c_str(), res.fitted_count);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Fit windows on %s: fitted=%d", target->id.c_str(), res.fitted_count);
         return res;
     }
 
@@ -1043,8 +1036,7 @@ public:
             m_arOnlyMode.store(true);
             bump_topology_epoch();
             touch_activity();
-            std::printf("[display] Entered AR-Only Mode (physical monitors OFF, virtual=%d)\n", curVirt);
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[display] Entered AR-Only Mode (physical monitors OFF, virtual=%d)", curVirt);
             return true;
         } else {
             m_headlessAutoVirt = false;
@@ -1066,10 +1058,33 @@ public:
             if (query_ccd_counts(ap, actP, av, actV)) {
                 m_lastObservedAvailPhys = ap;
             }
-            std::printf("[display] Exited AR-Only Mode (restored=%d)\n", restored ? 1 : 0);
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[display] Exited AR-Only Mode (restored=%d)", restored ? 1 : 0);
             return restored;
         }
+    }
+
+    void set_on_system_shutdown_callback(std::function<void(bool queryPhase, bool confirmedEnd)> cb) {
+        std::lock_guard<std::mutex> lk(m_shutdownCbMtx);
+        m_onShutdownCb = std::move(cb);
+    }
+
+    bool disconnect_to_normal_physical(std::string& errOut) {
+        bool ok = true;
+        if (m_arOnlyMode.load()) {
+            ok = set_ar_only_mode(false, 0, errOut);
+        }
+        int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
+        if (query_ccd_counts(availPhys, activePhys, availVirt, activeVirt) &&
+            availPhys > 0 && activeVirt > 0) {
+            std::string vcErr;
+            if (!set_virtual_count(0, vcErr) && errOut.empty()) {
+                errOut = vcErr;
+            }
+            query_ccd_counts(availPhys, activePhys, availVirt, activeVirt);
+        }
+        DESK2XR_LOG_INFO("[display] Disconnected XR session -> normal physical mode (availPhys=%d activePhys=%d activeVirt=%d)",
+                         availPhys, activePhys, activeVirt);
+        return ok;
     }
 
 private:
@@ -1624,8 +1639,7 @@ private:
             recompact_layout_after_resize_locked();
         }
         bump_topology_epoch();
-        std::printf("[display] Virtual monitor count set to %d via CCD\n", count);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[display] Virtual monitor count set to %d via CCD", count);
         return true;
     }
 
@@ -1810,9 +1824,8 @@ private:
         if (anyApplied) {
             ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
             bump_topology_epoch();
-            std::printf("[display] Restored physical monitor %s (%s) as Primary (0,0)\n",
-                        primaryPhys->id.c_str(), primaryPhys->friendly_name.c_str());
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[display] Restored physical monitor %s (%s) as Primary (0,0)",
+                             primaryPhys->id.c_str(), primaryPhys->friendly_name.c_str());
         }
     }
 
@@ -2008,15 +2021,13 @@ private:
                         std::string err;
                         if (restore_all_displays_locked(err, true)) {
                             bump_topology_epoch();
-                            std::printf("[display] Hotplug guardian: restored physical display(s) (avail=%d, virt=%d)\n",
-                                        availPhys, m_userRequestedVirtualCount);
-                            std::fflush(stdout);
+                            DESK2XR_LOG_INFO("[display] Hotplug guardian: restored physical display(s) (avail=%d, virt=%d)",
+                                             availPhys, m_userRequestedVirtualCount);
                         }
                     } else if (activePhys == 0 && activeVirt == 0 && m_blackoutWakeAttempts >= 1) {
                         std::string err;
                         if (set_virtual_count_locked(1, err)) {
-                            std::printf("[display] Guardian: physical restore unavailable -> enabled 1 virtual display\n");
-                            std::fflush(stdout);
+                            DESK2XR_LOG_INFO("[display] Guardian: physical restore unavailable -> enabled 1 virtual display");
                         }
                     }
                 } else {
@@ -2024,8 +2035,7 @@ private:
                         m_headlessAutoVirt = true;
                         std::string err;
                         if (set_virtual_count_locked(1, err)) {
-                            std::printf("[display] Headless guardian: no physical displays available -> clamped virtual count to 1\n");
-                            std::fflush(stdout);
+                            DESK2XR_LOG_INFO("[display] Headless guardian: no physical displays available -> clamped virtual count to 1");
                         }
                     }
                 }
@@ -2043,8 +2053,7 @@ private:
                     lastAct = m_lastClientActivity;
                 }
                 if ((now - lastAct) > std::chrono::seconds(60)) {
-                    std::printf("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays!\n");
-                    std::fflush(stdout);
+                    DESK2XR_LOG_INFO("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays");
                     std::string err;
                     set_ar_only_mode(false, 0, err);
                     continue;
@@ -2063,12 +2072,20 @@ private:
                     std::string err;
                     if (apply_virtual_only_ccd_locked(err)) {
                         bump_topology_epoch();
-                        std::printf("[display] HPD hotplug woke %d physical monitor(s) during AR-Only Mode -> re-detached\n", phys);
-                        std::fflush(stdout);
+                        DESK2XR_LOG_INFO("[display] HPD hotplug woke %d physical monitor(s) during AR-Only Mode -> re-detached", phys);
                     }
                 }
             }
         }
+    }
+
+    void fire_shutdown_callback(bool queryPhase, bool confirmedEnd) {
+        std::function<void(bool, bool)> cb;
+        {
+            std::lock_guard<std::mutex> lk(m_shutdownCbMtx);
+            cb = m_onShutdownCb;
+        }
+        if (cb) cb(queryPhase, confirmedEnd);
     }
 
     static LRESULT CALLBACK guard_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2079,18 +2096,24 @@ private:
         }
         auto* self = reinterpret_cast<DisplayTopologyManager*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == WM_QUERYENDSESSION) {
-            if (self && self->m_arOnlyMode.load()) {
-                std::printf("[display] WM_QUERYENDSESSION received -> restoring physical displays before shutdown/reboot!\n");
-                std::fflush(stdout);
-                std::string err;
-                self->set_ar_only_mode(false, 0, err);
+            if (self) {
+                self->fire_shutdown_callback(true, false);
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (self->m_arOnlyMode.load()) {
+                    DESK2XR_LOG_INFO("[display] WM_QUERYENDSESSION received -> restoring physical displays before shutdown/reboot");
+                    std::string err;
+                    self->set_ar_only_mode(false, 0, err);
+                }
             }
             return TRUE;
         }
         if (msg == WM_ENDSESSION) {
-            if (wParam != FALSE && self && self->m_arOnlyMode.load()) {
-                std::string err;
-                self->set_ar_only_mode(false, 0, err);
+            if (self) {
+                self->fire_shutdown_callback(false, wParam != FALSE);
+                if (wParam != FALSE && self->m_arOnlyMode.load()) {
+                    std::string err;
+                    self->set_ar_only_mode(false, 0, err);
+                }
             }
             return 0;
         }
@@ -2113,17 +2136,15 @@ private:
 
         BOOL regOk = RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'R');
         if (regOk) {
-            std::printf("[display] Emergency display restore hotkey registered: Ctrl+Alt+Shift+R\n");
+            DESK2XR_LOG_INFO("[display] Emergency display restore hotkey registered: Ctrl+Alt+Shift+R");
         } else {
-            std::printf("[display] Warning: RegisterHotKey(Ctrl+Alt+Shift+R) failed (err=%lu)\n", GetLastError());
+            DESK2XR_LOG_WARN("[display] RegisterHotKey(Ctrl+Alt+Shift+R) failed (err=%lu)", GetLastError());
         }
-        std::fflush(stdout);
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == WM_HOTKEY && msg.wParam == 1) {
-                std::printf("[display] Emergency hotkey Ctrl+Alt+Shift+R pressed -> restoring physical displays!\n");
-                std::fflush(stdout);
+                DESK2XR_LOG_WARN("[display] Emergency hotkey Ctrl+Alt+Shift+R pressed -> restoring physical displays");
                 std::string err;
                 set_ar_only_mode(false, 0, err);
                 MessageBeep(MB_OK);
@@ -2268,6 +2289,8 @@ private:
 
     std::string m_flagPath;
     std::function<size_t()> m_activeStreamsFn;
+    std::mutex m_shutdownCbMtx;
+    std::function<void(bool, bool)> m_onShutdownCb;
 
     std::mutex m_mutex;
     std::mutex m_activityMutex;

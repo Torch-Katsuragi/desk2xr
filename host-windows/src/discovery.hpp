@@ -11,6 +11,7 @@
 
 #include "sources.hpp"
 #include "updater_win.hpp"
+#include "logger_win.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -196,8 +197,7 @@ public:
             vals
         );
         if (!m_instance) {
-            std::printf("[mdns] DnsServiceConstructInstance failed\n");
-            std::fflush(stdout);
+            DESK2XR_LOG_WARN("[mdns] DnsServiceConstructInstance failed");
             return;
         }
 
@@ -212,13 +212,12 @@ public:
         DWORD status = DnsServiceRegister(&m_req, &m_cancel);
         if (status == DNS_REQUEST_PENDING || status == ERROR_SUCCESS) {
             m_registered = true;
-            std::printf("[mdns] Registering _desk2xr._tcp.local (status=%lu)\n", status);
+            DESK2XR_LOG_INFO("[mdns] Registering _desk2xr._tcp.local (status=%lu)", status);
         } else {
-            std::printf("[mdns] DnsServiceRegister failed (status=%lu)\n", status);
+            DESK2XR_LOG_WARN("[mdns] DnsServiceRegister failed (status=%lu)", status);
             DnsServiceFreeInstance(m_instance);
             m_instance = nullptr;
         }
-        std::fflush(stdout);
     }
 
     void stop() {
@@ -235,8 +234,7 @@ public:
 
 private:
     static VOID WINAPI on_register_complete(DWORD status, PVOID /*pQueryContext*/, PDNS_SERVICE_INSTANCE pInstance) {
-        std::printf("[mdns] Registered _desk2xr._tcp.local (status=%lu)\n", status);
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[mdns] Registered _desk2xr._tcp.local (status=%lu)", status);
         if (pInstance) {
             DnsServiceFreeInstance(pInstance);
         }

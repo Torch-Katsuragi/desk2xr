@@ -17,6 +17,8 @@
 #include <dxgi1_5.h>
 #include <winrt/base.h>
 
+#include "logger_win.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -685,6 +687,10 @@ inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc) {
                  QueryFullProcessImageNameW(GetCurrentProcess(), 0, selfPath, &selfCch) &&
                  (_wcsicmp(clientPath, selfPath) == 0);
     if (!match) {
+        if (HostLogger::instance().should_log_throttled("sys_pipe_reject:" + std::to_string(clientPid), 5000)) {
+            DESK2XR_LOG_WARN("[sys_bridge] Pipe client rejected (pid=%lu exe=%s)",
+                             static_cast<unsigned long>(clientPid), wide_to_utf8_log(clientPath).c_str());
+        }
         CloseHandle(hProc);
         return false;
     }
@@ -797,6 +803,10 @@ private:
                 if (req.cmd == 1 && req.count >= 1 && req.count <= 8) {
                     UINT sent = SendInput(req.count, req.inputs, sizeof(INPUT));
                     okAck = (sent > 0);
+                    if (!okAck && HostLogger::instance().should_log_throttled("sys_sendinput_fail", 2000)) {
+                        DESK2XR_LOG_WARN("[sys_bridge] SendInput failed (count=%u err=%lu desk=%s)",
+                                         req.count, GetLastError(), wide_to_utf8_log(curDesk).c_str());
+                    }
                 } else if (req.cmd == 2 && req.hwndVal != 0) {
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
                     if (IsWindow(hw)) {
@@ -1032,14 +1042,23 @@ private:
         }
 
         HRESULT tryHr = E_FAIL;
+        bool usedRenderFallback = false;
         bool ok = try_duplicate_with_adapter(targetOwner.get(), targetOut.get(), tryHr);
         if (!ok && bestRenderAdapter && bestRenderAdapter.get() != targetOwner.get()) {
             HRESULT fallbackHr = E_FAIL;
             ok = try_duplicate_with_adapter(bestRenderAdapter.get(), targetOut.get(), fallbackHr);
-            if (!ok) tryHr = fallbackHr;
+            if (ok) {
+                usedRenderFallback = true;
+            } else {
+                tryHr = fallbackHr;
+            }
         }
         if (!ok) {
             m_lastHr = tryHr;
+            if (HostLogger::instance().should_log_throttled("sys_dxgi_init_fail", 3000)) {
+                DESK2XR_LOG_WARN("[sys_bridge] WinlogonCapturer ensure_dxgi failed (hr=0x%08lX)",
+                                 static_cast<unsigned long>(tryHr));
+            }
             return false;
         }
 
@@ -1054,6 +1073,8 @@ private:
         }
         m_sentInitialNudge = false;
         m_lastHr = S_OK;
+        DESK2XR_LOG_INFO("[sys_bridge] WinlogonCapturer DXGI ready (%dx%d at %d,%d cross_adapter=%d)",
+                         m_dupW, m_dupH, m_dupLeft, m_dupTop, usedRenderFallback ? 1 : 0);
         return true;
     }
 
@@ -1325,6 +1346,7 @@ inline bool test_winlogon_capturer_dxgi_once(
 }
 
 inline int run_system_agent() {
+    DESK2XR_LOG_INFO("[sys_bridge] System agent starting (pid=%lu)", GetCurrentProcessId());
     ScopedSddlSecurity sec;
     LPSECURITY_ATTRIBUTES psa = sec.valid ? &sec.sa : nullptr;
 
@@ -1382,9 +1404,14 @@ inline int run_system_agent() {
     std::thread capThread;
     std::wstring capDeskName;
     auto stopCapThread = [&]() {
+        bool wasActive = capThread.joinable();
         capStop.store(true);
         if (capThread.joinable()) capThread.join();
         capStop.store(false);
+        if (wasActive && !capDeskName.empty()) {
+            DESK2XR_LOG_INFO("[sys_bridge] Secure desktop EXIT (was \"%s\") -> Default",
+                             wide_to_utf8_log(capDeskName).c_str());
+        }
         capDeskName.clear();
         hdr->secureDesktopActive.store(0, std::memory_order_release);
         hdr->frameSeq.store(0, std::memory_order_release);
@@ -1414,6 +1441,8 @@ inline int run_system_agent() {
         if (!capThread.joinable() || _wcsicmp(activeDesk.c_str(), capDeskName.c_str()) != 0) {
             stopCapThread();
             capDeskName = activeDesk;
+            DESK2XR_LOG_INFO("[sys_bridge] Secure desktop ENTER: \"%s\"",
+                             wide_to_utf8_log(activeDesk).c_str());
             hdr->secureDesktopActive.store(1, std::memory_order_release);
             capThread = std::thread([&]() {
                 detail::attach_thread_to_input_desktop();
@@ -1452,6 +1481,7 @@ inline int run_system_agent() {
     UnmapViewOfFile(shmRaw);
     CloseHandle(hMap);
     if (hStop) CloseHandle(hStop);
+    DESK2XR_LOG_INFO("[sys_bridge] System agent exited cleanly");
     return 0;
 }
 
@@ -1499,6 +1529,7 @@ inline int run_system_service() {
         ss.dwCurrentState = SERVICE_RUNNING;
         ss.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
         SetServiceStatus(g_ctx.ssh, &ss);
+        DESK2XR_LOG_INFO("[service] Desk2XRHostService running (pid=%lu)", GetCurrentProcessId());
 
         ensure_vdd_extra_resolutions_xml(false);
 
@@ -1549,6 +1580,12 @@ inline int run_system_service() {
                                 CloseHandle(pi.hThread);
                                 childProc = pi.hProcess;
                                 childSession = sid;
+                                DESK2XR_LOG_INFO("[service] Launched system-agent in console session %lu (pid=%lu)",
+                                                 static_cast<unsigned long>(sid),
+                                                 static_cast<unsigned long>(pi.dwProcessId));
+                            } else {
+                                DESK2XR_LOG_ERR("[service] CreateProcessAsUserW failed (session=%lu err=%lu)",
+                                                static_cast<unsigned long>(sid), GetLastError());
                             }
                         }
                         CloseHandle(hDupTok);
@@ -1559,6 +1596,7 @@ inline int run_system_service() {
         }
 
         stopChild();
+        DESK2XR_LOG_INFO("[service] Desk2XRHostService stopped");
         if (g_ctx.stopEv) CloseHandle(g_ctx.stopEv);
         if (g_ctx.globalAgentStop) CloseHandle(g_ctx.globalAgentStop);
 

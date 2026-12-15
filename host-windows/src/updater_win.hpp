@@ -10,6 +10,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include "logger_win.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -976,9 +978,8 @@ private:
             CloseHandle(sei.hProcess);
         }
         spawn_relaunch_watchdog(setupPid, expected_post_install_exe_path(userOnly));
-        std::printf("[updater] Installer v%s launched (userOnly=%d pid=%lu)\n",
-                    job.latest_version.c_str(), userOnly ? 1 : 0, static_cast<unsigned long>(setupPid));
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[updater] Installer v%s launched (userOnly=%d pid=%lu)",
+                         job.latest_version.c_str(), userOnly ? 1 : 0, static_cast<unsigned long>(setupPid));
         CoUninitialize();
     }
 

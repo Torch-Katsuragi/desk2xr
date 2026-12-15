@@ -4,7 +4,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shlobj.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -34,6 +36,86 @@ inline std::string wide_to_utf8_log(const std::wstring& w) {
     return out;
 }
 
+inline std::string get_programdata_desk2xr_dir() {
+    std::wstring baseW;
+    wchar_t* p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &p)) && p) {
+        baseW = p;
+        CoTaskMemFree(p);
+    } else {
+        baseW = L"C:\\ProgramData";
+    }
+    while (!baseW.empty() && (baseW.back() == L'\\' || baseW.back() == L'/')) {
+        baseW.pop_back();
+    }
+    std::wstring dirW = baseW + L"\\Desk2XRHost";
+    CreateDirectoryW(dirW.c_str(), nullptr);
+    return wide_to_utf8_log(dirW);
+}
+
+inline std::string read_log_file_tail_utf8(const std::wstring& pathW, size_t maxLines = 200, size_t maxBytes = 65536) {
+    if (pathW.empty() || maxLines == 0 || maxBytes == 0) return {};
+    HANDLE hFile = CreateFileW(
+        pathW.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return {};
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0) {
+        CloseHandle(hFile);
+        return {};
+    }
+    LONGLONG startOff = 0;
+    if (fileSize.QuadPart > static_cast<LONGLONG>(maxBytes)) {
+        startOff = fileSize.QuadPart - static_cast<LONGLONG>(maxBytes);
+    }
+    LARGE_INTEGER liPos{};
+    liPos.QuadPart = startOff;
+    SetFilePointerEx(hFile, liPos, nullptr, FILE_BEGIN);
+
+    DWORD toRead = static_cast<DWORD>(std::min<LONGLONG>(fileSize.QuadPart - startOff, static_cast<LONGLONG>(maxBytes)));
+    std::string buf(toRead, '\0');
+    DWORD got = 0;
+    if (!ReadFile(hFile, buf.data(), toRead, &got, nullptr)) {
+        CloseHandle(hFile);
+        return {};
+    }
+    CloseHandle(hFile);
+    buf.resize(got);
+    if (buf.empty()) return {};
+
+    if (startOff > 0) {
+        size_t firstNl = buf.find('\n');
+        if (firstNl != std::string::npos && firstNl + 1 < buf.size()) {
+            buf.erase(0, firstNl + 1);
+        }
+    }
+
+    size_t lines = 0;
+    size_t cutPos = 0;
+    for (size_t i = buf.size(); i > 0; --i) {
+        if (buf[i - 1] == '\n') {
+            if (i < buf.size()) {
+                ++lines;
+                if (lines >= maxLines) {
+                    cutPos = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (cutPos > 0) {
+        buf.erase(0, cutPos);
+    }
+    return buf;
+}
+
 class HostLogger {
 public:
     static HostLogger& instance() {
@@ -41,7 +123,7 @@ public:
         return inst;
     }
 
-    void init(const std::string& dataDirUtf8) {
+    void init(const std::string& dataDirUtf8, const wchar_t* baseNameW = L"desk2xr-host") {
         std::lock_guard<std::mutex> lk(mu_);
         close_unlocked();
 
@@ -62,9 +144,10 @@ public:
         std::wstring logsDirW = baseW + L"\\logs";
         CreateDirectoryW(logsDirW.c_str(), nullptr);
 
+        std::wstring logName = (baseNameW && *baseNameW) ? baseNameW : L"desk2xr-host";
         logDirW_ = logsDirW;
-        logPathW_ = logsDirW + L"\\desk2xr-host.log";
-        prevLogPathW_ = logsDirW + L"\\desk2xr-host.prev.log";
+        logPathW_ = logsDirW + L"\\" + logName + L".log";
+        prevLogPathW_ = logsDirW + L"\\" + logName + L".prev.log";
 
         rotate_if_needed_unlocked();
         file_ = _wfopen(logPathW_.c_str(), L"ab");
@@ -292,25 +375,23 @@ inline bool test_logger_self_test() {
     std::wstring testDirW = std::wstring(tmpBase, n) + L"desk2xr_logger_selftest_" + std::to_wstring(GetCurrentProcessId());
     CreateDirectoryW(testDirW.c_str(), nullptr);
 
-    HostLogger::instance().init(wide_to_utf8_log(testDirW));
+    HostLogger::instance().init(wide_to_utf8_log(testDirW), L"desk2xr-selftest");
     HostLogger::instance().write("INFO", "self-test logger probe: %s", arch.c_str());
+    HostLogger::instance().write("INFO", "self-test tail line 2");
     std::wstring logFile = HostLogger::instance().log_path_w();
     HostLogger::instance().shutdown();
 
     bool ok = false;
-    FILE* f = _wfopen(logFile.c_str(), L"rb");
-    if (f) {
-        char buf[512]{};
-        size_t got = std::fread(buf, 1, sizeof(buf) - 1, f);
-        std::fclose(f);
-        std::string content(buf, got);
-        ok = (content.find("self-test logger probe") != std::string::npos) &&
-             (content.find("[INFO]") != std::string::npos);
-    }
+    std::string content = read_log_file_tail_utf8(logFile, 10, 4096);
+    std::string tail1 = read_log_file_tail_utf8(logFile, 1, 4096);
+    ok = (content.find("self-test logger probe") != std::string::npos) &&
+         (content.find("[INFO]") != std::string::npos) &&
+         (tail1.find("self-test tail line 2") != std::string::npos) &&
+         (tail1.find("self-test logger probe") == std::string::npos);
 
     std::wstring logsSubW = testDirW + L"\\logs";
     DeleteFileW(logFile.c_str());
-    DeleteFileW((logsSubW + L"\\desk2xr-host.prev.log").c_str());
+    DeleteFileW((logsSubW + L"\\desk2xr-selftest.prev.log").c_str());
     RemoveDirectoryW(logsSubW.c_str());
     RemoveDirectoryW(testDirW.c_str());
     return ok;

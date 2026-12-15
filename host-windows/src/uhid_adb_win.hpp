@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "qos_win.hpp"
+#include "logger_win.hpp"
 
 namespace desk2xr {
 
@@ -704,8 +705,7 @@ private:
             std::lock_guard<std::mutex> lk(m_mtx);
             m_lastSerial = serial;
         }
-        std::printf("[uhid] Spatial Mouse + Keyboard registered via ADB (%s)\n", serial.c_str());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[uhid] Spatial Mouse + Keyboard registered via ADB (%s)", serial.c_str());
         return true;
     }
 

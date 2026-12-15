@@ -282,6 +282,8 @@ public:
             int sw = std::clamp(mon.width, 64, 3840);
             int sh = std::clamp(mon.height, 64, 2160);
             if (SysBridgeClient::instance().copy_secure_letterboxed(sw, sh, secBgra, shmSeq, vp, capRc) &&
+                detail::WinlogonCapturer::is_bgra_mostly_nonblack(
+                    secBgra.data(), sw, sh, static_cast<size_t>(sw) * 4u) &&
                 encode_bgra_buffer_to_jpeg(secBgra.data(), sw, sh, sw * 4, quality, outJpeg)) {
                 // Downscale by sampling via existing GpuThumbResources if texture upload is cheap,
                 // or upload to GPU mip chain to keep launcher thumbnail small and fast.

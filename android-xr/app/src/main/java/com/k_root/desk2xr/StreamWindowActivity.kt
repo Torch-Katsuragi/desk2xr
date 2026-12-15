@@ -70,6 +70,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var settingsMonitorItem: MonitorItem? = null
     private var streamWaitBanner: TextView? = null
     private val hasRenderedFirstFrame = AtomicBoolean(false)
+    private val streamDisconnectedOverlay = AtomicBoolean(false)
     private var cachedNullPointerIcon: PointerIcon? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -538,10 +539,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         latestStatsLine = line
         val cb = onStateChanged
         mainHandler.post {
-            if (!hasRenderedFirstFrame.get()) {
+            if (!hasRenderedFirstFrame.get() || streamDisconnectedOverlay.get()) {
                 streamWaitBanner?.let {
                     it.text = if (hostName.isNotEmpty()) "[$hostName] $line" else line
                     if (it.visibility != View.VISIBLE) it.visibility = View.VISIBLE
+                }
+                if (::surfaceView.isInitialized) {
+                    surfaceView.alpha = if (streamDisconnectedOverlay.get()) 0.45f else 1.0f
                 }
             }
             if (isSettingsOverlayVisible()) {
@@ -1512,6 +1516,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             var payloadBuf = ByteArray(524288)
             var consecutiveFailures = 0
             var consecutiveMissingCount = 0
+            var hostAnnouncedShutdown = false
             while (!stopFlag.get() && surfaceReady) {
                 val connAlive = AtomicBoolean(true)
                 var sock: Socket? = null
@@ -1520,7 +1525,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 try {
                     val s = Socket()
                     try { s.sendBufferSize = 32768 } catch (_: Exception) {}
-                    s.connect(InetSocketAddress(hostIp, hostPort), 5000)
+                    val connectTimeoutMs = if (consecutiveFailures > 0 || hostAnnouncedShutdown) 1800 else 5000
+                    s.connect(InetSocketAddress(hostIp, hostPort), connectTimeoutMs)
                     s.tcpNoDelay = true
                     s.soTimeout = 12000
                     sock = s
@@ -1606,6 +1612,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     } else {
                         consecutiveFailures = 0
                         consecutiveMissingCount = 0
+                        hostAnnouncedShutdown = false
                         wasRestoredFromKill = false
                         needKeyframe = true
 
@@ -1768,6 +1775,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             bb.getShort() // reserved
                             val ptsUs = bb.getLong()
                             val payloadLen = bb.getInt()
+                            if ((flags and Desk2XRProtocol.FLAG_HOST_SHUTDOWN) != 0 && payloadLen == 0) {
+                                hostAnnouncedShutdown = true
+                                android.util.Log.i("Desk2XR", "Host announced shutdown [$hostName $srcType:$srcId]")
+                                continue
+                            }
+                            if ((flags and Desk2XRProtocol.FLAG_HOST_SHUTDOWN_CANCELLED) != 0 && payloadLen == 0) {
+                                hostAnnouncedShutdown = false
+                                android.util.Log.i("Desk2XR", "Host cancelled shutdown [$hostName $srcType:$srcId]")
+                                continue
+                            }
                             if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) break
 
                             if (payloadLen > payloadBuf.size) {
@@ -1903,6 +1920,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     mainHandler.post { finishAndRemoveTask() }
                     break
                 }
+                if (hostAnnouncedShutdown && !pendingHandover) {
+                    val stillUp = Desk2XRProtocol.fetchHostInfo(hostIp, hostPort, 450) != null
+                    if (!stillUp) {
+                        android.util.Log.i("Desk2XR", "Host shutdown confirmed by signal loss [$hostName $srcType:$srcId]; closing immediately")
+                        StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                        mainHandler.post { finishAndRemoveTask() }
+                        break
+                    }
+                }
+                if (!pendingHandover) {
+                    streamDisconnectedOverlay.set(true)
+                    notifyStatsChanged(AppI18n.s(this).streamReconnecting)
+                }
 
                 var sourceMissing = false
                 var hostReachable = false
@@ -1990,11 +2020,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                 if (!hostReachable && !wasHandover) {
                     consecutiveFailures++
-                    if (wasRestoredFromKill && consecutiveFailures >= 2) {
+                    if (hostAnnouncedShutdown || (wasRestoredFromKill && consecutiveFailures >= 2) || consecutiveFailures >= 5) {
+                        StreamWindowRegistry.notifySourceInvalidated(hostKey)
                         mainHandler.post { finishAndRemoveTask() }
                         break
                     }
-                    if (consecutiveFailures >= 3) {
+                    if (consecutiveFailures >= 2) {
                         notifyStatsChanged(AppI18n.fmt(AppI18n.s(this).streamHostUnresponsiveFmt, consecutiveFailures))
                     }
                 } else {
@@ -2397,9 +2428,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                         mc.releaseOutputBuffer(outIdx, true)
                         renderedFrames.incrementAndGet()
-                        if (hasRenderedFirstFrame.compareAndSet(false, true)) {
+                        val firstNow = hasRenderedFirstFrame.compareAndSet(false, true)
+                        val reconnectedNow = streamDisconnectedOverlay.compareAndSet(true, false)
+                        if (firstNow || reconnectedNow) {
                             mainHandler.post {
                                 streamWaitBanner?.visibility = View.GONE
+                                if (::surfaceView.isInitialized) {
+                                    surfaceView.alpha = 1.0f
+                                }
                                 refreshSurfacePointerIcon()
                             }
                         }

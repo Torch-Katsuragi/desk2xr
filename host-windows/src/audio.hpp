@@ -12,6 +12,8 @@
 #include <mmreg.h>
 #include <winrt/base.h>
 
+#include "logger_win.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -308,7 +310,7 @@ public:
                     if (set_default_endpoint_all_roles(steamSpk)) {
                         m_origRenderId = curSpk;
                         m_usedVirtualSpeaker = true;
-                        std::printf("[audio] Switched default speaker to Steam Streaming Speakers (PC muted)\n");
+                        DESK2XR_LOG_INFO("[audio] Switched default speaker to Steam Streaming Speakers (PC muted)");
                     }
                 }
             }
@@ -320,12 +322,11 @@ public:
                 if (!curMic.empty() && curMic != steamMic) {
                     if (set_default_endpoint_all_roles(steamMic)) {
                         m_origCaptureId = curMic;
-                        std::printf("[audio] Switched default mic to Steam Streaming Microphone\n");
+                        DESK2XR_LOG_INFO("[audio] Switched default mic to Steam Streaming Microphone");
                     }
                 }
             }
         }
-        std::fflush(stdout);
     }
 
     ~ScopedAudioEndpointSwitch() { restore_all(); }
@@ -342,8 +343,7 @@ public:
         if (set_endpoint_mute(en.get(), curId, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
             m_mutedRenderId = curId;
             m_didMuteEndpoint = true;
-            std::printf("[audio] Muted physical PC speaker endpoint while streaming\n");
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[audio] Muted physical PC speaker endpoint while streaming");
         }
     }
 
@@ -364,8 +364,7 @@ public:
         if (set_endpoint_mute(en.get(), curId, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
             m_mutedRenderId = curId;
             m_didMuteEndpoint = true;
-            std::printf("[audio] Muted newly selected physical PC speaker endpoint\n");
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[audio] Muted newly selected physical PC speaker endpoint");
         }
     }
 
@@ -375,23 +374,22 @@ public:
             winrt::com_ptr<IMMDeviceEnumerator> en;
             if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) && en) {
                 set_endpoint_mute(en.get(), m_mutedRenderId, FALSE, /*onlyIfCurrentlyUnmuted=*/false);
-                std::printf("[audio] Unmuted original PC speaker endpoint\n");
+                DESK2XR_LOG_INFO("[audio] Unmuted original PC speaker endpoint");
             }
             m_mutedRenderId.clear();
             m_didMuteEndpoint = false;
         }
         if (!m_origRenderId.empty()) {
             set_default_endpoint_all_roles(m_origRenderId);
-            std::printf("[audio] Restored original PC speaker endpoint\n");
+            DESK2XR_LOG_INFO("[audio] Restored original PC speaker endpoint");
             m_origRenderId.clear();
         }
         if (!m_origCaptureId.empty()) {
             set_default_endpoint_all_roles(m_origCaptureId);
-            std::printf("[audio] Restored original PC mic endpoint\n");
+            DESK2XR_LOG_INFO("[audio] Restored original PC mic endpoint");
             m_origCaptureId.clear();
         }
         m_usedVirtualSpeaker = false;
-        std::fflush(stdout);
     }
 
 private:
@@ -583,8 +581,7 @@ private:
             if (!try_open_process_loopback(procClient, procCap, hSampleEv)) {
                 break; // Fall back to endpoint loopback on older Windows builds
             }
-            std::printf("[audio] Using Windows Process Loopback (pre-volume/pre-mute 48kHz stereo)\n");
-            std::fflush(stdout);
+            DESK2XR_LOG_INFO("[audio] Using Windows Process Loopback (pre-volume/pre-mute 48kHz stereo)");
             if (mutePc) {
                 epSwitch.enable_endpoint_mute_fallback();
             }

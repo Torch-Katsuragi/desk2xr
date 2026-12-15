@@ -14,6 +14,8 @@
 #include <strmif.h>
 #include <winrt/base.h>
 
+#include "logger_win.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -78,7 +80,7 @@ public:
         }
 
         if (!init_video_processor()) {
-            std::fprintf(stderr, "[encoder] init_video_processor failed\n");
+            DESK2XR_LOG_ERR("[encoder] init_video_processor failed");
             return false;
         }
 
@@ -102,14 +104,14 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
         }
-        std::fprintf(stderr, "[encoder] Hardware MFT failed after retries, falling back to software H.264 MFT\n");
+        DESK2XR_LOG_WARN("[encoder] Hardware MFT failed after retries, falling back to software H.264 MFT");
 
         if (init_mft(false, false)) {
             m_isHardware = false;
             m_isHevc = false;
             return true;
         }
-        std::fprintf(stderr, "[encoder] Software MFT also failed\n");
+        DESK2XR_LOG_ERR("[encoder] Software MFT also failed");
         shutdown();
         return false;
     }

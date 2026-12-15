@@ -1140,6 +1140,12 @@ private:
                     self->show_tray_menu();
                 }
                 return 0;
+            case WM_QUERYENDSESSION:
+                self->m_srv.notify_system_session_ending(true, false);
+                return TRUE;
+            case WM_ENDSESSION:
+                self->m_srv.notify_system_session_ending(false, wParam != FALSE);
+                return 0;
             case WM_CLOSE:
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;

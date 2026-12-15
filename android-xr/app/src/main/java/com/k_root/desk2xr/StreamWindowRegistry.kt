@@ -412,6 +412,52 @@ object StreamWindowRegistry {
         }
     }
 
+    fun closeAllForHost(context: Context, targetHostKey: String) {
+        if (targetHostKey.isEmpty()) return
+        for ((k, _) in pendingLaunches.entries) {
+            if (matchesUriOrAct(k, null, targetHostKey)) {
+                pendingLaunches.remove(k)
+            }
+        }
+        val toFinish = ArrayList<StreamWindowActivity>()
+        for ((k, ref) in active.entries) {
+            val act = ref.get()
+            if (matchesUriOrAct(k, act, targetHostKey)) {
+                active.remove(k, ref)
+                if (isAlive(act) && act != null) {
+                    toFinish.add(act)
+                }
+            }
+        }
+        for (act in toFinish) {
+            act.runOnUiThread {
+                try {
+                    act.finishAndRemoveTask()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val am = context.getSystemService(ActivityManager::class.java)
+        if (am != null) {
+            for (task in am.appTasks) {
+                val info = try {
+                    task.taskInfo
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (!isStreamTask(info)) continue
+                val hKey = extractHostKey(info.baseIntent?.data)
+                if (hKey == targetHostKey) {
+                    try {
+                        task.finishAndRemoveTask()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        notifyListeners()
+    }
+
     fun closeAll(context: Context) {
         pendingLaunches.clear()
         val snapshot = active.values.mapNotNull { it.get() }

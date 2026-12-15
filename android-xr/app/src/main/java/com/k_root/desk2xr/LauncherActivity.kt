@@ -136,6 +136,8 @@ class LauncherActivity : AppCompatActivity() {
     private var isCurrentHostConnected = false
     private var isInitialHostSearching = true
     private val tabOrderKeys = ArrayList<String>()
+    private val activatedSessionHostKeys = LinkedHashSet<String>()
+    private var isManuallyDisconnectedStandby = false
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
@@ -249,7 +251,7 @@ class LauncherActivity : AppCompatActivity() {
         refreshToggleStates()
         updateAudioControlUi()
         updatePcKbControlUi()
-        if (currentHost != null && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
+        if (currentHost != null && !isManuallyDisconnectedStandby && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
             syncSourcesQuietly()
         }
         refreshOnlineHostsQuietly(includeSubnetSweep = false)
@@ -2034,6 +2036,7 @@ class LauncherActivity : AppCompatActivity() {
         iconColorHex: String,
         isActive: Boolean,
         isClickableTab: Boolean,
+        onDisconnect: (() -> Unit)? = null,
         onClick: () -> Unit
     ): View {
         val flarePx = dp(6).toFloat()
@@ -2044,6 +2047,9 @@ class LauncherActivity : AppCompatActivity() {
             resources.displayMetrics
         )
         val tabInsetX = dp(2).toFloat()
+
+        var closeBtnRef: View? = null
+        var closeBtnHovered = false
 
         val container = object : LinearLayout(this) {
             private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2057,6 +2063,38 @@ class LauncherActivity : AppCompatActivity() {
             }
             private val fillPath = Path()
             private val strokePath = Path()
+
+            override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+                val cb = closeBtnRef
+                if (cb != null && onDisconnect != null) {
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                            if (cb.alpha != 1f) {
+                                cb.alpha = 1f
+                                cb.isClickable = true
+                            }
+                            val overClose = ev.x >= cb.left - dp(2) && ev.x <= cb.right + dp(4) &&
+                                ev.y >= cb.top - dp(4) && ev.y <= cb.bottom + dp(4)
+                            if (overClose != closeBtnHovered) {
+                                closeBtnHovered = overClose
+                                cb.invalidate()
+                            }
+                        }
+                        MotionEvent.ACTION_HOVER_EXIT -> {
+                            val outside = ev.x < 0f || ev.x >= width.toFloat() || ev.y < 0f || ev.y >= height.toFloat()
+                            if (outside) {
+                                cb.alpha = 0f
+                                cb.isClickable = false
+                                if (closeBtnHovered) {
+                                    closeBtnHovered = false
+                                    cb.invalidate()
+                                }
+                            }
+                        }
+                    }
+                }
+                return super.dispatchGenericMotionEvent(ev)
+            }
 
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
@@ -2126,7 +2164,8 @@ class LauncherActivity : AppCompatActivity() {
             minimumHeight = dp(38)
             val topPad = dp(if (isActive) 8 else 10)
             val botPad = dp(if (isActive) 8 else 7)
-            setPadding(dp(15), topPad, dp(15), botPad)
+            val rightPad = if (onDisconnect != null) dp(10) else dp(15)
+            setPadding(dp(15), topPad, rightPad, botPad)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2153,6 +2192,51 @@ class LauncherActivity : AppCompatActivity() {
             )
             maxLines = 1
         })
+
+        if (onDisconnect != null) {
+            val closeBtn = object : View(this) {
+                private val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#33FFFFFF")
+                    style = Paint.Style.FILL
+                }
+                private val xPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isActive) "#CBD5E1" else "#94A3B8")
+                    style = Paint.Style.STROKE
+                    strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.6f, resources.displayMetrics)
+                    strokeCap = Paint.Cap.ROUND
+                }
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    val w = width.toFloat()
+                    val h = height.toFloat()
+                    if (w <= 0f || h <= 0f) return
+                    val cx = w * 0.5f
+                    val cy = h * 0.5f
+                    if (closeBtnHovered) {
+                        canvas.drawCircle(cx, cy, minOf(w, h) * 0.44f, circlePaint)
+                    }
+                    val arm = minOf(w, h) * 0.22f
+                    xPaint.color = Color.parseColor(
+                        if (closeBtnHovered) "#FFFFFF" else if (isActive) "#CBD5E1" else "#94A3B8"
+                    )
+                    canvas.drawLine(cx - arm, cy - arm, cx + arm, cy + arm, xPaint)
+                    canvas.drawLine(cx - arm, cy + arm, cx + arm, cy - arm, xPaint)
+                }
+            }.apply {
+                alpha = 0f
+                isClickable = false
+                isFocusable = false
+                contentDescription = "Disconnect"
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                    leftMargin = dp(6)
+                }
+                setOnClickListener {
+                    onDisconnect.invoke()
+                }
+            }
+            closeBtnRef = closeBtn
+            container.addView(closeBtn)
+        }
         return container
     }
 
@@ -2241,6 +2325,7 @@ class LauncherActivity : AppCompatActivity() {
                 val openCnt = StreamWindowRegistry.openCountForHost(key)
                 val hasMediaOrInput = (AudioBridge.isActiveForHost(key) && (AudioBridge.speakerOn || AudioBridge.micOn)) ||
                     (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
+                val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
 
                 val labelText = buildString {
                     append(disc.name)
@@ -2261,7 +2346,8 @@ class LauncherActivity : AppCompatActivity() {
                         transportKind = transportKind,
                         iconColorHex = iconColorHex,
                         isActive = isCur,
-                        isClickableTab = !isCur
+                        isClickableTab = !isCur,
+                        onDisconnect = if (isSessionActivated) ({ disconnectHostTab(disc) }) else null
                     ) {
                         connectToHost(disc)
                     }
@@ -2587,7 +2673,67 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun disconnectHostTab(disc: DiscoveredHost) {
+        val key = disc.hostId.ifEmpty { disc.ip }
+        val wasCurrent = (currentHostKey() == key && isCurrentHostConnected)
+        val tok = HostStore.findToken(prefs, disc) ?: (if (wasCurrent) currentToken() else null)
+        val targetIp = (if (wasCurrent) currentHost?.ip else null)?.ifEmpty { disc.ip } ?: disc.ip
+
+        activatedSessionHostKeys.remove(key)
+        if (wasCurrent) {
+            closeAllMonitorSettings()
+        }
+        StreamWindowRegistry.closeAllForHost(this, key)
+        if (AudioBridge.isActiveForHost(key)) {
+            prefs.edit().putBoolean("speaker_on", false).apply()
+            AudioBridge.stopAll()
+        }
+        if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) {
+            PcKeyboardBridge.stop(restoreKeyboard = true)
+        }
+
+        if (wasCurrent) {
+            isManuallyDisconnectedStandby = true
+            isCurrentHostConnected = false
+            currentHost = null
+            lastConnectedIp = ""
+            lastMonitors = emptyList()
+            lastSources = null
+            lastDisplayState = null
+            hostUpdateStatus = HostUpdateStatus()
+            updateHostUpdateBannerUi()
+            displayCanvas.clearThumbnails()
+            displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            sourcesContainer.removeAllViews()
+            val s = AppI18n.s(this)
+            appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, 0, if (isAppWindowsExpanded) "▴" else "▾")
+            updateDisplayControlUi(
+                DisplayState(vddAvailable = false, arOnlyMode = false, virtualCount = 0, physicalActiveCount = 1)
+            )
+            updateBulkMonitorButton()
+            updateAudioControlUi()
+            updatePcKbControlUi()
+            val isJa = AppI18n.resolvedCode(this) == "ja"
+            statusText.text = if (isJa) {
+                "${disc.name} との接続を終了しました — 上のPCタブを選択すると接続します"
+            } else {
+                "Disconnected from ${disc.name} — select a PC tab above to connect"
+            }
+        }
+        updateHostTabsUi()
+
+        if (!tok.isNullOrEmpty() && targetIp.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    Desk2XRProtocol.disconnectHostSession(targetIp, disc.port, tok)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     private fun connectToHost(host: DiscoveredHost) {
+        isManuallyDisconnectedStandby = false
         val prevHostKey = currentHostKey()
         currentHost = host
         val token = HostStore.findToken(prefs, host)
@@ -2677,6 +2823,7 @@ class LauncherActivity : AppCompatActivity() {
                 }
 
                 currentHost = activeHost
+                activatedSessionHostKeys.add(activeHostKey)
                 HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
                 upsertOnlineHost(activeHost)
                 lastMonitors = finalRes.monitors
@@ -3620,6 +3767,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun syncSourcesQuietly() {
+        if (isManuallyDisconnectedStandby && currentHost == null) return
         if (!quietSyncInFlight.compareAndSet(false, true)) return
         scope.launch {
             try {
@@ -3666,6 +3814,7 @@ class LauncherActivity : AppCompatActivity() {
                         a.id != b.id || a.width != b.width || a.height != b.height || a.x != b.x || a.y != b.y
                     }
                 currentHost = activeHost
+                activatedSessionHostKeys.add(activeHost.hostId.ifEmpty { activeHost.ip })
                 HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
                 upsertOnlineHost(activeHost)
                 lastMonitors = res.monitors
@@ -3733,7 +3882,7 @@ class LauncherActivity : AppCompatActivity() {
                 val ip = h?.ip ?: lastConnectedIp
                 val token = currentToken()
                 if (ip.isEmpty() || token.isNullOrEmpty()) {
-                    if (HostStore.getLastHost(prefs)?.token != null) {
+                    if (!isManuallyDisconnectedStandby && HostStore.getLastHost(prefs)?.token != null) {
                         syncSourcesQuietly()
                     }
                     continue
@@ -4135,7 +4284,7 @@ class LauncherActivity : AppCompatActivity() {
                 delay(3000)
                 if (!isActivityVisible) continue
                 tick++
-                if (tick % 2 == 0 && !isBusyTopology && currentHost != null) {
+                if (tick % 2 == 0 && !isBusyTopology && currentHost != null && !isManuallyDisconnectedStandby) {
                     syncSourcesQuietly()
                 }
                 val ip = lastConnectedIp

@@ -254,15 +254,13 @@ public:
             sent += n;
         }
 
-        std::printf("[kb_bridge] Session started (%s)\n", clientIp.c_str());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[kb_bridge] Session started (%s)", clientIp.c_str());
 
         SessionCtx ctx(s, clientIp, uiLang, sessionAlive, serverStop, std::move(isStreamFocusedFn), adbPath, std::move(onExternalXrFocusFn));
         ctx.run_loop();
 
         clear_active_if(&sessionAlive);
-        std::printf("[kb_bridge] Session ended (%s)\n", clientIp.c_str());
-        std::fflush(stdout);
+        DESK2XR_LOG_INFO("[kb_bridge] Session ended (%s)", clientIp.c_str());
     }
 
 private:
