@@ -45,10 +45,10 @@ Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니�
 
 Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 참여**할 수 있습니다.
 
-1. **XREAL AURA / Android XR 또는 일반 Android 11+ 스마트폰·태블릿에 Desk2XR 설치** *(Google Play 스토어 이용을 적극 권장)*:
-   - 먼저 기기와 동일한 Google 계정으로 [**테스터 Google 그룹**](https://groups.google.com/g/desk2xr-testers)에 가입합니다.
-   - 다음으로 [**Google Play 옵트인 페이지**](https://play.google.com/apps/testing/com.k_root.desk2xr)(가입 후 [Play 스토어 바로가기](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)도 이용 가능)를 열어 테스터로 참여하고 설치합니다([35개 언어 베타 가이드](https://torch-katsuragi.github.io/desk2xr/beta/) 참조). **XR 헤드셋이 없는 일반 Android 11+ 스마트폰·태블릿 참여도 대환영합니다** (Windows PC용 무선/USB 보조 모니터로 동작하며, 14일간 설치 유지는 Google Play 정식 출시 요건인 '테스터 12명 × 14일' 달성에 큰 도움이 됩니다).
-   - *(정식 출시를 위한 12명 조건 달성을 위해 가급적 위 Google Play 경로로 참여해 주세요! Play 스토어가 없는 기기용으로 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.6.apk`도 제공합니다.)*
+1. **XREAL AURA / Android XR에 Desk2XR 설치** *(Google Play 스토어 이용을 적극 권장)*:
+   - 먼저 헤드셋과 동일한 Google 계정으로 [**테스터 Google 그룹**](https://groups.google.com/g/desk2xr-testers)에 가입합니다.
+   - 다음으로 [**Google Play 옵트인 페이지**](https://play.google.com/apps/testing/com.k_root.desk2xr)(가입 후 [Play 스토어 바로가기](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)도 이용 가능)를 열어 테스터로 참여하고 Google Play에서 설치합니다([35개 언어 베타 가이드](https://torch-katsuragi.github.io/desk2xr/beta/) 참조).
+   - *(정식 출시를 위한 '테스터 12명 × 14일' 조건 달성을 위해 가급적 위 Google Play 경로로 참여해 주세요! Play 스토어가 없는 기기용으로 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v0.3.6.apk`도 제공합니다.)*
 2. **Windows 10 / 11 PC에 호스트 설치**:
    - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드해 실행합니다(자동 실행, 방화벽, 선택적 UAC 시스템 서비스, MttVDD 가상 모니터, 원탭 호스트 자동 업데이트 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
 3. **QR 스캔 및 모니터 열기**:
@@ -77,7 +77,7 @@ Desk2XR을 사용하면 **PC 1**에만 연결된 물리 키보드와 마우스 1
 ## 시스템 요구 사항
 
 - **Windows PC (호스트)**: Windows 10 / 11 (x64). NVIDIA GPU(NVENC 10-bit HEVC 권장) 또는 Intel/AMD Media Foundation 지원 GPU. 가상 모니터용 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)(설치 마법사/스크립트로 설치 가능).
-- **Android XR / Android (클라이언트)**: Android 11 (API 30) 이상 — XREAL AURA 등 Android XR 기기 및 일반 Android 스마트폰·태블릿(무선/USB Windows 보조 모니터로 동작).
+- **Android XR (클라이언트)**: Android 11 (API 30) 이상 / Android XR 기기(예: XREAL AURA).
 
 ## 소스에서 빌드
 

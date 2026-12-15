@@ -45,10 +45,10 @@
 
 Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开发者手动邀请：
 
-1. **在 XREAL AURA / Android XR 或任意 Android 11+ 手机/平板安装 Desk2XR** *（强烈建议通过 Google Play 商店安装）*：
-   - 首先使用与设备相同的 Google 账号加入[**测试者 Google 群组**](https://groups.google.com/g/desk2xr-testers)。
-   - 接着打开 [**Google Play 加入测试页面**](https://play.google.com/apps/testing/com.k_root.desk2xr)（加入后也可直接访问 [Play 商店页面](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)），成为测试员并安装（详见[35 种语言指南](https://torch-katsuragi.github.io/desk2xr/beta/)）。**即使没有 XR 头显，普通的 Android 11+ 手机和平板同样可以参与测试**（可作为 Windows 电脑的无线/USB 副屏使用，保持安装 14 天有助于满足 Google Play 正式上架的「12 名测试者 × 14 天」要求）。
-   - *（为助力达到正式版发布所需的 12 人测试门槛，请尽量优先通过上方 Google Play 参与！无 Play 商店的设备也可从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v0.3.6.apk`。）*
+1. **在 XREAL AURA / Android XR 设备安装 Desk2XR** *（强烈建议通过 Google Play 商店安装）*：
+   - 首先使用与头显端相同的 Google 账号加入[**测试者 Google 群组**](https://groups.google.com/g/desk2xr-testers)。
+   - 接着打开 [**Google Play 加入测试页面**](https://play.google.com/apps/testing/com.k_root.desk2xr)（加入后也可直接访问 [Play 商店页面](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)），成为测试员并直接从 Play 商店安装（详见[35 种语言指南](https://torch-katsuragi.github.io/desk2xr/beta/)）。
+   - *（为助力达成正式版发布所需的「12 名测试者 × 14 天」门槛，请尽量优先通过上方 Google Play 参与！无 Play 商店的设备也可从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v0.3.6.apk`。）*
 2. **在 Windows 10 / 11 PC 安装主机端**：
    - 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载并运行 [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（向导可一键配置开机启动、防火墙、可选 UAC 系统服务、MttVDD 虚拟屏及一键自我更新；亦提供免安装 `Desk2XRHost-Windows-x64.zip`）。
 3. **扫码配对并展开显示器**：
@@ -77,7 +77,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 ## 运行要求
 
 - **Windows PC（主机端）**：Windows 10 / 11 (x64)。推荐使用 NVIDIA 显卡（NVENC 10-bit HEVC），兼容 Intel/AMD Media Foundation 硬件编码。虚拟屏可选 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)。
-- **Android XR / Android（客户端）**：Android 11 (API 30)+ — 支持 XREAL AURA 等 Android XR 设备，以及普通 Android 手机和平板（可作为便携 Windows 副屏）。
+- **Android XR（客户端）**：Android 11 (API 30)+ / Android XR 设备（如 XREAL AURA）。
 
 ## 从源码构建
 

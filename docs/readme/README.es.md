@@ -45,10 +45,10 @@ En lugar de aislarte en un entorno Full Space cerrado, Desk2XR permite colocar p
 
 La beta cerrada en Google Play (`Alpha`) es **de acceso inmediato y autoservicio** — sin esperar invitación manual:
 
-1. **Instalar Desk2XR en XREAL AURA / Android XR — o cualquier teléfono/tablet Android 11+** *(se recomienda encarecidamente Google Play Store)*:
-   - Primero únete al [**Grupo Google de testers**](https://groups.google.com/g/desk2xr-testers) con la misma cuenta de Google iniciada en tu dispositivo.
-   - Después abre la [**página de suscripción de Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (o el [enlace directo de Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) tras unirte) para participar e instalar Desk2XR (consulta también la [guía en 35 idiomas](https://torch-katsuragi.github.io/desk2xr/beta/)). **Los teléfonos y tablets Android 11+ estándar son bienvenidos**: Desk2XR funciona en ellos como segundo monitor portátil de Windows, y mantenerla instalada 14 días ayuda directamente a desbloquear la publicación en Play Store (requisito de 12 testers × 14 días).
-   - *(Si puedes, elige Google Play arriba para que tu instalación cuente hacia los 12 testers necesarios. Para dispositivos sin Play Store, `Desk2XR-AndroidXR-v0.3.6.apk` sigue disponible en [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+1. **Instalar Desk2XR en XREAL AURA / Android XR** *(se recomienda encarecidamente Google Play Store)*:
+   - Primero únete al [**Grupo Google de testers**](https://groups.google.com/g/desk2xr-testers) con la misma cuenta de Google iniciada en tu visor.
+   - Después abre la [**página de suscripción de Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (o el [enlace directo de Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) tras unirte) para participar e instalar Desk2XR desde Play Store (consulta también la [guía en 35 idiomas](https://torch-katsuragi.github.io/desk2xr/beta/)).
+   - *(Si puedes, elige Google Play arriba para que tu instalación cuente hacia el requisito de 12 testers × 14 días. Para dispositivos sin Play Store, `Desk2XR-AndroidXR-v0.3.6.apk` sigue disponible en [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Instalar Host Windows en tu PC Windows 10 / 11**:
    - Descarga y ejecuta [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configura inicio automático, firewall, servicio UAC opcional, pantallas MttVDD y autoactualización; también disponible `Desk2XRHost-Windows-x64.zip`).
 3. **Escanear QR y abrir tus monitores**:
@@ -77,7 +77,7 @@ Con Desk2XR, un único teclado y ratón conectados solo a **PC 1** pueden contro
 ## Requisitos
 
 - **PC Windows (Host)**: Windows 10 / 11 (x64). Se recomienda GPU NVIDIA (NVENC HEVC 10 bits), compatible con Media Foundation en Intel/AMD. [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) opcional para pantallas virtuales.
-- **Android XR / Android (Cliente)**: Android 11 (API 30)+ — dispositivos Android XR (p. ej. XREAL AURA) y teléfonos/tablets Android estándar (segundo monitor Windows).
+- **Android XR (Cliente)**: Android 11 (API 30)+ / dispositivo Android XR (p. ej. XREAL AURA).
 
 ## Compilar desde el código fuente
 
