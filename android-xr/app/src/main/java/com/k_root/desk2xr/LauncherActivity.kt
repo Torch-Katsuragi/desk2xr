@@ -3502,7 +3502,7 @@ class LauncherActivity : AppCompatActivity() {
                     refreshToggleStates()
                 }
             } catch (e: Exception) {
-                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).modeSwitchErrorFmt, e.message ?: "")
+                statusText.text = formatModeSwitchError(e.message ?: "")
             } finally {
                 isBusyTopology = false
                 restoringHostKeys.remove(hKey)
@@ -4073,11 +4073,23 @@ class LauncherActivity : AppCompatActivity() {
                     AppI18n.fmt(uiS.normalModeRunningFmt, ip, st.physicalActiveCount, st.virtualCount)
                 }
             } catch (e: Exception) {
-                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).modeSwitchErrorFmt, e.message ?: "")
+                statusText.text = formatModeSwitchError(e.message ?: "")
             } finally {
                 isBusyTopology = false
             }
         }
+    }
+
+    private fun formatModeSwitchError(rawMsg: String): String {
+        if (rawMsg.contains("secure_desktop_active") || rawMsg.contains("_failed_5")) {
+            val isJa = AppI18n.resolvedCode(this) == "ja"
+            return if (isJa) {
+                "PC側でUACまたはロック画面が表示中のため、完了後にモードを切り替えてください"
+            } else {
+                "UAC or Lock Screen is active on PC — finish or dismiss it before switching display mode"
+            }
+        }
+        return AppI18n.fmt(AppI18n.s(this).modeSwitchErrorFmt, rawMsg)
     }
 
     private fun applyTopologyRefreshResult(ip: String, st: DisplayState, res: SourcesResult) {

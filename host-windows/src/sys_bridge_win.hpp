@@ -988,16 +988,21 @@ private:
             return false;
         }
 
-        winrt::com_ptr<IDXGIAdapter1> originAdapter;
-        winrt::com_ptr<IDXGIOutput> originOut;
-        DXGI_OUTPUT_DESC originDesc{};
+        struct AdapterCand {
+            winrt::com_ptr<IDXGIAdapter1> adapter;
+            DXGI_ADAPTER_DESC1 desc{};
+            SIZE_T score = 0;
+        };
+        struct OutputCand {
+            winrt::com_ptr<IDXGIAdapter1> owner;
+            DXGI_ADAPTER_DESC1 ownerDesc{};
+            winrt::com_ptr<IDXGIOutput> output;
+            DXGI_OUTPUT_DESC desc{};
+            bool containsOrigin = false;
+        };
 
-        winrt::com_ptr<IDXGIAdapter1> fallbackAdapter;
-        winrt::com_ptr<IDXGIOutput> fallbackOut;
-        DXGI_OUTPUT_DESC fallbackDesc{};
-
-        winrt::com_ptr<IDXGIAdapter1> bestRenderAdapter;
-        SIZE_T bestScore = 0;
+        std::vector<AdapterCand> adapters;
+        std::vector<OutputCand> outputs;
 
         for (UINT ai = 0; ; ++ai) {
             winrt::com_ptr<IDXGIAdapter1> adapter;
@@ -1008,73 +1013,103 @@ private:
             bool knownGpuVendor = (ad.VendorId == 0x10DE || ad.VendorId == 0x1002 || ad.VendorId == 0x8086);
             SIZE_T score = (ad.DedicatedVideoMemory > 0)
                 ? ad.DedicatedVideoMemory
-                : (knownGpuVendor ? (ad.SharedSystemMemory / 4 + 1) : 0);
-            if (knownGpuVendor && score >= bestScore) {
-                bestScore = score;
-                bestRenderAdapter = adapter;
-            }
+                : (knownGpuVendor ? (ad.SharedSystemMemory / 4 + 1) : 1);
+            adapters.push_back({ adapter, ad, score });
 
             for (UINT oi = 0; ; ++oi) {
                 winrt::com_ptr<IDXGIOutput> output;
                 if (adapter->EnumOutputs(oi, output.put()) == DXGI_ERROR_NOT_FOUND) break;
                 DXGI_OUTPUT_DESC od{};
                 if (FAILED(output->GetDesc(&od)) || !od.AttachedToDesktop) continue;
-                if (!fallbackOut) {
-                    fallbackAdapter = adapter;
-                    fallbackOut = output;
-                    fallbackDesc = od;
-                }
-                if (od.DesktopCoordinates.left <= 0 && od.DesktopCoordinates.right > 0 &&
-                    od.DesktopCoordinates.top <= 0 && od.DesktopCoordinates.bottom > 0 && !originOut) {
-                    originAdapter = adapter;
-                    originOut = output;
-                    originDesc = od;
-                }
+                bool orig = (od.DesktopCoordinates.left <= 0 && od.DesktopCoordinates.right > 0 &&
+                             od.DesktopCoordinates.top <= 0 && od.DesktopCoordinates.bottom > 0);
+                outputs.push_back({ adapter, ad, output, od, orig });
             }
         }
 
-        winrt::com_ptr<IDXGIAdapter1> targetOwner = originOut ? originAdapter : fallbackAdapter;
-        winrt::com_ptr<IDXGIOutput> targetOut = originOut ? originOut : fallbackOut;
-        const DXGI_OUTPUT_DESC& targetDesc = originOut ? originDesc : fallbackDesc;
-        if (!targetOut || !targetOwner) {
+        if (outputs.empty() || adapters.empty()) {
             m_lastHr = DXGI_ERROR_NOT_FOUND;
             return false;
         }
 
+        std::stable_sort(adapters.begin(), adapters.end(), [](const AdapterCand& a, const AdapterCand& b) {
+            return a.score > b.score;
+        });
+        std::stable_sort(outputs.begin(), outputs.end(), [](const OutputCand& a, const OutputCand& b) {
+            if (a.containsOrigin != b.containsOrigin) return a.containsOrigin && !b.containsOrigin;
+            return false;
+        });
+
+        auto sameLuid = [](const LUID& a, const LUID& b) {
+            return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+        };
+
         HRESULT tryHr = E_FAIL;
+        bool ready = false;
         bool usedRenderFallback = false;
-        bool ok = try_duplicate_with_adapter(targetOwner.get(), targetOut.get(), tryHr);
-        if (!ok && bestRenderAdapter && bestRenderAdapter.get() != targetOwner.get()) {
-            HRESULT fallbackHr = E_FAIL;
-            ok = try_duplicate_with_adapter(bestRenderAdapter.get(), targetOut.get(), fallbackHr);
-            if (ok) {
-                usedRenderFallback = true;
-            } else {
-                tryHr = fallbackHr;
+        DXGI_OUTPUT_DESC chosenOutDesc{};
+        DXGI_ADAPTER_DESC1 chosenAdapterDesc{};
+
+        auto tryCandidate = [&](IDXGIAdapter1* devAdapter, const DXGI_ADAPTER_DESC1& devDesc,
+                                const OutputCand& outCand, bool isFallback) -> bool {
+            HRESULT candHr = E_FAIL;
+            if (!try_duplicate_with_adapter(devAdapter, outCand.output.get(), candHr)) {
+                tryHr = candHr;
+                return false;
             }
+            int cw = std::clamp<int>(outCand.desc.DesktopCoordinates.right - outCand.desc.DesktopCoordinates.left,
+                                     1, static_cast<int>(SYS_MAX_FRAME_W));
+            int ch = std::clamp<int>(outCand.desc.DesktopCoordinates.bottom - outCand.desc.DesktopCoordinates.top,
+                                     1, static_cast<int>(SYS_MAX_FRAME_H));
+            if (!create_staging_for_format(DXGI_FORMAT_B8G8R8A8_UNORM, cw, ch)) {
+                m_dup = nullptr;
+                m_staging = nullptr;
+                m_context = nullptr;
+                m_device = nullptr;
+                m_stagingFmt = DXGI_FORMAT_UNKNOWN;
+                tryHr = E_FAIL;
+                return false;
+            }
+            chosenOutDesc = outCand.desc;
+            chosenAdapterDesc = devDesc;
+            usedRenderFallback = isFallback;
+            m_dupLeft = outCand.desc.DesktopCoordinates.left;
+            m_dupTop = outCand.desc.DesktopCoordinates.top;
+            m_dupW = cw;
+            m_dupH = ch;
+            return true;
+        };
+
+        for (const auto& outCand : outputs) {
+            if (tryCandidate(outCand.owner.get(), outCand.ownerDesc, outCand, false)) {
+                ready = true;
+                break;
+            }
+            for (const auto& adCand : adapters) {
+                if (sameLuid(adCand.desc.AdapterLuid, outCand.ownerDesc.AdapterLuid)) continue;
+                if (tryCandidate(adCand.adapter.get(), adCand.desc, outCand, true)) {
+                    ready = true;
+                    break;
+                }
+            }
+            if (ready) break;
         }
-        if (!ok) {
+
+        if (!ready) {
             m_lastHr = tryHr;
             if (HostLogger::instance().should_log_throttled("sys_dxgi_init_fail", 3000)) {
-                DESK2XR_LOG_WARN("[sys_bridge] WinlogonCapturer ensure_dxgi failed (hr=0x%08lX)",
-                                 static_cast<unsigned long>(tryHr));
+                DESK2XR_LOG_WARN("[sys_bridge] WinlogonCapturer ensure_dxgi failed (outputs=%zu adapters=%zu hr=0x%08lX)",
+                                 outputs.size(), adapters.size(), static_cast<unsigned long>(tryHr));
             }
             return false;
         }
 
-        m_dupLeft = targetDesc.DesktopCoordinates.left;
-        m_dupTop = targetDesc.DesktopCoordinates.top;
-        m_dupW = std::clamp<int>(targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left, 1, static_cast<int>(SYS_MAX_FRAME_W));
-        m_dupH = std::clamp<int>(targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top, 1, static_cast<int>(SYS_MAX_FRAME_H));
-
-        if (!create_staging_for_format(DXGI_FORMAT_B8G8R8A8_UNORM, m_dupW, m_dupH)) {
-            reset();
-            return false;
-        }
+        (void)chosenOutDesc;
         m_sentInitialNudge = false;
         m_lastHr = S_OK;
-        DESK2XR_LOG_INFO("[sys_bridge] WinlogonCapturer DXGI ready (%dx%d at %d,%d cross_adapter=%d)",
-                         m_dupW, m_dupH, m_dupLeft, m_dupTop, usedRenderFallback ? 1 : 0);
+        DESK2XR_LOG_INFO("[sys_bridge] WinlogonCapturer DXGI ready (%dx%d at %d,%d cross_adapter=%d adapter=\"%s\")",
+                         m_dupW, m_dupH, m_dupLeft, m_dupTop, usedRenderFallback ? 1 : 0,
+                         wide_to_utf8_log(chosenAdapterDesc.Description).c_str());
         return true;
     }
 
@@ -1114,6 +1149,12 @@ private:
                 overlay_software_cursor(outPixels.data(), outW, outH, outLeft, outTop);
                 if (outWasTimeoutCached) *outWasTimeoutCached = true;
                 return true;
+            }
+            if ((m_dxgiNoFrameTicks % 4) == 3) {
+                INPUT nudge{};
+                nudge.type = INPUT_MOUSE;
+                nudge.mi.dwFlags = MOUSEEVENTF_MOVE;
+                SendInput(1, &nudge, sizeof(nudge));
             }
             return false;
         }
@@ -1613,6 +1654,65 @@ inline int run_system_service() {
         { nullptr, nullptr }
     };
     return StartServiceCtrlDispatcherW(tbl) ? 0 : 1;
+}
+
+struct SysServiceHealth {
+    bool installed = false;
+    bool running = false;
+    bool binary_matches_current_exe = false;
+    std::string current_exe_utf8;
+    std::string service_bin_utf8;
+};
+
+inline SysServiceHealth query_system_service_health() {
+    SysServiceHealth h;
+    wchar_t curExe[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+    std::wstring curExeW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+    h.current_exe_utf8 = wide_to_utf8_log(curExeW);
+
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hScm) return h;
+
+    SC_HANDLE hSvc = OpenServiceW(hScm, SYS_SVC_NAME, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+    if (!hSvc) {
+        CloseServiceHandle(hScm);
+        return h;
+    }
+    h.installed = true;
+
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD needed = 0;
+    if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+        h.running = (ssp.dwCurrentState == SERVICE_RUNNING);
+    }
+
+    DWORD cfgNeed = 0;
+    QueryServiceConfigW(hSvc, nullptr, 0, &cfgNeed);
+    if (cfgNeed == 0) cfgNeed = 4096;
+    std::vector<uint8_t> cfgBuf(cfgNeed);
+    auto* qsc = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
+    if (QueryServiceConfigW(hSvc, qsc, cfgNeed, &cfgNeed) && qsc->lpBinaryPathName) {
+        std::wstring raw = qsc->lpBinaryPathName;
+        std::wstring svcExe;
+        if (!raw.empty() && raw.front() == L'"') {
+            size_t endQ = raw.find(L'"', 1);
+            if (endQ != std::wstring::npos) {
+                svcExe = raw.substr(1, endQ - 1);
+            }
+        } else {
+            size_t sp = raw.find(L' ');
+            svcExe = (sp != std::wstring::npos) ? raw.substr(0, sp) : raw;
+        }
+        h.service_bin_utf8 = wide_to_utf8_log(svcExe);
+        if (!curExeW.empty() && !svcExe.empty() && _wcsicmp(curExeW.c_str(), svcExe.c_str()) == 0) {
+            h.binary_matches_current_exe = true;
+        }
+    }
+
+    CloseServiceHandle(hSvc);
+    CloseServiceHandle(hScm);
+    return h;
 }
 
 inline bool install_system_service() {

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <mutex>
 #include <sstream>
@@ -29,8 +30,8 @@
 
 namespace desk2xr {
 
-inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.7";
-inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.7";
+inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.8";
+inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.8";
 
 inline constexpr const char* DESK2XR_RELEASES_API_URL =
     "https://api.github.com/repos/Torch-Katsuragi/desk2xr/releases/latest";
@@ -799,6 +800,35 @@ private:
         return true;
     }
 
+    static std::wstring preserve_topology_flag_path_w() {
+        wchar_t* p = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)) || !p) {
+            return {};
+        }
+        std::wstring dir = std::wstring(p) + L"\\Desk2XRHost";
+        CoTaskMemFree(p);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\self_update_preserve_topology.flag";
+    }
+
+    static void write_preserve_topology_flag() {
+        std::wstring p = preserve_topology_flag_path_w();
+        if (p.empty()) return;
+        HANDLE hf = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        std::string ts = std::to_string(static_cast<long long>(std::time(nullptr)));
+        DWORD bw = 0;
+        WriteFile(hf, ts.data(), static_cast<DWORD>(ts.size()), &bw, nullptr);
+        CloseHandle(hf);
+    }
+
+    static void clear_preserve_topology_flag() {
+        std::wstring p = preserve_topology_flag_path_w();
+        if (!p.empty()) {
+            DeleteFileW(p.c_str());
+        }
+    }
+
     static std::wstring expected_post_install_exe_path(bool userOnly) {
         if (userOnly) {
             wchar_t* p = nullptr;
@@ -944,8 +974,10 @@ private:
         }
         notify_gui();
 
-        bool userOnly = is_current_exe_user_localappdata();
-        std::wstring args = userOnly ? L"/SILENT /NORESTART /CURRENTUSER" : L"/SILENT /NORESTART";
+        // Always perform an admin install so Desk2XRHostService is registered and binary-matched.
+        bool userOnly = false;
+        write_preserve_topology_flag();
+        std::wstring args = L"/SILENT /NORESTART";
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -957,6 +989,7 @@ private:
 
         if (!ShellExecuteExW(&sei)) {
             DWORD err = GetLastError();
+            clear_preserve_topology_flag();
             {
                 std::lock_guard<std::mutex> lk(m_mu);
                 if (err == ERROR_CANCELLED) {
@@ -977,7 +1010,7 @@ private:
             setupPid = GetProcessId(sei.hProcess);
             CloseHandle(sei.hProcess);
         }
-        spawn_relaunch_watchdog(setupPid, expected_post_install_exe_path(userOnly));
+        spawn_relaunch_watchdog(setupPid, expected_post_install_exe_path(false));
         DESK2XR_LOG_INFO("[updater] Installer v%s launched (userOnly=%d pid=%lu)",
                          job.latest_version.c_str(), userOnly ? 1 : 0, static_cast<unsigned long>(setupPid));
         CoUninitialize();

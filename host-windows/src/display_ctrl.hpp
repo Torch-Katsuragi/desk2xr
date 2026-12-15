@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -323,6 +324,7 @@ public:
 
     DisplayTopologyManager(std::string exeDir, std::function<size_t()> activeStreamsFn)
         : m_flagPath(exeDir + "\\ar_only_active.json"),
+          m_preserveUpdateFlagPath(exeDir + "\\self_update_preserve_topology.flag"),
           m_activeStreamsFn(std::move(activeStreamsFn)),
           m_lastClientActivity(std::chrono::steady_clock::now()) {}
 
@@ -334,17 +336,47 @@ public:
         m_preArVirtualCount = 0;
         m_headlessAutoVirt = false;
 
+        bool recentSelfUpdate = false;
+        {
+            std::ifstream pifs(m_preserveUpdateFlagPath, std::ios::binary);
+            if (pifs.good()) {
+                long long ts = 0;
+                pifs >> ts;
+                pifs.close();
+                std::remove(m_preserveUpdateFlagPath.c_str());
+                if (ts > 0 && std::abs(static_cast<long long>(std::time(nullptr)) - ts) <= 300) {
+                    recentSelfUpdate = true;
+                }
+            }
+        }
+
+        bool preservedArOnly = false;
         std::ifstream ifs(m_flagPath, std::ios::binary);
         if (ifs.good()) {
             ifs.close();
-            load_saved_state_from_disk();
-            m_preArVirtualCount = 0;
-            DESK2XR_LOG_INFO("[display] Found stale ar_only_active.json on startup; restoring physical displays...");
-            std::string err;
-            set_ar_only_mode(false, 0, err);
+            if (recentSelfUpdate) {
+                int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
+                if (query_ccd_counts(availPhys, activePhys, availVirt, activeVirt) &&
+                    activeVirt >= 1 && activePhys == 0) {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    load_saved_state_from_disk();
+                    m_lastObservedAvailPhys = availPhys;
+                    m_arOnlyMode.store(true);
+                    touch_activity();
+                    preservedArOnly = true;
+                    DESK2XR_LOG_INFO("[display] Preserved AR-Only Mode across Host self-update (virtual=%d)", activeVirt);
+                }
+            }
+            if (!preservedArOnly) {
+                load_saved_state_from_disk();
+                m_preArVirtualCount = 0;
+                DESK2XR_LOG_INFO("[display] Found stale ar_only_active.json on startup; restoring physical displays...");
+                std::string err;
+                set_ar_only_mode(false, 0, err);
+            }
         }
 
-        {
+        if (!preservedArOnly) {
             std::lock_guard<std::mutex> lock(m_mutex);
             int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
             if (query_ccd_counts(availPhys, activePhys, availVirt, activeVirt)) {
@@ -1029,8 +1061,14 @@ public:
                 return false;
             }
 
-            if (!apply_virtual_only_ccd_locked(errOut, false)) {
-                return false;
+            std::string ccdErr;
+            if (!apply_virtual_only_ccd_locked(ccdErr, false)) {
+                if (curPhys == 0 && curVirt >= 1 && ccdErr == "secure_desktop_active_uac_or_lock") {
+                    DESK2XR_LOG_INFO("[display] Virtual-only topology already active during secure desktop; marking AR-Only active (virtual=%d)", curVirt);
+                } else {
+                    errOut = ccdErr;
+                    return false;
+                }
             }
 
             m_arOnlyMode.store(true);
@@ -1404,7 +1442,9 @@ private:
             );
         }
         if (rc != ERROR_SUCCESS) {
-            errOut = "set_display_config_ar_only_failed_" + std::to_string(rc);
+            errOut = (rc == ERROR_ACCESS_DENIED)
+                ? "secure_desktop_active_uac_or_lock"
+                : ("set_display_config_ar_only_failed_" + std::to_string(rc));
             return false;
         }
 
@@ -2288,6 +2328,7 @@ private:
     }
 
     std::string m_flagPath;
+    std::string m_preserveUpdateFlagPath;
     std::function<size_t()> m_activeStreamsFn;
     std::mutex m_shutdownCbMtx;
     std::function<void(bool, bool)> m_onShutdownCb;

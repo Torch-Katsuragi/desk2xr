@@ -602,6 +602,18 @@ int main(int argc, char** argv) {
                              desk2xr::HostLogger::detect_arch_summary().c_str());
             DESK2XR_LOG_INFO("[boot] data_dir=%s | headless=%d | minimized=%d",
                              dataDir.c_str(), headlessFlag ? 1 : 0, minimizedFlag ? 1 : 0);
+            {
+                auto sh = desk2xr::query_system_service_health();
+                DESK2XR_LOG_INFO("[boot] exe=%s | sys_service(installed=%d running=%d path_match=%d)",
+                                 sh.current_exe_utf8.c_str(),
+                                 sh.installed ? 1 : 0,
+                                 sh.running ? 1 : 0,
+                                 sh.binary_matches_current_exe ? 1 : 0);
+                if (!sh.installed || !sh.running || !sh.binary_matches_current_exe) {
+                    DESK2XR_LOG_WARN("[boot] sys_service mismatch or not running (service_bin=%s)",
+                                     sh.service_bin_utf8.c_str());
+                }
+            }
             std::string cfgPath = dataDir + "\\host_config.json";
             desk2xr::HostConfig cfg = desk2xr::load_or_init_config(cfgPath, pinOverride);
             bool startMin = minimizedFlag && !showUiFlag && !cfg.paired_tokens.empty();

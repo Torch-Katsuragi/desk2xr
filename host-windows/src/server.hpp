@@ -1789,6 +1789,7 @@ private:
         uint64_t perfSendUs = 0;
 
         bool wasSecure = false;
+        bool reboundWgcForSecure = false;
         bool checkSecureRebind = false;
         auto secureExitTime = tStart;
         uint64_t secureExitSeq = 0;
@@ -1828,6 +1829,7 @@ private:
                 auto secNow = std::chrono::steady_clock::now();
                 if (!wasSecure) {
                     wasSecure = true;
+                    reboundWgcForSecure = false;
                     checkSecureRebind = false;
                     streamShowingSecure.store(true);
                     udpTarget->showingSecure.store(true);
@@ -1860,6 +1862,11 @@ private:
                         }
                         if ((secNow - lastEncode) >= std::chrono::milliseconds(16)) {
                             d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
+                            if (!isWindow && !targetLogicalId.empty() && (secNow - lastThumbPush) >= std::chrono::milliseconds(1600)) {
+                                lastThumbPush = secNow;
+                                m_thumbMgr.update_from_stream(targetLogicalId, d3d.device.get(), d3d.context.get(),
+                                                              frameCopy.get(), curW, curH, streamThumbRes);
+                            }
                             if (forceIdrFlag.exchange(false)) {
                                 enc.force_keyframe();
                             }
@@ -1906,6 +1913,10 @@ private:
                             udpTarget->secureStreamH = curH;
                         }
                         fallThroughToWgc = true;
+                        if (!reboundWgcForSecure) {
+                            reboundWgcForSecure = true;
+                            needRebind = true;
+                        }
                     }
                 }
                 if (!fallThroughToWgc) {
@@ -1914,6 +1925,7 @@ private:
                 }
             } else if (wasSecure) {
                 wasSecure = false;
+                reboundWgcForSecure = false;
                 streamShowingSecure.store(false);
                 udpTarget->showingSecure.store(false);
                 lastSeq = 0;
