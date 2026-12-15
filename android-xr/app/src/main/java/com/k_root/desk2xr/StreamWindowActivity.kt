@@ -90,13 +90,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var placementOverlayActive = false
     private var placementOverlayDismissing = false
     private var overlayMonitorBoxes: List<OverlayMonitorBox> = emptyList()
-    private var overlaySpawnUptimeMs = 0L
-    private var overlayGainedFocusAfterGrace = false
-    private var baselineSpatialMatrix: FloatArray? = null
-    private var baselineLeashMatrix: FloatArray? = null
-    private var xrSpatialCallbackInstance: Any? = null
-    private var xrLeashTransformCloseable: java.io.Closeable? = null
-    private val panelReleaseDismissRunnable = Runnable { dismissPlacementOverlay() }
     private val hasRenderedFirstFrame = AtomicBoolean(false)
     private val streamDisconnectedOverlay = AtomicBoolean(false)
     private var cachedNullPointerIcon: PointerIcon? = null
@@ -255,9 +248,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (wantPlacementOverlay) {
             overlayMonitorBoxes = parseOverlayMonitorsJson(intent.getStringExtra("overlayMonitorsJson"))
             placementOverlayActive = overlayMonitorBoxes.size >= 2 && overlayMonitorBoxes.any { it.id == srcId }
-            if (placementOverlayActive) {
-                overlaySpawnUptimeMs = SystemClock.uptimeMillis()
-            }
         }
         title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
 
@@ -326,145 +316,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun matrixMaxDelta(a: FloatArray, b: FloatArray): Float {
-        if (a.size != b.size) return Float.MAX_VALUE
-        var maxD = 0f
-        for (i in a.indices) {
-            val d = kotlin.math.abs(a[i] - b[i])
-            if (d > maxD) maxD = d
-        }
-        return maxD
-    }
-
-    private fun startPlacementMoveTracking() {
-        try {
-            val extClass = try {
-                Class.forName("android.extensions.xr.XrExtensions")
-            } catch (_: Throwable) {
-                Class.forName("com.android.extensions.xr.XrExtensions")
-            }
-            val ext = extClass.getDeclaredConstructor().newInstance()
-            xrSpatialCallbackInstance = ext
-            val setSpatialMethod = extClass.methods.firstOrNull {
-                it.name == "setSpatialStateCallback" && it.parameterTypes.size == 3
-            } ?: return
-            val consumerIface = setSpatialMethod.parameterTypes[2]
-
-            fun handleTransformMatrix(mat: FloatArray?, isLeash: Boolean) {
-                if (mat == null || mat.size < 16 || !isPlacementOverlayShowing()) return
-                val elapsed = SystemClock.uptimeMillis() - overlaySpawnUptimeMs
-                if (elapsed < 850L) return
-                val base = if (isLeash) baselineLeashMatrix else baselineSpatialMatrix
-                if (base == null) {
-                    val snap = mat.copyOf()
-                    if (isLeash) baselineLeashMatrix = snap else baselineSpatialMatrix = snap
-                    return
-                }
-                if (matrixMaxDelta(base, mat) > 0.01f) {
-                    val snap = mat.copyOf()
-                    if (isLeash) baselineLeashMatrix = snap else baselineSpatialMatrix = snap
-                    mainHandler.removeCallbacks(panelReleaseDismissRunnable)
-                    mainHandler.postDelayed(panelReleaseDismissRunnable, 380L)
-                }
-            }
-
-            val spatialProxy = java.lang.reflect.Proxy.newProxyInstance(
-                consumerIface.classLoader,
-                arrayOf(consumerIface)
-            ) { _, method, args ->
-                if (method.name == "accept" && isPlacementOverlayShowing()) {
-                    val stateObj = args?.firstOrNull()
-                    if (stateObj != null) {
-                        try {
-                            val matObj = stateObj.javaClass.getMethod("getSceneParentTransform").invoke(stateObj)
-                            val flat = matObj?.javaClass?.getMethod("getFlattenedMatrix")?.invoke(matObj) as? FloatArray
-                            handleTransformMatrix(flat, isLeash = false)
-                        } catch (_: Throwable) {
-                        }
-                        if (xrLeashTransformCloseable == null) {
-                            try {
-                                val leashField = runCatching { stateObj.javaClass.getDeclaredField("mWindowLeashNode") }.getOrNull()
-                                    ?: run {
-                                        val innerField = stateObj.javaClass.getDeclaredField("mSpatialState")
-                                        innerField.isAccessible = true
-                                        val innerObj = innerField.get(stateObj)
-                                        innerObj?.javaClass?.getDeclaredField("mWindowLeashNode")?.let { f -> f to innerObj }
-                                    }
-                                val (fieldRef, targetOwner) = when (leashField) {
-                                    is java.lang.reflect.Field -> leashField to stateObj
-                                    is Pair<*, *> -> (leashField.first as java.lang.reflect.Field) to leashField.second
-                                    else -> null to null
-                                }
-                                if (fieldRef != null && targetOwner != null) {
-                                    fieldRef.isAccessible = true
-                                    val cpmNode = fieldRef.get(targetOwner)
-                                    if (cpmNode != null) {
-                                        val nodeClass = Class.forName("android.extensions.xr.node.Node")
-                                        val ctor = nodeClass.declaredConstructors.firstOrNull {
-                                            it.parameterTypes.size == 1 && it.parameterTypes[0].isAssignableFrom(cpmNode.javaClass)
-                                        }
-                                        val subMethod = nodeClass.methods.firstOrNull {
-                                            it.name == "subscribeToTransform" && it.parameterTypes.size == 2
-                                        }
-                                        if (ctor != null && subMethod != null) {
-                                            ctor.isAccessible = true
-                                            val xrNode = ctor.newInstance(cpmNode)
-                                            val nodeConsIface = subMethod.parameterTypes[1]
-                                            val leashProxy = java.lang.reflect.Proxy.newProxyInstance(
-                                                nodeConsIface.classLoader,
-                                                arrayOf(nodeConsIface)
-                                            ) { _, nm, nargs ->
-                                                if (nm.name == "accept" && isPlacementOverlayShowing()) {
-                                                    val nt = nargs?.firstOrNull()
-                                                    if (nt != null) {
-                                                        try {
-                                                            val m4 = nt.javaClass.getMethod("getTransform").invoke(nt)
-                                                            val flat = m4?.javaClass?.getMethod("getFlattenedMatrix")?.invoke(m4) as? FloatArray
-                                                            handleTransformMatrix(flat, isLeash = true)
-                                                        } catch (_: Throwable) {
-                                                        }
-                                                    }
-                                                }
-                                                null
-                                            }
-                                            xrLeashTransformCloseable = subMethod.invoke(xrNode, mainExecutor, leashProxy) as? java.io.Closeable
-                                        }
-                                    }
-                                }
-                            } catch (_: Throwable) {
-                            }
-                        }
-                    }
-                }
-                null
-            }
-            setSpatialMethod.invoke(ext, this, mainExecutor, spatialProxy)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun unregisterPlacementMoveCallbacks() {
-        mainHandler.removeCallbacks(panelReleaseDismissRunnable)
-        try {
-            xrLeashTransformCloseable?.close()
-        } catch (_: Throwable) {
-        }
-        xrLeashTransformCloseable = null
-        val ext = xrSpatialCallbackInstance
-        xrSpatialCallbackInstance = null
-        if (ext != null) {
-            try {
-                ext.javaClass.getMethod("clearSpatialStateCallback", android.app.Activity::class.java).invoke(ext, this)
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
     private fun dismissPlacementOverlay() {
         if (!placementOverlayActive || placementOverlayDismissing) return
         placementOverlayDismissing = true
         placementOverlayActive = false
-        unregisterPlacementMoveCallbacks()
         val view = placementOverlayView ?: return
         view.isClickable = false
         view.animate()
@@ -672,7 +527,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
-        unregisterPlacementMoveCallbacks()
         cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false
@@ -928,13 +782,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (isPlacementOverlayShowing() && SystemClock.uptimeMillis() - overlaySpawnUptimeMs >= 1200L) {
-            if (hasFocus) {
-                overlayGainedFocusAfterGrace = true
-            } else if (overlayGainedFocusAfterGrace) {
-                dismissPlacementOverlay()
-            }
-        }
         if (hasFocus) {
             markThisStreamInteracted()
             ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
@@ -1132,7 +979,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             placementOverlayView = overlayView
             rootFrame.addView(overlayView)
-            startPlacementMoveTracking()
         }
 
         imeCatcher = EditText(this).apply {
@@ -1152,7 +998,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     if (isResettingIme || s == null) return
-                    dismissPlacementOverlay()
                     val str = s.toString()
                     if (str.isEmpty()) {
                         sendVkEvent(0x08, true, false)
@@ -1199,12 +1044,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 updateSurfaceAspectRatio()
                 updatePlacementOverlayLayoutSize(nw, nh)
                 scheduleAspectAdaptIfNeeded(nw, nh)
-                if (isPlacementOverlayShowing() && ow > 0 && obh > 0 &&
-                    SystemClock.uptimeMillis() - overlaySpawnUptimeMs >= 1300L
-                ) {
-                    mainHandler.removeCallbacks(panelReleaseDismissRunnable)
-                    mainHandler.postDelayed(panelReleaseDismissRunnable, 380L)
-                }
             } else {
                 updateSurfaceAspectRatio()
             }
@@ -1700,9 +1539,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     fun handleForwardedPcRawKey(vk: Int, scanCode: Int, isDown: Boolean, isExt: Boolean) {
-        if (isDown && isPlacementOverlayShowing()) {
-            mainHandler.post { dismissPlacementOverlay() }
-        }
         if (!touchInputEnabled || isSettingsOverlayVisible()) return
         val normVk = when (vk) {
             0x10 -> 0xA0
