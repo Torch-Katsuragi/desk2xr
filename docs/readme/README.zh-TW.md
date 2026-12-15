@@ -45,10 +45,10 @@
 
 Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開發者手動邀請：
 
-1. **於 XREAL AURA / Android XR 安裝 Desk2XR** *（建議透過支援自動更新的 Google Play 商店安裝）*：
-   - 先以頭戴裝置所登入的相同 Google 帳號加入[**測試者 Google 群組**](https://groups.google.com/g/desk2xr-testers)。
-   - 接著開啟 [**Google Play 加入測試與安裝頁面**](https://play.google.com/apps/testing/com.k_root.desk2xr) 成為測試人員並直接自 Play 商店安裝（詳見 [35 種語言說明](https://torch-katsuragi.github.io/desk2xr/beta/)）。
-   - *（若希望不經由 Play 商店手動安裝，亦可於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 直接下載 `Desk2XR-AndroidXR-v0.3.6.apk`。）*
+1. **於 XREAL AURA / Android XR 或一般 Android 11+ 手機／平板安裝 Desk2XR** *（強烈建議透過 Google Play 商店安裝）*：
+   - 先以裝置所登入的相同 Google 帳號加入[**測試者 Google 群組**](https://groups.google.com/g/desk2xr-testers)。
+   - 接著開啟 [**Google Play 加入測試頁面**](https://play.google.com/apps/testing/com.k_root.desk2xr)（加入後亦可直接使用 [Play 商店直連](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)）成為測試人員並安裝（詳見 [35 種語言說明](https://torch-katsuragi.github.io/desk2xr/beta/)）。**沒有 XR 頭戴裝置的一般 Android 11+ 手機與平板也歡迎參加**（可作為 Windows 電腦的無線／USB 延伸副螢幕使用，維持安裝 14 天有助於達成 Google Play 正式上架的「12 名測試者 × 14 天」門檻）。
+   - *（為協助達成 12 人正式發布條件，請盡可能優先透過上方 Google Play 參加！無 Play 商店的裝置仍可於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載 `Desk2XR-AndroidXR-v0.3.6.apk`。）*
 2. **於 Windows 10 / 11 PC 安裝主機端**：
    - 於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載並執行 [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（精靈可設定開機啟動、防火牆、選用 UAC 系統服務、MttVDD 虛擬螢幕與一鍵自我更新；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
 3. **掃碼並展開顯示器**：
@@ -77,7 +77,7 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 ## 系統需求
 
 - **Windows PC（主機端）**：Windows 10 / 11 (x64)。建議使用 NVIDIA GPU（NVENC 10-bit HEVC），並相容 Intel/AMD Media Foundation。虛擬顯示器可安裝 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)。
-- **Android XR（用戶端）**：Android 11 (API 30)+ / Android XR 裝置（例如 XREAL AURA）。
+- **Android XR / Android（用戶端）**：Android 11 (API 30)+ — 支援 XREAL AURA 等 Android XR 裝置，以及一般 Android 手機與平板（可作為可攜式 Windows 延伸螢幕）。
 
 ## 從原始碼建置
 

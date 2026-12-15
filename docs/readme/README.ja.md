@@ -45,10 +45,10 @@ Full Space に閉じこもらず、YouTube XR やブラウザなど他の Androi
 
 Google Play クローズドベータ（`Alpha`）は **招待待ち不要でその場ですぐ参加** できます。
 
-1. **XREAL AURA / Android XR に Desk2XR を導入**（自動アップデート対応の **Google Play ストア** を推奨）:
-   - まず、ヘッドセット側と同じ Google アカウントで [**テスター用 Google グループ**](https://groups.google.com/g/desk2xr-testers) に参加します。
-   - 続いて [**Google Play オプトイン＆インストールページ**](https://play.google.com/apps/testing/com.k_root.desk2xr) を開き、テストに参加して Play ストアからインストールします（詳しくは [35言語対応ベータ案内](https://torch-katsuragi.github.io/desk2xr/beta/)）。
-   - *（Google Play を使わず手動導入したい場合は、[Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から `Desk2XR-AndroidXR-v0.3.6.apk` を直接ダウンロードできます。）*
+1. **XREAL AURA / Android XR（または Android 11 以降のスマホ・タブレット）に Desk2XR を導入**（**Google Play ストア** 経由を強く推奨）:
+   - まず、端末側と同じ Google アカウントで [**テスター用 Google グループ**](https://groups.google.com/g/desk2xr-testers) に参加します。
+   - 続いて [**Google Play オプトインページ**](https://play.google.com/apps/testing/com.k_root.desk2xr)（参加後は [Play ストア直リンク](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) も利用可）を開き、テストに参加してインストールします（詳しくは [35言語対応ベータ案内](https://torch-katsuragi.github.io/desk2xr/beta/)）。**XR グラスをお持ちでない通常の Android 11+ スマホ・タブレットでの参加も大歓迎です**（Windows PC の低遅延サブモニターとして動作し、14日間のインストール維持が Google Play 一般公開審査の「12人×14日」達成に直結します）。
+   - *（Google Play 一般公開の 12 人条件達成のため、可能な限り上の Google Play 経由でご参加いただけると大変助かります！Play 非搭載環境向けに [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) で `Desk2XR-AndroidXR-v0.3.6.apk` も配布しています。）*
 2. **Windows 10 / 11 PC にホストを導入**:
    - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
 3. **QR を読み取ってモニターを開く**:
@@ -77,7 +77,7 @@ Desk2XR を使うと、手元のメイン PC（**PC 1**）にだけ繋いだ 1 �
 ## 動作要件
 
 - **Windows PC (ホスト)**: Windows 10 / 11 (x64)。NVIDIA GPU（NVENC 10-bit HEVC 推奨）または Intel / AMD 等の Media Foundation H.264/HEVC 対応 GPU。仮想モニターを使う場合は [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)（同梱スクリプト／ウィザードから導入可能）。
-- **Android XR (クライアント)**: Android 11 (API 30) 以上、XREAL AURA 等の Android XR デバイス。
+- **Android XR / Android (クライアント)**: Android 11 (API 30) 以上。XREAL AURA 等の Android XR デバイスに加え、通常の Android スマートフォン・タブレットでも Windows サブモニターとして動作します。
 
 ## ソースからのビルド
 
