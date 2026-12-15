@@ -405,21 +405,6 @@ class DisplayCanvasView(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
-    private val numBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#EB111318")
-        style = Paint.Style.FILL
-    }
-    private val numBadgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#CC94A3B8")
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1.3f)
-    }
-    private val numBadgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#F8FAFC")
-        textSize = sp(11.5f)
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
-    }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = dp(6.5f)
@@ -793,15 +778,8 @@ class DisplayCanvasView(context: Context) : View(context) {
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
             strokePaint.pathEffect = null
 
-            var numBadgeRect: RectF? = null
-            if (r.width() >= dp(28f) && r.height() >= dp(24f)) {
-                val idx = boxes.indexOfFirst { it.monitor.id == m.id }
-                val num = if (m.displayNumber > 0) m.displayNumber else (idx + 1).coerceAtLeast(1)
-                numBadgeRect = drawMonitorNumberBadge(canvas, r, num, isActive)
-            }
-
             var resBadgeRect: RectF? = null
-            val leftLimit = (numBadgeRect?.right ?: (r.left + dp(6f))) + dp(6f)
+            val leftLimit = r.left + dp(6f)
             if (r.width() >= dp(46f) && r.height() >= dp(26f) && m.width > 0 && m.height > 0 &&
                 (r.right - dp(6f) - leftLimit) >= dp(44f)
             ) {
@@ -858,29 +836,6 @@ class DisplayCanvasView(context: Context) : View(context) {
         for (box in boxes) {
             drawMonitorCard(box.monitor, box.rect, box.gearDrawRect, showGearAndOverlay = true, isDraggedCard = false)
         }
-    }
-
-    private fun drawMonitorNumberBadge(canvas: Canvas, r: RectF, number: Int, isActive: Boolean): RectF {
-        val inset = dp(6f)
-        val label = number.toString()
-        numBadgeTextPaint.textSize = if (r.height() < dp(54f)) sp(10f) else sp(11.5f)
-        val textW = numBadgeTextPaint.measureText(label)
-        val pillH = if (r.height() < dp(54f)) dp(17f) else dp(20f)
-        val pillW = maxOf(pillH + dp(2f), textW + dp(11f)).coerceAtMost((r.width() - inset * 2f).coerceAtLeast(dp(18f)))
-        val pillRect = RectF(
-            r.left + inset,
-            r.bottom - inset - pillH,
-            r.left + inset + pillW,
-            r.bottom - inset
-        )
-        val rad = dp(6f)
-        canvas.drawRoundRect(pillRect, rad, rad, numBadgeBgPaint)
-        numBadgeBorderPaint.color = if (isActive) hostAccentColor else Color.parseColor("#8894A3B8")
-        canvas.drawRoundRect(pillRect, rad, rad, numBadgeBorderPaint)
-        val fm = numBadgeTextPaint.fontMetrics
-        val baseline = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(label, pillRect.centerX(), baseline, numBadgeTextPaint)
-        return pillRect
     }
 
     private fun drawResolutionBadge(canvas: Canvas, r: RectF, rawText: String, leftLimitX: Float): RectF {

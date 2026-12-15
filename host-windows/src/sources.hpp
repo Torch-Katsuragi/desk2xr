@@ -63,7 +63,6 @@ struct MonitorSource {
     int height = 0;
     int refresh_hz = 60;
     int dpi_percent = 100;
-    int display_number = 0;
     LUID ccd_adapter_id{};
     uint32_t ccd_target_id = 0;
     uint16_t edid_mfg_id = 0;
@@ -154,31 +153,6 @@ inline int extract_display_num(const std::string& devName) {
     size_t pos = devName.find_last_not_of("0123456789");
     if (pos == std::string::npos || pos + 1 >= devName.size()) return 9999;
     return std::atoi(devName.substr(pos + 1).c_str());
-}
-
-inline void assign_monitor_display_numbers(std::vector<MonitorSource>& list) {
-    std::vector<MonitorSource*> physSorted;
-    std::vector<MonitorSource*> virtSorted;
-    for (auto& m : list) {
-        if (m.is_virtual) virtSorted.push_back(&m);
-        else physSorted.push_back(&m);
-    }
-    std::sort(physSorted.begin(), physSorted.end(), [](const MonitorSource* a, const MonitorSource* b) {
-        if (a->is_primary != b->is_primary) return a->is_primary > b->is_primary;
-        if (a->rect.left != b->rect.left) return a->rect.left < b->rect.left;
-        if (a->rect.top != b->rect.top) return a->rect.top < b->rect.top;
-        return a->id < b->id;
-    });
-    std::sort(virtSorted.begin(), virtSorted.end(), [](const MonitorSource* a, const MonitorSource* b) {
-        return a->id < b->id;
-    });
-    int num = 1;
-    for (auto* pm : physSorted) {
-        pm->display_number = num++;
-    }
-    for (auto* vm : virtSorted) {
-        vm->display_number = num++;
-    }
 }
 
 inline std::vector<MonitorSource> enumerate_monitors() {
@@ -370,25 +344,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         vm->id = "VIRTUAL" + std::to_string(num);
     }
 
-    assign_monitor_display_numbers(list);
     return list;
-}
-
-inline bool test_monitor_display_number_self_test() {
-    std::vector<MonitorSource> mixed(3);
-    mixed[0].id = "PHYSICAL1"; mixed[0].rect = { 1920, 0, 3840, 1080 }; mixed[0].is_primary = false; mixed[0].is_virtual = false;
-    mixed[1].id = "PHYSICAL2"; mixed[1].rect = { 0, 0, 1920, 1080 }; mixed[1].is_primary = true; mixed[1].is_virtual = false;
-    mixed[2].id = "VIRTUAL1"; mixed[2].rect = { -1920, 0, 0, 1080 }; mixed[2].is_primary = false; mixed[2].is_virtual = true;
-    assign_monitor_display_numbers(mixed);
-    if (mixed[1].display_number != 1 || mixed[0].display_number != 2 || mixed[2].display_number != 3) {
-        return false;
-    }
-
-    std::vector<MonitorSource> virtOnly(2);
-    virtOnly[0].id = "VIRTUAL2"; virtOnly[0].is_virtual = true;
-    virtOnly[1].id = "VIRTUAL1"; virtOnly[1].is_virtual = true;
-    assign_monitor_display_numbers(virtOnly);
-    return virtOnly[1].display_number == 1 && virtOnly[0].display_number == 2;
 }
 
 inline std::vector<MonitorSource> enumerate_monitors_cached(uint64_t topologyEpoch, uint32_t maxAgeMs = 1000) {
@@ -498,7 +454,6 @@ inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const
         if (i > 0) oss << ",";
         oss << "{"
             << "\"id\":\"" << json_escape(m.id) << "\","
-            << "\"display_number\":" << m.display_number << ","
             << "\"name\":\"" << json_escape(m.friendly_name) << "\","
             << "\"device\":\"" << json_escape(m.device_name) << "\","
             << "\"x\":" << m.rect.left << ","

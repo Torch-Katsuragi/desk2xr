@@ -31,6 +31,7 @@ data class SavedHost(
     val token: String?,
     val macs: List<String> = emptyList(),
     val wolBroadcasts: List<String> = emptyList(),
+    val lastConnectedAtMs: Long = 0L,
 )
 
 object HostStore {
@@ -57,14 +58,50 @@ object HostStore {
         return HOSTNAME_REGEX.matches(s)
     }
 
+    fun isLoopbackAddress(raw: String): Boolean {
+        val s = raw.trim().lowercase()
+        return s == "localhost" || s == "::1" || s.startsWith("127.")
+    }
+
+    private fun isIpv4Literal(raw: String): Boolean = IPV4_SEG_REGEX.matches(raw.trim())
+
+    private fun isSamePhysicalHost(
+        idA: String,
+        nameA: String,
+        addrsA: List<String>,
+        macsA: List<String>,
+        idB: String,
+        nameB: String,
+        addrsB: List<String>,
+        macsB: List<String>,
+    ): Boolean {
+        if (idA.isNotEmpty() && idA == idB) return true
+        if ((idA.startsWith("ip:") || idB.startsWith("ip:")) && addrsA.isNotEmpty() && addrsB.any { it in addrsA }) {
+            return true
+        }
+        if (macsA.isNotEmpty() && macsB.any { mb -> macsA.any { it.equals(mb, ignoreCase = true) } }) {
+            return true
+        }
+        if (nameA.isNotBlank() && !isIpv4Literal(nameA) && nameB.isNotBlank() && !isIpv4Literal(nameB) &&
+            nameA.equals(nameB, ignoreCase = true)
+        ) {
+            return true
+        }
+        return false
+    }
+
     private fun isBogusSavedHost(hostId: String, name: String, addresses: List<String>): Boolean {
         if (hostId.isEmpty() || hostId.contains('@')) return true
         if (name.contains('@')) return true
+        if (isLoopbackAddress(name)) return true
         if (hostId.startsWith("ip:id_", ignoreCase = true)) return true
         if (hostId.startsWith("ip:") && name.startsWith("id_", ignoreCase = true)) return true
         if (hostId.startsWith("ip:")) {
             val suffix = hostId.removePrefix("ip:")
-            if (!isValidHostAddress(suffix) && addresses.none { isValidHostAddress(it) }) return true
+            if (isLoopbackAddress(suffix)) return true
+            if (!isValidHostAddress(suffix) && addresses.none { isValidHostAddress(it) && !isLoopbackAddress(it) }) {
+                return true
+            }
         }
         return false
     }
@@ -81,7 +118,7 @@ object HostStore {
                 if (aArr != null) {
                     for (j in 0 until aArr.length()) {
                         val a = aArr.optString(j, "").trim()
-                        if (isValidHostAddress(a) && a !in addrs) addrs.add(a)
+                        if (isValidHostAddress(a) && !isLoopbackAddress(a) && a !in addrs) addrs.add(a)
                     }
                 }
                 val macsList = ArrayList<String>()
@@ -112,6 +149,7 @@ object HostStore {
                             token = o.optString("token", "").ifEmpty { null },
                             macs = macsList,
                             wolBroadcasts = wolList,
+                            lastConnectedAtMs = o.optLong("lastConnectedAtMs", 0L),
                         )
                     )
                 }
@@ -164,6 +202,7 @@ object HostStore {
                             token = o.optString("token", "").ifEmpty { null },
                             macs = macsList,
                             wolBroadcasts = wolList,
+                            lastConnectedAtMs = o.optLong("lastConnectedAtMs", 0L),
                         )
                     )
                 }
@@ -185,6 +224,7 @@ object HostStore {
                 if (!h.token.isNullOrEmpty()) put("token", h.token)
                 if (h.macs.isNotEmpty()) put("macs", JSONArray(h.macs))
                 if (h.wolBroadcasts.isNotEmpty()) put("wolBroadcasts", JSONArray(h.wolBroadcasts))
+                if (h.lastConnectedAtMs > 0L) put("lastConnectedAtMs", h.lastConnectedAtMs)
             }
             arr.put(o)
         }
@@ -198,7 +238,7 @@ object HostStore {
 
         val cleaned = ArrayList<SavedHost>(rawList.size)
         for (h in rawList) {
-            val validAddrs = h.addresses.filter { isValidHostAddress(it) }.distinct()
+            val validAddrs = h.addresses.filter { isValidHostAddress(it) && !isLoopbackAddress(it) }.distinct()
             if (isBogusSavedHost(h.hostId, h.name, validAddrs)) {
                 prefRemoved = true
                 if (h.hostId.startsWith("ip:")) {
@@ -212,37 +252,60 @@ object HostStore {
             }
             cleaned.add(h.copy(addresses = validAddrs))
         }
+        ed.remove("token_127.0.0.1")
+        ed.remove("token_localhost")
 
-        // Merge legacy "ip:<addr>" ghosts into matching real SavedHost entries
-        val realHosts = cleaned.filter { !it.hostId.startsWith("ip:") }.toMutableList()
-        val legacyHosts = cleaned.filter { it.hostId.startsWith("ip:") }
+        // Order most-recently-connected first while preserving existing MRU order for legacy 0L entries,
+        // then deduplicate entries belonging to the same physical PC (e.g. re-installed hostId or legacy ip:*).
+        val mruSorted = cleaned.withIndex()
+            .sortedWith(compareByDescending<IndexedValue<SavedHost>> { it.value.lastConnectedAtMs }.thenBy { it.index })
+            .map { it.value }
+
+        val deduped = ArrayList<SavedHost>(mruSorted.size)
         var mergedAny = false
-        for (leg in legacyHosts) {
-            val realIdx = realHosts.indexOfFirst { r ->
-                leg.addresses.any { it in r.addresses }
+        for (cand in mruSorted) {
+            val matchIdx = deduped.indexOfFirst { kept ->
+                isSamePhysicalHost(
+                    kept.hostId, kept.name, kept.addresses, kept.macs,
+                    cand.hostId, cand.name, cand.addresses, cand.macs,
+                )
             }
-            if (realIdx >= 0) {
-                val r = realHosts[realIdx]
-                if (r.token.isNullOrEmpty() && !leg.token.isNullOrEmpty()) {
-                    realHosts[realIdx] = r.copy(token = leg.token)
-                }
+            if (matchIdx >= 0) {
+                val kept = deduped[matchIdx]
+                val adoptCandId = kept.hostId.startsWith("ip:") && !cand.hostId.startsWith("ip:")
+                val resolvedHostId = if (adoptCandId) cand.hostId else kept.hostId
+                val resolvedName = if (adoptCandId && cand.name.isNotBlank()) cand.name else kept.name
+                val resolvedToken = kept.token?.ifEmpty { null } ?: cand.token?.ifEmpty { null }
+                val mergedAddrs = (kept.addresses + cand.addresses).filter { !isLoopbackAddress(it) }.distinct()
+                val mergedMacs = (kept.macs + cand.macs).distinct()
+                val mergedBcasts = (kept.wolBroadcasts + cand.wolBroadcasts).distinct()
+                val mergedTs = maxOf(kept.lastConnectedAtMs, cand.lastConnectedAtMs)
+                deduped[matchIdx] = kept.copy(
+                    hostId = resolvedHostId,
+                    name = resolvedName,
+                    addresses = mergedAddrs,
+                    token = resolvedToken,
+                    macs = mergedMacs,
+                    wolBroadcasts = mergedBcasts,
+                    lastConnectedAtMs = mergedTs,
+                )
                 mergedAny = true
             } else {
-                realHosts.add(leg)
+                deduped.add(cand)
             }
         }
 
         val lastId = prefs.getString(KEY_LAST_HOST_ID, null)
-        if (!lastId.isNullOrEmpty() && realHosts.none { it.hostId == lastId }) {
+        if (!lastId.isNullOrEmpty() && deduped.none { it.hostId == lastId }) {
             ed.remove(KEY_LAST_HOST_ID)
         }
         val lastIp = prefs.getString("last_ip", null)
-        if (!lastIp.isNullOrEmpty() && !isValidHostAddress(lastIp)) {
+        if (!lastIp.isNullOrEmpty() && (!isValidHostAddress(lastIp) || isLoopbackAddress(lastIp))) {
             ed.remove("last_ip")
         }
 
-        if (prefRemoved || mergedAny || realHosts.size != rawList.size) {
-            saveAll(prefs, realHosts)
+        if (prefRemoved || mergedAny || deduped.size != rawList.size || deduped != rawList) {
+            saveAll(prefs, deduped)
         }
         ed.apply()
     }
@@ -280,7 +343,7 @@ object HostStore {
             if (!k.startsWith("token_") || v !is String || v.isEmpty()) continue
             if (k.startsWith("token_id_")) continue
             val ip = k.removePrefix("token_")
-            if (!isValidHostAddress(ip)) {
+            if (!isValidHostAddress(ip) || isLoopbackAddress(ip)) {
                 ed.remove(k)
                 continue
             }
@@ -353,29 +416,37 @@ object HostStore {
     fun upsertHost(prefs: SharedPreferences, host: DiscoveredHost, token: String?, setAsLast: Boolean = true) {
         val list = loadAll(prefs).toMutableList()
         val allNewAddrs = (listOf(host.ip) + host.addresses)
-            .filter { it.isNotEmpty() && it != "127.0.0.1" }
+            .filter { it.isNotEmpty() && !isLoopbackAddress(it) && isValidHostAddress(it) }
             .distinct()
 
-        // Absorb legacy "ip:<addr>" entries if we now have the real hostId
+        // Absorb legacy "ip:<addr>" or duplicate entries belonging to the same physical PC
         var inheritedToken: String? = token
         val inheritedMacs = LinkedHashSet<String>().apply { addAll(host.macs) }
         val inheritedBcasts = LinkedHashSet<String>().apply { addAll(host.wolBroadcasts) }
+        val inheritedAddrs = LinkedHashSet<String>()
+        var prevLastConnectedMs = 0L
         val iterator = list.iterator()
         while (iterator.hasNext()) {
             val existing = iterator.next()
-            val isSameId = existing.hostId == host.hostId
-            val isLegacyMatch = existing.hostId.startsWith("ip:") && existing.addresses.any { it in allNewAddrs }
-            if (isSameId || isLegacyMatch) {
+            val matches = isSamePhysicalHost(
+                existing.hostId, existing.name, existing.addresses, existing.macs,
+                host.hostId, host.name, allNewAddrs, host.macs,
+            )
+            if (matches) {
                 if (inheritedToken.isNullOrEmpty() && !existing.token.isNullOrEmpty()) {
                     inheritedToken = existing.token
                 }
                 inheritedMacs.addAll(existing.macs)
                 inheritedBcasts.addAll(existing.wolBroadcasts)
+                inheritedAddrs.addAll(existing.addresses.filter { !isLoopbackAddress(it) && isValidHostAddress(it) })
+                prevLastConnectedMs = maxOf(prevLastConnectedMs, existing.lastConnectedAtMs)
                 iterator.remove()
             }
         }
 
-        val mergedAddrs = allNewAddrs.sortedBy { if (it.startsWith("100.")) 1 else 0 }
+        val combinedAddrs = if (allNewAddrs.isNotEmpty()) allNewAddrs else inheritedAddrs.toList()
+        val mergedAddrs = combinedAddrs.sortedBy { if (it.startsWith("100.")) 1 else 0 }
+        val nextConnectedMs = if (setAsLast) System.currentTimeMillis() else prevLastConnectedMs
         list.add(
             0,
             SavedHost(
@@ -386,6 +457,7 @@ object HostStore {
                 token = inheritedToken,
                 macs = inheritedMacs.toList(),
                 wolBroadcasts = inheritedBcasts.toList(),
+                lastConnectedAtMs = nextConnectedMs,
             )
         )
         saveAll(prefs, list)
@@ -393,7 +465,7 @@ object HostStore {
         val ed = prefs.edit()
         if (setAsLast) {
             ed.putString(KEY_LAST_HOST_ID, host.hostId)
-            if (host.ip != "127.0.0.1") {
+            if (!isLoopbackAddress(host.ip)) {
                 ed.putString("last_ip", host.ip)
             }
         }
@@ -402,7 +474,7 @@ object HostStore {
                 ed.putString("token_id_${host.hostId}", inheritedToken)
             }
             for (addr in (mergedAddrs + host.ip).distinct()) {
-                if (addr.isNotEmpty()) {
+                if (addr.isNotEmpty() && !isLoopbackAddress(addr)) {
                     ed.putString("token_$addr", inheritedToken)
                 }
             }

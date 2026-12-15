@@ -1202,14 +1202,6 @@ private:
             return;
         }
 
-        if (method == "POST" && path == "/api/display/identify") {
-            std::string id = extract_json_string(body, "id");
-            int dur = extract_json_int(body, "duration_ms", 2000);
-            ScreenToolsManager::instance().identify(id, static_cast<uint32_t>(std::clamp(dur, 500, 8000)));
-            send_http_json(s, 200, "OK", "{\"ok\":true}");
-            return;
-        }
-
         if (method == "POST" && path == "/api/display/blackout") {
             bool enabled = extract_json_bool(body, "enabled", true);
             std::string err;

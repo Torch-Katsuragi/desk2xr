@@ -100,7 +100,6 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
     private lateinit var addVirtMonBtn: Button
-    private lateinit var identifyBtn: Button
     private lateinit var blackoutBtn: Button
     private lateinit var presetsBtn: Button
     private lateinit var spkBtn: AudioIconButtonView
@@ -148,6 +147,7 @@ class LauncherActivity : AppCompatActivity() {
     private val activatedSessionHostKeys = LinkedHashSet<String>()
     private var isManuallyDisconnectedStandby = false
     private var selectedOfflineHost: SavedHost? = null
+    private var wakingOfflineHost: SavedHost? = null
     private var wakePollingJob: Job? = null
 
     private val registryListener: () -> Unit = {
@@ -201,7 +201,7 @@ class LauncherActivity : AppCompatActivity() {
         MonitorSettingsCoordinator.onRequestOpenDisplay = { m ->
             val ip = currentHost?.ip ?: lastConnectedIp
             if (ip.isNotEmpty()) {
-                val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else "Monitor ${m.id}: ${m.name}"
+                val lbl = "Monitor ${m.id}: ${m.name}"
                 openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
                 refreshToggleStates()
             }
@@ -680,9 +680,6 @@ class LauncherActivity : AppCompatActivity() {
         btnAllMons = makeSidebarBtn(s.sidebarOpenAllBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             toggleAllMonitors()
         }
-        identifyBtn = makeSidebarBtn(s.sidebarIdentifyBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
-            identifyMonitorsOnHost()
-        }
         blackoutBtn = makeSidebarBtn(s.sidebarBlackoutOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             togglePhysicalBlackout()
         }
@@ -786,8 +783,6 @@ class LauncherActivity : AppCompatActivity() {
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(btnAllMons)
         sidebarCol.addView(sidebarVSpace(7))
-        sidebarCol.addView(identifyBtn)
-        sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(blackoutBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(presetsBtn)
@@ -838,8 +833,7 @@ class LauncherActivity : AppCompatActivity() {
             onMonitorTap = { m ->
                 val ip = currentHost?.ip ?: lastConnectedIp
                 if (ip.isNotEmpty()) {
-                    val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else m.name
-                    toggleStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
+                    toggleStreamWindow(ip, "monitor", m.id, m.name, m.width, m.height)
                 }
             }
             onMonitorGearTap = { m ->
@@ -2011,11 +2005,31 @@ class LauncherActivity : AppCompatActivity() {
                 isInitialHostSearching = false
                 updateHostTabsUi()
                 val selOff = selectedOfflineHost
-                val woken = if (selOff != null && wakePollingJob?.isActive != true) {
-                    found.firstOrNull { it.hostId == selOff.hostId }
+                val wakeOff = wakingOfflineHost
+                val wokenActive = if (wakeOff != null) {
+                    found.firstOrNull { it.hostId == wakeOff.hostId }
                 } else null
-                if (woken != null) {
-                    connectToHost(woken)
+                if (wokenActive != null) {
+                    wakePollingJob?.cancel()
+                    wakePollingJob = null
+                    wakingOfflineHost = null
+                    if (!isCurrentHostConnected || selOff?.hostId == wakeOff?.hostId) {
+                        connectToHost(wokenActive)
+                    } else {
+                        Toast.makeText(
+                            this@LauncherActivity,
+                            AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolBootedOnlineToastFmt, wokenActive.name),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        updateHostTabsUi()
+                    }
+                } else {
+                    val wokenSel = if (selOff != null && wakePollingJob?.isActive != true) {
+                        found.firstOrNull { it.hostId == selOff.hostId }
+                    } else null
+                    if (wokenSel != null) {
+                        connectToHost(wokenSel)
+                    }
                 }
                 if (isAppSettingsOpen) {
                     rebuildAppSettingsPage(preserveNavigation = true)
@@ -2423,11 +2437,11 @@ class LauncherActivity : AppCompatActivity() {
         hostTabsScroll.visibility = View.VISIBLE
         hostTabsRow.removeAllViews()
 
-        val offlineSavedHosts = HostStore.loadAll(prefs).filter {
-            !it.token.isNullOrEmpty() && !onlineMap.containsKey(it.hostId)
+        val activeOff = (wakingOfflineHost ?: selectedOfflineHost)?.takeIf {
+            !onlineMap.containsKey(it.hostId)
         }
 
-        if (orderedHosts.isEmpty() && offlineSavedHosts.isEmpty()) {
+        if (orderedHosts.isEmpty() && activeOff == null) {
             val emptyLabel = if (isInitialHostSearching) s.pcSearchingBtn else s.noOnlinePcTab
             hostTabsRow.addView(
                 createBrowserTabView(
@@ -2474,18 +2488,20 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 )
             }
-            for (sh in offlineSavedHosts) {
-                val isOffSelected = (!isCurrentHostConnected && selectedOfflineHost?.hostId == sh.hostId)
+            if (activeOff != null) {
+                val isWaking = (wakePollingJob?.isActive == true && wakingOfflineHost?.hostId == activeOff.hostId)
+                val isOffSelected = (!isCurrentHostConnected && selectedOfflineHost?.hostId == activeOff.hostId)
+                val suffix = if (isWaking) s.tabWakingSuffix else s.tabOfflineSuffix
                 hostTabsRow.addView(
                     createBrowserTabView(
-                        labelText = "${sh.name} [${s.tabOfflineSuffix}]",
+                        labelText = "${activeOff.name} [$suffix]",
                         transportKind = TabTransportKind.OFFLINE,
-                        iconColorHex = "#64748B",
+                        iconColorHex = if (isWaking) MonochromeTokens.ACCENT_LIGHT else "#64748B",
                         isActive = isOffSelected,
                         isClickableTab = !isOffSelected,
-                        onDisconnect = null
+                        onDisconnect = { dismissOfflineWakeTab() }
                     ) {
-                        selectOfflineHostTab(sh)
+                        showOfflineStageForHost(activeOff)
                     }
                 )
             }
@@ -2497,9 +2513,9 @@ class LauncherActivity : AppCompatActivity() {
 
         hostTabsRow.addView(
             createPlusTabButton(
-                desc = s.qrPairBtn,
-                onTap = { launchQrScanner() },
-                onLongPress = { showHostPickerDialog() }
+                desc = s.addOrWakePcTitle,
+                onTap = { showHostPickerDialog(autoRescan = true) },
+                onLongPress = { launchQrScanner() }
             )
         )
     }
@@ -2785,14 +2801,10 @@ class LauncherActivity : AppCompatActivity() {
 
             val st = AppI18n.s(this@LauncherActivity)
             if (found.isEmpty()) {
-                val firstOfflinePaired = allSaved.firstOrNull { !it.token.isNullOrEmpty() }
-                if (firstOfflinePaired != null) {
-                    selectOfflineHostTab(firstOfflinePaired)
-                    return@launch
-                }
                 updateHostSelectorUi(connected = false)
-                showOnboardingCard(true)
-                statusText.text = st.notConnectedHint
+                val hasPairedSaved = allSaved.any { !it.token.isNullOrEmpty() }
+                showOnboardingCard(!hasPairedSaved)
+                statusText.text = if (hasPairedSaved) st.noOnlinePcSavedHint else st.notConnectedHint
                 return@launch
             }
 
@@ -2876,8 +2888,11 @@ class LauncherActivity : AppCompatActivity() {
     private fun connectToHost(host: DiscoveredHost) {
         isManuallyDisconnectedStandby = false
         selectedOfflineHost = null
-        wakePollingJob?.cancel()
-        wakePollingJob = null
+        if (wakingOfflineHost?.hostId == host.hostId) {
+            wakePollingJob?.cancel()
+            wakePollingJob = null
+            wakingOfflineHost = null
+        }
         showOfflineHostCard(null)
         val prevHostKey = currentHostKey()
         currentHost = host
@@ -3002,7 +3017,7 @@ class LauncherActivity : AppCompatActivity() {
                     for (m in finalRes.monitors.filter { it.isVirtual }) {
                         val uri = StreamWindowRegistry.buildUri(activeHostKey, "monitor", m.id)
                         if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                            val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else "Monitor ${m.id}: ${m.name}"
+                            val lbl = "Monitor ${m.id}: ${m.name}"
                             openStreamWindow(activeHost.ip, "monitor", m.id, lbl, m.width, m.height)
                         }
                     }
@@ -3217,6 +3232,22 @@ class LauncherActivity : AppCompatActivity() {
                 val openCnt: Int,
             )
 
+            data class CandidateRowSpec(
+                val recencyScore: Long,
+                val title: String,
+                val subtitle: String,
+                val dotColorHex: String,
+                val onForget: (() -> Unit)?,
+                val onSelect: () -> Unit,
+            )
+
+            val savedList = HostStore.loadAll(prefs)
+            val recencyRank = HashMap<String, Long>(savedList.size)
+            savedList.forEachIndexed { idx, sh ->
+                val score = if (sh.lastConnectedAtMs > 0L) sh.lastConnectedAtMs else (1_000_000L - idx)
+                recencyRank[sh.hostId] = score
+            }
+
             val merged = LinkedHashMap<String, PickerEntry>()
             for (d in discoveredHosts) {
                 val paired = !HostStore.findToken(prefs, d).isNullOrEmpty()
@@ -3225,9 +3256,83 @@ class LauncherActivity : AppCompatActivity() {
                 merged[d.hostId] = PickerEntry(d.hostId, d.name, d, paired, isCur, openCnt)
             }
 
-            val activeEntries = merged.values.filter { it.isCur || it.openCnt > 0 }
-            val pairedEntries = merged.values.filter { !it.isCur && it.openCnt == 0 && it.paired }
+            val activeEntries = merged.values
+                .filter { it.isCur || it.openCnt > 0 }
+                .sortedByDescending { recencyRank[it.key] ?: 0L }
             val unpairedEntries = merged.values.filter { !it.isCur && it.openCnt == 0 && !it.paired }
+
+            val pairedCandidates = ArrayList<CandidateRowSpec>()
+            for (e in merged.values) {
+                if (!e.isCur && e.openCnt == 0 && e.paired) {
+                    val d = e.disc
+                    val v = AppI18n.localizeVia(uiS, d.via)
+                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
+                    pairedCandidates.add(
+                        CandidateRowSpec(
+                            recencyScore = recencyRank[d.hostId] ?: 0L,
+                            title = e.name,
+                            subtitle = AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr),
+                            dotColorHex = HostColorStore.colorHexForHost(this, d.hostId.ifEmpty { d.ip }),
+                            onForget = { confirmForgetSavedHost(d.hostId, d.name, d.addresses) },
+                            onSelect = { connectToHost(d) },
+                        )
+                    )
+                }
+            }
+            for (sh in savedList) {
+                if (!sh.token.isNullOrEmpty() && !merged.containsKey(sh.hostId)) {
+                    val lastAddr = sh.addresses.firstOrNull { !it.startsWith("100.") } ?: sh.addresses.firstOrNull() ?: "-"
+                    val isWakingThis = (wakePollingJob?.isActive == true && wakingOfflineHost?.hostId == sh.hostId)
+                    val sub = when {
+                        isWakingThis -> AppI18n.fmt(uiS.pcStatusWakingPickerFmt, lastAddr)
+                        sh.macs.isNotEmpty() -> AppI18n.fmt(uiS.pcStatusOfflineWolTapFmt, lastAddr)
+                        else -> uiS.pcStatusOfflineNoMacTapFmt
+                    }
+                    pairedCandidates.add(
+                        CandidateRowSpec(
+                            recencyScore = recencyRank[sh.hostId] ?: 0L,
+                            title = sh.name,
+                            subtitle = sub,
+                            dotColorHex = if (isWakingThis) MonochromeTokens.ACCENT_LIGHT else "#64748B",
+                            onForget = { confirmForgetSavedHost(sh.hostId, sh.name, sh.addresses) },
+                            onSelect = { triggerOfflineHostFromPicker(sh) },
+                        )
+                    )
+                }
+            }
+            pairedCandidates.sortByDescending { it.recencyScore }
+
+            if (pairedCandidates.isNotEmpty()) {
+                addSectionHeader(uiS.pcSecCandidatesRecent)
+                for (c in pairedCandidates) {
+                    addHostRow(
+                        title = c.title,
+                        subtitle = c.subtitle,
+                        isActiveHighlight = false,
+                        dotColorHex = c.dotColorHex,
+                        onForget = c.onForget,
+                        onSelect = c.onSelect
+                    )
+                }
+            }
+
+            if (unpairedEntries.isNotEmpty()) {
+                addSectionHeader(uiS.pcSecNearbyUnpaired)
+                for (e in unpairedEntries) {
+                    val d = e.disc
+                    val v = AppI18n.localizeVia(uiS, d.via)
+                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
+                    addHostRow(
+                        title = e.name,
+                        subtitle = AppI18n.fmt(uiS.pcStatusUnpairedTapFmt, routeStr),
+                        isActiveHighlight = false,
+                        dotColorHex = "#FBBF24",
+                        onForget = null
+                    ) {
+                        connectToHost(d)
+                    }
+                }
+            }
 
             if (activeEntries.isNotEmpty()) {
                 addSectionHeader(uiS.pcSecActive)
@@ -3256,62 +3361,7 @@ class LauncherActivity : AppCompatActivity() {
                 }
             }
 
-            if (pairedEntries.isNotEmpty()) {
-                addSectionHeader(uiS.pcSecPaired)
-                for (e in pairedEntries) {
-                    val d = e.disc
-                    val v = AppI18n.localizeVia(uiS, d.via)
-                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
-                    addHostRow(
-                        title = e.name,
-                        subtitle = AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr),
-                        isActiveHighlight = false,
-                        dotColorHex = HostColorStore.colorHexForHost(this, d.hostId.ifEmpty { d.ip }),
-                        onForget = null
-                    ) {
-                        connectToHost(d)
-                    }
-                }
-            }
-
-            if (unpairedEntries.isNotEmpty()) {
-                addSectionHeader(uiS.pcSecNearbyUnpaired)
-                for (e in unpairedEntries) {
-                    val d = e.disc
-                    val v = AppI18n.localizeVia(uiS, d.via)
-                    val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
-                    addHostRow(
-                        title = e.name,
-                        subtitle = AppI18n.fmt(uiS.pcStatusUnpairedTapFmt, routeStr),
-                        isActiveHighlight = false,
-                        dotColorHex = "#FBBF24",
-                        onForget = null
-                    ) {
-                        connectToHost(d)
-                    }
-                }
-            }
-
-            val offlineSaved = HostStore.loadAll(prefs).filter { sh ->
-                !sh.token.isNullOrEmpty() && !merged.containsKey(sh.hostId)
-            }
-            if (offlineSaved.isNotEmpty()) {
-                addSectionHeader(uiS.pcSecOfflineSaved)
-                for (sh in offlineSaved) {
-                    val lastAddr = sh.addresses.firstOrNull() ?: "-"
-                    addHostRow(
-                        title = sh.name,
-                        subtitle = AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, lastAddr),
-                        isActiveHighlight = false,
-                        dotColorHex = "#64748B",
-                        onForget = { confirmForgetSavedHost(sh.hostId, sh.name, sh.addresses) }
-                    ) {
-                        selectOfflineHostTab(sh)
-                    }
-                }
-            }
-
-            if (activeEntries.isEmpty() && pairedEntries.isEmpty() && unpairedEntries.isEmpty() && offlineSaved.isEmpty()) {
+            if (activeEntries.isEmpty() && pairedCandidates.isEmpty() && unpairedEntries.isEmpty()) {
                 listContainer.addView(TextView(this).apply {
                     text = uiS.noHostFoundMsg
                     textSize = 13f
@@ -3349,13 +3399,15 @@ class LauncherActivity : AppCompatActivity() {
         }
         actionStrip.addView(
             makeButton(
-                s.qrPairBtn,
+                s.qrScanPopupBtn,
                 MonochromeTokens.ACCENT_LIGHT,
                 Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
                 cornerDp = 10
             ) {
                 dialogRef?.dismiss()
                 launchQrScanner()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
         )
         actionStrip.addView(spacer(6))
@@ -3388,7 +3440,7 @@ class LauncherActivity : AppCompatActivity() {
         renderPickerLists()
 
         val dlg = MaterialAlertDialogBuilder(this)
-            .setTitle(s.selectPcTitle)
+            .setTitle(s.addOrWakePcTitle)
             .setView(root)
             .setPositiveButton(s.closeBtn, null)
             .create()
@@ -3548,7 +3600,7 @@ class LauncherActivity : AppCompatActivity() {
         } else {
             AppI18n.fmt(s.offlineCardNoMacSubtitleFmt, lastIp)
         }
-        val waking = (wakePollingJob?.isActive == true)
+        val waking = (wakePollingJob?.isActive == true && wakingOfflineHost?.hostId == latest.hostId)
         offlineWakeBtn.text = s.wakePcBtn
         offlineWakeBtn.visibility = if (hasMac && !waking) View.VISIBLE else View.GONE
         offlineWakeBtn.isEnabled = hasMac && !waking
@@ -3558,9 +3610,12 @@ class LauncherActivity : AppCompatActivity() {
         offlineCancelWakeBtn.visibility = if (waking) View.VISIBLE else View.GONE
     }
 
-    private fun selectOfflineHostTab(sh: SavedHost) {
-        wakePollingJob?.cancel()
-        wakePollingJob = null
+    private fun showOfflineStageForHost(sh: SavedHost) {
+        if (wakingOfflineHost?.hostId != sh.hostId) {
+            wakePollingJob?.cancel()
+            wakePollingJob = null
+            wakingOfflineHost = null
+        }
         closeAllMonitorSettings()
         isCurrentHostConnected = false
         currentHost = null
@@ -3587,14 +3642,31 @@ class LauncherActivity : AppCompatActivity() {
         updateHostTabsUi()
     }
 
+    private fun dismissOfflineWakeTab() {
+        wakePollingJob?.cancel()
+        wakePollingJob = null
+        wakingOfflineHost = null
+        selectedOfflineHost = null
+        showOfflineHostCard(null)
+        if (!isCurrentHostConnected) {
+            val s = AppI18n.s(this)
+            val hasPairedSaved = HostStore.loadAll(prefs).any { !it.token.isNullOrEmpty() }
+            showOnboardingCard(!hasPairedSaved)
+            statusText.text = if (hasPairedSaved) s.noOnlinePcSavedHint else s.notConnectedHint
+        }
+        updateHostTabsUi()
+    }
+
     private fun cancelWakePolling() {
         wakePollingJob?.cancel()
         wakePollingJob = null
+        wakingOfflineHost = null
         val sh = selectedOfflineHost
         if (sh != null) {
             showOfflineHostCard(sh)
             statusText.text = AppI18n.fmt(AppI18n.s(this).offlineCardTitleFmt, sh.name)
         }
+        updateHostTabsUi()
     }
 
     private fun retryOfflineHostConnection(sh: SavedHost) {
@@ -3612,13 +3684,54 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun startWakeOnLanFlow(sh: SavedHost) {
+    private fun triggerOfflineHostFromPicker(sh: SavedHost) {
+        if (sh.macs.isNotEmpty()) {
+            startWakeOnLanFlow(sh, showStageIfDisconnected = true)
+            return
+        }
+        val s = AppI18n.s(this)
+        if (!isCurrentHostConnected) {
+            statusText.text = AppI18n.fmt(s.tryingConnectFmt, sh.name)
+        }
+        scope.launch {
+            val found = withContext(Dispatchers.IO) {
+                HostDiscovery.probeSavedHostFast(sh, 1000)
+            }
+            if (found != null) {
+                connectToHost(found)
+            } else if (!isCurrentHostConnected) {
+                showOfflineStageForHost(sh)
+            } else {
+                val lastIp = sh.addresses.firstOrNull { !it.startsWith("100.") } ?: sh.addresses.firstOrNull() ?: "-"
+                Toast.makeText(
+                    this@LauncherActivity,
+                    AppI18n.fmt(AppI18n.s(this@LauncherActivity).offlineCardNoMacSubtitleFmt, lastIp),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun startWakeOnLanFlow(sh: SavedHost, showStageIfDisconnected: Boolean = true) {
         if (sh.macs.isEmpty()) return
         wakePollingJob?.cancel()
-        selectedOfflineHost = sh
+        wakingOfflineHost = sh
+        val s = AppI18n.s(this)
+        if (!isCurrentHostConnected && showStageIfDisconnected) {
+            showOfflineStageForHost(sh)
+        } else {
+            Toast.makeText(
+                this,
+                AppI18n.fmt(s.wolSentBgToastFmt, sh.name),
+                Toast.LENGTH_SHORT
+            ).show()
+            updateHostTabsUi()
+        }
         val burstDelaysMs = setOf(0L, 2000L, 5000L, 15000L, 30000L, 45000L)
         wakePollingJob = scope.launch {
-            showOfflineHostCard(sh)
+            if (selectedOfflineHost?.hostId == sh.hostId) {
+                showOfflineHostCard(sh)
+            }
             val startMs = System.currentTimeMillis()
             var nextBurstIdx = 0
             val burstThresholds = burstDelaysMs.sorted()
@@ -3627,8 +3740,21 @@ class LauncherActivity : AppCompatActivity() {
                 val elapsedMs = System.currentTimeMillis() - startMs
                 if (elapsedMs >= timeoutMs) {
                     wakePollingJob = null
-                    showOfflineHostCard(sh)
-                    statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolTimeoutStatusFmt, sh.name)
+                    wakingOfflineHost = null
+                    val uiS = AppI18n.s(this@LauncherActivity)
+                    if (!isCurrentHostConnected || selectedOfflineHost?.hostId == sh.hostId) {
+                        if (selectedOfflineHost?.hostId == sh.hostId) {
+                            showOfflineHostCard(sh)
+                        }
+                        statusText.text = AppI18n.fmt(uiS.wolTimeoutStatusFmt, sh.name)
+                    } else {
+                        Toast.makeText(
+                            this@LauncherActivity,
+                            AppI18n.fmt(uiS.wolTimeoutStatusFmt, sh.name),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    updateHostTabsUi()
                     return@launch
                 }
                 while (nextBurstIdx < burstThresholds.size && elapsedMs >= burstThresholds[nextBurstIdx]) {
@@ -3637,8 +3763,10 @@ class LauncherActivity : AppCompatActivity() {
                         Desk2XRProtocol.sendWakeOnLanBurst(sh.macs, sh.addresses, sh.wolBroadcasts)
                     }
                 }
-                val sec = (elapsedMs / 1000L).toInt()
-                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolWakingStatusFmt, sh.name, sec)
+                if (!isCurrentHostConnected || selectedOfflineHost?.hostId == sh.hostId) {
+                    val sec = (elapsedMs / 1000L).toInt()
+                    statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolWakingStatusFmt, sh.name, sec)
+                }
                 val found = withContext(Dispatchers.IO) {
                     HostDiscovery.probeSavedHostFast(sh, 850)
                         ?: HostDiscovery.discoverAll(
@@ -3649,13 +3777,26 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 if (found != null) {
                     wakePollingJob = null
-                    connectToHost(found)
+                    wakingOfflineHost = null
+                    upsertOnlineHost(found)
+                    if (!isCurrentHostConnected || selectedOfflineHost?.hostId == sh.hostId) {
+                        connectToHost(found)
+                    } else {
+                        Toast.makeText(
+                            this@LauncherActivity,
+                            AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolBootedOnlineToastFmt, found.name),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        updateHostTabsUi()
+                    }
                     return@launch
                 }
                 delay(2500L)
             }
         }
-        showOfflineHostCard(sh)
+        if (selectedOfflineHost?.hostId == sh.hostId) {
+            showOfflineHostCard(sh)
+        }
     }
 
     private fun launchQrScanner() {
@@ -3802,7 +3943,7 @@ class LauncherActivity : AppCompatActivity() {
                     for (m in rRes.monitors.filter { it.isVirtual }) {
                         val uri = StreamWindowRegistry.buildUri(hKey, "monitor", m.id)
                         if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                            val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else "Monitor ${m.id}: ${m.name}"
+                            val lbl = "Monitor ${m.id}: ${m.name}"
                             openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
                         }
                     }
@@ -4298,17 +4439,6 @@ class LauncherActivity : AppCompatActivity() {
             stylePillButton(addVirtMonBtn, "#16171A", Color.parseColor(MonochromeTokens.TEXT_DISABLED), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
         }
 
-        if (::identifyBtn.isInitialized) {
-            val hasConn = (currentHost != null && isCurrentHostConnected)
-            identifyBtn.text = s.sidebarIdentifyBtn
-            stylePillButton(
-                identifyBtn,
-                if (hasConn) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A",
-                Color.parseColor(if (hasConn) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED),
-                cornerDp = 10,
-                strokeHex = MonochromeTokens.BORDER_SUBTLE
-            )
-        }
         if (::blackoutBtn.isInitialized) {
             val canBlackout = (currentHost != null && isCurrentHostConnected && !st.arOnlyMode && st.physicalActiveCount > 0)
             if (st.physicalBlackout && canBlackout) {
@@ -4326,7 +4456,7 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
         if (::presetsBtn.isInitialized) {
-            val canPresets = (currentHost != null && isCurrentHostConnected)
+            val canPresets = (currentHost != null && isCurrentHostConnected && st.vddAvailable)
             presetsBtn.text = s.sidebarPresetsBtn
             stylePillButton(
                 presetsBtn,
@@ -4335,22 +4465,6 @@ class LauncherActivity : AppCompatActivity() {
                 cornerDp = 10,
                 strokeHex = MonochromeTokens.BORDER_SUBTLE
             )
-        }
-    }
-
-    private fun identifyMonitorsOnHost(targetMonitorId: String = "", durationMs: Int = 2000) {
-        val ip = currentHost?.ip ?: lastConnectedIp
-        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
-        val token = currentToken()
-        val s = AppI18n.s(this)
-        if (ip.isEmpty() || token.isNullOrEmpty() || !isCurrentHostConnected) {
-            if (targetMonitorId.isEmpty()) {
-                Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
-        scope.launch(Dispatchers.IO) {
-            Desk2XRProtocol.identifyMonitors(ip, port, token, targetMonitorId, durationMs)
         }
     }
 
@@ -4413,69 +4527,68 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
+        val stCur = lastDisplayState
+        if (stCur?.vddAvailable == false) {
+            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+            return
+        }
         val hKey = currentHostKey()
         var dialogRef: androidx.appcompat.app.AlertDialog? = null
+        var armedDeletePresetId: String? = null
+        val deleteOverlaysById = HashMap<String, View>()
+
+        fun spPx(v: Float): Float = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics
+        )
+
+        fun setArmedDeleteId(nextId: String?) {
+            armedDeletePresetId = nextId
+            for ((pid, ov) in deleteOverlaysById) {
+                ov.visibility = if (pid == nextId) View.VISIBLE else View.GONE
+            }
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PANE_OPAQUE))
-            setPadding(dp(18), dp(14), dp(18), dp(10))
+            setPadding(dp(18), dp(10), dp(18), dp(10))
         }
+
+        root.addView(TextView(this).apply {
+            text = s.presetsDialogHint
+            textSize = 12f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+            setPadding(0, 0, 0, dp(10))
+        })
+
         val listScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(300)
+                dp(340)
             )
         }
         val listCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         listScroll.addView(listCol)
-        root.addView(listScroll)
 
-        lateinit var renderPresets: () -> Unit
-
-        fun promptSaveNamedPreset() {
-            val uiS = AppI18n.s(this)
-            val input = EditText(this).apply {
-                hint = uiS.presetsSaveHint
-                inputType = InputType.TYPE_CLASS_TEXT
-            }
-            MaterialAlertDialogBuilder(this)
-                .setTitle(uiS.presetsSaveTitle)
-                .setView(input)
-                .setPositiveButton(uiS.presetsSaveBtn) { _, _ ->
-                    val name = input.text.toString().trim()
-                    if (name.isEmpty()) return@setPositiveButton
-                    HostDisplayProfileStore.saveNamedPreset(
-                        this,
-                        hKey,
-                        name,
-                        lastDisplayState?.arOnlyMode ?: false,
-                        lastMonitors
-                    )
-                    Toast.makeText(this, AppI18n.fmt(uiS.presetsSavedToastFmt, name), Toast.LENGTH_SHORT).show()
-                    renderPresets()
-                }
-                .setNegativeButton(uiS.cancelBtn, null)
-                .show()
-        }
-
-        fun applyNamedPreset(item: NamedHostDisplayProfile) {
+        fun applyArLayoutPreset(preset: ArLayoutPreset) {
             val stNow = lastDisplayState ?: return
             if (isBusyTopology) return
-            if (!stNow.vddAvailable && (item.profile.arOnlyMode || item.profile.virtualMonitors.isNotEmpty())) {
+            if (!stNow.vddAvailable) {
                 Toast.makeText(this, AppI18n.s(this).vddRequiredForModeToast, Toast.LENGTH_LONG).show()
                 return
             }
             isBusyTopology = true
             restoringHostKeys.add(hKey)
-            statusText.text = AppI18n.fmt(AppI18n.s(this).restoringSavedProfileFmt, "${h.name} (${item.name})")
+            statusText.text = AppI18n.fmt(AppI18n.s(this).restoringSavedProfileFmt, h.name)
             scope.launch {
                 try {
                     val (rRes, rSt) = withContext(Dispatchers.IO) {
                         HostDisplayProfileStore.applyProfileToHost(
-                            this@LauncherActivity, ip, h.port, token, item.profile, stNow, lastMonitors
+                            this@LauncherActivity, ip, h.port, token,
+                            preset.toHostProfile(hKey), stNow, lastMonitors
                         )
                     }
                     if (rSt.arOnlyMode) {
@@ -4489,7 +4602,7 @@ class LauncherActivity : AppCompatActivity() {
                         for (m in rRes.monitors.filter { it.isVirtual }) {
                             val uri = StreamWindowRegistry.buildUri(hKey, "monitor", m.id)
                             if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                                val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else "Monitor ${m.id}: ${m.name}"
+                                val lbl = "Monitor ${m.id}: ${m.name}"
                                 openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
                             }
                         }
@@ -4497,7 +4610,7 @@ class LauncherActivity : AppCompatActivity() {
                     }
                     Toast.makeText(
                         this@LauncherActivity,
-                        AppI18n.fmt(AppI18n.s(this@LauncherActivity).presetsAppliedToastFmt, item.name),
+                        AppI18n.s(this@LauncherActivity).presetsAppliedCardToast,
                         Toast.LENGTH_SHORT
                     ).show()
                 } catch (e: Exception) {
@@ -4509,108 +4622,282 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
+        val accentColor = HostColorStore.colorIntForHost(this, hKey)
+        val dashEffect = android.graphics.DashPathEffect(floatArrayOf(dp(7).toFloat(), dp(4).toFloat()), 0f)
+
+        lateinit var renderPresets: () -> Unit
+
+        fun createPresetTopologyCard(preset: ArLayoutPreset): View {
+            val uiS = AppI18n.s(this)
+            val isActiveMatch = HostDisplayProfileStore.matchesLiveArState(preset, lastDisplayState, lastMonitors)
+            val cardCornerPx = dp(14).toFloat()
+
+            val cardWrapper = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(152)
+                ).apply { bottomMargin = dp(10) }
+            }
+
+            val canvasView = object : View(this) {
+                private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (isActiveMatch) "#1B2029" else "#14161C")
+                    style = Paint.Style.FILL
+                }
+                private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (isActiveMatch) accentColor else Color.parseColor("#2E323C")
+                    style = Paint.Style.STROKE
+                    strokeWidth = dp(if (isActiveMatch) 2 else 1).toFloat()
+                }
+                private val monFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#20242E")
+                    style = Paint.Style.FILL
+                }
+                private val monStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (isActiveMatch) accentColor else Color.argb(
+                        210, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)
+                    )
+                    style = Paint.Style.STROKE
+                    strokeWidth = dp(2).toFloat()
+                    pathEffect = dashEffect
+                }
+                private val resPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#F8FAFC")
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textAlign = Paint.Align.CENTER
+                }
+                private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#94A3B8")
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textAlign = Paint.Align.CENTER
+                }
+                private val cardRect = RectF()
+                private val boxRect = RectF()
+
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    val w = width.toFloat()
+                    val hPx = height.toFloat()
+                    if (w <= 0f || hPx <= 0f) return
+
+                    val strokeInset = cardBorderPaint.strokeWidth * 0.5f
+                    cardRect.set(strokeInset, strokeInset, w - strokeInset, hPx - strokeInset)
+                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, cardBgPaint)
+                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, cardBorderPaint)
+
+                    val vms = preset.virtualMonitors
+                    if (vms.isEmpty()) return
+                    val posMap = preset.layoutPositions.associate { it.id to (it.x to it.y) }
+
+                    var minX = Int.MAX_VALUE
+                    var minY = Int.MAX_VALUE
+                    var maxX = Int.MIN_VALUE
+                    var maxY = Int.MIN_VALUE
+                    for (vm in vms) {
+                        val (px, py) = posMap[vm.id] ?: (0 to 0)
+                        minX = minOf(minX, px)
+                        minY = minOf(minY, py)
+                        maxX = maxOf(maxX, px + vm.width)
+                        maxY = maxOf(maxY, py + vm.height)
+                    }
+                    val totalW = (maxX - minX).coerceAtLeast(1).toFloat()
+                    val totalH = (maxY - minY).coerceAtLeast(1).toFloat()
+
+                    val padH = dp(16).toFloat()
+                    val padV = dp(12).toFloat()
+                    val availW = (w - padH * 2f).coerceAtLeast(24f)
+                    val availH = (hPx - padV * 2f).coerceAtLeast(24f)
+                    val scale = minOf(availW / totalW, availH / totalH)
+                    val drawW = totalW * scale
+                    val drawH = totalH * scale
+                    val offX = (w - drawW) * 0.5f - minX * scale
+                    val offY = (hPx - drawH) * 0.5f - minY * scale
+                    val gapPx = if (vms.size > 1) dp(2).toFloat() else 0f
+                    val boxRad = dp(8).toFloat()
+
+                    for (vm in vms) {
+                        val (px, py) = posMap[vm.id] ?: (0 to 0)
+                        val l = offX + px * scale + gapPx
+                        val t = offY + py * scale + gapPx
+                        val r = offX + (px + vm.width) * scale - gapPx
+                        val b = offY + (py + vm.height) * scale - gapPx
+                        if (r - l < 12f || b - t < 12f) continue
+                        boxRect.set(l, t, r, b)
+
+                        canvas.drawRoundRect(boxRect, boxRad, boxRad, monFillPaint)
+                        canvas.drawRoundRect(boxRect, boxRad, boxRad, monStrokePaint)
+
+                        val boxW = boxRect.width()
+                        val boxH = boxRect.height()
+                        val resLabel = "${vm.width}×${vm.height}"
+                        val hasExtraDetail = (vm.hz > 0 && vm.hz != 72) || (vm.dpiPercent in 100..300 && vm.dpiPercent != 100)
+                        val showExtra = hasExtraDetail && boxH >= dp(52).toFloat() && boxW >= dp(64).toFloat()
+
+                        var ts = spPx(if (vms.size <= 2) 18f else 15.5f)
+                        val maxTextW = (boxW - dp(10).toFloat()).coerceAtLeast(16f)
+                        val maxTextH = if (showExtra) (boxH * 0.48f) else (boxH - dp(8).toFloat())
+                        resPaint.textSize = ts
+                        val measW = resPaint.measureText(resLabel)
+                        if (measW > maxTextW && measW > 0f) {
+                            ts *= (maxTextW / measW)
+                        }
+                        resPaint.textSize = ts.coerceAtLeast(spPx(9f))
+                        val fm = resPaint.fontMetrics
+                        val resH = fm.descent - fm.ascent
+                        if (resH > maxTextH && resH > 0f) {
+                            ts = (resPaint.textSize * (maxTextH / resH)).coerceAtLeast(spPx(8.5f))
+                            resPaint.textSize = ts
+                        }
+                        val fmFinal = resPaint.fontMetrics
+
+                        if (showExtra) {
+                            val subLabel = "${vm.hz}Hz • ${vm.dpiPercent}%"
+                            var subTs = spPx(10.5f)
+                            subPaint.textSize = subTs
+                            val subMeasW = subPaint.measureText(subLabel)
+                            if (subMeasW > maxTextW && subMeasW > 0f) {
+                                subTs = (subTs * (maxTextW / subMeasW)).coerceAtLeast(spPx(8f))
+                                subPaint.textSize = subTs
+                            }
+                            val resCenterY = boxRect.centerY() - dp(7).toFloat()
+                            val resBase = resCenterY - (fmFinal.ascent + fmFinal.descent) * 0.5f
+                            canvas.drawText(resLabel, boxRect.centerX(), resBase, resPaint)
+
+                            val sfm = subPaint.fontMetrics
+                            val subCenterY = boxRect.centerY() + dp(10).toFloat()
+                            val subBase = subCenterY - (sfm.ascent + sfm.descent) * 0.5f
+                            canvas.drawText(subLabel, boxRect.centerX(), subBase, subPaint)
+                        } else {
+                            val resBase = boxRect.centerY() - (fmFinal.ascent + fmFinal.descent) * 0.5f
+                            canvas.drawText(resLabel, boxRect.centerX(), resBase, resPaint)
+                        }
+                    }
+                }
+            }.apply {
+                isClickable = true
+                isFocusable = true
+                isLongClickable = true
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setOnLongClickListener {
+                    setArmedDeleteId(preset.presetId)
+                    true
+                }
+                setOnClickListener {
+                    if (armedDeletePresetId != null) {
+                        setArmedDeleteId(null)
+                    } else {
+                        dialogRef?.dismiss()
+                        applyArLayoutPreset(preset)
+                    }
+                }
+            }
+            cardWrapper.addView(canvasView)
+
+            val deleteOverlay = FrameLayout(this).apply {
+                visibility = if (armedDeletePresetId == preset.presetId) View.VISIBLE else View.GONE
+                isClickable = true
+                isFocusable = true
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#D90D0F14"))
+                    cornerRadius = cardCornerPx
+                    setStroke(dp(1), Color.parseColor("#EF4444"))
+                }
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setOnClickListener {
+                    setArmedDeleteId(null)
+                }
+            }
+            val deleteCenterBtn = makeButton(
+                uiS.presetsDeleteCenterBtn,
+                "#DC2626",
+                Color.WHITE,
+                cornerDp = 10
+            ) {
+                HostDisplayProfileStore.deleteGlobalArPreset(this, preset.presetId)
+                armedDeletePresetId = null
+                Toast.makeText(this, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                renderPresets()
+            }.apply {
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(26), dp(10), dp(26), dp(10))
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            }
+            deleteOverlay.addView(deleteCenterBtn)
+            deleteOverlaysById[preset.presetId] = deleteOverlay
+            cardWrapper.addView(deleteOverlay)
+
+            return cardWrapper
+        }
+
         renderPresets = {
             val uiS = AppI18n.s(this)
             listCol.removeAllViews()
-            val items = HostDisplayProfileStore.listNamedPresets(this, hKey)
+            deleteOverlaysById.clear()
+            val items = HostDisplayProfileStore.listGlobalArPresets(this)
             if (items.isEmpty()) {
                 listCol.addView(TextView(this).apply {
-                    text = uiS.presetsEmptyMsg
+                    text = uiS.presetsEmptyArMsg
                     textSize = 13f
+                    setLineSpacing(dp(4).toFloat(), 1.0f)
                     setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-                    setPadding(dp(4), dp(16), dp(4), dp(16))
+                    setPadding(dp(4), dp(20), dp(4), dp(20))
                 })
             } else {
                 for (item in items) {
-                    val modeShort = if (item.profile.arOnlyMode) uiS.modeShortArOnly else uiS.modeShortNormal
-                    val resDetail = if (item.profile.virtualMonitors.isEmpty()) {
-                        ""
-                    } else {
-                        " (" + item.profile.virtualMonitors.joinToString(", ") { "${it.width}×${it.height}" } + ")"
-                    }
-                    val summary = AppI18n.fmt(uiS.presetsApplyDescFmt, modeShort, item.profile.virtualMonitors.size, resDetail)
-                    val row = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        background = GradientDrawable().apply {
-                            setColor(Color.parseColor(MonochromeTokens.SURFACE_CARD_OPAQUE))
-                            cornerRadius = dp(12).toFloat()
-                            setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
-                        }
-                        setPadding(dp(14), dp(10), dp(10), dp(10))
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { bottomMargin = dp(8) }
-                        setOnClickListener {
-                            dialogRef?.dismiss()
-                            applyNamedPreset(item)
-                        }
-                    }
-                    val textCol = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                    }
-                    textCol.addView(TextView(this).apply {
-                        text = item.name
-                        textSize = 14.5f
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
-                    })
-                    textCol.addView(TextView(this).apply {
-                        text = summary
-                        textSize = 12f
-                        setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-                    })
-                    row.addView(textCol)
-                    row.addView(spacer(6))
-                    row.addView(
-                        makeButton(
-                            "✕",
-                            MonochromeTokens.BG_PANE_OPAQUE,
-                            Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
-                            cornerDp = 8,
-                            strokeHex = MonochromeTokens.BORDER_SUBTLE
-                        ) {
-                            MaterialAlertDialogBuilder(this)
-                                .setMessage(AppI18n.fmt(uiS.presetsDeleteConfirmFmt, item.name))
-                                .setPositiveButton(uiS.pcForgetBtn) { _, _ ->
-                                    HostDisplayProfileStore.deleteNamedPreset(this, hKey, item.presetId)
-                                    Toast.makeText(this, AppI18n.fmt(uiS.presetsDeletedToastFmt, item.name), Toast.LENGTH_SHORT).show()
-                                    renderPresets()
-                                }
-                                .setNegativeButton(uiS.cancelBtn, null)
-                                .show()
-                        }.apply {
-                            minWidth = dp(34)
-                            minimumWidth = dp(34)
-                            setPadding(dp(8), dp(4), dp(8), dp(4))
-                        }
-                    )
-                    listCol.addView(row)
+                    listCol.addView(createPresetTopologyCard(item))
                 }
             }
         }
 
-        renderPresets()
-        root.addView(
-            makeButton(
-                s.presetsSaveCurrentBtn,
-                MonochromeTokens.ACCENT_LIGHT,
-                Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
-                cornerDp = 10
-            ) {
-                promptSaveNamedPreset()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
+        val canSaveAr = (stCur?.arOnlyMode == true && lastMonitors.any { it.isVirtual })
+        val saveBtnLabel = if (canSaveAr) s.presetsSaveCurrentArBtn else s.presetsSaveNeedArBtn
+        val saveBtnBg = if (canSaveAr) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A"
+        val saveBtnFg = Color.parseColor(if (canSaveAr) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED)
+        val saveBtnStroke = if (canSaveAr) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.BORDER_SUBTLE
+        val saveCurrentBtn = makeButton(
+            saveBtnLabel,
+            saveBtnBg,
+            saveBtnFg,
+            cornerDp = 10,
+            strokeHex = saveBtnStroke
+        ) {
+            val uiS = AppI18n.s(this)
+            val nowCanSave = (lastDisplayState?.arOnlyMode == true && lastMonitors.any { it.isVirtual })
+            if (!nowCanSave) {
+                Toast.makeText(this, uiS.presetsSaveNeedArToast, Toast.LENGTH_LONG).show()
+                return@makeButton
             }
-        )
+            val saved = HostDisplayProfileStore.saveGlobalArPreset(this, hKey, lastMonitors)
+            if (saved != null) {
+                armedDeletePresetId = null
+                Toast.makeText(this, uiS.presetsSavedCardToast, Toast.LENGTH_SHORT).show()
+                renderPresets()
+                listScroll.post { listScroll.fullScroll(View.FOCUS_UP) }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        root.addView(saveCurrentBtn)
+        root.addView(listScroll)
+        renderPresets()
 
         dialogRef = MaterialAlertDialogBuilder(this)
-            .setTitle(AppI18n.fmt(s.presetsDialogTitleFmt, h.name))
+            .setTitle(s.presetsDialogTitle)
             .setView(root)
             .setPositiveButton(s.closeBtn, null)
             .show()
@@ -4686,7 +4973,7 @@ class LauncherActivity : AppCompatActivity() {
                     for (m in res.monitors.filter { it.isVirtual }) {
                         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", m.id)
                         if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                            val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else "Monitor ${m.id}: ${m.name}"
+                            val lbl = "Monitor ${m.id}: ${m.name}"
                             openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
                         }
                     }
@@ -4979,7 +5266,6 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun openMonitorSettings(monitor: MonitorItem) {
-        identifyMonitorsOnHost(monitor.id, 1500)
         syncSettingsCoordinatorSnapshot()
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", monitor.id)
         val liveAct = StreamWindowRegistry.getActivity(uri)
@@ -5241,7 +5527,7 @@ class LauncherActivity : AppCompatActivity() {
             for (m in lastMonitors) {
                 val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", m.id)
                 if (!StreamWindowRegistry.isOpen(this, uri)) {
-                    val lbl = if (m.displayNumber > 0) "Monitor #${m.displayNumber}: ${m.name}" else "Monitor ${m.id}: ${m.name}"
+                    val lbl = "Monitor ${m.id}: ${m.name}"
                     openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
                 }
             }

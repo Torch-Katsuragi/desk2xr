@@ -87,7 +87,6 @@ data class MonitorItem(
     val dpiPercent: Int = 100,
     val isPrimary: Boolean,
     val isVirtual: Boolean,
-    val displayNumber: Int = 0,
 )
 
 data class MonitorPositionSpec(
@@ -377,7 +376,6 @@ object Desk2XRProtocol {
                         dpiPercent = o.optInt("dpi_percent", 100),
                         isPrimary = o.optBoolean("is_primary", false),
                         isVirtual = o.optBoolean("is_virtual", false),
-                        displayNumber = o.optInt("display_number", i + 1),
                     )
                 )
             }
@@ -708,31 +706,6 @@ object Desk2XRProtocol {
             put("dpi", dpi)
         }
         return postDisplayJson(ip, port, token, "/api/display/dpi", body)
-    }
-
-    fun identifyMonitors(ip: String, port: Int, token: String, id: String = "", durationMs: Int = 2000): Boolean {
-        val url = URL("http://$ip:$port/api/display/identify")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 3000
-            readTimeout = 4000
-            doOutput = true
-            setRequestProperty("Authorization", "Bearer $token")
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("Connection", "close")
-        }
-        return try {
-            val body = JSONObject().apply {
-                if (id.isNotEmpty()) put("id", id)
-                put("duration_ms", durationMs.coerceIn(500, 8000))
-            }.toString().toByteArray(Charsets.UTF_8)
-            conn.outputStream.use { it.write(body) }
-            conn.responseCode in 200..299
-        } catch (_: Exception) {
-            false
-        } finally {
-            try { conn.disconnect() } catch (_: Exception) {}
-        }
     }
 
     fun setPhysicalBlackout(ip: String, port: Int, token: String, enabled: Boolean): DisplayState {
@@ -1513,16 +1486,26 @@ data class HostDisplayProfile(
     val updatedAtMs: Long,
 )
 
-data class NamedHostDisplayProfile(
+data class ArLayoutPreset(
     val presetId: String,
-    val name: String,
-    val profile: HostDisplayProfile,
-)
+    val virtualMonitors: List<SavedVirtualMonitorSpec>,
+    val layoutPositions: List<MonitorPositionSpec>,
+    val updatedAtMs: Long,
+) {
+    fun toHostProfile(targetHostKey: String): HostDisplayProfile = HostDisplayProfile(
+        hostKey = targetHostKey,
+        arOnlyMode = true,
+        virtualMonitors = virtualMonitors,
+        layoutPositions = layoutPositions,
+        updatedAtMs = updatedAtMs,
+    )
+}
 
 object HostDisplayProfileStore {
     private const val PREF_NAME = "desk2xr_prefs"
     private const val KEY_PROFILES = "host_display_profiles_v1"
     private const val KEY_NAMED_PRESETS = "host_named_display_profiles_v1"
+    private const val KEY_GLOBAL_AR_PRESETS = "global_ar_layout_presets_v1"
 
     fun isAutoRestoreEnabled(context: android.content.Context, hostKey: String): Boolean {
         if (hostKey.isEmpty()) return false
@@ -1837,144 +1820,243 @@ object HostDisplayProfileStore {
         return curSrc to curSt
     }
 
-    private fun readNamedRoot(context: android.content.Context): JSONObject {
-        val raw = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .getString(KEY_NAMED_PRESETS, null) ?: return JSONObject()
-        return try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            JSONObject()
+    private fun parseVirtualMonitors(vArr: JSONArray?): List<SavedVirtualMonitorSpec> {
+        val vList = ArrayList<SavedVirtualMonitorSpec>()
+        if (vArr != null) {
+            for (j in 0 until vArr.length()) {
+                val vo = vArr.optJSONObject(j) ?: continue
+                val id = vo.optString("id", "")
+                val w = vo.optInt("width", 0)
+                val h = vo.optInt("height", 0)
+                if (id.isEmpty() || w < 480 || h < 480) continue
+                vList.add(
+                    SavedVirtualMonitorSpec(
+                        id = id,
+                        width = w,
+                        height = h,
+                        hz = vo.optInt("hz", 72),
+                        dpiPercent = vo.optInt("dpi", 100),
+                        aspectLocked = vo.optBoolean("aspect_locked", false),
+                        touchEnabled = vo.optBoolean("touch_enabled", true),
+                        preferTouchMode = vo.optBoolean("prefer_touch", true),
+                    )
+                )
+            }
         }
+        return vList.sortedBy { it.id }
     }
 
-    private fun writeNamedRoot(context: android.content.Context, root: JSONObject) {
+    private fun parseLayoutPositions(lArr: JSONArray?): List<MonitorPositionSpec> {
+        val lList = ArrayList<MonitorPositionSpec>()
+        if (lArr != null) {
+            for (j in 0 until lArr.length()) {
+                val lo = lArr.optJSONObject(j) ?: continue
+                val id = lo.optString("id", "")
+                if (id.isNotEmpty()) {
+                    lList.add(MonitorPositionSpec(id, lo.optInt("x", 0), lo.optInt("y", 0)))
+                }
+            }
+        }
+        return lList
+    }
+
+    private fun canonicalArPresetSignature(
+        vms: List<SavedVirtualMonitorSpec>,
+        pos: List<MonitorPositionSpec>,
+    ): String {
+        if (vms.isEmpty()) return ""
+        val posMap = pos.associate { it.id to (it.x to it.y) }
+        val raw = vms.map { vm ->
+            val (x, y) = posMap[vm.id] ?: (0 to 0)
+            Triple(x, y, vm)
+        }
+        val minX = raw.minOf { it.first }
+        val minY = raw.minOf { it.second }
+        return raw.map { (x, y, vm) -> Triple(x - minX, y - minY, vm) }
+            .sortedWith(
+                compareBy<Triple<Int, Int, SavedVirtualMonitorSpec>> { it.first }
+                    .thenBy { it.second }
+                    .thenBy { it.third.width }
+                    .thenBy { it.third.height }
+                    .thenBy { it.third.hz }
+                    .thenBy { it.third.dpiPercent }
+            )
+            .joinToString("|") { (nx, ny, vm) ->
+                "$nx,$ny,${vm.width}x${vm.height}@${vm.hz}/${vm.dpiPercent}"
+            }
+    }
+
+    private fun writeGlobalPresets(context: android.content.Context, list: List<ArLayoutPreset>) {
+        val arr = JSONArray()
+        for (item in list) {
+            val obj = serializeProfile(item.toHostProfile(""))
+            obj.put("preset_id", item.presetId)
+            arr.put(obj)
+        }
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putString(KEY_NAMED_PRESETS, root.toString()).apply()
+            .edit().putString(KEY_GLOBAL_AR_PRESETS, arr.toString()).apply()
     }
 
     @Synchronized
-    fun listNamedPresets(context: android.content.Context, hostKey: String): List<NamedHostDisplayProfile> {
-        if (hostKey.isEmpty()) return emptyList()
-        val arr = readNamedRoot(context).optJSONArray(hostKey) ?: return emptyList()
-        val out = ArrayList<NamedHostDisplayProfile>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val pid = o.optString("preset_id", "").ifEmpty { "p_${i}_${o.optLong("updated_at_ms", 0L)}" }
-            val name = o.optString("name", "").trim()
-            if (name.isEmpty()) continue
-            val vArr = o.optJSONArray("virtual_monitors")
-            val vList = ArrayList<SavedVirtualMonitorSpec>()
-            if (vArr != null) {
-                for (j in 0 until vArr.length()) {
-                    val vo = vArr.optJSONObject(j) ?: continue
-                    val id = vo.optString("id", "")
-                    val w = vo.optInt("width", 0)
-                    val h = vo.optInt("height", 0)
-                    if (id.isEmpty() || w < 480 || h < 480) continue
-                    vList.add(
-                        SavedVirtualMonitorSpec(
-                            id = id,
-                            width = w,
-                            height = h,
-                            hz = vo.optInt("hz", 72),
-                            dpiPercent = vo.optInt("dpi", 100),
-                            aspectLocked = vo.optBoolean("aspect_locked", false),
-                            touchEnabled = vo.optBoolean("touch_enabled", true),
-                            preferTouchMode = vo.optBoolean("prefer_touch", true),
-                        )
-                    )
-                }
-            }
-            val lArr = o.optJSONArray("layout_positions")
-            val lList = ArrayList<MonitorPositionSpec>()
-            if (lArr != null) {
-                for (j in 0 until lArr.length()) {
-                    val lo = lArr.optJSONObject(j) ?: continue
-                    val id = lo.optString("id", "")
-                    if (id.isNotEmpty()) {
-                        lList.add(MonitorPositionSpec(id, lo.optInt("x", 0), lo.optInt("y", 0)))
+    fun listGlobalArPresets(context: android.content.Context): List<ArLayoutPreset> {
+        val prefs = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_GLOBAL_AR_PRESETS, null)
+        if (raw == null) {
+            // One-time migration from legacy per-host named AR presets
+            val legacyRaw = prefs.getString(KEY_NAMED_PRESETS, null)
+            if (legacyRaw.isNullOrEmpty()) return emptyList()
+            val migrated = ArrayList<ArLayoutPreset>()
+            val seenSigs = HashSet<String>()
+            try {
+                val root = JSONObject(legacyRaw)
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val hostKey = keys.next()
+                    val arr = root.optJSONArray(hostKey) ?: continue
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        if (!o.optBoolean("ar_only", false)) continue
+                        val vList = parseVirtualMonitors(o.optJSONArray("virtual_monitors"))
+                        if (vList.isEmpty()) continue
+                        val lList = parseLayoutPositions(o.optJSONArray("layout_positions"))
+                        val sig = canonicalArPresetSignature(vList, lList)
+                        if (sig.isNotEmpty() && seenSigs.add(sig)) {
+                            val pid = o.optString("preset_id", "")
+                                .ifEmpty { "ar_${o.optLong("updated_at_ms", 0L)}_${migrated.size}" }
+                            migrated.add(
+                                ArLayoutPreset(
+                                    presetId = pid,
+                                    virtualMonitors = vList,
+                                    layoutPositions = lList,
+                                    updatedAtMs = o.optLong("updated_at_ms", 0L),
+                                )
+                            )
+                        }
                     }
                 }
+            } catch (_: Exception) {
             }
-            out.add(
-                NamedHostDisplayProfile(
-                    presetId = pid,
-                    name = name,
-                    profile = HostDisplayProfile(
-                        hostKey = hostKey,
-                        arOnlyMode = o.optBoolean("ar_only", false),
-                        virtualMonitors = vList.sortedBy { it.id },
+            val sorted = migrated.sortedByDescending { it.updatedAtMs }
+            if (sorted.isNotEmpty()) {
+                writeGlobalPresets(context, sorted)
+            } else {
+                prefs.edit().putString(KEY_GLOBAL_AR_PRESETS, "[]").apply()
+            }
+            return sorted
+        }
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<ArLayoutPreset>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val vList = parseVirtualMonitors(o.optJSONArray("virtual_monitors"))
+                if (vList.isEmpty()) continue
+                val lList = parseLayoutPositions(o.optJSONArray("layout_positions"))
+                val pid = o.optString("preset_id", "")
+                    .ifEmpty { "ar_${i}_${o.optLong("updated_at_ms", 0L)}" }
+                out.add(
+                    ArLayoutPreset(
+                        presetId = pid,
+                        virtualMonitors = vList,
                         layoutPositions = lList,
                         updatedAtMs = o.optLong("updated_at_ms", 0L),
                     )
                 )
-            )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
         }
-        return out
     }
 
     @Synchronized
-    fun saveNamedPreset(
+    fun saveGlobalArPreset(
         context: android.content.Context,
-        hostKey: String,
-        name: String,
-        arOnlyMode: Boolean,
+        sourceHostKey: String,
         monitors: List<MonitorItem>,
-        overwritePresetId: String? = null,
-    ): NamedHostDisplayProfile? {
-        val cleanName = name.trim()
-        if (hostKey.isEmpty() || cleanName.isEmpty() || monitors.isEmpty()) return null
-        val vSpecs = monitors.filter { it.isVirtual }.sortedBy { it.id }.map { m ->
-            SavedVirtualMonitorSpec(
-                id = m.id,
-                width = m.width,
-                height = m.height,
-                hz = m.refreshHz,
-                dpiPercent = m.dpiPercent,
-                aspectLocked = MonitorControlPrefs.isAspectLocked(context, "monitor", m.id, hostKey),
-                touchEnabled = MonitorControlPrefs.isTouchEnabled(context, "monitor", m.id, hostKey),
-                preferTouchMode = MonitorControlPrefs.isPreferTouchMode(context, "monitor", m.id, hostKey),
+    ): ArLayoutPreset? {
+        val virt = monitors.filter { it.isVirtual }.sortedBy { it.id }
+        if (virt.isEmpty()) return null
+        val anchor = virt.firstOrNull { it.isPrimary } ?: virt.first()
+        val vSpecs = ArrayList<SavedVirtualMonitorSpec>(virt.size)
+        val layout = ArrayList<MonitorPositionSpec>(virt.size)
+        virt.forEachIndexed { idx, m ->
+            val normId = "VIRTUAL${idx + 1}"
+            vSpecs.add(
+                SavedVirtualMonitorSpec(
+                    id = normId,
+                    width = m.width,
+                    height = m.height,
+                    hz = m.refreshHz,
+                    dpiPercent = m.dpiPercent,
+                    aspectLocked = if (sourceHostKey.isNotEmpty()) {
+                        MonitorControlPrefs.isAspectLocked(context, "monitor", m.id, sourceHostKey)
+                    } else false,
+                    touchEnabled = if (sourceHostKey.isNotEmpty()) {
+                        MonitorControlPrefs.isTouchEnabled(context, "monitor", m.id, sourceHostKey)
+                    } else true,
+                    preferTouchMode = if (sourceHostKey.isNotEmpty()) {
+                        MonitorControlPrefs.isPreferTouchMode(context, "monitor", m.id, sourceHostKey)
+                    } else true,
+                )
             )
+            layout.add(MonitorPositionSpec(normId, m.x - anchor.x, m.y - anchor.y))
         }
-        val layout = monitors.map { MonitorPositionSpec(it.id, it.x, it.y) }
+        val sig = canonicalArPresetSignature(vSpecs, layout)
+        val existing = listGlobalArPresets(context)
+        val matchedPid = existing.firstOrNull {
+            canonicalArPresetSignature(it.virtualMonitors, it.layoutPositions) == sig
+        }?.presetId
         val now = System.currentTimeMillis()
-        val pid = overwritePresetId?.takeIf { it.isNotEmpty() } ?: "p_${now}_${java.util.UUID.randomUUID().toString().take(6)}"
-        val named = NamedHostDisplayProfile(
+        val pid = matchedPid ?: "ar_${now}_${java.util.UUID.randomUUID().toString().take(6)}"
+        val preset = ArLayoutPreset(
             presetId = pid,
-            name = cleanName,
-            profile = HostDisplayProfile(
-                hostKey = hostKey,
-                arOnlyMode = arOnlyMode,
-                virtualMonitors = vSpecs,
-                layoutPositions = layout,
-                updatedAtMs = now,
-            )
+            virtualMonitors = vSpecs,
+            layoutPositions = layout,
+            updatedAtMs = now,
         )
-        val existing = listNamedPresets(context, hostKey).filter {
-            it.presetId != pid && !it.name.equals(cleanName, ignoreCase = true)
+        val filtered = existing.filterNot {
+            it.presetId == pid || canonicalArPresetSignature(it.virtualMonitors, it.layoutPositions) == sig
         }
-        val nextList = listOf(named) + existing
-        saveNamedList(context, hostKey, nextList)
-        return named
+        val nextList = listOf(preset) + filtered
+        writeGlobalPresets(context, nextList)
+        return preset
     }
 
     @Synchronized
-    fun deleteNamedPreset(context: android.content.Context, hostKey: String, presetId: String) {
-        if (hostKey.isEmpty() || presetId.isEmpty()) return
-        val nextList = listNamedPresets(context, hostKey).filterNot { it.presetId == presetId }
-        saveNamedList(context, hostKey, nextList)
+    fun deleteGlobalArPreset(context: android.content.Context, presetId: String) {
+        if (presetId.isEmpty()) return
+        val nextList = listGlobalArPresets(context).filterNot { it.presetId == presetId }
+        writeGlobalPresets(context, nextList)
     }
 
-    private fun saveNamedList(context: android.content.Context, hostKey: String, list: List<NamedHostDisplayProfile>) {
-        val arr = JSONArray()
-        for (item in list) {
-            val obj = serializeProfile(item.profile)
-            obj.put("preset_id", item.presetId)
-            obj.put("name", item.name)
-            arr.put(obj)
+    fun matchesLiveArState(
+        preset: ArLayoutPreset,
+        st: DisplayState?,
+        monitors: List<MonitorItem>,
+    ): Boolean {
+        if (st?.arOnlyMode != true) return false
+        val virt = monitors.filter { it.isVirtual }.sortedBy { it.id }
+        if (virt.size != preset.virtualMonitors.size || virt.isEmpty()) return false
+        val liveSpecs = ArrayList<SavedVirtualMonitorSpec>(virt.size)
+        val liveLayout = ArrayList<MonitorPositionSpec>(virt.size)
+        virt.forEachIndexed { idx, m ->
+            val normId = "VIRTUAL${idx + 1}"
+            liveSpecs.add(
+                SavedVirtualMonitorSpec(
+                    id = normId,
+                    width = m.width,
+                    height = m.height,
+                    hz = m.refreshHz,
+                    dpiPercent = m.dpiPercent,
+                    aspectLocked = false,
+                    touchEnabled = true,
+                    preferTouchMode = true,
+                )
+            )
+            liveLayout.add(MonitorPositionSpec(normId, m.x, m.y))
         }
-        val root = readNamedRoot(context)
-        root.put(hostKey, arr)
-        writeNamedRoot(context, root)
+        return canonicalArPresetSignature(liveSpecs, liveLayout) ==
+            canonicalArPresetSignature(preset.virtualMonitors, preset.layoutPositions)
     }
 }

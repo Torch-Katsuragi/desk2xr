@@ -457,12 +457,6 @@ int run_self_test() {
         std::printf("PASS [WinlogonDXGI]: DXGI captured %dx%d nonBlack=true timeoutCached=true\n", w, h);
     }
 
-    if (!desk2xr::test_monitor_display_number_self_test()) {
-        std::fprintf(stderr, "FAIL [MonitorNumbers]: display_number assignment self-test failed\n");
-        return 21;
-    }
-    std::printf("PASS [MonitorNumbers]: deterministic 1..N display_number assignment verified\n");
-
     if (!desk2xr::test_wol_discovery_helpers_self_test()) {
         std::fprintf(stderr, "FAIL [WoL]: MAC formatting / directed broadcast discovery self-test failed\n");
         return 22;

@@ -188,23 +188,21 @@ data class AppSettingsStrings(
     val autoSyncedScreenshotToast: String = "Screenshot synced to clipboard",
     val multiPcColorBorderTitle: String = "Color-Code Monitors Across Multiple PCs",
     val multiPcColorBorderSummary: String = "Assigns each paired PC a unique border color, shown only while monitors from 2 or more PCs are open at once",
-    val sidebarIdentifyBtn: String = "Identify",
     val sidebarBlackoutOffBtn: String = "Dim PC Screen",
     val sidebarBlackoutOnBtn: String = "PC Screen: OFF",
     val sidebarPresetsBtn: String = "Presets",
     val blackoutActiveStatusFmt: String = "Physical monitor dimmed (%1\$s) — visible inside XR only (Ctrl+Alt+Shift+B to restore)",
     val blackoutUnsupportedFmt: String = "Physical screen dimming unavailable: %1\$s",
-    val presetsDialogTitleFmt: String = "Layout Presets — %1\$s",
-    val presetsSaveCurrentBtn: String = "+ Save Current Layout...",
-    val presetsEmptyMsg: String = "No saved layout presets for this PC yet.\nSave your current monitors & arrangement to switch with one tap.",
-    val presetsApplyDescFmt: String = "%1\$s • %2\$d virtual%3\$s",
-    val presetsSaveTitle: String = "Save Layout Preset",
-    val presetsSaveHint: String = "e.g. 3-Monitor Work / Portrait Coding",
-    val presetsSaveBtn: String = "Save",
-    val presetsSavedToastFmt: String = "Saved preset \"%1\$s\"",
-    val presetsAppliedToastFmt: String = "Applied preset \"%1\$s\"",
-    val presetsDeletedToastFmt: String = "Deleted preset \"%1\$s\"",
-    val presetsDeleteConfirmFmt: String = "Delete preset \"%1\$s\"?",
+    val presetsDialogTitle: String = "AR Layout Presets (Shared Across PCs)",
+    val presetsDialogHint: String = "Tap a card to launch in AR-Only mode  •  Long-press a card to delete",
+    val presetsSaveCurrentArBtn: String = "+ Save Current AR Layout",
+    val presetsSaveNeedArBtn: String = "Switch to AR-Only Mode to Save Layout",
+    val presetsSaveNeedArToast: String = "Switch to AR-Only mode and arrange virtual monitors first to save a preset",
+    val presetsEmptyArMsg: String = "No saved AR layout cards yet.\nSwitch to AR-Only mode, arrange your virtual monitors, and tap \"+ Save Current AR Layout\" — usable across all your PCs in one tap.",
+    val presetsSavedCardToast: String = "Saved current AR layout card",
+    val presetsAppliedCardToast: String = "Applied AR layout preset",
+    val presetsDeletedCardToast: String = "Deleted layout preset",
+    val presetsDeleteCenterBtn: String = "Delete",
     val tabOfflineSuffix: String = "Offline",
     val pcSecOfflineSaved: String = "PAIRED PCS (OFFLINE / WAKE-ON-LAN)",
     val offlineCardTitleFmt: String = "%1\$s (Offline)",
@@ -215,6 +213,16 @@ data class AppSettingsStrings(
     val wolWakingStatusFmt: String = "Sending Wake-on-LAN to %1\$s... Waiting for PC to boot (%2\$ds)",
     val wolTimeoutStatusFmt: String = "%1\$s did not respond within 2 minutes — check BIOS / Fast Startup WoL settings or retry",
     val wolCancelBtn: String = "Cancel Wake",
+    val addOrWakePcTitle: String = "Add or Wake PC",
+    val pcSecCandidatesRecent: String = "AVAILABLE & SAVED PCS (RECENT FIRST)",
+    val pcStatusOfflineWolTapFmt: String = "Offline  •  Tap to send Wake-on-LAN (Last IP: %1\$s)",
+    val pcStatusOfflineNoMacTapFmt: String = "Offline  •  Tap to check (Connect once on v0.3.10+ to enable WoL)",
+    val pcStatusWakingPickerFmt: String = "Waking via Wake-on-LAN...  •  Last IP: %1\$s",
+    val tabWakingSuffix: String = "Waking...",
+    val qrScanPopupBtn: String = "Scan QR Code",
+    val wolSentBgToastFmt: String = "Sent Wake-on-LAN to %1\$s — it will appear in tabs once booted",
+    val wolBootedOnlineToastFmt: String = "%1\$s is now online",
+    val noOnlinePcSavedHint: String = "No online PC — tap \"+\" above to wake a saved PC or scan a QR code",
 )
 
 data class AppStrings(
@@ -605,23 +613,21 @@ data class AppStrings(
     val autoSyncedScreenshotToast: String get() = settingsExtra.autoSyncedScreenshotToast
     val multiPcColorBorderTitle: String get() = settingsExtra.multiPcColorBorderTitle
     val multiPcColorBorderSummary: String get() = settingsExtra.multiPcColorBorderSummary
-    val sidebarIdentifyBtn: String get() = settingsExtra.sidebarIdentifyBtn
     val sidebarBlackoutOffBtn: String get() = settingsExtra.sidebarBlackoutOffBtn
     val sidebarBlackoutOnBtn: String get() = settingsExtra.sidebarBlackoutOnBtn
     val sidebarPresetsBtn: String get() = settingsExtra.sidebarPresetsBtn
     val blackoutActiveStatusFmt: String get() = settingsExtra.blackoutActiveStatusFmt
     val blackoutUnsupportedFmt: String get() = settingsExtra.blackoutUnsupportedFmt
-    val presetsDialogTitleFmt: String get() = settingsExtra.presetsDialogTitleFmt
-    val presetsSaveCurrentBtn: String get() = settingsExtra.presetsSaveCurrentBtn
-    val presetsEmptyMsg: String get() = settingsExtra.presetsEmptyMsg
-    val presetsApplyDescFmt: String get() = settingsExtra.presetsApplyDescFmt
-    val presetsSaveTitle: String get() = settingsExtra.presetsSaveTitle
-    val presetsSaveHint: String get() = settingsExtra.presetsSaveHint
-    val presetsSaveBtn: String get() = settingsExtra.presetsSaveBtn
-    val presetsSavedToastFmt: String get() = settingsExtra.presetsSavedToastFmt
-    val presetsAppliedToastFmt: String get() = settingsExtra.presetsAppliedToastFmt
-    val presetsDeletedToastFmt: String get() = settingsExtra.presetsDeletedToastFmt
-    val presetsDeleteConfirmFmt: String get() = settingsExtra.presetsDeleteConfirmFmt
+    val presetsDialogTitle: String get() = settingsExtra.presetsDialogTitle
+    val presetsDialogHint: String get() = settingsExtra.presetsDialogHint
+    val presetsSaveCurrentArBtn: String get() = settingsExtra.presetsSaveCurrentArBtn
+    val presetsSaveNeedArBtn: String get() = settingsExtra.presetsSaveNeedArBtn
+    val presetsSaveNeedArToast: String get() = settingsExtra.presetsSaveNeedArToast
+    val presetsEmptyArMsg: String get() = settingsExtra.presetsEmptyArMsg
+    val presetsSavedCardToast: String get() = settingsExtra.presetsSavedCardToast
+    val presetsAppliedCardToast: String get() = settingsExtra.presetsAppliedCardToast
+    val presetsDeletedCardToast: String get() = settingsExtra.presetsDeletedCardToast
+    val presetsDeleteCenterBtn: String get() = settingsExtra.presetsDeleteCenterBtn
     val tabOfflineSuffix: String get() = settingsExtra.tabOfflineSuffix
     val pcSecOfflineSaved: String get() = settingsExtra.pcSecOfflineSaved
     val offlineCardTitleFmt: String get() = settingsExtra.offlineCardTitleFmt
@@ -632,6 +638,16 @@ data class AppStrings(
     val wolWakingStatusFmt: String get() = settingsExtra.wolWakingStatusFmt
     val wolTimeoutStatusFmt: String get() = settingsExtra.wolTimeoutStatusFmt
     val wolCancelBtn: String get() = settingsExtra.wolCancelBtn
+    val addOrWakePcTitle: String get() = settingsExtra.addOrWakePcTitle
+    val pcSecCandidatesRecent: String get() = settingsExtra.pcSecCandidatesRecent
+    val pcStatusOfflineWolTapFmt: String get() = settingsExtra.pcStatusOfflineWolTapFmt
+    val pcStatusOfflineNoMacTapFmt: String get() = settingsExtra.pcStatusOfflineNoMacTapFmt
+    val pcStatusWakingPickerFmt: String get() = settingsExtra.pcStatusWakingPickerFmt
+    val tabWakingSuffix: String get() = settingsExtra.tabWakingSuffix
+    val qrScanPopupBtn: String get() = settingsExtra.qrScanPopupBtn
+    val wolSentBgToastFmt: String get() = settingsExtra.wolSentBgToastFmt
+    val wolBootedOnlineToastFmt: String get() = settingsExtra.wolBootedOnlineToastFmt
+    val noOnlinePcSavedHint: String get() = settingsExtra.noOnlinePcSavedHint
 }
 
 object AppI18n {
@@ -1183,23 +1199,21 @@ object AppI18n {
             autoSyncedScreenshotToast = "スクショをクリップボードへ同期しました",
             multiPcColorBorderTitle = "複数PC同時表示時のモニター固有色枠",
             multiPcColorBorderSummary = "ペアリング済みPCごとに重複しない固有色を割り当て、2台以上のPCのモニターを同時表示しているときだけ枠を表示します",
-            sidebarIdentifyBtn = "画面番号識別",
             sidebarBlackoutOffBtn = "物理画面消灯",
             sidebarBlackoutOnBtn = "物理消灯: ON",
             sidebarPresetsBtn = "配置プリセット",
             blackoutActiveStatusFmt = "物理モニタを黒画消灯中 (%1\$s) — XR内でのみ表示・操作できます (解除: Ctrl+Alt+Shift+B)",
             blackoutUnsupportedFmt = "物理画面消灯エラー: %1\$s",
-            presetsDialogTitleFmt = "配置プリセット — %1\$s",
-            presetsSaveCurrentBtn = "+ 現在の配置を保存...",
-            presetsEmptyMsg = "このPCに保存されたプリセットはまだありません。\n今のモニタ枚数・解像度・配置を名前付きで保存できます。",
-            presetsApplyDescFmt = "%1\$s • 仮想%2\$d枚%3\$s",
-            presetsSaveTitle = "配置プリセットを保存",
-            presetsSaveHint = "例: 3画面仕事 / 縦長コーディング",
-            presetsSaveBtn = "保存",
-            presetsSavedToastFmt = "プリセット「%1\$s」を保存しました",
-            presetsAppliedToastFmt = "プリセット「%1\$s」を適用しました",
-            presetsDeletedToastFmt = "プリセット「%1\$s」を削除しました",
-            presetsDeleteConfirmFmt = "プリセット「%1\$s」を削除しますか？",
+            presetsDialogTitle = "AR配置プリセット（全PC共通）",
+            presetsDialogHint = "カードをタップでAR専用モード適用  •  長押しで削除ボタン表示",
+            presetsSaveCurrentArBtn = "+ 現在のAR配置をカード保存",
+            presetsSaveNeedArBtn = "保存はAR専用モード中に行えます",
+            presetsSaveNeedArToast = "新しい配置の保存は、AR専用モードに切り替えて仮想画面を並べてから行ってください",
+            presetsEmptyArMsg = "保存されたAR配置カードはまだありません。\nAR専用モードで仮想モニタを並べて「+ 現在のAR配置をカード保存」を押すと、全PC共通でワンタップ呼び出しできるようになります。",
+            presetsSavedCardToast = "現在のAR配置をプリセットに追加しました",
+            presetsAppliedCardToast = "AR配置プリセットを適用しました",
+            presetsDeletedCardToast = "配置プリセットを削除しました",
+            presetsDeleteCenterBtn = "削除",
             tabOfflineSuffix = "停止中",
             pcSecOfflineSaved = "ペアリング済み (オフライン / Wake-on-LAN)",
             offlineCardTitleFmt = "%1\$s (オフライン)",
@@ -1210,6 +1224,16 @@ object AppI18n {
             wolWakingStatusFmt = "%1\$s へ Wake-on-LAN 送信中... 起動を待機しています (%2\$d秒)",
             wolTimeoutStatusFmt = "%1\$s が2分以内に応答しませんでした — BIOS や高速スタートアップ設定を確認して再試行してください",
             wolCancelBtn = "起動待機を中止",
+            addOrWakePcTitle = "PCを追加・起動",
+            pcSecCandidatesRecent = "追加・起動できるPC（最近接続した順）",
+            pcStatusOfflineWolTapFmt = "オフライン  •  タップで起動指令 (WoL) を送信 (最終IP: %1\$s)",
+            pcStatusOfflineNoMacTapFmt = "オフライン  •  タップで応答確認 (v0.3.10以降に一度接続でWoL有効化)",
+            pcStatusWakingPickerFmt = "起動指令 (WoL) を送信中...  •  最終IP: %1\$s",
+            tabWakingSuffix = "起動中...",
+            qrScanPopupBtn = "QRコード読取",
+            wolSentBgToastFmt = "%1\$s に起動指令 (WoL) を送信しました（起動するとタブに追加されます）",
+            wolBootedOnlineToastFmt = "%1\$s が起動してオンラインになりました",
+            noOnlinePcSavedHint = "オンラインのPCがありません — 上の「＋」から保存済みPCの起動 (WoL) やQR追加ができます",
         ),
     )
 
