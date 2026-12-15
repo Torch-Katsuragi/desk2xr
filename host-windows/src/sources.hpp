@@ -55,6 +55,7 @@ struct MonitorSource {
     std::string id;
     std::string device_name;
     std::string friendly_name;
+    std::string monitor_device_path;
     HMONITOR hmon = nullptr;
     RECT rect{};
     RECT work_rect{};
@@ -64,6 +65,8 @@ struct MonitorSource {
     int dpi_percent = 100;
     LUID ccd_adapter_id{};
     uint32_t ccd_target_id = 0;
+    uint16_t edid_mfg_id = 0;
+    uint16_t edid_prod_id = 0;
     bool is_primary = false;
     bool is_virtual = false;
 };
@@ -160,6 +163,8 @@ inline std::vector<MonitorSource> enumerate_monitors() {
         int dpiPercent = 100;
         LUID adapterId{};
         UINT32 targetId = 0;
+        uint16_t edidMfg = 0;
+        uint16_t edidProd = 0;
     };
     struct DpiScaleGet {
         DISPLAYCONFIG_DEVICE_INFO_HEADER header;
@@ -205,7 +210,7 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                     }
                 }
 
-                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct, paths[i].targetInfo.adapterId, paths[i].targetInfo.id });
+                ccdList.push_back({ sname.viewGdiDeviceName, tname.monitorFriendlyDeviceName, tname.monitorDevicePath, dpiPct, paths[i].targetInfo.adapterId, paths[i].targetInfo.id, tname.edidManufactureId, tname.edidProductCodeId });
             }
         }
     }
@@ -264,8 +269,11 @@ inline std::vector<MonitorSource> enumerate_monitors() {
                 if (ccd.dpiPercent >= 100) {
                     m.dpi_percent = ccd.dpiPercent;
                 }
+                m.monitor_device_path = wide_to_utf8(ccd.monitorPath);
                 m.ccd_adapter_id = ccd.adapterId;
                 m.ccd_target_id = ccd.targetId;
+                m.edid_mfg_id = ccd.edidMfg;
+                m.edid_prod_id = ccd.edidProd;
                 break;
             }
         }

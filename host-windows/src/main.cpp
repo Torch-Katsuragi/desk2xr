@@ -282,6 +282,18 @@ int run_self_test() {
         std::printf("PASS [aspect]: density-preserving aspect mode selection verified\n");
     }
 
+    if (!desk2xr::test_ccd_timing_guard_self_test()) {
+        std::fprintf(stderr, "FAIL [ccd_timing_guard]: degraded refresh detector self-test failed\n");
+        return 10;
+    }
+    std::printf("PASS [ccd_timing_guard]: degraded refresh detector verified\n");
+
+    if (!desk2xr::test_jis_shift_and_toggle_guard_self_test()) {
+        std::fprintf(stderr, "FAIL [jis_shift_guard]: JIS Kana Shift & toggle normalization self-test failed\n");
+        return 10;
+    }
+    std::printf("PASS [jis_shift_guard]: JIS Kana Shift & toggle normalization verified\n");
+
     // SysBridge letterbox + reverse coordinate mapping self-test
     {
         std::vector<uint8_t> src(1600u * 1200u * 4u, 0x7Fu);

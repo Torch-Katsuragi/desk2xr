@@ -63,6 +63,15 @@ import kotlin.math.sqrt
 
 class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
+    companion object {
+        private val rawKeyPacerHandler: Handler by lazy {
+            val ht = android.os.HandlerThread("Desk2XR-RawKeyPacer", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            ht.isDaemon = true
+            ht.start()
+            Handler(ht.looper)
+        }
+    }
+
     private lateinit var rootFrame: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var imeCatcher: EditText
@@ -440,6 +449,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         isEffectiveWindowFocused = false
         PcKeyboardBridge.refreshRemoteStreamFocusState()
         mainHandler.removeCallbacks(aspectAdaptRunnable)
+        rawKeyPacerHandler.removeCallbacksAndMessages(this)
         onStateChanged = null
         MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
         PcKeyboardBridge.removeListener(kbBridgeCursorListener)
@@ -1344,8 +1354,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             else -> vk
         }
         if (normVk !in 1..254 && scanCode !in 1..255) return
+        val normExt = isExt && scanCode != 0x2A && scanCode != 0x36 &&
+            normVk != 0xA0 && normVk != 0xA1 && normVk != 0x10
         val slot = if (scanCode in 1..255) {
-            scanCode + (if (isExt) 256 else 0)
+            scanCode + (if (normExt) 256 else 0)
         } else {
             normVk and 0xFF
         }
@@ -1356,17 +1368,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val minForSlot = if (prevSlotAt > 0L) prevSlotAt + 24L else now
             targetAt = maxOf(now, minForSlot, minGlobalRawKeyUptimeMs)
             lastSlotScheduledUptimeMs[slot] = targetAt
-            if (targetAt > now) {
-                minGlobalRawKeyUptimeMs = targetAt
-            }
+            minGlobalRawKeyUptimeMs = targetAt
         }
-        if (targetAt <= now) {
-            sendVkEvent(normVk, isDown, isExt, scanCode)
-        } else {
-            mainHandler.postAtTime({
-                sendVkEvent(normVk, isDown, isExt, scanCode)
-            }, targetAt)
-        }
+        rawKeyPacerHandler.postAtTime(
+            Runnable {
+                if (!stopFlag.get() && !isFinishing && !isDestroyed) {
+                    sendVkEvent(normVk, isDown, normExt, scanCode)
+                }
+            },
+            this,
+            targetAt
+        )
     }
 
     private fun pulseAndroidFallbackImeKey(vk: Int, scanCode: Int) {
@@ -1463,7 +1475,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             KeyEvent.KEYCODE_NUMPAD_DOT -> 0x6E to false
             KeyEvent.KEYCODE_NUMPAD_EQUALS -> 0xC0 to false
             KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0 to false
-            KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1 to false
+            KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1 to true
             KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2 to false
             KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3 to true
             KeyEvent.KEYCODE_ALT_LEFT -> 0xA4 to false

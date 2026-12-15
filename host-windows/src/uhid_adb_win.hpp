@@ -28,6 +28,7 @@
 
 #include "qos_win.hpp"
 #include "logger_win.hpp"
+#include "input.hpp"
 
 namespace desk2xr {
 
@@ -42,23 +43,6 @@ inline uint8_t vk_to_hid_modifier(uint32_t vk) {
         case VK_RMENU:    return 0x40;
         case VK_RWIN:     return 0x80;
         default:          return 0x00;
-    }
-}
-
-inline bool is_jis_toggle_tap_vk(uint32_t vk) {
-    switch (vk) {
-        case 0x15: // VK_KANA / VK_HANGUL
-        case 0x16: // VK_IME_ON
-        case 0x19: // VK_KANJI
-        case 0x1A: // VK_IME_OFF
-        case 0xF0: // VK_DBE_ALPHANUMERIC (Eisu)
-        case 0xF1: // VK_DBE_KATAKANA
-        case 0xF2: // VK_DBE_HIRAGANA
-        case 0xF3: // VK_OEM_AUTO (Hankaku/Zenkaku)
-        case 0xF4: // VK_OEM_ENLW (Hankaku/Zenkaku)
-            return true;
-        default:
-            return false;
     }
 }
 

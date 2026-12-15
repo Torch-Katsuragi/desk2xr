@@ -40,6 +40,83 @@ inline std::wstring utf8_to_wide(const std::string& s) {
     return out;
 }
 
+inline uint64_t extract_json_u64(const std::string& json, const std::string& key, uint64_t defVal) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return defVal;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return defVal;
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '"')) pos++;
+    if (pos >= json.size()) return defVal;
+    char* endPtr = nullptr;
+    unsigned long long v = std::strtoull(json.c_str() + pos, &endPtr, 10);
+    if (endPtr == json.c_str() + pos) return defVal;
+    return static_cast<uint64_t>(v);
+}
+
+inline std::string extract_json_str_val(const std::string& json, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return {};
+    size_t col = json.find(':', pos + pat.size());
+    if (col == std::string::npos) return {};
+    size_t q1 = json.find('"', col + 1);
+    if (q1 == std::string::npos) return {};
+    std::string out;
+    for (size_t i = q1 + 1; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '\\' && i + 1 < json.size()) {
+            char esc = json[++i];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(esc); break;
+            }
+        } else if (c == '"') {
+            return out;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return {};
+}
+
+inline double ccd_rational_hz(const DISPLAYCONFIG_RATIONAL& r) {
+    return (r.Denominator > 0) ? (static_cast<double>(r.Numerator) / static_cast<double>(r.Denominator)) : 0.0;
+}
+
+inline bool is_degraded_fallback_vrefresh(
+    uint32_t curW, uint32_t curH, double curHz,
+    uint32_t refW, uint32_t refH, double refHz
+) {
+    return curW > 0 && curH > 0 && curW == refW && curH == refH &&
+           refHz >= 50.0 && curHz > 1.0 && curHz < (refHz * 0.60);
+}
+
+inline bool test_ccd_timing_guard_self_test() {
+    if (!is_degraded_fallback_vrefresh(1920, 1080, 7417582.0 / 247500.0, 1920, 1080, 14850000.0 / 247500.0)) {
+        return false;
+    }
+    if (is_degraded_fallback_vrefresh(1920, 1080, 60000.0 / 1001.0, 1920, 1080, 60.0)) {
+        return false;
+    }
+    if (is_degraded_fallback_vrefresh(3840, 2160, 30.0, 3840, 2160, 30.0)) {
+        return false;
+    }
+    if (is_degraded_fallback_vrefresh(3840, 2160, 30.0, 1920, 1080, 60.0)) {
+        return false;
+    }
+    if (is_degraded_fallback_vrefresh(2560, 1440, 144.0, 2560, 1440, 60.0)) {
+        return false;
+    }
+    return true;
+}
+
 inline int extract_json_int(const std::string& json, const std::string& key, int defVal) {
     std::string pat = "\"" + key + "\"";
     size_t pos = json.find(pat);
@@ -299,12 +376,22 @@ class DisplayTopologyManager {
 public:
     struct SavedPhysMonitor {
         std::string device_name;
+        std::string monitor_device_path;
         int x = 0;
         int y = 0;
         int width = 0;
         int height = 0;
         int hz = 60;
         bool is_primary = false;
+        uint16_t edid_mfg_id = 0;
+        uint16_t edid_prod_id = 0;
+        uint64_t pixel_rate = 0;
+        uint32_t vsync_num = 0;
+        uint32_t vsync_den = 0;
+        uint32_t rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        uint32_t scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+        bool has_signal_info = false;
+        DISPLAYCONFIG_VIDEO_SIGNAL_INFO signal_info{};
     };
 
     struct VirtualModeSpec {
@@ -351,6 +438,7 @@ public:
         }
 
         bool preservedArOnly = false;
+        m_shuttingDown.store(false);
         std::ifstream ifs(m_flagPath, std::ios::binary);
         if (ifs.good()) {
             ifs.close();
@@ -1028,6 +1116,7 @@ public:
     ) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (enable) {
+            m_shuttingDown.store(false);
             auto mons = enumerate_monitors();
             sync_virtual_slots_from_active(mons);
             std::set<int> activeBefore = detect_active_virtual_slots_locked(mons);
@@ -1333,6 +1422,7 @@ private:
                 return false;
             }
         }
+        dm.dmDriverExtra = 0;
         auto tryApply = [&](int reqHz, DWORD orient) -> LONG {
             DEVMODEW cand = dm;
             cand.dmPelsWidth = static_cast<DWORD>(width);
@@ -1633,8 +1723,7 @@ private:
 
         int count = static_cast<int>(sanitizedSlots.size());
         UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-        if ((!m_arOnlyMode.load() && count == 0 && physInDesired > 0) ||
-            (m_arOnlyMode.load() && count >= 1)) {
+        if (m_arOnlyMode.load() && count >= 1) {
             sdcFlags |= SDC_SAVE_TO_DATABASE;
         }
         LONG rc = SetDisplayConfig(
@@ -1645,6 +1734,10 @@ private:
         if (rc != ERROR_SUCCESS) {
             errOut = "set_display_config_vcount_failed_" + std::to_string(rc);
             return false;
+        }
+
+        if (!m_arOnlyMode.load() && physInDesired > 0) {
+            verify_and_persist_physical_timings_locked();
         }
 
         if (!m_arOnlyMode.load() && count == 0 && physInDesired > 0) {
@@ -1683,16 +1776,82 @@ private:
         return true;
     }
 
-    void snapshot_physical_locked(const std::vector<MonitorSource>& mons) {
-        m_savedPhys.clear();
-        for (const auto& m : mons) {
-            if (!m.is_virtual) {
-                m_savedPhys.push_back({
-                    m.device_name, m.rect.left, m.rect.top,
-                    m.width, m.height, m.refresh_hz, m.is_primary
-                });
+    static bool same_luid(const LUID& a, const LUID& b) {
+        return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+    }
+
+    const SavedPhysMonitor* find_saved_phys_for_target(
+        LUID adapterId, UINT32 targetId, const std::string& gdiName = {}
+    ) const {
+        if (m_savedPhys.empty()) return nullptr;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+        tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tname.header.size = sizeof(tname);
+        tname.header.adapterId = adapterId;
+        tname.header.id = targetId;
+        std::string targetPath;
+        uint16_t mfg = 0, prod = 0;
+        if (DisplayConfigGetDeviceInfo(&tname.header) == ERROR_SUCCESS) {
+            targetPath = wide_to_utf8(tname.monitorDevicePath);
+            mfg = tname.edidManufactureId;
+            prod = tname.edidProductCodeId;
+        }
+        if (!targetPath.empty()) {
+            for (const auto& sp : m_savedPhys) {
+                if (!sp.monitor_device_path.empty() &&
+                    _stricmp(sp.monitor_device_path.c_str(), targetPath.c_str()) == 0) {
+                    return &sp;
+                }
             }
         }
+        if (mfg != 0) {
+            const SavedPhysMonitor* uniqueEdid = nullptr;
+            int matches = 0;
+            for (const auto& sp : m_savedPhys) {
+                if (sp.edid_mfg_id == mfg && sp.edid_prod_id == prod) {
+                    uniqueEdid = &sp;
+                    matches++;
+                }
+            }
+            if (matches == 1 && uniqueEdid) {
+                return uniqueEdid;
+            }
+        }
+        if (!gdiName.empty()) {
+            for (const auto& sp : m_savedPhys) {
+                if (sp.device_name == gdiName) {
+                    if (sp.edid_mfg_id != 0 && mfg != 0 &&
+                        (sp.edid_mfg_id != mfg || sp.edid_prod_id != prod)) {
+                        continue;
+                    }
+                    return &sp;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    static void sanitize_inactive_ccd_path(DISPLAYCONFIG_PATH_INFO& p, const SavedPhysMonitor* saved) {
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.sourceInfo.statusFlags = 0;
+        p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.targetInfo.statusFlags = 0;
+        p.targetInfo.refreshRate = { 0, 0 };
+        p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        p.targetInfo.rotation = (saved && saved->rotation >= DISPLAYCONFIG_ROTATION_IDENTITY &&
+                                 saved->rotation <= DISPLAYCONFIG_ROTATION_ROTATE270)
+            ? static_cast<DISPLAYCONFIG_ROTATION>(saved->rotation)
+            : DISPLAYCONFIG_ROTATION_IDENTITY;
+        p.targetInfo.scaling = (saved && saved->scaling >= DISPLAYCONFIG_SCALING_IDENTITY)
+            ? static_cast<DISPLAYCONFIG_SCALING>(saved->scaling)
+            : DISPLAYCONFIG_SCALING_PREFERRED;
+    }
+
+    void snapshot_physical_locked(const std::vector<MonitorSource>& mons) {
+        m_savedPhys.clear();
+        m_savedPaths.clear();
+        m_savedModes.clear();
 
         UINT32 numPaths = 0, numModes = 0;
         if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
@@ -1707,6 +1866,41 @@ private:
             }
         }
 
+        for (const auto& m : mons) {
+            if (!m.is_virtual) {
+                SavedPhysMonitor sp;
+                sp.device_name = m.device_name;
+                sp.monitor_device_path = m.monitor_device_path;
+                sp.x = m.rect.left;
+                sp.y = m.rect.top;
+                sp.width = m.width;
+                sp.height = m.height;
+                sp.hz = m.refresh_hz;
+                sp.is_primary = m.is_primary;
+                sp.edid_mfg_id = m.edid_mfg_id;
+                sp.edid_prod_id = m.edid_prod_id;
+
+                for (const auto& cp : m_savedPaths) {
+                    if (same_luid(cp.targetInfo.adapterId, m.ccd_adapter_id) &&
+                        cp.targetInfo.id == m.ccd_target_id) {
+                        sp.rotation = static_cast<uint32_t>(cp.targetInfo.rotation);
+                        sp.scaling = static_cast<uint32_t>(cp.targetInfo.scaling);
+                        UINT32 tIdx = cp.targetInfo.modeInfoIdx;
+                        if (tIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && tIdx < m_savedModes.size() &&
+                            m_savedModes[tIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                            sp.signal_info = m_savedModes[tIdx].targetMode.targetVideoSignalInfo;
+                            sp.has_signal_info = (sp.signal_info.pixelRate > 0);
+                            sp.pixel_rate = sp.signal_info.pixelRate;
+                            sp.vsync_num = sp.signal_info.vSyncFreq.Numerator;
+                            sp.vsync_den = sp.signal_info.vSyncFreq.Denominator;
+                        }
+                        break;
+                    }
+                }
+                m_savedPhys.push_back(std::move(sp));
+            }
+        }
+
         std::ofstream ofs(m_flagPath, std::ios::trunc | std::ios::binary);
         if (ofs) {
             ofs << "{\"ar_only\":true,\"prev_virtual_count\":" << m_preArVirtualCount << ",\"physical\":[";
@@ -1714,9 +1908,13 @@ private:
                 const auto& p = m_savedPhys[i];
                 if (i > 0) ofs << ",";
                 ofs << "{\"device\":\"" << json_escape(p.device_name) << "\","
+                    << "\"path\":\"" << json_escape(p.monitor_device_path) << "\","
                     << "\"x\":" << p.x << ",\"y\":" << p.y << ","
                     << "\"w\":" << p.width << ",\"h\":" << p.height << ","
-                    << "\"hz\":" << p.hz << ",\"primary\":" << (p.is_primary ? "true" : "false") << "}";
+                    << "\"hz\":" << p.hz << ",\"primary\":" << (p.is_primary ? "true" : "false") << ","
+                    << "\"edid_mfg\":" << p.edid_mfg_id << ",\"edid_prod\":" << p.edid_prod_id << ","
+                    << "\"pclk\":" << p.pixel_rate << ",\"vs_num\":" << p.vsync_num << ",\"vs_den\":" << p.vsync_den << ","
+                    << "\"rot\":" << p.rotation << ",\"scale\":" << p.scaling << "}";
             }
             ofs << "]}\n";
         }
@@ -1747,29 +1945,22 @@ private:
             std::string obj = content.substr(ob, cb - ob + 1);
 
             SavedPhysMonitor sp;
-            size_t dPos = obj.find("\"device\"");
-            if (dPos != std::string::npos) {
-                size_t col = obj.find(':', dPos);
-                size_t q1 = obj.find('"', col == std::string::npos ? dPos : col + 1);
-                size_t q2 = obj.find('"', q1 == std::string::npos ? dPos : q1 + 1);
-                if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
-                    std::string raw = obj.substr(q1 + 1, q2 - q1 - 1);
-                    for (size_t i = 0; i < raw.size(); ++i) {
-                        if (raw[i] == '\\' && i + 1 < raw.size()) {
-                            sp.device_name.push_back(raw[++i]);
-                        } else {
-                            sp.device_name.push_back(raw[i]);
-                        }
-                    }
-                }
-            }
+            sp.device_name = extract_json_str_val(obj, "device");
+            sp.monitor_device_path = extract_json_str_val(obj, "path");
             sp.x = extract_json_int(obj, "x", 0);
             sp.y = extract_json_int(obj, "y", 0);
             sp.width = extract_json_int(obj, "w", 0);
             sp.height = extract_json_int(obj, "h", 0);
             sp.hz = extract_json_int(obj, "hz", 60);
             sp.is_primary = extract_json_bool(obj, "primary", false);
-            if (!sp.device_name.empty()) {
+            sp.edid_mfg_id = static_cast<uint16_t>(std::max(0, extract_json_int(obj, "edid_mfg", 0)));
+            sp.edid_prod_id = static_cast<uint16_t>(std::max(0, extract_json_int(obj, "edid_prod", 0)));
+            sp.pixel_rate = extract_json_u64(obj, "pclk", 0);
+            sp.vsync_num = static_cast<uint32_t>(std::max(0, extract_json_int(obj, "vs_num", 0)));
+            sp.vsync_den = static_cast<uint32_t>(std::max(0, extract_json_int(obj, "vs_den", 0)));
+            sp.rotation = static_cast<uint32_t>(std::max(1, extract_json_int(obj, "rot", static_cast<int>(DISPLAYCONFIG_ROTATION_IDENTITY))));
+            sp.scaling = static_cast<uint32_t>(std::max(1, extract_json_int(obj, "scale", static_cast<int>(DISPLAYCONFIG_SCALING_PREFERRED))));
+            if (!sp.device_name.empty() || !sp.monitor_device_path.empty()) {
                 m_savedPhys.push_back(std::move(sp));
             }
             p = cb + 1;
@@ -1795,14 +1986,8 @@ private:
         // Pick primary physical monitor: match m_savedPhys primary, else highest-resolution physical monitor
         const MonitorSource* primaryPhys = &phys[0];
         for (const auto& m : phys) {
-            bool savedPrim = false;
-            for (const auto& sp : m_savedPhys) {
-                if (sp.is_primary && sp.device_name == m.device_name) {
-                    savedPrim = true;
-                    break;
-                }
-            }
-            if (savedPrim) {
+            const SavedPhysMonitor* sp = find_saved_phys_for_target(m.ccd_adapter_id, m.ccd_target_id, m.device_name);
+            if (sp && sp->is_primary) {
                 primaryPhys = &m;
                 break;
             }
@@ -1824,11 +2009,14 @@ private:
             DEVMODEW dm{};
             dm.dmSize = sizeof(dm);
             if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
-                dm.dmPosition.x = 0;
-                dm.dmPosition.y = 0;
-                dm.dmFields = DM_POSITION;
-                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY, nullptr) == DISP_CHANGE_SUCCESSFUL) {
-                    anyApplied = true;
+                dm.dmDriverExtra = 0;
+                if (!primaryPhys->is_primary || dm.dmPosition.x != 0 || dm.dmPosition.y != 0) {
+                    dm.dmPosition.x = 0;
+                    dm.dmPosition.y = 0;
+                    dm.dmFields = DM_POSITION;
+                    if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                        anyApplied = true;
+                    }
                 }
             }
         }
@@ -1837,13 +2025,17 @@ private:
             std::wstring devW = utf8_to_wide(m.device_name);
             DEVMODEW dm{};
             dm.dmSize = sizeof(dm);
+            LONG targetX = nextX;
+            nextX += m.width;
             if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
-                dm.dmPosition.x = nextX;
-                dm.dmPosition.y = 0;
-                dm.dmFields = DM_POSITION;
-                nextX += m.width;
-                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
-                    anyApplied = true;
+                dm.dmDriverExtra = 0;
+                if (dm.dmPosition.x != targetX || dm.dmPosition.y != 0) {
+                    dm.dmPosition.x = targetX;
+                    dm.dmPosition.y = 0;
+                    dm.dmFields = DM_POSITION;
+                    if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                        anyApplied = true;
+                    }
                 }
             }
         }
@@ -1851,13 +2043,17 @@ private:
             std::wstring devW = utf8_to_wide(m.device_name);
             DEVMODEW dm{};
             dm.dmSize = sizeof(dm);
+            LONG targetX = nextX;
+            nextX += m.width;
             if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
-                dm.dmPosition.x = nextX;
-                dm.dmPosition.y = 0;
-                dm.dmFields = DM_POSITION;
-                nextX += m.width;
-                if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
-                    anyApplied = true;
+                dm.dmDriverExtra = 0;
+                if (dm.dmPosition.x != targetX || dm.dmPosition.y != 0) {
+                    dm.dmPosition.x = targetX;
+                    dm.dmPosition.y = 0;
+                    dm.dmFields = DM_POSITION;
+                    if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                        anyApplied = true;
+                    }
                 }
             }
         }
@@ -1869,95 +2065,246 @@ private:
         }
     }
 
+    struct ActivePhysSigSample {
+        LUID adapterId{};
+        UINT32 targetId = 0;
+        uint64_t pixelRate = 0;
+        uint32_t vsNum = 0;
+        uint32_t vsDen = 0;
+
+        bool operator==(const ActivePhysSigSample& o) const {
+            return aEqual(adapterId, o.adapterId) && targetId == o.targetId &&
+                   pixelRate == o.pixelRate && vsNum == o.vsNum && vsDen == o.vsDen;
+        }
+        static bool aEqual(const LUID& a, const LUID& b) {
+            return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+        }
+    };
+
+    bool query_active_ccd_snapshot(
+        std::vector<DISPLAYCONFIG_PATH_INFO>& outPaths,
+        std::vector<DISPLAYCONFIG_MODE_INFO>& outModes,
+        std::vector<ActivePhysSigSample>& outSamples
+    ) const {
+        outPaths.clear();
+        outModes.clear();
+        outSamples.clear();
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        outPaths.resize(numPaths);
+        outModes.resize(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, outPaths.data(), &numModes, outModes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        outPaths.resize(numPaths);
+        outModes.resize(numModes);
+        for (const auto& p : outPaths) {
+            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+            if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+            if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+            UINT32 tIdx = p.targetInfo.modeInfoIdx;
+            ActivePhysSigSample smp{};
+            smp.adapterId = p.targetInfo.adapterId;
+            smp.targetId = p.targetInfo.id;
+            if (tIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && tIdx < outModes.size() &&
+                outModes[tIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                const auto& sig = outModes[tIdx].targetMode.targetVideoSignalInfo;
+                smp.pixelRate = sig.pixelRate;
+                smp.vsNum = sig.vSyncFreq.Numerator;
+                smp.vsDen = sig.vSyncFreq.Denominator;
+            }
+            outSamples.push_back(smp);
+        }
+        return true;
+    }
+
+    bool verify_and_persist_physical_timings_locked() {
+        if (m_shuttingDown.load()) return true;
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> curPaths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> curModes;
+        std::vector<ActivePhysSigSample> prevSamples, curSamples;
+
+        auto pollUntilSettled = [&](int maxIters) {
+            prevSamples.clear();
+            for (int it = 0; it < maxIters; ++it) {
+                if (m_shuttingDown.load()) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                if (!query_active_ccd_snapshot(curPaths, curModes, curSamples) || curSamples.empty()) {
+                    prevSamples.clear();
+                    continue;
+                }
+                if (!prevSamples.empty() && prevSamples == curSamples) {
+                    return;
+                }
+                prevSamples = curSamples;
+            }
+            query_active_ccd_snapshot(curPaths, curModes, curSamples);
+        };
+
+        pollUntilSettled(9);
+        if (m_shuttingDown.load()) return true;
+        if (curPaths.empty() || curSamples.empty()) return false;
+
+        auto resolveRefSignal = [&](
+            const DISPLAYCONFIG_PATH_INFO& p,
+            const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& curSig,
+            DISPLAYCONFIG_VIDEO_SIGNAL_INFO& outRefSig,
+            bool& outHasFullSig,
+            uint32_t& outRefW,
+            uint32_t& outRefH,
+            double& outRefHz
+        ) -> bool {
+            outHasFullSig = false;
+            outRefW = 0;
+            outRefH = 0;
+            outRefHz = 0.0;
+
+            const SavedPhysMonitor* saved = find_saved_phys_for_target(p.targetInfo.adapterId, p.targetInfo.id);
+            if (saved && saved->has_signal_info && saved->signal_info.pixelRate > 0) {
+                outRefSig = saved->signal_info;
+                outHasFullSig = true;
+                outRefW = outRefSig.activeSize.cx;
+                outRefH = outRefSig.activeSize.cy;
+                outRefHz = ccd_rational_hz(outRefSig.vSyncFreq);
+                return outRefW > 0 && outRefH > 0 && outRefHz > 0.0;
+            }
+
+            DISPLAYCONFIG_TARGET_PREFERRED_MODE pref{};
+            pref.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+            pref.header.size = sizeof(pref);
+            pref.header.adapterId = p.targetInfo.adapterId;
+            pref.header.id = p.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&pref.header) == ERROR_SUCCESS &&
+                pref.targetMode.targetVideoSignalInfo.pixelRate > 0) {
+                outRefSig = pref.targetMode.targetVideoSignalInfo;
+                outHasFullSig = true;
+                outRefW = outRefSig.activeSize.cx;
+                outRefH = outRefSig.activeSize.cy;
+                outRefHz = ccd_rational_hz(outRefSig.vSyncFreq);
+                if (saved && saved->vsync_den > 0) {
+                    double savedHz = static_cast<double>(saved->vsync_num) / static_cast<double>(saved->vsync_den);
+                    if (savedHz > 1.0 && savedHz < 50.0 &&
+                        saved->width == static_cast<int>(curSig.activeSize.cx) &&
+                        saved->height == static_cast<int>(curSig.activeSize.cy)) {
+                        outRefHz = savedHz;
+                    }
+                }
+                return outRefW > 0 && outRefH > 0 && outRefHz > 0.0;
+            }
+            return false;
+        };
+
+        auto inspectAndBuildRepair = [&](bool& outAnyDegraded,
+                                         std::vector<DISPLAYCONFIG_PATH_INFO>& outFixPaths,
+                                         std::vector<DISPLAYCONFIG_MODE_INFO>& outFixModes,
+                                         bool& outCanRepair,
+                                         double& outOldHz,
+                                         double& outNewHz,
+                                         uint64_t& outNewPclk) {
+            outAnyDegraded = false;
+            outCanRepair = false;
+            outFixPaths = curPaths;
+            outFixModes = curModes;
+            for (size_t i = 0; i < curPaths.size(); ++i) {
+                const auto& p = curPaths[i];
+                if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                UINT32 tIdx = p.targetInfo.modeInfoIdx;
+                if (tIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || tIdx >= curModes.size()) continue;
+                if (curModes[tIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) continue;
+
+                const auto& curSig = curModes[tIdx].targetMode.targetVideoSignalInfo;
+                double curHz = ccd_rational_hz(curSig.vSyncFreq);
+
+                DISPLAYCONFIG_VIDEO_SIGNAL_INFO refSig{};
+                bool hasFullSig = false;
+                uint32_t refW = 0, refH = 0;
+                double refHz = 0.0;
+                if (!resolveRefSignal(p, curSig, refSig, hasFullSig, refW, refH, refHz)) continue;
+
+                if (is_degraded_fallback_vrefresh(curSig.activeSize.cx, curSig.activeSize.cy, curHz, refW, refH, refHz)) {
+                    outAnyDegraded = true;
+                    if (hasFullSig) {
+                        outFixModes[tIdx].targetMode.targetVideoSignalInfo = refSig;
+                        outFixPaths[i].targetInfo.refreshRate = refSig.vSyncFreq;
+                        outFixPaths[i].targetInfo.scanLineOrdering = refSig.scanLineOrdering;
+                        outCanRepair = true;
+                        outOldHz = curHz;
+                        outNewHz = ccd_rational_hz(refSig.vSyncFreq);
+                        outNewPclk = refSig.pixelRate;
+                    }
+                }
+            }
+        };
+
+        bool anyDegraded = false, canRepair = false;
+        std::vector<DISPLAYCONFIG_PATH_INFO> fixPaths, fixModesPaths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> fixModes;
+        double oldHz = 0.0, newHz = 0.0;
+        uint64_t newPclk = 0;
+        inspectAndBuildRepair(anyDegraded, fixPaths, fixModes, canRepair, oldHz, newHz, newPclk);
+
+        if (anyDegraded && canRepair) {
+            LONG vrc = SetDisplayConfig(
+                static_cast<UINT32>(fixPaths.size()), fixPaths.data(),
+                static_cast<UINT32>(fixModes.size()), fixModes.data(),
+                SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+            );
+            if (vrc == ERROR_SUCCESS) {
+                LONG arc = SetDisplayConfig(
+                    static_cast<UINT32>(fixPaths.size()), fixPaths.data(),
+                    static_cast<UINT32>(fixModes.size()), fixModes.data(),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+                );
+                if (arc == ERROR_SUCCESS) {
+                    DESK2XR_LOG_INFO("[display] Repaired degraded physical timing (%.2f Hz -> %.2f Hz, pclk=%llu)",
+                                     oldHz, newHz, static_cast<unsigned long long>(newPclk));
+                    pollUntilSettled(4);
+                    inspectAndBuildRepair(anyDegraded, fixModesPaths, fixModes, canRepair, oldHz, newHz, newPclk);
+                } else {
+                    DESK2XR_LOG_WARN("[display] Physical timing repair apply failed (rc=%ld)", arc);
+                }
+            } else {
+                DESK2XR_LOG_WARN("[display] Physical timing repair rejected by SDC_VALIDATE (rc=%ld); preserving OS mode", vrc);
+            }
+        }
+
+        if (anyDegraded) {
+            for (const auto& p : curPaths) {
+                if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+                if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                UINT32 tIdx = p.targetInfo.modeInfoIdx;
+                if (tIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && tIdx < curModes.size() &&
+                    curModes[tIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                    const auto& sig = curModes[tIdx].targetMode.targetVideoSignalInfo;
+                    DESK2XR_LOG_WARN("[display] Skipping SDC_SAVE_TO_DATABASE because physical timing looks degraded (%ux%u @ %.2f Hz, pclk=%llu)",
+                                     sig.activeSize.cx, sig.activeSize.cy, ccd_rational_hz(sig.vSyncFreq),
+                                     static_cast<unsigned long long>(sig.pixelRate));
+                }
+            }
+            return false;
+        }
+
+        SetDisplayConfig(
+            static_cast<UINT32>(curPaths.size()), curPaths.data(),
+            static_cast<UINT32>(curModes.size()), curModes.data(),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+        );
+        return true;
+    }
+
     bool restore_all_displays_locked(std::string& errOut, bool preferHighestResPrimary = false) {
         bool ok = false;
         int targetRestoreVirt = std::max(0, std::min(4, m_preArVirtualCount));
 
         auto availVddTargets = collect_sorted_vdd_targets();
 
-        UINT32 numPaths = 0, numModes = 0;
-        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
-            std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
-            std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
-            if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) == ERROR_SUCCESS) {
-                paths.resize(numPaths);
-
-                using AdapterKey = std::pair<LONG, DWORD>;
-                std::map<AdapterKey, std::set<UINT32>> usedSources;
-                std::set<std::pair<AdapterKey, UINT32>> activeTargets;
-                std::vector<DISPLAYCONFIG_PATH_INFO> desired;
-
-                // Keep virtual paths matching m_preArVirtualSlots (or up to m_preArVirtualCount)
-                int keptVirt = 0;
-                for (auto p : paths) {
-                    if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
-                        bool shouldKeep = false;
-                        if (!m_preArVirtualSlots.empty()) {
-                            VddTargetKey key{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart, p.targetInfo.id };
-                            for (size_t ti = 0; ti < availVddTargets.size(); ++ti) {
-                                if (availVddTargets[ti] == key) {
-                                    shouldKeep = m_preArVirtualSlots.count(static_cast<int>(ti)) > 0;
-                                    break;
-                                }
-                            }
-                        } else {
-                            shouldKeep = (keptVirt < targetRestoreVirt);
-                        }
-                        if (!shouldKeep) continue;
-                        AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
-                        AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
-                        if (!activeTargets.count({ tak, p.targetInfo.id }) && !usedSources[sak].count(p.sourceInfo.id)) {
-                            usedSources[sak].insert(p.sourceInfo.id);
-                            activeTargets.insert({ tak, p.targetInfo.id });
-                            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                            p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                            p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                            desired.push_back(p);
-                            keptVirt++;
-                        }
-                    }
-                }
-
-                // Add every available physical monitor target
-                int physAdded = 0;
-                for (auto p : paths) {
-                    if (!p.targetInfo.targetAvailable) continue;
-                    if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
-                    if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
-                    AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
-                    if (activeTargets.count({ tak, p.targetInfo.id })) continue;
-
-                    AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
-                    if (usedSources[sak].count(p.sourceInfo.id)) continue;
-
-                    usedSources[sak].insert(p.sourceInfo.id);
-                    activeTargets.insert({ tak, p.targetInfo.id });
-                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                    p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    desired.push_back(p);
-                    physAdded++;
-                }
-
-                if (!desired.empty()) {
-                    UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-                    if (targetRestoreVirt == 0 && physAdded > 0) {
-                        sdcFlags |= SDC_SAVE_TO_DATABASE;
-                    }
-                    LONG rc = SetDisplayConfig(
-                        static_cast<UINT32>(desired.size()), desired.data(),
-                        0, nullptr,
-                        sdcFlags
-                    );
-                    if (rc == ERROR_SUCCESS) {
-                        ok = true;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                    }
-                }
-            }
-        }
-
-        // Check if physical monitors came back; fallback to saved snapshot or Extend
+        // Check if physical monitors came back; helper declared upfront
         auto check_phys_count = [this]() {
             int ap = 0, actP = 0, av = 0, actV = 0;
             if (query_ccd_counts(ap, actP, av, actV)) {
@@ -1970,19 +2317,108 @@ private:
             return pc;
         };
 
-        if ((!ok || check_phys_count() == 0) && !m_savedPaths.empty()) {
-            UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-            if (targetRestoreVirt == 0) {
-                sdcFlags |= SDC_SAVE_TO_DATABASE;
+        // Stage 1: Prefer validated exact pre-AR-Only CCD snapshot (preserves 148.5MHz/HDR/VRR/rotation) without saving yet
+        if (!m_savedPaths.empty() && !m_savedModes.empty()) {
+            int savedVirtCount = 0;
+            for (const auto& p : m_savedPaths) {
+                if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+                    savedVirtCount++;
+                }
             }
-            LONG rc = SetDisplayConfig(
-                static_cast<UINT32>(m_savedPaths.size()), m_savedPaths.data(),
-                static_cast<UINT32>(m_savedModes.size()), m_savedModes.data(),
-                sdcFlags
-            );
-            if (rc == ERROR_SUCCESS) {
-                ok = true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            if (savedVirtCount == targetRestoreVirt) {
+                LONG vrc = SetDisplayConfig(
+                    static_cast<UINT32>(m_savedPaths.size()), m_savedPaths.data(),
+                    static_cast<UINT32>(m_savedModes.size()), m_savedModes.data(),
+                    SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+                );
+                if (vrc == ERROR_SUCCESS) {
+                    LONG arc = SetDisplayConfig(
+                        static_cast<UINT32>(m_savedPaths.size()), m_savedPaths.data(),
+                        static_cast<UINT32>(m_savedModes.size()), m_savedModes.data(),
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+                    );
+                    if (arc == ERROR_SUCCESS) {
+                        ok = true;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Reconstruct from QDC_ALL_PATHS with sanitized inactive paths (refreshRate={0,0}, statusFlags=0) without saving yet
+        if (!ok || check_phys_count() == 0) {
+            UINT32 numPaths = 0, numModes = 0;
+            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) == ERROR_SUCCESS && numPaths > 0) {
+                std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+                std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+                if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                    paths.resize(numPaths);
+
+                    using AdapterKey = std::pair<LONG, DWORD>;
+                    std::map<AdapterKey, std::set<UINT32>> usedSources;
+                    std::set<std::pair<AdapterKey, UINT32>> activeTargets;
+                    std::vector<DISPLAYCONFIG_PATH_INFO> desired;
+
+                    // Keep virtual paths matching m_preArVirtualSlots (or up to m_preArVirtualCount)
+                    int keptVirt = 0;
+                    for (auto p : paths) {
+                        if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) && is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+                            bool shouldKeep = false;
+                            if (!m_preArVirtualSlots.empty()) {
+                                VddTargetKey key{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart, p.targetInfo.id };
+                                for (size_t ti = 0; ti < availVddTargets.size(); ++ti) {
+                                    if (availVddTargets[ti] == key) {
+                                        shouldKeep = m_preArVirtualSlots.count(static_cast<int>(ti)) > 0;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                shouldKeep = (keptVirt < targetRestoreVirt);
+                            }
+                            if (!shouldKeep) continue;
+                            AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+                            AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+                            if (!activeTargets.count({ tak, p.targetInfo.id }) && !usedSources[sak].count(p.sourceInfo.id)) {
+                                usedSources[sak].insert(p.sourceInfo.id);
+                                activeTargets.insert({ tak, p.targetInfo.id });
+                                p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                                p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                                p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                                desired.push_back(p);
+                                keptVirt++;
+                            }
+                        }
+                    }
+
+                    // Add every available physical monitor target cleanly
+                    for (auto p : paths) {
+                        if (!p.targetInfo.targetAvailable) continue;
+                        if (is_vdd_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                        if (is_ignored_puck_sink_target(p.targetInfo.adapterId, p.targetInfo.id)) continue;
+                        AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
+                        if (activeTargets.count({ tak, p.targetInfo.id })) continue;
+
+                        AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+                        if (usedSources[sak].count(p.sourceInfo.id)) continue;
+
+                        usedSources[sak].insert(p.sourceInfo.id);
+                        activeTargets.insert({ tak, p.targetInfo.id });
+                        sanitize_inactive_ccd_path(p, find_saved_phys_for_target(p.targetInfo.adapterId, p.targetInfo.id));
+                        desired.push_back(p);
+                    }
+
+                    if (!desired.empty()) {
+                        LONG rc = SetDisplayConfig(
+                            static_cast<UINT32>(desired.size()), desired.data(),
+                            0, nullptr,
+                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+                        );
+                        if (rc == ERROR_SUCCESS) {
+                            ok = true;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                        }
+                    }
+                }
             }
         }
 
@@ -1990,7 +2426,7 @@ private:
             LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
             if (rc == ERROR_SUCCESS) {
                 ok = true;
-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
         }
         if (ok && check_phys_count() == 0) {
@@ -1999,20 +2435,27 @@ private:
             set_virtual_count_locked(headlessKeep, clampErr);
         }
 
-        // Restore saved physical positions and primary monitor
+        // Restore saved physical positions/primary ONLY if they differ, and before verify_and_persist
         if (ok && !m_savedPhys.empty()) {
+            auto curMons = enumerate_monitors();
             bool anyApplied = false;
-            for (const auto& sp : m_savedPhys) {
-                std::wstring devW = utf8_to_wide(sp.device_name);
+            for (const auto& m : curMons) {
+                if (m.is_virtual) continue;
+                const SavedPhysMonitor* sp = find_saved_phys_for_target(m.ccd_adapter_id, m.ccd_target_id, m.device_name);
+                if (!sp) continue;
+                std::wstring devW = utf8_to_wide(m.device_name);
                 DEVMODEW dm{};
                 dm.dmSize = sizeof(dm);
                 if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
-                    dm.dmPosition.x = sp.x;
-                    dm.dmPosition.y = sp.y;
-                    dm.dmFields = DM_POSITION;
-                    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (sp.is_primary ? CDS_SET_PRIMARY : 0);
-                    if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, flags, nullptr) == DISP_CHANGE_SUCCESSFUL) {
-                        anyApplied = true;
+                    dm.dmDriverExtra = 0;
+                    if (dm.dmPosition.x != sp->x || dm.dmPosition.y != sp->y || (sp->is_primary && !m.is_primary)) {
+                        dm.dmPosition.x = sp->x;
+                        dm.dmPosition.y = sp->y;
+                        dm.dmFields = DM_POSITION;
+                        DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (sp->is_primary ? CDS_SET_PRIMARY : 0);
+                        if (ChangeDisplaySettingsExW(devW.c_str(), &dm, nullptr, flags, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                            anyApplied = true;
+                        }
                     }
                 }
             }
@@ -2024,6 +2467,14 @@ private:
             ensure_physical_primary_locked(preferHighestResPrimary);
             m_activeVirtualSlots = m_preArVirtualSlots;
             m_desiredVirtualCount = m_preArVirtualCount;
+
+            if (check_phys_count() > 0) {
+                if (m_shuttingDown.load()) {
+                    SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE);
+                } else {
+                    verify_and_persist_physical_timings_locked();
+                }
+            }
         }
 
         if (!ok) {
@@ -2107,12 +2558,16 @@ private:
                 if (!m.is_virtual) phys++;
             }
             if (phys > 0) {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_arOnlyMode.load()) {
-                    std::string err;
-                    if (apply_virtual_only_ccd_locked(err)) {
-                        bump_topology_epoch();
-                        DESK2XR_LOG_INFO("[display] HPD hotplug woke %d physical monitor(s) during AR-Only Mode -> re-detached", phys);
+                auto nowHpd = std::chrono::steady_clock::now();
+                if ((nowHpd - m_lastArHotplugDetach) >= std::chrono::milliseconds(2000)) {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_arOnlyMode.load()) {
+                        m_lastArHotplugDetach = nowHpd;
+                        std::string err;
+                        if (apply_virtual_only_ccd_locked(err)) {
+                            bump_topology_epoch();
+                            DESK2XR_LOG_INFO("[display] HPD hotplug woke %d physical monitor(s) during AR-Only Mode -> re-detached", phys);
+                        }
                     }
                 }
             }
@@ -2137,6 +2592,7 @@ private:
         auto* self = reinterpret_cast<DisplayTopologyManager*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == WM_QUERYENDSESSION) {
             if (self) {
+                self->m_shuttingDown.store(true);
                 self->fire_shutdown_callback(true, false);
                 std::this_thread::sleep_for(std::chrono::milliseconds(40));
                 if (self->m_arOnlyMode.load()) {
@@ -2149,6 +2605,11 @@ private:
         }
         if (msg == WM_ENDSESSION) {
             if (self) {
+                if (wParam == FALSE) {
+                    self->m_shuttingDown.store(false);
+                } else {
+                    self->m_shuttingDown.store(true);
+                }
                 self->fire_shutdown_callback(false, wParam != FALSE);
                 if (wParam != FALSE && self->m_arOnlyMode.load()) {
                     std::string err;
@@ -2207,6 +2668,29 @@ private:
     bool apply_solved_layout_locked(const std::vector<SolvedMonitorRect>& solved, std::string& errOut) {
         if (solved.size() <= 1) return true;
 
+        auto monsNow = enumerate_monitors();
+        bool alreadyMatches = true;
+        for (const auto& s : solved) {
+            bool foundMon = false;
+            for (const auto& m : monsNow) {
+                if (m.device_name == s.device_name) {
+                    foundMon = true;
+                    if (m.rect.left != s.x || m.rect.top != s.y || (s.is_primary && !m.is_primary)) {
+                        alreadyMatches = false;
+                    }
+                    break;
+                }
+            }
+            if (!foundMon || !alreadyMatches) {
+                alreadyMatches = false;
+                break;
+            }
+        }
+        if (alreadyMatches) {
+            errOut.clear();
+            return true;
+        }
+
         bool anyStaged = false;
         for (const auto& s : solved) {
             if (!s.is_primary) continue;
@@ -2214,6 +2698,7 @@ private:
             DEVMODEW dm{};
             dm.dmSize = sizeof(dm);
             if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmDriverExtra = 0;
                 dm.dmPosition.x = 0;
                 dm.dmPosition.y = 0;
                 dm.dmFields = DM_POSITION;
@@ -2228,6 +2713,7 @@ private:
             DEVMODEW dm{};
             dm.dmSize = sizeof(dm);
             if (EnumDisplaySettingsExW(devW.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+                dm.dmDriverExtra = 0;
                 dm.dmPosition.x = s.x;
                 dm.dmPosition.y = s.y;
                 dm.dmFields = DM_POSITION;
@@ -2339,6 +2825,8 @@ private:
 
     std::atomic<bool> m_arOnlyMode{ false };
     std::atomic<bool> m_stop{ false };
+    std::atomic<bool> m_shuttingDown{ false };
+    std::chrono::steady_clock::time_point m_lastArHotplugDetach{};
     std::atomic<DWORD> m_hotkeyTid{ 0 };
     std::atomic<uint64_t> m_topologyEpoch{ 1 };
 

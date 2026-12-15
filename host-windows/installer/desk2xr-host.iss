@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.3.8"
+  #define MyAppVersion "0.3.9"
 #endif
 
 [Setup]
@@ -74,6 +74,9 @@ Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:Add
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Network:"; Check: IsAdminInstallMode
 Name: "installvdd"; Description: "{cm:TaskInstallVdd}"; GroupDescription: "Virtual Display:"; Flags: unchecked
+
+[InstallDelete]
+Type: filesandordirs; Name: "{userpf}\Desk2XR Host"
 
 [Files]
 Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; Flags: ignoreversion

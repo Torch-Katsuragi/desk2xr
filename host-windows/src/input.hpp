@@ -25,6 +25,54 @@
 
 namespace desk2xr {
 
+inline bool is_jis_toggle_tap_vk(uint32_t vk) {
+    switch (vk) {
+        case 0x15: // VK_KANA / VK_HANGUL
+        case 0x16: // VK_IME_ON
+        case 0x19: // VK_KANJI
+        case 0x1A: // VK_IME_OFF
+        case 0xF0: // VK_DBE_ALPHANUMERIC (Eisu)
+        case 0xF1: // VK_DBE_KATAKANA
+        case 0xF2: // VK_DBE_HIRAGANA
+        case 0xF3: // VK_OEM_AUTO / VK_DBE_SBCSCHAR (Hankaku/Zenkaku)
+        case 0xF4: // VK_OEM_ENLW / VK_DBE_DBCSCHAR (Hankaku/Zenkaku)
+        case 0xF5: // VK_DBE_ROMAN
+        case 0xF6: // VK_DBE_NOROMAN
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_jis_106_keyboard_driver() {
+    return GetKeyboardType(0) == 7 && GetKeyboardType(1) >= 1;
+}
+
+inline bool is_jis_nls_nonbreak_key(uint32_t vk, uint32_t scanCode, bool isJis106Driver) {
+    if (is_jis_toggle_tap_vk(vk)) return true;
+    if (isJis106Driver && (scanCode == 0x29u || scanCode == 0x3Au || scanCode == 0x70u)) {
+        return true;
+    }
+    return false;
+}
+
+// In KEYEVENTF_SCANCODE mode, PS/2 Set 1 Left Shift (0x2A) and Right Shift (0x36)
+// are non-extended; E0 2A / E0 36 are PS/2 Fake Shifts that win32k maps to VK_NONE.
+inline bool normalize_ps2_scancode_extended(uint16_t vk, uint16_t rawScanCode, bool isExtended) {
+    if (rawScanCode == 0x2Au || rawScanCode == 0x36u ||
+        vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT) {
+        return false;
+    }
+    return isExtended;
+}
+
+// In non-KEYEVENTF_SCANCODE (wVk) mode, Windows kbd tables define VK_RSHIFT with KBDEXT.
+inline bool normalize_vk_mode_extended(uint16_t vk, bool isExtended) {
+    if (vk == VK_RSHIFT) return true;
+    if (vk == VK_LSHIFT || vk == VK_SHIFT) return false;
+    return isExtended;
+}
+
 constexpr uint16_t KDI_CMD_REQUEST_IDR  = 1;
 constexpr uint16_t KDI_CMD_MOUSE_MOVE   = 2;
 constexpr uint16_t KDI_CMD_MOUSE_DOWN   = 3;
@@ -42,17 +90,99 @@ constexpr uint16_t KDI_TOUCH_FLAG_FLUSH = 0x0100u;
 
 class HeldKeysTracker {
 public:
-    void set_key(uint16_t vk, bool isDown, bool isExtended, uint16_t scanCode = 0, bool useScanCode = false) {
-        uint32_t id = useScanCode
+    struct Entry {
+        uint32_t id;
+        uint16_t vk;
+        uint16_t scanCode;
+        bool extended;
+        bool useScanCode;
+        bool autoReleaseOnNextKey;
+        bool sentViaSys;
+    };
+
+    static uint32_t make_id(uint16_t vk, bool isExtended, uint16_t scanCode, bool useScanCode) {
+        return useScanCode
             ? (0x10000u | (static_cast<uint32_t>(scanCode) & 0xFFu) | (isExtended ? 0x100u : 0u))
             : static_cast<uint32_t>(vk);
+    }
+
+    static INPUT make_keyup_input(const Entry& e) {
+        INPUT inp{};
+        inp.type = INPUT_KEYBOARD;
+        if (e.useScanCode && e.scanCode > 0) {
+            inp.ki.wVk = 0;
+            inp.ki.wScan = e.scanCode;
+            inp.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+        } else {
+            inp.ki.wVk = e.vk;
+            inp.ki.wScan = e.scanCode > 0 ? e.scanCode : static_cast<WORD>(MapVirtualKeyW(e.vk, MAPVK_VK_TO_VSC));
+            inp.ki.dwFlags = KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+        }
+        return inp;
+    }
+
+    void set_key(
+        uint16_t vk,
+        bool isDown,
+        bool isExtended,
+        uint16_t scanCode = 0,
+        bool useScanCode = false,
+        bool autoReleaseOnNextKey = false,
+        bool sentViaSys = false
+    ) {
+        uint32_t id = make_id(vk, isExtended, scanCode, useScanCode);
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = std::find_if(m_held.begin(), m_held.end(), [id](const Entry& e) { return e.id == id; });
         if (isDown) {
-            if (it == m_held.end()) m_held.push_back({ id, vk, scanCode, isExtended, useScanCode });
+            if (it == m_held.end()) {
+                m_held.push_back({ id, vk, scanCode, isExtended, useScanCode, autoReleaseOnNextKey, sentViaSys });
+            } else {
+                it->vk = vk;
+                it->scanCode = scanCode;
+                it->extended = isExtended;
+                it->useScanCode = useScanCode;
+                it->autoReleaseOnNextKey = autoReleaseOnNextKey;
+                it->sentViaSys = sentViaSys;
+            }
         } else if (it != m_held.end()) {
             m_held.erase(it);
         }
+    }
+
+    bool is_held_id(uint32_t id) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::any_of(m_held.begin(), m_held.end(), [id](const Entry& e) { return e.id == id; });
+    }
+
+    bool pop_key_id(uint32_t id, bool& outSentViaSys) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = std::find_if(m_held.begin(), m_held.end(), [id](const Entry& e) { return e.id == id; });
+        if (it == m_held.end()) {
+            outSentViaSys = false;
+            return false;
+        }
+        outSentViaSys = it->sentViaSys;
+        m_held.erase(it);
+        return true;
+    }
+
+    std::vector<Entry> take_auto_release_entries() {
+        std::vector<Entry> extracted;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        for (auto it = m_held.begin(); it != m_held.end(); ) {
+            if (it->autoReleaseOnNextKey) {
+                extracted.push_back(*it);
+                it = m_held.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return extracted;
+    }
+
+    size_t held_count() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_held.size();
     }
 
     void release_all() {
@@ -64,42 +194,38 @@ public:
         bool useSys = SysBridgeClient::instance().is_secure_desktop_active() ||
                       is_hwnd_elevated(GetForegroundWindow());
         for (const auto& e : toRelease) {
-            INPUT inp{};
-            inp.type = INPUT_KEYBOARD;
-            if (e.useScanCode && e.scanCode > 0) {
-                inp.ki.wVk = 0;
-                inp.ki.wScan = e.scanCode;
-                inp.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
-            } else {
-                inp.ki.wVk = e.vk;
-                inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(e.vk, MAPVK_VK_TO_VSC));
-                inp.ki.dwFlags = KEYEVENTF_KEYUP | (e.extended ? KEYEVENTF_EXTENDEDKEY : 0);
-            }
-            if (!useSys || !SysBridgeClient::instance().send_inputs(&inp, 1)) {
+            INPUT inp = make_keyup_input(e);
+            if (!(e.sentViaSys || useSys) || !SysBridgeClient::instance().send_inputs(&inp, 1)) {
                 SendInput(1, &inp, sizeof(INPUT));
             }
         }
     }
 
 private:
-    struct Entry {
-        uint32_t id;
-        uint16_t vk;
-        uint16_t scanCode;
-        bool extended;
-        bool useScanCode;
-    };
     std::mutex m_mtx;
     std::vector<Entry> m_held;
 };
 
-inline void send_inputs_smart(const INPUT* inps, UINT count) {
+inline void send_inputs_smart(const INPUT* inps, UINT count, bool forceSys = false, bool* outUsedSys = nullptr) {
+    if (outUsedSys) *outUsedSys = false;
     if (!inps || count == 0) return;
-    if (SysBridgeClient::instance().is_secure_desktop_active() ||
+    if (forceSys ||
+        SysBridgeClient::instance().is_secure_desktop_active() ||
         is_hwnd_elevated(GetForegroundWindow())) {
-        if (SysBridgeClient::instance().send_inputs(inps, count)) return;
+        if (SysBridgeClient::instance().send_inputs(inps, count)) {
+            if (outUsedSys) *outUsedSys = true;
+            return;
+        }
     }
     SendInput(count, const_cast<LPINPUT>(inps), sizeof(INPUT));
+}
+
+inline void flush_auto_release_entries(HeldKeysTracker& tracker) {
+    auto stale = tracker.take_auto_release_entries();
+    for (const auto& e : stale) {
+        INPUT upInp = HeldKeysTracker::make_keyup_input(e);
+        send_inputs_smart(&upInp, 1, e.sentViaSys);
+    }
 }
 
 inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeysTracker& tracker, uint16_t rawScanCode = 0) {
@@ -110,20 +236,49 @@ inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeys
     // Exclude VK_PAUSE (0x13) and VK_NUMLOCK (0x90) which share PS/2 Set 1 scanCode 0x45.
     bool useHardwareScan = (rawScanCode > 0 && rawScanCode <= 0xFF &&
                             vk != VK_PAUSE && vk != VK_NUMLOCK);
+    bool isJisToggle = is_jis_toggle_tap_vk(vk);
     if (useHardwareScan) {
-        tracker.set_key(vk, isDown, isExtended, rawScanCode, true);
-        INPUT inp{};
-        inp.type = INPUT_KEYBOARD;
-        inp.ki.wVk = 0;
-        inp.ki.wScan = static_cast<WORD>(rawScanCode);
-        inp.ki.dwFlags = KEYEVENTF_SCANCODE |
-                         (isDown ? 0 : KEYEVENTF_KEYUP) |
-                         (isExtended ? KEYEVENTF_EXTENDEDKEY : 0);
-        send_inputs_smart(&inp, 1);
+        bool hwExtended = normalize_ps2_scancode_extended(vk, rawScanCode, isExtended);
+        uint32_t keyId = HeldKeysTracker::make_id(vk, hwExtended, rawScanCode, true);
+        if (isDown) {
+            flush_auto_release_entries(tracker);
+            bool prevSys = false;
+            if (isJisToggle && tracker.pop_key_id(keyId, prevSys)) {
+                INPUT preUp{};
+                preUp.type = INPUT_KEYBOARD;
+                preUp.ki.wVk = 0;
+                preUp.ki.wScan = static_cast<WORD>(rawScanCode);
+                preUp.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP |
+                                   (hwExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+                send_inputs_smart(&preUp, 1, prevSys);
+            }
+            INPUT inp{};
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = 0;
+            inp.ki.wScan = static_cast<WORD>(rawScanCode);
+            inp.ki.dwFlags = KEYEVENTF_SCANCODE | (hwExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+            bool usedSys = false;
+            send_inputs_smart(&inp, 1, false, &usedSys);
+            tracker.set_key(vk, true, hwExtended, rawScanCode, true, isJisToggle, usedSys);
+        } else {
+            bool prevSys = false;
+            bool wasHeld = tracker.pop_key_id(keyId, prevSys);
+            if (isJisToggle && !wasHeld) {
+                return;
+            }
+            INPUT inp{};
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = 0;
+            inp.ki.wScan = static_cast<WORD>(rawScanCode);
+            inp.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP |
+                               (hwExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+            send_inputs_smart(&inp, 1, prevSys);
+        }
         return;
     }
 
     if (vk == 0 || vk > 255) return;
+    bool vkExtended = normalize_vk_mode_extended(vk, isExtended);
     HWND fg = GetForegroundWindow();
     DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
     HKL fgHkl = GetKeyboardLayout(fgTid);
@@ -132,13 +287,75 @@ inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeys
               : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
     );
 
-    tracker.set_key(vk, isDown, isExtended, scan, false);
-    INPUT inp{};
-    inp.type = INPUT_KEYBOARD;
-    inp.ki.wVk = vk;
-    inp.ki.wScan = scan;
-    inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (isExtended ? KEYEVENTF_EXTENDEDKEY : 0);
-    send_inputs_smart(&inp, 1);
+    uint32_t keyId = HeldKeysTracker::make_id(vk, vkExtended, scan, false);
+    if (isDown) {
+        flush_auto_release_entries(tracker);
+        bool prevSys = false;
+        if (isJisToggle && tracker.pop_key_id(keyId, prevSys)) {
+            INPUT preUp{};
+            preUp.type = INPUT_KEYBOARD;
+            preUp.ki.wVk = vk;
+            preUp.ki.wScan = scan;
+            preUp.ki.dwFlags = KEYEVENTF_KEYUP | (vkExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+            send_inputs_smart(&preUp, 1, prevSys);
+        }
+        INPUT inp{};
+        inp.type = INPUT_KEYBOARD;
+        inp.ki.wVk = vk;
+        inp.ki.wScan = scan;
+        inp.ki.dwFlags = (vkExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+        bool usedSys = false;
+        send_inputs_smart(&inp, 1, false, &usedSys);
+        tracker.set_key(vk, true, vkExtended, scan, false, isJisToggle, usedSys);
+    } else {
+        bool prevSys = false;
+        bool wasHeld = tracker.pop_key_id(keyId, prevSys);
+        if (isJisToggle && !wasHeld) {
+            return;
+        }
+        INPUT inp{};
+        inp.type = INPUT_KEYBOARD;
+        inp.ki.wVk = vk;
+        inp.ki.wScan = scan;
+        inp.ki.dwFlags = KEYEVENTF_KEYUP | (vkExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+        send_inputs_smart(&inp, 1, prevSys);
+    }
+}
+
+inline bool test_jis_shift_and_toggle_guard_self_test() {
+    // 1. Right/Left Shift PS/2 Set 1 must NEVER carry E0 in hardware scancode mode
+    if (normalize_ps2_scancode_extended(VK_RSHIFT, 0x36, true)) return false;
+    if (normalize_ps2_scancode_extended(VK_LSHIFT, 0x2A, true)) return false;
+    if (normalize_ps2_scancode_extended(VK_RSHIFT, 0x00, true)) return false;
+    if (!normalize_ps2_scancode_extended(VK_RCONTROL, 0x1D, true)) return false;
+    if (!normalize_ps2_scancode_extended(VK_RIGHT, 0x4D, true)) return false;
+
+    // 2. Non-scancode VK mode must set KBDEXT for VK_RSHIFT and clear it for VK_LSHIFT
+    if (!normalize_vk_mode_extended(VK_RSHIFT, false)) return false;
+    if (normalize_vk_mode_extended(VK_LSHIFT, true)) return false;
+
+    // 3. JIS NLS non-break keys: scanCodes 0x29, 0x3A, 0x70 trigger only on JIS 106/109
+    if (!is_jis_nls_nonbreak_key(VK_CAPITAL, 0x3A, true)) return false;
+    if (is_jis_nls_nonbreak_key(VK_CAPITAL, 0x3A, false)) return false; // US CapsLock stays holdable
+    if (!is_jis_nls_nonbreak_key(0xF0, 0x3A, false)) return false;
+    if (!is_jis_nls_nonbreak_key(0xF2, 0x70, true)) return false;
+    if (!is_jis_nls_nonbreak_key(0xF3, 0x29, true)) return false;
+    if (is_jis_nls_nonbreak_key(0x41, 0x1E, true)) return false;
+
+    // 4. HeldKeysTracker auto-release extraction & sentViaSys tracking without SendInput
+    HeldKeysTracker trk;
+    trk.set_key(VK_LSHIFT, true, false, 0x2A, true, false, true);
+    trk.set_key(0xF0, true, false, 0x3A, true, true, false);
+    if (trk.held_count() != 2) return false;
+    uint32_t f0Id = HeldKeysTracker::make_id(0xF0, false, 0x3A, true);
+    if (!trk.is_held_id(f0Id)) return false;
+    auto stale = trk.take_auto_release_entries();
+    if (stale.size() != 1 || stale[0].scanCode != 0x3A || stale[0].sentViaSys) return false;
+    if (trk.held_count() != 1 || trk.is_held_id(f0Id)) return false;
+    bool shiftSys = false;
+    uint32_t shiftId = HeldKeysTracker::make_id(VK_LSHIFT, false, 0x2A, true);
+    if (!trk.pop_key_id(shiftId, shiftSys) || !shiftSys || trk.held_count() != 0) return false;
+    return true;
 }
 
 inline void inject_unicode_unit(uint16_t utf16Unit) {

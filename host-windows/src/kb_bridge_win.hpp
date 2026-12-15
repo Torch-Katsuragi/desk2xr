@@ -16,6 +16,7 @@
 #include <imm.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -342,12 +343,17 @@ private:
         int64_t lastDragDeltaMs = 0;
         UhidAdbBridge uhid;
         bool uhidActive = false;
+        bool isJis106Keyboard = is_jis_106_keyboard_driver();
+        std::array<int64_t, 256> lastRawTapMsByScan{};
         std::thread readerThread;
 
         static constexpr UINT WM_HOST_STOP       = WM_BRIDGE_HOST_STOP;
         static constexpr UINT WM_RECLAIM_FOCUS   = WM_APP + 2;
         static constexpr UINT WM_EDITOR_CHANGED  = WM_BRIDGE_EDITOR_CHANGED;
         static constexpr UINT WM_SEND_RAW_KEY    = WM_APP + 4;
+        static constexpr WPARAM RAW_KEY_DOWN_FLAG = 0x10000u;
+        static constexpr WPARAM RAW_KEY_EXT_FLAG  = 0x20000u;
+        static constexpr WPARAM RAW_KEY_TAP_FLAG  = 0x40000u;
         static constexpr UINT_PTR TIMER_ID       = 101;
 
         SessionCtx(
@@ -506,8 +512,26 @@ private:
                     if (isDown || isUp) {
                         uint32_t vk = kb->vkCode & 0xFFu;
                         uint32_t sc = kb->scanCode & 0xFFu;
-                        bool ext = (kb->flags & LLKHF_EXTENDED) != 0;
-                        WPARAM packed = static_cast<WPARAM>(vk | (sc << 8) | (isDown ? 0x10000u : 0u) | (ext ? 0x20000u : 0u));
+                        bool ext = normalize_ps2_scancode_extended(
+                            static_cast<uint16_t>(vk),
+                            static_cast<uint16_t>(sc),
+                            (kb->flags & LLKHF_EXTENDED) != 0
+                        );
+                        if (is_jis_nls_nonbreak_key(vk, sc, ctx->isJis106Keyboard)) {
+                            if (isUp) {
+                                return 1;
+                            }
+                            WPARAM packedTap = static_cast<WPARAM>(
+                                vk | (sc << 8) | RAW_KEY_DOWN_FLAG | RAW_KEY_TAP_FLAG | (ext ? RAW_KEY_EXT_FLAG : 0u)
+                            );
+                            if (ctx->hwnd) {
+                                PostMessageW(ctx->hwnd, WM_SEND_RAW_KEY, packedTap, 0);
+                            }
+                            return 1;
+                        }
+                        WPARAM packed = static_cast<WPARAM>(
+                            vk | (sc << 8) | (isDown ? RAW_KEY_DOWN_FLAG : 0u) | (ext ? RAW_KEY_EXT_FLAG : 0u)
+                        );
                         if (ctx->hwnd) {
                             PostMessageW(ctx->hwnd, WM_SEND_RAW_KEY, packed, 0);
                         }
@@ -702,13 +726,28 @@ private:
                 case WM_SEND_RAW_KEY: {
                     uint16_t vk = static_cast<uint16_t>(wp & 0xFFu);
                     uint16_t sc = static_cast<uint16_t>((wp >> 8) & 0xFFu);
-                    bool isDown = (wp & 0x10000u) != 0;
-                    bool isExt = (wp & 0x20000u) != 0;
-                    if (is_jis_toggle_tap_vk(vk)) {
+                    bool isDown = (wp & RAW_KEY_DOWN_FLAG) != 0;
+                    bool isExt = (wp & RAW_KEY_EXT_FLAG) != 0;
+                    bool isTap = (wp & RAW_KEY_TAP_FLAG) != 0;
+                    char scBuf[2] = { static_cast<char>(sc & 0xFFu), static_cast<char>((sc >> 8) & 0xFFu) };
+                    if (isTap) {
+                        int64_t nowMs = now_ms();
+                        int64_t& lastTap = self->lastRawTapMsByScan[sc & 0xFFu];
+                        if (lastTap > 0 && (nowMs - lastTap) < 120) {
+                            return 0;
+                        }
+                        lastTap = nowMs;
+                        DESK2XR_LOG_INFO("[kb] raw ime tap vk=0x%02X sc=0x%02X", vk, sc);
+                        uint16_t argDown = static_cast<uint16_t>(vk | 0x0100u | (isExt ? 0x0200u : 0u));
+                        uint16_t argUp   = static_cast<uint16_t>(vk | (isExt ? 0x0200u : 0u));
+                        self->send_packet(KDK_CMD_RAW_KEY, argDown, std::string(scBuf, 2));
+                        self->send_packet(KDK_CMD_RAW_KEY, argUp, std::string(scBuf, 2));
+                        return 0;
+                    }
+                    if (is_jis_toggle_tap_vk(vk) || vk == VK_CAPITAL) {
                         DESK2XR_LOG_INFO("[kb] raw ime key vk=0x%02X sc=0x%02X down=%d", vk, sc, isDown ? 1 : 0);
                     }
                     uint16_t arg1 = static_cast<uint16_t>(vk | (isDown ? 0x0100u : 0u) | (isExt ? 0x0200u : 0u));
-                    char scBuf[2] = { static_cast<char>(sc & 0xFFu), static_cast<char>((sc >> 8) & 0xFFu) };
                     self->send_packet(KDK_CMD_RAW_KEY, arg1, std::string(scBuf, 2));
                     return 0;
                 }
