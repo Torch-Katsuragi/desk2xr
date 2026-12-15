@@ -66,6 +66,14 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
 - **ドライバレス双方向音声**: Windows 11 Process Loopback により追加仮想オーディオドライバなしで PC 音声を XR へ配信（ソフトリミッター付き音量ブースト・PC 自動消音対応）、XR マイクの PC 転送にも対応
 - **AURA からのワンタップ PC 更新 ＆ 35 言語対応**: XR ホーム画面から Windows ホストの更新を検知して SHA-256 検証付きでワンタップ更新・自動再接続が可能。2ペイン Android 風モノクロ設定 UI・35 言語切替・言語別フィードバックフォームを備えます
 
+## 構成例：マルチ PC 空間 KVM
+
+Desk2XR を使うと、手元のメイン PC（**PC 1**）にだけ繋いだ 1 組の物理キーボード・マウスから、**PC 1**・ネイティブ Android XR アプリ・キーマウ未接続の独立した別 PC（**PC 2**）のすべてを Home Space 上で並列操作し、PC ごとの固有色枠や PC 間の画像クリップボード共有（`Ctrl+V`）まで組み合わせて使えます。
+
+<p align="center">
+  <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR マルチ PC 空間 KVM のハードウェア接続と Home Space 展開構成図" width="88%">
+</p>
+
 ## 動作要件
 
 - **Windows PC (ホスト)**: Windows 10 / 11 (x64)。NVIDIA GPU（NVENC 10-bit HEVC 推奨）または Intel / AMD 等の Media Foundation H.264/HEVC 対応 GPU。仮想モニターを使う場合は [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)（同梱スクリプト／ウィザードから導入可能）。

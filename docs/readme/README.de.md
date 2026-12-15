@@ -66,6 +66,14 @@ Die Google Play Closed Beta (`Alpha`) ist **sofort per Selbstbeitritt zugänglic
 - **Treiberloses Zwei-Wege-Audio**: Überträgt PC-Audio via Windows 11 Process Loopback ohne virtuellen Audiotreiber aufs Headset (mit Soft-Limiter-Boost & Auto-Mute am PC) sowie XR-Mikrofon zum PC
 - **Ein-Tipp-Host-Update aus XR & 35 Sprachen**: Host-Updates direkt auf dem XR-Startbildschirm erkennen, per SHA-256 prüfen, installieren und automatisch neu verbinden; zweispaltige Android-Einstellungen in 35 Sprachen samt Feedback-Formular
 
+## Beispiel-Setup: Multi-PC Spatial KVM
+
+Mit Desk2XR genügt eine einzige physische Tastatur und Maus an **PC 1**, um **PC 1**, native Android-XR-Apps und einen unabhängigen **PC 2** (ohne eigene Tastatur oder Maus) nebeneinander im Home Space zu steuern — inklusive farbiger Fensterrahmen pro PC und gemeinsamer Zwischenablage (`Ctrl+V` für Screenshots zwischen PCs).
+
+<p align="center">
+  <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR Multi-PC Spatial KVM Hardware- und Home-Space-Schema" width="88%">
+</p>
+
 ## Voraussetzungen
 
 - **Windows PC (Host)**: Windows 10 / 11 (x64). NVIDIA-GPU empfohlen (NVENC 10-bit HEVC), alternativ Intel/AMD über Media Foundation. Optional [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest).

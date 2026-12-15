@@ -66,6 +66,14 @@ Google Play Closed Beta (`Alpha`) is **self-serve with instant access** — no w
 - **Driverless Two-Way Audio**: Streams PC audio via Windows 11 Process Loopback (no virtual audio driver install required, with soft-knee limiter boost and auto-mute PC) plus XR microphone forwarding to PC
 - **One-Tap Remote Host Update & 35 Languages**: Detect Windows Host updates right on the XR home screen to download, SHA-256 verify, install, and auto-reconnect in one tap; features a monochrome two-pane Android settings UI across 35 languages and a localized feedback form
 
+## Example Setup: Multi-PC Spatial KVM
+
+With Desk2XR, a single physical keyboard and mouse connected only to your primary PC (**PC 1**) can steer **PC 1**, native Android XR apps, and an independent **PC 2** (with no keyboard or mouse attached) side-by-side inside Home Space, complete with per-PC colored frames and shared clipboard (`Ctrl+V` screenshots across PCs):
+
+<p align="center">
+  <img src="docs/assets/multi-pc-spatial-kvm.png" alt="Desk2XR Multi-PC Spatial KVM hardware and Home Space setup diagram: PC 1 with 1 keyboard/mouse and standalone PC 2 both connecting to Android XR, expanding color-coded virtual monitors alongside XR Apps with shared clipboard" width="88%">
+</p>
+
 ## Requirements
 
 - **Windows PC (Host)**: Windows 10 / 11 (x64). NVIDIA GPU recommended (NVENC 10-bit HEVC), with Media Foundation hardware fallback for Intel/AMD GPUs. Optional [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) for virtual monitors.

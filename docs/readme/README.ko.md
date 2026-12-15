@@ -66,6 +66,14 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 - **드라이버 없는 양방향 오디오**: Windows 11 Process Loopback으로 별도 가상 오디오 드라이버 없이 XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크 전송
 - **XR에서 원탭 PC 호스트 업데이트 & 35개 언어**: XR 홈 화면에서 Windows 호스트 업데이트를 감지해 SHA-256 검증 후 원탭 업데이트·자동 재연결 지원. 모노크롬 2단 Android 설정 UI 및 다국어 피드백 폼 내장
 
+## 구성 예시: 멀티 PC 공간 KVM
+
+Desk2XR을 사용하면 **PC 1**에만 연결된 물리 키보드와 마우스 1세트로 **PC 1**, 네이티브 Android XR 앱, 그리고 키보드·마우스가 없는 별도 **PC 2**까지 Home Space에서 함께 제어할 수 있으며, PC별 고유 색상 테두리와 PC 간 클립보드 공유(`Ctrl+V`)도 바로 사용할 수 있습니다.
+
+<p align="center">
+  <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR 멀티 PC 공간 KVM 하드웨어 및 Home Space 구성도" width="88%">
+</p>
+
 ## 시스템 요구 사항
 
 - **Windows PC (호스트)**: Windows 10 / 11 (x64). NVIDIA GPU(NVENC 10-bit HEVC 권장) 또는 Intel/AMD Media Foundation 지원 GPU. 가상 모니터용 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)(설치 마법사/스크립트로 설치 가능).

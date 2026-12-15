@@ -66,6 +66,14 @@ O Beta Fechado no Google Play (`Alpha`) tem **acesso imediato por autoinscriçã
 - **Áudio bidirecional sem driver extra**: Áudio do PC no XR via Windows 11 Process Loopback sem drivers virtuais (com limiter e mudo automático no PC) + microfone XR para o PC
 - **Atualização remota do Host em 1 toque e 35 idiomas**: Detecte atualizações do host pela tela inicial do XR com verificação SHA-256, instalação e reconexão automática; ajustes em dois painéis em 35 idiomas e feedback integrado
 
+## Exemplo de configuração: KVM espacial multi-PC
+
+Com o Desk2XR, um único teclado e mouse conectados apenas ao **PC 1** controlam o **PC 1**, apps nativos do Android XR e um **PC 2** independente (sem teclado ou mouse) lado a lado no Home Space, com bordas coloridas por PC e área de transferência compartilhada (`Ctrl+V` entre PCs).
+
+<p align="center">
+  <img src="../assets/multi-pc-spatial-kvm.png" alt="Diagrama de hardware e Home Space do KVM espacial multi-PC Desk2XR" width="88%">
+</p>
+
 ## Requisitos
 
 - **Windows PC (Host)**: Windows 10 / 11 (x64). GPU NVIDIA recomendada (NVENC 10-bit HEVC) ou GPU Intel/AMD com Media Foundation. [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) opcional para telas virtuais.

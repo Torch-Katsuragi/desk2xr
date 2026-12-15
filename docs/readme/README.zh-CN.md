@@ -66,6 +66,14 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 - **免驱动双向音频**：通过 Windows 11 Process Loopback 无需安装虚拟声卡即可低延迟播放 PC 声音到 XR（带软限幅音量增益与 PC 自动静音），并将 XR 麦克风回传至 PC
 - **XR 端一键更新 Windows 主机 & 35 种语言**：在 XR 首页自动检测主机新版并经 SHA-256 校验后一键更新重连；黑白双栏 Android 风格设置支持 35 种语言及内置本地化反馈表单
 
+## 部署示例：多 PC 空间 KVM
+
+借助 Desk2XR，只需在主电脑（**PC 1**）连接一套实体键鼠，即可在 Home Space 中同时操作 **PC 1**、原生 Android XR 应用以及未接键鼠的独立 **PC 2**，并提供区分主机的彩色边框与跨 PC 共享剪贴板（支持 `Ctrl+V` 传图）。
+
+<p align="center">
+  <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR 多 PC 空间 KVM 硬件连接与 Home Space 架构图" width="88%">
+</p>
+
 ## 运行要求
 
 - **Windows PC（主机端）**：Windows 10 / 11 (x64)。推荐使用 NVIDIA 显卡（NVENC 10-bit HEVC），兼容 Intel/AMD Media Foundation 硬件编码。虚拟屏可选 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)。
