@@ -188,6 +188,33 @@ data class AppSettingsStrings(
     val autoSyncedScreenshotToast: String = "Screenshot synced to clipboard",
     val multiPcColorBorderTitle: String = "Color-Code Monitors Across Multiple PCs",
     val multiPcColorBorderSummary: String = "Assigns each paired PC a unique border color, shown only while monitors from 2 or more PCs are open at once",
+    val sidebarIdentifyBtn: String = "Identify",
+    val sidebarBlackoutOffBtn: String = "Dim PC Screen",
+    val sidebarBlackoutOnBtn: String = "PC Screen: OFF",
+    val sidebarPresetsBtn: String = "Presets",
+    val blackoutActiveStatusFmt: String = "Physical monitor dimmed (%1\$s) — visible inside XR only (Ctrl+Alt+Shift+B to restore)",
+    val blackoutUnsupportedFmt: String = "Physical screen dimming unavailable: %1\$s",
+    val presetsDialogTitleFmt: String = "Layout Presets — %1\$s",
+    val presetsSaveCurrentBtn: String = "+ Save Current Layout...",
+    val presetsEmptyMsg: String = "No saved layout presets for this PC yet.\nSave your current monitors & arrangement to switch with one tap.",
+    val presetsApplyDescFmt: String = "%1\$s • %2\$d virtual%3\$s",
+    val presetsSaveTitle: String = "Save Layout Preset",
+    val presetsSaveHint: String = "e.g. 3-Monitor Work / Portrait Coding",
+    val presetsSaveBtn: String = "Save",
+    val presetsSavedToastFmt: String = "Saved preset \"%1\$s\"",
+    val presetsAppliedToastFmt: String = "Applied preset \"%1\$s\"",
+    val presetsDeletedToastFmt: String = "Deleted preset \"%1\$s\"",
+    val presetsDeleteConfirmFmt: String = "Delete preset \"%1\$s\"?",
+    val tabOfflineSuffix: String = "Offline",
+    val pcSecOfflineSaved: String = "PAIRED PCS (OFFLINE / WAKE-ON-LAN)",
+    val offlineCardTitleFmt: String = "%1\$s (Offline)",
+    val offlineCardSubtitleFmt: String = "This PC is currently sleeping or powered off.\nLast IP: %1\$s  •  MAC: %2\$s",
+    val offlineCardNoMacSubtitleFmt: String = "This PC is currently unreachable.\nLast IP: %1\$s\n(Connect once after updating Host to learn its MAC for Wake-on-LAN)",
+    val wakePcBtn: String = "Wake PC (Wake-on-LAN)",
+    val retryConnectBtn: String = "Retry Connection",
+    val wolWakingStatusFmt: String = "Sending Wake-on-LAN to %1\$s... Waiting for PC to boot (%2\$ds)",
+    val wolTimeoutStatusFmt: String = "%1\$s did not respond within 2 minutes — check BIOS / Fast Startup WoL settings or retry",
+    val wolCancelBtn: String = "Cancel Wake",
 )
 
 data class AppStrings(
@@ -578,6 +605,33 @@ data class AppStrings(
     val autoSyncedScreenshotToast: String get() = settingsExtra.autoSyncedScreenshotToast
     val multiPcColorBorderTitle: String get() = settingsExtra.multiPcColorBorderTitle
     val multiPcColorBorderSummary: String get() = settingsExtra.multiPcColorBorderSummary
+    val sidebarIdentifyBtn: String get() = settingsExtra.sidebarIdentifyBtn
+    val sidebarBlackoutOffBtn: String get() = settingsExtra.sidebarBlackoutOffBtn
+    val sidebarBlackoutOnBtn: String get() = settingsExtra.sidebarBlackoutOnBtn
+    val sidebarPresetsBtn: String get() = settingsExtra.sidebarPresetsBtn
+    val blackoutActiveStatusFmt: String get() = settingsExtra.blackoutActiveStatusFmt
+    val blackoutUnsupportedFmt: String get() = settingsExtra.blackoutUnsupportedFmt
+    val presetsDialogTitleFmt: String get() = settingsExtra.presetsDialogTitleFmt
+    val presetsSaveCurrentBtn: String get() = settingsExtra.presetsSaveCurrentBtn
+    val presetsEmptyMsg: String get() = settingsExtra.presetsEmptyMsg
+    val presetsApplyDescFmt: String get() = settingsExtra.presetsApplyDescFmt
+    val presetsSaveTitle: String get() = settingsExtra.presetsSaveTitle
+    val presetsSaveHint: String get() = settingsExtra.presetsSaveHint
+    val presetsSaveBtn: String get() = settingsExtra.presetsSaveBtn
+    val presetsSavedToastFmt: String get() = settingsExtra.presetsSavedToastFmt
+    val presetsAppliedToastFmt: String get() = settingsExtra.presetsAppliedToastFmt
+    val presetsDeletedToastFmt: String get() = settingsExtra.presetsDeletedToastFmt
+    val presetsDeleteConfirmFmt: String get() = settingsExtra.presetsDeleteConfirmFmt
+    val tabOfflineSuffix: String get() = settingsExtra.tabOfflineSuffix
+    val pcSecOfflineSaved: String get() = settingsExtra.pcSecOfflineSaved
+    val offlineCardTitleFmt: String get() = settingsExtra.offlineCardTitleFmt
+    val offlineCardSubtitleFmt: String get() = settingsExtra.offlineCardSubtitleFmt
+    val offlineCardNoMacSubtitleFmt: String get() = settingsExtra.offlineCardNoMacSubtitleFmt
+    val wakePcBtn: String get() = settingsExtra.wakePcBtn
+    val retryConnectBtn: String get() = settingsExtra.retryConnectBtn
+    val wolWakingStatusFmt: String get() = settingsExtra.wolWakingStatusFmt
+    val wolTimeoutStatusFmt: String get() = settingsExtra.wolTimeoutStatusFmt
+    val wolCancelBtn: String get() = settingsExtra.wolCancelBtn
 }
 
 object AppI18n {
@@ -1129,6 +1183,33 @@ object AppI18n {
             autoSyncedScreenshotToast = "スクショをクリップボードへ同期しました",
             multiPcColorBorderTitle = "複数PC同時表示時のモニター固有色枠",
             multiPcColorBorderSummary = "ペアリング済みPCごとに重複しない固有色を割り当て、2台以上のPCのモニターを同時表示しているときだけ枠を表示します",
+            sidebarIdentifyBtn = "画面番号識別",
+            sidebarBlackoutOffBtn = "物理画面消灯",
+            sidebarBlackoutOnBtn = "物理消灯: ON",
+            sidebarPresetsBtn = "配置プリセット",
+            blackoutActiveStatusFmt = "物理モニタを黒画消灯中 (%1\$s) — XR内でのみ表示・操作できます (解除: Ctrl+Alt+Shift+B)",
+            blackoutUnsupportedFmt = "物理画面消灯エラー: %1\$s",
+            presetsDialogTitleFmt = "配置プリセット — %1\$s",
+            presetsSaveCurrentBtn = "+ 現在の配置を保存...",
+            presetsEmptyMsg = "このPCに保存されたプリセットはまだありません。\n今のモニタ枚数・解像度・配置を名前付きで保存できます。",
+            presetsApplyDescFmt = "%1\$s • 仮想%2\$d枚%3\$s",
+            presetsSaveTitle = "配置プリセットを保存",
+            presetsSaveHint = "例: 3画面仕事 / 縦長コーディング",
+            presetsSaveBtn = "保存",
+            presetsSavedToastFmt = "プリセット「%1\$s」を保存しました",
+            presetsAppliedToastFmt = "プリセット「%1\$s」を適用しました",
+            presetsDeletedToastFmt = "プリセット「%1\$s」を削除しました",
+            presetsDeleteConfirmFmt = "プリセット「%1\$s」を削除しますか？",
+            tabOfflineSuffix = "停止中",
+            pcSecOfflineSaved = "ペアリング済み (オフライン / Wake-on-LAN)",
+            offlineCardTitleFmt = "%1\$s (オフライン)",
+            offlineCardSubtitleFmt = "このPCはスリープまたは電源OFFです。\n最終IP: %1\$s  •  MAC: %2\$s",
+            offlineCardNoMacSubtitleFmt = "このPCに接続できません。\n最終IP: %1\$s\n(一度最新ホストへ接続すると Wake-on-LAN 用の MAC アドレスが自動登録されます)",
+            wakePcBtn = "PCを起動 (Wake-on-LAN)",
+            retryConnectBtn = "再接続を試す",
+            wolWakingStatusFmt = "%1\$s へ Wake-on-LAN 送信中... 起動を待機しています (%2\$d秒)",
+            wolTimeoutStatusFmt = "%1\$s が2分以内に応答しませんでした — BIOS や高速スタートアップ設定を確認して再試行してください",
+            wolCancelBtn = "起動待機を中止",
         ),
     )
 

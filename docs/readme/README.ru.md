@@ -34,7 +34,7 @@
 </p>
 
 <details>
-<summary>📸 Другие скриншоты (QR-сопряжение и пространственное расположение мониторов)</summary>
+<summary>Другие скриншоты (QR-сопряжение и пространственное расположение мониторов)</summary>
 <br>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="QR-сопряжение и пространственное расположение мониторов в Android XR Home Space" width="100%">

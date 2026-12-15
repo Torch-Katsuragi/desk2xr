@@ -27,6 +27,10 @@ data class HostUpdateStatus(
     val clipSeq: Long = 0L,
     val clipKind: String = "",
     val clipHash: String = "",
+    val clipFilesBytes: Long = 0L,
+    val clipFilesCount: Int = 0,
+    val macs: List<String> = emptyList(),
+    val wolBroadcasts: List<String> = emptyList(),
 )
 
 data class HostClipboardPayload(
@@ -45,6 +49,8 @@ data class DiscoveredHost(
     val isUsbWired: Boolean = false,
     val version: String = "",
     val updateStatus: HostUpdateStatus = HostUpdateStatus(),
+    val macs: List<String> = emptyList(),
+    val wolBroadcasts: List<String> = emptyList(),
 )
 
 data class PairResult(
@@ -54,6 +60,8 @@ data class PairResult(
     val addresses: List<String>,
     val vddAvailable: Boolean? = null,
     val recommendedCodec: String? = null,
+    val macs: List<String> = emptyList(),
+    val wolBroadcasts: List<String> = emptyList(),
 )
 
 data class QrPairPayload(
@@ -79,6 +87,7 @@ data class MonitorItem(
     val dpiPercent: Int = 100,
     val isPrimary: Boolean,
     val isVirtual: Boolean,
+    val displayNumber: Int = 0,
 )
 
 data class MonitorPositionSpec(
@@ -105,6 +114,7 @@ data class DisplayState(
     val arOnlyMode: Boolean,
     val virtualCount: Int,
     val physicalActiveCount: Int,
+    val physicalBlackout: Boolean = false,
 )
 
 data class WindowItem(
@@ -326,6 +336,8 @@ object Desk2XRProtocol {
                 addresses = addrs,
                 vddAvailable = vddAvail,
                 recommendedCodec = recCodec,
+                macs = parseJsonStringList(json.optJSONArray("macs")),
+                wolBroadcasts = parseJsonStringList(json.optJSONArray("wol_broadcasts")),
             )
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}
@@ -365,6 +377,7 @@ object Desk2XRProtocol {
                         dpiPercent = o.optInt("dpi_percent", 100),
                         isPrimary = o.optBoolean("is_primary", false),
                         isVirtual = o.optBoolean("is_virtual", false),
+                        displayNumber = o.optInt("display_number", i + 1),
                     )
                 )
             }
@@ -389,6 +402,16 @@ object Desk2XRProtocol {
         }
     }
 
+    private fun parseJsonStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotEmpty() && s !in out) out.add(s)
+        }
+        return out
+    }
+
     private fun parseDisplayState(text: String): DisplayState {
         val o = JSONObject(text)
         return DisplayState(
@@ -396,6 +419,7 @@ object Desk2XRProtocol {
             arOnlyMode = o.optBoolean("ar_only_mode", false),
             virtualCount = o.optInt("virtual_count", 0),
             physicalActiveCount = o.optInt("physical_active_count", 0),
+            physicalBlackout = o.optBoolean("physical_blackout", false),
         )
     }
 
@@ -409,6 +433,10 @@ object Desk2XRProtocol {
         clipSeq = json.optLong("clip_seq", 0L),
         clipKind = json.optString("clip_kind", ""),
         clipHash = json.optString("clip_hash", ""),
+        clipFilesBytes = json.optLong("clip_files_bytes", 0L),
+        clipFilesCount = json.optInt("clip_files_count", 0),
+        macs = parseJsonStringList(json.optJSONArray("macs")),
+        wolBroadcasts = parseJsonStringList(json.optJSONArray("wol_broadcasts")),
     )
 
     fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
@@ -680,6 +708,210 @@ object Desk2XRProtocol {
             put("dpi", dpi)
         }
         return postDisplayJson(ip, port, token, "/api/display/dpi", body)
+    }
+
+    fun identifyMonitors(ip: String, port: Int, token: String, id: String = "", durationMs: Int = 2000): Boolean {
+        val url = URL("http://$ip:$port/api/display/identify")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 3000
+            readTimeout = 4000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val body = JSONObject().apply {
+                if (id.isNotEmpty()) put("id", id)
+                put("duration_ms", durationMs.coerceIn(500, 8000))
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(body) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun setPhysicalBlackout(ip: String, port: Int, token: String, enabled: Boolean): DisplayState {
+        val body = JSONObject().apply { put("enabled", enabled) }
+        return postDisplayJson(ip, port, token, "/api/display/blackout", body)
+    }
+
+    fun buildMagicPacket(mac: String): ByteArray? {
+        val cleaned = mac.trim().replace(":", "").replace("-", "")
+        if (cleaned.length != 12) return null
+        val macBytes = ByteArray(6)
+        for (i in 0 until 6) {
+            val b = cleaned.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: return null
+            macBytes[i] = b.toByte()
+        }
+        val pkt = ByteArray(6 + 16 * 6)
+        for (i in 0 until 6) pkt[i] = 0xFF.toByte()
+        for (rep in 0 until 16) {
+            System.arraycopy(macBytes, 0, pkt, 6 + rep * 6, 6)
+        }
+        return pkt
+    }
+
+    fun sendWakeOnLanBurst(
+        macs: List<String>,
+        addresses: List<String>,
+        wolBroadcasts: List<String>,
+    ): Int {
+        val packets = macs.mapNotNull { buildMagicPacket(it) }
+        if (packets.isEmpty()) return 0
+
+        val bcastAddrs = LinkedHashSet<InetAddress>()
+        for (wb in wolBroadcasts) {
+            try {
+                if (wb.isNotEmpty()) bcastAddrs.add(InetAddress.getByName(wb))
+            } catch (_: Exception) {}
+        }
+        try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val b = ia.broadcast
+                    if (b is java.net.Inet4Address) bcastAddrs.add(b)
+                }
+            }
+        } catch (_: Exception) {}
+        for (addr in addresses) {
+            val parts = addr.split('.')
+            if (parts.size == 4 && !addr.startsWith("100.") && addr != "127.0.0.1") {
+                try {
+                    bcastAddrs.add(InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255"))
+                } catch (_: Exception) {}
+            }
+        }
+        try {
+            bcastAddrs.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {}
+
+        var sentCount = 0
+        var sock: DatagramSocket? = null
+        try {
+            sock = DatagramSocket()
+            sock.broadcast = true
+            for (pkt in packets) {
+                for (target in bcastAddrs) {
+                    for (port in intArrayOf(9, 7)) {
+                        try {
+                            sock.send(DatagramPacket(pkt, pkt.size, target, port))
+                            sentCount++
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { sock?.close() } catch (_: Exception) {}
+        }
+        return sentCount
+    }
+
+    fun downloadHostClipboardFilesToFile(
+        ip: String,
+        port: Int,
+        token: String,
+        destFile: java.io.File,
+        maxBytes: Long,
+        paceBytesPerSec: Long = 0L,
+    ): String? {
+        val url = URL("http://$ip:$port/api/clipboard/files")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 4000
+            readTimeout = 20000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val contentLen = conn.contentLengthLong
+            if (contentLen <= 0L || contentLen > maxBytes) return null
+            val hash = conn.getHeaderField("X-Desk2XR-Clip-Hash")?.trim() ?: ""
+            var total = 0L
+            val windowStartNs = System.nanoTime()
+            conn.inputStream.use { ins ->
+                java.io.FileOutputStream(destFile).use { fos ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n.toLong()
+                        if (total > maxBytes) return null
+                        fos.write(buf, 0, n)
+                        if (paceBytesPerSec > 0L) {
+                            val expectedMs = (total * 1000L) / paceBytesPerSec
+                            val elapsedMs = (System.nanoTime() - windowStartNs) / 1_000_000L
+                            if (expectedMs > elapsedMs + 4L) {
+                                try { Thread.sleep((expectedMs - elapsedMs).coerceAtMost(200L)) } catch (_: InterruptedException) {}
+                            }
+                        }
+                    }
+                    fos.flush()
+                }
+            }
+            return if (total > 0L) hash else null
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun uploadHostClipboardFilesFromFile(
+        ip: String,
+        port: Int,
+        token: String,
+        srcFile: java.io.File,
+        paste: Boolean = false,
+        paceBytesPerSec: Long = 0L,
+    ): Boolean {
+        val len = srcFile.length()
+        if (len <= 0L) return false
+        val url = URL("http://$ip:$port/api/clipboard/files?paste=${if (paste) 1 else 0}")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 4000
+            readTimeout = 25000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/x-desk2xr-files")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            conn.setFixedLengthStreamingMode(len)
+            var total = 0L
+            val windowStartNs = System.nanoTime()
+            conn.outputStream.use { os ->
+                java.io.FileInputStream(srcFile).use { fis ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        os.write(buf, 0, n)
+                        total += n.toLong()
+                        if (paceBytesPerSec > 0L) {
+                            val expectedMs = (total * 1000L) / paceBytesPerSec
+                            val elapsedMs = (System.nanoTime() - windowStartNs) / 1_000_000L
+                            if (expectedMs > elapsedMs + 4L) {
+                                try { Thread.sleep((expectedMs - elapsedMs).coerceAtMost(200L)) } catch (_: InterruptedException) {}
+                            }
+                        }
+                    }
+                    os.flush()
+                }
+            }
+            return conn.responseCode in 200..299
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
     }
 
     data class AdaptAspectResult(
@@ -1281,9 +1513,16 @@ data class HostDisplayProfile(
     val updatedAtMs: Long,
 )
 
+data class NamedHostDisplayProfile(
+    val presetId: String,
+    val name: String,
+    val profile: HostDisplayProfile,
+)
+
 object HostDisplayProfileStore {
     private const val PREF_NAME = "desk2xr_prefs"
     private const val KEY_PROFILES = "host_display_profiles_v1"
+    private const val KEY_NAMED_PRESETS = "host_named_display_profiles_v1"
 
     fun isAutoRestoreEnabled(context: android.content.Context, hostKey: String): Boolean {
         if (hostKey.isEmpty()) return false
@@ -1596,5 +1835,146 @@ object HostDisplayProfileStore {
             curSt
         }
         return curSrc to curSt
+    }
+
+    private fun readNamedRoot(context: android.content.Context): JSONObject {
+        val raw = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_NAMED_PRESETS, null) ?: return JSONObject()
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun writeNamedRoot(context: android.content.Context, root: JSONObject) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_NAMED_PRESETS, root.toString()).apply()
+    }
+
+    @Synchronized
+    fun listNamedPresets(context: android.content.Context, hostKey: String): List<NamedHostDisplayProfile> {
+        if (hostKey.isEmpty()) return emptyList()
+        val arr = readNamedRoot(context).optJSONArray(hostKey) ?: return emptyList()
+        val out = ArrayList<NamedHostDisplayProfile>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val pid = o.optString("preset_id", "").ifEmpty { "p_${i}_${o.optLong("updated_at_ms", 0L)}" }
+            val name = o.optString("name", "").trim()
+            if (name.isEmpty()) continue
+            val vArr = o.optJSONArray("virtual_monitors")
+            val vList = ArrayList<SavedVirtualMonitorSpec>()
+            if (vArr != null) {
+                for (j in 0 until vArr.length()) {
+                    val vo = vArr.optJSONObject(j) ?: continue
+                    val id = vo.optString("id", "")
+                    val w = vo.optInt("width", 0)
+                    val h = vo.optInt("height", 0)
+                    if (id.isEmpty() || w < 480 || h < 480) continue
+                    vList.add(
+                        SavedVirtualMonitorSpec(
+                            id = id,
+                            width = w,
+                            height = h,
+                            hz = vo.optInt("hz", 72),
+                            dpiPercent = vo.optInt("dpi", 100),
+                            aspectLocked = vo.optBoolean("aspect_locked", false),
+                            touchEnabled = vo.optBoolean("touch_enabled", true),
+                            preferTouchMode = vo.optBoolean("prefer_touch", true),
+                        )
+                    )
+                }
+            }
+            val lArr = o.optJSONArray("layout_positions")
+            val lList = ArrayList<MonitorPositionSpec>()
+            if (lArr != null) {
+                for (j in 0 until lArr.length()) {
+                    val lo = lArr.optJSONObject(j) ?: continue
+                    val id = lo.optString("id", "")
+                    if (id.isNotEmpty()) {
+                        lList.add(MonitorPositionSpec(id, lo.optInt("x", 0), lo.optInt("y", 0)))
+                    }
+                }
+            }
+            out.add(
+                NamedHostDisplayProfile(
+                    presetId = pid,
+                    name = name,
+                    profile = HostDisplayProfile(
+                        hostKey = hostKey,
+                        arOnlyMode = o.optBoolean("ar_only", false),
+                        virtualMonitors = vList.sortedBy { it.id },
+                        layoutPositions = lList,
+                        updatedAtMs = o.optLong("updated_at_ms", 0L),
+                    )
+                )
+            )
+        }
+        return out
+    }
+
+    @Synchronized
+    fun saveNamedPreset(
+        context: android.content.Context,
+        hostKey: String,
+        name: String,
+        arOnlyMode: Boolean,
+        monitors: List<MonitorItem>,
+        overwritePresetId: String? = null,
+    ): NamedHostDisplayProfile? {
+        val cleanName = name.trim()
+        if (hostKey.isEmpty() || cleanName.isEmpty() || monitors.isEmpty()) return null
+        val vSpecs = monitors.filter { it.isVirtual }.sortedBy { it.id }.map { m ->
+            SavedVirtualMonitorSpec(
+                id = m.id,
+                width = m.width,
+                height = m.height,
+                hz = m.refreshHz,
+                dpiPercent = m.dpiPercent,
+                aspectLocked = MonitorControlPrefs.isAspectLocked(context, "monitor", m.id, hostKey),
+                touchEnabled = MonitorControlPrefs.isTouchEnabled(context, "monitor", m.id, hostKey),
+                preferTouchMode = MonitorControlPrefs.isPreferTouchMode(context, "monitor", m.id, hostKey),
+            )
+        }
+        val layout = monitors.map { MonitorPositionSpec(it.id, it.x, it.y) }
+        val now = System.currentTimeMillis()
+        val pid = overwritePresetId?.takeIf { it.isNotEmpty() } ?: "p_${now}_${java.util.UUID.randomUUID().toString().take(6)}"
+        val named = NamedHostDisplayProfile(
+            presetId = pid,
+            name = cleanName,
+            profile = HostDisplayProfile(
+                hostKey = hostKey,
+                arOnlyMode = arOnlyMode,
+                virtualMonitors = vSpecs,
+                layoutPositions = layout,
+                updatedAtMs = now,
+            )
+        )
+        val existing = listNamedPresets(context, hostKey).filter {
+            it.presetId != pid && !it.name.equals(cleanName, ignoreCase = true)
+        }
+        val nextList = listOf(named) + existing
+        saveNamedList(context, hostKey, nextList)
+        return named
+    }
+
+    @Synchronized
+    fun deleteNamedPreset(context: android.content.Context, hostKey: String, presetId: String) {
+        if (hostKey.isEmpty() || presetId.isEmpty()) return
+        val nextList = listNamedPresets(context, hostKey).filterNot { it.presetId == presetId }
+        saveNamedList(context, hostKey, nextList)
+    }
+
+    private fun saveNamedList(context: android.content.Context, hostKey: String, list: List<NamedHostDisplayProfile>) {
+        val arr = JSONArray()
+        for (item in list) {
+            val obj = serializeProfile(item.profile)
+            obj.put("preset_id", item.presetId)
+            obj.put("name", item.name)
+            arr.put(obj)
+        }
+        val root = readNamedRoot(context)
+        root.put(hostKey, arr)
+        writeNamedRoot(context, root)
     }
 }

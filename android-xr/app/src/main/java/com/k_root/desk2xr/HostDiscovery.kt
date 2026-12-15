@@ -29,6 +29,8 @@ data class SavedHost(
     val port: Int,
     val addresses: List<String>,
     val token: String?,
+    val macs: List<String> = emptyList(),
+    val wolBroadcasts: List<String> = emptyList(),
 )
 
 object HostStore {
@@ -82,6 +84,22 @@ object HostStore {
                         if (isValidHostAddress(a) && a !in addrs) addrs.add(a)
                     }
                 }
+                val macsList = ArrayList<String>()
+                val mArr = o.optJSONArray("macs")
+                if (mArr != null) {
+                    for (j in 0 until mArr.length()) {
+                        val m = mArr.optString(j, "").trim()
+                        if (m.isNotEmpty() && m !in macsList) macsList.add(m)
+                    }
+                }
+                val wolList = ArrayList<String>()
+                val wArr = o.optJSONArray("wolBroadcasts")
+                if (wArr != null) {
+                    for (j in 0 until wArr.length()) {
+                        val wb = wArr.optString(j, "").trim()
+                        if (wb.isNotEmpty() && wb !in wolList) wolList.add(wb)
+                    }
+                }
                 val hid = o.optString("hostId", "").trim()
                 val hname = o.optString("name", hid).trim()
                 if (!isBogusSavedHost(hid, hname, addrs)) {
@@ -92,6 +110,8 @@ object HostStore {
                             port = o.optInt("port", Desk2XRProtocol.DEFAULT_TCP_PORT),
                             addresses = addrs,
                             token = o.optString("token", "").ifEmpty { null },
+                            macs = macsList,
+                            wolBroadcasts = wolList,
                         )
                     )
                 }
@@ -117,6 +137,22 @@ object HostStore {
                         if (a.isNotEmpty() && a !in addrs) addrs.add(a)
                     }
                 }
+                val macsList = ArrayList<String>()
+                val mArr = o.optJSONArray("macs")
+                if (mArr != null) {
+                    for (j in 0 until mArr.length()) {
+                        val m = mArr.optString(j, "").trim()
+                        if (m.isNotEmpty() && m !in macsList) macsList.add(m)
+                    }
+                }
+                val wolList = ArrayList<String>()
+                val wArr = o.optJSONArray("wolBroadcasts")
+                if (wArr != null) {
+                    for (j in 0 until wArr.length()) {
+                        val wb = wArr.optString(j, "").trim()
+                        if (wb.isNotEmpty() && wb !in wolList) wolList.add(wb)
+                    }
+                }
                 val hid = o.optString("hostId", "")
                 if (hid.isNotEmpty()) {
                     list.add(
@@ -126,6 +162,8 @@ object HostStore {
                             port = o.optInt("port", Desk2XRProtocol.DEFAULT_TCP_PORT),
                             addresses = addrs,
                             token = o.optString("token", "").ifEmpty { null },
+                            macs = macsList,
+                            wolBroadcasts = wolList,
                         )
                     )
                 }
@@ -145,6 +183,8 @@ object HostStore {
                 put("port", h.port)
                 put("addresses", JSONArray(h.addresses))
                 if (!h.token.isNullOrEmpty()) put("token", h.token)
+                if (h.macs.isNotEmpty()) put("macs", JSONArray(h.macs))
+                if (h.wolBroadcasts.isNotEmpty()) put("wolBroadcasts", JSONArray(h.wolBroadcasts))
             }
             arr.put(o)
         }
@@ -318,6 +358,8 @@ object HostStore {
 
         // Absorb legacy "ip:<addr>" entries if we now have the real hostId
         var inheritedToken: String? = token
+        val inheritedMacs = LinkedHashSet<String>().apply { addAll(host.macs) }
+        val inheritedBcasts = LinkedHashSet<String>().apply { addAll(host.wolBroadcasts) }
         val iterator = list.iterator()
         while (iterator.hasNext()) {
             val existing = iterator.next()
@@ -327,6 +369,8 @@ object HostStore {
                 if (inheritedToken.isNullOrEmpty() && !existing.token.isNullOrEmpty()) {
                     inheritedToken = existing.token
                 }
+                inheritedMacs.addAll(existing.macs)
+                inheritedBcasts.addAll(existing.wolBroadcasts)
                 iterator.remove()
             }
         }
@@ -340,6 +384,8 @@ object HostStore {
                 port = host.port,
                 addresses = mergedAddrs,
                 token = inheritedToken,
+                macs = inheritedMacs.toList(),
+                wolBroadcasts = inheritedBcasts.toList(),
             )
         )
         saveAll(prefs, list)
@@ -378,6 +424,26 @@ object HostStore {
             ed.remove("token_$addr")
         }
         ed.apply()
+    }
+
+    @Synchronized
+    fun updateWolInfo(
+        prefs: SharedPreferences,
+        hostId: String,
+        macs: List<String>,
+        wolBroadcasts: List<String>,
+    ) {
+        if (hostId.isEmpty() || (macs.isEmpty() && wolBroadcasts.isEmpty())) return
+        val list = loadAll(prefs).toMutableList()
+        val idx = list.indexOfFirst { it.hostId == hostId }
+        if (idx < 0) return
+        val cur = list[idx]
+        val mergedMacs = (macs + cur.macs).distinct()
+        val mergedBcasts = (wolBroadcasts + cur.wolBroadcasts).distinct()
+        if (mergedMacs != cur.macs || mergedBcasts != cur.wolBroadcasts) {
+            list[idx] = cur.copy(macs = mergedMacs, wolBroadcasts = mergedBcasts)
+            saveAll(prefs, list)
+        }
     }
 }
 
@@ -676,6 +742,8 @@ object HostDiscovery {
                         addresses = mergedAddrs,
                         via = bestVia,
                         isUsbWired = bestUsb,
+                        macs = (prev.macs + h.macs).distinct(),
+                        wolBroadcasts = (prev.wolBroadcasts + h.wolBroadcasts).distinct(),
                     )
                 }
             }

@@ -34,7 +34,7 @@ En lugar de aislarte en un entorno Full Space cerrado, Desk2XR permite colocar p
 </p>
 
 <details>
-<summary>📸 Más capturas (emparejamiento QR y diseño espacial de monitores)</summary>
+<summary>Más capturas (emparejamiento QR y diseño espacial de monitores)</summary>
 <br>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="Emparejamiento QR y disposición espacial de monitores en Android XR Home Space" width="100%">

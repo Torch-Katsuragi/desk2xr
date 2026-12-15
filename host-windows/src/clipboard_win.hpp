@@ -12,9 +12,14 @@
 
 #include <winsock2.h>
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <bcrypt.h>
+
+#include "sources.hpp"
+#include "logger_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,8 +40,29 @@
 
 namespace desk2xr {
 
-inline constexpr size_t MAX_CLIPBOARD_SYNC_BYTES = 10u * 1024u * 1024u;
-inline constexpr size_t MAX_CLIPBOARD_HTTP_BODY  = 12u * 1024u * 1024u;
+inline constexpr size_t MAX_CLIPBOARD_SYNC_BYTES      = 10u * 1024u * 1024u;
+inline constexpr size_t MAX_CLIPBOARD_HTTP_BODY       = 12u * 1024u * 1024u;
+inline constexpr size_t MAX_FILE_CLIPBOARD_SYNC_BYTES = 64u * 1024u * 1024u;
+inline constexpr size_t MAX_FILE_CLIPBOARD_ENTRIES    = 256u;
+inline constexpr int    MAX_FILE_CLIPBOARD_DEPTH      = 16;
+inline constexpr uint32_t D2XF_MAGIC                  = 0x46583244u; // "D2XF"
+inline constexpr uint32_t D2XF_END_MAGIC              = 0x46444E45u; // "ENDF"
+inline constexpr DWORD kFileAttrRecallOnOpen          = 0x00040000u;
+inline constexpr DWORD kFileAttrRecallOnDataAccess    = 0x00400000u;
+
+inline UINT cf_desk2xr_clip_origin() {
+    static UINT fmt = RegisterClipboardFormatW(L"Desk2XR.ClipOrigin");
+    return fmt;
+}
+
+inline std::wstring utf8_to_wide_clip(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
 
 inline std::string clipboard_sha256_hex16(const char* prefix2, const void* data, size_t len) {
     BCRYPT_ALG_HANDLE hAlg = nullptr;
@@ -313,15 +340,259 @@ inline std::string detect_primary_clipboard_kind_locked() {
     static const UINT fmtPng = RegisterClipboardFormatW(L"PNG");
     static const UINT fmtMimePng = RegisterClipboardFormatW(L"image/png");
     UINT fmt = 0;
+    bool hasImage = false;
+    bool hasText = false;
     while ((fmt = EnumClipboardFormats(fmt)) != 0) {
-        if (fmt == fmtPng || fmt == fmtMimePng || fmt == CF_DIB || fmt == CF_DIBV5 || fmt == CF_BITMAP) {
-            return "image";
+        if (fmt == CF_HDROP) {
+            return "files";
         }
-        if (fmt == CF_UNICODETEXT || fmt == CF_TEXT || fmt == CF_OEMTEXT) {
-            return "text";
+        if (fmt == fmtPng || fmt == fmtMimePng || fmt == CF_DIB || fmt == CF_DIBV5 || fmt == CF_BITMAP) {
+            hasImage = true;
+        } else if (fmt == CF_UNICODETEXT || fmt == CF_TEXT || fmt == CF_OEMTEXT) {
+            hasText = true;
         }
     }
+    if (hasImage) return "image";
+    if (hasText) return "text";
     return "none";
+}
+
+#pragma pack(push, 1)
+struct D2xfWireHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t entry_count;
+    uint32_t reserved;
+};
+struct D2xfEntryHeader {
+    uint8_t  type;        // 0 = file, 1 = dir
+    uint8_t  flags;       // bit0 = Zone.Identifier MOTW
+    uint16_t path_len;    // UTF-8 byte length (1..240)
+    uint64_t mtime_ticks; // FILETIME ticks
+    uint64_t data_len;    // payload bytes (0 for dir)
+};
+#pragma pack(pop)
+static_assert(sizeof(D2xfWireHeader) == 16, "D2xfWireHeader must be 16 bytes");
+static_assert(sizeof(D2xfEntryHeader) == 20, "D2xfEntryHeader must be 20 bytes");
+
+inline bool is_windows_reserved_stem(const std::string& seg) {
+    size_t dot = seg.find('.');
+    std::string stem = (dot == std::string::npos) ? seg : seg.substr(0, dot);
+    std::string up;
+    up.reserve(stem.size());
+    for (unsigned char c : stem) {
+        up.push_back(static_cast<char>(std::toupper(c)));
+    }
+    if (up == "CON" || up == "PRN" || up == "AUX" || up == "NUL") return true;
+    if (up.size() == 4 && (up.rfind("COM", 0) == 0 || up.rfind("LPT", 0) == 0) &&
+        up[3] >= '1' && up[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+inline bool is_safe_d2xf_rel_path(const std::string& rel) {
+    if (rel.empty() || rel.size() > 240u) return false;
+    if (rel.front() == '/' || rel.back() == '/') return false;
+    for (unsigned char c : rel) {
+        if (c < 0x20u || c == '\\' || c == ':' || c == '<' || c == '>' ||
+            c == '"' || c == '|' || c == '?' || c == '*') {
+            return false;
+        }
+    }
+    if (utf8_to_wide_clip(rel).empty()) return false;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        size_t sl = rel.find('/', pos);
+        if (sl == std::string::npos) sl = rel.size();
+        std::string seg = rel.substr(pos, sl - pos);
+        if (seg.empty() || seg == "." || seg == "..") return false;
+        if (seg.back() == '.' || seg.back() == ' ') return false;
+        if (is_windows_reserved_stem(seg)) return false;
+        pos = sl + 1;
+    }
+    return true;
+}
+
+inline bool has_blocked_file_attributes(DWORD attrs) {
+    if (attrs == INVALID_FILE_ATTRIBUTES) return true;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return true;
+    if ((attrs & FILE_ATTRIBUTE_OFFLINE) != 0) return true;
+    if ((attrs & (kFileAttrRecallOnOpen | kFileAttrRecallOnDataAccess)) != 0) return true;
+    return false;
+}
+
+inline std::wstring to_long_win_path(const std::wstring& absPath) {
+    if (absPath.rfind(L"\\\\?\\", 0) == 0) return absPath;
+    if (absPath.rfind(L"\\\\", 0) == 0) {
+        return L"\\\\?\\UNC\\" + absPath.substr(2);
+    }
+    return L"\\\\?\\" + absPath;
+}
+
+struct D2xfManifestEntry {
+    bool is_dir = false;
+    bool has_motw = false;
+    std::string rel_path;
+    std::wstring full_path;
+    uint64_t size = 0;
+    uint64_t mtime_ticks = 0;
+};
+
+struct D2xfManifest {
+    std::vector<D2xfManifestEntry> entries;
+    uint64_t total_bytes = 0;
+    std::string hash;
+};
+
+inline bool collect_hdrop_manifest(const std::vector<std::wstring>& roots, D2xfManifest& out) {
+    out = D2xfManifest{};
+    if (roots.empty() || roots.size() > MAX_FILE_CLIPBOARD_ENTRIES) return false;
+
+    std::function<bool(const std::wstring&, const std::string&, int)> walk =
+        [&](const std::wstring& fullW, const std::string& rel, int depth) -> bool {
+        if (depth > MAX_FILE_CLIPBOARD_DEPTH) return false;
+        if (!is_safe_d2xf_rel_path(rel)) return false;
+        if (out.entries.size() >= MAX_FILE_CLIPBOARD_ENTRIES) return false;
+
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(to_long_win_path(fullW).c_str(), GetFileExInfoStandard, &fad)) {
+            return true; // skip unreadable item cleanly
+        }
+        if (has_blocked_file_attributes(fad.dwFileAttributes)) {
+            return true; // skip reparse/offline/cloud placeholder
+        }
+
+        uint64_t mt = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                      static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+        if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            out.entries.push_back({ true, false, rel, fullW, 0ULL, mt });
+            std::wstring pattern = to_long_win_path(fullW + L"\\*");
+            WIN32_FIND_DATAW wfd{};
+            HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &wfd,
+                                            FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (hFind == INVALID_HANDLE_VALUE) return true;
+            bool ok = true;
+            do {
+                if (std::wcscmp(wfd.cFileName, L".") == 0 || std::wcscmp(wfd.cFileName, L"..") == 0) {
+                    continue;
+                }
+                std::string childUtf8 = wide_to_utf8(wfd.cFileName);
+                if (childUtf8.empty()) continue;
+                if (!walk(fullW + L"\\" + wfd.cFileName, rel + "/" + childUtf8, depth + 1)) {
+                    ok = false;
+                    break;
+                }
+            } while (FindNextFileW(hFind, &wfd));
+            FindClose(hFind);
+            return ok;
+        } else {
+            uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                          static_cast<uint64_t>(fad.nFileSizeLow);
+            if (sz > MAX_FILE_CLIPBOARD_SYNC_BYTES ||
+                out.total_bytes + sz > MAX_FILE_CLIPBOARD_SYNC_BYTES) {
+                return false;
+            }
+            DWORD motwAttr = GetFileAttributesW(to_long_win_path(fullW + L":Zone.Identifier").c_str());
+            bool hasMotw = (motwAttr != INVALID_FILE_ATTRIBUTES);
+            out.total_bytes += sz;
+            out.entries.push_back({ false, hasMotw, rel, fullW, sz, mt });
+            return true;
+        }
+    };
+
+    for (const auto& root : roots) {
+        if (root.empty()) continue;
+        size_t pos = root.find_last_of(L"\\/");
+        std::wstring baseW = (pos == std::wstring::npos) ? root : root.substr(pos + 1);
+        std::string baseUtf8 = wide_to_utf8(baseW);
+        if (baseUtf8.empty()) continue;
+        if (!walk(root, baseUtf8, 0)) {
+            out = D2xfManifest{};
+            return false;
+        }
+    }
+
+    if (out.entries.empty()) return false;
+    std::sort(out.entries.begin(), out.entries.end(), [](const D2xfManifestEntry& a, const D2xfManifestEntry& b) {
+        return a.rel_path < b.rel_path;
+    });
+
+    std::string digestInput;
+    digestInput.reserve(out.entries.size() * 48u);
+    for (const auto& e : out.entries) {
+        digestInput.push_back(e.is_dir ? 'D' : 'F');
+        digestInput.append(e.rel_path);
+        digestInput.push_back('\0');
+        digestInput.append(reinterpret_cast<const char*>(&e.size), sizeof(e.size));
+    }
+    out.hash = clipboard_sha256_hex16("F:", digestInput.data(), digestInput.size());
+    return !out.hash.empty();
+}
+
+inline std::vector<std::wstring> read_hdrop_paths_locked() {
+    std::vector<std::wstring> paths;
+    HDROP hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+    if (!hDrop) return paths;
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+    if (count == 0 || count > MAX_FILE_CLIPBOARD_ENTRIES) return paths;
+    paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        if (len == 0 || len > 32767u) continue;
+        std::wstring p(len + 1, L'\0');
+        UINT copied = DragQueryFileW(hDrop, i, p.data(), len + 1);
+        if (copied > 0) {
+            p.resize(copied);
+            paths.push_back(std::move(p));
+        }
+    }
+    return paths;
+}
+
+inline std::string read_clip_origin_locked() {
+    UINT fmt = cf_desk2xr_clip_origin();
+    if (!fmt || !IsClipboardFormatAvailable(fmt)) return {};
+    HANDLE hData = GetClipboardData(fmt);
+    if (!hData) return {};
+    SIZE_T sz = GlobalSize(hData);
+    const char* ptr = static_cast<const char*>(GlobalLock(hData));
+    std::string out;
+    if (ptr && sz > 0) {
+        size_t len = strnlen(ptr, std::min<size_t>(sz, 128u));
+        out.assign(ptr, len);
+        GlobalUnlock(hData);
+    }
+    return out;
+}
+
+inline HGLOBAL build_cf_hdrop_hglobal(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return nullptr;
+    size_t chars = 1; // trailing double-NUL
+    for (const auto& p : paths) {
+        chars += p.size() + 1u;
+    }
+    SIZE_T totalBytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
+    if (!hMem) return nullptr;
+    uint8_t* base = static_cast<uint8_t*>(GlobalLock(hMem));
+    if (!base) {
+        GlobalFree(hMem);
+        return nullptr;
+    }
+    auto* df = reinterpret_cast<DROPFILES*>(base);
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    wchar_t* dst = reinterpret_cast<wchar_t*>(base + sizeof(DROPFILES));
+    size_t off = 0;
+    for (const auto& p : paths) {
+        std::memcpy(dst + off, p.data(), p.size() * sizeof(wchar_t));
+        off += p.size();
+        dst[off++] = L'\0';
+    }
+    dst[off] = L'\0';
+    GlobalUnlock(hMem);
+    return hMem;
 }
 
 inline bool get_clipboard_png(std::vector<uint8_t>& outPng) {
@@ -497,6 +768,8 @@ struct ClipboardSnapshot {
     uint64_t seq = 0;
     std::string kind = "none";
     std::string hash;
+    uint64_t files_total_bytes = 0;
+    uint32_t files_count = 0;
 };
 
 class ClipboardWatcher {
@@ -557,7 +830,9 @@ public:
         const std::string& hash,
         DWORD osSeq,
         std::string cachedMime,
-        std::vector<uint8_t> cachedBytes
+        std::vector<uint8_t> cachedBytes,
+        uint64_t filesBytes = 0,
+        uint32_t filesCount = 0
     ) {
         std::lock_guard<std::mutex> lk(m_dataMtx);
         m_lastInjectedOsSeq = osSeq;
@@ -566,6 +841,8 @@ public:
         m_pendingInjectedUntilTick = GetTickCount64() + 500ULL;
         m_snap.kind = kind;
         m_snap.hash = hash;
+        m_snap.files_total_bytes = filesBytes;
+        m_snap.files_count = filesCount;
         if (cachedBytes.size() <= MAX_CLIPBOARD_SYNC_BYTES) {
             m_cachedMime = std::move(cachedMime);
             m_cachedBytes = std::move(cachedBytes);
@@ -575,26 +852,37 @@ public:
         }
     }
 
-    bool fetch_current_payload(std::string& outMime, std::vector<uint8_t>& outBytes, std::string& outHash) {
+    bool fetch_current_payload(
+        std::string& outMime,
+        std::vector<uint8_t>& outBytes,
+        std::string& outHash,
+        bool* outIsFiles = nullptr
+    ) {
         outMime.clear();
         outBytes.clear();
         outHash.clear();
-
-        DWORD osSeq = GetClipboardSequenceNumber();
-        {
-            std::lock_guard<std::mutex> lk(m_dataMtx);
-            if (osSeq == m_lastObservedOsSeq && !m_cachedMime.empty() && !m_cachedBytes.empty()) {
-                outMime = m_cachedMime;
-                outBytes = m_cachedBytes;
-                outHash = m_snap.hash;
-                return true;
-            }
-        }
+        if (outIsFiles) *outIsFiles = false;
 
         std::string kind = "none";
         if (open_clipboard_retry()) {
             kind = detect_primary_clipboard_kind_locked();
             CloseClipboard();
+        }
+        if (kind == "files") {
+            if (outIsFiles) *outIsFiles = true;
+            return false;
+        }
+
+        DWORD osSeq = GetClipboardSequenceNumber();
+        {
+            std::lock_guard<std::mutex> lk(m_dataMtx);
+            if (osSeq == m_lastObservedOsSeq && m_snap.kind != "files" &&
+                !m_cachedMime.empty() && !m_cachedBytes.empty()) {
+                outMime = m_cachedMime;
+                outBytes = m_cachedBytes;
+                outHash = m_snap.hash;
+                return true;
+            }
         }
 
         if (kind == "image") {
@@ -608,6 +896,8 @@ public:
                 m_lastObservedOsSeq = GetClipboardSequenceNumber();
                 m_snap.kind = "image";
                 m_snap.hash = hash;
+                m_snap.files_total_bytes = 0;
+                m_snap.files_count = 0;
                 m_cachedMime = outMime;
                 m_cachedBytes = outBytes;
                 return true;
@@ -629,6 +919,8 @@ public:
             m_lastObservedOsSeq = GetClipboardSequenceNumber();
             m_snap.kind = txt.empty() ? "none" : "text";
             m_snap.hash = outHash;
+            m_snap.files_total_bytes = 0;
+            m_snap.files_count = 0;
             m_cachedMime = outMime;
             m_cachedBytes = outBytes;
         }
@@ -713,8 +1005,16 @@ private:
         }
 
         std::string kind = "none";
+        std::vector<std::wstring> hdropRoots;
+        std::string clipOrigin;
         if (open_clipboard_retry()) {
             kind = detect_primary_clipboard_kind_locked();
+            if (kind == "files") {
+                clipOrigin = read_clip_origin_locked();
+                if (clipOrigin.empty()) {
+                    hdropRoots = read_hdrop_paths_locked();
+                }
+            }
             CloseClipboard();
         } else {
             return;
@@ -723,8 +1023,25 @@ private:
         std::string mime;
         std::vector<uint8_t> bytes;
         std::string hash;
+        uint64_t filesBytes = 0;
+        uint32_t filesCount = 0;
+        bool hasOriginEcho = false;
 
-        if (kind == "image") {
+        if (kind == "files") {
+            if (clipOrigin.rfind("F:", 0) == 0 && clipOrigin.size() == 18u) {
+                hash = clipOrigin;
+                hasOriginEcho = true;
+            } else {
+                D2xfManifest manifest;
+                if (collect_hdrop_manifest(hdropRoots, manifest)) {
+                    hash = std::move(manifest.hash);
+                    filesBytes = manifest.total_bytes;
+                    filesCount = static_cast<uint32_t>(manifest.entries.size());
+                } else {
+                    kind = "none";
+                }
+            }
+        } else if (kind == "image") {
             if (!get_clipboard_png(bytes) || bytes.empty() || bytes.size() > MAX_CLIPBOARD_SYNC_BYTES) {
                 kind = "none";
                 bytes.clear();
@@ -749,13 +1066,16 @@ private:
         {
             std::lock_guard<std::mutex> lk(m_dataMtx);
             m_lastObservedOsSeq = GetClipboardSequenceNumber();
-            bool isInjectedEcho = !hash.empty() &&
-                                  hash == m_lastInjectedHash &&
-                                  GetTickCount64() <= m_pendingInjectedUntilTick + 10000ULL;
+            bool isInjectedEcho = hasOriginEcho ||
+                                  (!hash.empty() &&
+                                   hash == m_lastInjectedHash &&
+                                   GetTickCount64() <= m_pendingInjectedUntilTick + 10000ULL);
             if (!hash.empty() && !isInjectedEcho && hash != m_snap.hash) {
                 m_snap.seq++;
                 m_snap.kind = kind;
                 m_snap.hash = hash;
+                m_snap.files_total_bytes = filesBytes;
+                m_snap.files_count = filesCount;
                 m_cachedMime = std::move(mime);
                 m_cachedBytes = std::move(bytes);
                 if (!silentBaseline && m_initializedBaseline) {
@@ -766,6 +1086,8 @@ private:
             } else if (hash.empty()) {
                 m_snap.kind = "none";
                 m_snap.hash.clear();
+                m_snap.files_total_bytes = 0;
+                m_snap.files_count = 0;
                 m_cachedMime.clear();
                 m_cachedBytes.clear();
             }
@@ -962,6 +1284,800 @@ inline bool set_clipboard_utf8(const std::string& utf8Text, bool sendCtrlV, bool
         }
     }
     return true;
+}
+
+inline std::wstring get_clip_files_staging_root_w() {
+    std::wstring base;
+    wchar_t* p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)) && p) {
+        base.assign(p);
+        CoTaskMemFree(p);
+        base += L"\\Desk2XRHost";
+        CreateDirectoryW(base.c_str(), nullptr);
+        base += L"\\ClipFiles";
+        CreateDirectoryW(base.c_str(), nullptr);
+    }
+    if (base.empty()) {
+        wchar_t tmp[MAX_PATH]{};
+        DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n > 0) {
+            base.assign(tmp, n);
+            if (base.back() == L'\\') base.pop_back();
+            base += L"\\Desk2XRClipFiles";
+            CreateDirectoryW(base.c_str(), nullptr);
+        }
+    }
+    if (!base.empty()) {
+        DWORD attrs = GetFileAttributesW(base.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES ||
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return {};
+        }
+    }
+    return base;
+}
+
+inline void remove_directory_recursive_safe_w(const std::wstring& dir) {
+    if (dir.empty()) return;
+    DWORD attrs = GetFileAttributesW(to_long_win_path(dir).c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        RemoveDirectoryW(to_long_win_path(dir).c_str());
+        return;
+    }
+    WIN32_FIND_DATAW wfd{};
+    HANDLE hFind = FindFirstFileW(to_long_win_path(dir + L"\\*").c_str(), &wfd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::wcscmp(wfd.cFileName, L".") == 0 || std::wcscmp(wfd.cFileName, L"..") == 0) continue;
+            std::wstring child = dir + L"\\" + wfd.cFileName;
+            if ((wfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                if ((wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    RemoveDirectoryW(to_long_win_path(child).c_str());
+                } else {
+                    DeleteFileW(to_long_win_path(child).c_str());
+                }
+            } else if ((wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                remove_directory_recursive_safe_w(child);
+            } else {
+                SetFileAttributesW(to_long_win_path(child).c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(to_long_win_path(child).c_str());
+            }
+        } while (FindNextFileW(hFind, &wfd));
+        FindClose(hFind);
+    }
+    SetFileAttributesW(to_long_win_path(dir).c_str(), FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(to_long_win_path(dir).c_str());
+}
+
+inline void prune_old_clip_staging_dirs(const std::wstring& stagingRoot) {
+    if (stagingRoot.empty()) return;
+    struct DirAge {
+        std::wstring path;
+        uint64_t mtime;
+    };
+    std::vector<DirAge> dirs;
+    WIN32_FIND_DATAW wfd{};
+    HANDLE hFind = FindFirstFileW(to_long_win_path(stagingRoot + L"\\set_*").c_str(), &wfd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            uint64_t mt = (static_cast<uint64_t>(wfd.ftLastWriteTime.dwHighDateTime) << 32) |
+                          static_cast<uint64_t>(wfd.ftLastWriteTime.dwLowDateTime);
+            dirs.push_back({ stagingRoot + L"\\" + wfd.cFileName, mt });
+        }
+    } while (FindNextFileW(hFind, &wfd));
+    FindClose(hFind);
+
+    if (dirs.size() <= 5u) return;
+    FILETIME ftNow{};
+    GetSystemTimeAsFileTime(&ftNow);
+    uint64_t nowTicks = (static_cast<uint64_t>(ftNow.dwHighDateTime) << 32) |
+                        static_cast<uint64_t>(ftNow.dwLowDateTime);
+    constexpr uint64_t k12HoursTicks = 12ULL * 3600ULL * 10000000ULL;
+
+    std::sort(dirs.begin(), dirs.end(), [](const DirAge& a, const DirAge& b) {
+        return a.mtime > b.mtime; // newest first
+    });
+    for (size_t i = 5; i < dirs.size(); ++i) {
+        if (nowTicks > dirs[i].mtime && (nowTicks - dirs[i].mtime) > k12HoursTicks) {
+            remove_directory_recursive_safe_w(dirs[i].path);
+        }
+    }
+}
+
+inline bool sock_send_all_clip(SOCKET s, const void* data, size_t len) {
+    const char* p = static_cast<const char*>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, p + sent, static_cast<int>(std::min<size_t>(len - sent, 65536u)), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline bool stream_clipboard_files_d2xf(SOCKET s, bool& outNoFiles) {
+    outNoFiles = false;
+    std::vector<std::wstring> roots;
+    if (!open_clipboard_retry()) return false;
+    bool hasHdrop = (IsClipboardFormatAvailable(CF_HDROP) != FALSE);
+    if (hasHdrop) {
+        roots = read_hdrop_paths_locked();
+    }
+    CloseClipboard();
+
+    if (!hasHdrop || roots.empty()) {
+        outNoFiles = true;
+        return false;
+    }
+
+    D2xfManifest manifest;
+    if (!collect_hdrop_manifest(roots, manifest) || manifest.entries.empty()) {
+        outNoFiles = true;
+        return false;
+    }
+
+    struct LockedEntry {
+        D2xfManifestEntry meta;
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        uint64_t lockedSize = 0;
+        ~LockedEntry() {
+            if (hFile != INVALID_HANDLE_VALUE) {
+                CloseHandle(hFile);
+                hFile = INVALID_HANDLE_VALUE;
+            }
+        }
+        LockedEntry() = default;
+        LockedEntry(const LockedEntry&) = delete;
+        LockedEntry& operator=(const LockedEntry&) = delete;
+        LockedEntry(LockedEntry&& o) noexcept
+            : meta(std::move(o.meta)), hFile(o.hFile), lockedSize(o.lockedSize) {
+            o.hFile = INVALID_HANDLE_VALUE;
+        }
+        LockedEntry& operator=(LockedEntry&& o) noexcept {
+            if (this != &o) {
+                if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+                meta = std::move(o.meta);
+                hFile = o.hFile;
+                lockedSize = o.lockedSize;
+                o.hFile = INVALID_HANDLE_VALUE;
+            }
+            return *this;
+        }
+    };
+
+    std::vector<LockedEntry> locked;
+    locked.reserve(manifest.entries.size());
+    uint64_t totalDataBytes = 0;
+    uint64_t totalWireLen = sizeof(D2xfWireHeader);
+
+    for (const auto& e : manifest.entries) {
+        if (e.is_dir) {
+            LockedEntry le;
+            le.meta = e;
+            le.lockedSize = 0;
+            totalWireLen += sizeof(D2xfEntryHeader) + e.rel_path.size() + sizeof(uint32_t);
+            locked.push_back(std::move(le));
+            continue;
+        }
+        HANDLE h = CreateFileW(
+            to_long_win_path(e.full_path).c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr
+        );
+        if (h == INVALID_HANDLE_VALUE) continue;
+        BY_HANDLE_FILE_INFORMATION bhfi{};
+        if (!GetFileInformationByHandle(h, &bhfi) ||
+            has_blocked_file_attributes(bhfi.dwFileAttributes) ||
+            (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            CloseHandle(h);
+            continue;
+        }
+        uint64_t sz = (static_cast<uint64_t>(bhfi.nFileSizeHigh) << 32) |
+                      static_cast<uint64_t>(bhfi.nFileSizeLow);
+        if (sz > MAX_FILE_CLIPBOARD_SYNC_BYTES || totalDataBytes + sz > MAX_FILE_CLIPBOARD_SYNC_BYTES) {
+            CloseHandle(h);
+            continue;
+        }
+        totalDataBytes += sz;
+        LockedEntry le;
+        le.meta = e;
+        le.meta.mtime_ticks = (static_cast<uint64_t>(bhfi.ftLastWriteTime.dwHighDateTime) << 32) |
+                              static_cast<uint64_t>(bhfi.ftLastWriteTime.dwLowDateTime);
+        le.hFile = h;
+        le.lockedSize = sz;
+        totalWireLen += sizeof(D2xfEntryHeader) + e.rel_path.size() + sz + sizeof(uint32_t);
+        locked.push_back(std::move(le));
+    }
+
+    if (locked.empty()) {
+        outNoFiles = true;
+        return false;
+    }
+
+    // Recompute canonical hash over actual locked entries
+    std::string digestInput;
+    for (const auto& le : locked) {
+        digestInput.push_back(le.meta.is_dir ? 'D' : 'F');
+        digestInput.append(le.meta.rel_path);
+        digestInput.push_back('\0');
+        digestInput.append(reinterpret_cast<const char*>(&le.lockedSize), sizeof(le.lockedSize));
+    }
+    std::string finalHash = clipboard_sha256_hex16("F:", digestInput.data(), digestInput.size());
+
+    std::string hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/x-desk2xr-files\r\n"
+        "Content-Length: " + std::to_string(totalWireLen) + "\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Desk2XR-Clip-Hash: " + finalHash + "\r\n"
+        "Connection: close\r\n\r\n";
+    if (!sock_send_all_clip(s, hdr.data(), hdr.size())) return false;
+
+    D2xfWireHeader wh{};
+    wh.magic = D2XF_MAGIC;
+    wh.version = 1u;
+    wh.entry_count = static_cast<uint32_t>(locked.size());
+    wh.reserved = 0u;
+    if (!sock_send_all_clip(s, &wh, sizeof(wh))) return false;
+
+    std::vector<uint8_t> ioBuf(65536u);
+    const uint32_t endMagic = D2XF_END_MAGIC;
+    for (auto& le : locked) {
+        D2xfEntryHeader eh{};
+        eh.type = le.meta.is_dir ? 1u : 0u;
+        eh.flags = le.meta.has_motw ? 1u : 0u;
+        eh.path_len = static_cast<uint16_t>(le.meta.rel_path.size());
+        eh.mtime_ticks = le.meta.mtime_ticks;
+        eh.data_len = le.lockedSize;
+        if (!sock_send_all_clip(s, &eh, sizeof(eh))) return false;
+        if (!sock_send_all_clip(s, le.meta.rel_path.data(), le.meta.rel_path.size())) return false;
+
+        if (!le.meta.is_dir && le.lockedSize > 0) {
+            uint64_t remaining = le.lockedSize;
+            while (remaining > 0) {
+                DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, ioBuf.size()));
+                DWORD got = 0;
+                if (!ReadFile(le.hFile, ioBuf.data(), want, &got, nullptr) || got == 0) {
+                    // Concurrent file truncation guard: zero-pad remaining to honor Content-Length & ENDF framing
+                    std::fill(ioBuf.begin(), ioBuf.begin() + want, 0);
+                    if (!sock_send_all_clip(s, ioBuf.data(), want)) return false;
+                    remaining -= want;
+                } else {
+                    if (!sock_send_all_clip(s, ioBuf.data(), got)) return false;
+                    remaining -= got;
+                }
+            }
+        }
+        if (le.hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(le.hFile);
+            le.hFile = INVALID_HANDLE_VALUE;
+        }
+        if (!sock_send_all_clip(s, &endMagic, sizeof(endMagic))) return false;
+    }
+
+    DESK2XR_LOG_INFO("[clipboard] Streamed D2XF files bundle: entries=%zu bytes=%llu hash=%s",
+                     locked.size(), static_cast<unsigned long long>(totalDataBytes), finalHash.c_str());
+    return true;
+}
+
+inline bool ensure_safe_parent_dirs_w(const std::wstring& rootDir, const std::vector<std::wstring>& segs, size_t countToCreate) {
+    std::wstring cur = rootDir;
+    for (size_t i = 0; i < countToCreate; ++i) {
+        cur += L"\\";
+        cur += segs[i];
+        std::wstring longCur = to_long_win_path(cur);
+        DWORD attr = GetFileAttributesW(longCur.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            if (!CreateDirectoryW(longCur.c_str(), nullptr)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS) return false;
+                attr = GetFileAttributesW(longCur.c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES ||
+                    (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                    (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    return false;
+                }
+            }
+        } else {
+            if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct UnpackedD2xfResult {
+    std::wstring final_dir;
+    std::vector<std::wstring> top_level_paths;
+    std::string hash;
+    uint64_t total_bytes = 0;
+    uint32_t entry_count = 0;
+};
+
+template <typename ReadFn>
+inline bool unpack_d2xf_stream_to_staging(
+    const std::wstring& stagingRoot,
+    ReadFn&& readExactFn,
+    UnpackedD2xfResult& outRes,
+    std::string& errOut
+) {
+    outRes = UnpackedD2xfResult{};
+    errOut.clear();
+    if (stagingRoot.empty()) {
+        errOut = "staging_root_unavailable";
+        return false;
+    }
+
+    D2xfWireHeader wh{};
+    if (!readExactFn(&wh, sizeof(wh))) {
+        errOut = "d2xf_header_truncated";
+        return false;
+    }
+    if (wh.magic != D2XF_MAGIC || wh.version != 1u ||
+        wh.entry_count == 0u || wh.entry_count > MAX_FILE_CLIPBOARD_ENTRIES) {
+        errOut = "d2xf_header_invalid";
+        return false;
+    }
+
+    wchar_t canonBaseBuf[4096]{};
+    DWORD canonLen = GetFullPathNameW(stagingRoot.c_str(), ARRAYSIZE(canonBaseBuf), canonBaseBuf, nullptr);
+    if (canonLen == 0 || canonLen >= ARRAYSIZE(canonBaseBuf)) {
+        errOut = "staging_root_canon_failed";
+        return false;
+    }
+    std::wstring canonBase(canonBaseBuf, canonLen);
+    if (!canonBase.empty() && canonBase.back() == L'\\') canonBase.pop_back();
+
+    ULONGLONG tick = GetTickCount64();
+    DWORD pid = GetCurrentProcessId();
+    std::wstring tmpDir = canonBase + L"\\stage_" + std::to_wstring(pid) + L"_" + std::to_wstring(tick) + L".tmp";
+    if (!CreateDirectoryW(to_long_win_path(tmpDir).c_str(), nullptr)) {
+        errOut = "staging_tmp_create_failed";
+        return false;
+    }
+
+    auto cleanupOnFail = [&]() {
+        remove_directory_recursive_safe_w(tmpDir);
+    };
+
+    struct CanonicalDigestItem {
+        bool is_dir;
+        std::string rel_path;
+        uint64_t size;
+    };
+    std::vector<CanonicalDigestItem> digestItems;
+    std::vector<std::wstring> topRelWideNames;
+    std::vector<uint8_t> ioBuf(65536u);
+    uint64_t accumData = 0;
+
+    for (uint32_t idx = 0; idx < wh.entry_count; ++idx) {
+        D2xfEntryHeader eh{};
+        if (!readExactFn(&eh, sizeof(eh))) {
+            cleanupOnFail();
+            errOut = "d2xf_entry_header_truncated";
+            return false;
+        }
+        if ((eh.type != 0u && eh.type != 1u) || eh.path_len == 0u || eh.path_len > 240u ||
+            eh.data_len > MAX_FILE_CLIPBOARD_SYNC_BYTES ||
+            (eh.type == 1u && eh.data_len != 0ULL) ||
+            accumData + eh.data_len > MAX_FILE_CLIPBOARD_SYNC_BYTES) {
+            cleanupOnFail();
+            errOut = "d2xf_entry_header_invalid";
+            return false;
+        }
+        accumData += eh.data_len;
+
+        std::string relUtf8(eh.path_len, '\0');
+        if (!readExactFn(relUtf8.data(), eh.path_len)) {
+            cleanupOnFail();
+            errOut = "d2xf_path_truncated";
+            return false;
+        }
+        if (!is_safe_d2xf_rel_path(relUtf8)) {
+            cleanupOnFail();
+            errOut = "unsafe_relative_path";
+            return false;
+        }
+
+        std::vector<std::wstring> segsW;
+        size_t pos = 0;
+        while (pos < relUtf8.size()) {
+            size_t sl = relUtf8.find('/', pos);
+            if (sl == std::string::npos) sl = relUtf8.size();
+            std::wstring segW = utf8_to_wide_clip(relUtf8.substr(pos, sl - pos));
+            if (segW.empty()) {
+                cleanupOnFail();
+                errOut = "invalid_utf8_segment";
+                return false;
+            }
+            segsW.push_back(std::move(segW));
+            pos = sl + 1;
+        }
+        if (segsW.empty() || static_cast<int>(segsW.size()) > MAX_FILE_CLIPBOARD_DEPTH + 2) {
+            cleanupOnFail();
+            errOut = "path_depth_invalid";
+            return false;
+        }
+
+        if (segsW.size() == 1) {
+            if (std::find(topRelWideNames.begin(), topRelWideNames.end(), segsW[0]) == topRelWideNames.end()) {
+                topRelWideNames.push_back(segsW[0]);
+            }
+        } else {
+            if (std::find(topRelWideNames.begin(), topRelWideNames.end(), segsW[0]) == topRelWideNames.end()) {
+                topRelWideNames.push_back(segsW[0]);
+            }
+        }
+
+        std::wstring targetAbs = tmpDir;
+        for (const auto& sw : segsW) {
+            targetAbs += L"\\";
+            targetAbs += sw;
+        }
+        wchar_t targetCanonBuf[4096]{};
+        DWORD tcLen = GetFullPathNameW(targetAbs.c_str(), ARRAYSIZE(targetCanonBuf), targetCanonBuf, nullptr);
+        std::wstring tmpPrefix = tmpDir + L"\\";
+        if (tcLen == 0 || tcLen >= ARRAYSIZE(targetCanonBuf)) {
+            cleanupOnFail();
+            errOut = "path_canon_failed";
+            return false;
+        }
+        std::wstring targetCanon(targetCanonBuf, tcLen);
+        if (targetCanon.size() <= tmpPrefix.size() ||
+            _wcsnicmp(targetCanon.c_str(), tmpPrefix.c_str(), tmpPrefix.size()) != 0) {
+            cleanupOnFail();
+            errOut = "path_escape_blocked";
+            return false;
+        }
+
+        if (!ensure_safe_parent_dirs_w(tmpDir, segsW, segsW.size() - 1u)) {
+            cleanupOnFail();
+            errOut = "parent_dir_create_failed";
+            return false;
+        }
+
+        if (eh.type == 1u) {
+            if (!ensure_safe_parent_dirs_w(tmpDir, segsW, segsW.size())) {
+                cleanupOnFail();
+                errOut = "dir_create_failed";
+                return false;
+            }
+        } else {
+            HANDLE hOut = CreateFileW(
+                to_long_win_path(targetCanon).c_str(),
+                GENERIC_WRITE,
+                0,
+                nullptr,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr
+            );
+            if (hOut == INVALID_HANDLE_VALUE) {
+                cleanupOnFail();
+                errOut = "file_create_failed";
+                return false;
+            }
+            uint64_t rem = eh.data_len;
+            bool writeOk = true;
+            while (rem > 0) {
+                size_t want = static_cast<size_t>(std::min<uint64_t>(rem, ioBuf.size()));
+                if (!readExactFn(ioBuf.data(), want)) {
+                    writeOk = false;
+                    errOut = "file_payload_truncated";
+                    break;
+                }
+                DWORD written = 0;
+                if (!WriteFile(hOut, ioBuf.data(), static_cast<DWORD>(want), &written, nullptr) || written != want) {
+                    writeOk = false;
+                    errOut = "file_write_failed";
+                    break;
+                }
+                rem -= want;
+            }
+            if (writeOk && eh.mtime_ticks != 0ULL) {
+                FILETIME ft{};
+                ft.dwLowDateTime = static_cast<DWORD>(eh.mtime_ticks & 0xFFFFFFFFULL);
+                ft.dwHighDateTime = static_cast<DWORD>((eh.mtime_ticks >> 32) & 0xFFFFFFFFULL);
+                SetFileTime(hOut, nullptr, nullptr, &ft);
+            }
+            CloseHandle(hOut);
+            if (!writeOk) {
+                cleanupOnFail();
+                return false;
+            }
+
+            if ((eh.flags & 1u) != 0) {
+                HANDLE hMotw = CreateFileW(
+                    to_long_win_path(targetCanon + L":Zone.Identifier").c_str(),
+                    GENERIC_WRITE,
+                    0,
+                    nullptr,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr
+                );
+                if (hMotw != INVALID_HANDLE_VALUE) {
+                    static constexpr char kMotw[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+                    DWORD mw = 0;
+                    WriteFile(hMotw, kMotw, static_cast<DWORD>(sizeof(kMotw) - 1), &mw, nullptr);
+                    CloseHandle(hMotw);
+                }
+            }
+        }
+
+        uint32_t tailMagic = 0;
+        if (!readExactFn(&tailMagic, sizeof(tailMagic)) || tailMagic != D2XF_END_MAGIC) {
+            cleanupOnFail();
+            errOut = "d2xf_entry_tail_invalid";
+            return false;
+        }
+
+        digestItems.push_back({ eh.type == 1u, relUtf8, eh.data_len });
+    }
+
+    std::sort(digestItems.begin(), digestItems.end(), [](const CanonicalDigestItem& a, const CanonicalDigestItem& b) {
+        return a.rel_path < b.rel_path;
+    });
+    std::string digestInput;
+    for (const auto& di : digestItems) {
+        digestInput.push_back(di.is_dir ? 'D' : 'F');
+        digestInput.append(di.rel_path);
+        digestInput.push_back('\0');
+        digestInput.append(reinterpret_cast<const char*>(&di.size), sizeof(di.size));
+    }
+    std::string hash = clipboard_sha256_hex16("F:", digestInput.data(), digestInput.size());
+    std::wstring hashW(hash.begin(), hash.end());
+    std::wstring finalDir = canonBase + L"\\set_" + hashW + L"_" + std::to_wstring(tick);
+
+    if (!MoveFileW(to_long_win_path(tmpDir).c_str(), to_long_win_path(finalDir).c_str())) {
+        finalDir = tmpDir;
+    }
+
+    outRes.final_dir = finalDir;
+    outRes.hash = hash;
+    outRes.total_bytes = accumData;
+    outRes.entry_count = wh.entry_count;
+    for (const auto& tw : topRelWideNames) {
+        outRes.top_level_paths.push_back(finalDir + L"\\" + tw);
+    }
+    return true;
+}
+
+inline bool set_clipboard_hdrop_paths(
+    const std::vector<std::wstring>& paths,
+    const std::string& hash,
+    uint64_t totalBytes,
+    uint32_t entryCount,
+    bool sendCtrlV
+) {
+    HGLOBAL hDrop = build_cf_hdrop_hglobal(paths);
+    if (!hDrop) return false;
+
+    HGLOBAL hOrigin = GlobalAlloc(GMEM_MOVEABLE, hash.size() + 3u);
+    if (hOrigin) {
+        std::string originVal = "F:" + hash;
+        char* dst = static_cast<char*>(GlobalLock(hOrigin));
+        if (dst) {
+            std::memcpy(dst, originVal.data(), originVal.size());
+            dst[originVal.size()] = '\0';
+            GlobalUnlock(hOrigin);
+        } else {
+            GlobalFree(hOrigin);
+            hOrigin = nullptr;
+        }
+    }
+
+    ClipboardWatcher::instance().record_injected_pre("files", hash);
+    if (!open_clipboard_retry()) {
+        GlobalFree(hDrop);
+        if (hOrigin) GlobalFree(hOrigin);
+        return false;
+    }
+    EmptyClipboard();
+    bool setOk = (SetClipboardData(CF_HDROP, hDrop) != nullptr);
+    if (!setOk) {
+        GlobalFree(hDrop);
+    }
+    UINT fmtOrigin = cf_desk2xr_clip_origin();
+    if (setOk && hOrigin && fmtOrigin) {
+        if (!SetClipboardData(fmtOrigin, hOrigin)) {
+            GlobalFree(hOrigin);
+        }
+    } else if (hOrigin) {
+        GlobalFree(hOrigin);
+    }
+    DWORD osSeq = GetClipboardSequenceNumber();
+    CloseClipboard();
+
+    if (!setOk) return false;
+
+    ClipboardWatcher::instance().record_injected_post(
+        "files", hash, osSeq, "", {}, totalBytes, entryCount
+    );
+
+    if (sendCtrlV) {
+        Sleep(20);
+        INPUT inps[4]{};
+        inps[0].type = INPUT_KEYBOARD;
+        inps[0].ki.wVk = VK_LCONTROL;
+        inps[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC));
+        inps[1].type = INPUT_KEYBOARD;
+        inps[1].ki.wVk = 'V';
+        inps[1].ki.wScan = static_cast<WORD>(MapVirtualKeyW('V', MAPVK_VK_TO_VSC));
+        inps[2] = inps[1];
+        inps[2].ki.dwFlags = KEYEVENTF_KEYUP;
+        inps[3] = inps[0];
+        inps[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        send_inputs_smart(inps, 4);
+    }
+    return true;
+}
+
+inline bool receive_and_set_clipboard_files_d2xf(
+    SOCKET s,
+    const std::string& preRead,
+    uint64_t contentLen,
+    bool doPaste,
+    std::string& errOut
+) {
+    if (contentLen == 0 || contentLen > MAX_FILE_CLIPBOARD_SYNC_BYTES + 262144u) {
+        errOut = "payload_too_large";
+        return false;
+    }
+    size_t preOff = 0;
+    uint64_t totalRead = preRead.size();
+    auto readExactFn = [&](void* dst, size_t n) -> bool {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        if (preOff < preRead.size()) {
+            size_t avail = preRead.size() - preOff;
+            size_t take = std::min(avail, n);
+            std::memcpy(p, preRead.data() + preOff, take);
+            preOff += take;
+            got += take;
+        }
+        while (got < n) {
+            if (totalRead >= contentLen) return false;
+            uint64_t remStream = contentLen - totalRead;
+            int want = static_cast<int>(std::min<uint64_t>(n - got, std::min<uint64_t>(remStream, 65536u)));
+            int r = recv(s, reinterpret_cast<char*>(p + got), want, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+            totalRead += static_cast<uint64_t>(r);
+        }
+        return true;
+    };
+
+    std::wstring stagingRoot = get_clip_files_staging_root_w();
+    UnpackedD2xfResult unpacked;
+    if (!unpack_d2xf_stream_to_staging(stagingRoot, readExactFn, unpacked, errOut)) {
+        return false;
+    }
+    if (!set_clipboard_hdrop_paths(unpacked.top_level_paths, unpacked.hash,
+                                   unpacked.total_bytes, unpacked.entry_count, doPaste)) {
+        errOut = "clipboard_hdrop_set_failed";
+        return false;
+    }
+    prune_old_clip_staging_dirs(stagingRoot);
+    DESK2XR_LOG_INFO("[clipboard] Received D2XF files bundle -> CF_HDROP ready: entries=%u bytes=%llu hash=%s",
+                     unpacked.entry_count, static_cast<unsigned long long>(unpacked.total_bytes), unpacked.hash.c_str());
+    return true;
+}
+
+inline bool test_d2xf_bundle_and_security_self_test() {
+    // 1. Path traversal / ADS / reserved device name checks
+    if (is_safe_d2xf_rel_path("../pwn.txt") ||
+        is_safe_d2xf_rel_path("folder/../pwn.txt") ||
+        is_safe_d2xf_rel_path("C:/pwn.txt") ||
+        is_safe_d2xf_rel_path("foo:Zone.Identifier") ||
+        is_safe_d2xf_rel_path("CON.txt") ||
+        is_safe_d2xf_rel_path("sub/LPT1") ||
+        is_safe_d2xf_rel_path("/abs.txt") ||
+        !is_safe_d2xf_rel_path("folder/sub/hello world.txt")) {
+        return false;
+    }
+
+    // 2. Temp staging roundtrip without mutating live clipboard
+    wchar_t tmpRoot[MAX_PATH]{};
+    DWORD n = GetTempPathW(MAX_PATH, tmpRoot);
+    if (n == 0) return false;
+    std::wstring testBase = std::wstring(tmpRoot, n) + L"Desk2XRD2xfTest_" + std::to_wstring(GetCurrentProcessId());
+    remove_directory_recursive_safe_w(testBase);
+    if (!CreateDirectoryW(testBase.c_str(), nullptr)) return false;
+
+    auto appendPod = [](std::vector<uint8_t>& buf, const auto& val) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&val);
+        buf.insert(buf.end(), p, p + sizeof(val));
+    };
+
+    std::vector<uint8_t> wire;
+    D2xfWireHeader wh{ D2XF_MAGIC, 1u, 3u, 0u };
+    appendPod(wire, wh);
+
+    const std::string dirRel = "proj";
+    const uint32_t endM = D2XF_END_MAGIC;
+    D2xfEntryHeader eDir{ 1u, 0u, static_cast<uint16_t>(dirRel.size()), 0ULL, 0ULL };
+    appendPod(wire, eDir);
+    wire.insert(wire.end(), dirRel.begin(), dirRel.end());
+    appendPod(wire, endM);
+
+    const std::string f1Rel = "proj/readme.txt";
+    const std::string f1Data = "Hello Desk2XR Files!";
+    D2xfEntryHeader eF1{ 0u, 1u, static_cast<uint16_t>(f1Rel.size()), 0ULL, f1Data.size() };
+    appendPod(wire, eF1);
+    wire.insert(wire.end(), f1Rel.begin(), f1Rel.end());
+    wire.insert(wire.end(), f1Data.begin(), f1Data.end());
+    appendPod(wire, endM);
+
+    const std::string f2Rel = "solo.bin";
+    const std::string f2Data = "\x01\x02\x03\x04";
+    D2xfEntryHeader eF2{ 0u, 0u, static_cast<uint16_t>(f2Rel.size()), 0ULL, f2Data.size() };
+    appendPod(wire, eF2);
+    wire.insert(wire.end(), f2Rel.begin(), f2Rel.end());
+    wire.insert(wire.end(), f2Data.begin(), f2Data.end());
+    appendPod(wire, endM);
+
+    size_t off = 0;
+    auto memReader = [&](void* dst, size_t want) -> bool {
+        if (off + want > wire.size()) return false;
+        std::memcpy(dst, wire.data() + off, want);
+        off += want;
+        return true;
+    };
+
+    UnpackedD2xfResult res;
+    std::string err;
+    if (!unpack_d2xf_stream_to_staging(testBase, memReader, res, err) ||
+        res.entry_count != 3u || res.total_bytes != f1Data.size() + f2Data.size() ||
+        res.top_level_paths.size() != 2u || res.hash.size() != 16u) {
+        remove_directory_recursive_safe_w(testBase);
+        return false;
+    }
+
+    // Verify reverse manifest scan produces the exact same canonical hash (echo-proof)
+    D2xfManifest reverseManifest;
+    if (!collect_hdrop_manifest(res.top_level_paths, reverseManifest) ||
+        reverseManifest.hash != res.hash ||
+        reverseManifest.total_bytes != res.total_bytes) {
+        remove_directory_recursive_safe_w(testBase);
+        return false;
+    }
+
+    HGLOBAL hDrop = build_cf_hdrop_hglobal(res.top_level_paths);
+    if (!hDrop) {
+        remove_directory_recursive_safe_w(testBase);
+        return false;
+    }
+    auto* df = static_cast<const DROPFILES*>(GlobalLock(hDrop));
+    bool hdropOk = (df && df->pFiles == sizeof(DROPFILES) && df->fWide == TRUE);
+    GlobalUnlock(hDrop);
+    GlobalFree(hDrop);
+
+    // 3. Reject corrupted ENDF canary
+    std::vector<uint8_t> badWire = wire;
+    badWire[badWire.size() - 1] ^= 0xFFu;
+    size_t badOff = 0;
+    auto badReader = [&](void* dst, size_t want) -> bool {
+        if (badOff + want > badWire.size()) return false;
+        std::memcpy(dst, badWire.data() + badOff, want);
+        badOff += want;
+        return true;
+    };
+    UnpackedD2xfResult badRes;
+    std::string badErr;
+    bool rejectedBad = !unpack_d2xf_stream_to_staging(testBase, badReader, badRes, badErr);
+
+    remove_directory_recursive_safe_w(testBase);
+    return hdropOk && rejectedBad;
 }
 
 } // namespace desk2xr

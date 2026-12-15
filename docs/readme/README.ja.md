@@ -31,7 +31,7 @@ Full Space に閉じこもらず、YouTube XR やブラウザなど他の Androi
   <img src="../assets/demo.gif" alt="XREAL AURA の Home Space 上で複数 PC 固有色枠・OS横断キーマウ入力・AURA スクショ自動 PC 貼付を実演する Desk2XR デモ" width="100%">
 </p>
 <details>
-<summary>📸 その他のスクリーンショット（QRペアリング・空間モニター配置）</summary>
+<summary>その他のスクリーンショット（QRペアリング・空間モニター配置）</summary>
 <br>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA の Home Space 上で YouTube XR と複数の Windows 物理・仮想モニターを同時表示する Desk2XR" width="100%">

@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <windns.h>
 
 #include "sources.hpp"
@@ -162,6 +163,134 @@ inline std::string ipv4_list_to_json(const std::vector<std::string>& ips) {
     }
     oss << "]";
     return oss.str();
+}
+
+inline std::string string_list_to_json(const std::vector<std::string>& items) {
+    return ipv4_list_to_json(items);
+}
+
+struct WolNetworkInfo {
+    std::vector<std::string> macs;
+    std::vector<std::string> broadcasts;
+};
+
+inline std::string format_mac_colon_upper(const uint8_t* bytes, size_t len) {
+    if (!bytes || len != 6) return {};
+    bool allZero = true;
+    bool allFf = true;
+    for (size_t i = 0; i < 6; ++i) {
+        if (bytes[i] != 0x00) allZero = false;
+        if (bytes[i] != 0xFF) allFf = false;
+    }
+    if (allZero || allFf) return {};
+    if ((bytes[0] & 0x01u) != 0u) return {}; // reject multicast/group MAC
+    char buf[18]{};
+    std::snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+    return std::string(buf, 17);
+}
+
+inline std::string compute_directed_broadcast_ipv4(uint32_t ipHostOrder, uint8_t prefixLen) {
+    if (prefixLen < 8 || prefixLen > 30) return {};
+    if ((ipHostOrder >> 24) == 127u) return {};
+    if ((ipHostOrder & 0xFFFF0000u) == 0xA9FE0000u) return {}; // 169.254.0.0/16
+    if ((ipHostOrder & 0xFFC00000u) == 0x64400000u) return {}; // 100.64.0.0/10 (Tailscale/CGNAT)
+    uint32_t mask = (~0u) << (32u - prefixLen);
+    uint32_t bcastHost = ipHostOrder | (~mask);
+    in_addr addr{};
+    addr.s_addr = htonl(bcastHost);
+    char buf[INET_ADDRSTRLEN]{};
+    if (!inet_ntop(AF_INET, &addr, buf, sizeof(buf))) return {};
+    return std::string(buf);
+}
+
+inline WolNetworkInfo get_local_wol_network_info() {
+    WolNetworkInfo info;
+    struct RankedMac {
+        std::string mac;
+        int rank;
+    };
+    std::vector<RankedMac> ranked;
+
+    ULONG bufLen = 16384;
+    std::vector<uint8_t> buf(bufLen);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(bufLen);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen);
+    }
+    if (rc != NO_ERROR) return info;
+
+    for (auto* aa = addrs; aa != nullptr; aa = aa->Next) {
+        if (aa->IfType != IF_TYPE_ETHERNET_CSMACD && aa->IfType != IF_TYPE_IEEE80211) continue;
+        if (aa->PhysicalAddressLength != 6) continue;
+
+        MIB_IF_ROW2 ifRow{};
+        ifRow.InterfaceLuid = aa->Luid;
+        if (GetIfEntry2(&ifRow) != NO_ERROR) continue;
+        if (ifRow.InterfaceAndOperStatusFlags.HardwareInterface == FALSE) continue;
+
+        std::string mac = format_mac_colon_upper(aa->PhysicalAddress, aa->PhysicalAddressLength);
+        if (!mac.empty()) {
+            int rank = (aa->IfType == IF_TYPE_ETHERNET_CSMACD)
+                ? ((aa->OperStatus == IfOperStatusUp) ? 0 : 1)
+                : ((aa->OperStatus == IfOperStatusUp) ? 2 : 3);
+            if (rank <= 2) {
+                ranked.push_back({ mac, rank });
+            }
+        }
+
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (is_usb_or_p2p_adapter(aa)) continue;
+
+        for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+            uint32_t ipHost = ntohl(sin->sin_addr.s_addr);
+            std::string bcast = compute_directed_broadcast_ipv4(ipHost, ua->OnLinkPrefixLength);
+            if (!bcast.empty() &&
+                std::find(info.broadcasts.begin(), info.broadcasts.end(), bcast) == info.broadcasts.end()) {
+                info.broadcasts.push_back(std::move(bcast));
+            }
+        }
+    }
+
+    std::stable_sort(ranked.begin(), ranked.end(), [](const RankedMac& a, const RankedMac& b) {
+        return a.rank < b.rank;
+    });
+    for (const auto& r : ranked) {
+        if (std::find(info.macs.begin(), info.macs.end(), r.mac) == info.macs.end()) {
+            info.macs.push_back(r.mac);
+        }
+    }
+    return info;
+}
+
+inline bool test_wol_discovery_helpers_self_test() {
+    const uint8_t validMac[6] = { 0x00, 0x53, 0x00, 0x11, 0x22, 0x33 };
+    if (format_mac_colon_upper(validMac, 6) != "00:53:00:11:22:33") return false;
+    const uint8_t zeroMac[6] = { 0, 0, 0, 0, 0, 0 };
+    const uint8_t mcastMac[6] = { 0x01, 0x53, 0x00, 0x11, 0x22, 0x33 };
+    const uint8_t bcastMac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    if (!format_mac_colon_upper(zeroMac, 6).empty()) return false;
+    if (!format_mac_colon_upper(mcastMac, 6).empty()) return false;
+    if (!format_mac_colon_upper(bcastMac, 6).empty()) return false;
+
+    if (compute_directed_broadcast_ipv4(0xC000020Au, 24) != "192.0.2.255") return false;
+    if (!compute_directed_broadcast_ipv4(0x64400005u, 10).empty()) return false;
+    if (!compute_directed_broadcast_ipv4(0x7F000001u, 8).empty()) return false;
+
+    std::string j = string_list_to_json({ "00:53:00:11:22:33" });
+    if (j != "[\"00:53:00:11:22:33\"]") return false;
+
+    WolNetworkInfo live = get_local_wol_network_info();
+    for (const auto& m : live.macs) {
+        if (m.size() != 17) return false;
+    }
+    return true;
 }
 
 class MdnsAdvertiser {

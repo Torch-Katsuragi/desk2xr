@@ -31,7 +31,7 @@ Instead of locking you inside an isolated Full Space environment, Desk2XR lets y
   <img src="docs/assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
 </p>
 <details>
-<summary>📸 More Screenshots (One-Scan QR Pairing &amp; Spatial Monitor Layout)</summary>
+<summary>More Screenshots (One-Scan QR Pairing &amp; Spatial Monitor Layout)</summary>
 <br>
 <p align="center">
   <img src="docs/assets/homespace-multimonitor.jpg" alt="Desk2XR running multiple Windows 11 physical and virtual monitors alongside native YouTube XR in XREAL AURA Home Space" width="100%">

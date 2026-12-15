@@ -34,7 +34,7 @@
 </p>
 
 <details>
-<summary>📸 更多截图（一键扫码配对与空间显示器布局）</summary>
+<summary>更多截图（一键扫码配对与空间显示器布局）</summary>
 <br>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="Android XR Home Space 中的扫码配对与空间显示器布局画面" width="100%">

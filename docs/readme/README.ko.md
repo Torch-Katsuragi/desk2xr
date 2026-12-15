@@ -34,7 +34,7 @@ Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니�
 </p>
 
 <details>
-<summary>📸 추가 스크린샷 (QR 페어링 및 공간 모니터 배치)</summary>
+<summary>추가 스크린샷 (QR 페어링 및 공간 모니터 배치)</summary>
 <br>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="Android XR Home Space의 QR 페어링 및 공간 모니터 배치 화면" width="100%">

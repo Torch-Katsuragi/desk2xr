@@ -110,6 +110,9 @@ class ClipboardImageProvider : ContentProvider() {
 
 object ClipboardSyncCoordinator {
     const val MAX_SYNC_BYTES = 10 * 1024 * 1024
+    private const val AUTO_FILE_SYNC_MAX_BYTES = 32L * 1024L * 1024L
+    private const val MANUAL_FILE_SYNC_MAX_BYTES = 64L * 1024L * 1024L
+    private const val WIRELESS_RELAY_PACE_BPS = 4L * 1024L * 1024L // 32 Mbps
     const val PREF_AUTO_SYNC_SCREENSHOTS = "auto_sync_xr_screenshots"
     private const val POLL_INTERVAL_MS = 1200L
 
@@ -123,6 +126,9 @@ object ClipboardSyncCoordinator {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "desk2xr-clipsync").apply { isDaemon = true }
+    }
+    private val fileRelayExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "desk2xr-fileclip").apply { isDaemon = true }
     }
     private val initialized = AtomicBoolean(false)
     private val screenshotObserverRegistered = AtomicBoolean(false)
@@ -180,8 +186,14 @@ object ClipboardSyncCoordinator {
                         for (ep in endpoints) {
                             try {
                                 val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
+                                if (st.macs.isNotEmpty() || st.wolBroadcasts.isNotEmpty()) {
+                                    HostStore.updateWolInfo(
+                                        app.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE),
+                                        ep.hostKey, st.macs, st.wolBroadcasts
+                                    )
+                                }
                                 if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
-                                    handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false)
+                                    handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false, filesBytes = st.clipFilesBytes)
                                 }
                             } catch (_: Exception) {
                             }
@@ -384,7 +396,7 @@ object ClipboardSyncCoordinator {
                 try {
                     val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
                     if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
-                        handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false)
+                        handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false, filesBytes = st.clipFilesBytes)
                     }
                 } catch (_: Exception) {
                 }
@@ -453,6 +465,7 @@ object ClipboardSyncCoordinator {
         kind: String,
         hash: String,
         isInstantPush: Boolean,
+        filesBytes: Long = 0L,
     ) {
         if (hash.isEmpty() || kind == "none") return
         synchronized(syncLock) {
@@ -465,6 +478,17 @@ object ClipboardSyncCoordinator {
             }
             if (!isInstantPush && hash == prevHostHash) return
             if (hash == lastGlobalHash) return
+        }
+
+        if (kind == "files") {
+            val targets = collectActiveEndpoints().filter { it.hostKey != host.hostKey }
+            if (targets.isEmpty()) return
+            if (filesBytes > AUTO_FILE_SYNC_MAX_BYTES) return
+            val ctx = appCtx ?: return
+            fileRelayExecutor.execute {
+                relayFilesBetweenHosts(ctx, host, hash)
+            }
+            return
         }
 
         val payload = try {
@@ -497,6 +521,59 @@ object ClipboardSyncCoordinator {
             hash = actualHash,
             excludeHostKey = host.hostKey,
         )
+    }
+
+    private fun relayFilesBetweenHosts(
+        context: Context,
+        sourceHost: SyncHostEndpoint,
+        expectedHash: String,
+    ) {
+        val targets = collectActiveEndpoints().filter { it.hostKey != sourceHost.hostKey }
+        if (targets.isEmpty()) return
+        synchronized(syncLock) {
+            if (expectedHash == lastGlobalHash) return
+        }
+        val tmpFile = File(context.cacheDir, "clip_files_relay_${System.nanoTime()}.d2xf")
+        try {
+            val hasWireless = sourceHost.ip != "127.0.0.1" || targets.any { it.ip != "127.0.0.1" }
+            val paceBps = if (hasWireless) WIRELESS_RELAY_PACE_BPS else 0L
+            val actualHash = Desk2XRProtocol.downloadHostClipboardFilesToFile(
+                ip = sourceHost.ip,
+                port = sourceHost.port,
+                token = sourceHost.token,
+                destFile = tmpFile,
+                maxBytes = AUTO_FILE_SYNC_MAX_BYTES + 262144L,
+                paceBytesPerSec = paceBps,
+            )?.ifEmpty { expectedHash } ?: return
+
+            if (!tmpFile.exists() || tmpFile.length() <= 0L) return
+            synchronized(syncLock) {
+                hostKnownHashes[sourceHost.hostKey] = actualHash
+                if (actualHash == lastGlobalHash) return
+                lastGlobalHash = actualHash
+            }
+            val latestTargets = collectActiveEndpoints().filter { it.hostKey != sourceHost.hostKey }
+            for (target in latestTargets) {
+                hostKnownHashes[target.hostKey] = actualHash
+                try {
+                    Desk2XRProtocol.uploadHostClipboardFilesFromFile(
+                        ip = target.ip,
+                        port = target.port,
+                        token = target.token,
+                        srcFile = tmpFile,
+                        paste = false,
+                        paceBytesPerSec = paceBps,
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                if (tmpFile.exists()) tmpFile.delete()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun fanOutToHosts(

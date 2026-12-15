@@ -34,7 +34,7 @@ Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans ph
 </p>
 
 <details>
-<summary>📸 Plus de captures d'écran (appairage QR &amp; disposition spatiale)</summary>
+<summary>Plus de captures d'écran (appairage QR &amp; disposition spatiale)</summary>
 <br>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="Appairage QR et disposition spatiale des moniteurs dans Android XR Home Space" width="100%">

@@ -34,7 +34,7 @@ Anstatt Sie in einen isolierten Full-Space-Modus zu sperren, platziert Desk2XR p
 </p>
 
 <details>
-<summary>📸 Weitere Screenshots (QR-Kopplung &amp; räumliches Monitor-Layout)</summary>
+<summary>Weitere Screenshots (QR-Kopplung &amp; räumliches Monitor-Layout)</summary>
 <br>
 <p align="center">
   <img src="../assets/qr-pairing-layout.jpg" alt="Desk2XR QR-Kopplung und räumliche Monitoranordnung im Android XR Home Space" width="100%">

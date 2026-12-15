@@ -440,6 +440,7 @@ public:
     bool is_vdd_installed() const { return m_displayMgr.is_vdd_available(); }
 
     void force_restore_displays() {
+        ScreenToolsManager::instance().clear_blackout();
         std::string err;
         m_displayMgr.set_ar_only_mode(false, 0, err);
     }
@@ -478,6 +479,7 @@ public:
     void stop() {
         m_stop.store(true);
         ClipboardWatcher::instance().stop();
+        ScreenToolsManager::instance().stop();
         HostUpdater::instance().stop();
         m_usbBridge.stop();
         m_mdns.stop();
@@ -496,6 +498,7 @@ public:
 
     bool run() {
         HostUpdater::instance().start_background_checker();
+        ScreenToolsManager::instance().start();
         ClipboardWatcher::instance().start([](const ClipboardSnapshot&) {
             PcKeyboardBridgeSession::notify_local_clipboard_changed();
         });
@@ -809,7 +812,7 @@ private:
         }
 
         std::string headerBlock = req.substr(0, headerEnd);
-        std::string body = req.substr(headerEnd + 4);
+        std::string preBody = req.substr(headerEnd + 4);
 
         size_t firstLineEnd = headerBlock.find("\r\n");
         std::string firstLine = (firstLineEnd == std::string::npos) ? headerBlock : headerBlock.substr(0, firstLineEnd);
@@ -821,29 +824,32 @@ private:
         size_t qPos = path.find('?');
         if (qPos != std::string::npos) path = path.substr(0, qPos);
 
-        size_t clPos = headerBlock.find("Content-Length:");
-        if (clPos == std::string::npos) clPos = headerBlock.find("content-length:");
-        if (clPos != std::string::npos) {
-            size_t eol = headerBlock.find("\r\n", clPos);
-            long long contentLen = std::atoll(headerBlock.substr(clPos + 15, eol - (clPos + 15)).c_str());
-            const size_t maxBodyBytes = (path == "/api/clipboard") ? MAX_CLIPBOARD_HTTP_BODY : 65536u;
-            if (contentLen > static_cast<long long>(maxBodyBytes)) {
+        auto parseContentLength = [&]() -> long long {
+            std::string clVal = extract_header_value(headerBlock, "content-length");
+            if (clVal.empty()) return 0LL;
+            return std::atoll(clVal.c_str());
+        };
+        auto readFullBody = [&](size_t maxBodyBytes, std::string& outBody) -> bool {
+            outBody = preBody;
+            long long cl = parseContentLength();
+            if (cl < 0 || cl > static_cast<long long>(maxBodyBytes)) {
                 send_http_json(s, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
-                return;
+                return false;
             }
-            if (contentLen > 0) {
-                size_t want = static_cast<size_t>(contentLen);
-                body.reserve(want);
+            if (cl > 0) {
+                size_t want = static_cast<size_t>(cl);
+                outBody.reserve(want);
                 std::vector<char> bodyBuf(32768);
-                while (body.size() < want) {
-                    size_t rem = want - body.size();
+                while (outBody.size() < want) {
+                    size_t rem = want - outBody.size();
                     int toRead = static_cast<int>(std::min<size_t>(rem, bodyBuf.size()));
                     int n = recv(s, bodyBuf.data(), toRead, 0);
                     if (n <= 0) break;
-                    body.append(bodyBuf.data(), static_cast<size_t>(n));
+                    outBody.append(bodyBuf.data(), static_cast<size_t>(n));
                 }
             }
-        }
+            return true;
+        };
 
         if (method == "GET" && path == "/api/info") {
             auto addrs = get_local_ipv4_addresses();
@@ -871,6 +877,8 @@ private:
                 send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"host_locked\"}");
                 return;
             }
+            std::string body;
+            if (!readFullBody(4096u, body)) return;
             std::string pin = extract_json_string(body, "pin");
             std::string otk = extract_json_string(body, "otk");
             std::string devName = extract_json_string(body, "device_name");
@@ -915,6 +923,7 @@ private:
                 onPairedCb = m_onPairedCallback;
 
                 auto addrs = get_local_ipv4_addresses();
+                auto wol = get_cached_wol_network_info();
                 bool usbWired = is_wired_usb_client_ip(clientIp);
                 bool vdd = m_displayMgr.is_vdd_available();
                 std::string codec = detect_recommended_codec();
@@ -929,6 +938,8 @@ private:
                     << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                     << "\"vdd_available\":" << (vdd ? "true" : "false") << ","
                     << "\"recommended_codec\":\"" << codec << "\","
+                    << "\"macs\":" << string_list_to_json(wol.macs) << ","
+                    << "\"wol_broadcasts\":" << string_list_to_json(wol.broadcasts) << ","
                     << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 respJson = oss.str();
             }
@@ -947,6 +958,7 @@ private:
             return;
         }
 
+        // Authenticate BEFORE reading any remaining request body to prevent pre-auth memory DoS
         std::string authToken;
         if (!is_authorized(headerBlock, target, &authToken)) {
             DESK2XR_LOG_WARN("[http] 401 Unauthorized %s %s from=%s", method.c_str(), path.c_str(), clientIp.c_str());
@@ -955,16 +967,45 @@ private:
         }
         m_displayMgr.touch_activity();
 
+        if (method == "POST" && path == "/api/clipboard/files") {
+            long long cl = parseContentLength();
+            if (cl <= 0 || cl > static_cast<long long>(MAX_FILE_CLIPBOARD_SYNC_BYTES + 262144u)) {
+                send_http_json(s, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
+                return;
+            }
+            bool doPaste = (get_query_param(target, "paste") == "1");
+            std::string err;
+            if (!receive_and_set_clipboard_files_d2xf(s, preBody, static_cast<uint64_t>(cl), doPaste, err)) {
+                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", "{\"ok\":true}");
+            }
+            return;
+        }
+
+        std::string body;
+        {
+            const size_t maxBodyBytes = (path == "/api/clipboard") ? MAX_CLIPBOARD_HTTP_BODY : 65536u;
+            if (!readFullBody(maxBodyBytes, body)) return;
+        }
+
         if (method == "GET" && path == "/api/ping") {
             auto upd = HostUpdater::instance().snapshot();
             auto clip = ClipboardWatcher::instance().snapshot();
+            auto wol = get_cached_wol_network_info();
             std::ostringstream oss;
             oss << "{\"ok\":true,\"ar_only_mode\":"
                 << (m_displayMgr.is_ar_only_mode() ? "true," : "false,")
+                << "\"physical_blackout\":"
+                << (ScreenToolsManager::instance().is_blackout_enabled() ? "true," : "false,")
                 << upd.to_json_fields()
                 << ",\"clip_seq\":" << clip.seq
                 << ",\"clip_kind\":\"" << json_escape(clip.kind) << "\""
-                << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\"}";
+                << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\""
+                << ",\"clip_files_bytes\":" << clip.files_total_bytes
+                << ",\"clip_files_count\":" << clip.files_count
+                << ",\"macs\":" << string_list_to_json(wol.macs)
+                << ",\"wol_broadcasts\":" << string_list_to_json(wol.broadcasts) << "}";
             send_http_json(s, 200, "OK", oss.str());
             return;
         }
@@ -1161,6 +1202,27 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/display/identify") {
+            std::string id = extract_json_string(body, "id");
+            int dur = extract_json_int(body, "duration_ms", 2000);
+            ScreenToolsManager::instance().identify(id, static_cast<uint32_t>(std::clamp(dur, 500, 8000)));
+            send_http_json(s, 200, "OK", "{\"ok\":true}");
+            return;
+        }
+
+        if (method == "POST" && path == "/api/display/blackout") {
+            bool enabled = extract_json_bool(body, "enabled", true);
+            std::string err;
+            if (!ScreenToolsManager::instance().set_blackout(enabled, err)) {
+                int code = (err == "os_build_below_19041" || err == "no_physical_monitors") ? 400 : 500;
+                const char* statusText = (code == 400) ? "Bad Request" : "Internal Server Error";
+                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return;
+        }
+
         if (method == "POST" && path == "/api/display/fit_window") {
             std::string id = extract_json_string(body, "id");
             auto fit = m_displayMgr.fit_overflowing_windows(id);
@@ -1261,13 +1323,32 @@ private:
             return;
         }
 
+        if (method == "GET" && path == "/api/clipboard/files") {
+            bool noFiles = false;
+            if (!stream_clipboard_files_d2xf(s, noFiles)) {
+                if (noFiles) {
+                    static const char kNoContent[] = "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    send_all(s, kNoContent, sizeof(kNoContent) - 1);
+                } else {
+                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_files_failed\"}");
+                }
+            }
+            return;
+        }
+
         if (method == "GET" && path == "/api/clipboard") {
             if (get_query_param(target, "accept") == "any") {
                 std::string mime;
                 std::vector<uint8_t> bytes;
                 std::string hash;
-                if (!ClipboardWatcher::instance().fetch_current_payload(mime, bytes, hash)) {
-                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
+                bool isFiles = false;
+                if (!ClipboardWatcher::instance().fetch_current_payload(mime, bytes, hash, &isFiles)) {
+                    if (isFiles) {
+                        static const char kNoContent[] = "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        send_all(s, kNoContent, sizeof(kNoContent) - 1);
+                    } else {
+                        send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
+                    }
                 } else {
                     std::string extraHdr = hash.empty() ? "" : ("X-Desk2XR-Clip-Hash: " + hash + "\r\n");
                     send_http_binary(s, mime.empty() ? "text/plain; charset=utf-8" : mime.c_str(),
@@ -2351,6 +2432,27 @@ private:
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;
     std::atomic<bool> m_stop{ false };
+    WolNetworkInfo get_cached_wol_network_info() {
+        auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(m_wolCacheMtx);
+            if (m_wolCachedValid && (now - m_wolCachedAt) < std::chrono::seconds(30)) {
+                return m_wolCached;
+            }
+        }
+        WolNetworkInfo fresh = get_local_wol_network_info();
+        std::lock_guard<std::mutex> lk(m_wolCacheMtx);
+        m_wolCached = fresh;
+        m_wolCachedAt = std::chrono::steady_clock::now();
+        m_wolCachedValid = true;
+        return fresh;
+    }
+
+    std::mutex m_wolCacheMtx;
+    WolNetworkInfo m_wolCached;
+    std::chrono::steady_clock::time_point m_wolCachedAt{};
+    bool m_wolCachedValid = false;
+
     std::atomic<bool> m_hostShutdownAnnounced{ false };
     std::atomic<bool> m_hostShutdownConfirmed{ false };
 };

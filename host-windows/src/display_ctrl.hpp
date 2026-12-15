@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include "sources.hpp"
+#include "screen_tools_win.hpp"
 #include "sys_bridge_win.hpp"
 #include "logger_win.hpp"
 
@@ -545,10 +546,12 @@ public:
             else phys++;
         }
         bool arOnly = m_arOnlyMode.load() && (phys == 0);
+        bool blackout = ScreenToolsManager::instance().is_blackout_enabled() && !arOnly && (phys > 0);
         std::ostringstream oss;
         oss << "{\"ok\":true"
             << ",\"vdd_available\":" << (is_vdd_available() ? "true" : "false")
             << ",\"ar_only_mode\":" << (arOnly ? "true" : "false")
+            << ",\"physical_blackout\":" << (blackout ? "true" : "false")
             << ",\"virtual_count\":" << virt
             << ",\"physical_active_count\":" << phys
             << "}";
@@ -1196,6 +1199,7 @@ public:
     }
 
     bool disconnect_to_normal_physical(std::string& errOut) {
+        ScreenToolsManager::instance().clear_blackout();
         bool ok = true;
         if (m_arOnlyMode.load()) {
             ok = set_ar_only_mode(false, 0, errOut);
@@ -2490,6 +2494,23 @@ private:
             if (m_stop.load()) break;
             if (!m_arOnlyMode.load()) {
                 if ((++idleTick % 4) != 0) continue;
+                if (ScreenToolsManager::instance().is_blackout_enabled()) {
+                    bool hasActive = (m_activeStreamsFn && m_activeStreamsFn() > 0);
+                    if (hasActive) {
+                        touch_activity();
+                    } else {
+                        auto nowBlk = std::chrono::steady_clock::now();
+                        std::chrono::steady_clock::time_point lastActBlk;
+                        {
+                            std::lock_guard<std::mutex> actLk(m_activityMutex);
+                            lastActBlk = m_lastClientActivity;
+                        }
+                        if ((nowBlk - lastActBlk) > std::chrono::seconds(15)) {
+                            DESK2XR_LOG_INFO("[blackout] Idle timeout (15s without active stream) -> restored physical display visibility");
+                            ScreenToolsManager::instance().clear_blackout();
+                        }
+                    }
+                }
                 int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
                 if (!query_ccd_counts(availPhys, activePhys, availVirt, activeVirt)) continue;
 
@@ -2646,6 +2667,7 @@ private:
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == WM_HOTKEY && msg.wParam == 1) {
                 DESK2XR_LOG_WARN("[display] Emergency hotkey Ctrl+Alt+Shift+R pressed -> restoring physical displays");
+                ScreenToolsManager::instance().clear_blackout();
                 std::string err;
                 set_ar_only_mode(false, 0, err);
                 MessageBeep(MB_OK);
