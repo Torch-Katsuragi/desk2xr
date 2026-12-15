@@ -3013,14 +3013,8 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), finalRes)
-                if (didAutoRestore && finalSt?.arOnlyMode == true && StreamWindowRegistry.openCountForHost(activeHostKey) == 0) {
-                    for (m in finalRes.monitors.filter { it.isVirtual }) {
-                        val uri = StreamWindowRegistry.buildUri(activeHostKey, "monitor", m.id)
-                        if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                            val lbl = "Monitor ${m.id}: ${m.name}"
-                            openStreamWindow(activeHost.ip, "monitor", m.id, lbl, m.width, m.height)
-                        }
-                    }
+                if (didAutoRestore && finalSt?.arOnlyMode == true && StreamWindowRegistry.openMonitorCountForHost(activeHostKey) == 0) {
+                    openMonitorBatch(activeHost.ip, activeHostKey, finalRes.monitors.filter { it.isVirtual }, finalRes.monitors)
                 }
                 if (finalSt != null) {
                     lastDisplayState = finalSt
@@ -3940,13 +3934,7 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 applyTopologyRefreshResult(ip, rSt, rRes)
                 if (rSt.arOnlyMode) {
-                    for (m in rRes.monitors.filter { it.isVirtual }) {
-                        val uri = StreamWindowRegistry.buildUri(hKey, "monitor", m.id)
-                        if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                            val lbl = "Monitor ${m.id}: ${m.name}"
-                            openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
-                        }
-                    }
+                    openMonitorBatch(ip, hKey, rRes.monitors.filter { it.isVirtual }, rRes.monitors)
                     refreshToggleStates()
                 }
             } catch (e: Exception) {
@@ -4274,6 +4262,7 @@ class LauncherActivity : AppCompatActivity() {
                     StreamWindowRegistry.notifyTransportChanged(currentHostKey(), activeHost.ip, activeTok, activeHost.isUsbWired)
                 }
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
+                StreamWindowRegistry.notifyHostMonitorLayoutUpdated(currentHostKey(), res.monitors)
                 if (st != null) {
                     lastDisplayState = st
                     updateDisplayControlUi(st)
@@ -4599,13 +4588,7 @@ class LauncherActivity : AppCompatActivity() {
                     HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, rSt.arOnlyMode, rRes.monitors)
                     applyTopologyRefreshResult(ip, rSt, rRes)
                     if (rSt.arOnlyMode) {
-                        for (m in rRes.monitors.filter { it.isVirtual }) {
-                            val uri = StreamWindowRegistry.buildUri(hKey, "monitor", m.id)
-                            if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                                val lbl = "Monitor ${m.id}: ${m.name}"
-                                openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
-                            }
-                        }
+                        openMonitorBatch(ip, hKey, rRes.monitors.filter { it.isVirtual }, rRes.monitors)
                         refreshToggleStates()
                     }
                     Toast.makeText(
@@ -4970,13 +4953,7 @@ class LauncherActivity : AppCompatActivity() {
                 HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, st.arOnlyMode, res.monitors)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, hKey, res)
         if (targetArOnly) {
-                    for (m in res.monitors.filter { it.isVirtual }) {
-                        val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", m.id)
-                        if (!StreamWindowRegistry.isOpen(this@LauncherActivity, uri)) {
-                            val lbl = "Monitor ${m.id}: ${m.name}"
-                            openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
-                        }
-                    }
+                    openMonitorBatch(ip, currentHostKey(), res.monitors.filter { it.isVirtual }, res.monitors)
                 }
                 syncSettingsCoordinatorSnapshot()
                 renderSources(ip, res)
@@ -5016,6 +4993,7 @@ class LauncherActivity : AppCompatActivity() {
         lastConnectedIp = ip
         syncSettingsCoordinatorSnapshot()
         StreamWindowRegistry.reconcileWithSources(this, currentHostKey(), res)
+        StreamWindowRegistry.notifyHostMonitorLayoutUpdated(currentHostKey(), res.monitors)
         renderSources(ip, res)
         updateBulkMonitorButton()
         refreshToggleStates()
@@ -5524,13 +5502,7 @@ class LauncherActivity : AppCompatActivity() {
                 StreamWindowRegistry.close(this, StreamWindowRegistry.buildUri(hostKey, "monitor", m.id))
             }
         } else {
-            for (m in lastMonitors) {
-                val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", m.id)
-                if (!StreamWindowRegistry.isOpen(this, uri)) {
-                    val lbl = "Monitor ${m.id}: ${m.name}"
-                    openStreamWindow(ip, "monitor", m.id, lbl, m.width, m.height)
-                }
-            }
+            openMonitorBatch(ip, hostKey, lastMonitors, lastMonitors)
         }
         refreshToggleStates()
     }
@@ -5565,11 +5537,66 @@ class LauncherActivity : AppCompatActivity() {
         return w to h
     }
 
-    private fun openStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
+    private fun encodeOverlayMonitorsJson(monitors: List<MonitorItem>): String {
+        val arr = org.json.JSONArray()
+        for (m in monitors) {
+            arr.put(
+                org.json.JSONObject().apply {
+                    put("id", m.id)
+                    put("x", m.x)
+                    put("y", m.y)
+                    put("w", m.width)
+                    put("h", m.height)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun openMonitorBatch(
+        ip: String,
+        hostKey: String,
+        targetsToOpen: List<MonitorItem>,
+        allHostMonitors: List<MonitorItem>,
+    ) {
+        val pendingTargets = targetsToOpen.filter {
+            !StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id))
+        }
+        if (pendingTargets.isEmpty()) return
+        val resultingCount = StreamWindowRegistry.openMonitorCountForHost(hostKey) + pendingTargets.size
+        for (m in pendingTargets) {
+            val lbl = "Monitor ${m.id}: ${m.name}"
+            openStreamWindow(
+                ip = ip,
+                type = "monitor",
+                id = m.id,
+                label = lbl,
+                srcW = m.width,
+                srcH = m.height,
+                batchResultingMonitorCount = resultingCount,
+                overlayMonitors = allHostMonitors,
+            )
+        }
+    }
+
+    private fun openStreamWindow(
+        ip: String,
+        type: String,
+        id: String,
+        label: String,
+        srcW: Int,
+        srcH: Int,
+        batchResultingMonitorCount: Int? = null,
+        overlayMonitors: List<MonitorItem> = lastMonitors,
+    ) {
         val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
         val token = currentToken() ?: return
-        val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
+        val hKey = currentHostKey()
+        val uri = StreamWindowRegistry.buildUri(hKey, type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) return
+        val alreadyOpenMons = StreamWindowRegistry.openMonitorCountForHost(hKey)
+        val resultingMons = batchResultingMonitorCount ?: (if (type == "monitor") alreadyOpenMons + 1 else 0)
+        val showPlacementOverlay = (type == "monitor" && resultingMons >= 2 && overlayMonitors.size >= 2)
         val (boundW, boundH) = clampNativeBounds(srcW, srcH)
         val seq = StreamWindowRegistry.markLaunching(uri)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
@@ -5590,6 +5617,10 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("codec", selectedCodec)
             putExtra("srcWidth", srcW)
             putExtra("srcHeight", srcH)
+            putExtra("showPlacementOverlay", showPlacementOverlay)
+            if (showPlacementOverlay) {
+                putExtra("overlayMonitorsJson", encodeOverlayMonitorsJson(overlayMonitors))
+            }
         }
         val opts = android.app.ActivityOptions.makeBasic().apply {
             launchBounds = android.graphics.Rect(0, 0, boundW, boundH)

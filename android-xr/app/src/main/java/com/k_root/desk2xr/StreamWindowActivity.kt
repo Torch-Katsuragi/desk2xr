@@ -77,7 +77,26 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var imeCatcher: EditText
     private var settingsPageCtrl: MonitorSettingsPageController? = null
     private var settingsMonitorItem: MonitorItem? = null
+    private data class OverlayMonitorBox(
+        val id: String,
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+    )
+
     private var streamWaitBanner: TextView? = null
+    private var placementOverlayView: View? = null
+    private var placementOverlayActive = false
+    private var placementOverlayDismissing = false
+    private var overlayMonitorBoxes: List<OverlayMonitorBox> = emptyList()
+    private var overlaySpawnUptimeMs = 0L
+    private var overlayGainedFocusAfterGrace = false
+    private var baselineSpatialMatrix: FloatArray? = null
+    private var baselineLeashMatrix: FloatArray? = null
+    private var xrSpatialCallbackInstance: Any? = null
+    private var xrLeashTransformCloseable: java.io.Closeable? = null
+    private val panelReleaseDismissRunnable = Runnable { dismissPlacementOverlay() }
     private val hasRenderedFirstFrame = AtomicBoolean(false)
     private val streamDisconnectedOverlay = AtomicBoolean(false)
     private var cachedNullPointerIcon: PointerIcon? = null
@@ -230,6 +249,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             finishAndRemoveTask()
             return
         }
+        val wantPlacementOverlay = !wasRestoredFromKill &&
+            srcType == "monitor" &&
+            intent.getBooleanExtra("showPlacementOverlay", false)
+        if (wantPlacementOverlay) {
+            overlayMonitorBoxes = parseOverlayMonitorsJson(intent.getStringExtra("overlayMonitorsJson"))
+            placementOverlayActive = overlayMonitorBoxes.size >= 2 && overlayMonitorBoxes.any { it.id == srcId }
+            if (placementOverlayActive) {
+                overlaySpawnUptimeMs = SystemClock.uptimeMillis()
+            }
+        }
         title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
@@ -245,6 +274,205 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     fun hostKeyForRegistry(): String = hostKey.ifEmpty { hostIp }
+
+    fun isMonitorStream(): Boolean = (srcType == "monitor")
+
+    private fun isPlacementOverlayShowing(): Boolean =
+        placementOverlayActive && !placementOverlayDismissing && placementOverlayView?.visibility == View.VISIBLE
+
+    private fun parseOverlayMonitorsJson(raw: String?): List<OverlayMonitorBox> {
+        if (raw.isNullOrEmpty()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val list = ArrayList<OverlayMonitorBox>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                val w = o.optInt("w", 0)
+                val h = o.optInt("h", 0)
+                if (id.isNotEmpty() && w > 0 && h > 0) {
+                    list.add(OverlayMonitorBox(id, o.optInt("x", 0), o.optInt("y", 0), w, h))
+                }
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun updateOverlayMonitorLayout(monitors: List<MonitorItem>) {
+        if (!isPlacementOverlayShowing()) return
+        val next = monitors.mapNotNull { m ->
+            if (m.id.isNotEmpty() && m.width > 0 && m.height > 0) {
+                OverlayMonitorBox(m.id, m.x, m.y, m.width, m.height)
+            } else null
+        }
+        if (next.size >= 2 && next.any { it.id == srcId } && next != overlayMonitorBoxes) {
+            overlayMonitorBoxes = next
+            placementOverlayView?.invalidate()
+        }
+    }
+
+    private fun updatePlacementOverlayLayoutSize(pw: Int, ph: Int) {
+        val ov = placementOverlayView ?: return
+        if (pw <= 0 || ph <= 0) return
+        val targetW = (pw * 0.27f).toInt().coerceIn(dp(150), dp(320))
+        val targetH = (ph * 0.27f).toInt().coerceIn(dp(105), dp(220))
+        val lp = (ov.layoutParams as? FrameLayout.LayoutParams) ?: return
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = targetW
+            lp.height = targetH
+            ov.layoutParams = lp
+        }
+    }
+
+    private fun matrixMaxDelta(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size) return Float.MAX_VALUE
+        var maxD = 0f
+        for (i in a.indices) {
+            val d = kotlin.math.abs(a[i] - b[i])
+            if (d > maxD) maxD = d
+        }
+        return maxD
+    }
+
+    private fun startPlacementMoveTracking() {
+        try {
+            val extClass = try {
+                Class.forName("android.extensions.xr.XrExtensions")
+            } catch (_: Throwable) {
+                Class.forName("com.android.extensions.xr.XrExtensions")
+            }
+            val ext = extClass.getDeclaredConstructor().newInstance()
+            xrSpatialCallbackInstance = ext
+            val setSpatialMethod = extClass.methods.firstOrNull {
+                it.name == "setSpatialStateCallback" && it.parameterTypes.size == 3
+            } ?: return
+            val consumerIface = setSpatialMethod.parameterTypes[2]
+
+            fun handleTransformMatrix(mat: FloatArray?, isLeash: Boolean) {
+                if (mat == null || mat.size < 16 || !isPlacementOverlayShowing()) return
+                val elapsed = SystemClock.uptimeMillis() - overlaySpawnUptimeMs
+                if (elapsed < 850L) return
+                val base = if (isLeash) baselineLeashMatrix else baselineSpatialMatrix
+                if (base == null) {
+                    val snap = mat.copyOf()
+                    if (isLeash) baselineLeashMatrix = snap else baselineSpatialMatrix = snap
+                    return
+                }
+                if (matrixMaxDelta(base, mat) > 0.01f) {
+                    val snap = mat.copyOf()
+                    if (isLeash) baselineLeashMatrix = snap else baselineSpatialMatrix = snap
+                    mainHandler.removeCallbacks(panelReleaseDismissRunnable)
+                    mainHandler.postDelayed(panelReleaseDismissRunnable, 380L)
+                }
+            }
+
+            val spatialProxy = java.lang.reflect.Proxy.newProxyInstance(
+                consumerIface.classLoader,
+                arrayOf(consumerIface)
+            ) { _, method, args ->
+                if (method.name == "accept" && isPlacementOverlayShowing()) {
+                    val stateObj = args?.firstOrNull()
+                    if (stateObj != null) {
+                        try {
+                            val matObj = stateObj.javaClass.getMethod("getSceneParentTransform").invoke(stateObj)
+                            val flat = matObj?.javaClass?.getMethod("getFlattenedMatrix")?.invoke(matObj) as? FloatArray
+                            handleTransformMatrix(flat, isLeash = false)
+                        } catch (_: Throwable) {
+                        }
+                        if (xrLeashTransformCloseable == null) {
+                            try {
+                                val leashField = runCatching { stateObj.javaClass.getDeclaredField("mWindowLeashNode") }.getOrNull()
+                                    ?: run {
+                                        val innerField = stateObj.javaClass.getDeclaredField("mSpatialState")
+                                        innerField.isAccessible = true
+                                        val innerObj = innerField.get(stateObj)
+                                        innerObj?.javaClass?.getDeclaredField("mWindowLeashNode")?.let { f -> f to innerObj }
+                                    }
+                                val (fieldRef, targetOwner) = when (leashField) {
+                                    is java.lang.reflect.Field -> leashField to stateObj
+                                    is Pair<*, *> -> (leashField.first as java.lang.reflect.Field) to leashField.second
+                                    else -> null to null
+                                }
+                                if (fieldRef != null && targetOwner != null) {
+                                    fieldRef.isAccessible = true
+                                    val cpmNode = fieldRef.get(targetOwner)
+                                    if (cpmNode != null) {
+                                        val nodeClass = Class.forName("android.extensions.xr.node.Node")
+                                        val ctor = nodeClass.declaredConstructors.firstOrNull {
+                                            it.parameterTypes.size == 1 && it.parameterTypes[0].isAssignableFrom(cpmNode.javaClass)
+                                        }
+                                        val subMethod = nodeClass.methods.firstOrNull {
+                                            it.name == "subscribeToTransform" && it.parameterTypes.size == 2
+                                        }
+                                        if (ctor != null && subMethod != null) {
+                                            ctor.isAccessible = true
+                                            val xrNode = ctor.newInstance(cpmNode)
+                                            val nodeConsIface = subMethod.parameterTypes[1]
+                                            val leashProxy = java.lang.reflect.Proxy.newProxyInstance(
+                                                nodeConsIface.classLoader,
+                                                arrayOf(nodeConsIface)
+                                            ) { _, nm, nargs ->
+                                                if (nm.name == "accept" && isPlacementOverlayShowing()) {
+                                                    val nt = nargs?.firstOrNull()
+                                                    if (nt != null) {
+                                                        try {
+                                                            val m4 = nt.javaClass.getMethod("getTransform").invoke(nt)
+                                                            val flat = m4?.javaClass?.getMethod("getFlattenedMatrix")?.invoke(m4) as? FloatArray
+                                                            handleTransformMatrix(flat, isLeash = true)
+                                                        } catch (_: Throwable) {
+                                                        }
+                                                    }
+                                                }
+                                                null
+                                            }
+                                            xrLeashTransformCloseable = subMethod.invoke(xrNode, mainExecutor, leashProxy) as? java.io.Closeable
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+                null
+            }
+            setSpatialMethod.invoke(ext, this, mainExecutor, spatialProxy)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterPlacementMoveCallbacks() {
+        mainHandler.removeCallbacks(panelReleaseDismissRunnable)
+        try {
+            xrLeashTransformCloseable?.close()
+        } catch (_: Throwable) {
+        }
+        xrLeashTransformCloseable = null
+        val ext = xrSpatialCallbackInstance
+        xrSpatialCallbackInstance = null
+        if (ext != null) {
+            try {
+                ext.javaClass.getMethod("clearSpatialStateCallback", android.app.Activity::class.java).invoke(ext, this)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun dismissPlacementOverlay() {
+        if (!placementOverlayActive || placementOverlayDismissing) return
+        placementOverlayDismissing = true
+        placementOverlayActive = false
+        unregisterPlacementMoveCallbacks()
+        val view = placementOverlayView ?: return
+        view.isClickable = false
+        view.animate()
+            .alpha(0f)
+            .setDuration(160L)
+            .withEndAction { view.visibility = View.GONE }
+            .start()
+    }
 
     private val multiPcBorderListener: () -> Unit = {
         runOnUiThread { updateMultiPcBorderUi() }
@@ -444,6 +672,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        unregisterPlacementMoveCallbacks()
         cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false
@@ -492,6 +721,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun showSettingsOverlay(monitor: MonitorItem) {
         mainHandler.post {
             if (isFinishing || isDestroyed) return@post
+            dismissPlacementOverlay()
             val ctrl = settingsPageCtrl ?: return@post
             settingsMonitorItem = monitor
             clearTouchSlots()
@@ -698,6 +928,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (isPlacementOverlayShowing() && SystemClock.uptimeMillis() - overlaySpawnUptimeMs >= 1200L) {
+            if (hasFocus) {
+                overlayGainedFocusAfterGrace = true
+            } else if (overlayGainedFocusAfterGrace) {
+                dismissPlacementOverlay()
+            }
+        }
         if (hasFocus) {
             markThisStreamInteracted()
             ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
@@ -784,13 +1021,119 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
+                if (placementOverlayActive) (Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL) else Gravity.CENTER
+            ).apply {
+                if (placementOverlayActive) {
+                    bottomMargin = dp(28)
+                }
+            }
             isClickable = false
             isFocusable = false
         }
         streamWaitBanner = waitBanner
         rootFrame.addView(waitBanner)
+
+        if (placementOverlayActive) {
+            val density = resources.displayMetrics.density
+            val overlayView = object : View(this) {
+                private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#C40E1117")
+                    style = Paint.Style.FILL
+                }
+                private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#3DFFFFFF")
+                    style = Paint.Style.STROKE
+                    strokeWidth = (1f * density).coerceAtLeast(1f)
+                }
+                private val fillWhitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    style = Paint.Style.FILL
+                }
+                private val outlineWhitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#EBFFFFFF")
+                    style = Paint.Style.STROKE
+                    strokeWidth = (2.2f * density).coerceAtLeast(2f)
+                }
+                private val cardRect = RectF()
+                private val monRect = RectF()
+
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    val w = width.toFloat()
+                    val h = height.toFloat()
+                    if (w <= 0f || h <= 0f) return
+                    val sw = cardBorderPaint.strokeWidth * 0.5f
+                    val cardRad = 16f * density
+                    cardRect.set(sw, sw, w - sw, h - sw)
+                    canvas.drawRoundRect(cardRect, cardRad, cardRad, cardBgPaint)
+                    canvas.drawRoundRect(cardRect, cardRad, cardRad, cardBorderPaint)
+
+                    val boxes = overlayMonitorBoxes
+                    if (boxes.isEmpty()) return
+                    var minX = Int.MAX_VALUE
+                    var minY = Int.MAX_VALUE
+                    var maxX = Int.MIN_VALUE
+                    var maxY = Int.MIN_VALUE
+                    for (b in boxes) {
+                        minX = minOf(minX, b.x)
+                        minY = minOf(minY, b.y)
+                        maxX = maxOf(maxX, b.x + b.width)
+                        maxY = maxOf(maxY, b.y + b.height)
+                    }
+                    val totalW = (maxX - minX).coerceAtLeast(1).toFloat()
+                    val totalH = (maxY - minY).coerceAtLeast(1).toFloat()
+                    val padH = 18f * density
+                    val padV = 16f * density
+                    val availW = (w - padH * 2f).coerceAtLeast(20f)
+                    val availH = (h - padV * 2f).coerceAtLeast(20f)
+                    val scale = minOf(availW / totalW, availH / totalH)
+                    val drawW = totalW * scale
+                    val drawH = totalH * scale
+                    val offX = (w - drawW) * 0.5f - minX * scale
+                    val offY = (h - drawH) * 0.5f - minY * scale
+                    val gap = if (boxes.size > 1) 2.5f * density else 0f
+                    val boxRad = 5f * density
+
+                    for (b in boxes) {
+                        var l = offX + b.x * scale + gap
+                        var t = offY + b.y * scale + gap
+                        var r = offX + (b.x + b.width) * scale - gap
+                        var bt = offY + (b.y + b.height) * scale - gap
+                        if (r - l < 8f * density) {
+                            val cx = (l + r) * 0.5f
+                            l = cx - 4f * density
+                            r = cx + 4f * density
+                        }
+                        if (bt - t < 8f * density) {
+                            val cy = (t + bt) * 0.5f
+                            t = cy - 4f * density
+                            bt = cy + 4f * density
+                        }
+                        monRect.set(l, t, r, bt)
+                        if (b.id == srcId) {
+                            canvas.drawRoundRect(monRect, boxRad, boxRad, fillWhitePaint)
+                        } else {
+                            val strokeInset = outlineWhitePaint.strokeWidth * 0.5f
+                            monRect.inset(strokeInset, strokeInset)
+                            canvas.drawRoundRect(monRect, boxRad, boxRad, outlineWhitePaint)
+                        }
+                    }
+                }
+            }.apply {
+                isClickable = true
+                isFocusable = false
+                layoutParams = FrameLayout.LayoutParams(dp(220), dp(150), Gravity.CENTER)
+                setOnTouchListener { _, ev ->
+                    if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                        dismissPlacementOverlay()
+                    }
+                    true
+                }
+            }
+            placementOverlayView = overlayView
+            rootFrame.addView(overlayView)
+            startPlacementMoveTracking()
+        }
 
         imeCatcher = EditText(this).apply {
             layoutParams = FrameLayout.LayoutParams(1, 1)
@@ -809,6 +1152,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     if (isResettingIme || s == null) return
+                    dismissPlacementOverlay()
                     val str = s.toString()
                     if (str.isEmpty()) {
                         sendVkEvent(0x08, true, false)
@@ -853,7 +1197,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (nw != ow || nh != obh) {
                 updateMultiPcBorderUi()
                 updateSurfaceAspectRatio()
+                updatePlacementOverlayLayoutSize(nw, nh)
                 scheduleAspectAdaptIfNeeded(nw, nh)
+                if (isPlacementOverlayShowing() && ow > 0 && obh > 0 &&
+                    SystemClock.uptimeMillis() - overlaySpawnUptimeMs >= 1300L
+                ) {
+                    mainHandler.removeCallbacks(panelReleaseDismissRunnable)
+                    mainHandler.postDelayed(panelReleaseDismissRunnable, 380L)
+                }
             } else {
                 updateSurfaceAspectRatio()
             }
@@ -976,6 +1327,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @SuppressLint("ClickableViewAccessibility")
     private fun attachVideoInputListeners(targetView: View) {
         targetView.setOnTouchListener { v, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && isPlacementOverlayShowing()) {
+                dismissPlacementOverlay()
+            }
             if (!touchInputEnabled || isSettingsOverlayVisible()) return@setOnTouchListener false
             softKbRequested = false
             val w = v.width.coerceAtLeast(1).toFloat()
@@ -1346,6 +1700,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     fun handleForwardedPcRawKey(vk: Int, scanCode: Int, isDown: Boolean, isExt: Boolean) {
+        if (isDown && isPlacementOverlayShowing()) {
+            mainHandler.post { dismissPlacementOverlay() }
+        }
         if (!touchInputEnabled || isSettingsOverlayVisible()) return
         val normVk = when (vk) {
             0x10 -> 0xA0

@@ -83,6 +83,46 @@ object StreamWindowRegistry {
         return act != null && act.matchesHostKey(targetHostKey)
     }
 
+    private fun isMonitorUri(keyStr: String, act: StreamWindowActivity?): Boolean {
+        val uri = try { Uri.parse(keyStr) } catch (_: Exception) { null }
+        if (uri?.scheme == "desk2xr" && uri.authority == "stream") {
+            return uri.pathSegments.getOrNull(1) == "monitor"
+        }
+        return act?.isMonitorStream() == true
+    }
+
+    fun openMonitorCountForHost(hostKey: String): Int {
+        if (hostKey.isEmpty()) return 0
+        val keys = HashSet<String>()
+        val now = System.currentTimeMillis()
+        for ((k, ref) in active.entries) {
+            val act = ref.get()
+            if (isAlive(act) && matchesUriOrAct(k, act, hostKey) && isMonitorUri(k, act)) {
+                keys.add(k)
+            }
+        }
+        for ((k, p) in pendingLaunches.entries) {
+            if (now - p.timeMs <= LAUNCH_GRACE_MS && matchesUriOrAct(k, null, hostKey) && isMonitorUri(k, null)) {
+                keys.add(k)
+            }
+        }
+        return keys.size
+    }
+
+    fun notifyHostMonitorLayoutUpdated(hostKey: String, monitors: List<MonitorItem>) {
+        if (hostKey.isEmpty() || monitors.isEmpty()) return
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act) && act.matchesHostKey(hostKey) && act.isMonitorStream()) {
+                act.runOnUiThread {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.updateOverlayMonitorLayout(monitors)
+                    }
+                }
+            }
+        }
+    }
+
     fun openCountForHost(hostKey: String): Int {
         if (hostKey.isEmpty()) return 0
         val keys = HashSet<String>()
