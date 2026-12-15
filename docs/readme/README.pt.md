@@ -48,9 +48,9 @@ O Beta Fechado no Google Play (`Alpha`) tem **acesso imediato por autoinscriçã
 1. **Instale o Desk2XR na XREAL AURA / Android XR** *(Google Play Store fortemente recomendado)*:
    - Primeiro entre no [**Grupo Google de Testers**](https://groups.google.com/g/desk2xr-testers) usando a mesma conta Google conectada no seu headset.
    - Em seguida, abra a [**página de inscrição do Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (ou o [link direto da Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) após entrar) para participar e instalar pela Play Store (veja também o [guia em 35 idiomas](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Prefira o Google Play acima sempre que possível para contar na meta de 12 testers × 14 dias! Para dispositivos sem Play Store, `Desk2XR-AndroidXR-v0.3.6.apk` segue disponível em [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(Prefira o Google Play acima sempre que possível para contar na meta de 12 testers × 14 dias! Para dispositivos sem Play Store, `Desk2XR-AndroidXR-v*.apk` segue disponível em [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Instale o Host Windows no PC Windows 10 / 11**:
-   - Baixe e execute [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (o assistente configura inicialização, firewall, serviço UAC opcional, telas MttVDD e autoatualização em 1 toque; também há o pacote portátil `Desk2XRHost-Windows-x64.zip`).
+   - Baixe e execute [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (o assistente configura inicialização, firewall, serviço UAC opcional, telas MttVDD e autoatualização em 1 toque; também há o pacote portátil `Desk2XRHost-Windows-x64.zip`).
 3. **Escaneie o QR e abra seus monitores**:
    - Abra o **Desk2XR Host** no PC (mostra um QR Code), toque em **QR Pair** no app XR para lê-lo e toque em qualquer miniatura de tela para abrir no Home Space.
 

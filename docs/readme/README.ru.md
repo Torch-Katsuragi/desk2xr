@@ -48,9 +48,9 @@
 1. **Установите Desk2XR на XREAL AURA / Android XR** *(крайне рекомендуется через Google Play Store)*:
    - Сначала вступите в [**Google-группу тестеров**](https://groups.google.com/g/desk2xr-testers) под тем же Google-аккаунтом, который используется на гарнитуре.
    - Затем откройте [**страницу участия Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (или прямую [ссылку в Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) после входа) и установите приложение из Play Store (также доступна [инструкция на 35 языках](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Пожалуйста, по возможности используйте Google Play выше, чтобы ваша установка зачлась в цель 12 тестеров × 14 дней! Для устройств без Play Store файл `Desk2XR-AndroidXR-v0.3.6.apk` доступен в [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(Пожалуйста, по возможности используйте Google Play выше, чтобы ваша установка зачлась в цель 12 тестеров × 14 дней! Для устройств без Play Store файл `Desk2XR-AndroidXR-v*.apk` доступен в [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Установите Windows-хост на ПК Windows 10 / 11**:
-   - Скачайте и запустите [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (мастер настроит автозапуск, брандмауэр, опциональную службу UAC, MttVDD и встроенное обновление в 1 клик; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
+   - Скачайте и запустите [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (мастер настроит автозапуск, брандмауэр, опциональную службу UAC, MttVDD и встроенное обновление в 1 клик; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
 3. **Отсканируйте QR-код и откройте мониторы**:
    - Запустите **Desk2XR Host** на ПК (на экране появится QR-код), нажмите **QR Pair** в XR-приложении и наведите камеру, затем нажмите на миниатюру любого монитора для открытия в Home Space.
 

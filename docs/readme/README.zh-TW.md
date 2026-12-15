@@ -48,9 +48,9 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 1. **於 XREAL AURA / Android XR 安裝 Desk2XR** *（強烈建議透過 Google Play 商店安裝）*：
    - 先以頭戴裝置所登入的相同 Google 帳號加入[**測試者 Google 群組**](https://groups.google.com/g/desk2xr-testers)。
    - 接著開啟 [**Google Play 加入測試頁面**](https://play.google.com/apps/testing/com.k_root.desk2xr)（加入後亦可直接使用 [Play 商店直連](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)）成為測試人員並直接自 Play 商店安裝（詳見 [35 種語言說明](https://torch-katsuragi.github.io/desk2xr/beta/)）。
-   - *（為協助達成正式發布所需的「12 名測試者 × 14 天」門檻，請盡可能優先透過上方 Google Play 參加！無 Play 商店的裝置仍可於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載 `Desk2XR-AndroidXR-v0.3.6.apk`。）*
+   - *（為協助達成正式發布所需的「12 名測試者 × 14 天」門檻，請盡可能優先透過上方 Google Play 參加！無 Play 商店的裝置仍可於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載 `Desk2XR-AndroidXR-v*.apk`。）*
 2. **於 Windows 10 / 11 PC 安裝主機端**：
-   - 於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載並執行 [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（精靈可設定開機啟動、防火牆、選用 UAC 系統服務、MttVDD 虛擬螢幕與一鍵自我更新；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
+   - 於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載並執行 [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（精靈可設定開機啟動、防火牆、選用 UAC 系統服務、MttVDD 虛擬螢幕與一鍵自我更新；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
 3. **掃碼並展開顯示器**：
    - 在電腦啟動 **Desk2XR Host**（畫面將顯示配對用 QR Code），於 XR App 中點擊 **QR 配對** 掃描即完成連線，點擊任一螢幕縮圖（或 **開啟全部顯示器**）即可在 Home Space 展開桌面。
 

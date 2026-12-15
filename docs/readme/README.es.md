@@ -48,9 +48,9 @@ La beta cerrada en Google Play (`Alpha`) es **de acceso inmediato y autoservicio
 1. **Instalar Desk2XR en XREAL AURA / Android XR** *(se recomienda encarecidamente Google Play Store)*:
    - Primero únete al [**Grupo Google de testers**](https://groups.google.com/g/desk2xr-testers) con la misma cuenta de Google iniciada en tu visor.
    - Después abre la [**página de suscripción de Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (o el [enlace directo de Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) tras unirte) para participar e instalar Desk2XR desde Play Store (consulta también la [guía en 35 idiomas](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Si puedes, elige Google Play arriba para que tu instalación cuente hacia el requisito de 12 testers × 14 días. Para dispositivos sin Play Store, `Desk2XR-AndroidXR-v0.3.6.apk` sigue disponible en [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(Si puedes, elige Google Play arriba para que tu instalación cuente hacia el requisito de 12 testers × 14 días. Para dispositivos sin Play Store, `Desk2XR-AndroidXR-v*.apk` sigue disponible en [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Instalar Host Windows en tu PC Windows 10 / 11**:
-   - Descarga y ejecuta [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configura inicio automático, firewall, servicio UAC opcional, pantallas MttVDD y autoactualización; también disponible `Desk2XRHost-Windows-x64.zip`).
+   - Descarga y ejecuta [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configura inicio automático, firewall, servicio UAC opcional, pantallas MttVDD y autoactualización; también disponible `Desk2XRHost-Windows-x64.zip`).
 3. **Escanear QR y abrir tus monitores**:
    - Inicia **Desk2XR Host** en el PC (muestra un QR), pulsa **QR Pair** en la app XR para escanearlo y toca cualquier miniatura de pantalla para abrirla en Home Space.
 

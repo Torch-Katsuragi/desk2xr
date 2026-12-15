@@ -48,9 +48,9 @@ La bêta fermée Google Play (`Alpha`) est **en libre-service immédiat** — au
 1. **Installer Desk2XR sur XREAL AURA / Android XR** *(Google Play Store vivement recommandé)* :
    - Rejoignez d'abord le [**groupe Google des testeurs**](https://groups.google.com/g/desk2xr-testers) avec le même compte Google que sur votre casque.
    - Ouvrez ensuite la [**page d'inscription Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (ou le [lien direct Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) après inscription) pour devenir testeur et installer Desk2XR depuis le Play Store (voir aussi le [guide en 35 langues](https://torch-katsuragi.github.io/desk2xr/beta/)).
-   - *(Privilégiez Google Play ci-dessus si possible afin que votre test compte pour le seuil de 12 testeurs × 14 jours ! Pour les appareils sans Play Store, `Desk2XR-AndroidXR-v0.3.6.apk` reste disponible dans [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
+   - *(Privilégiez Google Play ci-dessus si possible afin que votre test compte pour le seuil de 12 testeurs × 14 jours ! Pour les appareils sans Play Store, `Desk2XR-AndroidXR-v*.apk` reste disponible dans [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
 2. **Installer l'hôte Windows sur PC Windows 10 / 11** :
-   - Téléchargez et exécutez [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configure démarrage automatique, pare-feu, service UAC optionnel, MttVDD et mise à jour intégrée ; archive portable `Desk2XRHost-Windows-x64.zip` aussi disponible).
+   - Téléchargez et exécutez [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configure démarrage automatique, pare-feu, service UAC optionnel, MttVDD et mise à jour intégrée ; archive portable `Desk2XRHost-Windows-x64.zip` aussi disponible).
 3. **Scanner le QR & ouvrir vos écrans** :
    - Lancez **Desk2XR Host** sur le PC (affiche un QR code), appuyez sur **QR Pair** dans l'app XR pour le scanner, puis touchez une vignette d'écran pour l'ouvrir dans le Home Space.
 

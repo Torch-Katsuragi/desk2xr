@@ -48,9 +48,9 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 1. **在 XREAL AURA / Android XR 设备安装 Desk2XR** *（强烈建议通过 Google Play 商店安装）*：
    - 首先使用与头显端相同的 Google 账号加入[**测试者 Google 群组**](https://groups.google.com/g/desk2xr-testers)。
    - 接着打开 [**Google Play 加入测试页面**](https://play.google.com/apps/testing/com.k_root.desk2xr)（加入后也可直接访问 [Play 商店页面](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)），成为测试员并直接从 Play 商店安装（详见[35 种语言指南](https://torch-katsuragi.github.io/desk2xr/beta/)）。
-   - *（为助力达成正式版发布所需的「12 名测试者 × 14 天」门槛，请尽量优先通过上方 Google Play 参与！无 Play 商店的设备也可从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v0.3.6.apk`。）*
+   - *（为助力达成正式版发布所需的「12 名测试者 × 14 天」门槛，请尽量优先通过上方 Google Play 参与！无 Play 商店的设备也可从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载 `Desk2XR-AndroidXR-v*.apk`。）*
 2. **在 Windows 10 / 11 PC 安装主机端**：
-   - 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载并运行 [**`Desk2XR-Host-Setup-v0.3.6.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（向导可一键配置开机启动、防火墙、可选 UAC 系统服务、MttVDD 虚拟屏及一键自我更新；亦提供免安装 `Desk2XRHost-Windows-x64.zip`）。
+   - 从 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下载并运行 [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（向导可一键配置开机启动、防火墙、可选 UAC 系统服务、MttVDD 虚拟屏及一键自我更新；亦提供免安装 `Desk2XRHost-Windows-x64.zip`）。
 3. **扫码配对并展开显示器**：
    - 在电脑运行 **Desk2XR Host**（屏幕会显示配对二维码），在 XR 应用内点击 **QR 配对** 扫码即可完成配置，点击任意屏幕缩略图（或 **打开全部显示器**）在 Home Space 展开电脑桌面。
 
