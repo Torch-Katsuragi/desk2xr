@@ -195,6 +195,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         AudioBridge.setVolumePercent(initVolPct)
         AudioBridge.setMutePcPref(prefs.getBoolean("mute_pc_on", true))
+        AudioBridge.setAutoNormalizePref(prefs.getBoolean("audio_auto_normalize_on", true))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
         StreamWindowRegistry.purgeZombieTasks(this)
@@ -1588,6 +1589,15 @@ class LauncherActivity : AppCompatActivity() {
             ) { pane ->
                 pane.addSection(s.appSettingsSecAudio) {
                     addSwitchRow(
+                        title = s.autoNormalizeAudioTitle,
+                        summary = s.autoNormalizeAudioSummary,
+                        checked = AudioBridge.autoNormalizeOn
+                    ) { next ->
+                        prefs.edit().putBoolean("audio_auto_normalize_on", next).apply()
+                        AudioBridge.setAutoNormalizePref(next)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    addSwitchRow(
                         title = s.mutePcWhenPlayingTitle,
                         summary = s.mutePcWhenPlayingSummary,
                         checked = AudioBridge.mutePcOn
@@ -2050,6 +2060,19 @@ class LauncherActivity : AppCompatActivity() {
         updateHostTabsUi()
     }
 
+    private fun pickFallbackOnlinePairedHost(excludeHostId: String = ""): DiscoveredHost? {
+        val candidates = discoveredHosts.filter {
+            it.hostId.isNotEmpty() &&
+                it.hostId != excludeHostId &&
+                !HostStore.findToken(prefs, it).isNullOrEmpty()
+        }
+        if (candidates.isEmpty()) return null
+        return candidates.firstOrNull {
+            StreamWindowRegistry.openCountForHost(it.hostId) > 0 ||
+                AudioBridge.isActiveForHost(it.hostId)
+        } ?: candidates.first()
+    }
+
     private fun refreshOnlineHostsQuietly(includeSubnetSweep: Boolean = false) {
         if (!onlineScanInFlight.compareAndSet(false, true)) return
         scope.launch {
@@ -2063,6 +2086,12 @@ class LauncherActivity : AppCompatActivity() {
                 discoveredHosts = found
                 isInitialHostSearching = false
                 updateHostTabsUi()
+                if (!isManuallyDisconnectedStandby && !isCurrentHostConnected) {
+                    val autoNext = pickFallbackOnlinePairedHost()
+                    if (autoNext != null) {
+                        connectToHost(autoNext)
+                    }
+                }
                 if (isAppSettingsOpen) {
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
@@ -3027,6 +3056,7 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun connectToHost(host: DiscoveredHost) {
         isManuallyDisconnectedStandby = false
+        val prevConnectedHost = if (isCurrentHostConnected) currentHost else null
         val prevHostKey = currentHostKey()
         currentHost = host
         val token = HostStore.findToken(prefs, host)
@@ -3187,10 +3217,30 @@ class LauncherActivity : AppCompatActivity() {
                 promptForPin(host)
             } catch (e: Exception) {
                 discoveredHosts = discoveredHosts.filterNot { it.hostId == host.hostId }
-                updateHostSelectorUi(connected = false)
-                refreshOnlineHostsQuietly(includeSubnetSweep = false)
-                if (lastMonitors.isEmpty()) showOnboardingCard(true)
-                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectErrorFmt, host.name, e.message ?: "")
+                val fallback = if (
+                    prevConnectedHost != null &&
+                    prevConnectedHost.hostId != host.hostId &&
+                    discoveredHosts.any { it.hostId == prevConnectedHost.hostId }
+                ) {
+                    prevConnectedHost
+                } else {
+                    pickFallbackOnlinePairedHost(host.hostId)
+                }
+                val errMsg = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectErrorFmt, host.name, e.message ?: "")
+                if (!isManuallyDisconnectedStandby && fallback != null) {
+                    Toast.makeText(this@LauncherActivity, errMsg, Toast.LENGTH_SHORT).show()
+                    connectToHost(fallback)
+                } else {
+                    lastMonitors = emptyList()
+                    lastSources = null
+                    displayCanvas.clearThumbnails()
+                    displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+                    sourcesContainer.removeAllViews()
+                    updateHostSelectorUi(connected = false)
+                    refreshOnlineHostsQuietly(includeSubnetSweep = false)
+                    showOnboardingCard(true)
+                    statusText.text = errMsg
+                }
             }
         }
     }
@@ -4570,23 +4620,32 @@ class LauncherActivity : AppCompatActivity() {
                 val pingOk = (pingUpd != null)
                 if (!pingOk && h != null) {
                     val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == h.hostId }
-                    if (saved != null) {
-                        val fallback = withContext(Dispatchers.IO) {
+                    val fallback = if (saved != null) {
+                        withContext(Dispatchers.IO) {
                             HostDiscovery.probeSavedHostFast(saved, 900)
                         }
-                        if (fallback != null && fallback.ip != ip) {
-                            HostStore.upsertHost(prefs, fallback, token, setAsLast = true)
-                            currentHost = fallback
-                            lastConnectedIp = fallback.ip
-                            StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token, fallback.isUsbWired)
-                            if (AudioBridge.isActiveForHost(fallback.hostId)) {
-                                AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
-                            }
-                            PcKeyboardBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
-                            updateHostSelectorUi(connected = true)
-                            val uiS = AppI18n.s(this@LauncherActivity)
-                            statusText.text = AppI18n.fmt(uiS.switchedRouteFmt, fallback.name, AppI18n.localizeVia(uiS, fallback.via))
-                            syncSourcesQuietly()
+                    } else {
+                        null
+                    }
+                    if (fallback != null && fallback.ip != ip) {
+                        HostStore.upsertHost(prefs, fallback, token, setAsLast = true)
+                        currentHost = fallback
+                        lastConnectedIp = fallback.ip
+                        StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token, fallback.isUsbWired)
+                        if (AudioBridge.isActiveForHost(fallback.hostId)) {
+                            AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
+                        }
+                        PcKeyboardBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
+                        updateHostSelectorUi(connected = true)
+                        val uiS = AppI18n.s(this@LauncherActivity)
+                        statusText.text = AppI18n.fmt(uiS.switchedRouteFmt, fallback.name, AppI18n.localizeVia(uiS, fallback.via))
+                        syncSourcesQuietly()
+                    } else if (fallback == null && !isManuallyDisconnectedStandby) {
+                        discoveredHosts = discoveredHosts.filterNot { it.hostId == h.hostId }
+                        updateHostSelectorUi(connected = false)
+                        val nextHost = pickFallbackOnlinePairedHost(h.hostId)
+                        if (nextHost != null) {
+                            connectToHost(nextHost)
                         }
                     }
                 }
@@ -5738,7 +5797,7 @@ class LauncherActivity : AppCompatActivity() {
             w = (srcW * up).toInt().coerceAtLeast(minEdge)
             h = (srcH * up).toInt().coerceAtLeast(minEdge)
         }
-        val maxW = 3408
+        val maxW = if (w >= h * 2) 4096 else 3408
         val maxH = 2396
         if (w > maxW || h > maxH) {
             val scale = minOf(maxW.toFloat() / w.toFloat(), maxH.toFloat() / h.toFloat())

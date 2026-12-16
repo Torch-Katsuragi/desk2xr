@@ -868,7 +868,7 @@ private:
 
         if (method == "GET" && path == "/api/info") {
             auto addrs = get_local_ipv4_addresses();
-            bool usbWired = is_wired_usb_client_ip(clientIp);
+            bool usbWired = is_client_wired_usb(clientIp);
             auto upd = HostUpdater::instance().snapshot();
             std::ostringstream oss;
             oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
@@ -938,7 +938,7 @@ private:
                 onPairedCb = m_onPairedCallback;
 
                 auto addrs = get_local_ipv4_addresses();
-                bool usbWired = is_wired_usb_client_ip(clientIp);
+                bool usbWired = is_client_wired_usb(clientIp);
                 bool vdd = m_displayMgr.is_vdd_available();
                 std::string codec = detect_recommended_codec();
                 vddSnap = vdd;
@@ -1529,7 +1529,7 @@ private:
         bool gotWgcFrame = started && cap.wait_first_frame(secureCapReady ? 700 : 3000);
         bool wgcNeedsInitialBind = false;
 
-        bool isWiredUsb = is_wired_usb_client_ip(clientIp);
+        bool isWiredUsb = is_client_wired_usb(clientIp);
         uint32_t effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
         VideoEncoder enc;
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
@@ -2521,6 +2521,13 @@ private:
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;
     std::atomic<bool> m_stop{ false };
+
+    bool is_client_wired_usb(const std::string& clientIp) const {
+        if (clientIp == "127.0.0.1") {
+            return m_usbBridge.status().usb_connected;
+        }
+        return is_wired_usb_client_ip(clientIp);
+    }
 
     std::atomic<bool> m_hostShutdownAnnounced{ false };
     std::atomic<bool> m_hostShutdownConfirmed{ false };

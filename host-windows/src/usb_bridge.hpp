@@ -543,6 +543,7 @@ private:
         }
 
         std::string foundSerial;
+        std::vector<std::string> wirelessSerials;
         bool sawOffline = false;
         if (!devOut.empty()) {
             std::istringstream iss(devOut);
@@ -557,10 +558,13 @@ private:
                 std::string serial = line.substr(0, tab);
                 std::string state = line.substr(tab + 1);
                 if (state == "device" && is_usb_serial(serial)) {
-                    if (is_xr_usb_serial(serial)) {
+                    if (foundSerial.empty() && is_xr_usb_serial(serial)) {
                         foundSerial = serial;
-                        break;
                     }
+                    continue;
+                }
+                if (state == "device" && !is_usb_serial(serial)) {
+                    wirelessSerials.push_back(serial);
                     continue;
                 }
                 if (state == "offline" && (is_usb_serial(serial) || serial.find("no serial") != std::string::npos)) {
@@ -587,12 +591,15 @@ private:
         std::string lastErr = err;
 
         if (!foundSerial.empty()) {
+            cleanedWirelessReverse_ = false;
             std::string remoteSpec = "tcp:49152";
             std::string localSpec = "tcp:" + std::to_string(port_);
             std::string exactEntry = remoteSpec + " " + localSpec;
+            const bool newlyAttached = (activeUsbSerial_ != foundSerial);
             std::string revList;
             bool revTimedOut = false;
-            if (adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 3000)) {
+            if (!newlyAttached &&
+                adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 3000)) {
                 if (revList.find(exactEntry) != std::string::npos) {
                     reverseActive = true;
                 }
@@ -605,11 +612,31 @@ private:
                     lastErr.clear();
                 }
             }
+            if (reverseActive) {
+                activeUsbSerial_ = foundSerial;
+            }
             if (revTimedOut) {
                 hungStreak_++;
             }
-        } else if (devOut.empty() && lastErr.empty()) {
-            lastErr = "no usb device";
+        } else {
+            if ((!activeUsbSerial_.empty() || !cleanedWirelessReverse_) && !wirelessSerials.empty()) {
+                for (const auto& ws : wirelessSerials) {
+                    std::string revList, kErr;
+                    bool kTo = false;
+                    if (adb_transport_query(ws, "reverse:list-forward", revList, kErr, true, kTo, 1500) &&
+                        revList.find("tcp:49152") != std::string::npos) {
+                        std::string kOut;
+                        if (adb_transport_query(ws, "reverse:killforward:tcp:49152", kOut, kErr, false, kTo, 1500)) {
+                            DESK2XR_LOG_INFO("[usb] Removed stale reverse tcp:49152 from wireless ADB transport (%s)", ws.c_str());
+                        }
+                    }
+                }
+                cleanedWirelessReverse_ = true;
+            }
+            activeUsbSerial_.clear();
+            if (devOut.empty() && lastErr.empty()) {
+                lastErr = "no usb device";
+            }
         }
 
         bool changed = false;
@@ -646,6 +673,8 @@ private:
 
     bool loggedMissingAdb_ = false;
     bool loggedFoundAdb_ = false;
+    std::string activeUsbSerial_;
+    bool cleanedWirelessReverse_ = false;
     std::mutex xrCacheMu_;
     std::unordered_map<std::string, bool> xrCache_;
 

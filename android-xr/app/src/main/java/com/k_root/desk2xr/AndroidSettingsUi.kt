@@ -55,6 +55,7 @@ enum class VirtualResTier(val shortLabel: String) {
     R900P("900p"),
     R1080P("1080p"),
     R1440P("1440p"),
+    R2160P("2160p"),
 }
 
 enum class VirtualAspectRatio(val landscapeRatio: String, val portraitRatio: String) {
@@ -78,6 +79,7 @@ object VirtualResolutionMatrix {
         VirtualResTier.R900P -> s.resTier900p
         VirtualResTier.R1080P -> s.resTier1080p
         VirtualResTier.R1440P -> s.resTier1440p
+        VirtualResTier.R2160P -> s.resTier2160p
     }
 
     fun labelForAspect(aspect: VirtualAspectRatio, portrait: Boolean, s: AppStrings): String {
@@ -119,6 +121,13 @@ object VirtualResolutionMatrix {
                 VirtualAspectRatio.AR_16_10 -> 2560 to 1600
                 VirtualAspectRatio.AR_4_3 -> 1920 to 1440
                 VirtualAspectRatio.AR_21_9 -> 3440 to 1440
+                VirtualAspectRatio.AR_32_9 -> 4096 to 1152
+            }
+            VirtualResTier.R2160P -> when (aspect) {
+                VirtualAspectRatio.AR_16_9 -> 3840 to 2160
+                VirtualAspectRatio.AR_16_10 -> 3840 to 2400
+                VirtualAspectRatio.AR_4_3 -> 2880 to 2160
+                VirtualAspectRatio.AR_21_9 -> 4096 to 1728
                 VirtualAspectRatio.AR_32_9 -> 4096 to 1152
             }
         }

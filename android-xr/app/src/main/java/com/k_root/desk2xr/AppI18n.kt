@@ -66,6 +66,8 @@ data class SetupWizardStrings(
     val aspect32x9: String = "32:9 (Super Ultrawide)",
     val appUpdatePlayBannerFmt: String = "AURA app update available on Google Play (Current: v%1\$s)",
     val appUpdateOpenGithubBtn: String = "GitHub Releases",
+    val autoNormalizeAudioTitle: String = "Auto-Normalize PC Loudness",
+    val autoNormalizeAudioSummary: String = "Automatically boosts quiet PC apps to a comfortable 100% baseline without amplifying silence or clipping",
 )
 
 data class AppSettingsStrings(
@@ -149,6 +151,7 @@ data class AppSettingsStrings(
     val resTier900p: String = "900p (Balanced)",
     val resTier1080p: String = "1080p (Standard FHD)",
     val resTier1440p: String = "1440p (High-Res WQHD)",
+    val resTier2160p: String = "2160p (Ultra-Crisp 4K)",
     val aspect16x9: String = "16:9 (Standard Wide)",
     val aspect16x10: String = "16:10 (Tall Wide)",
     val aspect4x3: String = "4:3",
@@ -557,6 +560,7 @@ data class AppStrings(
     val resTier900p: String get() = settingsExtra.resTier900p
     val resTier1080p: String get() = settingsExtra.resTier1080p
     val resTier1440p: String get() = settingsExtra.resTier1440p
+    val resTier2160p: String get() = settingsExtra.resTier2160p
     val aspect16x9: String get() = settingsExtra.aspect16x9
     val aspect16x10: String get() = settingsExtra.aspect16x10
     val aspect4x3: String get() = settingsExtra.aspect4x3
@@ -732,6 +736,8 @@ data class AppStrings(
     val wirelessAdbPairFailedFmt: String get() = settingsExtra.setupExtra.wirelessAdbPairFailedFmt
     val appUpdatePlayBannerFmt: String get() = settingsExtra.setupExtra.appUpdatePlayBannerFmt
     val appUpdateOpenGithubBtn: String get() = settingsExtra.setupExtra.appUpdateOpenGithubBtn
+    val autoNormalizeAudioTitle: String get() = settingsExtra.setupExtra.autoNormalizeAudioTitle
+    val autoNormalizeAudioSummary: String get() = settingsExtra.setupExtra.autoNormalizeAudioSummary
 }
 
 object AppI18n {
@@ -1183,6 +1189,7 @@ object AppI18n {
             resTier900p = "900p (バランス)",
             resTier1080p = "1080p (標準 FHD)",
             resTier1440p = "1440p (高精細 WQHD)",
+            resTier2160p = "2160p (超高精細 4K)",
             aspect16x9 = "16:9 (標準ワイド)",
             aspect16x10 = "16:10 (縦広ワイド)",
             aspect4x3 = "4:3",
@@ -1359,6 +1366,8 @@ object AppI18n {
                 aspect32x9 = "32:9 (スーパーウルトラワイド)",
                 appUpdatePlayBannerFmt = "AURAアプリの更新が配信されています（現在 v%1\$s）",
                 appUpdateOpenGithubBtn = "GitHubを開く",
+                autoNormalizeAudioTitle = "PC音量の自動ラウドネス補正",
+                autoNormalizeAudioSummary = "無音ノイズは増幅せず、音が小さいPCアプリを自動で聴きやすい100%基準へ揃えます（急な大音量は自動抑制）",
             ),
         ),
     )

@@ -279,9 +279,10 @@ public:
             std::vector<uint8_t> secBgra;
             uint64_t shmSeq = 0;
             RECT vp{}, capRc{};
-            int sw = std::clamp(mon.width, 64, 3840);
-            int sh = std::clamp(mon.height, 64, 2160);
-            if (SysBridgeClient::instance().copy_secure_letterboxed(sw, sh, secBgra, shmSeq, vp, capRc) &&
+            int sw = std::clamp(mon.width, 64, 4096);
+            int sh = std::clamp(mon.height, 64, 4096);
+            if (static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4ull <= SYS_MAX_FRAME_BYTES &&
+                SysBridgeClient::instance().copy_secure_letterboxed(sw, sh, secBgra, shmSeq, vp, capRc) &&
                 detail::WinlogonCapturer::is_bgra_mostly_nonblack(
                     secBgra.data(), sw, sh, static_cast<size_t>(sw) * 4u) &&
                 encode_bgra_buffer_to_jpeg(secBgra.data(), sw, sh, sw * 4, quality, outJpeg)) {

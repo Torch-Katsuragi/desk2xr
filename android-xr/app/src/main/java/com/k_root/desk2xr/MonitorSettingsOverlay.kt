@@ -107,16 +107,19 @@ class MonitorSettingsPageController(
         onApplyDpi: (newDpi: Int) -> Unit,
     ) {
         val sel = VirtualResolutionMatrix.infer(curW, curH)
+        val visibleTiers = VirtualResTier.entries.distinctBy { tier ->
+            VirtualResolutionMatrix.resolveDimensions(tier, sel.aspect, sel.portrait)
+        }
         addExpandableChoiceRow(
             id = "res_tier",
             title = s.monitorResTierRowTitle,
             summary = "${VirtualResolutionMatrix.labelForTier(sel.tier, s)}  •  ${curW} × ${curH}",
-            choices = VirtualResTier.entries.map { tier ->
+            choices = visibleTiers.map { tier ->
                 val (tw, th) = VirtualResolutionMatrix.resolveDimensions(tier, sel.aspect, sel.portrait)
                 ExpandableChoiceItem(
                     title = VirtualResolutionMatrix.labelForTier(tier, s),
                     summary = "$tw × $th",
-                    selected = (tier == sel.tier)
+                    selected = (tier == sel.tier || (sel.exactMatch && tw == curW && th == curH))
                 ) {
                     onApplyResolution(tw, th, curHz)
                 }
@@ -360,6 +363,7 @@ class MonitorSettingsPageController(
                                 if (newW != monitor.width || newH != monitor.height) {
                                     (liveAct ?: StreamWindowRegistry.getActivity(uri))?.notifyExplicitResolutionRequested(newW, newH)
                                 }
+                                val keepDpi = if (monitor.dpiPercent in 100..300) monitor.dpiPercent else 0
                                 val nextMonitor = monitor.copy(
                                     width = newW,
                                     height = newH,
@@ -368,13 +372,14 @@ class MonitorSettingsPageController(
                                 bind(nextMonitor, liveAct, resetScroll = false, explicitSession = snap)
                                 applyVirtualResolution(
                                     ip, port, token, hostKey, monitor,
-                                    DisplayModeOption(newW, newH, newHz, "${newW}x${newH}@${newHz}Hz", 0)
+                                    DisplayModeOption(newW, newH, newHz, "${newW}x${newH}@${newHz}Hz", keepDpi),
+                                    liveAct, snap
                                 )
                             },
                             onApplyDpi = { newDpi ->
                                 val nextMonitor = monitor.copy(dpiPercent = newDpi)
                                 bind(nextMonitor, liveAct, resetScroll = false, explicitSession = snap)
-                                applyVirtualDpi(ip, port, token, hostKey, monitor, newDpi)
+                                applyVirtualDpi(ip, port, token, hostKey, monitor, newDpi, liveAct, snap)
                             }
                         )
                     }
@@ -581,10 +586,13 @@ class MonitorSettingsPageController(
         hostKey: String,
         monitor: MonitorItem,
         opt: DisplayModeOption,
+        liveAct: StreamWindowActivity?,
+        snap: MonitorSettingsCoordinator.SessionSnapshot,
     ) {
         val s = AppI18n.s(activity)
         val msg = AppI18n.fmt(s.changingResFmt, monitor.id, opt.width, opt.height, opt.hz)
         MonitorSettingsCoordinator.postStatus(msg)
+        val prevPrefArea = MonitorControlPrefs.getPreferredPixelArea(activity, monitor.id, hostKey)
         Thread {
             try {
                 MonitorControlPrefs.setPreferredPixelArea(
@@ -601,9 +609,20 @@ class MonitorSettingsPageController(
                 }
                 StreamWindowRegistry.notifySourceInvalidated(hostKey)
             } catch (e: Exception) {
+                if (prevPrefArea > 0L) {
+                    MonitorControlPrefs.setPreferredPixelArea(activity, monitor.id, prevPrefArea, hostKey)
+                }
                 val err = AppI18n.fmt(AppI18n.s(activity).resChangeErrorFmt, e.message ?: "")
                 MonitorSettingsCoordinator.postStatus(err)
                 activity.runOnUiThread {
+                    val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", monitor.id)
+                    (liveAct ?: StreamWindowRegistry.getActivity(uri))?.notifyExplicitResolutionRequested(
+                        monitor.width,
+                        monitor.height
+                    )
+                    if (rootView.parent != null && MonitorSettingsCoordinator.activeMonitorId == monitor.id) {
+                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
+                    }
                     Toast.makeText(activity, err, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -617,6 +636,8 @@ class MonitorSettingsPageController(
         hostKey: String,
         monitor: MonitorItem,
         selectedDpi: Int,
+        liveAct: StreamWindowActivity?,
+        snap: MonitorSettingsCoordinator.SessionSnapshot,
     ) {
         val s = AppI18n.s(activity)
         val msg = AppI18n.fmt(s.changingDpiFmt, monitor.id, selectedDpi)
@@ -635,6 +656,9 @@ class MonitorSettingsPageController(
                 val err = AppI18n.fmt(AppI18n.s(activity).dpiChangeErrorFmt, e.message ?: "")
                 MonitorSettingsCoordinator.postStatus(err)
                 activity.runOnUiThread {
+                    if (rootView.parent != null && MonitorSettingsCoordinator.activeMonitorId == monitor.id) {
+                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
+                    }
                     Toast.makeText(activity, err, Toast.LENGTH_SHORT).show()
                 }
             }

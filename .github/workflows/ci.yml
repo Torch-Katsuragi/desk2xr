@@ -14,32 +14,27 @@ jobs:
       - name: Build Windows Host
         shell: cmd
         run: host-windows\build.bat
-      - name: Verify Binary Exists
+      - name: Verify Binaries Exist
         shell: pwsh
         run: |
           if (-not (Test-Path "host-windows\build\desk2xr-host.exe")) {
             throw "desk2xr-host.exe was not produced"
           }
-      - name: Build Windows Installer Wizard
+          if (-not (Test-Path "host-windows\build\desk2xr-host-arm64.exe")) {
+            throw "desk2xr-host-arm64.exe was not produced"
+          }
+      - name: Package Windows Release Artifacts
         shell: pwsh
         run: |
-          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
-            if ($cmd) { $iscc = $cmd.Source }
-          }
-          if ($iscc) {
-            & $iscc "host-windows\installer\desk2xr-host.iss"
-            if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-          } else {
-            Write-Host "ISCC not found on runner; skipping installer build"
-          }
+          powershell -ExecutionPolicy Bypass -File scripts/Package-Release.ps1
       - name: Upload Windows Installer Artifact
         if: hashFiles('dist/Desk2XR-Host-Setup-v*.exe') != ''
         uses: actions/upload-artifact@v4
         with:
           name: windows-installer
-          path: dist/Desk2XR-Host-Setup-v*.exe
+          path: |
+            dist/Desk2XR-Host-Setup-v*.exe
+            dist/Desk2XRHost-Windows-*.zip
 
   build-android-xr:
     runs-on: ubuntu-latest

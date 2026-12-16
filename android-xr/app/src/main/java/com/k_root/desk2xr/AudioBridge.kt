@@ -41,6 +41,16 @@ object AudioBridge {
     private val primaryMonitorByHost = ConcurrentHashMap<String, String>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val micLifecycleLock = Any()
+
+    @Volatile
+    private var activeMicHostKey: String = ""
+
+    @Volatile
+    private var sharedMicStop: AtomicBoolean? = null
+
+    @Volatile
+    private var sharedMicThread: Thread? = null
 
     @Volatile
     var defaultVolumePercent: Int = 100
@@ -48,6 +58,10 @@ object AudioBridge {
 
     @Volatile
     var mutePcOn: Boolean = true
+        private set
+
+    @Volatile
+    var autoNormalizeOn: Boolean = true
         private set
 
     @Volatile
@@ -137,6 +151,11 @@ object AudioBridge {
         notifyListeners()
     }
 
+    fun setAutoNormalizePref(enabled: Boolean) {
+        autoNormalizeOn = enabled
+        notifyListeners()
+    }
+
     fun isSpeakerOn(hostKey: String): Boolean {
         if (hostKey.isEmpty()) return false
         return sessions[hostKey]?.speakerOn == true
@@ -191,6 +210,7 @@ object AudioBridge {
         // Microphone capture stays exclusive to a single target PC so speech is never
         // unknowingly broadcast to multiple computers simultaneously.
         if (mic) {
+            activeMicHostKey = key
             for ((otherKey, other) in sessions.entries) {
                 if (otherKey != key && other.micOn) {
                     if (other.speakerOn) {
@@ -201,6 +221,8 @@ object AudioBridge {
                     }
                 }
             }
+        } else if (activeMicHostKey == key) {
+            activeMicHostKey = sessions.entries.firstOrNull { it.key != key && it.value.micOn }?.key ?: ""
         }
 
         if (!spk && !mic) {
@@ -225,6 +247,7 @@ object AudioBridge {
             sessions[key] = session
             session.start()
         }
+        syncSharedMicCapture()
         notifyListeners()
     }
 
@@ -248,16 +271,125 @@ object AudioBridge {
         if (hostKey.isEmpty()) return
         val removed = sessions.remove(hostKey)
         removed?.stop()
+        if (activeMicHostKey == hostKey) {
+            activeMicHostKey = sessions.entries.firstOrNull { it.value.micOn }?.key ?: ""
+        }
+        syncSharedMicCapture()
         notifyListeners()
     }
 
     fun stopAll() {
+        activeMicHostKey = ""
         val keys = sessions.keys.toList()
         for (k in keys) {
             val removed = sessions.remove(k)
             removed?.stop()
         }
+        syncSharedMicCapture()
         notifyListeners()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun syncSharedMicCapture() {
+        synchronized(micLifecycleLock) {
+            val targetSession = activeMicHostKey.takeIf { it.isNotEmpty() }
+                ?.let { sessions[it] }
+                ?.takeIf { it.micOn }
+
+            if (targetSession == null) {
+                val oldStop = sharedMicStop
+                val oldThread = sharedMicThread
+                sharedMicStop = null
+                sharedMicThread = null
+                oldStop?.set(true)
+                try {
+                    oldThread?.join(1500)
+                } catch (_: Throwable) {
+                }
+                return
+            }
+
+            val curStop = sharedMicStop
+            val curThread = sharedMicThread
+            if (curThread != null && curThread.isAlive && curStop?.get() == false) {
+                return
+            }
+
+            curStop?.set(true)
+            try {
+                curThread?.join(1500)
+            } catch (_: Throwable) {
+            }
+
+            val stopFlag = AtomicBoolean(false)
+            sharedMicStop = stopFlag
+            sharedMicThread = thread(name = "Desk2XR-Mic-Shared", isDaemon = true) {
+                var rec: AudioRecord? = null
+                try {
+                    val minBuf = AudioRecord.getMinBufferSize(
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(MIC_CHUNK_BYTES * 4)
+                    rec = AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf
+                    )
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        rec.release()
+                        rec = AudioRecord(
+                            MediaRecorder.AudioSource.MIC,
+                            SAMPLE_RATE,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            minBuf
+                        )
+                    }
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        Log.w(TAG, "Shared AudioRecord init failed")
+                        return@thread
+                    }
+                    rec.startRecording()
+                    Log.i(TAG, "Shared AudioRecord started")
+                    val frame = ByteArray(8 + MIC_CHUNK_BYTES)
+                    val hdrBuf = ByteBuffer.wrap(frame, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+                    while (!stopFlag.get()) {
+                        var off = 0
+                        while (off < MIC_CHUNK_BYTES && !stopFlag.get()) {
+                            val r = rec.read(frame, 8 + off, MIC_CHUNK_BYTES - off)
+                            if (r <= 0) break
+                            off += r
+                        }
+                        if (off <= 0 || stopFlag.get()) continue
+                        hdrBuf.putInt(0, KDA1_MAGIC)
+                        hdrBuf.putShort(4, TYPE_MIC.toShort())
+                        hdrBuf.putShort(6, off.toShort())
+                        val dstKey = activeMicHostKey
+                        val dst = if (dstKey.isNotEmpty()) sessions[dstKey] else null
+                        if (dst != null && dst.micOn) {
+                            dst.sendMicFrame(frame, 8 + off)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (!stopFlag.get()) {
+                        Log.w(TAG, "Shared mic send loop ended: ${t.message}")
+                    }
+                } finally {
+                    try {
+                        rec?.stop()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        rec?.release()
+                    } catch (_: Throwable) {
+                    }
+                    Log.i(TAG, "Shared AudioRecord released")
+                }
+            }
+        }
     }
 
     private class HostAudioSession(
@@ -280,9 +412,12 @@ object AudioBridge {
         private var activeSocket: Socket? = null
 
         @Volatile
+        private var activeOut: BufferedOutputStream? = null
+
+        @Volatile
         private var boundTrackCtxRef: WeakReference<Context>? = null
 
-        private val envState = FloatArray(1) { 1.0f }
+        private val dspState = HostAudioDspState()
 
         private fun preferredPanelActivity(): Context? {
             val primaryId = primaryMonitorByHost[hostKey].orEmpty()
@@ -417,16 +552,14 @@ object AudioBridge {
 
                 var sock: Socket? = null
                 var track: AudioTrack? = null
-                val micStop = AtomicBoolean(false)
-                var micThread: Thread? = null
 
                 try {
                     val s = Socket()
                     s.tcpNoDelay = true
-                    s.connect(InetSocketAddress(curIp, curPort), 4000)
-                    s.soTimeout = 15000
                     sock = s
                     activeSocket = s
+                    s.connect(InetSocketAddress(curIp, curPort), 4000)
+                    s.soTimeout = 15000
 
                     val out = BufferedOutputStream(s.getOutputStream(), 8192)
                     val encTok = URLEncoder.encode(curTok, "UTF-8")
@@ -449,8 +582,8 @@ object AudioBridge {
                     backoffMs = 400L
                     Log.i(TAG, "Connected audio stream host=$hostKey ($curIp:$curPort) spk=$curSpk mic=$curMic")
 
-                    if (curMic) {
-                        micThread = startMicThread(out, micStop)
+                    synchronized(writeLock) {
+                        activeOut = if (curMic) out else null
                     }
 
                     val hdrBytes = ByteArray(8)
@@ -488,7 +621,7 @@ object AudioBridge {
                                 track = createAudioTrack()
                             }
                             val vol = getVolumePercent(hostKey)
-                            applyStereoVolumeAndLimit(payloadBuf, plen, vol, envState)
+                            processStereoLoudnessAndLimit(payloadBuf, plen, vol, autoNormalizeOn, dspState)
                             track?.write(payloadBuf, 0, plen)
                         }
                     }
@@ -497,10 +630,8 @@ object AudioBridge {
                         Log.w(TAG, "Audio loop error for $hostKey: ${t.message}")
                     }
                 } finally {
-                    micStop.set(true)
-                    try {
-                        micThread?.join(400)
-                    } catch (_: Throwable) {
+                    synchronized(writeLock) {
+                        activeOut = null
                     }
                     try {
                         track?.stop()
@@ -526,69 +657,14 @@ object AudioBridge {
             boundTrackCtxRef = null
         }
 
-        @SuppressLint("MissingPermission")
-        private fun startMicThread(out: BufferedOutputStream, stopFlag: AtomicBoolean): Thread {
-            return thread(name = "Desk2XR-Mic-$hostKey", isDaemon = true) {
-                var rec: AudioRecord? = null
+        fun sendMicFrame(packet: ByteArray, length: Int) {
+            if (!running.get() || !micOn || reconnectRequested.get()) return
+            synchronized(writeLock) {
+                val out = activeOut ?: return
                 try {
-                    val minBuf = AudioRecord.getMinBufferSize(
-                        SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT
-                    ).coerceAtLeast(MIC_CHUNK_BYTES * 4)
-                    rec = AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf
-                    )
-                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                        rec.release()
-                        rec = AudioRecord(
-                            MediaRecorder.AudioSource.MIC,
-                            SAMPLE_RATE,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            minBuf
-                        )
-                    }
-                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                        Log.w(TAG, "AudioRecord init failed for $hostKey")
-                        return@thread
-                    }
-                    rec.startRecording()
-                    val frame = ByteArray(8 + MIC_CHUNK_BYTES)
-                    val hdrBuf = ByteBuffer.wrap(frame, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
-                    while (!stopFlag.get() && running.get() && micOn && !reconnectRequested.get()) {
-                        var off = 0
-                        while (off < MIC_CHUNK_BYTES && !stopFlag.get() && running.get() && micOn) {
-                            val r = rec.read(frame, 8 + off, MIC_CHUNK_BYTES - off)
-                            if (r <= 0) break
-                            off += r
-                        }
-                        if (off <= 0) continue
-                        hdrBuf.putInt(0, KDA1_MAGIC)
-                        hdrBuf.putShort(4, TYPE_MIC.toShort())
-                        hdrBuf.putShort(6, off.toShort())
-                        synchronized(writeLock) {
-                            out.write(frame, 0, 8 + off)
-                            out.flush()
-                        }
-                    }
-                } catch (t: Throwable) {
-                    if (!stopFlag.get() && running.get()) {
-                        Log.w(TAG, "Mic send loop ended for $hostKey: ${t.message}")
-                    }
-                } finally {
-                    try {
-                        rec?.stop()
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        rec?.release()
-                    } catch (_: Throwable) {
-                    }
+                    out.write(packet, 0, length)
+                    out.flush()
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -619,42 +695,119 @@ object AudioBridge {
         }
     }
 
+    private class HostAudioDspState(
+        var agcGain: Float = 2.0f,
+        var smoothedRms: Float = 0.07f,
+        var prevBlockGain: Float = -1f,
+        var limEnv: Float = 1.0f,
+        var silentBlocks: Int = 0
+    )
+
+    private fun userVolumeToLinearGain(volPct: Int): Float {
+        val v = volPct.coerceIn(0, 200)
+        if (v <= 0) return 0f
+        if (v <= 100) {
+            val f = v / 100f
+            return f * (0.35f + 0.65f * f)
+        }
+        val db = ((v - 100) / 100f) * 18.0f
+        return Math.pow(10.0, db / 20.0).toFloat()
+    }
+
     /**
-     * Scales stereo PCM16 samples by [volPct] (0..200) and applies a smooth peak limiter
-     * above 100% so boosted quiet sources stay loud without hard clipping.
+     * Measures active short-term stereo loudness per PC session, lifts quiet PC audio toward a
+     * comfortable 100% baseline while gating silence/noise, applies perceptual +18 dB max boost
+     * for 100%..200%, and protects against clipping via a stereo-linked instant-attack limiter.
      */
-    private fun applyStereoVolumeAndLimit(
+    private fun processStereoLoudnessAndLimit(
         buf: ByteArray,
         byteLen: Int,
         volPct: Int,
-        envState: FloatArray
+        autoNorm: Boolean,
+        st: HostAudioDspState
     ) {
-        if (volPct == 100) return
-        val gain = volPct.coerceIn(0, 200) / 100f
-        if (volPct == 0) {
+        val frames = byteLen / 4
+        if (frames <= 0) return
+        if (volPct <= 0) {
             java.util.Arrays.fill(buf, 0, byteLen, 0.toByte())
+            st.prevBlockGain = 0f
             return
         }
-        val samples = byteLen / 2
-        var env = envState[0]
-        for (i in 0 until samples) {
-            val lo = buf[i * 2].toInt() and 0xFF
-            val hi = buf[i * 2 + 1].toInt()
-            var sample = ((hi shl 8) or lo).toFloat() * gain
-            if (gain > 1.0f) {
-                val peak = abs(sample)
-                val targetGain = if (peak > 30000f) 30000f / peak else 1.0f
-                env = if (targetGain < env) {
-                    env * 0.7f + targetGain * 0.3f
-                } else {
-                    env * 0.998f + targetGain * 0.002f
-                }
-                sample *= env
-            }
-            val clamped = sample.toInt().coerceIn(-32768, 32767)
-            buf[i * 2] = (clamped and 0xFF).toByte()
-            buf[i * 2 + 1] = ((clamped ushr 8) and 0xFF).toByte()
+        if (!autoNorm && volPct == 100) {
+            st.prevBlockGain = 1.0f
+            st.limEnv = 1.0f
+            return
         }
-        envState[0] = env
+
+        // Pass 1: Measure active stereo RMS & block peak
+        var sumSq = 0.0
+        var blockPeak = 0f
+        for (f in 0 until frames) {
+            val idx = f * 4
+            val lRaw = ((buf[idx + 1].toInt() shl 8) or (buf[idx].toInt() and 0xFF)).toFloat()
+            val rRaw = ((buf[idx + 3].toInt() shl 8) or (buf[idx + 2].toInt() and 0xFF)).toFloat()
+            val lNorm = lRaw / 32768f
+            val rNorm = rRaw / 32768f
+            sumSq += (lNorm * lNorm + rNorm * rNorm).toDouble()
+            val pAbs = maxOf(abs(lNorm), abs(rNorm))
+            if (pAbs > blockPeak) blockPeak = pAbs
+        }
+        val blockRms = kotlin.math.sqrt(sumSq / (frames * 2.0)).toFloat()
+
+        // Update silent-gated automatic makeup gain toward -16.8 dBFS (0.145f RMS)
+        val gateRms = 0.0018f
+        val targetRms = 0.145f
+        val maxAgcGain = 8.0f
+        if (autoNorm) {
+            if (blockRms >= gateRms) {
+                st.silentBlocks = 0
+                st.smoothedRms = if (blockRms > st.smoothedRms) {
+                    st.smoothedRms * 0.72f + blockRms * 0.28f
+                } else {
+                    st.smoothedRms * 0.90f + blockRms * 0.10f
+                }
+                val rawDesired = (targetRms / st.smoothedRms.coerceAtLeast(gateRms)).coerceIn(0.85f, maxAgcGain)
+                val peakHeadroomCap = (0.95f / blockPeak.coerceAtLeast(0.06f)).coerceIn(1.0f, 8.5f)
+                val boundedDesired = minOf(rawDesired, peakHeadroomCap)
+                val alpha = if (boundedDesired < st.agcGain) 0.20f else 0.05f
+                st.agcGain += (boundedDesired - st.agcGain) * alpha
+            } else {
+                st.silentBlocks++
+                if (st.silentBlocks > 500) {
+                    st.agcGain += (2.2f - st.agcGain) * 0.01f
+                }
+            }
+        }
+
+        val effAgc = if (autoNorm) st.agcGain else 1.0f
+        val targetTotalGain = (userVolumeToLinearGain(volPct) * effAgc).coerceIn(0f, 20.0f)
+        val startGain = if (st.prevBlockGain >= 0f) st.prevBlockGain else targetTotalGain
+        val gainStep = (targetTotalGain - startGain) / frames.toFloat()
+        st.prevBlockGain = targetTotalGain
+
+        // Pass 2: Interpolated gain + stereo-linked instant-attack / smooth-release peak limiter
+        var limEnv = st.limEnv
+        for (f in 0 until frames) {
+            val idx = f * 4
+            val g = startGain + gainStep * f
+            val lRaw = ((buf[idx + 1].toInt() shl 8) or (buf[idx].toInt() and 0xFF)).toFloat()
+            val rRaw = ((buf[idx + 3].toInt() shl 8) or (buf[idx + 2].toInt() and 0xFF)).toFloat()
+            val lScaled = lRaw * g
+            val rScaled = rRaw * g
+            val framePeak = maxOf(abs(lScaled), abs(rScaled))
+            val neededLim = if (framePeak > 30500f) 30500f / framePeak else 1.0f
+            limEnv = if (neededLim < limEnv) {
+                neededLim
+            } else {
+                limEnv * 0.9993f + 0.0007f
+            }
+            val lOut = (lScaled * limEnv).toInt().coerceIn(-32768, 32767)
+            val rOut = (rScaled * limEnv).toInt().coerceIn(-32768, 32767)
+            buf[idx] = (lOut and 0xFF).toByte()
+            buf[idx + 1] = ((lOut ushr 8) and 0xFF).toByte()
+            buf[idx + 2] = (rOut and 0xFF).toByte()
+            buf[idx + 3] = ((rOut ushr 8) and 0xFF).toByte()
+        }
+        st.limEnv = limEnv
     }
 }

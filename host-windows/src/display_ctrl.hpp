@@ -693,8 +693,10 @@ public:
             errOut = "not_virtual_monitor";
             return false;
         }
+        const int prevDpi = (target->dpi_percent >= 100 && target->dpi_percent <= 300) ? target->dpi_percent : 0;
+        const int effectiveDpi = (dpiPercent >= 100 && dpiPercent <= 300) ? dpiPercent : prevDpi;
 
-        ensure_vdd_extra_resolutions_xml(true, width, height, hz);
+        ensure_live_vdd_mode_ready_locked(id, width, height, hz);
         mons = enumerate_monitors();
         target = findTarget(mons, id);
         if (!target || !target->is_virtual) {
@@ -707,9 +709,9 @@ public:
         }
 
         bool dpiApplied = false;
-        if (dpiPercent >= 100 && dpiPercent <= 300) {
+        if (effectiveDpi >= 100 && effectiveDpi <= 300) {
             std::this_thread::sleep_for(std::chrono::milliseconds(80));
-            dpiApplied = apply_monitor_dpi_percent(*target, dpiPercent);
+            dpiApplied = apply_monitor_dpi_percent(*target, effectiveDpi);
         }
 
         recompact_layout_after_resize_locked();
@@ -717,13 +719,13 @@ public:
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
             if (idx >= 0 && idx < 4) {
-                int savedDpi = (dpiPercent >= 100) ? dpiPercent : m_virtualSlots[idx].dpi;
+                int savedDpi = (effectiveDpi >= 100) ? effectiveDpi : m_virtualSlots[idx].dpi;
                 m_virtualSlots[idx] = { width, height, hz, savedDpi, true };
             }
         }
         DESK2XR_LOG_INFO("[display] Resolution changed: %s (%s) -> %dx%d @ %dHz (dpi=%d applied=%d)",
                          target->id.c_str(), target->device_name.c_str(), width, height, hz,
-                         dpiPercent, dpiApplied ? 1 : 0);
+                         effectiveDpi, dpiApplied ? 1 : 0);
         return true;
     }
 
@@ -781,7 +783,7 @@ public:
     ) {
         if (modes.empty() || targetRatio <= 0.05) return false;
         double clampedRatio = std::clamp(targetRatio, 0.35, 3.65);
-        int64_t safeAnchor = std::clamp<int64_t>(anchorArea, 750000LL, 4800000LL);
+        int64_t safeAnchor = std::clamp<int64_t>(anchorArea, 750000LL, 9500000LL);
         double logAnchor = std::log(static_cast<double>(safeAnchor));
 
         double bestScore = 1e18;
@@ -789,7 +791,7 @@ public:
         for (const auto& m : modes) {
             if (m.width < 720 || m.height < 720) continue;
             int64_t area = static_cast<int64_t>(m.width) * static_cast<int64_t>(m.height);
-            if (area < 750000LL || area > 5400000LL) continue;
+            if (area < 750000LL || area > 9600000LL) continue;
             double mr = static_cast<double>(m.width) / static_cast<double>(m.height);
             double aspectErr = std::abs(std::log(mr / clampedRatio));
             double areaErr = std::abs(std::log(static_cast<double>(area)) - logAnchor);
@@ -873,7 +875,19 @@ public:
             return true;
         }
 
-        ensure_vdd_extra_resolutions_xml(true);
+        ensure_live_vdd_mode_ready_locked(id, 3840, 2160, 72);
+        mons = enumerate_monitors();
+        target = nullptr;
+        for (const auto& m : mons) {
+            if (m.id == id || m.device_name == id) {
+                target = &m;
+                break;
+            }
+        }
+        if (!target || !target->is_virtual) {
+            errOut = "monitor_not_found_after_reload";
+            return false;
+        }
 
         std::wstring devW = utf8_to_wide(target->device_name);
         auto collectModes = [&]() -> std::vector<AspectCandidateMode> {
@@ -917,8 +931,13 @@ public:
             return true;
         }
 
+        const int prevDpi = (target->dpi_percent >= 100 && target->dpi_percent <= 300) ? target->dpi_percent : 0;
         if (!apply_monitor_resolution_raw(*target, best.width, best.height, best.hz, errOut)) {
             return false;
+        }
+        if (prevDpi >= 100) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            apply_monitor_dpi_percent(*target, prevDpi);
         }
 
         recompact_layout_after_resize_locked();
@@ -926,7 +945,8 @@ public:
         if (target->id.rfind("VIRTUAL", 0) == 0 && target->id.size() >= 8) {
             int idx = std::atoi(target->id.c_str() + 7) - 1;
             if (idx >= 0 && idx < 4) {
-                m_virtualSlots[idx] = { best.width, best.height, best.hz, m_virtualSlots[idx].dpi, true };
+                int savedDpi = (prevDpi >= 100) ? prevDpi : m_virtualSlots[idx].dpi;
+                m_virtualSlots[idx] = { best.width, best.height, best.hz, savedDpi, true };
             }
         }
         outChanged = true;
@@ -1355,6 +1375,59 @@ private:
             }
         }
         return slots;
+    }
+
+    bool ensure_live_vdd_mode_ready_locked(const std::string& targetId, int reqW, int reqH, int reqHz) {
+        ensure_vdd_extra_resolutions_xml(/*reloadPipeIfChanged=*/false, reqW, reqH, reqHz);
+
+        auto findTarget = [](const std::vector<MonitorSource>& list, const std::string& tid) -> const MonitorSource* {
+            for (const auto& m : list) {
+                if (m.id == tid || m.device_name == tid) return &m;
+            }
+            return nullptr;
+        };
+
+        auto mons = enumerate_monitors();
+        const MonitorSource* target = findTarget(mons, targetId);
+        if (!target || !target->is_virtual) return false;
+
+        std::wstring devW = utf8_to_wide(target->device_name);
+        if (gdi_display_has_landscape_mode(devW.c_str(), reqW, reqH)) {
+            return true;
+        }
+
+        const bool wasArOnly = m_arOnlyMode.load();
+        sync_virtual_slots_from_active(mons);
+        std::set<int> activeSlots = detect_active_virtual_slots_locked(mons);
+        if (activeSlots.empty()) {
+            activeSlots.insert(0);
+        }
+
+        if (!trigger_vdd_driver_reload_pipe()) {
+            DESK2XR_LOG_WARN("[display] MttVDD reload via pipe failed while preparing %dx%d for %s",
+                             reqW, reqH, target->id.c_str());
+            return false;
+        }
+
+        for (int i = 0; i < 25; ++i) {
+            if (collect_sorted_vdd_targets().size() >= activeSlots.size()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+
+        std::string restoreErr;
+        apply_virtual_slots_locked(activeSlots, restoreErr, /*syncActiveFirst=*/false);
+        if (wasArOnly) {
+            apply_virtual_only_ccd_locked(restoreErr, /*syncActiveFirst=*/false);
+        }
+
+        auto afterMons = enumerate_monitors();
+        const MonitorSource* afterTarget = findTarget(afterMons, targetId);
+        bool ready = afterTarget && gdi_display_has_landscape_mode(utf8_to_wide(afterTarget->device_name).c_str(), reqW, reqH);
+        DESK2XR_LOG_INFO("[display] Live-reloaded MttVDD for %s (%dx%d ready=%d, arOnly=%d)",
+                         targetId.c_str(), reqW, reqH, ready ? 1 : 0, wasArOnly ? 1 : 0);
+        return ready;
     }
 
     static bool send_vdd_pipe_command(const wchar_t* cmd) {

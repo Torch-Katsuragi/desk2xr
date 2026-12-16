@@ -127,6 +127,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastAppliedXrH = 0
     private var suppressAspectAdaptUntilMs = 0L
     private var aspectSnapGeneration = 0
+    private var pendingDeferredHsmResizeW = 0
+    private var pendingDeferredHsmResizeH = 0
     private var lastUserDragW = 0
     private var lastUserDragH = 0
     private var pendingSnapToUserArea = false
@@ -271,8 +273,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         PcKeyboardBridge.ensureRestoredIfInactive(this)
         buildUi()
         updateMultiPcBorderUi()
+        applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true) {
+            if (initSrcW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                requestXrSpatialPixelSize(initSrcW, initSrcH)
+            }
+        }
         requestXrSpatialPixelSize(initSrcW, initSrcH)
-        applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true)
         suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
         mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
     }
@@ -762,8 +768,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             pendingSnapToUserArea = false
             mainHandler.removeCallbacks(aspectAdaptRunnable)
             suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 3200L
+            applyXrPreferredAspectRatio(targetW, targetH, aspectRatioLocked, snapNowIfUnlocked = true, snapHsmSize = true) {
+                if (targetW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                    requestXrSpatialPixelSize(targetW, targetH)
+                }
+            }
             requestXrSpatialPixelSize(targetW, targetH)
-            applyXrPreferredAspectRatio(targetW, targetH, aspectRatioLocked, snapNowIfUnlocked = true)
         }
     }
 
@@ -780,8 +790,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.post {
             val w = if (codecWidth > 0) codecWidth else initSrcW
             val h = if (codecHeight > 0) codecHeight else initSrcH
+            applyXrPreferredAspectRatio(w, h, aspectRatioLocked, snapNowIfUnlocked = true, snapHsmSize = true) {
+                if (w > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                    requestXrSpatialPixelSize(w, h)
+                }
+            }
             requestXrSpatialPixelSize(w, h)
-            applyXrPreferredAspectRatio(w, h, aspectRatioLocked, snapNowIfUnlocked = true)
         }
     }
 
@@ -832,6 +846,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (hasFocus) {
             markThisStreamInteracted()
             ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
+            if (pendingDeferredHsmResizeW > 0 && pendingDeferredHsmResizeH > 0) {
+                val dw = pendingDeferredHsmResizeW
+                val dh = pendingDeferredHsmResizeH
+                pendingDeferredHsmResizeW = 0
+                pendingDeferredHsmResizeH = 0
+                applyXrPreferredAspectRatio(dw, dh, aspectRatioLocked, snapNowIfUnlocked = true, snapHsmSize = true)
+            }
         } else {
             pushWindowFocusState(forceUnfocused = true)
         }
@@ -1090,6 +1111,29 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 updateMultiPcBorderUi()
                 updateSurfaceAspectRatio()
                 updatePlacementOverlayLayoutSize(nw, nh)
+                if (pendingDeferredHsmResizeW > 0 && pendingDeferredHsmResizeH > 0) {
+                    val (targetHsmW, _) = computeHsmTargetBounds(pendingDeferredHsmResizeW, pendingDeferredHsmResizeH)
+                    if (abs(nw - targetHsmW) <= 24) {
+                        val genNow = aspectSnapGeneration
+                        pendingDeferredHsmResizeW = 0
+                        pendingDeferredHsmResizeH = 0
+                        mainHandler.postDelayed({
+                            if (!stopFlag.get() && !isFinishing && !isDestroyed && aspectSnapGeneration == genNow) {
+                                suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 1200L)
+                                val relaxRatio = if (codecWidth > 0 && codecHeight > 0) {
+                                    (codecWidth.toFloat() / codecHeight.toFloat()).coerceIn(0.1f, 10f)
+                                } else {
+                                    0f
+                                }
+                                if (aspectRatioLocked && relaxRatio > 0f) {
+                                    sendXrHsmAspectConfig(relaxRatio, pinnedWidthPx = 0)
+                                } else {
+                                    sendXrHsmAspectConfig(0f)
+                                }
+                            }
+                        }, 240L)
+                    }
+                }
                 scheduleAspectAdaptIfNeeded(nw, nh)
             } else {
                 updateSurfaceAspectRatio()
@@ -1787,8 +1831,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val encId = URLEncoder.encode(srcId, "UTF-8")
                     val encTok = URLEncoder.encode(token, "UTF-8")
                     val isUsbNow = currentIsUsb || hostIp == "127.0.0.1"
-                    val effectiveBitrate = if (!isUsbNow && reqBitrate > 60_000_000) 50_000_000 else reqBitrate
-                    val reqMaxEdge = if (isUsbNow) 0 else 2560
+                    val effectiveBitrate = if (!isUsbNow && reqBitrate > 80_000_000) 80_000_000 else reqBitrate
+                    val reqMaxEdge = if (isUsbNow) 0 else if (reqBitrate >= 50_000_000) 4096 else 2560
                     val req = (
                         "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&max_edge=$reqMaxEdge&token=$encTok HTTP/1.1\r\n" +
                             "Host: $hostIp:$hostPort\r\n" +
@@ -2304,7 +2348,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             targetW = (targetW * up).toInt().coerceAtLeast(minEdge)
             targetH = (targetH * up).toInt().coerceAtLeast(minEdge)
         }
-        val maxW = 3408
+        val maxW = if (targetW >= targetH * 2) 4096 else 3408
         val maxH = 2396
         if (targetW > maxW || targetH > maxH) {
             val scale = minOf(maxW.toFloat() / targetW.toFloat(), maxH.toFloat() / targetH.toFloat())
@@ -2337,8 +2381,61 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun sendXrHsmAspectConfig(ratioOrZero: Float, onComplete: (() -> Unit)? = null) {
+    private fun computeHsmTargetBounds(rawW: Int, rawH: Int): Pair<Int, Int> {
+        var w = rawW.coerceAtLeast(1)
+        var h = rawH.coerceAtLeast(1)
+        val minW = 513
+        val minH = 480
+        val maxW = 3408
+        val maxH = 2396
+        if (w < minW || h < minH) {
+            val up = maxOf(minW.toFloat() / w.toFloat(), minH.toFloat() / h.toFloat())
+            w = (w * up).toInt().coerceAtLeast(minW)
+            h = (h * up).toInt().coerceAtLeast(minH)
+        }
+        if (w > maxW || h > maxH) {
+            val down = minOf(maxW.toFloat() / w.toFloat(), maxH.toFloat() / h.toFloat())
+            w = (w * down).toInt().coerceAtLeast(minW)
+            h = (h * down).toInt().coerceAtLeast(minH)
+        }
+        return w.coerceIn(minW, maxW) to h.coerceIn(minH, maxH)
+    }
+
+    private fun isXrExtensionResultError(resObj: Any?): Boolean {
+        if (resObj == null) return false
+        try {
+            val resMethod = resObj.javaClass.methods.firstOrNull {
+                (it.name == "getResult" || it.name == "getValue") && it.parameterTypes.isEmpty()
+            }
+            val code = resMethod?.invoke(resObj) as? Int
+            if (code != null) return code >= 3
+        } catch (_: Throwable) {
+        }
+        val str = resObj.toString().uppercase()
+        return str.contains("ERROR") || str.contains("FAIL")
+    }
+
+    private fun isXrExtensionResultNotVisible(resObj: Any?): Boolean {
+        if (resObj == null) return false
+        try {
+            val resMethod = resObj.javaClass.methods.firstOrNull {
+                (it.name == "getResult" || it.name == "getValue") && it.parameterTypes.isEmpty()
+            }
+            val code = resMethod?.invoke(resObj) as? Int
+            if (code != null) return code == 1
+        } catch (_: Throwable) {
+        }
+        return resObj.toString().uppercase().contains("NOT_VISIBLE")
+    }
+
+    private fun sendXrHsmAspectConfig(
+        ratioOrZero: Float,
+        useExtendedWidthRange: Boolean = true,
+        pinnedWidthPx: Int = 0,
+        onComplete: ((Any?) -> Unit)? = null,
+    ) {
         val clamped = if (ratioOrZero > 0f) ratioOrZero.coerceIn(0.1f, 10f) else 0f
+        val pinWidth = (pinnedWidthPx in 513..3408)
         try {
             val extClass = try {
                 Class.forName("android.extensions.xr.XrExtensions")
@@ -2358,12 +2455,39 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val bldrClass = Class.forName("${cfgClass.name}\$Builder")
                     val bldr = bldrClass.getDeclaredConstructor().newInstance()
                     bldrClass.getMethod("setAspectRatio", Float::class.javaPrimitiveType).invoke(bldr, clamped)
-                    val maintainArea = try {
-                        cfgClass.getField("ADJUSTMENT_MODE_PREFER_MAINTAIN_AREA").getInt(null)
-                    } catch (_: Throwable) {
-                        3
+                    if (pinWidth) {
+                        val maintainWidth = try {
+                            cfgClass.getField("ADJUSTMENT_MODE_PREFER_MAINTAIN_WIDTH").getInt(null)
+                        } catch (_: Throwable) {
+                            2
+                        }
+                        bldrClass.getMethod("setAdjustmentMode", Int::class.javaPrimitiveType).invoke(bldr, maintainWidth)
+                        try {
+                            bldrClass.getMethod(
+                                "setPreferredWidthRange",
+                                Int::class.javaPrimitiveType,
+                                Int::class.javaPrimitiveType,
+                            ).invoke(bldr, pinnedWidthPx, pinnedWidthPx)
+                        } catch (_: Throwable) {
+                        }
+                    } else {
+                        val maintainArea = try {
+                            cfgClass.getField("ADJUSTMENT_MODE_PREFER_MAINTAIN_AREA").getInt(null)
+                        } catch (_: Throwable) {
+                            3
+                        }
+                        bldrClass.getMethod("setAdjustmentMode", Int::class.javaPrimitiveType).invoke(bldr, maintainArea)
+                        if (useExtendedWidthRange && clamped >= 2.0f) {
+                            try {
+                                bldrClass.getMethod(
+                                    "setPreferredWidthRange",
+                                    Int::class.javaPrimitiveType,
+                                    Int::class.javaPrimitiveType,
+                                ).invoke(bldr, 513, 4096)
+                            } catch (_: Throwable) {
+                            }
+                        }
                     }
-                    bldrClass.getMethod("setAdjustmentMode", Int::class.javaPrimitiveType).invoke(bldr, maintainArea)
                     bldrClass.getMethod("build").invoke(bldr)
                 }
                 val consumerIface = hsmMethod.parameterTypes[3]
@@ -2372,8 +2496,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     arrayOf(consumerIface)
                 ) { _, method, args ->
                     if (method.name == "accept") {
-                        android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatioConfigInHsm($clamped) -> ${args?.firstOrNull()}")
-                        onComplete?.invoke()
+                        val resObj = args?.firstOrNull()
+                        android.util.Log.i(
+                            "Desk2XR",
+                            "XrExtensions.setPreferredAspectRatioConfigInHsm($clamped, pinW=$pinnedWidthPx, extWidth=${!pinWidth && useExtendedWidthRange && clamped >= 2.0f}) -> $resObj",
+                        )
+                        if (!pinWidth && useExtendedWidthRange && clamped >= 2.0f && isXrExtensionResultError(resObj)) {
+                            android.util.Log.w(
+                                "Desk2XR",
+                                "Retrying setPreferredAspectRatioConfigInHsm($clamped) without setPreferredWidthRange after $resObj",
+                            )
+                            sendXrHsmAspectConfig(ratioOrZero, useExtendedWidthRange = false, pinnedWidthPx = 0, onComplete = onComplete)
+                        } else {
+                            onComplete?.invoke(resObj)
+                        }
                     }
                     null
                 }
@@ -2390,15 +2526,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 arrayOf(consumerIface)
             ) { _, method, args ->
                 if (method.name == "accept") {
-                    android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatio($clamped) -> ${args?.firstOrNull()}")
-                    onComplete?.invoke()
+                    val resObj = args?.firstOrNull()
+                    android.util.Log.i("Desk2XR", "XrExtensions.setPreferredAspectRatio($clamped) -> $resObj")
+                    onComplete?.invoke(resObj)
                 }
                 null
             }
             setMethod.invoke(ext, this, clamped, mainExecutor, consumerProxy)
         } catch (t: Throwable) {
             android.util.Log.w("Desk2XR", "XrExtensions aspect config unavailable: ${t.message}")
-            onComplete?.invoke()
+            onComplete?.invoke(null)
         }
     }
 
@@ -2407,6 +2544,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         rawH: Int,
         locked: Boolean,
         snapNowIfUnlocked: Boolean = false,
+        snapHsmSize: Boolean = false,
+        onApplied: (() -> Unit)? = null,
     ) {
         val gen = ++aspectSnapGeneration
         val validRatio = if (rawW > 0 && rawH > 0) {
@@ -2414,12 +2553,39 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         } else {
             0f
         }
-        if (locked && validRatio > 0f) {
-            sendXrHsmAspectConfig(validRatio)
+        if (snapHsmSize && validRatio > 0f && rawW > 0 && rawH > 0) {
+            val (hsmW, _) = computeHsmTargetBounds(rawW, rawH)
+            mainHandler.removeCallbacks(aspectAdaptRunnable)
+            suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 2800L)
+            sendXrHsmAspectConfig(validRatio, pinnedWidthPx = hsmW) { resObj ->
+                onApplied?.invoke()
+                if (isXrExtensionResultNotVisible(resObj)) {
+                    pendingDeferredHsmResizeW = rawW
+                    pendingDeferredHsmResizeH = rawH
+                } else {
+                    pendingDeferredHsmResizeW = 0
+                    pendingDeferredHsmResizeH = 0
+                    mainHandler.postDelayed({
+                        if (!stopFlag.get() && !isFinishing && !isDestroyed && aspectSnapGeneration == gen) {
+                            suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 1200L)
+                            if (aspectRatioLocked) {
+                                sendXrHsmAspectConfig(validRatio, pinnedWidthPx = 0)
+                            } else {
+                                sendXrHsmAspectConfig(0f)
+                            }
+                        }
+                    }, 280L)
+                }
+            }
+        } else if (locked && validRatio > 0f) {
+            sendXrHsmAspectConfig(validRatio) { _ ->
+                onApplied?.invoke()
+            }
         } else if (!locked && snapNowIfUnlocked && validRatio > 0f) {
             mainHandler.removeCallbacks(aspectAdaptRunnable)
             suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 2800L)
-            sendXrHsmAspectConfig(validRatio) {
+            sendXrHsmAspectConfig(validRatio) { _ ->
+                onApplied?.invoke()
                 mainHandler.postDelayed({
                     if (!stopFlag.get() && !isFinishing && !isDestroyed && !aspectRatioLocked && aspectSnapGeneration == gen) {
                         suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 1200L)
@@ -2428,7 +2594,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }, 320L)
             }
         } else {
-            sendXrHsmAspectConfig(0f)
+            sendXrHsmAspectConfig(0f) { _ ->
+                onApplied?.invoke()
+            }
         }
     }
 
@@ -2622,17 +2790,29 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 mainHandler.removeCallbacks(aspectAdaptRunnable)
                 suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 2600L)
-                if (pendingSnapToUserArea && lastUserDragW > 0 && lastUserDragH > 0) {
+                val wasUserAreaDrag = pendingSnapToUserArea && lastUserDragW > 0 && lastUserDragH > 0
+                val (reqW, reqH) = if (wasUserAreaDrag) {
                     pendingSnapToUserArea = false
                     val userArea = lastUserDragW.toDouble() * lastUserDragH.toDouble()
                     val newRatio = w.toDouble() / h.toDouble()
                     val snapH = sqrt(userArea / newRatio).toInt().coerceAtLeast(480)
                     val snapW = (snapH * newRatio).toInt().coerceAtLeast(480)
-                    requestXrSpatialPixelSize(snapW, snapH)
+                    snapW to snapH
                 } else {
-                    requestXrSpatialPixelSize(w, h)
+                    w to h
                 }
-                applyXrPreferredAspectRatio(w, h, aspectRatioLocked, snapNowIfUnlocked = true)
+                applyXrPreferredAspectRatio(
+                    w,
+                    h,
+                    aspectRatioLocked,
+                    snapNowIfUnlocked = true,
+                    snapHsmSize = (hadPrevSize && !wasUserAreaDrag),
+                ) {
+                    if (reqW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                        requestXrSpatialPixelSize(reqW, reqH)
+                    }
+                }
+                requestXrSpatialPixelSize(reqW, reqH)
             }
         }
     }

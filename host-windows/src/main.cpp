@@ -281,6 +281,11 @@ int run_self_test() {
             { 3200,  900, 72, DMDO_DEFAULT },
             { 3840, 1080, 72, DMDO_DEFAULT },
             { 4096, 1152, 72, DMDO_DEFAULT },
+            { 3840, 2160, 72, DMDO_DEFAULT },
+            { 3840, 2400, 72, DMDO_DEFAULT },
+            { 2880, 2160, 72, DMDO_DEFAULT },
+            { 4096, 1728, 72, DMDO_DEFAULT },
+            { 2160, 3840, 72, DMDO_90 },
         };
         DisplayTopologyManager::AspectCandidateMode picked{};
         // Portrait drag at Standard FHD tier (~2.07M px) -> must pick 1080x1920, NOT 1440x2560
@@ -309,6 +314,16 @@ int run_self_test() {
         if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 32.0 / 9.0, 4800000LL, 72, picked) ||
             picked.width != 4096 || picked.height != 1152) {
             std::fprintf(stderr, "FAIL [aspect]: 32:9 high tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 4096.0 / 1728.0, 3840LL * 2160LL, 72, picked) ||
+            picked.width != 4096 || picked.height != 1728) {
+            std::fprintf(stderr, "FAIL [aspect]: 21:9 4K tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 9.0 / 16.0, 3840LL * 2160LL, 72, picked) ||
+            picked.width != 2160 || picked.height != 3840) {
+            std::fprintf(stderr, "FAIL [aspect]: portrait 4K tier picked %dx%d\n", picked.width, picked.height);
             return 10;
         }
         std::printf("PASS [aspect]: density-preserving aspect mode selection verified\n");
@@ -386,6 +401,46 @@ int run_self_test() {
         desk2xr::compute_scaled_encode_size(2196, 1464, 2560, sw, sh);
         if (sw != 2196 || sh != 1464) {
             std::fprintf(stderr, "FAIL [scale]: 2196x1464@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(4096, 1152, 2560, sw, sh);
+        if (sw != 4096 || sh != 1152) {
+            std::fprintf(stderr, "FAIL [scale]: 4096x1152@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(3840, 1080, 2560, sw, sh);
+        if (sw != 3840 || sh != 1080) {
+            std::fprintf(stderr, "FAIL [scale]: 3840x1080@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(3440, 1440, 2560, sw, sh);
+        if (sw != 3440 || sh != 1440) {
+            std::fprintf(stderr, "FAIL [scale]: 3440x1440@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(5120, 1440, 2560, sw, sh);
+        if (sw != 4096 || sh != 1152) {
+            std::fprintf(stderr, "FAIL [scale]: 5120x1440@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(3840, 2160, 4096, sw, sh);
+        if (sw != 3840 || sh != 2160) {
+            std::fprintf(stderr, "FAIL [scale]: 3840x2160@4096 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(3840, 2400, 4096, sw, sh);
+        if (sw != 3840 || sh != 2400) {
+            std::fprintf(stderr, "FAIL [scale]: 3840x2400@4096 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(4096, 1728, 4096, sw, sh);
+        if (sw != 4096 || sh != 1728) {
+            std::fprintf(stderr, "FAIL [scale]: 4096x1728@4096 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        desk2xr::compute_scaled_encode_size(5120, 1440, 4096, sw, sh);
+        if (sw != 4096 || sh != 1152) {
+            std::fprintf(stderr, "FAIL [scale]: 5120x1440@4096 -> %ux%u\n", sw, sh);
             return 16;
         }
         desk2xr::compute_scaled_encode_size(1921, 1081, 0, sw, sh);
@@ -500,6 +555,23 @@ int run_self_test() {
         return 24;
     }
     std::printf("PASS [blackout]: dual-bg alpha/XOR cursor GPU composition & Band-16 WDA_EXCLUDEFROMCAPTURE verified\n");
+
+    {
+        auto xmlPaths = desk2xr::collect_vdd_settings_xml_paths();
+        if (desk2xr::gdi_display_has_landscape_mode(L"\\\\.\\DISPLAY99", 99999, 99999)) {
+            std::fprintf(stderr, "FAIL [vdd-xml]: bogus display returned true\n");
+            return 25;
+        }
+        std::printf("PASS [vdd-xml]: xml_paths=%zu gdi_mode_guard verified\n", xmlPaths.size());
+    }
+
+    {
+        std::wstring hidCap = desk2xr::find_hidden_mmdevice_endpoint_id(eCapture, L"Steam Streaming Microphone");
+        std::wstring hidRen = desk2xr::find_hidden_mmdevice_endpoint_id(eRender, L"Steam Streaming Microphone");
+        std::printf("PASS [audio-hidden]: hidden Steam mic probe cap=%s ren=%s\n",
+                    hidCap.empty() ? "none" : "found",
+                    hidRen.empty() ? "none" : "found");
+    }
 
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;

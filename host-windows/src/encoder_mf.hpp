@@ -32,12 +32,21 @@ inline void compute_scaled_encode_size(uint32_t srcW, uint32_t srcH, uint32_t ma
                                        uint32_t& outW, uint32_t& outH) {
     uint32_t w = std::max<uint32_t>(256u, srcW);
     uint32_t h = std::max<uint32_t>(256u, srcH);
-    if (maxEdge >= 512u && (w > maxEdge || h > maxEdge)) {
-        double scale = (w >= h)
-            ? (static_cast<double>(maxEdge) / static_cast<double>(w))
-            : (static_cast<double>(maxEdge) / static_cast<double>(h));
-        w = static_cast<uint32_t>(std::lround(static_cast<double>(w) * scale));
-        h = static_cast<uint32_t>(std::lround(static_cast<double>(h) * scale));
+    if (maxEdge >= 512u) {
+        const uint32_t longEdge = std::max<uint32_t>(w, h);
+        const uint32_t shortEdge = std::min<uint32_t>(w, h);
+        const bool isUltrawide = (longEdge >= shortEdge * 2u);
+        const uint32_t limitLong = isUltrawide ? std::max<uint32_t>(maxEdge, 4096u) : maxEdge;
+        const uint32_t limitShort = isUltrawide
+            ? std::max<uint32_t>(512u, static_cast<uint32_t>((static_cast<uint64_t>(maxEdge) * 9ULL) / 16ULL))
+            : maxEdge;
+        if (longEdge > limitLong || shortEdge > limitShort) {
+            const double scale = std::min(
+                static_cast<double>(limitLong) / static_cast<double>(longEdge),
+                static_cast<double>(limitShort) / static_cast<double>(shortEdge));
+            w = static_cast<uint32_t>(std::lround(static_cast<double>(w) * scale));
+            h = static_cast<uint32_t>(std::lround(static_cast<double>(h) * scale));
+        }
     }
     outW = std::max<uint32_t>(256u, w & ~1u);
     outH = std::max<uint32_t>(256u, h & ~1u);
