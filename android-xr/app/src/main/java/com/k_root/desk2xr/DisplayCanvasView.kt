@@ -405,6 +405,15 @@ class DisplayCanvasView(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
+    private val mainBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val mainBadgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#111214")
+        textSize = sp(9.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = dp(6.5f)
@@ -778,8 +787,14 @@ class DisplayCanvasView(context: Context) : View(context) {
             canvas.drawRoundRect(r, cardRadius, cardRadius, strokePaint)
             strokePaint.pathEffect = null
 
+            var mainBadgeRect: RectF? = null
+            var leftLimit = r.left + dp(6f)
+            if (m.isPrimary && r.width() >= dp(52f) && r.height() >= dp(26f)) {
+                mainBadgeRect = drawMainBadge(canvas, r, isActive)
+                leftLimit = mainBadgeRect.right + dp(5f)
+            }
+
             var resBadgeRect: RectF? = null
-            val leftLimit = r.left + dp(6f)
             if (r.width() >= dp(46f) && r.height() >= dp(26f) && m.width > 0 && m.height > 0 &&
                 (r.right - dp(6f) - leftLimit) >= dp(44f)
             ) {
@@ -787,7 +802,7 @@ class DisplayCanvasView(context: Context) : View(context) {
             }
 
             if (showGearAndOverlay && !isActive && r.width() >= dp(52f) && r.height() >= dp(32f)) {
-                drawTapToDisplayOverlay(canvas, r, gearRect, resBadgeRect, s.tapToDisplay)
+                drawTapToDisplayOverlay(canvas, r, gearRect, mainBadgeRect, resBadgeRect, s.tapToDisplay)
             }
 
             if (showGearAndOverlay) {
@@ -838,6 +853,36 @@ class DisplayCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun drawMainBadge(canvas: Canvas, r: RectF, isActive: Boolean): RectF {
+        val inset = dp(6f)
+        val maxBadgeW = (r.width() - inset * 2f).coerceAtLeast(dp(24f))
+        var ts = sp(9.5f)
+        mainBadgeTextPaint.textSize = ts
+        var textW = mainBadgeTextPaint.measureText("MAIN")
+        val maxTextW = (maxBadgeW - dp(8f)).coerceAtLeast(dp(14f))
+        if (textW > maxTextW && textW > 0f) {
+            ts = (ts * (maxTextW / textW)).coerceAtLeast(sp(7.5f))
+            mainBadgeTextPaint.textSize = ts
+            textW = mainBadgeTextPaint.measureText("MAIN")
+        }
+        val fm = mainBadgeTextPaint.fontMetrics
+        val textH = fm.descent - fm.ascent
+        val pillW = (textW + dp(10f)).coerceAtMost(maxBadgeW)
+        val pillH = (textH + dp(5f)).coerceAtMost((r.height() - inset * 2f).coerceAtLeast(dp(13f)))
+        val pillRect = RectF(
+            r.left + inset,
+            r.bottom - inset - pillH,
+            r.left + inset + pillW,
+            r.bottom - inset
+        )
+        val rad = dp(5f)
+        mainBadgeBgPaint.color = if (isActive) hostAccentColor else withAlpha(hostAccentColor, 185)
+        canvas.drawRoundRect(pillRect, rad, rad, mainBadgeBgPaint)
+        val baseline = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText("MAIN", pillRect.centerX(), baseline, mainBadgeTextPaint)
+        return pillRect
+    }
+
     private fun drawResolutionBadge(canvas: Canvas, r: RectF, rawText: String, leftLimitX: Float): RectF {
         val inset = dp(6f)
         val maxBadgeW = (r.right - inset - leftLimitX).coerceAtLeast(dp(28f))
@@ -874,7 +919,14 @@ class DisplayCanvasView(context: Context) : View(context) {
         return pillRect
     }
 
-    private fun drawTapToDisplayOverlay(canvas: Canvas, r: RectF, gearRect: RectF, resBadgeRect: RectF?, rawLabel: String) {
+    private fun drawTapToDisplayOverlay(
+        canvas: Canvas,
+        r: RectF,
+        gearRect: RectF,
+        mainBadgeRect: RectF?,
+        resBadgeRect: RectF?,
+        rawLabel: String,
+    ) {
         val maxPillW = (r.width() - dp(10f)).coerceAtLeast(dp(32f))
         val maxTextW = (maxPillW - dp(20f)).coerceAtLeast(dp(16f))
         var ts = sp(13f)
@@ -906,12 +958,12 @@ class DisplayCanvasView(context: Context) : View(context) {
                 cy = nudgedCy
             }
         }
-        if (resBadgeRect != null &&
-            cy + pillH * 0.5f > resBadgeRect.top - dp(3f) &&
-            pillRight > resBadgeRect.left - dp(2f) &&
-            pillLeft < resBadgeRect.right + dp(2f)
-        ) {
-            val nudgedUp = resBadgeRect.top - dp(4f) - pillH * 0.5f
+        val bottomBlockerTop = listOfNotNull(
+            mainBadgeRect?.takeIf { pillRight > it.left - dp(2f) && pillLeft < it.right + dp(2f) }?.top,
+            resBadgeRect?.takeIf { pillRight > it.left - dp(2f) && pillLeft < it.right + dp(2f) }?.top
+        ).minOrNull()
+        if (bottomBlockerTop != null && cy + pillH * 0.5f > bottomBlockerTop - dp(3f)) {
+            val nudgedUp = bottomBlockerTop - dp(4f) - pillH * 0.5f
             if (nudgedUp - pillH * 0.5f >= gearRect.bottom + dp(2f)) {
                 cy = nudgedUp
             }

@@ -64,7 +64,7 @@ struct SysDesktopShmHeader {
 
 struct SysInputMsg {
     uint32_t magic;
-    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow, 3 = Duplicate SHM handle
+    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow, 3 = Duplicate SHM handle, 4 = Launch UIAccess blackout helper
     uint64_t hwndVal;
     uint32_t count;
     uint32_t reserved;
@@ -245,6 +245,11 @@ inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged, int custo
         { 2560, 1600, 72 },
         { 1920, 1440, 72 },
         { 3440, 1440, 72 },
+        // 32:9 Super-Ultrawide tier (width <= 4096 for H.264/HEVC HW encoder compatibility)
+        { 2560,  720, 72 },
+        { 3200,  900, 72 },
+        { 3840, 1080, 72 },
+        { 4096, 1152, 72 },
         // Extra ratios for dynamic window aspect adaptation (3:2 & 1:1)
         { 2880, 1920, 60 },
         { 1600, 1600, 72 },
@@ -253,7 +258,7 @@ inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged, int custo
     const int landW = std::max(customW, customH);
     const int landH = std::min(customW, customH);
 
-    const char* kMarker = "<!-- desk2xr-vdd-modes-v3 -->";
+    const char* kMarker = "<!-- desk2xr-vdd-modes-v4 -->";
     std::string customNeedle;
     bool needCustom = false;
     if (landW >= 640 && landH >= 480) {
@@ -273,7 +278,7 @@ inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged, int custo
     const bool hasGlobalRates =
         xml.find("<g_refresh_rate>60</g_refresh_rate>") != std::string::npos &&
         xml.find("<g_refresh_rate>72</g_refresh_rate>") != std::string::npos &&
-        xml.find("<g_refresh_rate>90</g_refresh_rate>") != std::string::npos &&
+        xml.find("<g_refresh_rate>90</g_refresh_rate>") == std::string::npos &&
         xml.find("<g_refresh_rate>120</g_refresh_rate>") == std::string::npos &&
         xml.find("<g_refresh_rate>144</g_refresh_rate>") == std::string::npos &&
         xml.find("<g_refresh_rate>165</g_refresh_rate>") == std::string::npos &&
@@ -283,8 +288,8 @@ inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged, int custo
         return true;
     }
 
-    // Rewrite <global>...</global> with 3 refresh rates (60, 72, 90)
-    // so 18 base resolutions generate 54 modes (< 64 IddCx mode buffer limit).
+    // Rewrite <global>...</global> with 2 refresh rates (60, 72)
+    // so 22 base resolutions generate 44 modes (< 64 IddCx mode buffer limit).
     size_t gOpen = xml.find("<global>");
     size_t gClose = xml.find("</global>", gOpen);
     if (gOpen == std::string::npos || gClose == std::string::npos) return false;
@@ -292,7 +297,6 @@ inline bool ensure_vdd_extra_resolutions_xml(bool reloadPipeIfChanged, int custo
         "<global>\r\n"
         "        <g_refresh_rate>60</g_refresh_rate>\r\n"
         "        <g_refresh_rate>72</g_refresh_rate>\r\n"
-        "        <g_refresh_rate>90</g_refresh_rate>\r\n"
         "    </global>";
     xml.replace(gOpen, (gClose + std::strlen("</global>")) - gOpen, newGlobal);
 
@@ -456,6 +460,14 @@ public:
         msg.magic = SYS_INPUT_MAGIC;
         msg.cmd = 2;
         msg.hwndVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hw));
+        return transact_msg_locked(msg);
+    }
+
+    bool request_uiaccess_blackout() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        SysInputMsg msg{};
+        msg.magic = SYS_INPUT_MAGIC;
+        msg.cmd = 4;
         return transact_msg_locked(msg);
     }
 
@@ -662,8 +674,9 @@ inline bool query_current_input_desktop_name(std::wstring& outName, bool& outIsS
     return true;
 }
 
-inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc) {
+inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc, ULONG* outClientPid = nullptr) {
     outClientProc = nullptr;
+    if (outClientPid) *outClientPid = 0;
     ULONG clientPid = 0;
     if (!GetNamedPipeClientProcessId(hPipe, &clientPid) || clientPid == 0) {
         return false;
@@ -675,7 +688,7 @@ inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc) {
         clientSid != selfSid) {
         return false;
     }
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE, FALSE, clientPid);
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, clientPid);
     if (!hProc) {
         return false;
     }
@@ -695,6 +708,79 @@ inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc) {
         return false;
     }
     outClientProc = hProc;
+    if (outClientPid) *outClientPid = clientPid;
+    return true;
+}
+
+inline void enable_privilege_on_process_token(HANDLE hTok, const wchar_t* privName) {
+    TOKEN_PRIVILEGES tp{};
+    if (LookupPrivilegeValueW(nullptr, privName, &tp.Privileges[0].Luid)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    }
+}
+
+inline bool launch_uiaccess_blackout_for_client(HANDLE hClientProc, ULONG clientPid) {
+    if (!hClientProc || clientPid == 0) return false;
+
+    wchar_t selfPath[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath));
+    if (n == 0 || n >= ARRAYSIZE(selfPath)) return false;
+
+    HANDLE hSelfTok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok)) {
+        enable_privilege_on_process_token(hSelfTok, L"SeTcbPrivilege");
+        enable_privilege_on_process_token(hSelfTok, L"SeAssignPrimaryTokenPrivilege");
+        enable_privilege_on_process_token(hSelfTok, L"SeIncreaseQuotaPrivilege");
+        CloseHandle(hSelfTok);
+    }
+
+    HANDLE hUserTok = nullptr;
+    if (!OpenProcessToken(hClientProc, TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &hUserTok)) {
+        DESK2XR_LOG_WARN("[sys_bridge] OpenProcessToken(client pid=%lu) failed err=%lu",
+                         static_cast<unsigned long>(clientPid), GetLastError());
+        return false;
+    }
+
+    HANDLE hUiTok = nullptr;
+    BOOL dupOk = DuplicateTokenEx(hUserTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hUiTok);
+    DWORD dupErr = GetLastError();
+    CloseHandle(hUserTok);
+    if (!dupOk || !hUiTok) {
+        DESK2XR_LOG_WARN("[sys_bridge] DuplicateTokenEx(client pid=%lu) failed err=%lu",
+                         static_cast<unsigned long>(clientPid), dupErr);
+        return false;
+    }
+
+    DWORD uiAccess = 1;
+    if (!SetTokenInformation(hUiTok, TokenUIAccess, &uiAccess, sizeof(uiAccess))) {
+        DESK2XR_LOG_WARN("[sys_bridge] SetTokenInformation(TokenUIAccess) failed err=%lu", GetLastError());
+        CloseHandle(hUiTok);
+        return false;
+    }
+
+    std::wstring cmdLine = L"\"" + std::wstring(selfPath, n) + L"\" --uiaccess-blackout " +
+                           std::to_wstring(static_cast<unsigned long>(clientPid));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    wchar_t desk[] = L"winsta0\\default";
+    si.lpDesktop = desk;
+    PROCESS_INFORMATION pi{};
+    BOOL launched = CreateProcessAsUserW(
+        hUiTok, selfPath, cmdLine.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
+    );
+    DWORD createErr = GetLastError();
+    CloseHandle(hUiTok);
+    if (!launched) {
+        DESK2XR_LOG_WARN("[sys_bridge] CreateProcessAsUserW(--uiaccess-blackout) failed err=%lu", createErr);
+        return false;
+    }
+    DESK2XR_LOG_INFO("[sys_bridge] Launched uiaccess-blackout helper for host pid=%lu (helper_pid=%lu)",
+                     static_cast<unsigned long>(clientPid), static_cast<unsigned long>(pi.dwProcessId));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
     return true;
 }
 
@@ -1316,7 +1402,8 @@ private:
 
 inline void handle_sys_pipe_client(HANDLE hPipe, HANDLE hShmMap, DesktopInputDispatcher* dispatcher) {
     HANDLE hClientProc = nullptr;
-    if (!verify_and_open_pipe_client(hPipe, hClientProc)) {
+    ULONG clientPid = 0;
+    if (!verify_and_open_pipe_client(hPipe, hClientProc, &clientPid)) {
         DisconnectNamedPipe(hPipe);
         CloseHandle(hPipe);
         return;
@@ -1333,6 +1420,8 @@ inline void handle_sys_pipe_client(HANDLE hPipe, HANDLE hShmMap, DesktopInputDis
                 rep.ack = 1;
                 rep.handleVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dupMap));
             }
+        } else if (msg.cmd == 4) {
+            rep.ack = launch_uiaccess_blackout_for_client(hClientProc, clientPid) ? 1 : 0;
         } else if ((msg.cmd == 1 || msg.cmd == 2) && dispatcher) {
             rep.ack = dispatcher->dispatch(msg) ? 1 : 0;
         }

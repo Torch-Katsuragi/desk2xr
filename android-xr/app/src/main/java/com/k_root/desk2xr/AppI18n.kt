@@ -6,6 +6,66 @@ import java.util.Locale
 
 data class LangOption(val code: String, val autonym: String)
 
+data class SetupWizardStrings(
+    val setupBackBtn: String = "Back",
+    val setupNextBtn: String = "Next",
+    val setupLaterBtn: String = "Set Up Later",
+    val setupWelcomeTitle: String = "Welcome to Desk2XR",
+    val setupWelcomeDesc: String = "Display multiple Windows PC screens side-by-side in Android XR Home Space and work seamlessly across PCs.",
+    val setupCameraReasonDesc: String = "Camera permission is only used on-device to scan the pairing QR code shown on your PC.",
+    val setupCameraGrantedBadge: String = "Camera access granted",
+    val setupCameraAllowBtn: String = "Allow Camera & Continue",
+    val setupCameraSkipBtn: String = "Later (Connect via IP / Scan)",
+    val setupMediaTitle: String = "Auto-Sync AURA Screenshots",
+    val setupMediaDesc: String = "Screenshots taken on AURA can automatically sync to your PC clipboard so you can paste them with Ctrl+V.",
+    val setupMediaHint: String = "Select \"Allow all\" on the permission dialog so newly captured screenshots are detected automatically.",
+    val setupMediaGrantedBadge: String = "Screenshot auto-sync ready",
+    val setupMediaAllowBtn: String = "Allow Photo Access",
+    val setupDevTitle: String = "Unlock PC KB & Mouse Spatial Cursor + USB Mode (Optional)",
+    val setupDevDesc: String = "Enabling Android Developer Options unlocks PC-driven spatial control and wired USB streaming.",
+    val setupDevSafeNote: String = "Even without Developer Options (Wi-Fi only), multi-PC screen streaming, hand-tracking control, AURA-paired Bluetooth mouse/keyboard, PC audio, and clipboard/file sharing all work out of the box.",
+    val setupDevPerk1: String = "• Use one PC keyboard & mouse to sweep the purple XR spatial cursor across other PCs and external XR apps",
+    val setupDevPerk2: String = "• Ultra-low-latency wired USB-C streaming up to 200 Mbps while charging",
+    val setupDevPerk3: String = "• Automatic OS/IME keyboard switching while typing from your PC keyboard",
+    val setupDevReadyBadge: String = "Developer Options & Debugging active — KB & Mouse + USB unlocked",
+    val setupDevUnlockedNeedDebugBadge: String = "Developer Options unlocked — turn on USB Debugging or Wireless Debugging next",
+    val setupDevUnlockedSubtitle: String = "Developer Options is now unlocked. Turn on the option matching how you connect (or both):",
+    val setupDevSwitchUsbDesc: String = "• USB debugging → For USB-C cable connection (wired streaming + PC KB & Mouse sharing). Stays ON across reboots.",
+    val setupDevSwitchWifiDesc: String = "• Wireless debugging → For Wi-Fi connection (wireless PC KB & Mouse sharing).",
+    val setupDevWifiAutoOffNote: String = "Note: Android may automatically turn \"Wireless debugging\" back OFF after a reboot or Wi-Fi disconnect. Re-enable it whenever wireless KB & Mouse cannot connect.",
+    val setupDevReadyDetailFmt: String = "Active (USB debugging: %1\$s / Wireless debugging: %2\$s)",
+    val setupDevOpenDevOptionsBtn: String = "Open Developer Options",
+    val setupDevOpenDeviceInfoBtn: String = "Open About Device (Tap Build Number 7×)",
+    val setupDevSkipBtn: String = "Continue Without Enabling (Available Anytime in Settings)",
+    val setupReadyTitle: String = "Ready to Connect Your PC",
+    val setupReadyDescFmt: String = "1. Download and launch Desk2XR Host on your Windows PC\n   %1\$s\n2. Scan the pairing QR code shown on the PC screen.",
+    val setupFinishQrBtn: String = "Scan QR Code & Pair",
+    val setupFinishHomeBtn: String = "Open Home Screen",
+    val openInitialSetupBtn: String = "Open Initial Setup Guide",
+    val openInitialSetupSummary: String = "Re-open the 4-step permissions, screenshot sync, and Developer Mode guide",
+    val devModeStatusTitle: String = "PC KB & Mouse / USB Mode Status",
+    val devModeStatusEnabled: String = "Active — USB wired mode and PC KB & Mouse spatial cursor are enabled",
+    val devModeStatusUnlockedNeedDebug: String = "Developer Options unlocked — enable USB Debugging or Wireless Debugging",
+    val devModeStatusDisabled: String = "Disabled — tap below to unlock PC KB & Mouse spatial cursor & USB mode (AURA Bluetooth mouse works without this)",
+    val devModeNeedUsbTitle: String = "Enable USB Debugging on AURA",
+    val devModeNeedUsbMsg: String = "To drive AURA's spatial cursor and keyboard over USB without Bluetooth setup, enable \"USB debugging\" inside Developer Options.",
+    val devModeNeedWifiTitle: String = "Enable Wireless Debugging on AURA",
+    val devModeNeedWifiMsg: String = "To drive AURA's spatial cursor over Wi-Fi, enable \"Wireless debugging\" inside Developer Options.\nNote: Android may automatically turn Wireless debugging back OFF after a reboot or Wi-Fi disconnect.",
+    val wirelessAdbPairTitle: String = "Pair Wireless Debugging (One-Time)",
+    val wirelessAdbPairSteps: String = "1. Tap \"Open Developer Options\" -> Wireless debugging -> \"Pair device with pairing code\".\n2. Check that the port is auto-detected below, enter the 6-digit code, and tap Pair & Start.",
+    val wirelessAdbOpenDevBtn: String = "Open Developer Options",
+    val wirelessAdbPortWait: String = "Waiting to auto-detect pairing port on AURA...",
+    val wirelessAdbPortFoundFmt: String = "Auto-detected pairing port: %1\$d",
+    val wirelessAdbPortHint: String = "Port",
+    val wirelessAdbCodeHint: String = "6-digit pairing code",
+    val wirelessAdbPairBtn: String = "Pair & Start",
+    val wirelessAdbPairingBusy: String = "Pairing with PC Host...",
+    val wirelessAdbPairSuccessToast: String = "Wireless Debugging paired — starting spatial KB & Mouse",
+    val wirelessAdbPairInvalidInput: String = "Please enter the port and 6-digit pairing code shown on AURA",
+    val wirelessAdbPairFailedFmt: String = "Pairing failed (%1\$s). Please check the code and port and try again.",
+    val aspect32x9: String = "32:9 (Super Ultrawide)",
+)
+
 data class AppSettingsStrings(
     val modeQuickNormalBtn: String = "Mode: Normal",
     val modeQuickArOnlyBtn: String = "Mode: AR Only",
@@ -203,26 +263,8 @@ data class AppSettingsStrings(
     val presetsAppliedCardToast: String = "Applied AR layout preset",
     val presetsDeletedCardToast: String = "Deleted layout preset",
     val presetsDeleteCenterBtn: String = "Delete",
-    val tabOfflineSuffix: String = "Offline",
-    val pcSecOfflineSaved: String = "PAIRED PCS (OFFLINE / WAKE-ON-LAN)",
-    val offlineCardTitleFmt: String = "%1\$s (Offline)",
-    val offlineCardSubtitleFmt: String = "This PC is currently sleeping or powered off.\nLast IP: %1\$s  •  MAC: %2\$s",
-    val offlineCardNoMacSubtitleFmt: String = "This PC is currently unreachable.\nLast IP: %1\$s\n(Connect once after updating Host to learn its MAC for Wake-on-LAN)",
-    val wakePcBtn: String = "Wake PC (Wake-on-LAN)",
-    val retryConnectBtn: String = "Retry Connection",
-    val wolWakingStatusFmt: String = "Sending Wake-on-LAN to %1\$s... Waiting for PC to boot (%2\$ds)",
-    val wolTimeoutStatusFmt: String = "%1\$s did not respond within 2 minutes — check BIOS / Fast Startup WoL settings or retry",
-    val wolCancelBtn: String = "Cancel Wake",
-    val addOrWakePcTitle: String = "Add or Wake PC",
-    val pcSecCandidatesRecent: String = "AVAILABLE & SAVED PCS (RECENT FIRST)",
-    val pcStatusOfflineWolTapFmt: String = "Offline  •  Tap to send Wake-on-LAN (Last IP: %1\$s)",
-    val pcStatusOfflineNoMacTapFmt: String = "Offline  •  Tap to check (Connect once on v0.3.10+ to enable WoL)",
-    val pcStatusWakingPickerFmt: String = "Waking via Wake-on-LAN...  •  Last IP: %1\$s",
-    val tabWakingSuffix: String = "Waking...",
     val qrScanPopupBtn: String = "Scan QR Code",
-    val wolSentBgToastFmt: String = "Sent Wake-on-LAN to %1\$s — it will appear in tabs once booted",
-    val wolBootedOnlineToastFmt: String = "%1\$s is now online",
-    val noOnlinePcSavedHint: String = "No online PC — tap \"+\" above to wake a saved PC or scan a QR code",
+    val setupExtra: SetupWizardStrings = SetupWizardStrings(),
 )
 
 data class AppStrings(
@@ -341,7 +383,7 @@ data class AppStrings(
     val qrPairFailedFmt: String = "QR pairing failed: %1\$s",
 
     val qrDialogTitle: String = "Scan QR Code to Pair",
-    val qrAlignHint: String = "Align the QR code on your PC screen inside the blue frame",
+    val qrAlignHint: String = "Align the QR code on your PC screen inside the frame",
     val qrWrongCodeHint: String = "Non-Desk2XR QR detected. Point at the QR on your PC screen",
     val camServiceUnavailable: String = "Camera service unavailable",
     val noCameraAvailable: String = "No usable camera found",
@@ -517,6 +559,7 @@ data class AppStrings(
     val aspect16x10: String get() = settingsExtra.aspect16x10
     val aspect4x3: String get() = settingsExtra.aspect4x3
     val aspect21x9: String get() = settingsExtra.aspect21x9
+    val aspect32x9: String get() = settingsExtra.setupExtra.aspect32x9
     val portraitShortBadge: String get() = settingsExtra.portraitShortBadge
     val aspectLockShortOn: String get() = settingsExtra.aspectLockShortOn
     val aspectLockShortOff: String get() = settingsExtra.aspectLockShortOff
@@ -628,26 +671,63 @@ data class AppStrings(
     val presetsAppliedCardToast: String get() = settingsExtra.presetsAppliedCardToast
     val presetsDeletedCardToast: String get() = settingsExtra.presetsDeletedCardToast
     val presetsDeleteCenterBtn: String get() = settingsExtra.presetsDeleteCenterBtn
-    val tabOfflineSuffix: String get() = settingsExtra.tabOfflineSuffix
-    val pcSecOfflineSaved: String get() = settingsExtra.pcSecOfflineSaved
-    val offlineCardTitleFmt: String get() = settingsExtra.offlineCardTitleFmt
-    val offlineCardSubtitleFmt: String get() = settingsExtra.offlineCardSubtitleFmt
-    val offlineCardNoMacSubtitleFmt: String get() = settingsExtra.offlineCardNoMacSubtitleFmt
-    val wakePcBtn: String get() = settingsExtra.wakePcBtn
-    val retryConnectBtn: String get() = settingsExtra.retryConnectBtn
-    val wolWakingStatusFmt: String get() = settingsExtra.wolWakingStatusFmt
-    val wolTimeoutStatusFmt: String get() = settingsExtra.wolTimeoutStatusFmt
-    val wolCancelBtn: String get() = settingsExtra.wolCancelBtn
-    val addOrWakePcTitle: String get() = settingsExtra.addOrWakePcTitle
-    val pcSecCandidatesRecent: String get() = settingsExtra.pcSecCandidatesRecent
-    val pcStatusOfflineWolTapFmt: String get() = settingsExtra.pcStatusOfflineWolTapFmt
-    val pcStatusOfflineNoMacTapFmt: String get() = settingsExtra.pcStatusOfflineNoMacTapFmt
-    val pcStatusWakingPickerFmt: String get() = settingsExtra.pcStatusWakingPickerFmt
-    val tabWakingSuffix: String get() = settingsExtra.tabWakingSuffix
     val qrScanPopupBtn: String get() = settingsExtra.qrScanPopupBtn
-    val wolSentBgToastFmt: String get() = settingsExtra.wolSentBgToastFmt
-    val wolBootedOnlineToastFmt: String get() = settingsExtra.wolBootedOnlineToastFmt
-    val noOnlinePcSavedHint: String get() = settingsExtra.noOnlinePcSavedHint
+    val setupBackBtn: String get() = settingsExtra.setupExtra.setupBackBtn
+    val setupNextBtn: String get() = settingsExtra.setupExtra.setupNextBtn
+    val setupLaterBtn: String get() = settingsExtra.setupExtra.setupLaterBtn
+    val setupWelcomeTitle: String get() = settingsExtra.setupExtra.setupWelcomeTitle
+    val setupWelcomeDesc: String get() = settingsExtra.setupExtra.setupWelcomeDesc
+    val setupCameraReasonDesc: String get() = settingsExtra.setupExtra.setupCameraReasonDesc
+    val setupCameraGrantedBadge: String get() = settingsExtra.setupExtra.setupCameraGrantedBadge
+    val setupCameraAllowBtn: String get() = settingsExtra.setupExtra.setupCameraAllowBtn
+    val setupCameraSkipBtn: String get() = settingsExtra.setupExtra.setupCameraSkipBtn
+    val setupMediaTitle: String get() = settingsExtra.setupExtra.setupMediaTitle
+    val setupMediaDesc: String get() = settingsExtra.setupExtra.setupMediaDesc
+    val setupMediaHint: String get() = settingsExtra.setupExtra.setupMediaHint
+    val setupMediaGrantedBadge: String get() = settingsExtra.setupExtra.setupMediaGrantedBadge
+    val setupMediaAllowBtn: String get() = settingsExtra.setupExtra.setupMediaAllowBtn
+    val setupDevTitle: String get() = settingsExtra.setupExtra.setupDevTitle
+    val setupDevDesc: String get() = settingsExtra.setupExtra.setupDevDesc
+    val setupDevSafeNote: String get() = settingsExtra.setupExtra.setupDevSafeNote
+    val setupDevPerk1: String get() = settingsExtra.setupExtra.setupDevPerk1
+    val setupDevPerk2: String get() = settingsExtra.setupExtra.setupDevPerk2
+    val setupDevPerk3: String get() = settingsExtra.setupExtra.setupDevPerk3
+    val setupDevReadyBadge: String get() = settingsExtra.setupExtra.setupDevReadyBadge
+    val setupDevUnlockedNeedDebugBadge: String get() = settingsExtra.setupExtra.setupDevUnlockedNeedDebugBadge
+    val setupDevUnlockedSubtitle: String get() = settingsExtra.setupExtra.setupDevUnlockedSubtitle
+    val setupDevSwitchUsbDesc: String get() = settingsExtra.setupExtra.setupDevSwitchUsbDesc
+    val setupDevSwitchWifiDesc: String get() = settingsExtra.setupExtra.setupDevSwitchWifiDesc
+    val setupDevWifiAutoOffNote: String get() = settingsExtra.setupExtra.setupDevWifiAutoOffNote
+    val setupDevReadyDetailFmt: String get() = settingsExtra.setupExtra.setupDevReadyDetailFmt
+    val setupDevOpenDevOptionsBtn: String get() = settingsExtra.setupExtra.setupDevOpenDevOptionsBtn
+    val setupDevOpenDeviceInfoBtn: String get() = settingsExtra.setupExtra.setupDevOpenDeviceInfoBtn
+    val setupDevSkipBtn: String get() = settingsExtra.setupExtra.setupDevSkipBtn
+    val setupReadyTitle: String get() = settingsExtra.setupExtra.setupReadyTitle
+    val setupReadyDescFmt: String get() = settingsExtra.setupExtra.setupReadyDescFmt
+    val setupFinishQrBtn: String get() = settingsExtra.setupExtra.setupFinishQrBtn
+    val setupFinishHomeBtn: String get() = settingsExtra.setupExtra.setupFinishHomeBtn
+    val openInitialSetupBtn: String get() = settingsExtra.setupExtra.openInitialSetupBtn
+    val openInitialSetupSummary: String get() = settingsExtra.setupExtra.openInitialSetupSummary
+    val devModeStatusTitle: String get() = settingsExtra.setupExtra.devModeStatusTitle
+    val devModeStatusEnabled: String get() = settingsExtra.setupExtra.devModeStatusEnabled
+    val devModeStatusUnlockedNeedDebug: String get() = settingsExtra.setupExtra.devModeStatusUnlockedNeedDebug
+    val devModeStatusDisabled: String get() = settingsExtra.setupExtra.devModeStatusDisabled
+    val devModeNeedUsbTitle: String get() = settingsExtra.setupExtra.devModeNeedUsbTitle
+    val devModeNeedUsbMsg: String get() = settingsExtra.setupExtra.devModeNeedUsbMsg
+    val devModeNeedWifiTitle: String get() = settingsExtra.setupExtra.devModeNeedWifiTitle
+    val devModeNeedWifiMsg: String get() = settingsExtra.setupExtra.devModeNeedWifiMsg
+    val wirelessAdbPairTitle: String get() = settingsExtra.setupExtra.wirelessAdbPairTitle
+    val wirelessAdbPairSteps: String get() = settingsExtra.setupExtra.wirelessAdbPairSteps
+    val wirelessAdbOpenDevBtn: String get() = settingsExtra.setupExtra.wirelessAdbOpenDevBtn
+    val wirelessAdbPortWait: String get() = settingsExtra.setupExtra.wirelessAdbPortWait
+    val wirelessAdbPortFoundFmt: String get() = settingsExtra.setupExtra.wirelessAdbPortFoundFmt
+    val wirelessAdbPortHint: String get() = settingsExtra.setupExtra.wirelessAdbPortHint
+    val wirelessAdbCodeHint: String get() = settingsExtra.setupExtra.wirelessAdbCodeHint
+    val wirelessAdbPairBtn: String get() = settingsExtra.setupExtra.wirelessAdbPairBtn
+    val wirelessAdbPairingBusy: String get() = settingsExtra.setupExtra.wirelessAdbPairingBusy
+    val wirelessAdbPairSuccessToast: String get() = settingsExtra.setupExtra.wirelessAdbPairSuccessToast
+    val wirelessAdbPairInvalidInput: String get() = settingsExtra.setupExtra.wirelessAdbPairInvalidInput
+    val wirelessAdbPairFailedFmt: String get() = settingsExtra.setupExtra.wirelessAdbPairFailedFmt
 }
 
 object AppI18n {
@@ -930,7 +1010,7 @@ object AppI18n {
         pairedInstallVddToast = "ペアリング完了 (仮想画面を使う場合はPC側でVDDを導入してください)",
         qrPairFailedFmt = "QRペアリング失敗: %1\$s",
         qrDialogTitle = "QRコードでPCとペアリング",
-        qrAlignHint = "PC画面の QR コードを中央の青い枠内に合わせてください",
+        qrAlignHint = "PC画面の QR コードを中央の枠内に合わせてください",
         qrWrongCodeHint = "Desk2XR 以外のQRを検出しました。PC画面のQRに向けてください",
         camServiceUnavailable = "カメラサービスを取得できませんでした",
         noCameraAvailable = "利用可能なカメラが見つかりませんでした",
@@ -1214,26 +1294,66 @@ object AppI18n {
             presetsAppliedCardToast = "AR配置プリセットを適用しました",
             presetsDeletedCardToast = "配置プリセットを削除しました",
             presetsDeleteCenterBtn = "削除",
-            tabOfflineSuffix = "停止中",
-            pcSecOfflineSaved = "ペアリング済み (オフライン / Wake-on-LAN)",
-            offlineCardTitleFmt = "%1\$s (オフライン)",
-            offlineCardSubtitleFmt = "このPCはスリープまたは電源OFFです。\n最終IP: %1\$s  •  MAC: %2\$s",
-            offlineCardNoMacSubtitleFmt = "このPCに接続できません。\n最終IP: %1\$s\n(一度最新ホストへ接続すると Wake-on-LAN 用の MAC アドレスが自動登録されます)",
-            wakePcBtn = "PCを起動 (Wake-on-LAN)",
-            retryConnectBtn = "再接続を試す",
-            wolWakingStatusFmt = "%1\$s へ Wake-on-LAN 送信中... 起動を待機しています (%2\$d秒)",
-            wolTimeoutStatusFmt = "%1\$s が2分以内に応答しませんでした — BIOS や高速スタートアップ設定を確認して再試行してください",
-            wolCancelBtn = "起動待機を中止",
-            addOrWakePcTitle = "PCを追加・起動",
-            pcSecCandidatesRecent = "追加・起動できるPC（最近接続した順）",
-            pcStatusOfflineWolTapFmt = "オフライン  •  タップで起動指令 (WoL) を送信 (最終IP: %1\$s)",
-            pcStatusOfflineNoMacTapFmt = "オフライン  •  タップで応答確認 (v0.3.10以降に一度接続でWoL有効化)",
-            pcStatusWakingPickerFmt = "起動指令 (WoL) を送信中...  •  最終IP: %1\$s",
-            tabWakingSuffix = "起動中...",
             qrScanPopupBtn = "QRコード読取",
-            wolSentBgToastFmt = "%1\$s に起動指令 (WoL) を送信しました（起動するとタブに追加されます）",
-            wolBootedOnlineToastFmt = "%1\$s が起動してオンラインになりました",
-            noOnlinePcSavedHint = "オンラインのPCがありません — 上の「＋」から保存済みPCの起動 (WoL) やQR追加ができます",
+            setupExtra = SetupWizardStrings(
+                setupBackBtn = "戻る",
+                setupNextBtn = "次へ",
+                setupLaterBtn = "あとで設定する",
+                setupWelcomeTitle = "Desk2XR へようこそ",
+                setupWelcomeDesc = "複数台の Windows PC モニタを Android XR の Home Space に並列展開し、空間上でシームレスに操作できます。",
+                setupCameraReasonDesc = "カメラ権限は、PC 画面に表示されるペアリング用 QR コードを端末内で読み取るためだけに使用します。",
+                setupCameraGrantedBadge = "カメラ権限 許可済み",
+                setupCameraAllowBtn = "カメラを許可して次へ",
+                setupCameraSkipBtn = "あとで（手動 IP 等で接続）",
+                setupMediaTitle = "AURA スクショの PC 自動同期",
+                setupMediaDesc = "AURA で撮ったスクリーンショットを自動で PC のクリップボードへ転送し、PC 側でそのまま Ctrl+V で貼り付けられます。",
+                setupMediaHint = "次の画面で「すべて許可」を選ぶと、新しく撮ったスクショをノー操作で自動転送できます。",
+                setupMediaGrantedBadge = "スクショ自動同期 有効",
+                setupMediaAllowBtn = "写真アクセスを許可する",
+                setupDevTitle = "PC キーマウ空間共有 ＆ USB 有線の解放（任意）",
+                setupDevDesc = "Android の開発者向けオプションを ON にすると、PC に繋いだキーマウでの XR 空間操作と USB 有線配信が解放されます。",
+                setupDevSafeNote = "そのまま（設定不要・Wi-Fi のみ）でも、複数 PC 画面表示・ハンド操作・AURA 直結 Bluetooth キーマウ操作・音声・ファイル共有はすべてご利用いただけます。",
+                setupDevPerk1 = "・PC に繋がった 1 組のキーマウで、紫の XR 空間カーソルを使って他社アプリから別 PC まで横断操作",
+                setupDevPerk2 = "・USB-C ケーブル 1 本での充電 ＆ 超低遅延・高画質（最大 200 Mbps）有線配信",
+                setupDevPerk3 = "・PC キーボード入力時の文字入力方式（IME）自動切替",
+                setupDevReadyBadge = "解放済み（USB 有線・PC キーマウ空間共有が利用可能です）",
+                setupDevUnlockedNeedDebugBadge = "開発者向けオプション解放済み — あとはデバッグ設定を ON にしてください",
+                setupDevUnlockedSubtitle = "「開発者向けオプション」が解放されました。接続方法に合わせて使う方を ON にしてください（両方 ON も可）。",
+                setupDevSwitchUsbDesc = "・USB デバッグ → USB ケーブル接続に対応（USB 有線配信 ＋ キーマウ共有）。一度 ON にすれば維持されます。",
+                setupDevSwitchWifiDesc = "・ワイヤレスデバッグ → Wi-Fi 接続に対応（無線での PC キーマウ共有）。",
+                setupDevWifiAutoOffNote = "※「ワイヤレスデバッグ」は Android の仕様上、再起動や Wi-Fi 切断時に自動で OFF に戻ることがあります。Wi-Fi でキーマウ共有できないときは再度 ON にしてください。",
+                setupDevReadyDetailFmt = "解放済み（USB デバッグ: %1\$s / ワイヤレスデバッグ: %2\$s）",
+                setupDevOpenDevOptionsBtn = "「開発者向けオプション」を開く",
+                setupDevOpenDeviceInfoBtn = "「デバイス情報」を開く（ビルド番号を 7 回タップ）",
+                setupDevSkipBtn = "使わずに次へ（あとから設定画面でいつでも解放可能）",
+                setupReadyTitle = "PC を接続する準備ができました",
+                setupReadyDescFmt = "1. Windows PC で Desk2XR Host をダウンロードして起動\n   %1\$s\n2. PC 画面に出た QR コードを読み取ってペアリングします。",
+                setupFinishQrBtn = "QR コードを読み取ってペアリング開始",
+                setupFinishHomeBtn = "ホーム画面を開く",
+                openInitialSetupBtn = "初期設定ガイドを開く",
+                openInitialSetupSummary = "カメラ・スクショ同期・開発者モード解放の 4 ステップ案内をもう一度表示します",
+                devModeStatusTitle = "開発者モード（PC キーマウ・USB 有線）",
+                devModeStatusEnabled = "解放済み — サイドバーの「キーマウ共有」と USB 有線が使えます",
+                devModeStatusUnlockedNeedDebug = "開発者向けオプション解放済み — USB デバッグまたはワイヤレスデバッグを ON にすると使えます",
+                devModeStatusDisabled = "未解放 — タップして開発者モードを ON にすると PC キーマウ共有と USB 有線が解放されます（AURA 直結 Bluetooth マウスはこのまま使えます）",
+                devModeNeedUsbTitle = "AURA 側で USB デバッグを ON にしてください",
+                devModeNeedUsbMsg = "USB 接続で PC のキーマウを XR 空間カーソルとして使うには、隣の「開発者向けオプション」で「USB デバッグ」を ON にしてください。",
+                devModeNeedWifiTitle = "AURA 側でワイヤレスデバッグを ON にしてください",
+                devModeNeedWifiMsg = "Wi-Fi 経由で PC のキーマウを XR 空間カーソルとして使うには、隣の「開発者向けオプション」で「ワイヤレスデバッグ」を ON にしてください。\n※ワイヤレスデバッグは再起動や Wi-Fi 切断時に自動で OFF に戻ることがあります。",
+                wirelessAdbPairTitle = "Wi-Fi キーマウ共有の初回ペアリング",
+                wirelessAdbPairSteps = "1.「開発者向けオプション」→「ワイヤレスデバッグ」→「ペアリングコードによるデバイスのペア設定」を開きます。\n2. 下のポート番号が自動取得されたのを確認し、画面の 6 桁コードを入力して「ペアリングして開始」を押してください。",
+                wirelessAdbOpenDevBtn = "「開発者向けオプション」を開く",
+                wirelessAdbPortWait = "ペアリング用ポートを自動検出中（「コードによるペア設定」を開くと即取得します）...",
+                wirelessAdbPortFoundFmt = "ペアリングポートを自動検出しました: %1\$d",
+                wirelessAdbPortHint = "ポート番号",
+                wirelessAdbCodeHint = "6桁のペアリングコード",
+                wirelessAdbPairBtn = "ペアリングして開始",
+                wirelessAdbPairingBusy = "PC ホストとペアリング中...",
+                wirelessAdbPairSuccessToast = "ワイヤレスデバッグのペアリング完了 — キーマウ共有を開始します",
+                wirelessAdbPairInvalidInput = "画面に表示されたポート番号と 6 桁のペアリングコードを入力してください",
+                wirelessAdbPairFailedFmt = "ペアリングに失敗しました (%1\$s)。番号とポートをご確認の上もう一度お試しください。",
+                aspect32x9 = "32:9 (スーパーウルトラワイド)",
+            ),
         ),
     )
 
@@ -1432,7 +1552,7 @@ object AppI18n {
             "正在搜索电脑主机...", "未连接 — 请在电脑启动 Desk2XR Host 并点击「用相机扫描二维码配对」", "正在连接 %1\$s...", "仅AR", "正常",
             "已连接 (%1\$s | %2\$s | %3\$s) | 显示器 %4\$d / 窗口 %5\$d", "连接错误 (%1\$s): %2\$s",
             "选择电脑主机", "重新扫描", "手动添加IP...", "关闭", "连接", "取消", "配对",
-            "扫描二维码配对", "请将电脑屏幕上的二维码对准中央蓝色框内",
+            "扫描二维码配对", "请将电脑屏幕上的二维码对准中央框内",
             "显示: 开启 (关闭)", "显示: 关闭 (打开)", "将超出窗口收进屏幕", "锁定纵横比: 开", "锁定纵横比: 关",
             "输入模式: 触控", "输入模式: 鼠标", "屏幕操作: 开", "屏幕操作: 关 (仅观看)",
             "右键: 已预备", "预备右键", "1:1 原生大小", "软键盘", "剪贴板", "重新同步",
@@ -1453,7 +1573,7 @@ object AppI18n {
             "正在搜尋電腦主機...", "未連線 — 請在電腦啟動 Desk2XR Host 並點擊「用相機掃描 QR Code 配對」", "正在連線 %1\$s...", "僅AR", "一般",
             "已連線 (%1\$s | %2\$s | %3\$s) | 顯示器 %4\$d / 視窗 %5\$d", "連線錯誤 (%1\$s): %2\$s",
             "選擇電腦主機", "重新掃描", "手動新增IP...", "關閉", "連線", "取消", "配對",
-            "掃描 QR Code 配對", "請將電腦螢幕上的 QR Code 對準中央藍色框內",
+            "掃描 QR Code 配對", "請將電腦螢幕上的 QR Code 對準中央框內",
             "顯示: 開啟 (關閉)", "顯示: 關閉 (開啟)", "將超出視窗收進螢幕", "鎖定長寬比: 開", "鎖定長寬比: 關",
             "輸入模式: 觸控", "輸入模式: 滑鼠", "螢幕操作: 開", "螢幕操作: 關 (僅觀看)",
             "右鍵: 已預約", "預約右鍵", "1:1 原生尺寸", "軟鍵盤", "剪貼簿", "重新同步",
@@ -1474,7 +1594,7 @@ object AppI18n {
             "PC 호스트 검색 중...", "연결 안 됨 — PC에서 Desk2XR Host를 실행하고 \"카메라로 QR 코드 스캔하여 페어링\"을 누르세요", "%1\$s에 연결 중...", "AR 전용", "일반",
             "연결됨 (%1\$s | %2\$s | %3\$s) | 모니터 %4\$d / 창 %5\$d", "연결 오류 (%1\$s): %2\$s",
             "연결할 PC 선택", "다시 스캔", "IP 수동 추가...", "닫기", "연결", "취소", "페어링",
-            "QR 코드로 PC 페어링", "PC 화면의 QR 코드를 중앙 파란색 사각형 안에 맞추세요",
+            "QR 코드로 PC 페어링", "PC 화면의 QR 코드를 중앙 사각형 안에 맞추세요",
             "표시: 켜짐 (닫기)", "표시: 꺼짐 (열기)", "벗어난 창을 화면 안에 맞추기", "화면 비율 고정: 켜짐", "화면 비율 고정: 꺼짐",
             "입력 모드: 터치", "입력 모드: 마우스", "화면 조작: 켜짐", "화면 조작: 꺼짐 (보기 전용)",
             "우클릭: 예약됨", "우클릭 예약", "1:1 원본 크기", "소프트 키보드", "클립보드", "재동기화",
@@ -1495,7 +1615,7 @@ object AppI18n {
             "Suche nach PC-Hosts...", "Nicht verbunden — Desk2XR Host auf dem PC starten und QR scannen", "Verbinde mit %1\$s...", "Nur AR", "Normal",
             "Verbunden (%1\$s | %2\$s | %3\$s) | %4\$d Monitore / %5\$d Fenster", "Verbindungsfehler (%1\$s): %2\$s",
             "PC-Host wählen", "Neu scannen", "IP hinzufügen...", "Schließen", "Verbinden", "Abbrechen", "Koppeln",
-            "QR-Code scannen", "QR-Code auf dem PC-Bildschirm im blauen Rahmen ausrichten",
+            "QR-Code scannen", "QR-Code auf dem PC-Bildschirm im Rahmen ausrichten",
             "Anzeige: AN (Schließen)", "Anzeige: AUS (Öffnen)", "Überstehende Fenster einpassen", "Seitenverhältnis: AN", "Seitenverhältnis: AUS",
             "Eingabe: Touch", "Eingabe: Maus", "Steuerung: AN", "Steuerung: AUS (Nur Ansicht)",
             "Rechtsklick: Aktiv", "Rechtsklick", "Nativ 1:1", "Tastatur", "Zwischenablage", "Resync",
@@ -1516,7 +1636,7 @@ object AppI18n {
             "Recherche d'hôtes PC...", "Non connecté — Lancez Desk2XR Host sur PC et scannez le QR code", "Connexion à %1\$s...", "AR seul", "Normal",
             "Connecté (%1\$s | %2\$s | %3\$s) | %4\$d écrans / %5\$d fenêtres", "Erreur (%1\$s): %2\$s",
             "Choisir un PC", "Scanner", "Ajouter IP...", "Fermer", "Connecter", "Annuler", "Jumeler",
-            "Scanner le QR code", "Alignez le QR code du PC dans le cadre bleu",
+            "Scanner le QR code", "Alignez le QR code du PC dans le cadre",
             "Affichage: ON (Fermer)", "Affichage: OFF (Ouvrir)", "Ajuster les fenêtres", "Ratio verrouillé: ON", "Ratio verrouillé: OFF",
             "Entrée: Tactile", "Entrée: Souris", "Contrôle: ON", "Contrôle: OFF (Lecture seule)",
             "Clic droit: Prêt", "Clic droit", "Taille 1:1", "Clavier", "Presse-papiers", "Resync",
@@ -1537,7 +1657,7 @@ object AppI18n {
             "Buscando hosts PC...", "Sin conexión — Inicia Desk2XR Host en el PC y escanea el QR", "Conectando a %1\$s...", "Solo AR", "Normal",
             "Conectado (%1\$s | %2\$s | %3\$s) | %4\$d monitores / %5\$d ventanas", "Error (%1\$s): %2\$s",
             "Seleccionar PC", "Reescanear", "Añadir IP...", "Cerrar", "Conectar", "Cancelar", "Vincular",
-            "Escanear código QR", "Alinea el código QR del PC dentro del marco azul",
+            "Escanear código QR", "Alinea el código QR del PC dentro del marco",
             "Pantalla: ON (Cerrar)", "Pantalla: OFF (Abrir)", "Ajustar ventanas", "Fijar aspecto: ON", "Fijar aspecto: OFF",
             "Entrada: Táctil", "Entrada: Ratón", "Control: ON", "Control: OFF (Solo ver)",
             "Clic der.: Listo", "Clic derecho", "Tamaño 1:1", "Teclado", "Portapapeles", "Resincronizar",
@@ -1558,7 +1678,7 @@ object AppI18n {
             "Ricerca host PC...", "Non connesso — Avvia Desk2XR Host su PC e scansiona il QR", "Connessione a %1\$s...", "Solo AR", "Normale",
             "Connesso (%1\$s | %2\$s | %3\$s) | %4\$d monitor / %5\$d finestre", "Errore (%1\$s): %2\$s",
             "Seleziona PC", "Ripeti scansione", "Aggiungi IP...", "Chiudi", "Connetti", "Annulla", "Abbina",
-            "Scansiona codice QR", "Allinea il QR del PC nel riquadro blu",
+            "Scansiona codice QR", "Allinea il QR del PC nel riquadro",
             "Schermo: ON (Chiudi)", "Schermo: OFF (Apri)", "Adatta finestre", "Blocca proporzioni: ON", "Blocca proporzioni: OFF",
             "Input: Touch", "Input: Mouse", "Controllo: ON", "Controllo: OFF (Solo vista)",
             "Tasto destro: Pronto", "Tasto destro", "Dimensione 1:1", "Tastiera", "Appunti", "Risincronizza",
@@ -1579,7 +1699,7 @@ object AppI18n {
             "Buscando PCs...", "Desconectado — Abra o Desk2XR Host no PC e leia o QR", "Conectando a %1\$s...", "Só AR", "Normal",
             "Conectado (%1\$s | %2\$s | %3\$s) | %4\$d monitores / %5\$d janelas", "Erro (%1\$s): %2\$s",
             "Selecionar PC", "Rebuscar", "Adicionar IP...", "Fechar", "Conectar", "Cancelar", "Parear",
-            "Ler QR Code", "Alinhe o QR code do PC dentro do quadro azul",
+            "Ler QR Code", "Alinhe o QR code do PC dentro do quadro",
             "Tela: ON (Fechar)", "Tela: OFF (Abrir)", "Ajustar janelas", "Travar proporção: ON", "Travar proporção: OFF",
             "Entrada: Toque", "Entrada: Mouse", "Controle: ON", "Controle: OFF (Só ver)",
             "Botão dir.: Pronto", "Botão direito", "Tamanho 1:1", "Teclado", "Área transf.", "Ressinc.",
@@ -1600,7 +1720,7 @@ object AppI18n {
             "Zoeken naar PC-hosts...", "Niet verbonden — Start Desk2XR Host op PC en scan QR", "Verbinden met %1\$s...", "Alleen AR", "Normaal",
             "Verbonden (%1\$s | %2\$s | %3\$s) | %4\$d schermen / %5\$d vensters", "Fout (%1\$s): %2\$s",
             "Kies PC", "Opnieuw scannen", "IP toevoegen...", "Sluiten", "Verbinden", "Annuleren", "Koppelen",
-            "QR-code scannen", "Lijn de QR-code op uw PC uit in het blauwe kader",
+            "QR-code scannen", "Lijn de QR-code op uw PC uit in het kader",
             "Scherm: AAN (Sluiten)", "Scherm: UIT (Openen)", "Vensters inpassen", "Beeldverhouding: AAN", "Beeldverhouding: UIT",
             "Invoer: Touch", "Invoer: Muis", "Bediening: AAN", "Bediening: UIT (Alleen zien)",
             "Rechterklik: Klaar", "Rechterklik", "Ware grootte 1:1", "Toetsenbord", "Klembord", "Hersync",
@@ -1621,7 +1741,7 @@ object AppI18n {
             "Поиск хостов ПК...", "Не подключено — Запустите Desk2XR Host на ПК и отсканируйте QR", "Подключение к %1\$s...", "Только AR", "Обычный",
             "Подключено (%1\$s | %2\$s | %3\$s) | %4\$d экранов / %5\$d окон", "Ошибка (%1\$s): %2\$s",
             "Выбор ПК", "Повторить", "Добавить IP...", "Закрыть", "Подключить", "Отмена", "Связать",
-            "Сканирование QR-кода", "Поместите QR-код на экране ПК в синюю рамку",
+            "Сканирование QR-кода", "Поместите QR-код на экране ПК в рамку",
             "Экран: ВКЛ (Закрыть)", "Экран: ВЫКЛ (Открыть)", "Вместить окна", "Пропорции: ВКЛ", "Пропорции: ВЫКЛ",
             "Ввод: Касание", "Ввод: Мышь", "Управление: ВКЛ", "Управление: ВЫКЛ (Просмотр)",
             "ПКМ: Готово", "ПКМ", "Размер 1:1", "Клавиатура", "Буфер", "Синхр.",
@@ -1642,7 +1762,7 @@ object AppI18n {
             "Пошук хостів ПК...", "Не підключено — Запустіть Desk2XR Host на ПК і відскануйте QR", "Підключення до %1\$s...", "Лише AR", "Звичайний",
             "Підключено (%1\$s | %2\$s | %3\$s) | %4\$d екранів / %5\$d вікон", "Помилка (%1\$s): %2\$s",
             "Вибір ПК", "Повторити", "Додати IP...", "Закрити", "Підключити", "Скасувати", "Поєднати",
-            "Сканування QR-коду", "Розмістіть QR-код з екрана ПК у синій рамці",
+            "Сканування QR-коду", "Розмістіть QR-код з екрана ПК у рамці",
             "Екран: УВІМК (Закрити)", "Екран: ВИМК (Відкрити)", "Вмістити вікна", "Пропорції: УВІМК", "Пропорції: ВИМК",
             "Ввід: Дотик", "Ввід: Миша", "Керування: УВІМК", "Керування: ВИМК (Перегляд)",
             "ПКМ: Готово", "ПКМ", "Розмір 1:1", "Клавіатура", "Буфер", "Синхр.",
@@ -1663,7 +1783,7 @@ object AppI18n {
             "Szukanie hostów PC...", "Brak połączenia — Uruchom Desk2XR Host na PC i zeskanuj QR", "Łączenie z %1\$s...", "Tylko AR", "Normalny",
             "Połączono (%1\$s | %2\$s | %3\$s) | %4\$d monitory / %5\$d okna", "Błąd (%1\$s): %2\$s",
             "Wybierz PC", "Skanuj ponownie", "Dodaj IP...", "Zamknij", "Połącz", "Anuluj", "Paruj",
-            "Skanuj kod QR", "Wyrównaj kod QR z PC wewnątrz niebieskiej ramki",
+            "Skanuj kod QR", "Wyrównaj kod QR z PC wewnątrz ramki",
             "Ekran: WŁ. (Zamknij)", "Ekran: WYŁ. (Otwórz)", "Dopasuj okna", "Proporcje: WŁ.", "Proporcje: WYŁ.",
             "Wejście: Dotyk", "Wejście: Mysz", "Sterowanie: WŁ.", "Sterowanie: WYŁ. (Podgląd)",
             "Prawy klik: Gotowy", "Prawy klik", "Rozmiar 1:1", "Klawiatura", "Schowek", "Resync",
@@ -1684,7 +1804,7 @@ object AppI18n {
             "Hledání PC hostitelů...", "Nepřipojeno — Spusťte Desk2XR Host na PC a naskenujte QR", "Připojování k %1\$s...", "Pouze AR", "Normální",
             "Připojeno (%1\$s | %2\$s | %3\$s) | %4\$d monitory / %5\$d okna", "Chyba (%1\$s): %2\$s",
             "Vybrat PC", "Znovu hledat", "Přidat IP...", "Zavřít", "Připojit", "Zrušit", "Spárovat",
-            "Skenovat QR kód", "Zarovnejte QR kód z PC do modrého rámečku",
+            "Skenovat QR kód", "Zarovnejte QR kód z PC do rámečku",
             "Obrazovka: ZAP (Zavřít)", "Obrazovka: VYP (Otevřít)", "Přizpůsobit okna", "Poměr stran: ZAP", "Poměr stran: VYP",
             "Vstup: Dotyk", "Vstup: Myš", "Ovládání: ZAP", "Ovládání: VYP (Jen náhled)",
             "Pravý klik: Připr.", "Pravý klik", "Velikost 1:1", "Klávesnice", "Schránka", "Resync",
@@ -1705,7 +1825,7 @@ object AppI18n {
             "Hľadanie PC hostiteľov...", "Nepripojené — Spustite Desk2XR Host na PC a naskenujte QR", "Pripájanie k %1\$s...", "Len AR", "Normálny",
             "Pripojené (%1\$s | %2\$s | %3\$s) | %4\$d monitory / %5\$d okná", "Chyba (%1\$s): %2\$s",
             "Vybrať PC", "Znova hľadať", "Pridať IP...", "Zavrieť", "Pripojiť", "Zrušiť", "Spárovať",
-            "Skenovať QR kód", "Zarovnajte QR kód z PC do modrého rámčeka",
+            "Skenovať QR kód", "Zarovnajte QR kód z PC do rámčeka",
             "Obrazovka: ZAP (Zavrieť)", "Obrazovka: VYP (Otvoriť)", "Prispôsobiť okná", "Pomer strán: ZAP", "Pomer strán: VYP",
             "Vstup: Dotyk", "Vstup: Myš", "Ovládanie: ZAP", "Ovládanie: VYP (Len náhľad)",
             "Pravý klik: Pripr.", "Pravý klik", "Veľkosť 1:1", "Klávesnica", "Schránka", "Resync",
@@ -1726,7 +1846,7 @@ object AppI18n {
             "PC-k keresése...", "Nincs csatlakozva — Indítsa el a Desk2XR Hostot a PC-n és olvassa be a QR-t", "Csatlakozás: %1\$s...", "Csak AR", "Normál",
             "Csatlakozva (%1\$s | %2\$s | %3\$s) | %4\$d monitor / %5\$d ablak", "Hiba (%1\$s): %2\$s",
             "PC kiválasztása", "Újraolvasás", "IP hozzáadása...", "Bezárás", "Csatlakozás", "Mégse", "Párosítás",
-            "QR-kód beolvasása", "Igazítsa a PC QR-kódját a kék keretbe",
+            "QR-kód beolvasása", "Igazítsa a PC QR-kódját a keretbe",
             "Képernyő: BE (Bezárás)", "Képernyő: KI (Megnyitás)", "Ablakok igazítása", "Képarány rögzítés: BE", "Képarány rögzítés: KI",
             "Bevitel: Érintés", "Bevitel: Egér", "Vezérlés: BE", "Vezérlés: KI (Csak nézet)",
             "Jobb klikk: Kész", "Jobb klikk", "1:1 méret", "Billentyűzet", "Vágólap", "Szinkron",
@@ -1747,7 +1867,7 @@ object AppI18n {
             "Căutare gazde PC...", "Neconectat — Porniți Desk2XR Host pe PC și scanați QR", "Conectare la %1\$s...", "Doar AR", "Normal",
             "Conectat (%1\$s | %2\$s | %3\$s) | %4\$d monitoare / %5\$d ferestre", "Eroare (%1\$s): %2\$s",
             "Selectați PC", "Rescanează", "Adaugă IP...", "Închide", "Conectare", "Anulare", "Asociază",
-            "Scanați codul QR", "Aliniați codul QR de pe PC în cadrul albastru",
+            "Scanați codul QR", "Aliniați codul QR de pe PC în cadru",
             "Ecran: ON (Închide)", "Ecran: OFF (Deschide)", "Încadrează ferestrele", "Blocare aspect: ON", "Blocare aspect: OFF",
             "Intrare: Tactic", "Intrare: Mouse", "Control: ON", "Control: OFF (Doar citire)",
             "Clic dreapta: Preg.", "Clic dreapta", "Mărime 1:1", "Tastatură", "Clipboard", "Resync",
@@ -1768,7 +1888,7 @@ object AppI18n {
             "Търсене на PC хостове...", "Няма връзка — Стартирайте Desk2XR Host на PC и сканирайте QR", "Свързване с %1\$s...", "Само AR", "Нормален",
             "Свързан (%1\$s | %2\$s | %3\$s) | %4\$d монитора / %5\$d прозореца", "Грешка (%1\$s): %2\$s",
             "Изберете PC", "Сканирай пак", "Добави IP...", "Затвори", "Свържи", "Отказ", "Сдвои",
-            "Сканиране на QR код", "Подравнете QR кода от PC в синята рамка",
+            "Сканиране на QR код", "Подравнете QR кода от PC в рамката",
             "Екран: ВКЛ (Затвори)", "Екран: ИЗКЛ (Отвори)", "Побери прозорците", "Пропорции: ВКЛ", "Пропорции: ИЗКЛ",
             "Вход: Докосване", "Вход: Мишка", "Контрол: ВКЛ", "Контрол: ИЗКЛ (Само преглед)",
             "Десен клик: Готов", "Десен клик", "Размер 1:1", "Клавиатура", "Клипборд", "Синхр.",
@@ -1789,7 +1909,7 @@ object AppI18n {
             "Traženje PC računala...", "Nije povezano — Pokrenite Desk2XR Host na PC-u i skenirajte QR", "Povezivanje s %1\$s...", "Samo AR", "Normalno",
             "Povezano (%1\$s | %2\$s | %3\$s) | %4\$d monitora / %5\$d prozora", "Greška (%1\$s): %2\$s",
             "Odaberi PC", "Ponovo skeniraj", "Dodaj IP...", "Zatvori", "Poveži", "Odustani", "Upari",
-            "Skeniraj QR kod", "Poravnajte QR kod na PC-u unutar plavog okvira",
+            "Skeniraj QR kod", "Poravnajte QR kod na PC-u unutar okvira",
             "Zaslon: UKLJ (Zatvori)", "Zaslon: ISKLJ (Otvori)", "Prilagodi prozore", "Omjer slike: UKLJ", "Omjer slike: ISKLJ",
             "Unos: Dodir", "Unos: Miš", "Upravljanje: UKLJ", "Upravljanje: ISKLJ (Pregled)",
             "Desni klik: Sprem.", "Desni klik", "Veličina 1:1", "Tipkovnica", "Međuspremnik", "Resync",
@@ -1810,7 +1930,7 @@ object AppI18n {
             "Iskanje gostiteljev PC...", "Ni povezano — Zaženite Desk2XR Host na PC in skenirajte QR", "Povezovanje z %1\$s...", "Samo AR", "Običajno",
             "Povezano (%1\$s | %2\$s | %3\$s) | %4\$d zasloni / %5\$d okna", "Napaka (%1\$s): %2\$s",
             "Izberi PC", "Ponovno išči", "Dodaj IP...", "Zapri", "Poveži", "Prekliči", "Poveži",
-            "Skeniraj QR kodo", "Poravnajte QR kodo na PC v modri okvir",
+            "Skeniraj QR kodo", "Poravnajte QR kodo na PC v okvir",
             "Zaslon: VKL (Zapri)", "Zaslon: IZKL (Odpri)", "Prilagodi okna", "Razmerje: VKL", "Razmerje: IZKL",
             "Vnos: Dotik", "Vnos: Miška", "Nadzor: VKL", "Nadzor: IZKL (Samo ogled)",
             "Desni klik: Pripr.", "Desni klik", "Velikost 1:1", "Tipkovnica", "Odložišče", "Sinhron.",
@@ -1831,7 +1951,7 @@ object AppI18n {
             "Αναζήτηση PC...", "Μη συνδεδεμένο — Εκκινήστε το Desk2XR Host στο PC και σαρώστε το QR", "Σύνδεση με %1\$s...", "Μόνο AR", "Κανονική",
             "Συνδεδεμένο (%1\$s | %2\$s | %3\$s) | %4\$d οθόνες / %5\$d παράθυρα", "Σφάλμα (%1\$s): %2\$s",
             "Επιλογή PC", "Επανάληψη", "Προσθήκη IP...", "Κλείσιμο", "Σύνδεση", "Ακύρωση", "Ζεύξη",
-            "Σάρωση κωδικού QR", "Ευθυγραμμίστε το QR του PC στο μπλε πλαίσιο",
+            "Σάρωση κωδικού QR", "Ευθυγραμμίστε το QR του PC στο πλαίσιο",
             "Οθόνη: ON (Κλείσιμο)", "Οθόνη: OFF (Άνοιγμα)", "Προσαρμογή παραθύρων", "Κλείδωμα αναλογίας: ON", "Κλείδωμα αναλογίας: OFF",
             "Είσοδος: Αφή", "Είσοδος: Ποντίκι", "Έλεγχος: ON", "Έλεγχος: OFF (Μόνο προβολή)",
             "Δεξί κλικ: Έτοιμο", "Δεξί κλικ", "Μέγεθος 1:1", "Πληκτρολόγιο", "Πρόχειρο", "Συγχρ.",
@@ -1852,7 +1972,7 @@ object AppI18n {
             "Söker efter PC...", "Ej ansluten — Starta Desk2XR Host på PC och skanna QR", "Ansluter till %1\$s...", "Endast AR", "Normal",
             "Ansluten (%1\$s | %2\$s | %3\$s) | %4\$d skärmar / %5\$d fönster", "Fel (%1\$s): %2\$s",
             "Välj PC", "Sök igen", "Lägg till IP...", "Stäng", "Anslut", "Avbryt", "Parkoppla",
-            "Skanna QR-kod", "Rikta in PC:ns QR-kod i den blå ramen",
+            "Skanna QR-kod", "Rikta in PC:ns QR-kod i ramen",
             "Skärm: PÅ (Stäng)", "Skärm: AV (Öppna)", "Anpassa fönster", "Lås proportioner: PÅ", "Lås proportioner: AV",
             "Inmatning: Peka", "Inmatning: Mus", "Styrning: PÅ", "Styrning: AV (Endast visa)",
             "Högerklick: Redo", "Högerklick", "Storlek 1:1", "Tangentbord", "Urklipp", "Synka om",
@@ -1873,7 +1993,7 @@ object AppI18n {
             "Søger efter PC...", "Ikke forbundet — Start Desk2XR Host på PC og scan QR", "Forbinder til %1\$s...", "Kun AR", "Normal",
             "Forbundet (%1\$s | %2\$s | %3\$s) | %4\$d skærme / %5\$d vinduer", "Fejl (%1\$s): %2\$s",
             "Vælg PC", "Scan igen", "Tilføj IP...", "Luk", "Forbind", "Annuller", "Par",
-            "Scan QR-kode", "Juster PC'ens QR-kode i den blå ramme",
+            "Scan QR-kode", "Juster PC'ens QR-kode i rammen",
             "Skærm: TIL (Luk)", "Skærm: FRA (Åbn)", "Tilpas vinduer", "Lås format: TIL", "Lås format: FRA",
             "Input: Tryk", "Input: Mus", "Styring: TIL", "Styring: FRA (Kun visning)",
             "Højreklik: Klar", "Højreklik", "Størrelse 1:1", "Tastatur", "Udklip", "Gensynk",
@@ -1894,7 +2014,7 @@ object AppI18n {
             "Etsitään tietokoneita...", "Ei yhteyttä — Käynnistä Desk2XR Host PC:llä ja lue QR", "Yhdistetään kohteeseen %1\$s...", "Vain AR", "Normaali",
             "Yhdistetty (%1\$s | %2\$s | %3\$s) | %4\$d näyttöä / %5\$d ikkunaa", "Virhe (%1\$s): %2\$s",
             "Valitse PC", "Etsi uudelleen", "Lisää IP...", "Sulje", "Yhdistä", "Peruuta", "Parita",
-            "Lue QR-koodi", "Kohdista PC:n QR-koodi siniseen kehykseen",
+            "Lue QR-koodi", "Kohdista PC:n QR-koodi kehykseen",
             "Näyttö: PÄÄLLÄ (Sulje)", "Näyttö: POIS (Avaa)", "Sovita ikkunat", "Lukitse kuvasuhde: PÄÄLLÄ", "Lukitse kuvasuhde: POIS",
             "Syöte: Kosketus", "Syöte: Hiiri", "Ohjaus: PÄÄLLÄ", "Ohjaus: POIS (Vain katselu)",
             "Oikea klikkaus: Valmis", "Oikea klikkaus", "Koko 1:1", "Näppäimistö", "Leikepöytä", "Synkronoi",
@@ -1915,7 +2035,7 @@ object AppI18n {
             "Søker etter PC-er...", "Ikke tilkoblet — Start Desk2XR Host på PC og skann QR", "Kobler til %1\$s...", "Kun AR", "Normal",
             "Tilkoblet (%1\$s | %2\$s | %3\$s) | %4\$d skjermer / %5\$d vinduer", "Feil (%1\$s): %2\$s",
             "Velg PC", "Søk igjen", "Legg til IP...", "Lukk", "Koble til", "Avbryt", "Par",
-            "Skann QR-kode", "Juster PC-ens QR-kode i den blå rammen",
+            "Skann QR-kode", "Juster PC-ens QR-kode i rammen",
             "Skjerm: PÅ (Lukk)", "Skjerm: AV (Åpne)", "Tilpass vinduer", "Lås format: PÅ", "Lås format: AV",
             "Inndata: Berøring", "Inndata: Mus", "Styring: PÅ", "Styring: AV (Kun visning)",
             "Høyreklikk: Klar", "Høyreklikk", "Størrelse 1:1", "Tastatur", "Utklipp", "Synk",
@@ -1936,7 +2056,7 @@ object AppI18n {
             "Arvutite otsimine...", "Ühenduseta — Käivitage Desk2XR Host arvutis ja skannige QR", "Ühendumine: %1\$s...", "Ainult AR", "Tavaline",
             "Ühendatud (%1\$s | %2\$s | %3\$s) | %4\$d kuvarit / %5\$d akent", "Viga (%1\$s): %2\$s",
             "Vali arvuti", "Otsi uuesti", "Lisa IP...", "Sulge", "Ühenda", "Loobu", "Seo",
-            "Skanni QR-kood", "Joondage arvuti QR-kood sinisesse raami",
+            "Skanni QR-kood", "Joondage arvuti QR-kood raami",
             "Ekraan: SEES (Sulge)", "Ekraan: VÄLJAS (Ava)", "Mahuta aknad", "Kuvasuhe lukus: SEES", "Kuvasuhe lukus: VÄLJAS",
             "Sisend: Puude", "Sisend: Hiir", "Juhtimine: SEES", "Juhtimine: VÄLJAS (Ainult vaade)",
             "Paremklõps: Valmis", "Paremklõps", "Suurus 1:1", "Klaviatuur", "Lõikelaud", "Sünkrooni",
@@ -1957,7 +2077,7 @@ object AppI18n {
             "Ieškoma PC...", "Neprisijungta — Paleiskite Desk2XR Host kompiuteryje ir nuskaitykite QR", "Jungiamasi prie %1\$s...", "Tik AR", "Įprastas",
             "Prisijungta (%1\$s | %2\$s | %3\$s) | %4\$d ekranai / %5\$d langai", "Klaida (%1\$s): %2\$s",
             "Pasirinkti PC", "Ieškoti iš naujo", "Pridėti IP...", "Uždaryti", "Prisijungti", "Atšaukti", "Susieti",
-            "Nuskaityti QR kodą", "Sulygiuokite PC QR kodą mėlyname rėmelyje",
+            "Nuskaityti QR kodą", "Sulygiuokite PC QR kodą rėmelyje",
             "Ekranas: ĮJ. (Uždaryti)", "Ekranas: IŠJ. (Atidaryti)", "Talpinti langus", "Proporcijos: ĮJ.", "Proporcijos: IŠJ.",
             "Įvestis: Lietimas", "Įvestis: Pelė", "Valdymas: ĮJ.", "Valdymas: IŠJ. (Tik peržiūra)",
             "Dešinys kl.: Paruošta", "Dešinys kl.", "Dydis 1:1", "Klaviatūra", "Iškarpinė", "Sinchron.",
@@ -1978,7 +2098,7 @@ object AppI18n {
             "Meklē PC...", "Nav savienots — Palaidiet Desk2XR Host uz PC un skenējiet QR", "Savienojas ar %1\$s...", "Tikai AR", "Parasts",
             "Savienots (%1\$s | %2\$s | %3\$s) | %4\$d monitori / %5\$d logi", "Kļūda (%1\$s): %2\$s",
             "Izvēlēties PC", "Meklēt vēlreiz", "Pievienot IP...", "Aizvērt", "Savienot", "Atcelt", "Pārot",
-            "Skenēt QR kodu", "Izlīdziniet PC QR kodu zilajā rāmī",
+            "Skenēt QR kodu", "Izlīdziniet PC QR kodu rāmī",
             "Ekrāns: IESL. (Aizvērt)", "Ekrāns: IZSL. (Atvērt)", "Ietilpināt logus", "Malu attiecība: IESL.", "Malu attiecība: IZSL.",
             "Ievade: Pieskāriens", "Ievade: Pele", "Vadība: IESL.", "Vadība: IZSL. (Tikai skats)",
             "Labais klikšķis: Gatavs", "Labais klikšķis", "Izmērs 1:1", "Tastatūra", "Starpliktuve", "Sinhron.",
@@ -1999,7 +2119,7 @@ object AppI18n {
             "PC ana bilgisayarları aranıyor...", "Bağlı değil — PC'de Desk2XR Host'u başlatın ve QR tarayın", "%1\$s bağlanıyor...", "Yalnızca AR", "Normal",
             "Bağlı (%1\$s | %2\$s | %3\$s) | %4\$d ekran / %5\$d pencere", "Hata (%1\$s): %2\$s",
             "PC Seç", "Yeniden Tara", "IP Ekle...", "Kapat", "Bağlan", "İptal", "Eşleştir",
-            "QR Kodu Tara", "PC ekranındaki QR kodunu mavi çerçeveye hizalayın",
+            "QR Kodu Tara", "PC ekranındaki QR kodunu çerçeveye hizalayın",
             "Ekran: AÇIK (Kapat)", "Ekran: KAPALI (Aç)", "Taşan Pencereleri Sığdır", "En-Boy Kilidi: AÇIK", "En-Boy Kilidi: KAPALI",
             "Giriş: Dokunmatik", "Giriş: Fare", "Kontrol: AÇIK", "Kontrol: KAPALI (Sadece İzle)",
             "Sağ Tık: Hazır", "Sağ Tıkla", "1:1 Gerçek Boyut", "Klavye", "Pano", "Eşitle",
@@ -2020,7 +2140,7 @@ object AppI18n {
             "جارٍ البحث عن أجهزة PC...", "غير متصل — شغّل Desk2XR Host على PC وامسح QR", "جارٍ الاتصال بـ %1\$s...", "AR فقط", "عادي",
             "متصل (%1\$s | %2\$s | %3\$s) | %4\$d شاشات / %5\$d نوافذ", "خطأ (%1\$s): %2\$s",
             "اختر كمبيوتر", "إعادة المسح", "إضافة IP...", "إغلاق", "اتصال", "إلغاء", "اقتران",
-            "مسح رمز QR", "وجّه رمز QR على شاشة الكمبيوتر داخل الإطار الأزرق",
+            "مسح رمز QR", "وجّه رمز QR على شاشة الكمبيوتر داخل الإطار",
             "العرض: تشغيل (إغلاق)", "العرض: إيقاف (فتح)", "ملاءمة النوافذ", "قفل النسبة: تشغيل", "قفل النسبة: إيقاف",
             "الإدخال: لمس", "الإدخال: فأرة", "التحكم: تشغيل", "التحكم: إيقاف (عرض فقط)",
             "زر أيمن: جاهز", "زر أيمن", "حجم 1:1", "لوحة المفاتيح", "الحافظة", "مزامنة",
@@ -2041,7 +2161,7 @@ object AppI18n {
             "PC होस्ट खोजे जा रहे हैं...", "कनेक्ट नहीं — PC पर Desk2XR Host चलाएँ और QR स्कैन करें", "%1\$s से कनेक्ट हो रहा है...", "केवल AR", "सामान्य",
             "कनेक्टेड (%1\$s | %2\$s | %3\$s) | %4\$d मॉनिटर / %5\$d विंडो", "त्रुटि (%1\$s): %2\$s",
             "PC चुनें", "फिर स्कैन करें", "IP जोड़ें...", "बंद करें", "कनेक्ट", "रद्द करें", "पेयर करें",
-            "QR कोड स्कैन करें", "PC स्क्रीन के QR कोड को नीले फ्रेम में रखें",
+            "QR कोड स्कैन करें", "PC स्क्रीन के QR कोड को फ्रेम में रखें",
             "डिस्प्ले: चालू (बंद करें)", "डिस्प्ले: बंद (खोलें)", "विंडो स्क्रीन में फिट करें", "आस्पेक्ट लॉक: चालू", "आस्पेक्ट लॉक: बंद",
             "इनपुट: टच", "इनपुट: माउस", "नियंत्रण: चालू", "नियंत्रण: बंद (केवल देखें)",
             "राइट-क्लिक: तैयार", "राइट-क्लिक", "1:1 मूल आकार", "कीबोर्ड", "क्लिपबोर्ड", "रीसिंक",
@@ -2062,7 +2182,7 @@ object AppI18n {
             "กำลังค้นหา PC...", "ไม่ได้เชื่อมต่อ — เปิด Desk2XR Host บน PC แล้วสแกน QR", "กำลังเชื่อมต่อ %1\$s...", "AR เท่านั้น", "ปกติ",
             "เชื่อมต่อแล้ว (%1\$s | %2\$s | %3\$s) | %4\$d จอ / %5\$d หน้าต่าง", "ข้อผิดพลาด (%1\$s): %2\$s",
             "เลือก PC", "สแกนใหม่", "เพิ่ม IP...", "ปิด", "เชื่อมต่อ", "ยกเลิก", "จับคู่",
-            "สแกนรหัส QR", "จัดวางรหัส QR บนหน้าจอ PC ให้อยู่ในกรอบสีน้ำเงิน",
+            "สแกนรหัส QR", "จัดวางรหัส QR บนหน้าจอ PC ให้อยู่ในกรอบ",
             "แสดงผล: เปิด (ปิด)", "แสดงผล: ปิด (เปิด)", "จัดหน้าต่างให้อยู่ในกรอบ", "ล็อกสัดส่วน: เปิด", "ล็อกสัดส่วน: ปิด",
             "อินพุต: สัมผัส", "อินพุต: เมาส์", "ควบคุม: เปิด", "ควบคุม: ปิด (ดูอย่างเดียว)",
             "คลิกขวา: พร้อม", "คลิกขวา", "ขนาดจริง 1:1", "คีย์บอร์ด", "คลิปบอร์ด", "ซิงค์ใหม่",
@@ -2083,7 +2203,7 @@ object AppI18n {
             "Đang tìm máy chủ PC...", "Chưa kết nối — Mở Desk2XR Host trên PC và quét QR", "Đang kết nối %1\$s...", "Chỉ AR", "Thường",
             "Đã kết nối (%1\$s | %2\$s | %3\$s) | %4\$d màn / %5\$d cửa sổ", "Lỗi (%1\$s): %2\$s",
             "Chọn máy PC", "Quét lại", "Thêm IP...", "Đóng", "Kết nối", "Hủy", "Ghép đôi",
-            "Quét mã QR", "Đặt mã QR trên màn hình PC vào khung màu xanh",
+            "Quét mã QR", "Đặt mã QR trên màn hình PC vào khung",
             "Hiển thị: BẬT (Đóng)", "Hiển thị: TẮT (Mở)", "Thu gọn cửa sổ vừa màn", "Khóa tỷ lệ: BẬT", "Khóa tỷ lệ: TẮT",
             "Nhập: Cảm ứng", "Nhập: Chuột", "Điều khiển: BẬT", "Điều khiển: TẮT (Chỉ xem)",
             "Chuột phải: Sẵn", "Chuột phải", "Cỡ gốc 1:1", "Bàn phím", "Bộ nhớ tạm", "Đồng bộ lại",
@@ -2104,7 +2224,7 @@ object AppI18n {
             "Mencari host PC...", "Belum terhubung — Jalankan Desk2XR Host di PC lalu pindai QR", "Menghubungkan ke %1\$s...", "Hanya AR", "Normal",
             "Terhubung (%1\$s | %2\$s | %3\$s) | %4\$d monitor / %5\$d jendela", "Kesalahan (%1\$s): %2\$s",
             "Pilih PC", "Pindai Ulang", "Tambah IP...", "Tutup", "Hubungkan", "Batal", "Pasangkan",
-            "Pindai Kode QR", "Sejajarkan kode QR di layar PC ke dalam bingkai biru",
+            "Pindai Kode QR", "Sejajarkan kode QR di layar PC ke dalam bingkai",
             "Tampilan: ON (Tutup)", "Tampilan: OFF (Buka)", "Paskan Jendela Meluber", "Kunci Rasio: ON", "Kunci Rasio: OFF",
             "Input: Sentuh", "Input: Mouse", "Kontrol: ON", "Kontrol: OFF (Lihat Saja)",
             "Klik Kanan: Siap", "Klik Kanan", "Ukuran Asli 1:1", "Keyboard", "Papan Klip", "Sinkron Ulang",

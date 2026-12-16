@@ -7,7 +7,9 @@ import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -28,6 +30,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -41,6 +44,7 @@ import kotlin.math.abs
 
 class QrScannerDialog(
     private val context: Context,
+    private val onManualIpRequested: (() -> Unit)? = null,
     private val onQrDecoded: (QrPairPayload) -> Unit
 ) {
     private var dialog: AlertDialog? = null
@@ -75,19 +79,26 @@ class QrScannerDialog(
     fun show() {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0F172A"))
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setBackgroundColor(Color.parseColor("#161920"))
+            setPadding(dp(18), dp(12), dp(18), dp(14))
         }
 
         hintText = TextView(context).apply {
             text = AppI18n.s(context).qrAlignHint
             textSize = 13f
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, 0, 0, dp(10))
         }
         root.addView(hintText)
 
         val previewFrame = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0B0D11"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#2A2F3A"))
+            }
+            clipToOutline = true
+            setPadding(dp(1), dp(1), dp(1), dp(1))
             layoutParams = LinearLayout.LayoutParams(dp(460), dp(300)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
@@ -100,18 +111,27 @@ class QrScannerDialog(
             )
         }
         val reticleView = object : View(context) {
+            private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#99000000")
+                style = Paint.Style.STROKE
+                strokeWidth = dp(4).toFloat()
+            }
             private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#38BDF8")
+                color = Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
                 style = Paint.Style.STROKE
                 strokeWidth = dp(2).toFloat()
             }
+            private val rectF = RectF()
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
                 val rw = width * 0.50f
                 val rh = height * 0.50f
                 val l = (width - rw) * 0.5f
                 val t = (height - rh) * 0.5f
-                canvas.drawRect(l, t, l + rw, t + rh, borderPaint)
+                val rad = dp(10).toFloat()
+                rectF.set(l, t, l + rw, t + rh)
+                canvas.drawRoundRect(rectF, rad, rad, haloPaint)
+                canvas.drawRoundRect(rectF, rad, rad, borderPaint)
             }
         }.apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -124,11 +144,17 @@ class QrScannerDialog(
         root.addView(previewFrame)
 
         val s = AppI18n.s(context)
-        val dlg = AlertDialog.Builder(context)
+        val builder = MaterialAlertDialogBuilder(context)
             .setTitle(s.qrDialogTitle)
             .setView(root)
             .setNegativeButton(s.cancelBtn) { _, _ -> dismiss() }
-            .create()
+        if (onManualIpRequested != null) {
+            builder.setNeutralButton(s.manualIpBtn) { _, _ ->
+                dismiss()
+                onManualIpRequested.invoke()
+            }
+        }
+        val dlg = builder.create()
         dialog = dlg
         dlg.setOnDismissListener { closeCamera() }
 

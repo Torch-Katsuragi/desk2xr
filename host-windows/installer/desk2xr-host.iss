@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.3.10"
+  #define MyAppVersion "0.3.11"
 #endif
 
 [Setup]
@@ -25,8 +25,8 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
 ChangesAssociations=yes
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible arm64
+ArchitecturesInstallIn64BitMode=x64compatible arm64
 CloseApplications=yes
 RestartApplications=no
 VersionInfoVersion={#MyAppVersion}.0
@@ -79,7 +79,18 @@ Name: "installvdd"; Description: "{cm:TaskInstallVdd}"; GroupDescription: "Virtu
 Type: filesandordirs; Name: "{userpf}\Desk2XR Host"
 
 [Files]
+#if FileExists("..\build\desk2xr-host-arm64.exe")
+Source: "..\build\desk2xr-host-arm64.exe"; DestDir: "{app}"; DestName: "desk2xr-host.exe"; Flags: ignoreversion; Check: IsArm64
+Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; DestName: "desk2xr-host.exe"; Flags: ignoreversion; Check: not IsArm64
+#else
 Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
+Source: "..\build\adb\adb.exe"; DestDir: "{app}\adb"; Flags: ignoreversion
+Source: "..\build\adb\AdbWinApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion
+Source: "..\build\adb\AdbWinUsbApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion
+#if FileExists("..\build\adb\NOTICE.txt")
+Source: "..\build\adb\NOTICE.txt"; DestDir: "{app}\adb"; Flags: ignoreversion
+#endif
 Source: "..\..\scripts\Update-VirtualDisplayDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -94,26 +105,32 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host App"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host TCP"" dir=in action=allow protocol=TCP localport=49152"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host UDP"" dir=in action=allow protocol=UDP localport=49153"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host App"" dir=in action=allow program=""{app}\desk2xr-host.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "Setting up Virtual Display Driver (MttVDD)..."
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; Description: "{cm:LaunchProgram,Desk2XR Host}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--minimized"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
+Filename: "{app}\adb\adb.exe"; Parameters: "kill-server"; Flags: runhidden waituntilterminated; RunOnceId: "KillDesk2XRAdb"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "UninstallSysService"
 Filename: "taskkill.exe"; Parameters: "/IM desk2xr-host.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHost"
 Filename: "taskkill.exe"; Parameters: "/IM Desk2XRHost.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHostLegacy"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--restore-displays"; Flags: runhidden; RunOnceId: "RestoreDisplays"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwTcp"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwUdp"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host App"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwApp"
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
+  if FileExists(ExpandConstant('{app}\adb\adb.exe')) then
+    Exec(ExpandConstant('{app}\adb\adb.exe'), 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('sc.exe', 'stop Desk2XRHostService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM desk2xr-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM Desk2XRHost.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

@@ -186,6 +186,30 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
         } else if (GetFileAttributesW(vddSrc2.c_str()) != INVALID_FILE_ATTRIBUTES) {
             CopyFileW(vddSrc2.c_str(), vddDst.c_str(), FALSE);
         }
+        std::wstring adbSrcDir1 = curDir + L"\\adb";
+        std::wstring adbSrcDir2 = curDir + L"\\..\\build\\adb";
+        std::wstring adbSrcDir;
+        if (GetFileAttributesW((adbSrcDir1 + L"\\adb.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            adbSrcDir = adbSrcDir1;
+        } else if (GetFileAttributesW((adbSrcDir2 + L"\\adb.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            adbSrcDir = adbSrcDir2;
+        }
+        if (!adbSrcDir.empty()) {
+            std::wstring adbDstDir = instDir + L"\\adb";
+            CreateDirectoryW(adbDstDir.c_str(), nullptr);
+            static constexpr const wchar_t* kAdbFiles[] = {
+                L"adb.exe",
+                L"AdbWinApi.dll",
+                L"AdbWinUsbApi.dll",
+                L"NOTICE.txt",
+            };
+            for (const wchar_t* fn : kAdbFiles) {
+                std::wstring srcF = adbSrcDir + L"\\" + fn;
+                if (GetFileAttributesW(srcF.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    CopyFileW(srcF.c_str(), (adbDstDir + L"\\" + fn).c_str(), FALSE);
+                }
+            }
+        }
     }
 
     set_autostart_enabled(true, dstExe);
@@ -220,8 +244,10 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     if (registerFirewallWithUac) {
         std::wstring fwArgs = L"/c netsh advfirewall firewall delete rule name=\"Desk2XR Host TCP\" >nul 2>&1 & "
                               L"netsh advfirewall firewall delete rule name=\"Desk2XR Host UDP\" >nul 2>&1 & "
+                              L"netsh advfirewall firewall delete rule name=\"Desk2XR Host App\" >nul 2>&1 & "
                               L"netsh advfirewall firewall add rule name=\"Desk2XR Host TCP\" dir=in action=allow protocol=TCP localport=49152 & "
-                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host UDP\" dir=in action=allow protocol=UDP localport=49153";
+                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host UDP\" dir=in action=allow protocol=UDP localport=49153 & "
+                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host App\" dir=in action=allow program=\"" + dstExe + L"\"";
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;

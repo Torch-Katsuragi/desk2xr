@@ -29,8 +29,6 @@ data class HostUpdateStatus(
     val clipHash: String = "",
     val clipFilesBytes: Long = 0L,
     val clipFilesCount: Int = 0,
-    val macs: List<String> = emptyList(),
-    val wolBroadcasts: List<String> = emptyList(),
 )
 
 data class HostClipboardPayload(
@@ -49,8 +47,13 @@ data class DiscoveredHost(
     val isUsbWired: Boolean = false,
     val version: String = "",
     val updateStatus: HostUpdateStatus = HostUpdateStatus(),
-    val macs: List<String> = emptyList(),
-    val wolBroadcasts: List<String> = emptyList(),
+)
+
+data class AdbPairResult(
+    val ok: Boolean,
+    val connected: Boolean,
+    val error: String = "",
+    val detail: String = "",
 )
 
 data class PairResult(
@@ -60,8 +63,6 @@ data class PairResult(
     val addresses: List<String>,
     val vddAvailable: Boolean? = null,
     val recommendedCodec: String? = null,
-    val macs: List<String> = emptyList(),
-    val wolBroadcasts: List<String> = emptyList(),
 )
 
 data class QrPairPayload(
@@ -335,8 +336,6 @@ object Desk2XRProtocol {
                 addresses = addrs,
                 vddAvailable = vddAvail,
                 recommendedCodec = recCodec,
-                macs = parseJsonStringList(json.optJSONArray("macs")),
-                wolBroadcasts = parseJsonStringList(json.optJSONArray("wol_broadcasts")),
             )
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}
@@ -400,16 +399,6 @@ object Desk2XRProtocol {
         }
     }
 
-    private fun parseJsonStringList(arr: JSONArray?): List<String> {
-        if (arr == null) return emptyList()
-        val out = ArrayList<String>(arr.length())
-        for (i in 0 until arr.length()) {
-            val s = arr.optString(i, "").trim()
-            if (s.isNotEmpty() && s !in out) out.add(s)
-        }
-        return out
-    }
-
     private fun parseDisplayState(text: String): DisplayState {
         val o = JSONObject(text)
         return DisplayState(
@@ -433,8 +422,6 @@ object Desk2XRProtocol {
         clipHash = json.optString("clip_hash", ""),
         clipFilesBytes = json.optLong("clip_files_bytes", 0L),
         clipFilesCount = json.optInt("clip_files_count", 0),
-        macs = parseJsonStringList(json.optJSONArray("macs")),
-        wolBroadcasts = parseJsonStringList(json.optJSONArray("wol_broadcasts")),
     )
 
     fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
@@ -496,6 +483,50 @@ object Desk2XRProtocol {
 
     fun checkHostUpdate(ip: String, port: Int, token: String): HostUpdateStatus =
         postHostUpdateAction(ip, port, token, "/api/host/update/check", 7000)
+
+    fun pairHostWirelessAdb(
+        ip: String,
+        port: Int,
+        token: String,
+        pairPort: Int,
+        code: String,
+        connectPort: Int = 0,
+    ): AdbPairResult {
+        val url = URL("http://$ip:$port/api/adb/pair")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 12000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("pair_port", pairPort)
+                put("code", code)
+                if (connectPort > 0) put("connect_port", connectPort)
+            }.toString()
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val respCode = conn.responseCode
+            val text = (if (respCode in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            val obj = try {
+                if (text.isNotEmpty()) JSONObject(text) else JSONObject()
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            return AdbPairResult(
+                ok = (respCode in 200..299) && obj.optBoolean("ok", false),
+                connected = obj.optBoolean("connected", false),
+                error = obj.optString("error", if (respCode !in 200..299) "HTTP $respCode" else ""),
+                detail = obj.optString("detail", ""),
+            )
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
 
     fun applyHostUpdate(ip: String, port: Int, token: String): HostUpdateStatus =
         postHostUpdateAction(ip, port, token, "/api/host/update/apply", 5000)
@@ -713,81 +744,6 @@ object Desk2XRProtocol {
         return postDisplayJson(ip, port, token, "/api/display/blackout", body)
     }
 
-    fun buildMagicPacket(mac: String): ByteArray? {
-        val cleaned = mac.trim().replace(":", "").replace("-", "")
-        if (cleaned.length != 12) return null
-        val macBytes = ByteArray(6)
-        for (i in 0 until 6) {
-            val b = cleaned.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: return null
-            macBytes[i] = b.toByte()
-        }
-        val pkt = ByteArray(6 + 16 * 6)
-        for (i in 0 until 6) pkt[i] = 0xFF.toByte()
-        for (rep in 0 until 16) {
-            System.arraycopy(macBytes, 0, pkt, 6 + rep * 6, 6)
-        }
-        return pkt
-    }
-
-    fun sendWakeOnLanBurst(
-        macs: List<String>,
-        addresses: List<String>,
-        wolBroadcasts: List<String>,
-    ): Int {
-        val packets = macs.mapNotNull { buildMagicPacket(it) }
-        if (packets.isEmpty()) return 0
-
-        val bcastAddrs = LinkedHashSet<InetAddress>()
-        for (wb in wolBroadcasts) {
-            try {
-                if (wb.isNotEmpty()) bcastAddrs.add(InetAddress.getByName(wb))
-            } catch (_: Exception) {}
-        }
-        try {
-            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                val ni = ifaces.nextElement()
-                if (!ni.isUp || ni.isLoopback) continue
-                for (ia in ni.interfaceAddresses) {
-                    val b = ia.broadcast
-                    if (b is java.net.Inet4Address) bcastAddrs.add(b)
-                }
-            }
-        } catch (_: Exception) {}
-        for (addr in addresses) {
-            val parts = addr.split('.')
-            if (parts.size == 4 && !addr.startsWith("100.") && addr != "127.0.0.1") {
-                try {
-                    bcastAddrs.add(InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255"))
-                } catch (_: Exception) {}
-            }
-        }
-        try {
-            bcastAddrs.add(InetAddress.getByName("255.255.255.255"))
-        } catch (_: Exception) {}
-
-        var sentCount = 0
-        var sock: DatagramSocket? = null
-        try {
-            sock = DatagramSocket()
-            sock.broadcast = true
-            for (pkt in packets) {
-                for (target in bcastAddrs) {
-                    for (port in intArrayOf(9, 7)) {
-                        try {
-                            sock.send(DatagramPacket(pkt, pkt.size, target, port))
-                            sentCount++
-                        } catch (_: Exception) {}
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        } finally {
-            try { sock?.close() } catch (_: Exception) {}
-        }
-        return sentCount
-    }
-
     fun downloadHostClipboardFilesToFile(
         ip: String,
         port: Int,
@@ -913,8 +869,8 @@ object Desk2XRProtocol {
             setRequestProperty("Connection", "close")
         }
         try {
-            val ratioMilli = (ratio.coerceIn(0.35f, 3.0f) * 1000f).toInt()
-            val areaKpix = (anchorArea.coerceIn(750_000L, 4_200_000L) / 1000L).toInt()
+            val ratioMilli = (ratio.coerceIn(0.35f, 3.65f) * 1000f).toInt()
+            val areaKpix = (anchorArea.coerceIn(750_000L, 4_800_000L) / 1000L).toInt()
             val body = JSONObject().apply {
                 put("id", id)
                 put("ratio_milli", ratioMilli)

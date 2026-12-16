@@ -49,6 +49,7 @@ constexpr uint16_t KDK_CMD_BRIDGE_CAPS      = 9;
 constexpr uint16_t KDK_CMD_RAW_KEY           = 10;
 constexpr uint16_t KDK_CMD_RAW_MOUSE_DELTA   = 11;
 constexpr uint16_t KDK_CMD_CLIPBOARD_CHANGED = 12;
+constexpr uint16_t KDK_CMD_SUMMON_LAUNCHER   = 13;
 
 constexpr uint16_t KDK_EDITOR_FLAG_ACTIVE          = 0x0001u;
 constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002u;
@@ -142,7 +143,11 @@ inline bool test_kdk_protocol_roundtrip() {
     auto ccPkt = serialize_kdk_packet(KDK_CMD_CLIPBOARD_CHANGED, 0, "image:0123456789abcdef");
     KdkHeader ccHdr{};
     if (!parse_kdk_header(ccPkt.data(), ccPkt.size(), ccHdr)) return false;
-    return ccHdr.cmd == KDK_CMD_CLIPBOARD_CHANGED && ccHdr.payloadLen == 22;
+    if (ccHdr.cmd != KDK_CMD_CLIPBOARD_CHANGED || ccHdr.payloadLen != 22) return false;
+    auto sumPkt = serialize_kdk_packet(KDK_CMD_SUMMON_LAUNCHER, 0, "");
+    KdkHeader sumHdr{};
+    if (!parse_kdk_header(sumPkt.data(), sumPkt.size(), sumHdr)) return false;
+    return sumHdr.cmd == KDK_CMD_SUMMON_LAUNCHER && sumHdr.payloadLen == 0;
 }
 
 class PcKeyboardBridgeSession {
@@ -226,7 +231,8 @@ public:
         std::atomic<bool>& serverStop,
         std::function<bool()> isStreamFocusedFn = nullptr,
         const std::string& adbPath = "",
-        std::function<void()> onExternalXrFocusFn = nullptr
+        std::function<void()> onExternalXrFocusFn = nullptr,
+        int clientAdbPort = 0
     ) {
         std::atomic<bool> sessionAlive{ true };
         {
@@ -257,7 +263,7 @@ public:
 
         DESK2XR_LOG_INFO("[kb_bridge] Session started (%s)", clientIp.c_str());
 
-        SessionCtx ctx(s, clientIp, uiLang, sessionAlive, serverStop, std::move(isStreamFocusedFn), adbPath, std::move(onExternalXrFocusFn));
+        SessionCtx ctx(s, clientIp, uiLang, sessionAlive, serverStop, std::move(isStreamFocusedFn), adbPath, std::move(onExternalXrFocusFn), clientAdbPort);
         ctx.run_loop();
 
         clear_active_if(&sessionAlive);
@@ -321,6 +327,7 @@ private:
         std::function<bool()> isStreamFocusedFn;
         std::string adbPath;
         std::function<void()> onExternalXrFocusFn;
+        int clientAdbPort = 0;
         std::mutex sendMtx;
         std::atomic<int64_t> lastClientActivityMs{ now_ms() };
         std::atomic<bool> xrEditorActive{ false };
@@ -351,6 +358,7 @@ private:
         static constexpr UINT WM_RECLAIM_FOCUS   = WM_APP + 2;
         static constexpr UINT WM_EDITOR_CHANGED  = WM_BRIDGE_EDITOR_CHANGED;
         static constexpr UINT WM_SEND_RAW_KEY    = WM_APP + 4;
+        static constexpr UINT WM_SUMMON_LAUNCHER = WM_APP + 5;
         static constexpr WPARAM RAW_KEY_DOWN_FLAG = 0x10000u;
         static constexpr WPARAM RAW_KEY_EXT_FLAG  = 0x20000u;
         static constexpr WPARAM RAW_KEY_TAP_FLAG  = 0x40000u;
@@ -364,10 +372,11 @@ private:
             std::atomic<bool>& ss,
             std::function<bool()> focusFn,
             const std::string& adb,
-            std::function<void()> extFocusFn = nullptr
+            std::function<void()> extFocusFn = nullptr,
+            int adbPort = 0
         ) : sock(s), clientIp(ip), lang(l), alive(a), serverStop(ss),
             isStreamFocusedFn(std::move(focusFn)), adbPath(adb),
-            onExternalXrFocusFn(std::move(extFocusFn)) {}
+            onExternalXrFocusFn(std::move(extFocusFn)), clientAdbPort(adbPort) {}
 
         static int64_t now_ms() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -497,8 +506,13 @@ private:
                     uint8_t mods = ctx->hookModMask.load(std::memory_order_relaxed);
                     bool ctrl = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) || ((mods & 0x0Cu) != 0);
                     bool alt = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) || ((mods & 0x30u) != 0);
+                    bool shift = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) || ((mods & 0x03u) != 0);
                     if (kb->vkCode == 'K' && ctrl && alt) {
                         if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_HOST_STOP, 0, 0);
+                        return 1;
+                    }
+                    if (kb->vkCode == VK_HOME && ctrl && alt && shift) {
+                        if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_SUMMON_LAUNCHER, 0, 0);
                         return 1;
                     }
                 }
@@ -752,6 +766,11 @@ private:
                     return 0;
                 }
 
+                case WM_SUMMON_LAUNCHER: {
+                    self->send_packet(KDK_CMD_SUMMON_LAUNCHER);
+                    return 0;
+                }
+
                 case WM_RECLAIM_FOCUS:
                     self->claim_foreground_focus();
                     if (uint16_t act = map_nav_vk(wp)) {
@@ -953,10 +972,12 @@ private:
             wc.lpszClassName = clsName;
             RegisterClassExW(&wc);
 
-            uhidActive = uhid.start(clientIp, adbPath);
+            uhidActive = uhid.start(clientIp, adbPath, clientAdbPort);
             active_uhid_flag().store(uhidActive);
             std::thread imeInitThread([this]() {
-                uhid.activate_desk2xr_ime(clientIp, adbPath);
+                if (uhidActive) {
+                    uhid.activate_desk2xr_ime(clientIp, adbPath);
+                }
             });
             send_packet(KDK_CMD_BRIDGE_CAPS, static_cast<uint16_t>(0x01u | (uhidActive ? 0x02u : 0x00u)));
 

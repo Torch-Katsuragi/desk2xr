@@ -241,6 +241,12 @@ int run_self_test() {
             std::fprintf(stderr, "FAIL [touch]: synthetic touch device displayRect does not match virtual desktop\n");
             return 8;
         }
+        ti.set_force_no_feedback(true);
+        if (!ti.verify_device_coverage(2, virtRc, devDispRc, coversVirt) || !coversVirt) {
+            std::fprintf(stderr, "FAIL [touch]: POINTER_FEEDBACK_NONE device recreation failed\n");
+            return 8;
+        }
+        ti.set_force_no_feedback(false);
     }
 
     // KDK1 keyboard bridge protocol & cross-monitor projection self-tests
@@ -251,6 +257,12 @@ int run_self_test() {
         }
         std::printf("PASS [kb_bridge]: KDK1 & UHID HID mapping verified\n");
     }
+
+    if (!desk2xr::UhidAdbBridge::run_self_tests()) {
+        std::fprintf(stderr, "FAIL [adb]: ADB discovery / XR serial filter / pair validation self-test failed\n");
+        return 9;
+    }
+    std::printf("PASS [adb]: ADB discovery, XR serial filter, and pair validation verified\n");
 
     // Aspect-ratio adaptation & density-tier preservation self-tests
     {
@@ -265,6 +277,10 @@ int run_self_test() {
             { 1600, 1200, 72, DMDO_DEFAULT },
             { 2560, 1080, 72, DMDO_DEFAULT },
             { 3440, 1440, 72, DMDO_DEFAULT },
+            { 2560,  720, 72, DMDO_DEFAULT },
+            { 3200,  900, 72, DMDO_DEFAULT },
+            { 3840, 1080, 72, DMDO_DEFAULT },
+            { 4096, 1152, 72, DMDO_DEFAULT },
         };
         DisplayTopologyManager::AspectCandidateMode picked{};
         // Portrait drag at Standard FHD tier (~2.07M px) -> must pick 1080x1920, NOT 1440x2560
@@ -277,6 +293,22 @@ int run_self_test() {
         if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 43.0 / 18.0, 2560LL * 1440LL, 72, picked) ||
             picked.width != 3440 || picked.height != 1440) {
             std::fprintf(stderr, "FAIL [aspect]: ultrawide QHD tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        // 32:9 Super-Ultrawide drag: FHD tier -> 2560x720, QHD tier -> 3840x1080, Max tier -> 4096x1152
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 32.0 / 9.0, 1920LL * 1080LL, 72, picked) ||
+            picked.width != 2560 || picked.height != 720) {
+            std::fprintf(stderr, "FAIL [aspect]: 32:9 FHD tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 32.0 / 9.0, 2560LL * 1440LL, 72, picked) ||
+            picked.width != 3840 || picked.height != 1080) {
+            std::fprintf(stderr, "FAIL [aspect]: 32:9 QHD tier picked %dx%d\n", picked.width, picked.height);
+            return 10;
+        }
+        if (!DisplayTopologyManager::pick_best_aspect_mode(modes, 32.0 / 9.0, 4800000LL, 72, picked) ||
+            picked.width != 4096 || picked.height != 1152) {
+            std::fprintf(stderr, "FAIL [aspect]: 32:9 high tier picked %dx%d\n", picked.width, picked.height);
             return 10;
         }
         std::printf("PASS [aspect]: density-preserving aspect mode selection verified\n");
@@ -457,17 +489,17 @@ int run_self_test() {
         std::printf("PASS [WinlogonDXGI]: DXGI captured %dx%d nonBlack=true timeoutCached=true\n", w, h);
     }
 
-    if (!desk2xr::test_wol_discovery_helpers_self_test()) {
-        std::fprintf(stderr, "FAIL [WoL]: MAC formatting / directed broadcast discovery self-test failed\n");
-        return 22;
-    }
-    std::printf("PASS [WoL]: hardware MAC & directed broadcast helpers verified\n");
-
     if (!desk2xr::test_d2xf_bundle_and_security_self_test()) {
         std::fprintf(stderr, "FAIL [D2XF]: file clipboard bundle roundtrip or security guard failed\n");
         return 23;
     }
     std::printf("PASS [D2XF]: file clipboard D2XF staging roundtrip & path-traversal guards verified\n");
+
+    if (!desk2xr::test_blackout_cursor_and_band_self_test(d3d.device.get(), d3d.context.get())) {
+        std::fprintf(stderr, "FAIL [blackout]: GPU cursor composition or Band-16 WDA_EXCLUDEFROMCAPTURE failed\n");
+        return 24;
+    }
+    std::printf("PASS [blackout]: dual-bg alpha/XOR cursor GPU composition & Band-16 WDA_EXCLUDEFROMCAPTURE verified\n");
 
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
@@ -505,6 +537,23 @@ int main(int argc, char** argv) {
     desk2xr::harden_realtime_process_qos();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetConsoleOutputCP(CP_UTF8);
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--cursor-guard" && i + 1 < argc) {
+            DWORD hostPid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
+            int savedTrails = (i + 1 < argc) ? std::atoi(argv[++i]) : 0;
+            int grc = desk2xr::run_cursor_guard(hostPid, savedTrails);
+            timeEndPeriod(1);
+            return grc;
+        }
+        if (arg == "--uiaccess-blackout" && i + 1 < argc) {
+            DWORD hostPid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
+            int brc = desk2xr::run_uiaccess_blackout_helper(hostPid);
+            timeEndPeriod(1);
+            return brc;
+        }
+    }
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -589,6 +638,7 @@ int main(int argc, char** argv) {
         std::printf("Uninstall: OK\n");
         rc = 0;
     } else if (restoreDisplays) {
+        desk2xr::ensure_vdd_extra_resolutions_xml(true);
         std::string dataDir = get_writable_data_dir(get_exe_dir());
         desk2xr::DisplayTopologyManager mgr(dataDir, nullptr);
         std::string err;
@@ -617,6 +667,11 @@ int main(int argc, char** argv) {
             CloseHandle(singletonMutex);
             rc = 0;
         } else {
+            desk2xr::BlackoutCursorManager::recover_stale_blank_on_boot();
+            std::atexit([]() {
+                desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
+                desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+            });
             desk2xr::ensure_vdd_extra_resolutions_xml(true);
             std::string dataDir = get_writable_data_dir(get_exe_dir());
             desk2xr::HostLogger::instance().init(dataDir);

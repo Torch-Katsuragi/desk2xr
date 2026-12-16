@@ -503,9 +503,6 @@ public:
             PcKeyboardBridgeSession::notify_local_clipboard_changed();
         });
         m_displayMgr.start();
-        m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
-        m_usbBridge.start(m_tcpPort);
-        m_udpThread = std::thread(&Desk2XRHostServer::udp_discovery_loop, this);
 
         m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (m_listenSock == INVALID_SOCKET) return false;
@@ -513,19 +510,37 @@ public:
         int yes = 1;
         setsockopt(m_listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port = htons(m_tcpPort);
-
-        if (bind(m_listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-            DESK2XR_LOG_ERR("[server] TCP bind port %u failed (err=%d)", m_tcpPort, WSAGetLastError());
+        const uint16_t kPortCandidates[] = {
+            m_tcpPort, 49154, 49155, 49156, 49157, 49158, 49159, 49160, 49161, 49162
+        };
+        bool bound = false;
+        uint16_t initialPort = m_tcpPort;
+        for (uint16_t cand : kPortCandidates) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = INADDR_ANY;
+            addr.sin_port = htons(cand);
+            if (bind(m_listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != SOCKET_ERROR) {
+                m_tcpPort = cand;
+                bound = true;
+                if (cand != initialPort) {
+                    DESK2XR_LOG_WARN("[server] Default TCP port %u busy; bound fallback TCP port %u", initialPort, m_tcpPort);
+                }
+                break;
+            }
+        }
+        if (!bound) {
+            DESK2XR_LOG_ERR("[server] TCP bind failed on %u and all fallback ports (err=%d)", initialPort, WSAGetLastError());
             return false;
         }
         if (listen(m_listenSock, SOMAXCONN) == SOCKET_ERROR) {
             DESK2XR_LOG_ERR("[server] TCP listen port %u failed (err=%d)", m_tcpPort, WSAGetLastError());
             return false;
         }
+
+        m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
+        m_usbBridge.start(m_tcpPort);
+        m_udpThread = std::thread(&Desk2XRHostServer::udp_discovery_loop, this);
 
         auto localAddrs = get_local_ipv4_addresses();
         std::string addrList;
@@ -923,7 +938,6 @@ private:
                 onPairedCb = m_onPairedCallback;
 
                 auto addrs = get_local_ipv4_addresses();
-                auto wol = get_cached_wol_network_info();
                 bool usbWired = is_wired_usb_client_ip(clientIp);
                 bool vdd = m_displayMgr.is_vdd_available();
                 std::string codec = detect_recommended_codec();
@@ -938,8 +952,6 @@ private:
                     << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                     << "\"vdd_available\":" << (vdd ? "true" : "false") << ","
                     << "\"recommended_codec\":\"" << codec << "\","
-                    << "\"macs\":" << string_list_to_json(wol.macs) << ","
-                    << "\"wol_broadcasts\":" << string_list_to_json(wol.broadcasts) << ","
                     << "\"addresses\":" << ipv4_list_to_json(addrs) << "}";
                 respJson = oss.str();
             }
@@ -992,7 +1004,6 @@ private:
         if (method == "GET" && path == "/api/ping") {
             auto upd = HostUpdater::instance().snapshot();
             auto clip = ClipboardWatcher::instance().snapshot();
-            auto wol = get_cached_wol_network_info();
             std::ostringstream oss;
             oss << "{\"ok\":true,\"ar_only_mode\":"
                 << (m_displayMgr.is_ar_only_mode() ? "true," : "false,")
@@ -1003,9 +1014,7 @@ private:
                 << ",\"clip_kind\":\"" << json_escape(clip.kind) << "\""
                 << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\""
                 << ",\"clip_files_bytes\":" << clip.files_total_bytes
-                << ",\"clip_files_count\":" << clip.files_count
-                << ",\"macs\":" << string_list_to_json(wol.macs)
-                << ",\"wol_broadcasts\":" << string_list_to_json(wol.broadcasts) << "}";
+                << ",\"clip_files_count\":" << clip.files_count << "}";
             send_http_json(s, 200, "OK", oss.str());
             return;
         }
@@ -1402,7 +1411,41 @@ private:
         }
 
         if (method == "GET" && path == "/kb_bridge") {
-            handle_kb_bridge_session(s, clientIp);
+            int adbPort = std::atoi(get_query_param(target, "adb_port").c_str());
+            handle_kb_bridge_session(s, clientIp, adbPort);
+            return;
+        }
+
+        if (method == "POST" && path == "/api/adb/pair") {
+            int pairPort = extract_json_int(body, "pair_port", 0);
+            int connectPort = extract_json_int(body, "connect_port", 0);
+            std::string code = extract_json_string(body, "code");
+            bool connected = false;
+            std::string detail;
+            bool ok = UhidAdbBridge::pair_wireless_adb(
+                m_usbBridge.status().adb_path,
+                clientIp,
+                pairPort,
+                code,
+                connectPort,
+                connected,
+                detail
+            );
+            if (ok) {
+                m_usbBridge.trigger_now();
+                DESK2XR_LOG_INFO("[adb] Paired wireless debugging with %s:%d (connected=%d)",
+                                 clientIp.c_str(), pairPort, connected ? 1 : 0);
+                std::ostringstream oss;
+                oss << "{\"ok\":true,\"connected\":" << (connected ? "true" : "false")
+                    << ",\"detail\":\"" << json_escape(detail) << "\"}";
+                send_http_json(s, 200, "OK", oss.str());
+            } else {
+                DESK2XR_LOG_WARN("[adb] Wireless debugging pair failed for %s:%d -> %s",
+                                 clientIp.c_str(), pairPort, detail.c_str());
+                std::ostringstream oss;
+                oss << "{\"ok\":false,\"error\":\"pair_failed\",\"detail\":\"" << json_escape(detail) << "\"}";
+                send_http_json(s, 400, "Bad Request", oss.str());
+            }
             return;
         }
 
@@ -1841,6 +1884,7 @@ private:
 
         uint64_t lastSeq = 0;
         bool encoderReady = true;
+        int consecutiveEncFailures = 0;
         uint64_t framesSent = 0;
         uint64_t seenEpoch = m_displayMgr.topology_epoch();
         auto lastTopologyProbe = std::chrono::steady_clock::now();
@@ -2042,6 +2086,11 @@ private:
                 }
             }
 
+            bool deviceLost = (!d3d.device || d3d.device->GetDeviceRemovedReason() != S_OK);
+            if (deviceLost) {
+                needRebind = true;
+            }
+
             if (cap.is_closed() || epochChanged || needRebind) {
                 if (!isWindow && (!targetLogicalId.empty() || !targetDeviceName.empty())) {
                     if (m_displayMgr.is_ar_only_mode() && targetLogicalId.rfind("PHYSICAL", 0) == 0) {
@@ -2070,18 +2119,23 @@ private:
                         }
                         if (newHmon) {
                             cap.stop();
-                            bool ok = cap.start_monitor(d3d, newHmon);
-                            if (ok) {
-                                InvalidateRect(nullptr, nullptr, FALSE);
-                                ok = cap.wait_first_frame(1500);
+                            bool ok = false;
+                            if (!deviceLost) {
+                                ok = cap.start_monitor(d3d, newHmon);
+                                if (ok) {
+                                    InvalidateRect(nullptr, nullptr, FALSE);
+                                    ok = cap.wait_first_frame(1500);
+                                }
                             }
                             if (!ok) {
                                 D3DContext freshD3d;
                                 if (create_d3d_context(freshD3d, newHmon)) {
                                     enc.shutdown();
                                     frameCopy = nullptr;
+                                    streamThumbRes.reset();
                                     d3d = std::move(freshD3d);
                                     encoderReady = false;
+                                    deviceLost = false;
                                     ok = cap.start_monitor(d3d, newHmon);
                                     if (ok) {
                                         InvalidateRect(nullptr, nullptr, FALSE);
@@ -2097,9 +2151,10 @@ private:
                                 seenEpoch = attemptEpoch;
                                 lastTopologyProbe = std::chrono::steady_clock::now();
                                 lastSeq = 0;
+                                consecutiveEncFailures = 0;
                                 enc.force_keyframe();
                                 forceIdrFlag.store(true);
-                                DESK2XR_LOG_INFO("[stream] monitor:%s rebound after topology change (%ldx%ld at %ld,%ld)",
+                                DESK2XR_LOG_INFO("[stream] monitor:%s rebound after topology/device change (%ldx%ld at %ld,%ld)",
                                                  targetLogicalId.c_str(),
                                                  foundRect.right - foundRect.left,
                                                  foundRect.bottom - foundRect.top,
@@ -2111,6 +2166,31 @@ private:
                         std::this_thread::sleep_for(std::chrono::milliseconds(150));
                     }
                     if (reconnected) continue;
+                } else if (isWindow && IsWindow(targetHwnd)) {
+                    cap.stop();
+                    bool ok = false;
+                    if (!deviceLost) {
+                        ok = cap.start_window(d3d, targetHwnd) && cap.wait_first_frame(1500);
+                    }
+                    if (!ok) {
+                        D3DContext freshD3d;
+                        if (create_d3d_context(freshD3d, nullptr)) {
+                            enc.shutdown();
+                            frameCopy = nullptr;
+                            streamThumbRes.reset();
+                            d3d = std::move(freshD3d);
+                            encoderReady = false;
+                            ok = cap.start_window(d3d, targetHwnd) && cap.wait_first_frame(1500);
+                        }
+                    }
+                    if (ok) {
+                        lastSeq = 0;
+                        consecutiveEncFailures = 0;
+                        enc.force_keyframe();
+                        forceIdrFlag.store(true);
+                        DESK2XR_LOG_INFO("[stream] window:%s rebound after capture/device reset", id.c_str());
+                        continue;
+                    }
                 }
                 break;
             }
@@ -2193,6 +2273,14 @@ private:
                 effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
                 if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
                               d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
+                    if (++consecutiveEncFailures <= 6 && sessionAlive.load() && !m_stop.load()) {
+                        DESK2XR_LOG_WARN("[stream] %s:%s enc.init failed (%d/6); rebuilding D3D context...",
+                                         type.c_str(), id.c_str(), consecutiveEncFailures);
+                        encoderReady = false;
+                        d3d.device = nullptr; // Trigger deviceLost recovery on next loop iteration
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                        continue;
+                    }
                     break;
                 }
                 DESK2XR_LOG_INFO("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps",
@@ -2220,6 +2308,7 @@ private:
             EncodedFrame ef;
             auto tEnc0 = std::chrono::steady_clock::now();
             if (enc.encode_bgra(frameCopy.get(), w, h, ptsUs, ef)) {
+                consecutiveEncFailures = 0;
                 auto tEnc1 = std::chrono::steady_clock::now();
                 KdvHeader hdr{};
                 hdr.magic = KDV1_MAGIC;
@@ -2266,7 +2355,14 @@ private:
                     perfSendUs = 0;
                 }
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                bool removed = (d3d.device && d3d.device->GetDeviceRemovedReason() != S_OK);
+                if (removed || ++consecutiveEncFailures >= 6) {
+                    DESK2XR_LOG_WARN("[stream] %s:%s encode failure (removed=%d streak=%d) -> forcing recovery",
+                                     type.c_str(), id.c_str(), removed ? 1 : 0, consecutiveEncFailures);
+                    encoderReady = false;
+                    d3d.device = nullptr;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(removed ? 50 : 2));
             }
         }
 
@@ -2362,7 +2458,7 @@ private:
         }
     }
 
-    void handle_kb_bridge_session(SOCKET s, const std::string& clientIp) {
+    void handle_kb_bridge_session(SOCKET s, const std::string& clientIp, int adbPort = 0) {
         std::string resolvedLang = resolve_host_lang(ui_lang());
         std::string adbPath = m_usbBridge.status().adb_path;
         PcKeyboardBridgeSession::run(
@@ -2372,7 +2468,8 @@ private:
             m_stop,
             [this]() { return is_any_video_stream_focused(); },
             adbPath,
-            [this]() { clear_all_video_stream_focus(); }
+            [this]() { clear_all_video_stream_focus(); },
+            adbPort
         );
     }
 
@@ -2424,26 +2521,6 @@ private:
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;
     std::atomic<bool> m_stop{ false };
-    WolNetworkInfo get_cached_wol_network_info() {
-        auto now = std::chrono::steady_clock::now();
-        {
-            std::lock_guard<std::mutex> lk(m_wolCacheMtx);
-            if (m_wolCachedValid && (now - m_wolCachedAt) < std::chrono::seconds(30)) {
-                return m_wolCached;
-            }
-        }
-        WolNetworkInfo fresh = get_local_wol_network_info();
-        std::lock_guard<std::mutex> lk(m_wolCacheMtx);
-        m_wolCached = fresh;
-        m_wolCachedAt = std::chrono::steady_clock::now();
-        m_wolCachedValid = true;
-        return fresh;
-    }
-
-    std::mutex m_wolCacheMtx;
-    WolNetworkInfo m_wolCached;
-    std::chrono::steady_clock::time_point m_wolCachedAt{};
-    bool m_wolCachedValid = false;
 
     std::atomic<bool> m_hostShutdownAnnounced{ false };
     std::atomic<bool> m_hostShutdownConfirmed{ false };

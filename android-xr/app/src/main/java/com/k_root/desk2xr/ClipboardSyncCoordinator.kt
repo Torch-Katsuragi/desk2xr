@@ -27,10 +27,16 @@ import android.provider.OpenableColumns
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputContentInfo
+import android.webkit.MimeTypeMap
 import android.widget.Toast
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -186,12 +192,6 @@ object ClipboardSyncCoordinator {
                         for (ep in endpoints) {
                             try {
                                 val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
-                                if (st.macs.isNotEmpty() || st.wolBroadcasts.isNotEmpty()) {
-                                    HostStore.updateWolInfo(
-                                        app.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE),
-                                        ep.hostKey, st.macs, st.wolBroadcasts
-                                    )
-                                }
                                 if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
                                     handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false, filesBytes = st.clipFilesBytes)
                                 }
@@ -878,6 +878,211 @@ object ClipboardSyncCoordinator {
         }
     }
 
+    private fun extractSharedUris(intent: Intent): List<Uri> {
+        val out = ArrayList<Uri>()
+        val seen = HashSet<String>()
+        fun addUnique(u: Uri?) {
+            if (u != null && seen.add(u.toString())) {
+                out.add(u)
+            }
+        }
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            list?.forEach(::addUnique)
+        } else {
+            val single = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            addUnique(single)
+        }
+        intent.clipData?.let { cd ->
+            for (i in 0 until cd.itemCount) {
+                addUnique(cd.getItemAt(i)?.uri)
+            }
+        }
+        return out
+    }
+
+    private fun sanitizeD2xfFileName(rawName: String?, fallbackExt: String?, index: Int): String {
+        val sb = StringBuilder()
+        val baseInput = rawName?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
+        for (ch in baseInput) {
+            val bad = ch.code < 0x20 || ch == '/' || ch == '\\' || ch == ':' || ch == '<' ||
+                ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*'
+            sb.append(if (bad) '_' else ch)
+        }
+        var clean = sb.toString().trimEnd('.', ' ')
+        if (clean.isEmpty() || clean == "." || clean == "..") {
+            clean = if (!fallbackExt.isNullOrBlank()) "shared_${index + 1}.$fallbackExt" else "shared_${index + 1}"
+        }
+        val dot = clean.indexOf('.')
+        val stem = if (dot >= 0) clean.substring(0, dot) else clean
+        val up = stem.uppercase(java.util.Locale.US)
+        val isReserved = up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" ||
+            (up.length == 4 && (up.startsWith("COM") || up.startsWith("LPT")) && up[3] in '1'..'9')
+        if (isReserved) {
+            clean = "_$clean"
+        }
+        while (clean.toByteArray(Charsets.UTF_8).size > 200) {
+            val lastDot = clean.lastIndexOf('.')
+            clean = if (lastDot > 1 && clean.length - lastDot <= 16) {
+                clean.substring(0, lastDot - 1) + clean.substring(lastDot)
+            } else {
+                clean.dropLast(1)
+            }
+        }
+        return clean.trimEnd('.', ' ').ifEmpty { "file_${index + 1}" }
+    }
+
+    private fun resolveDisplayNameForUri(context: Context, uri: Uri, index: Int): String {
+        var name: String? = null
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = c.getString(idx)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (name.isNullOrBlank()) {
+            name = uri.lastPathSegment
+        }
+        val mime = try { context.contentResolver.getType(uri) } catch (_: Exception) { null }
+        val ext = if (!mime.isNullOrBlank()) MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) else null
+        return sanitizeD2xfFileName(name, ext, index)
+    }
+
+    private fun ingestSharedUrisAsD2xfFiles(
+        ctx: Context,
+        uris: List<Uri>,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        val stageDir = File(ctx.cacheDir, "share_stage_${System.nanoTime()}").apply { mkdirs() }
+        val d2xfFile = File(stageDir, "bundle.d2xf")
+        try {
+            data class StagedFile(val relName: String, val tempFile: File, val length: Long)
+            val staged = ArrayList<StagedFile>(uris.size)
+            val usedNames = HashSet<String>()
+            var totalBytes = 0L
+            val buf = ByteArray(65536)
+
+            for ((idx, uri) in uris.withIndex()) {
+                val baseName = resolveDisplayNameForUri(ctx, uri, idx)
+                var uniqueName = baseName
+                var dupIdx = 2
+                while (!usedNames.add(uniqueName.lowercase(java.util.Locale.US))) {
+                    val dot = baseName.lastIndexOf('.')
+                    uniqueName = if (dot > 0) {
+                        "${baseName.substring(0, dot)} ($dupIdx)${baseName.substring(dot)}"
+                    } else {
+                        "$baseName ($dupIdx)"
+                    }
+                    dupIdx++
+                }
+
+                val tmpCopy = File(stageDir, "item_$idx.bin")
+                var itemBytes = 0L
+                val inp = ctx.contentResolver.openInputStream(uri) ?: throw FileNotFoundException("open failed")
+                inp.use { src ->
+                    FileOutputStream(tmpCopy).use { fos ->
+                        while (true) {
+                            val n = src.read(buf)
+                            if (n <= 0) break
+                            totalBytes += n.toLong()
+                            if (totalBytes > MANUAL_FILE_SYNC_MAX_BYTES) {
+                                throw IllegalStateException("file_bundle_too_large")
+                            }
+                            fos.write(buf, 0, n)
+                            itemBytes += n.toLong()
+                        }
+                        fos.flush()
+                    }
+                }
+                staged.add(StagedFile(uniqueName, tmpCopy, itemBytes))
+            }
+
+            if (staged.isEmpty()) {
+                mainHandler.post { onComplete(false) }
+                return
+            }
+
+            BufferedOutputStream(FileOutputStream(d2xfFile), 65536).use { out ->
+                val hdr = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                hdr.putInt(0x46583244) // "D2XF"
+                hdr.putInt(1)
+                hdr.putInt(staged.size)
+                hdr.putInt(0)
+                out.write(hdr.array())
+
+                val entryHdr = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                val endMagic = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0x46444E45).array() // "ENDF"
+                for (sf in staged) {
+                    val pathBytes = sf.relName.toByteArray(Charsets.UTF_8)
+                    entryHdr.clear()
+                    entryHdr.put(0.toByte()) // file
+                    entryHdr.put(1.toByte()) // MOTW
+                    entryHdr.putShort(pathBytes.size.toShort())
+                    entryHdr.putLong(0L)
+                    entryHdr.putLong(sf.length)
+                    out.write(entryHdr.array())
+                    out.write(pathBytes)
+                    FileInputStream(sf.tempFile).use { fis ->
+                        while (true) {
+                            val n = fis.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    out.write(endMagic)
+                    sf.tempFile.delete()
+                }
+                out.flush()
+            }
+
+            var targets = collectActiveEndpoints()
+            if (targets.isEmpty()) {
+                targets = discoverReachableSavedEndpoints(ctx)
+            }
+            if (targets.isEmpty()) {
+                mainHandler.post { onComplete(false) }
+                return
+            }
+
+            var anyOk = false
+            for (t in targets) {
+                val pace = if (t.ip != "127.0.0.1") WIRELESS_RELAY_PACE_BPS else 0L
+                try {
+                    if (Desk2XRProtocol.uploadHostClipboardFilesFromFile(
+                            ip = t.ip,
+                            port = t.port,
+                            token = t.token,
+                            srcFile = d2xfFile,
+                            paste = false,
+                            paceBytesPerSec = pace,
+                        )
+                    ) {
+                        anyOk = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            mainHandler.post { onComplete(anyOk) }
+        } catch (_: Exception) {
+            mainHandler.post { onComplete(false) }
+        } finally {
+            try { stageDir.deleteRecursively() } catch (_: Exception) {}
+        }
+    }
+
     fun ingestSharedIntent(
         context: Context,
         intent: Intent,
@@ -885,47 +1090,52 @@ object ClipboardSyncCoordinator {
     ) {
         val ctx = context.applicationContext
         init(ctx)
-        val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        } ?: intent.clipData?.let { cd -> if (cd.itemCount > 0) cd.getItemAt(0)?.uri else null }
+        val uris = extractSharedUris(intent)
 
-        if (uri != null) {
-            ioExecutor.execute {
-                val pngBytes = readImageUriAsPngBytes(ctx, uri)
-                if (pngBytes == null || pngBytes.isEmpty()) {
-                    mainHandler.post { onComplete(false) }
-                    return@execute
-                }
-                val hash = sha256Hex16("I:", pngBytes)
-                synchronized(syncLock) {
-                    lastGlobalHash = hash
-                }
-                writePayloadToXrClipboard(ctx, "image/png", pngBytes)
-                var targets = collectActiveEndpoints()
-                if (targets.isEmpty()) {
-                    targets = discoverReachableSavedEndpoints(ctx)
-                }
-                if (targets.isNotEmpty()) {
-                    for (t in targets) {
-                        hostKnownHashes[t.hostKey] = hash
-                        try {
-                            Desk2XRProtocol.pushHostClipboardPayload(
-                                ip = t.ip,
-                                port = t.port,
-                                token = t.token,
-                                mimeType = "image/png",
-                                bytes = pngBytes,
-                                paste = false,
-                            )
-                        } catch (_: Exception) {
+        if (uris.size == 1 && intent.action == Intent.ACTION_SEND) {
+            val singleUri = uris[0]
+            val mime = (try { ctx.contentResolver.getType(singleUri) } catch (_: Exception) { null } ?: intent.type ?: "")
+                .lowercase(java.util.Locale.US)
+            if (mime.startsWith("image/")) {
+                ioExecutor.execute {
+                    val pngBytes = readImageUriAsPngBytes(ctx, singleUri)
+                    if (pngBytes == null || pngBytes.isEmpty()) {
+                        fileRelayExecutor.execute { ingestSharedUrisAsD2xfFiles(ctx, uris, onComplete) }
+                        return@execute
+                    }
+                    val hash = sha256Hex16("I:", pngBytes)
+                    synchronized(syncLock) {
+                        lastGlobalHash = hash
+                    }
+                    writePayloadToXrClipboard(ctx, "image/png", pngBytes)
+                    var targets = collectActiveEndpoints()
+                    if (targets.isEmpty()) {
+                        targets = discoverReachableSavedEndpoints(ctx)
+                    }
+                    if (targets.isNotEmpty()) {
+                        for (t in targets) {
+                            hostKnownHashes[t.hostKey] = hash
+                            try {
+                                Desk2XRProtocol.pushHostClipboardPayload(
+                                    ip = t.ip,
+                                    port = t.port,
+                                    token = t.token,
+                                    mimeType = "image/png",
+                                    bytes = pngBytes,
+                                    paste = false,
+                                )
+                            } catch (_: Exception) {
+                            }
                         }
                     }
+                    mainHandler.post { onComplete(true) }
                 }
-                mainHandler.post { onComplete(true) }
+                return
             }
+        }
+
+        if (uris.isNotEmpty()) {
+            fileRelayExecutor.execute { ingestSharedUrisAsD2xfFiles(ctx, uris, onComplete) }
             return
         }
 
@@ -1001,7 +1211,9 @@ class ShareToClipboardActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val incoming = intent
-        if (incoming == null || incoming.action != Intent.ACTION_SEND) {
+        if (incoming == null ||
+            (incoming.action != Intent.ACTION_SEND && incoming.action != Intent.ACTION_SEND_MULTIPLE)
+        ) {
             finish()
             return
         }

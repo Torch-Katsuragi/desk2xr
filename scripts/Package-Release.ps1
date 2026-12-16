@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.3.10"
+    [string]$Version = "0.3.11"
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,6 +21,12 @@ Copy-Item $HostExe (Join-Path $StageDir "Desk2XRHost.exe") -Force
 Copy-Item (Join-Path $RepoRoot "scripts\Update-VirtualDisplayDriver.ps1") (Join-Path $StageDir "Update-VirtualDisplayDriver.ps1") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE.txt") -Force
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md") -Force
+$AdbBuildDir = Join-Path $RepoRoot "host-windows\build\adb"
+if (Test-Path (Join-Path $AdbBuildDir "adb.exe")) {
+    $StageAdbDir = Join-Path $StageDir "adb"
+    New-Item -ItemType Directory -Path $StageAdbDir -Force | Out-Null
+    Copy-Item (Join-Path $AdbBuildDir "*") $StageAdbDir -Force
+}
 
 @"
 @echo off
@@ -41,6 +47,18 @@ pause
 
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 Write-Host "PACKAGED: $ZipPath ($([Math]::Round((Get-Item $ZipPath).Length / 1KB, 1)) KB)"
+
+$Arm64HostExe = Join-Path $RepoRoot "host-windows\build\desk2xr-host-arm64.exe"
+if (Test-Path $Arm64HostExe) {
+    $Arm64StageDir = Join-Path $DistDir "Desk2XRHost-Windows-arm64"
+    $Arm64ZipPath = Join-Path $DistDir "Desk2XRHost-Windows-arm64.zip"
+    if (Test-Path $Arm64StageDir) { Remove-Item $Arm64StageDir -Recurse -Force }
+    if (Test-Path $Arm64ZipPath) { Remove-Item $Arm64ZipPath -Force }
+    Copy-Item $StageDir $Arm64StageDir -Recurse -Force
+    Copy-Item $Arm64HostExe (Join-Path $Arm64StageDir "Desk2XRHost.exe") -Force
+    Compress-Archive -Path (Join-Path $Arm64StageDir "*") -DestinationPath $Arm64ZipPath -CompressionLevel Optimal
+    Write-Host "PACKAGED: $Arm64ZipPath ($([Math]::Round((Get-Item $Arm64ZipPath).Length / 1KB, 1)) KB)"
+}
 
 $IssPath = Join-Path $RepoRoot "host-windows\installer\desk2xr-host.iss"
 $Iscc = @(

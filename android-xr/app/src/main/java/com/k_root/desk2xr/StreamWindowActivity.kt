@@ -157,6 +157,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     var isEffectiveWindowFocused: Boolean = false
         private set
 
+    @Volatile
+    var isActivityStarted: Boolean = false
+        private set
+
+    @Volatile
+    var stoppedAtUptimeMs: Long = 0L
+        private set
+
+    private val evictionCheckRunnable = Runnable { checkAndAutoCloseIfEvicted() }
+
     private val rawKeyPacerLock = Any()
     private val lastSlotScheduledUptimeMs = LongArray(512)
     private var minGlobalRawKeyUptimeMs = 0L
@@ -206,6 +216,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var srcType = "monitor"
     private var srcId = "0"
     private var srcLabel = "Desk2XR"
+    private var isPrimaryMonitorHint = false
     private var reqFps = 60
     private var reqBitrate = 50_000_000
     @Volatile
@@ -228,6 +239,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         srcType = intent.getStringExtra("type") ?: "monitor"
         srcId = intent.getStringExtra("id") ?: "0"
         srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
+        isPrimaryMonitorHint = intent.getBooleanExtra("is_primary", false)
         reqFps = intent.getIntExtra("fps", 60)
         reqBitrate = intent.getIntExtra("bitrate", 50_000_000)
         reqCodec = intent.getStringExtra("codec") ?: "h264"
@@ -255,6 +267,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.addListener(multiPcBorderListener)
         PcKeyboardBridge.addListener(kbBridgeCursorListener)
         ClipboardSyncCoordinator.init(this)
+        PcKeyboardBridge.init(this)
+        PcKeyboardBridge.ensureRestoredIfInactive(this)
         buildUi()
         updateMultiPcBorderUi()
         requestXrSpatialPixelSize(initSrcW, initSrcH)
@@ -264,6 +278,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     fun hostKeyForRegistry(): String = hostKey.ifEmpty { hostIp }
+
+    fun sourceIdForRegistry(): String = srcId
+
+    fun isPrimaryMonitor(): Boolean = (srcType == "monitor" && isPrimaryMonitorHint)
 
     fun isMonitorStream(): Boolean = (srcType == "monitor")
 
@@ -479,6 +497,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityStarted = true
+        stoppedAtUptimeMs = 0L
+        mainHandler.removeCallbacks(evictionCheckRunnable)
+    }
+
     override fun onResume() {
         super.onResume()
         updateMultiPcBorderUi()
@@ -524,9 +549,31 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         pushWindowFocusState(forceUnfocused = true)
     }
 
+    override fun onStop() {
+        super.onStop()
+        isActivityStarted = false
+        stoppedAtUptimeMs = SystemClock.uptimeMillis()
+        mainHandler.removeCallbacks(evictionCheckRunnable)
+        if (!isFinishing && !isDestroyed && !isChangingConfigurations) {
+            mainHandler.postDelayed(evictionCheckRunnable, 450L)
+        }
+    }
+
+    private fun checkAndAutoCloseIfEvicted() {
+        if (isActivityStarted || isFinishing || isDestroyed || isChangingConfigurations) return
+        if (StreamWindowRegistry.shouldAutoCloseStoppedStream(this)) {
+            android.util.Log.i("Desk2XR", "Auto-closing evicted/minimized XR stream window: $streamUriStr")
+            if (!StreamWindowRegistry.close(applicationContext, android.net.Uri.parse(streamUriStr))) {
+                finishAndRemoveTask()
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         stopFlag.set(true)
+        isActivityStarted = false
+        mainHandler.removeCallbacks(evictionCheckRunnable)
         cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false

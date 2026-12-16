@@ -9,6 +9,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include "cursor_vis_win.hpp"
+#include "blackout_cursor_win.hpp"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
@@ -154,6 +155,9 @@ public:
             winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{ nullptr };
             HRESULT hr = interop->CreateForMonitor(hmon, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item));
             if (FAILED(hr) || !item) return false;
+            m_isMonitor = true;
+            m_hmon = hmon;
+            m_hwnd = nullptr;
             return start_item(d3d, item);
         } catch (...) {
             return false;
@@ -166,6 +170,9 @@ public:
             winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{ nullptr };
             HRESULT hr = interop->CreateForWindow(hwnd, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item));
             if (FAILED(hr) || !item) return false;
+            m_isMonitor = false;
+            m_hmon = nullptr;
+            m_hwnd = hwnd;
             return start_item(d3d, item);
         } catch (...) {
             return false;
@@ -184,6 +191,7 @@ public:
             try { m_framePool.Close(); } catch (...) {}
             m_framePool = nullptr;
         }
+        m_cursorComp.reset();
         m_item = nullptr;
         m_latestTex = nullptr;
         if (m_d3d.context) m_d3d.context->Flush();
@@ -227,6 +235,39 @@ public:
         outW = m_width;
         outH = m_height;
         outSeq = m_seq;
+
+        if (BlackoutCursorManager::instance().is_cursor_blanked()) {
+            CURSORINFO ci{};
+            ci.cbSize = sizeof(CURSORINFO);
+            DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
+            if (ci.hCursor && TouchCursorVisibility::instance().should_capture_cursor(cFlags, ci.ptScreenPos)) {
+                RECT capRc{};
+                HMONITOR effHmon = m_hmon;
+                if (m_isMonitor && m_hmon) {
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(m_hmon, &mi)) capRc = mi.rcMonitor;
+                } else if (!m_isMonitor && m_hwnd && IsWindow(m_hwnd)) {
+                    if (FAILED(DwmGetWindowAttribute(m_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &capRc, sizeof(capRc)))) {
+                        GetWindowRect(m_hwnd, &capRc);
+                    }
+                    effHmon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+                }
+                int rw = capRc.right - capRc.left;
+                int rh = capRc.bottom - capRc.top;
+                if (rw > 0 && rh > 0) {
+                    ExtractedCursorSprite spr;
+                    if (BlackoutCursorManager::instance().resolve_cursor_sprite(ci.hCursor, effHmon, spr)) {
+                        int cx = MulDiv(ci.ptScreenPos.x - capRc.left, static_cast<int>(outW), rw) - spr.hotX;
+                        int cy = MulDiv(ci.ptScreenPos.y - capRc.top, static_cast<int>(outH), rh) - spr.hotY;
+                        m_cursorComp.composite(
+                            device, ctx, dstTex.get(), outW, outH, cx, cy,
+                            ci.hCursor, BlackoutCursorManager::instance().blank_epoch(), spr
+                        );
+                    }
+                }
+            }
+        }
         return true;
     }
 
@@ -276,8 +317,9 @@ private:
             );
             m_token = m_framePool.FrameArrived({ this, &WgcCapture::on_frame_arrived });
             m_session = m_framePool.CreateCaptureSession(m_item);
-            m_cursorCaptureEnabled = true;
-            try { m_session.IsCursorCaptureEnabled(true); } catch (...) {}
+            bool initialCursor = !BlackoutCursorManager::instance().is_cursor_blanked();
+            m_cursorCaptureEnabled = initialCursor;
+            try { m_session.IsCursorCaptureEnabled(initialCursor); } catch (...) {}
             try { m_session.IsBorderRequired(false); } catch (...) {}
             m_session.StartCapture();
             return true;
@@ -307,13 +349,14 @@ private:
             ci.cbSize = sizeof(CURSORINFO);
             DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
             bool wantCursor = TouchCursorVisibility::instance().should_capture_cursor(cFlags, ci.ptScreenPos);
+            bool wgcWantCursor = !BlackoutCursorManager::instance().is_cursor_blanked() && wantCursor;
 
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stopped) return;
 
-            if (m_session && wantCursor != m_cursorCaptureEnabled) {
-                m_cursorCaptureEnabled = wantCursor;
-                try { m_session.IsCursorCaptureEnabled(wantCursor); } catch (...) {}
+            if (m_session && wgcWantCursor != m_cursorCaptureEnabled) {
+                m_cursorCaptureEnabled = wgcWantCursor;
+                try { m_session.IsCursorCaptureEnabled(wgcWantCursor); } catch (...) {}
             }
 
             if (!m_latestTex || m_width != cw || m_height != ch) {
@@ -356,6 +399,10 @@ private:
     }
 
     D3DContext m_d3d;
+    bool m_isMonitor = false;
+    HMONITOR m_hmon = nullptr;
+    HWND m_hwnd = nullptr;
+    GpuCursorCompositor m_cursorComp;
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem m_item{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool m_framePool{ nullptr };
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession m_session{ nullptr };

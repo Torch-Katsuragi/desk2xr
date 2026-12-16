@@ -6,6 +6,8 @@
 #include <windows.h>
 
 #include "sources.hpp"
+#include "sys_bridge_win.hpp"
+#include "blackout_cursor_win.hpp"
 #include "logger_win.hpp"
 
 #include <algorithm>
@@ -70,6 +72,305 @@ inline bool is_secure_desktop_for_blackout() {
     return false;
 }
 
+inline std::wstring blackout_helper_ready_event_name(DWORD pid) {
+    return L"Local\\Desk2XRBlackoutReady_" + std::to_wstring(pid);
+}
+
+inline std::wstring blackout_helper_stop_event_name(DWORD pid) {
+    return L"Local\\Desk2XRBlackoutStop_" + std::to_wstring(pid);
+}
+
+inline std::wstring blackout_helper_exited_event_name(DWORD pid) {
+    return L"Local\\Desk2XRBlackoutExited_" + std::to_wstring(pid);
+}
+
+inline LRESULT CALLBACK blackout_overlay_wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATE;
+    }
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hw, &ps);
+        RECT rc{};
+        GetClientRect(hw, &rc);
+        HBRUSH black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        FillRect(hdc, &rc, black);
+        EndPaint(hw, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+inline HWND create_blackout_hwnd_best_band(
+    DWORD exStyle,
+    const wchar_t* clsName,
+    DWORD style,
+    int x, int y, int w, int h,
+    HINSTANCE hInst,
+    bool tryBand2,
+    DWORD& outBand,
+    std::string* outErr = nullptr
+) {
+    outBand = 0;
+    constexpr DWORD kWdaExcludeFromCapture = 0x00000011u;
+    using PFN_CreateWindowInBand = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID, DWORD);
+    using PFN_GetWindowBand = BOOL(WINAPI*)(HWND, DWORD*);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    auto pCreateBand = u32 ? reinterpret_cast<PFN_CreateWindowInBand>(GetProcAddress(u32, "CreateWindowInBand")) : nullptr;
+    auto pGetBand = u32 ? reinterpret_cast<PFN_GetWindowBand>(GetProcAddress(u32, "GetWindowBand")) : nullptr;
+
+    auto verifyAndShow = [&](HWND hw, DWORD fallbackBand) -> HWND {
+        if (!hw) return nullptr;
+        SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+        if (!SetWindowDisplayAffinity(hw, kWdaExcludeFromCapture)) {
+            if (outErr) *outErr = "exclude_from_capture_failed";
+            DestroyWindow(hw);
+            return nullptr;
+        }
+        DWORD actualAff = 0;
+        if (!GetWindowDisplayAffinity(hw, &actualAff) || actualAff != kWdaExcludeFromCapture) {
+            if (outErr) *outErr = "exclude_from_capture_failed";
+            DestroyWindow(hw);
+            return nullptr;
+        }
+        DWORD actualBand = fallbackBand;
+        if (pGetBand) {
+            DWORD b = 0;
+            if (pGetBand(hw, &b) && b != 0) actualBand = b;
+        }
+        outBand = actualBand;
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+        SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return hw;
+    };
+
+    std::vector<DWORD> bands;
+    if (pCreateBand) {
+        if (tryBand2) bands.push_back(2u);
+        bands.push_back(16u);
+    }
+    for (DWORD candBand : bands) {
+        HWND hw = pCreateBand(exStyle, clsName, L"", style, x, y, w, h, nullptr, nullptr, hInst, nullptr, candBand);
+        if (HWND okHw = verifyAndShow(hw, candBand)) {
+            return okHw;
+        }
+    }
+
+    HWND hwFallback = CreateWindowExW(exStyle, clsName, L"", style, x, y, w, h, nullptr, nullptr, hInst, nullptr);
+    if (!hwFallback) {
+        if (outErr && outErr->empty()) *outErr = "blackout_hwnd_create_failed";
+        return nullptr;
+    }
+    return verifyAndShow(hwFallback, 1u);
+}
+
+inline int run_uiaccess_blackout_helper(DWORD hostPid) {
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (hostPid == 0) return 1;
+
+    HANDLE hHost = OpenProcess(SYNCHRONIZE, FALSE, hostPid);
+    HANDLE hStop = OpenEventW(SYNCHRONIZE, FALSE, blackout_helper_stop_event_name(hostPid).c_str());
+    HANDLE hReady = OpenEventW(EVENT_MODIFY_STATE, FALSE, blackout_helper_ready_event_name(hostPid).c_str());
+    HANDLE hExited = OpenEventW(EVENT_MODIFY_STATE, FALSE, blackout_helper_exited_event_name(hostPid).c_str());
+
+    struct ExitSignalGuard {
+        HANDLE hHostEv = nullptr;
+        HANDLE hStopEv = nullptr;
+        HANDLE hReadyEv = nullptr;
+        HANDLE hExitedEv = nullptr;
+        ~ExitSignalGuard() {
+            if (hExitedEv) {
+                SetEvent(hExitedEv);
+                CloseHandle(hExitedEv);
+            }
+            if (hReadyEv) CloseHandle(hReadyEv);
+            if (hStopEv) CloseHandle(hStopEv);
+            if (hHostEv) CloseHandle(hHostEv);
+        }
+    } exitGuard{ hHost, hStop, hReady, hExited };
+
+    if (!hHost) return 1;
+    if (hStop && WaitForSingleObject(hStop, 0) == WAIT_OBJECT_0) return 0;
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW blkWc{};
+    blkWc.cbSize = sizeof(blkWc);
+    blkWc.lpfnWndProc = &blackout_overlay_wnd_proc;
+    blkWc.hInstance = hInst;
+    blkWc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    blkWc.lpszClassName = L"Desk2XRPhysicalBlackoutWnd";
+    RegisterClassExW(&blkWc);
+
+    struct HelperEntry {
+        HWND hwnd = nullptr;
+        RECT rect{};
+    };
+    struct HelperCtx {
+        HWND ctrlHwnd = nullptr;
+        std::vector<HelperEntry> hwnds;
+        bool validBand2 = false;
+    } ctx;
+
+    auto destroyAll = [&]() {
+        for (const auto& e : ctx.hwnds) {
+            if (e.hwnd && IsWindow(e.hwnd)) DestroyWindow(e.hwnd);
+        }
+        ctx.hwnds.clear();
+    };
+
+    auto rebuildAll = [&]() -> bool {
+        destroyAll();
+        auto mons = enumerate_monitors();
+        std::vector<MonitorSource> phys;
+        for (const auto& m : mons) {
+            if (!m.is_virtual) phys.push_back(m);
+        }
+        if (phys.empty()) return false;
+
+        for (const auto& m : phys) {
+            int w = std::max<int>(1, m.rect.right - m.rect.left);
+            int h = std::max<int>(1, m.rect.bottom - m.rect.top);
+            DWORD actualBand = 0;
+            HWND hw = create_blackout_hwnd_best_band(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                L"Desk2XRPhysicalBlackoutWnd",
+                WS_POPUP,
+                m.rect.left, m.rect.top, w, h,
+                hInst,
+                true,
+                actualBand
+            );
+            if (!hw || actualBand != 2u) {
+                if (hw) DestroyWindow(hw);
+                destroyAll();
+                ctx.validBand2 = false;
+                return false;
+            }
+            ctx.hwnds.push_back({ hw, m.rect });
+        }
+        ctx.validBand2 = true;
+        return true;
+    };
+
+    auto refreshAll = [&]() {
+        if (is_secure_desktop_for_blackout()) {
+            for (const auto& e : ctx.hwnds) {
+                if (e.hwnd && IsWindow(e.hwnd)) ShowWindow(e.hwnd, SW_HIDE);
+            }
+            return;
+        }
+        auto mons = enumerate_monitors();
+        std::vector<RECT> physRects;
+        for (const auto& m : mons) {
+            if (!m.is_virtual) physRects.push_back(m.rect);
+        }
+        if (physRects.empty()) {
+            if (ctx.ctrlHwnd) PostMessageW(ctx.ctrlHwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        bool match = (physRects.size() == ctx.hwnds.size());
+        if (match) {
+            for (size_t i = 0; i < physRects.size(); ++i) {
+                const RECT& a = physRects[i];
+                const RECT& b = ctx.hwnds[i].rect;
+                if (!IsWindow(ctx.hwnds[i].hwnd) ||
+                    a.left != b.left || a.top != b.top || a.right != b.right || a.bottom != b.bottom) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (!match && !rebuildAll()) {
+            if (ctx.ctrlHwnd) PostMessageW(ctx.ctrlHwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        for (const auto& e : ctx.hwnds) {
+            if (e.hwnd && IsWindow(e.hwnd)) {
+                int w = std::max<int>(1, e.rect.right - e.rect.left);
+                int h = std::max<int>(1, e.rect.bottom - e.rect.top);
+                SetWindowPos(e.hwnd, HWND_TOPMOST, e.rect.left, e.rect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+    };
+
+    static HelperCtx* g_helperCtx = nullptr;
+    static auto* g_refreshFn = &refreshAll;
+    static auto* g_destroyFn = &destroyAll;
+    g_helperCtx = &ctx;
+
+    WNDCLASSEXW ctrlWc{};
+    ctrlWc.cbSize = sizeof(ctrlWc);
+    ctrlWc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        switch (msg) {
+            case WM_TIMER:
+                if (wp == 1 && g_refreshFn) (*g_refreshFn)();
+                return 0;
+            case WM_DISPLAYCHANGE:
+                if (g_refreshFn) (*g_refreshFn)();
+                return 0;
+            case WM_CLOSE:
+                DestroyWindow(hw);
+                return 0;
+            case WM_DESTROY:
+                KillTimer(hw, 1);
+                if (g_destroyFn) (*g_destroyFn)();
+                PostQuitMessage(0);
+                return 0;
+        }
+        return DefWindowProcW(hw, msg, wp, lp);
+    };
+    ctrlWc.hInstance = hInst;
+    ctrlWc.lpszClassName = L"Desk2XRUiAccessBlackoutCtrl";
+    RegisterClassExW(&ctrlWc);
+
+    ctx.ctrlHwnd = CreateWindowExW(
+        0, ctrlWc.lpszClassName, L"Desk2XRUiAccessBlackoutCtrl", 0,
+        0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr
+    );
+    if (!ctx.ctrlHwnd) {
+        g_helperCtx = nullptr;
+        return 1;
+    }
+
+    if (!rebuildAll()) {
+        DestroyWindow(ctx.ctrlHwnd);
+        g_helperCtx = nullptr;
+        return 2;
+    }
+
+    if (hReady) SetEvent(hReady);
+    SetTimer(ctx.ctrlHwnd, 1, 200, nullptr);
+
+    HANDLE hLocalDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread watcher([&]() {
+        std::vector<HANDLE> waitHandles;
+        waitHandles.push_back(hHost);
+        if (hStop) waitHandles.push_back(hStop);
+        if (hLocalDone) waitHandles.push_back(hLocalDone);
+        WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), FALSE, INFINITE);
+        HWND target = ctx.ctrlHwnd;
+        if (target && IsWindow(target)) {
+            PostMessageW(target, WM_CLOSE, 0, 0);
+        }
+    });
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (hLocalDone) SetEvent(hLocalDone);
+    if (watcher.joinable()) watcher.join();
+    if (hLocalDone) CloseHandle(hLocalDone);
+    destroyAll();
+    g_helperCtx = nullptr;
+    return ctx.validBand2 ? 0 : 2;
+}
+
 class ScreenToolsManager {
 public:
     static ScreenToolsManager& instance() {
@@ -90,8 +391,12 @@ public:
     }
 
     void stop() {
+        clear_blackout();
         std::unique_lock<std::mutex> lk(m_lifecycleMtx);
-        if (!m_started.load() && !m_thread.joinable()) return;
+        if (!m_started.load() && !m_thread.joinable()) {
+            close_helper_events();
+            return;
+        }
         m_stop.store(true);
         HWND hw = m_ctrlHwnd.load();
         if (hw && IsWindow(hw)) {
@@ -104,6 +409,9 @@ public:
         m_started.store(false);
         m_blackoutEnabled.store(false);
         m_ctrlHwnd.store(nullptr);
+        close_helper_events();
+        BlackoutCursorManager::instance().set_physical_blackout_active(false);
+        BlackoutCursorManager::instance().set_blanked(false);
     }
 
     bool is_blackout_enabled() const {
@@ -142,6 +450,11 @@ public:
 
     void clear_blackout() {
         m_blackoutEnabled.store(false, std::memory_order_relaxed);
+        BlackoutCursorManager::instance().set_physical_blackout_active(false);
+        BlackoutCursorManager::instance().set_blanked(false);
+        if (m_helperStopEv) {
+            SetEvent(m_helperStopEv);
+        }
         HWND hw = m_ctrlHwnd.load();
         if (hw && IsWindow(hw)) {
             PostMessageW(hw, WM_REQ_BLACKOUT, 0, 0);
@@ -152,12 +465,30 @@ private:
     static constexpr UINT WM_REQ_BLACKOUT = WM_APP + 11;
     static constexpr UINT_PTR ID_TIMER_BLACKOUT = 2;
     static constexpr int ID_HOTKEY_BLACKOUT = 201;
-    static constexpr DWORD kWdaExcludeFromCapture = 0x00000011u;
 
     struct BlackoutEntry {
         HWND hwnd = nullptr;
         RECT rect{};
     };
+
+    void ensure_helper_events() {
+        DWORD pid = GetCurrentProcessId();
+        if (!m_helperReadyEv) {
+            m_helperReadyEv = CreateEventW(nullptr, TRUE, FALSE, blackout_helper_ready_event_name(pid).c_str());
+        }
+        if (!m_helperStopEv) {
+            m_helperStopEv = CreateEventW(nullptr, TRUE, FALSE, blackout_helper_stop_event_name(pid).c_str());
+        }
+        if (!m_helperExitedEv) {
+            m_helperExitedEv = CreateEventW(nullptr, TRUE, FALSE, blackout_helper_exited_event_name(pid).c_str());
+        }
+    }
+
+    void close_helper_events() {
+        if (m_helperReadyEv) { CloseHandle(m_helperReadyEv); m_helperReadyEv = nullptr; }
+        if (m_helperStopEv) { SetEvent(m_helperStopEv); CloseHandle(m_helperStopEv); m_helperStopEv = nullptr; }
+        if (m_helperExitedEv) { CloseHandle(m_helperExitedEv); m_helperExitedEv = nullptr; }
+    }
 
     static LRESULT CALLBACK ctrl_wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
@@ -205,30 +536,14 @@ private:
                     UnregisterHotKey(hw, ID_HOTKEY_BLACKOUT);
                     self->m_hotkeyOk = false;
                 }
-                self->destroy_blackout_windows_ui();
                 self->m_blackoutEnabled.store(false);
+                BlackoutCursorManager::instance().set_physical_blackout_active(false);
+                BlackoutCursorManager::instance().set_blanked(false);
+                if (self->m_helperStopEv) SetEvent(self->m_helperStopEv);
+                self->m_usingUiAccessHelper = false;
+                self->destroy_blackout_windows_ui();
                 PostQuitMessage(0);
                 return 0;
-        }
-        return DefWindowProcW(hw, msg, wp, lp);
-    }
-
-    static LRESULT CALLBACK overlay_wnd_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
-        if (msg == WM_MOUSEACTIVATE) {
-            return MA_NOACTIVATE;
-        }
-        if (msg == WM_ERASEBKGND) {
-            return 1;
-        }
-        if (msg == WM_PAINT) {
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hw, &ps);
-            RECT rc{};
-            GetClientRect(hw, &rc);
-            HBRUSH black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-            FillRect(hdc, &rc, black);
-            EndPaint(hw, &ps);
-            return 0;
         }
         return DefWindowProcW(hw, msg, wp, lp);
     }
@@ -236,6 +551,7 @@ private:
     void ui_thread_proc() {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         HINSTANCE hInst = GetModuleHandleW(nullptr);
+        ensure_helper_events();
 
         WNDCLASSEXW ctrlWc{};
         ctrlWc.cbSize = sizeof(ctrlWc);
@@ -246,7 +562,7 @@ private:
 
         WNDCLASSEXW blkWc{};
         blkWc.cbSize = sizeof(blkWc);
-        blkWc.lpfnWndProc = &ScreenToolsManager::overlay_wnd_proc;
+        blkWc.lpfnWndProc = &blackout_overlay_wnd_proc;
         blkWc.hInstance = hInst;
         blkWc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         blkWc.lpszClassName = L"Desk2XRPhysicalBlackoutWnd";
@@ -279,8 +595,9 @@ private:
         m_blackoutHwnds.clear();
     }
 
-    bool create_blackout_windows_for_physical_monitors_ui(std::string& errOut) {
+    bool create_blackout_windows_for_physical_monitors_ui(std::string& errOut, DWORD* outBestBand = nullptr) {
         destroy_blackout_windows_ui();
+        if (outBestBand) *outBestBand = 0;
         if (!is_windows_build_19041_or_later()) {
             errOut = "os_build_below_19041";
             return false;
@@ -296,41 +613,54 @@ private:
         }
 
         HINSTANCE hInst = GetModuleHandleW(nullptr);
+        DWORD bestBand = 0;
         for (const auto& m : phys) {
             int w = std::max<int>(1, m.rect.right - m.rect.left);
             int h = std::max<int>(1, m.rect.bottom - m.rect.top);
-            HWND hw = CreateWindowExW(
+            DWORD actualBand = 0;
+            HWND hw = create_blackout_hwnd_best_band(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                 L"Desk2XRPhysicalBlackoutWnd",
-                L"",
                 WS_POPUP,
                 m.rect.left, m.rect.top, w, h,
-                nullptr, nullptr, hInst, nullptr
+                hInst,
+                false,
+                actualBand,
+                &errOut
             );
             if (!hw) {
                 destroy_blackout_windows_ui();
-                errOut = "blackout_hwnd_create_failed";
+                if (errOut.empty()) errOut = "blackout_hwnd_create_failed";
                 return false;
             }
-            SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
-            if (!SetWindowDisplayAffinity(hw, kWdaExcludeFromCapture)) {
-                DestroyWindow(hw);
-                destroy_blackout_windows_ui();
-                errOut = "exclude_from_capture_failed";
-                return false;
-            }
-            DWORD actualAff = 0;
-            if (!GetWindowDisplayAffinity(hw, &actualAff) || actualAff != kWdaExcludeFromCapture) {
-                DestroyWindow(hw);
-                destroy_blackout_windows_ui();
-                errOut = "exclude_from_capture_failed";
-                return false;
-            }
-            ShowWindow(hw, SW_SHOWNOACTIVATE);
-            SetWindowPos(hw, HWND_TOPMOST, m.rect.left, m.rect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            bestBand = actualBand;
             m_blackoutHwnds.push_back({ hw, m.rect });
         }
+        if (outBestBand) *outBestBand = bestBand;
         return true;
+    }
+
+    bool try_start_uiaccess_helper_ui() {
+        ensure_helper_events();
+        if (!m_helperReadyEv || !m_helperStopEv || !m_helperExitedEv) return false;
+        if (!SysBridgeClient::instance().is_available()) return false;
+
+        SetEvent(m_helperStopEv);
+        Sleep(20);
+        ResetEvent(m_helperReadyEv);
+        ResetEvent(m_helperExitedEv);
+        ResetEvent(m_helperStopEv);
+
+        if (!SysBridgeClient::instance().request_uiaccess_blackout()) {
+            return false;
+        }
+        HANDLE evs[2] = { m_helperReadyEv, m_helperExitedEv };
+        DWORD wr = WaitForMultipleObjects(2, evs, FALSE, 1200);
+        if (wr == WAIT_OBJECT_0 && WaitForSingleObject(m_helperExitedEv, 0) != WAIT_OBJECT_0) {
+            return true;
+        }
+        SetEvent(m_helperStopEv);
+        return false;
     }
 
     void handle_blackout_ui(bool enable, bool signalWaiter = true) {
@@ -338,17 +668,50 @@ private:
         bool ok = true;
         std::string err;
         if (enable) {
-            ok = create_blackout_windows_for_physical_monitors_ui(err);
-            m_blackoutEnabled.store(ok, std::memory_order_relaxed);
-            if (ok && ctrl) {
-                SetTimer(ctrl, ID_TIMER_BLACKOUT, 500, nullptr);
+            if (!is_windows_build_19041_or_later()) {
+                ok = false;
+                err = "os_build_below_19041";
+            } else {
+                auto mons = enumerate_monitors();
+                bool hasPhys = false;
+                for (const auto& m : mons) {
+                    if (!m.is_virtual) { hasPhys = true; break; }
+                }
+                if (!hasPhys) {
+                    ok = false;
+                    err = "no_physical_monitors";
+                } else {
+                    m_usingUiAccessHelper = false;
+                    if (try_start_uiaccess_helper_ui()) {
+                        destroy_blackout_windows_ui();
+                        m_usingUiAccessHelper = true;
+                        ok = true;
+                        DESK2XR_LOG_INFO("[blackout] Enabled Band-2 UIAccess helper overlay");
+                    } else {
+                        DWORD localBand = 0;
+                        ok = create_blackout_windows_for_physical_monitors_ui(err, &localBand);
+                        DESK2XR_LOG_INFO("[blackout] Enabled local overlay band=%lu ok=%d count=%zu err=%s",
+                                         static_cast<unsigned long>(localBand), ok ? 1 : 0,
+                                         m_blackoutHwnds.size(), err.c_str());
+                    }
+                }
             }
-            DESK2XR_LOG_INFO("[blackout] Enabled=%d ok=%d count=%zu err=%s",
-                             enable ? 1 : 0, ok ? 1 : 0, m_blackoutHwnds.size(), err.c_str());
+            m_blackoutEnabled.store(ok, std::memory_order_release);
+            BlackoutCursorManager::instance().set_physical_blackout_active(ok);
+            if (ok) {
+                BlackoutCursorManager::instance().set_blanked(!is_secure_desktop_for_blackout());
+                if (ctrl) SetTimer(ctrl, ID_TIMER_BLACKOUT, 200, nullptr);
+            } else {
+                BlackoutCursorManager::instance().set_blanked(false);
+            }
         } else {
             if (ctrl) KillTimer(ctrl, ID_TIMER_BLACKOUT);
+            m_blackoutEnabled.store(false, std::memory_order_release);
+            BlackoutCursorManager::instance().set_physical_blackout_active(false);
+            BlackoutCursorManager::instance().set_blanked(false);
+            if (m_helperStopEv) SetEvent(m_helperStopEv);
+            m_usingUiAccessHelper = false;
             destroy_blackout_windows_ui();
-            m_blackoutEnabled.store(false, std::memory_order_relaxed);
             DESK2XR_LOG_INFO("[blackout] Disabled");
         }
         if (signalWaiter) {
@@ -364,7 +727,10 @@ private:
 
     void refresh_blackout_ui() {
         if (!m_blackoutEnabled.load()) return;
-        if (is_secure_desktop_for_blackout()) {
+        bool sec = is_secure_desktop_for_blackout();
+        BlackoutCursorManager::instance().set_blanked(!sec);
+
+        if (sec) {
             for (const auto& b : m_blackoutHwnds) {
                 if (b.hwnd && IsWindow(b.hwnd)) {
                     ShowWindow(b.hwnd, SW_HIDE);
@@ -382,6 +748,14 @@ private:
             handle_blackout_ui(false, false);
             return;
         }
+        if (m_usingUiAccessHelper) {
+            if (!m_helperExitedEv || WaitForSingleObject(m_helperExitedEv, 0) != WAIT_OBJECT_0) {
+                return;
+            }
+            DESK2XR_LOG_WARN("[blackout] UIAccess helper exited -> falling back to local Band-16 overlay");
+            m_usingUiAccessHelper = false;
+        }
+
         bool match = (physRects.size() == m_blackoutHwnds.size());
         if (match) {
             for (size_t i = 0; i < physRects.size(); ++i) {
@@ -426,6 +800,10 @@ private:
     std::string m_blackoutApplyErr;
 
     std::atomic<bool> m_blackoutEnabled{ false };
+    bool m_usingUiAccessHelper = false;
+    HANDLE m_helperReadyEv = nullptr;
+    HANDLE m_helperStopEv = nullptr;
+    HANDLE m_helperExitedEv = nullptr;
     std::vector<BlackoutEntry> m_blackoutHwnds;
 };
 

@@ -1,10 +1,10 @@
 package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -13,62 +13,69 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.EOFException
 import java.lang.ref.WeakReference
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import kotlin.math.abs
 
 object AudioBridge {
+    private const val TAG = "Desk2XRAudio"
     private const val KDA1_MAGIC = 0x4B444131
+    private const val TYPE_SPEAKER = 1
+    private const val TYPE_MIC = 2
     private const val SAMPLE_RATE = 48000
+    private const val MIC_CHUNK_BYTES = 1920 // 20ms of 48kHz mono PCM16 (960 samples * 2 bytes)
 
-    @Volatile var speakerOn: Boolean = false
-        private set
-    @Volatile var micOn: Boolean = false
-        private set
-    @Volatile var mutePcOn: Boolean = true
-        private set
-    @Volatile var volumePercent: Int = 100
-        private set
-    @Volatile var boostDb: Int = 6
-        private set
-
-    private var activeSock: Socket? = null
-    private val stopFlag = AtomicBoolean(true)
-    private var netThread: Thread? = null
+    private val sessions = ConcurrentHashMap<String, HostAudioSession>()
+    private val volumeByHost = ConcurrentHashMap<String, Int>()
+    private val primaryMonitorByHost = ConcurrentHashMap<String, String>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile private var appCtx: Context? = null
-    @Volatile private var lastActivityRef: WeakReference<Activity>? = null
-    @Volatile private var boundTrackCtxRef: WeakReference<Activity>? = null
-    private val rebindTrackFlag = AtomicBoolean(false)
-    @Volatile var currentHostId: String = ""
+    @Volatile
+    var defaultVolumePercent: Int = 100
         private set
-    @Volatile var currentHostName: String = ""
+
+    @Volatile
+    var mutePcOn: Boolean = true
         private set
-    @Volatile private var currentIp: String = ""
-    @Volatile private var currentPort: Int = Desk2XRProtocol.DEFAULT_TCP_PORT
-    @Volatile private var currentToken: String = ""
+
+    @Volatile
+    var lastSelectedHostId: String = ""
+        private set
+
+    val speakerOn: Boolean
+        get() = sessions.values.any { it.speakerOn }
+
+    val micOn: Boolean
+        get() = sessions.values.any { it.micOn }
+
+    val volumePercent: Int
+        get() = getVolumePercent(lastSelectedHostId)
+
+    val currentHostId: String
+        get() = sessions.keys.firstOrNull() ?: ""
+
+    val currentHostName: String
+        get() = sessions.values.firstOrNull { it.speakerOn || it.micOn }?.hostName ?: ""
 
     init {
         StreamWindowRegistry.addListener { onStreamWindowsChanged() }
     }
 
-    private fun preferredPanelActivity(): Activity? {
-        return StreamWindowRegistry.firstAliveActivity()
-            ?: lastActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
-    }
-
     private fun onStreamWindowsChanged() {
-        if (!speakerOn || stopFlag.get()) return
-        val preferred = preferredPanelActivity() ?: return
-        if (preferred !== boundTrackCtxRef?.get()) {
-            rebindTrackFlag.set(true)
+        for (s in sessions.values) {
+            s.checkPanelAnchorChanged()
         }
     }
 
@@ -80,23 +87,49 @@ object AudioBridge {
         listeners.remove(l)
     }
 
-    fun setVolumePercent(pct: Int) {
-        volumePercent = pct.coerceIn(0, 200)
-        notifyListeners()
+    private fun notifyListeners() {
+        val dispatch = Runnable {
+            for (l in listeners) {
+                try {
+                    l.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatch.run()
+        } else {
+            mainHandler.post(dispatch)
+        }
     }
 
-    fun setBoostDb(db: Int) {
-        boostDb = when {
-            db >= 12 -> 12
-            db >= 6 -> 6
-            else -> 0
+    fun updatePrimaryMonitorForHost(hostKey: String, primaryMonitorId: String?) {
+        if (hostKey.isEmpty()) return
+        val next = primaryMonitorId ?: ""
+        val prev = primaryMonitorByHost.put(hostKey, next) ?: ""
+        if (prev != next) {
+            sessions[hostKey]?.checkPanelAnchorChanged()
         }
-        volumePercent = when (boostDb) {
-            12 -> 200
-            6 -> 135
-            else -> 100
+    }
+
+    fun getVolumePercent(hostKey: String = ""): Int {
+        if (hostKey.isNotEmpty()) {
+            volumeByHost[hostKey]?.let { return it }
         }
-        notifyListeners()
+        return defaultVolumePercent
+    }
+
+    fun setVolumePercent(pct: Int, hostKey: String = "", notify: Boolean = true) {
+        val clamped = pct.coerceIn(0, 200)
+        if (hostKey.isNotEmpty()) {
+            volumeByHost[hostKey] = clamped
+            lastSelectedHostId = hostKey
+        } else {
+            defaultVolumePercent = clamped
+        }
+        if (notify) {
+            notifyListeners()
+        }
     }
 
     fun setMutePcPref(mute: Boolean) {
@@ -104,21 +137,41 @@ object AudioBridge {
         notifyListeners()
     }
 
-    private fun notifyListeners() {
-        mainHandler.post {
-            for (l in listeners) l.invoke()
-        }
+    fun isSpeakerOn(hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        return sessions[hostKey]?.speakerOn == true
     }
 
-    fun isActiveForHost(hostKey: String): Boolean =
-        (speakerOn || micOn) && !stopFlag.get() &&
-            (currentHostId.isEmpty() || hostKey.isEmpty() || currentHostId == hostKey)
+    fun isMicOn(hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        return sessions[hostKey]?.micOn == true
+    }
 
-    fun isActiveForOtherHost(hostKey: String): Boolean =
-        (speakerOn || micOn) && !stopFlag.get() &&
-            currentHostId.isNotEmpty() && hostKey.isNotEmpty() && currentHostId != hostKey
+    fun isActiveForHost(hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        val s = sessions[hostKey] ?: return false
+        return s.speakerOn || s.micOn
+    }
 
-    @Synchronized
+    fun isActiveForOtherHost(hostKey: String): Boolean {
+        return sessions.entries.any { (k, s) -> k != hostKey && (s.speakerOn || s.micOn) }
+    }
+
+    fun isMicActiveOnOtherHost(hostKey: String): Boolean {
+        return sessions.entries.any { (k, s) -> k != hostKey && s.micOn }
+    }
+
+    fun activeMicHostName(): String {
+        val entry = sessions.entries.firstOrNull { it.value.micOn } ?: return ""
+        return entry.value.hostName.ifEmpty { entry.key }
+    }
+
+    fun otherActiveAudioHostNames(excludeHostKey: String): List<String> {
+        return sessions.entries
+            .filter { (k, s) -> k != excludeHostKey && (s.speakerOn || s.micOn) }
+            .map { (k, s) -> s.hostName.ifEmpty { k } }
+    }
+
     fun updateConfig(
         ip: String,
         port: Int,
@@ -128,39 +181,49 @@ object AudioBridge {
         mutePc: Boolean,
         context: Context? = null,
         hostId: String = "",
-        forceRestart: Boolean = false,
-        hostName: String = "",
+        hostName: String = ""
     ) {
-        if (context != null) appCtx = context.applicationContext
-        if (context is Activity) lastActivityRef = WeakReference(context)
-        if (hostId.isNotEmpty()) currentHostId = hostId
-        if (hostName.isNotEmpty()) currentHostName = hostName
-        val sameConfig = !forceRestart &&
-            ip == currentIp &&
-            port == currentPort &&
-            token == currentToken &&
-            spk == speakerOn &&
-            mic == micOn &&
-            mutePc == mutePcOn
-        if (sameConfig && (spk || mic) && !stopFlag.get() &&
-            (activeSock?.isClosed == false || netThread?.isAlive == true)
-        ) {
-            onStreamWindowsChanged()
-            notifyListeners()
+        val key = hostId.ifEmpty { ip }
+        if (key.isEmpty()) return
+        lastSelectedHostId = key
+        mutePcOn = mutePc
+
+        // Microphone capture stays exclusive to a single target PC so speech is never
+        // unknowingly broadcast to multiple computers simultaneously.
+        if (mic) {
+            for ((otherKey, other) in sessions.entries) {
+                if (otherKey != key && other.micOn) {
+                    if (other.speakerOn) {
+                        other.reconfigure(other.ip, other.port, other.token, true, false, other.mutePc, other.hostName)
+                    } else {
+                        sessions.remove(otherKey, other)
+                        other.stop()
+                    }
+                }
+            }
+        }
+
+        if (!spk && !mic) {
+            stopHost(key)
             return
         }
-        currentIp = ip
-        currentPort = port
-        currentToken = token
-        speakerOn = spk
-        micOn = mic
-        mutePcOn = mutePc
-        stopSessionLocked()
-        if ((spk || mic) && ip.isNotEmpty() && token.isNotEmpty()) {
-            startSessionLocked(spk, mic, mutePc)
+
+        val existing = sessions[key]
+        if (existing != null) {
+            existing.reconfigure(ip, port, token, spk, mic, mutePc, hostName)
         } else {
-            currentHostId = ""
-            currentHostName = ""
+            val session = HostAudioSession(
+                hostKey = key,
+                ip = ip,
+                port = port,
+                token = token,
+                hostName = hostName,
+                speakerOn = spk,
+                micOn = mic,
+                mutePc = mutePc
+            )
+            sessions[key] = session
+            session.start()
         }
         notifyListeners()
     }
@@ -169,343 +232,428 @@ object AudioBridge {
         newIp: String,
         newToken: String,
         context: Context? = null,
-        hostId: String = "",
+        hostId: String = ""
     ) {
-        if (currentHostId.isNotEmpty() && hostId.isNotEmpty() && currentHostId != hostId) return
-        if (context != null) appCtx = context.applicationContext
-        if (context is Activity) lastActivityRef = WeakReference(context)
-        if (hostId.isNotEmpty()) currentHostId = hostId
-        if (newIp.isNotEmpty() && newIp != currentIp) {
-            currentIp = newIp
-            if (newToken.isNotEmpty()) {
-                currentToken = newToken
+        if (newIp.isEmpty()) return
+        if (hostId.isNotEmpty()) {
+            sessions[hostId]?.onTransportSwitched(newIp, newToken)
+        } else {
+            for (s in sessions.values) {
+                s.onTransportSwitched(newIp, newToken)
             }
-            Thread {
-                try { activeSock?.close() } catch (_: Exception) {}
-            }.start()
         }
     }
 
-    @Synchronized
-    fun stopAll() {
-        speakerOn = false
-        micOn = false
-        currentHostId = ""
-        currentHostName = ""
-        currentIp = ""
-        stopSessionLocked()
+    fun stopHost(hostKey: String) {
+        if (hostKey.isEmpty()) return
+        val removed = sessions.remove(hostKey)
+        removed?.stop()
         notifyListeners()
     }
 
-    private fun stopSessionLocked() {
-        stopFlag.set(true)
-        try { activeSock?.close() } catch (_: Exception) {}
-        activeSock = null
-        val t = netThread
-        netThread = null
-        if (t != null && t !== Thread.currentThread()) {
-            try { t.join(300) } catch (_: Exception) {}
+    fun stopAll() {
+        val keys = sessions.keys.toList()
+        for (k in keys) {
+            val removed = sessions.remove(k)
+            removed?.stop()
         }
+        notifyListeners()
     }
 
-    private fun startSessionLocked(
-        spk: Boolean,
-        mic: Boolean,
-        mutePc: Boolean
+    private class HostAudioSession(
+        val hostKey: String,
+        @Volatile var ip: String,
+        @Volatile var port: Int,
+        @Volatile var token: String,
+        @Volatile var hostName: String,
+        @Volatile var speakerOn: Boolean,
+        @Volatile var micOn: Boolean,
+        @Volatile var mutePc: Boolean
     ) {
-        stopFlag.set(false)
-        netThread = Thread {
-            var pcmBuf = ByteArray(8192)
-            while (!stopFlag.get()) {
-                var track: AudioTrack? = null
-                var rec: AudioRecord? = null
-                var micThread: Thread? = null
-                var sessionSucceeded = false
-                val ip = currentIp
-                val port = currentPort
-                val token = currentToken
-                if (ip.isEmpty() || token.isEmpty()) {
-                    try { Thread.sleep(500) } catch (_: InterruptedException) { break }
-                    continue
-                }
-                try {
-                    val sock = Socket()
-                    sock.connect(InetSocketAddress(ip, port), 3500)
-                    sock.tcpNoDelay = true
-                    sock.soTimeout = 4000
-                    activeSock = sock
+        private val running = AtomicBoolean(false)
+        private val rebindTrackFlag = AtomicBoolean(false)
+        private val reconnectRequested = AtomicBoolean(false)
+        private val writeLock = Any()
+        private var workerThread: Thread? = null
 
-                    val encTok = URLEncoder.encode(token, "UTF-8")
-                    val req = (
-                        "GET /audio?spk=${if (spk) 1 else 0}&mic=${if (mic) 1 else 0}&mute_pc=${if (mutePc) 1 else 0}&token=$encTok HTTP/1.1\r\n" +
-                            "Host: $ip:$port\r\n\r\n"
-                        ).toByteArray(Charsets.US_ASCII)
-                    val out = sock.getOutputStream()
-                    out.write(req)
+        @Volatile
+        private var activeSocket: Socket? = null
+
+        @Volatile
+        private var boundTrackCtxRef: WeakReference<Context>? = null
+
+        private val envState = FloatArray(1) { 1.0f }
+
+        private fun preferredPanelActivity(): Context? {
+            val primaryId = primaryMonitorByHost[hostKey].orEmpty()
+            return StreamWindowRegistry.preferredAudioActivityForHost(hostKey, primaryId)
+        }
+
+        fun checkPanelAnchorChanged() {
+            val desired = preferredPanelActivity()
+            val current = boundTrackCtxRef?.get()
+            if (desired !== current) {
+                rebindTrackFlag.set(true)
+            }
+        }
+
+        fun start() {
+            if (!running.compareAndSet(false, true)) return
+            workerThread = thread(name = "Desk2XR-Audio-$hostKey", isDaemon = true) {
+                runLoop()
+            }
+        }
+
+        fun reconfigure(
+            newIp: String,
+            newPort: Int,
+            newToken: String,
+            newSpk: Boolean,
+            newMic: Boolean,
+            newMutePc: Boolean,
+            newHostName: String
+        ) {
+            val changed = ip != newIp ||
+                port != newPort ||
+                token != newToken ||
+                speakerOn != newSpk ||
+                micOn != newMic ||
+                mutePc != newMutePc
+            ip = newIp
+            port = newPort
+            token = newToken
+            speakerOn = newSpk
+            micOn = newMic
+            mutePc = newMutePc
+            if (newHostName.isNotEmpty()) hostName = newHostName
+            if (changed) {
+                reconnectRequested.set(true)
+                closeActiveSocket()
+            }
+        }
+
+        fun onTransportSwitched(newIp: String, newToken: String) {
+            val effTok = if (newToken.isNotEmpty()) newToken else token
+            if (ip != newIp || token != effTok) {
+                ip = newIp
+                token = effTok
+                reconnectRequested.set(true)
+                closeActiveSocket()
+            }
+        }
+
+        fun stop() {
+            running.set(false)
+            closeActiveSocket()
+            try {
+                workerThread?.interrupt()
+            } catch (_: Throwable) {
+            }
+            workerThread = null
+        }
+
+        private fun closeActiveSocket() {
+            val sock = activeSocket
+            activeSocket = null
+            if (sock != null) {
+                try {
+                    sock.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun createAudioTrack(): AudioTrack? {
+            val minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(SAMPLE_RATE / 10 * 4)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build()
+            val panelCtx = preferredPanelActivity()
+            boundTrackCtxRef = panelCtx?.let { WeakReference(it) }
+            rebindTrackFlag.set(false)
+            return try {
+                val tb = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(minBuf)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setSessionId(AudioManager.AUDIO_SESSION_ID_GENERATE)
+                // Spatial audio anchor: only attach an open monitor panel (never LauncherActivity Home).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && panelCtx != null) {
+                    tb.setContext(panelCtx)
+                }
+                val track = tb.build()
+                track.play()
+                track
+            } catch (t: Throwable) {
+                Log.w(TAG, "AudioTrack init failed for $hostKey: ${t.message}")
+                null
+            }
+        }
+
+        private fun runLoop() {
+            var backoffMs = 400L
+            while (running.get() && (speakerOn || micOn)) {
+                val curIp = ip
+                val curPort = port
+                val curTok = token
+                val curSpk = speakerOn
+                val curMic = micOn
+                val curMutePc = mutePc
+                if (curIp.isEmpty() || (!curSpk && !curMic)) {
+                    break
+                }
+                reconnectRequested.set(false)
+
+                var sock: Socket? = null
+                var track: AudioTrack? = null
+                val micStop = AtomicBoolean(false)
+                var micThread: Thread? = null
+
+                try {
+                    val s = Socket()
+                    s.tcpNoDelay = true
+                    s.connect(InetSocketAddress(curIp, curPort), 4000)
+                    s.soTimeout = 15000
+                    sock = s
+                    activeSocket = s
+
+                    val out = BufferedOutputStream(s.getOutputStream(), 8192)
+                    val encTok = URLEncoder.encode(curTok, "UTF-8")
+                    val req = "GET /audio?spk=${if (curSpk) 1 else 0}&mic=${if (curMic) 1 else 0}&mute_pc=${if (curMutePc) 1 else 0}&token=$encTok HTTP/1.1\r\n" +
+                        "Host: $curIp:$curPort\r\n" +
+                        "Connection: keep-alive\r\n\r\n"
+                    out.write(req.toByteArray(Charsets.US_ASCII))
                     out.flush()
 
-                    val input = BufferedInputStream(sock.getInputStream(), 16384)
-                    val httpBuf = ByteArray(2048)
-                    var httpLen = 0
-                    var headerDone = false
-                    while (!headerDone && httpLen < httpBuf.size) {
-                        val b = input.read()
-                        if (b < 0) break
-                        httpBuf[httpLen++] = b.toByte()
-                        if (httpLen >= 4 &&
-                            httpBuf[httpLen - 4] == '\r'.code.toByte() &&
-                            httpBuf[httpLen - 3] == '\n'.code.toByte() &&
-                            httpBuf[httpLen - 2] == '\r'.code.toByte() &&
-                            httpBuf[httpLen - 1] == '\n'.code.toByte()
-                        ) {
-                            headerDone = true
-                        }
+                    val inStream = BufferedInputStream(s.getInputStream(), 16384)
+                    val statusLine = readAsciiLine(inStream) ?: throw EOFException("Empty HTTP response")
+                    if (!statusLine.contains(" 200 ")) {
+                        throw IllegalStateException("Audio HTTP status: $statusLine")
                     }
-                    val httpResp = String(httpBuf, 0, httpLen, Charsets.US_ASCII)
-                    if (headerDone && httpResp.contains("200 OK")) {
-                        sessionSucceeded = true
-                        if (spk) {
-                            rebindTrackFlag.set(false)
-                            track = buildAndPlayTrack()
-                        }
-
-                        if (mic) {
-                            @SuppressLint("MissingPermission")
-                            fun createRec(): AudioRecord? {
-                                val minRec = AudioRecord.getMinBufferSize(
-                                    SAMPLE_RATE,
-                                    AudioFormat.CHANNEL_IN_MONO,
-                                    AudioFormat.ENCODING_PCM_16BIT
-                                ).coerceAtLeast(1920 * 3)
-                                val r = AudioRecord(
-                                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                                    SAMPLE_RATE,
-                                    AudioFormat.CHANNEL_IN_MONO,
-                                    AudioFormat.ENCODING_PCM_16BIT,
-                                    minRec
-                                )
-                                return if (r.state == AudioRecord.STATE_INITIALIZED) r else {
-                                    r.release()
-                                    null
-                                }
-                            }
-                            rec = createRec()
-                            if (rec != null) {
-                                rec.startRecording()
-                                val recRef = rec
-                                micThread = Thread {
-                                    val pcm = ByteArray(1920) // 20ms @ 48kHz mono 16-bit
-                                    val hdr = ByteArray(8)
-                                    val hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
-                                    try {
-                                        while (!stopFlag.get() && !sock.isClosed) {
-                                            var off = 0
-                                            while (off < pcm.size && !stopFlag.get()) {
-                                                val n = recRef.read(pcm, off, pcm.size - off)
-                                                if (n <= 0) break
-                                                off += n
-                                            }
-                                            if (off <= 0 || stopFlag.get()) break
-                                            hb.clear()
-                                            hb.putInt(KDA1_MAGIC)
-                                            hb.putShort(2)
-                                            hb.putShort(off.toShort())
-                                            synchronized(out) {
-                                                out.write(hdr)
-                                                out.write(pcm, 0, off)
-                                                out.flush()
-                                            }
-                                        }
-                                    } catch (_: Exception) {
-                                    }
-                                }.apply { name = "Desk2XRMicUp"; isDaemon = true; start() }
-                            }
-                        }
-
-                        val hdrBytes = ByteArray(8)
-                        val limiterEnv = floatArrayOf(1.0f)
-                        while (!stopFlag.get() && !sock.isClosed) {
-                            if (!Desk2XRProtocol.readExact(input, hdrBytes, 8)) break
-                            val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
-                            val magic = bb.getInt()
-                            val type = bb.getShort().toInt() and 0xFFFF
-                            val plen = bb.getShort().toInt() and 0xFFFF
-                            if (magic != KDA1_MAGIC || plen > 32768) break
-                            if (plen > pcmBuf.size) {
-                                pcmBuf = ByteArray(plen)
-                            }
-                            if (plen > 0 && !Desk2XRProtocol.readExact(input, pcmBuf, plen)) break
-                            if (type == 1 && plen > 0) {
-                                if (spk && (track == null || rebindTrackFlag.compareAndSet(true, false))) {
-                                    try { track?.stop() } catch (_: Exception) {}
-                                    try { track?.release() } catch (_: Exception) {}
-                                    track = buildAndPlayTrack()
-                                }
-                                val curTrack = track
-                                if (curTrack != null) {
-                                    applyStereoVolumeAndLimit(pcmBuf, plen, volumePercent, limiterEnv)
-                                    curTrack.write(pcmBuf, 0, plen)
-                                }
-                            }
-                        }
-                    } else {
-                        Log.w("Desk2XR", "Audio HTTP connect failed: $httpResp")
+                    while (true) {
+                        val hdrLine = readAsciiLine(inStream) ?: throw EOFException("Truncated HTTP headers")
+                        if (hdrLine.isEmpty()) break
                     }
-                } catch (e: Exception) {
-                    Log.i("Desk2XR", "AudioBridge reconnecting: ${e.message}")
-                } finally {
-                    try { activeSock?.close() } catch (_: Exception) {}
-                    activeSock = null
-                    try { micThread?.join(200) } catch (_: Exception) {}
-                    try { rec?.stop() } catch (_: Exception) {}
-                    try { rec?.release() } catch (_: Exception) {}
-                    try { track?.stop() } catch (_: Exception) {}
-                    try { track?.release() } catch (_: Exception) {}
-                }
-                if (!stopFlag.get()) {
-                    var fastSwitched = false
-                    val ctx = appCtx
-                    val hid = currentHostId
-                    if (ctx != null && hid.isNotEmpty()) {
+
+                    backoffMs = 400L
+                    Log.i(TAG, "Connected audio stream host=$hostKey ($curIp:$curPort) spk=$curSpk mic=$curMic")
+
+                    if (curMic) {
+                        micThread = startMicThread(out, micStop)
+                    }
+
+                    val hdrBytes = ByteArray(8)
+                    val hdrBuf = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+                    var payloadBuf = ByteArray(16384)
+
+                    while (running.get() && !reconnectRequested.get() && (speakerOn || micOn)) {
                         try {
-                            val prefs = ctx.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
-                            val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hid }
-                            val cands = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
-                                .filter { it.isNotEmpty() }
-                                .distinct()
-                            val matches = ArrayList<DiscoveredHost>()
-                            for (cand in cands) {
-                                val info = Desk2XRProtocol.fetchHostInfo(cand, currentPort, 400)
-                                val matchesHost = if (hid.startsWith("ip:")) {
-                                    cand == hid.removePrefix("ip:")
-                                } else {
-                                    info?.hostId == hid
-                                }
-                                if (info != null && matchesHost) {
-                                    matches.add(info)
-                                }
+                            readFully(inStream, hdrBytes, 8)
+                        } catch (_: SocketTimeoutException) {
+                            if (!speakerOn) {
+                                continue
                             }
-                            val best = matches.minByOrNull { HostDiscovery.transportRank(it) }
-                            if (best != null) {
-                                val switched = (best.ip != currentIp)
-                                currentIp = best.ip
-                                currentToken = HostStore.findTokenByIdOrIp(
-                                    prefs, hid, best.ip, saved?.addresses ?: emptyList()
-                                ) ?: currentToken
-                                if (switched || !sessionSucceeded) {
-                                    fastSwitched = true
-                                }
-                            }
-                        } catch (_: Exception) {
+                            throw SocketTimeoutException("Speaker stream timeout")
                         }
+                        val magic = hdrBuf.getInt(0)
+                        if (magic != KDA1_MAGIC) {
+                            throw IllegalStateException("Invalid KDA magic: 0x${Integer.toHexString(magic)}")
+                        }
+                        val type = hdrBuf.getShort(4).toInt() and 0xFFFF
+                        val plen = hdrBuf.getShort(6).toInt() and 0xFFFF
+                        if (plen > payloadBuf.size) {
+                            payloadBuf = ByteArray(plen)
+                        }
+                        if (plen > 0) {
+                            readFully(inStream, payloadBuf, plen)
+                        }
+                        if (type == TYPE_SPEAKER && speakerOn && plen >= 4) {
+                            if (track == null || rebindTrackFlag.getAndSet(false)) {
+                                try {
+                                    track?.stop()
+                                    track?.release()
+                                } catch (_: Throwable) {
+                                }
+                                track = createAudioTrack()
+                            }
+                            val vol = getVolumePercent(hostKey)
+                            applyStereoVolumeAndLimit(payloadBuf, plen, vol, envState)
+                            track?.write(payloadBuf, 0, plen)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (running.get() && !reconnectRequested.get()) {
+                        Log.w(TAG, "Audio loop error for $hostKey: ${t.message}")
+                    }
+                } finally {
+                    micStop.set(true)
+                    try {
+                        micThread?.join(400)
+                    } catch (_: Throwable) {
                     }
                     try {
-                        Thread.sleep(if (fastSwitched) 150L else 1000L)
+                        track?.stop()
+                        track?.release()
+                    } catch (_: Throwable) {
+                    }
+                    if (activeSocket === sock) activeSocket = null
+                    try {
+                        sock?.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                if (running.get() && !reconnectRequested.get() && (speakerOn || micOn)) {
+                    try {
+                        Thread.sleep(backoffMs)
                     } catch (_: InterruptedException) {
                         break
                     }
+                    backoffMs = (backoffMs * 2).coerceAtMost(4000L)
                 }
             }
-        }.apply {
-            name = "Desk2XRAudioBridge"
-            isDaemon = true
-            start()
+            boundTrackCtxRef = null
         }
-    }
 
-    private fun buildAndPlayTrack(): AudioTrack {
-        val minBuf = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3840 * 3)
-        val tb = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-            )
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(minBuf)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val panelCtx = preferredPanelActivity()
-            if (panelCtx != null) {
-                tb.setContext(panelCtx)
-                boundTrackCtxRef = WeakReference(panelCtx)
-            } else {
-                boundTrackCtxRef = null
+        @SuppressLint("MissingPermission")
+        private fun startMicThread(out: BufferedOutputStream, stopFlag: AtomicBoolean): Thread {
+            return thread(name = "Desk2XR-Mic-$hostKey", isDaemon = true) {
+                var rec: AudioRecord? = null
+                try {
+                    val minBuf = AudioRecord.getMinBufferSize(
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(MIC_CHUNK_BYTES * 4)
+                    rec = AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf
+                    )
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        rec.release()
+                        rec = AudioRecord(
+                            MediaRecorder.AudioSource.MIC,
+                            SAMPLE_RATE,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            minBuf
+                        )
+                    }
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        Log.w(TAG, "AudioRecord init failed for $hostKey")
+                        return@thread
+                    }
+                    rec.startRecording()
+                    val frame = ByteArray(8 + MIC_CHUNK_BYTES)
+                    val hdrBuf = ByteBuffer.wrap(frame, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+                    while (!stopFlag.get() && running.get() && micOn && !reconnectRequested.get()) {
+                        var off = 0
+                        while (off < MIC_CHUNK_BYTES && !stopFlag.get() && running.get() && micOn) {
+                            val r = rec.read(frame, 8 + off, MIC_CHUNK_BYTES - off)
+                            if (r <= 0) break
+                            off += r
+                        }
+                        if (off <= 0) continue
+                        hdrBuf.putInt(0, KDA1_MAGIC)
+                        hdrBuf.putShort(4, TYPE_MIC.toShort())
+                        hdrBuf.putShort(6, off.toShort())
+                        synchronized(writeLock) {
+                            out.write(frame, 0, 8 + off)
+                            out.flush()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (!stopFlag.get() && running.get()) {
+                        Log.w(TAG, "Mic send loop ended for $hostKey: ${t.message}")
+                    }
+                } finally {
+                    try {
+                        rec?.stop()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        rec?.release()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
-        return tb.build().also { it.play() }
     }
 
-    private fun applyStereoVolumeAndLimit(buf: ByteArray, byteLen: Int, volPct: Int, envState: FloatArray) {
-        val pct = volPct.coerceIn(0, 200)
-        if (pct == 0) {
+    private fun readAsciiLine(inStream: BufferedInputStream): String? {
+        val sb = StringBuilder(64)
+        while (true) {
+            val b = inStream.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.deleteCharAt(sb.length - 1)
+                }
+                return sb.toString()
+            }
+            sb.append(b.toChar())
+            if (sb.length > 4096) return sb.toString()
+        }
+    }
+
+    private fun readFully(inStream: BufferedInputStream, dst: ByteArray, len: Int) {
+        var off = 0
+        while (off < len) {
+            val n = inStream.read(dst, off, len - off)
+            if (n < 0) throw EOFException("Unexpected EOF at $off/$len")
+            off += n
+        }
+    }
+
+    /**
+     * Scales stereo PCM16 samples by [volPct] (0..200) and applies a smooth peak limiter
+     * above 100% so boosted quiet sources stay loud without hard clipping.
+     */
+    private fun applyStereoVolumeAndLimit(
+        buf: ByteArray,
+        byteLen: Int,
+        volPct: Int,
+        envState: FloatArray
+    ) {
+        if (volPct == 100) return
+        val gain = volPct.coerceIn(0, 200) / 100f
+        if (volPct == 0) {
             java.util.Arrays.fill(buf, 0, byteLen, 0.toByte())
-            envState[0] = 1.0f
             return
         }
-        if (pct == 100) {
-            envState[0] = 1.0f
-            return
-        }
-        if (pct < 100) {
-            val norm = pct / 100f
-            val linearGain = norm * norm
-            envState[0] = 1.0f
-            var i = 0
-            while (i + 3 < byteLen) {
-                val sL = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
-                val sR = ((buf[i + 3].toInt() shl 8) or (buf[i + 2].toInt() and 0xFF)).toShort().toInt()
-                val outL = (sL * linearGain).toInt().coerceIn(-32767, 32767)
-                val outR = (sR * linearGain).toInt().coerceIn(-32767, 32767)
-                buf[i] = (outL and 0xFF).toByte()
-                buf[i + 1] = ((outL shr 8) and 0xFF).toByte()
-                buf[i + 2] = (outR and 0xFF).toByte()
-                buf[i + 3] = ((outR shr 8) and 0xFF).toByte()
-                i += 4
-            }
-            return
-        }
-        val linearGain = 1.0f + ((pct - 100) / 100f) * 3.0f
+        val samples = byteLen / 2
         var env = envState[0]
-        val thresh = 27850f
-        val ceiling = 32700f
-        val headroom = ceiling - thresh
-        var i = 0
-        while (i + 3 < byteLen) {
-            val sL = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toInt()
-            val sR = ((buf[i + 3].toInt() shl 8) or (buf[i + 2].toInt() and 0xFF)).toShort().toInt()
-            val xL = sL * linearGain
-            val xR = sR * linearGain
-            val peak = maxOf(kotlin.math.abs(xL), kotlin.math.abs(xR))
-            val targetAtten = if (peak > thresh) {
-                val over = peak - thresh
-                (thresh + headroom * (over / (over + headroom))) / peak
-            } else {
-                1.0f
+        for (i in 0 until samples) {
+            val lo = buf[i * 2].toInt() and 0xFF
+            val hi = buf[i * 2 + 1].toInt()
+            var sample = ((hi shl 8) or lo).toFloat() * gain
+            if (gain > 1.0f) {
+                val peak = abs(sample)
+                val targetGain = if (peak > 30000f) 30000f / peak else 1.0f
+                env = if (targetGain < env) {
+                    env * 0.7f + targetGain * 0.3f
+                } else {
+                    env * 0.998f + targetGain * 0.002f
+                }
+                sample *= env
             }
-            if (targetAtten < env) {
-                env = targetAtten
-            } else {
-                env += (targetAtten - env) * 0.00035f
-            }
-            val outL = (xL * env).toInt().coerceIn(-32767, 32767)
-            val outR = (xR * env).toInt().coerceIn(-32767, 32767)
-            buf[i] = (outL and 0xFF).toByte()
-            buf[i + 1] = ((outL shr 8) and 0xFF).toByte()
-            buf[i + 2] = (outR and 0xFF).toByte()
-            buf[i + 3] = ((outR shr 8) and 0xFF).toByte()
-            i += 4
+            val clamped = sample.toInt().coerceIn(-32768, 32767)
+            buf[i * 2] = (clamped and 0xFF).toByte()
+            buf[i * 2 + 1] = ((clamped ushr 8) and 0xFF).toByte()
         }
         envState[0] = env
     }

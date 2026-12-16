@@ -39,6 +39,7 @@ object PcKeyboardBridge {
     const val CMD_RAW_KEY = 10
     const val CMD_RAW_MOUSE_DELTA = 11
     const val CMD_CLIPBOARD_CHANGED = 12
+    const val CMD_SUMMON_LAUNCHER = 13
 
     const val EDITOR_FLAG_ACTIVE = 0x0001
     const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
@@ -77,6 +78,10 @@ object PcKeyboardBridge {
         private set
 
     @Volatile
+    var capsReceived: Boolean = false
+        private set
+
+    @Volatile
     var clipboardOnly: Boolean = false
         private set
 
@@ -110,6 +115,8 @@ object PcKeyboardBridge {
     private var currentPort: Int = Desk2XRProtocol.DEFAULT_TCP_PORT
     @Volatile
     private var currentToken: String = ""
+    @Volatile
+    private var currentAdbPort: Int = 0
 
     fun addListener(l: () -> Unit) {
         listeners.add(l)
@@ -125,6 +132,10 @@ object PcKeyboardBridge {
         }
     }
 
+    fun init(context: Context) {
+        appCtx = context.applicationContext
+    }
+
     private fun desk2xrImeComponent(context: Context): ComponentName =
         ComponentName(context, PcKeyboardImeService::class.java)
 
@@ -136,6 +147,7 @@ object PcKeyboardBridge {
             android.content.pm.PackageManager.PERMISSION_GRANTED
 
     fun saveCurrentImeIfExternal(context: Context) {
+        if (appCtx == null) appCtx = context.applicationContext
         val cur = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
         if (!cur.isNullOrBlank() && ComponentName.unflattenFromString(cur) != desk2xrImeComponent(context)) {
             context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
@@ -146,6 +158,7 @@ object PcKeyboardBridge {
     }
 
     fun trySelectImeSilently(context: Context): Boolean {
+        if (appCtx == null) appCtx = context.applicationContext
         saveCurrentImeIfExternal(context)
         if (isImeSelected(context)) return true
         if (!hasWriteSecureSettings(context)) return false
@@ -170,7 +183,12 @@ object PcKeyboardBridge {
     }
 
     fun restorePreviousImeSilently(context: Context? = null): Boolean {
-        val ctx = context ?: appCtx ?: return false
+        if (context != null) appCtx = context.applicationContext
+        val ctx = context ?: appCtx
+        if (ctx == null) {
+            val ime = PcKeyboardImeService.activeInstance
+            return ime != null && ime.restorePreviousKeyboardQuietly()
+        }
         if (!isImeSelected(ctx)) return true
         val saved = ctx.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
             .getString(PREF_PREV_DEFAULT_IME, null)
@@ -204,7 +222,15 @@ object PcKeyboardBridge {
         return false
     }
 
+    fun ensureRestoredIfInactive(context: Context): Boolean {
+        init(context)
+        if (isRunning && !clipboardOnly) return false
+        if (!isImeSelected(context)) return true
+        return restorePreviousImeSilently(context)
+    }
+
     fun isImeEnabled(context: Context): Boolean {
+        if (appCtx == null) appCtx = context.applicationContext
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return false
         val targetPkg = context.packageName
         val targetCls = PcKeyboardImeService::class.java.name
@@ -214,6 +240,7 @@ object PcKeyboardBridge {
     }
 
     fun isImeSelected(context: Context): Boolean {
+        if (appCtx == null) appCtx = context.applicationContext
         val current = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: return false
         val expected = ComponentName(context, PcKeyboardImeService::class.java)
         val parsed = ComponentName.unflattenFromString(current)
@@ -235,6 +262,7 @@ object PcKeyboardBridge {
         hostId: String = "",
         clipOnly: Boolean = false,
         hostName: String = "",
+        adbPort: Int = 0,
     ) {
         if (ip.isEmpty() || token.isEmpty()) return
         appCtx = context.applicationContext
@@ -246,7 +274,9 @@ object PcKeyboardBridge {
         currentIp = ip
         currentPort = port
         currentToken = token
+        currentAdbPort = adbPort
         clipboardOnly = clipOnly
+        capsReceived = false
 
         stopFlag.set(false)
         isRunning = true
@@ -262,11 +292,12 @@ object PcKeyboardBridge {
     }
 
     @Synchronized
-    fun stop(restoreKeyboard: Boolean = false) {
+    fun stop(restoreKeyboard: Boolean = false, context: Context? = null) {
+        if (context != null) appCtx = context.applicationContext
+        val ctx = context?.applicationContext ?: appCtx
         val wasRunning = isRunning
-        stopSessionLocked(sendStopPacket = true, restoreKeyboard = restoreKeyboard)
+        stopSessionLocked(sendStopPacket = true, restoreKeyboard = restoreKeyboard, context = ctx)
         if (wasRunning) {
-            val ctx = appCtx
             if (ctx != null) {
                 mainHandler.post {
                     Toast.makeText(ctx, AppI18n.s(ctx).pcKbStoppedToast, Toast.LENGTH_SHORT).show()
@@ -336,13 +367,19 @@ object PcKeyboardBridge {
         sendQueue.offer(buildPacket(CMD_EDITOR_STATE, flags, ByteArray(0)))
     }
 
-    private fun stopSessionLocked(sendStopPacket: Boolean, restoreKeyboard: Boolean) {
+    private fun stopSessionLocked(
+        sendStopPacket: Boolean,
+        restoreKeyboard: Boolean,
+        context: Context? = appCtx,
+    ) {
         stopFlag.set(true)
         isRunning = false
         mouseActive = false
+        capsReceived = false
         lastRemoteStreamFocused = false
         currentHostId = ""
         currentHostName = ""
+        currentAdbPort = 0
         if (sendStopPacket) {
             val s = activeSock
             if (s != null && !s.isClosed) {
@@ -362,8 +399,13 @@ object PcKeyboardBridge {
         activeSock = null
         sendQueue.clear()
         if (restoreKeyboard) {
-            mainHandler.post {
-                restorePreviousImeSilently(appCtx)
+            val targetCtx = context ?: appCtx
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                restorePreviousImeSilently(targetCtx)
+            } else {
+                mainHandler.post {
+                    restorePreviousImeSilently(targetCtx ?: appCtx)
+                }
             }
         }
         notifyListeners()
@@ -384,8 +426,9 @@ object PcKeyboardBridge {
                 activeSock = s
 
                 val encTok = URLEncoder.encode(currentToken, "UTF-8")
+                val adbPortQuery = if (currentAdbPort > 0) "&adb_port=$currentAdbPort" else ""
                 val req = (
-                    "GET /kb_bridge?token=$encTok HTTP/1.1\r\n" +
+                    "GET /kb_bridge?token=$encTok$adbPortQuery HTTP/1.1\r\n" +
                         "Host: $currentIp:$currentPort\r\n\r\n"
                     ).toByteArray(Charsets.US_ASCII)
                 val out: OutputStream = s.getOutputStream()
@@ -474,6 +517,7 @@ object PcKeyboardBridge {
 
                     if (cmd == CMD_BRIDGE_CAPS) {
                         mouseActive = (arg1 and 0x02) != 0
+                        capsReceived = true
                         notifyListeners()
                         continue
                     }
@@ -518,6 +562,26 @@ object PcKeyboardBridge {
                                 kind = kind,
                                 hash = hash,
                             )
+                        }
+                        continue
+                    }
+
+                    if (cmd == CMD_SUMMON_LAUNCHER) {
+                        val ctx = appCtx
+                        if (ctx != null) {
+                            mainHandler.post {
+                                try {
+                                    val launchIntent = android.content.Intent(ctx, LauncherActivity::class.java).apply {
+                                        addFlags(
+                                            android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                                android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                                android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                        )
+                                    }
+                                    ctx.startActivity(launchIntent)
+                                } catch (_: Exception) {
+                                }
+                            }
                         }
                         continue
                     }

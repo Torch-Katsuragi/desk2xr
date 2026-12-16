@@ -32,6 +32,7 @@ class PcKeyboardImeService : InputMethodService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var hasActiveComposing = false
     private var statusLabel: TextView? = null
+    private var barRoot: LinearLayout? = null
     private var turnOnBtn: Button? = null
     private var pasteBtn: Button? = null
     private var enterBtn: Button? = null
@@ -43,6 +44,7 @@ class PcKeyboardImeService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
+        PcKeyboardBridge.init(this)
         activeInstance = this
         ClipboardSyncCoordinator.init(this)
         PcKeyboardBridge.addListener(bridgeListener)
@@ -75,6 +77,7 @@ class PcKeyboardImeService : InputMethodService() {
             setBackgroundColor(Color.parseColor("#0F172A"))
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
+        barRoot = bar
 
         statusLabel = TextView(this).apply {
             textSize = 13f
@@ -112,7 +115,15 @@ class PcKeyboardImeService : InputMethodService() {
         }
 
         switchBackBtn = makeBarBtn("#EF4444", Color.WHITE) {
-            PcKeyboardBridge.stop(restoreKeyboard = true)
+            PcKeyboardBridge.stop(restoreKeyboard = true, context = this@PcKeyboardImeService)
+            if (!restorePreviousKeyboard() || PcKeyboardBridge.isImeSelected(this@PcKeyboardImeService)) {
+                mainHandler.postDelayed({
+                    if (PcKeyboardBridge.isImeSelected(this@PcKeyboardImeService)) {
+                        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.showInputMethodPicker()
+                    }
+                }, 120L)
+            }
         }
 
         bar.addView(statusLabel)
@@ -128,6 +139,21 @@ class PcKeyboardImeService : InputMethodService() {
         return bar
     }
 
+    private fun yieldToDefaultKeyboardIfInactive(editable: Boolean): Boolean {
+        if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly) {
+            barRoot?.visibility = View.VISIBLE
+            return false
+        }
+        if (!editable) return false
+        val switched = restorePreviousKeyboard()
+        if (switched) {
+            barRoot?.visibility = View.GONE
+            return true
+        }
+        barRoot?.visibility = View.VISIBLE
+        return false
+    }
+
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         hasActiveComposing = false
@@ -136,6 +162,7 @@ class PcKeyboardImeService : InputMethodService() {
             StreamWindowRegistry.notifyNonStreamWindowFocused()
         }
         val editable = attribute != null && (attribute.inputType and InputType.TYPE_MASK_CLASS) != 0
+        if (yieldToDefaultKeyboardIfInactive(editable)) return
         PcKeyboardBridge.sendEditorState(editable, externalWindowFocused = externalApp)
     }
 
@@ -145,11 +172,14 @@ class PcKeyboardImeService : InputMethodService() {
         if (externalApp) {
             StreamWindowRegistry.notifyNonStreamWindowFocused()
         }
+        val hasEditor = editorInfo != null && ((editorInfo.inputType and InputType.TYPE_MASK_CLASS) != 0 || externalApp)
+        if (yieldToDefaultKeyboardIfInactive(hasEditor)) return
         val editable = editorInfo != null && (editorInfo.inputType and InputType.TYPE_MASK_CLASS) != 0
         if (editable || externalApp) {
             PcKeyboardBridge.sendEditorState(editable, externalWindowFocused = externalApp)
         }
         ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
+        barRoot?.visibility = View.VISIBLE
         updateBarUi()
     }
 
@@ -179,6 +209,9 @@ class PcKeyboardImeService : InputMethodService() {
     private fun updateBarUi() {
         val s = AppI18n.s(this)
         val running = PcKeyboardBridge.isRunning
+        if (running && !PcKeyboardBridge.clipboardOnly) {
+            barRoot?.visibility = View.VISIBLE
+        }
         statusLabel?.text = if (running) s.imeBarActiveLabel else s.imeBarInactiveLabel
         statusLabel?.setTextColor(Color.parseColor(if (running) "#34D399" else "#CBD5E1"))
         turnOnBtn?.apply {
@@ -396,8 +429,8 @@ class PcKeyboardImeService : InputMethodService() {
         }
     }
 
-    fun restorePreviousKeyboard() {
-        if (PcKeyboardBridge.restorePreviousImeSilently(this)) return
-        restorePreviousKeyboardQuietly()
+    fun restorePreviousKeyboard(): Boolean {
+        if (PcKeyboardBridge.restorePreviousImeSilently(this)) return true
+        return restorePreviousKeyboardQuietly()
     }
 }

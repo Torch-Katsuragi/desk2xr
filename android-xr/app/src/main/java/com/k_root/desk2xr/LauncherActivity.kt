@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -37,6 +38,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.CoroutineScope
@@ -72,7 +74,7 @@ class LauncherActivity : AppCompatActivity() {
         private const val TAB_INACTIVE_BORDER = "#282B33"
     }
 
-    private enum class TabTransportKind { NONE, USB, WIFI, OFFLINE }
+    private enum class TabTransportKind { NONE, USB, WIFI }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: android.content.SharedPreferences
@@ -84,12 +86,6 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var displayStageFrame: FrameLayout
     private lateinit var displayCanvas: DisplayCanvasView
     private lateinit var onboardingCard: LinearLayout
-    private lateinit var offlineHostCard: LinearLayout
-    private lateinit var offlineCardTitle: TextView
-    private lateinit var offlineCardSubtitle: TextView
-    private lateinit var offlineWakeBtn: Button
-    private lateinit var offlineRetryBtn: Button
-    private lateinit var offlineCancelWakeBtn: Button
     private lateinit var appSettingsPage: SettingsTwoPaneView
     private lateinit var monitorSettingsOverlay: FrameLayout
     private lateinit var monitorPreviewImage: ImageView
@@ -107,7 +103,11 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var otherAudioHostLabel: TextView
     private lateinit var volumePctLabel: TextView
     private lateinit var volumeBarView: VolumeBarView
+    private lateinit var pcKbDivider: View
     private lateinit var pcKbBtn: Button
+    private lateinit var initialSetupOverlay: InitialSetupOverlayView
+    private var devModeObserver: ContentObserver? = null
+    private var wirelessPairWatcherCleanup: (() -> Unit)? = null
     private lateinit var hostUpdateBanner: LinearLayout
     private lateinit var hostUpdateBannerText: TextView
     private lateinit var hostUpdateActionBtn: Button
@@ -136,6 +136,8 @@ class LauncherActivity : AppCompatActivity() {
     private var savedAppSettingsSubPageId: String? = null
     private var openStageMonitorId: String? = null
     private var isOnboardingShown = false
+    private var isInitialSetupOpen = false
+    private var savedInitialSetupPage = 0
     private var pendingImePickerOnResume = false
     private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -146,14 +148,12 @@ class LauncherActivity : AppCompatActivity() {
     private val tabOrderKeys = ArrayList<String>()
     private val activatedSessionHostKeys = LinkedHashSet<String>()
     private var isManuallyDisconnectedStandby = false
-    private var selectedOfflineHost: SavedHost? = null
-    private var wakingOfflineHost: SavedHost? = null
-    private var wakePollingJob: Job? = null
 
     private val registryListener: () -> Unit = {
         refreshToggleStates()
         updateHostTabsUi()
     }
+    private val loadedHostVolumes = HashSet<String>()
     private val audioListener: () -> Unit = {
         updateAudioControlUi()
         updateHostTabsUi()
@@ -168,6 +168,8 @@ class LauncherActivity : AppCompatActivity() {
         prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
         AppI18n.init(this)
         ClipboardSyncCoordinator.init(this)
+        PcKeyboardBridge.init(this)
+        PcKeyboardBridge.ensureRestoredIfInactive(this)
         val initVolPct = if (prefs.contains("audio_volume_pct")) {
             prefs.getInt("audio_volume_pct", 100)
         } else {
@@ -186,6 +188,25 @@ class LauncherActivity : AppCompatActivity() {
         StreamWindowRegistry.purgeZombieTasks(this)
         handleControlIntent(intent)
         buildUi()
+        devModeObserver = XrDeveloperModeHelper.registerSettingsObserver(this) {
+            if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) {
+                if (PcKeyboardBridge.isRunning) {
+                    PcKeyboardBridge.stop(restoreKeyboard = true, context = this)
+                } else {
+                    PcKeyboardBridge.ensureRestoredIfInactive(this)
+                }
+            }
+            updatePcKbControlUi()
+            if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
+                initialSetupOverlay.refreshState(advanceIfPageCompleted = true)
+            }
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
+        }
+        if (!prefs.getBoolean("initial_setup_v1_completed", false)) {
+            openInitialSetupWizard(0)
+        }
         StreamWindowRegistry.addListener(registryListener)
         StreamWindowRegistry.onSourceInvalidated = { invalidatedKey ->
             updateHostTabsUi()
@@ -218,6 +239,9 @@ class LauncherActivity : AppCompatActivity() {
         PcKeyboardBridge.addListener(pcKbListener)
         updateAudioControlUi()
         updatePcKbControlUi()
+        if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
+            initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
+        }
         startHeartbeatLoop()
         startThumbnailLoop()
         autoDiscoverAndLoad()
@@ -252,17 +276,23 @@ class LauncherActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isActivityVisible = true
+        StreamWindowRegistry.setLauncherStarted(true, this)
     }
 
     override fun onResume() {
         super.onResume()
         isActivityVisible = true
+        PcKeyboardBridge.ensureRestoredIfInactive(this)
+        StreamWindowRegistry.setLauncherStarted(true, this)
         ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this)
         maybePromptScreenshotSyncPermission()
         StreamWindowRegistry.purgeZombieTasks(this)
         refreshToggleStates()
         updateAudioControlUi()
         updatePcKbControlUi()
+        if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
+            initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
+        }
         if (currentHost != null && !isManuallyDisconnectedStandby && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
             syncSourcesQuietly()
         }
@@ -274,8 +304,8 @@ class LauncherActivity : AppCompatActivity() {
             pendingImePickerOnResume = false
             if (PcKeyboardBridge.isImeEnabled(this)) {
                 PcKeyboardBridge.saveCurrentImeIfExternal(this)
-                val switched = PcKeyboardBridge.trySelectImeSilently(this)
                 startPcKbCapture(clipOnly = false)
+                val switched = PcKeyboardBridge.trySelectImeSilently(this)
                 if (!switched && !PcKeyboardBridge.isImeSelected(this)) {
                     Toast.makeText(this, AppI18n.s(this).pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
                     displayStageFrame.postDelayed({
@@ -304,10 +334,12 @@ class LauncherActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         isActivityVisible = false
+        StreamWindowRegistry.setLauncherStarted(false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        StreamWindowRegistry.setLauncherStarted(false)
         MonitorSettingsCoordinator.onActiveMonitorChanged = null
         MonitorSettingsCoordinator.onRequestOpenDisplay = null
         MonitorSettingsCoordinator.onRequestDeleteVirtual = null
@@ -316,6 +348,10 @@ class LauncherActivity : AppCompatActivity() {
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
+        XrDeveloperModeHelper.unregisterSettingsObserver(this, devModeObserver)
+        devModeObserver = null
+        wirelessPairWatcherCleanup?.invoke()
+        wirelessPairWatcherCleanup = null
         scope.cancel()
     }
 
@@ -750,7 +786,7 @@ class LauncherActivity : AppCompatActivity() {
                     height * 0.5f,
                     minOf(width, height) * 0.85f,
                     Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
-                    active = AudioBridge.volumePercent > 0,
+                    active = currentHostVolumePercent() > 0,
                     p = p
                 )
             }
@@ -758,7 +794,7 @@ class LauncherActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(15), dp(15))
         }
         volumePctLabel = TextView(this).apply {
-            text = "${AudioBridge.volumePercent}%"
+            text = "${currentHostVolumePercent()}%"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
@@ -786,7 +822,8 @@ class LauncherActivity : AppCompatActivity() {
         sidebarCol.addView(blackoutBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(presetsBtn)
-        sidebarCol.addView(sidebarDivider())
+        pcKbDivider = sidebarDivider()
+        sidebarCol.addView(pcKbDivider)
         sidebarCol.addView(pcKbBtn)
         sidebarCol.addView(sidebarDivider())
         sidebarCol.addView(audioIconRow)
@@ -917,80 +954,6 @@ class LauncherActivity : AppCompatActivity() {
         }
         displayStageFrame.addView(onboardingCard)
 
-        offlineHostCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(22), dp(18), dp(22), dp(18))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE18191C"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
-            }
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            ).apply {
-                leftMargin = dp(24)
-                rightMargin = dp(24)
-            }
-        }
-        offlineCardTitle = TextView(this).apply {
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
-            setPadding(0, 0, 0, dp(8))
-        }
-        offlineCardSubtitle = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-            setLineSpacing(dp(4).toFloat(), 1.0f)
-            setPadding(0, 0, 0, dp(14))
-        }
-        val offlineBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        offlineWakeBtn = makeButton(
-            s.wakePcBtn,
-            MonochromeTokens.ACCENT_LIGHT,
-            Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
-            cornerDp = 10
-        ) {
-            selectedOfflineHost?.let { startWakeOnLanFlow(it) }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        offlineRetryBtn = makeButton(
-            s.retryConnectBtn,
-            MonochromeTokens.SURFACE_CONTAINER_HIGH,
-            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
-            cornerDp = 10,
-            strokeHex = MonochromeTokens.BORDER_SUBTLE
-        ) {
-            selectedOfflineHost?.let { retryOfflineHostConnection(it) }
-        }
-        offlineCancelWakeBtn = makeButton(
-            s.wolCancelBtn,
-            MonochromeTokens.SURFACE_CONTAINER_HIGH,
-            Color.parseColor("#F87171"),
-            cornerDp = 10,
-            strokeHex = MonochromeTokens.BORDER_SUBTLE
-        ) {
-            cancelWakePolling()
-        }.apply {
-            visibility = View.GONE
-        }
-        offlineBtnRow.addView(offlineWakeBtn)
-        offlineBtnRow.addView(spacer(8))
-        offlineBtnRow.addView(offlineRetryBtn)
-        offlineBtnRow.addView(spacer(8))
-        offlineBtnRow.addView(offlineCancelWakeBtn)
-        offlineHostCard.addView(offlineCardTitle)
-        offlineHostCard.addView(offlineCardSubtitle)
-        offlineHostCard.addView(offlineBtnRow)
-        displayStageFrame.addView(offlineHostCard)
-
         rightStageCol.addView(displayStageFrame)
 
         rightStageCol.addView(View(this).apply {
@@ -1091,6 +1054,26 @@ class LauncherActivity : AppCompatActivity() {
         monitorSettingsOverlay.addView(monitorPreviewImage)
         monitorSettingsOverlay.addView(monitorSettingsCtrl.rootView)
         outerFrame.addView(monitorSettingsOverlay)
+
+        initialSetupOverlay = InitialSetupOverlayView(
+            context = this,
+            onRequestCameraPermission = {
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), 1004)
+            },
+            onRequestMediaPermission = {
+                requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1005)
+            },
+            onCompleted = { launchQr ->
+                completeInitialSetupWizard(launchQr)
+            }
+        ).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        outerFrame.addView(initialSetupOverlay)
 
         setContentView(outerFrame)
     }
@@ -1289,7 +1272,7 @@ class LauncherActivity : AppCompatActivity() {
             } else {
                 drawSpeakerVector(
                     canvas, cx, cy, box, fgColor,
-                    active = iconActive && AudioBridge.volumePercent > 0,
+                    active = iconActive && currentHostVolumePercent() > 0,
                     p = iconPaint
                 )
             }
@@ -1385,15 +1368,27 @@ class LauncherActivity : AppCompatActivity() {
             if (::volumePctLabel.isInitialized) {
                 volumePctLabel.text = "${pct}%"
             }
-            AudioBridge.setVolumePercent(pct)
+            val hKey = currentHostKey()
+            if (hKey.isNotEmpty()) loadedHostVolumes.add(hKey)
+            AudioBridge.setVolumePercent(pct, hKey)
             if (persist) {
-                prefs.edit().putInt("audio_volume_pct", pct).apply()
+                prefs.edit().apply {
+                    if (hKey.isNotEmpty()) putInt("audio_volume_pct_$hKey", pct)
+                    putInt("audio_volume_pct", pct)
+                    apply()
+                }
             }
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    initialSetupOverlay.handleBackPressed()
+                }
+                return true
+            }
             if (openStageMonitorId != null) {
                 if (event.action == KeyEvent.ACTION_UP) {
                     if (!monitorSettingsCtrl.handleBackPressed()) {
@@ -1576,7 +1571,7 @@ class LauncherActivity : AppCompatActivity() {
                 id = "audio_input",
                 icon = SettingsIcon.AUDIO,
                 title = s.appSettingsCatAudioInput,
-                summary = "${AudioBridge.volumePercent}%"
+                summary = "${currentHostVolumePercent()}%"
             ) { pane ->
                 pane.addSection(s.appSettingsSecAudio) {
                     addSwitchRow(
@@ -1586,13 +1581,31 @@ class LauncherActivity : AppCompatActivity() {
                     ) { next ->
                         prefs.edit().putBoolean("mute_pc_on", next).apply()
                         AudioBridge.setMutePcPref(next)
-                        if (AudioBridge.speakerOn || AudioBridge.micOn) {
-                            applyAudioToggle(AudioBridge.speakerOn, AudioBridge.micOn, next)
+                        val hKey = currentHostKey()
+                        if (AudioBridge.isSpeakerOn(hKey) || AudioBridge.isMicOn(hKey)) {
+                            applyAudioToggle(AudioBridge.isSpeakerOn(hKey), AudioBridge.isMicOn(hKey), next)
                         }
                         rebuildAppSettingsPage(preserveNavigation = true)
                     }
                 }
                 pane.addSection(s.appSettingsSecKeyboard) {
+                    val devUnlocked = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this@LauncherActivity)
+                    val dbgEnabled = XrDeveloperModeHelper.isAnyDebuggingEnabled(this@LauncherActivity)
+                    val devSummary = when {
+                        dbgEnabled -> s.devModeStatusEnabled
+                        devUnlocked -> s.devModeStatusUnlockedNeedDebug
+                        else -> s.devModeStatusDisabled
+                    }
+                    addActionRow(
+                        title = s.devModeStatusTitle,
+                        summary = devSummary
+                    ) {
+                        if (devUnlocked) {
+                            XrDeveloperModeHelper.openDeveloperOptionsSettings(this@LauncherActivity)
+                        } else {
+                            XrDeveloperModeHelper.openDeviceInfoSettings(this@LauncherActivity)
+                        }
+                    }
                     val imeEnabled = PcKeyboardBridge.isImeEnabled(this@LauncherActivity)
                     addSubPageRow(
                         id = "pc_kb_setup",
@@ -1917,6 +1930,13 @@ class LauncherActivity : AppCompatActivity() {
                     val (vName, vCode) = getAppVersionPair()
                     addInfoRow(s.versionTitle, "Desk2XR $vName ($vCode)")
                     addInfoRow(s.connectedPcTitle, hostSummary)
+                    addActionRow(
+                        title = s.openInitialSetupBtn,
+                        summary = s.openInitialSetupSummary
+                    ) {
+                        closeAppSettings()
+                        openInitialSetupWizard(0)
+                    }
                 }
             }
         )
@@ -1936,8 +1956,30 @@ class LauncherActivity : AppCompatActivity() {
         }
         closeAllMonitorSettings()
         buildUi()
+        devModeObserver = XrDeveloperModeHelper.registerSettingsObserver(this) {
+            if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) {
+                if (PcKeyboardBridge.isRunning) {
+                    PcKeyboardBridge.stop(restoreKeyboard = true, context = this)
+                } else {
+                    PcKeyboardBridge.ensureRestoredIfInactive(this)
+                }
+            }
+            updatePcKbControlUi()
+            if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
+                initialSetupOverlay.refreshState(advanceIfPageCompleted = true)
+            }
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
+        }
+        if (!prefs.getBoolean("initial_setup_v1_completed", false)) {
+            openInitialSetupWizard(0)
+        }
         updateAudioControlUi()
         updatePcKbControlUi()
+        if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
+            initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
+        }
         lastDisplayState?.let { updateDisplayControlUi(it) }
         val connected = lastConnectedIp.isNotEmpty() && currentHost != null
         updateHostSelectorUi(connected)
@@ -1967,6 +2009,9 @@ class LauncherActivity : AppCompatActivity() {
             isAppSettingsOpen = true
             appSettingsPage.rootLayout.visibility = View.VISIBLE
             appSettingsPage.rootLayout.bringToFront()
+        }
+        if (isInitialSetupOpen && ::initialSetupOverlay.isInitialized) {
+            initialSetupOverlay.showWizard(savedInitialSetupPage)
         }
     }
 
@@ -2004,33 +2049,6 @@ class LauncherActivity : AppCompatActivity() {
                 discoveredHosts = found
                 isInitialHostSearching = false
                 updateHostTabsUi()
-                val selOff = selectedOfflineHost
-                val wakeOff = wakingOfflineHost
-                val wokenActive = if (wakeOff != null) {
-                    found.firstOrNull { it.hostId == wakeOff.hostId }
-                } else null
-                if (wokenActive != null) {
-                    wakePollingJob?.cancel()
-                    wakePollingJob = null
-                    wakingOfflineHost = null
-                    if (!isCurrentHostConnected || selOff?.hostId == wakeOff?.hostId) {
-                        connectToHost(wokenActive)
-                    } else {
-                        Toast.makeText(
-                            this@LauncherActivity,
-                            AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolBootedOnlineToastFmt, wokenActive.name),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        updateHostTabsUi()
-                    }
-                } else {
-                    val wokenSel = if (selOff != null && wakePollingJob?.isActive != true) {
-                        found.firstOrNull { it.hostId == selOff.hostId }
-                    } else null
-                    if (wokenSel != null) {
-                        connectToHost(wokenSel)
-                    }
-                }
                 if (isAppSettingsOpen) {
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
@@ -2144,13 +2162,6 @@ class LauncherActivity : AppCompatActivity() {
                         val r2 = w * 0.44f
                         arcRect.set(cx - r2, baseY - r2, cx + r2, baseY + r2)
                         canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
-                    }
-                    TabTransportKind.OFFLINE -> {
-                        val r = minOf(w, h) * 0.34f
-                        val cy = h * 0.54f
-                        arcRect.set(cx - r, cy - r, cx + r, cy + r)
-                        canvas.drawArc(arcRect, -55f, 290f, false, strokePaint)
-                        canvas.drawLine(cx, cy - r * 1.15f, cx, cy - r * 0.10f, strokePaint)
                     }
                     TabTransportKind.NONE -> {}
                 }
@@ -2437,11 +2448,7 @@ class LauncherActivity : AppCompatActivity() {
         hostTabsScroll.visibility = View.VISIBLE
         hostTabsRow.removeAllViews()
 
-        val activeOff = (wakingOfflineHost ?: selectedOfflineHost)?.takeIf {
-            !onlineMap.containsKey(it.hostId)
-        }
-
-        if (orderedHosts.isEmpty() && activeOff == null) {
+        if (orderedHosts.isEmpty()) {
             val emptyLabel = if (isInitialHostSearching) s.pcSearchingBtn else s.noOnlinePcTab
             hostTabsRow.addView(
                 createBrowserTabView(
@@ -2456,9 +2463,9 @@ class LauncherActivity : AppCompatActivity() {
             for (disc in orderedHosts) {
                 val key = disc.hostId
                 val paired = !HostStore.findToken(prefs, disc).isNullOrEmpty()
-                val isCur = (curKey == key && isCurrentHostConnected && selectedOfflineHost == null)
+                val isCur = (curKey == key && isCurrentHostConnected)
                 val openCnt = StreamWindowRegistry.openCountForHost(key)
-                val hasMediaOrInput = (AudioBridge.isActiveForHost(key) && (AudioBridge.speakerOn || AudioBridge.micOn)) ||
+                val hasMediaOrInput = AudioBridge.isActiveForHost(key) ||
                     (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
                 val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
 
@@ -2488,23 +2495,6 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 )
             }
-            if (activeOff != null) {
-                val isWaking = (wakePollingJob?.isActive == true && wakingOfflineHost?.hostId == activeOff.hostId)
-                val isOffSelected = (!isCurrentHostConnected && selectedOfflineHost?.hostId == activeOff.hostId)
-                val suffix = if (isWaking) s.tabWakingSuffix else s.tabOfflineSuffix
-                hostTabsRow.addView(
-                    createBrowserTabView(
-                        labelText = "${activeOff.name} [$suffix]",
-                        transportKind = TabTransportKind.OFFLINE,
-                        iconColorHex = if (isWaking) MonochromeTokens.ACCENT_LIGHT else "#64748B",
-                        isActive = isOffSelected,
-                        isClickableTab = !isOffSelected,
-                        onDisconnect = { dismissOfflineWakeTab() }
-                    ) {
-                        showOfflineStageForHost(activeOff)
-                    }
-                )
-            }
         }
 
         if (::displayCanvas.isInitialized && curKey.isNotEmpty()) {
@@ -2513,9 +2503,9 @@ class LauncherActivity : AppCompatActivity() {
 
         hostTabsRow.addView(
             createPlusTabButton(
-                desc = s.addOrWakePcTitle,
-                onTap = { showHostPickerDialog(autoRescan = true) },
-                onLongPress = { launchQrScanner() }
+                desc = s.qrPairBtn,
+                onTap = { launchQrScanner() },
+                onLongPress = { showHostPickerDialog(autoRescan = true) }
             )
         )
     }
@@ -2802,9 +2792,8 @@ class LauncherActivity : AppCompatActivity() {
             val st = AppI18n.s(this@LauncherActivity)
             if (found.isEmpty()) {
                 updateHostSelectorUi(connected = false)
-                val hasPairedSaved = allSaved.any { !it.token.isNullOrEmpty() }
-                showOnboardingCard(!hasPairedSaved)
-                statusText.text = if (hasPairedSaved) st.noOnlinePcSavedHint else st.notConnectedHint
+                showOnboardingCard(true)
+                statusText.text = st.notConnectedHint
                 return@launch
             }
 
@@ -2837,9 +2826,10 @@ class LauncherActivity : AppCompatActivity() {
             closeAllMonitorSettings()
         }
         StreamWindowRegistry.closeAllForHost(this, key)
+        AudioBridge.updatePrimaryMonitorForHost(key, null)
         if (AudioBridge.isActiveForHost(key)) {
-            prefs.edit().putBoolean("speaker_on", false).apply()
-            AudioBridge.stopAll()
+            prefs.edit().putBoolean("speaker_on_$key", false).putBoolean("speaker_on", false).apply()
+            AudioBridge.stopHost(key)
         }
         if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) {
             PcKeyboardBridge.stop(restoreKeyboard = true)
@@ -2887,13 +2877,6 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun connectToHost(host: DiscoveredHost) {
         isManuallyDisconnectedStandby = false
-        selectedOfflineHost = null
-        if (wakingOfflineHost?.hostId == host.hostId) {
-            wakePollingJob?.cancel()
-            wakePollingJob = null
-            wakingOfflineHost = null
-        }
-        showOfflineHostCard(null)
         val prevHostKey = currentHostKey()
         currentHost = host
         val token = HostStore.findToken(prefs, host)
@@ -2984,32 +2967,35 @@ class LauncherActivity : AppCompatActivity() {
 
                 currentHost = activeHost
                 activatedSessionHostKeys.add(activeHostKey)
-                val mergedWolHost = activeHost.copy(
-                    macs = (pingUpd.macs + activeHost.macs).distinct(),
-                    wolBroadcasts = (pingUpd.wolBroadcasts + activeHost.wolBroadcasts).distinct(),
-                )
-                currentHost = mergedWolHost
-                HostStore.upsertHost(prefs, mergedWolHost, activeToken, setAsLast = true)
-                HostStore.updateWolInfo(prefs, activeHostKey, pingUpd.macs, pingUpd.wolBroadcasts)
-                upsertOnlineHost(mergedWolHost)
+                HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
+                upsertOnlineHost(activeHost)
                 lastMonitors = finalRes.monitors
                 lastSources = finalRes
                 lastConnectedIp = activeHost.ip
                 lastSourcesSyncMs = System.currentTimeMillis()
+                AudioBridge.updatePrimaryMonitorForHost(
+                    activeHostKey,
+                    finalRes.monitors.firstOrNull { it.isPrimary }?.id
+                )
+                currentHostVolumePercent(activeHostKey)
                 val activeOtherAudio = AudioBridge.isActiveForOtherHost(activeHostKey)
-                if (!activeOtherAudio) {
-                    val wantSpk = AudioBridge.speakerOn || prefs.getBoolean("speaker_on", false) || (finalSt?.arOnlyMode == true)
-                    if (wantSpk) {
-                        prefs.edit().putBoolean("speaker_on", true).apply()
-                    }
-                    if (wantSpk || AudioBridge.micOn) {
-                        AudioBridge.updateConfig(
-                            activeHost.ip, activeHost.port, activeToken ?: "",
-                            wantSpk, AudioBridge.micOn, AudioBridge.mutePcOn,
-                            context = this@LauncherActivity, hostId = activeHostKey,
-                            hostName = activeHost.name
-                        )
-                    }
+                val savedHostSpk = if (prefs.contains("speaker_on_$activeHostKey")) {
+                    prefs.getBoolean("speaker_on_$activeHostKey", false)
+                } else {
+                    !activeOtherAudio && prefs.getBoolean("speaker_on", false)
+                }
+                val wantSpk = AudioBridge.isSpeakerOn(activeHostKey) || savedHostSpk || (finalSt?.arOnlyMode == true)
+                val curMic = AudioBridge.isMicOn(activeHostKey)
+                if (wantSpk) {
+                    prefs.edit().putBoolean("speaker_on_$activeHostKey", true).putBoolean("speaker_on", true).apply()
+                }
+                if (wantSpk || curMic) {
+                    AudioBridge.updateConfig(
+                        activeHost.ip, activeHost.port, activeToken ?: "",
+                        wantSpk, curMic, AudioBridge.mutePcOn,
+                        context = this@LauncherActivity, hostId = activeHostKey,
+                        hostName = activeHost.name
+                    )
                 }
                 showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), finalRes)
@@ -3276,20 +3262,14 @@ class LauncherActivity : AppCompatActivity() {
             for (sh in savedList) {
                 if (!sh.token.isNullOrEmpty() && !merged.containsKey(sh.hostId)) {
                     val lastAddr = sh.addresses.firstOrNull { !it.startsWith("100.") } ?: sh.addresses.firstOrNull() ?: "-"
-                    val isWakingThis = (wakePollingJob?.isActive == true && wakingOfflineHost?.hostId == sh.hostId)
-                    val sub = when {
-                        isWakingThis -> AppI18n.fmt(uiS.pcStatusWakingPickerFmt, lastAddr)
-                        sh.macs.isNotEmpty() -> AppI18n.fmt(uiS.pcStatusOfflineWolTapFmt, lastAddr)
-                        else -> uiS.pcStatusOfflineNoMacTapFmt
-                    }
                     pairedCandidates.add(
                         CandidateRowSpec(
                             recencyScore = recencyRank[sh.hostId] ?: 0L,
                             title = sh.name,
-                            subtitle = sub,
-                            dotColorHex = if (isWakingThis) MonochromeTokens.ACCENT_LIGHT else "#64748B",
+                            subtitle = AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, lastAddr),
+                            dotColorHex = "#64748B",
                             onForget = { confirmForgetSavedHost(sh.hostId, sh.name, sh.addresses) },
-                            onSelect = { triggerOfflineHostFromPicker(sh) },
+                            onSelect = { retrySavedHostFromPicker(sh) },
                         )
                     )
                 }
@@ -3297,7 +3277,7 @@ class LauncherActivity : AppCompatActivity() {
             pairedCandidates.sortByDescending { it.recencyScore }
 
             if (pairedCandidates.isNotEmpty()) {
-                addSectionHeader(uiS.pcSecCandidatesRecent)
+                addSectionHeader(uiS.pcSecPaired)
                 for (c in pairedCandidates) {
                     addHostRow(
                         title = c.title,
@@ -3434,7 +3414,7 @@ class LauncherActivity : AppCompatActivity() {
         renderPickerLists()
 
         val dlg = MaterialAlertDialogBuilder(this)
-            .setTitle(s.addOrWakePcTitle)
+            .setTitle(s.selectPcTitle)
             .setView(root)
             .setPositiveButton(s.closeBtn, null)
             .create()
@@ -3506,8 +3486,6 @@ class LauncherActivity : AppCompatActivity() {
                             hostId = pr.hostId,
                             name = pr.name,
                             addresses = (listOf(host.ip) + pr.addresses).distinct(),
-                            macs = (host.macs + pr.macs).distinct(),
-                            wolBroadcasts = (host.wolBroadcasts + pr.wolBroadcasts).distinct(),
                         )
                         HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
                         Toast.makeText(
@@ -3529,13 +3507,16 @@ class LauncherActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         val s = AppI18n.s(this)
         if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            applyAudioToggle(AudioBridge.speakerOn, true, AudioBridge.mutePcOn)
+            applyAudioToggle(AudioBridge.isSpeakerOn(currentHostKey()), true, AudioBridge.mutePcOn)
         } else if (requestCode == 1001) {
             Toast.makeText(this, s.micPermDeniedToast, Toast.LENGTH_SHORT).show()
         } else if (requestCode == 1002 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            QrScannerDialog(this) { payload -> pairWithQrPayload(payload) }.show()
+            QrScannerDialog(this, onManualIpRequested = { promptManualIpDialog() }) { payload ->
+                pairWithQrPayload(payload)
+            }.show()
         } else if (requestCode == 1002) {
             Toast.makeText(this, s.camPermRequiredToast, Toast.LENGTH_SHORT).show()
+            promptManualIpDialog()
         } else if (requestCode == 1003) {
             if (ClipboardSyncCoordinator.hasMediaImagePermission(this)) {
                 prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, true).apply()
@@ -3546,11 +3527,51 @@ class LauncherActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(this, s.xrScreenshotPermNeedAllowAllToast, Toast.LENGTH_LONG).show()
             }
+        } else if (requestCode == 1004) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (::initialSetupOverlay.isInitialized) {
+                initialSetupOverlay.refreshState(advanceIfPageCompleted = granted)
+            }
+        } else if (requestCode == 1005) {
+            val granted = ClipboardSyncCoordinator.hasMediaImagePermission(this)
+            if (granted) {
+                prefs.edit()
+                    .putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, true)
+                    .putBoolean("xr_screenshot_perm_prompted", true)
+                    .apply()
+                ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this)
+            }
+            if (::initialSetupOverlay.isInitialized) {
+                initialSetupOverlay.refreshState(advanceIfPageCompleted = granted)
+            }
+        }
+    }
+
+    private fun openInitialSetupWizard(startPage: Int = 0) {
+        if (!::initialSetupOverlay.isInitialized) return
+        savedInitialSetupPage = startPage
+        isInitialSetupOpen = true
+        initialSetupOverlay.showWizard(startPage)
+    }
+
+    private fun completeInitialSetupWizard(launchQr: Boolean) {
+        isInitialSetupOpen = false
+        prefs.edit()
+            .putBoolean("initial_setup_v1_completed", true)
+            .putBoolean("xr_screenshot_perm_prompted", true)
+            .apply()
+        if (::initialSetupOverlay.isInitialized) {
+            initialSetupOverlay.visibility = View.GONE
+        }
+        updatePcKbControlUi()
+        if (launchQr) {
+            launchQrScanner()
         }
     }
 
     private fun maybePromptScreenshotSyncPermission() {
-        if (isFinishing || isDestroyed || isOnboardingShown) return
+        if (isFinishing || isDestroyed || isOnboardingShown || isInitialSetupOpen) return
+        if (!prefs.getBoolean("initial_setup_v1_completed", false)) return
         if (!ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this)) return
         if (ClipboardSyncCoordinator.hasMediaImagePermission(this)) return
         if (prefs.getBoolean("xr_screenshot_perm_prompted", false)) return
@@ -3571,118 +3592,9 @@ class LauncherActivity : AppCompatActivity() {
         if (::onboardingCard.isInitialized) {
             onboardingCard.visibility = if (show) View.VISIBLE else View.GONE
         }
-        if (show) {
-            showOfflineHostCard(null)
-        }
     }
 
-    private fun showOfflineHostCard(host: SavedHost?) {
-        if (!::offlineHostCard.isInitialized) return
-        if (host == null) {
-            offlineHostCard.visibility = View.GONE
-            return
-        }
-        val s = AppI18n.s(this)
-        val latest = HostStore.loadAll(prefs).firstOrNull { it.hostId == host.hostId } ?: host
-        selectedOfflineHost = latest
-        offlineHostCard.visibility = View.VISIBLE
-        offlineCardTitle.text = AppI18n.fmt(s.offlineCardTitleFmt, latest.name)
-        val lastIp = latest.addresses.firstOrNull { !it.startsWith("100.") } ?: latest.addresses.firstOrNull() ?: "-"
-        val hasMac = latest.macs.isNotEmpty()
-        offlineCardSubtitle.text = if (hasMac) {
-            AppI18n.fmt(s.offlineCardSubtitleFmt, lastIp, latest.macs.joinToString(", "))
-        } else {
-            AppI18n.fmt(s.offlineCardNoMacSubtitleFmt, lastIp)
-        }
-        val waking = (wakePollingJob?.isActive == true && wakingOfflineHost?.hostId == latest.hostId)
-        offlineWakeBtn.text = s.wakePcBtn
-        offlineWakeBtn.visibility = if (hasMac && !waking) View.VISIBLE else View.GONE
-        offlineWakeBtn.isEnabled = hasMac && !waking
-        offlineRetryBtn.text = s.retryConnectBtn
-        offlineRetryBtn.visibility = if (waking) View.GONE else View.VISIBLE
-        offlineCancelWakeBtn.text = s.wolCancelBtn
-        offlineCancelWakeBtn.visibility = if (waking) View.VISIBLE else View.GONE
-    }
-
-    private fun showOfflineStageForHost(sh: SavedHost) {
-        if (wakingOfflineHost?.hostId != sh.hostId) {
-            wakePollingJob?.cancel()
-            wakePollingJob = null
-            wakingOfflineHost = null
-        }
-        closeAllMonitorSettings()
-        isCurrentHostConnected = false
-        currentHost = null
-        lastConnectedIp = ""
-        lastMonitors = emptyList()
-        lastSources = null
-        lastDisplayState = null
-        hostUpdateStatus = HostUpdateStatus()
-        updateHostUpdateBannerUi()
-        displayCanvas.clearThumbnails()
-        displayCanvas.setState(emptyList(), emptySet(), HostColorStore.colorIntForHost(this, sh.hostId))
-        sourcesContainer.removeAllViews()
-        val s = AppI18n.s(this)
-        appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, 0, if (isAppWindowsExpanded) "▴" else "▾")
-        updateDisplayControlUi(
-            DisplayState(vddAvailable = false, arOnlyMode = false, virtualCount = 0, physicalActiveCount = 0, physicalBlackout = false)
-        )
-        updateBulkMonitorButton()
-        updateAudioControlUi()
-        updatePcKbControlUi()
-        showOnboardingCard(false)
-        showOfflineHostCard(sh)
-        statusText.text = AppI18n.fmt(s.offlineCardTitleFmt, sh.name)
-        updateHostTabsUi()
-    }
-
-    private fun dismissOfflineWakeTab() {
-        wakePollingJob?.cancel()
-        wakePollingJob = null
-        wakingOfflineHost = null
-        selectedOfflineHost = null
-        showOfflineHostCard(null)
-        if (!isCurrentHostConnected) {
-            val s = AppI18n.s(this)
-            val hasPairedSaved = HostStore.loadAll(prefs).any { !it.token.isNullOrEmpty() }
-            showOnboardingCard(!hasPairedSaved)
-            statusText.text = if (hasPairedSaved) s.noOnlinePcSavedHint else s.notConnectedHint
-        }
-        updateHostTabsUi()
-    }
-
-    private fun cancelWakePolling() {
-        wakePollingJob?.cancel()
-        wakePollingJob = null
-        wakingOfflineHost = null
-        val sh = selectedOfflineHost
-        if (sh != null) {
-            showOfflineHostCard(sh)
-            statusText.text = AppI18n.fmt(AppI18n.s(this).offlineCardTitleFmt, sh.name)
-        }
-        updateHostTabsUi()
-    }
-
-    private fun retryOfflineHostConnection(sh: SavedHost) {
-        val s = AppI18n.s(this)
-        statusText.text = AppI18n.fmt(s.tryingConnectFmt, sh.name)
-        scope.launch {
-            val found = withContext(Dispatchers.IO) {
-                HostDiscovery.probeSavedHostFast(sh, 1000)
-            }
-            if (found != null) {
-                connectToHost(found)
-            } else {
-                statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectFailedFmt, sh.name)
-            }
-        }
-    }
-
-    private fun triggerOfflineHostFromPicker(sh: SavedHost) {
-        if (sh.macs.isNotEmpty()) {
-            startWakeOnLanFlow(sh, showStageIfDisconnected = true)
-            return
-        }
+    private fun retrySavedHostFromPicker(sh: SavedHost) {
         val s = AppI18n.s(this)
         if (!isCurrentHostConnected) {
             statusText.text = AppI18n.fmt(s.tryingConnectFmt, sh.name)
@@ -3693,103 +3605,14 @@ class LauncherActivity : AppCompatActivity() {
             }
             if (found != null) {
                 connectToHost(found)
-            } else if (!isCurrentHostConnected) {
-                showOfflineStageForHost(sh)
             } else {
-                val lastIp = sh.addresses.firstOrNull { !it.startsWith("100.") } ?: sh.addresses.firstOrNull() ?: "-"
-                Toast.makeText(
-                    this@LauncherActivity,
-                    AppI18n.fmt(AppI18n.s(this@LauncherActivity).offlineCardNoMacSubtitleFmt, lastIp),
-                    Toast.LENGTH_LONG
-                ).show()
+                val msg = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectFailedFmt, sh.name)
+                if (!isCurrentHostConnected) {
+                    statusText.text = msg
+                } else {
+                    Toast.makeText(this@LauncherActivity, msg, Toast.LENGTH_SHORT).show()
+                }
             }
-        }
-    }
-
-    private fun startWakeOnLanFlow(sh: SavedHost, showStageIfDisconnected: Boolean = true) {
-        if (sh.macs.isEmpty()) return
-        wakePollingJob?.cancel()
-        wakingOfflineHost = sh
-        val s = AppI18n.s(this)
-        if (!isCurrentHostConnected && showStageIfDisconnected) {
-            showOfflineStageForHost(sh)
-        } else {
-            Toast.makeText(
-                this,
-                AppI18n.fmt(s.wolSentBgToastFmt, sh.name),
-                Toast.LENGTH_SHORT
-            ).show()
-            updateHostTabsUi()
-        }
-        val burstDelaysMs = setOf(0L, 2000L, 5000L, 15000L, 30000L, 45000L)
-        wakePollingJob = scope.launch {
-            if (selectedOfflineHost?.hostId == sh.hostId) {
-                showOfflineHostCard(sh)
-            }
-            val startMs = System.currentTimeMillis()
-            var nextBurstIdx = 0
-            val burstThresholds = burstDelaysMs.sorted()
-            val timeoutMs = 120_000L
-            while (isActive) {
-                val elapsedMs = System.currentTimeMillis() - startMs
-                if (elapsedMs >= timeoutMs) {
-                    wakePollingJob = null
-                    wakingOfflineHost = null
-                    val uiS = AppI18n.s(this@LauncherActivity)
-                    if (!isCurrentHostConnected || selectedOfflineHost?.hostId == sh.hostId) {
-                        if (selectedOfflineHost?.hostId == sh.hostId) {
-                            showOfflineHostCard(sh)
-                        }
-                        statusText.text = AppI18n.fmt(uiS.wolTimeoutStatusFmt, sh.name)
-                    } else {
-                        Toast.makeText(
-                            this@LauncherActivity,
-                            AppI18n.fmt(uiS.wolTimeoutStatusFmt, sh.name),
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                    updateHostTabsUi()
-                    return@launch
-                }
-                while (nextBurstIdx < burstThresholds.size && elapsedMs >= burstThresholds[nextBurstIdx]) {
-                    nextBurstIdx++
-                    withContext(Dispatchers.IO) {
-                        Desk2XRProtocol.sendWakeOnLanBurst(sh.macs, sh.addresses, sh.wolBroadcasts)
-                    }
-                }
-                if (!isCurrentHostConnected || selectedOfflineHost?.hostId == sh.hostId) {
-                    val sec = (elapsedMs / 1000L).toInt()
-                    statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolWakingStatusFmt, sh.name, sec)
-                }
-                val found = withContext(Dispatchers.IO) {
-                    HostDiscovery.probeSavedHostFast(sh, 850)
-                        ?: HostDiscovery.discoverAll(
-                            this@LauncherActivity,
-                            listOf(sh),
-                            includeSubnetSweepFallback = false
-                        ).firstOrNull { it.hostId == sh.hostId }
-                }
-                if (found != null) {
-                    wakePollingJob = null
-                    wakingOfflineHost = null
-                    upsertOnlineHost(found)
-                    if (!isCurrentHostConnected || selectedOfflineHost?.hostId == sh.hostId) {
-                        connectToHost(found)
-                    } else {
-                        Toast.makeText(
-                            this@LauncherActivity,
-                            AppI18n.fmt(AppI18n.s(this@LauncherActivity).wolBootedOnlineToastFmt, found.name),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        updateHostTabsUi()
-                    }
-                    return@launch
-                }
-                delay(2500L)
-            }
-        }
-        if (selectedOfflineHost?.hostId == sh.hostId) {
-            showOfflineHostCard(sh)
         }
     }
 
@@ -3798,7 +3621,7 @@ class LauncherActivity : AppCompatActivity() {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1002)
             return
         }
-        QrScannerDialog(this) { payload ->
+        QrScannerDialog(this, onManualIpRequested = { promptManualIpDialog() }) { payload ->
             pairWithQrPayload(payload)
         }.show()
     }
@@ -3879,8 +3702,6 @@ class LauncherActivity : AppCompatActivity() {
                     hostId = pr.hostId,
                     name = pr.name,
                     addresses = mergedAddrs,
-                    macs = (targetHost.macs + pr.macs).distinct(),
-                    wolBroadcasts = (targetHost.wolBroadcasts + pr.wolBroadcasts).distinct(),
                 )
                 if (pr.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
                     selectedCodec = pr.recommendedCodec!!
@@ -3950,66 +3771,72 @@ class LauncherActivity : AppCompatActivity() {
         if (!::spkBtn.isInitialized) return
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
-        val otherAudio = AudioBridge.isActiveForOtherHost(curKey)
-        spkBtn.iconActive = AudioBridge.speakerOn
-        spkBtn.activeOnOtherHost = AudioBridge.speakerOn && otherAudio
-        spkBtn.contentDescription = if (AudioBridge.speakerOn) s.pcAudioOn else s.pcAudioOff
+        val spkOnHere = AudioBridge.isSpeakerOn(curKey)
+        val micOnHere = AudioBridge.isMicOn(curKey)
+        val otherHosts = AudioBridge.otherActiveAudioHostNames(curKey)
+        val anyOtherActive = otherHosts.isNotEmpty()
+        val micElsewhere = AudioBridge.isMicActiveOnOtherHost(curKey)
+        val curVol = currentHostVolumePercent(curKey)
 
-        micBtn.iconActive = AudioBridge.micOn
-        micBtn.activeOnOtherHost = AudioBridge.micOn && otherAudio
-        micBtn.contentDescription = if (AudioBridge.micOn) s.micQuickOn else s.micQuickOff
+        spkBtn.iconActive = spkOnHere
+        spkBtn.activeOnOtherHost = !spkOnHere && anyOtherActive
+        spkBtn.contentDescription = if (spkOnHere) s.pcAudioOn else s.pcAudioOff
+
+        micBtn.iconActive = micOnHere
+        micBtn.activeOnOtherHost = !micOnHere && micElsewhere
+        micBtn.contentDescription = if (micOnHere) s.micQuickOn else s.micQuickOff
 
         if (::otherAudioHostLabel.isInitialized) {
-            if ((AudioBridge.speakerOn || AudioBridge.micOn) && otherAudio) {
-                val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
-                otherAudioHostLabel.text = "↳ $otherName"
+            if (anyOtherActive) {
+                otherAudioHostLabel.text = "↳ " + otherHosts.joinToString(", ")
                 otherAudioHostLabel.visibility = View.VISIBLE
             } else {
                 otherAudioHostLabel.visibility = View.GONE
             }
         }
         if (::volumeBarView.isInitialized) {
-            volumeBarView.percent = AudioBridge.volumePercent
-            volumeBarView.highlighted = AudioBridge.speakerOn
+            volumeBarView.percent = curVol
+            volumeBarView.highlighted = spkOnHere
         }
         if (::volumePctLabel.isInitialized) {
-            volumePctLabel.text = "${AudioBridge.volumePercent}%"
+            volumePctLabel.text = "${curVol}%"
             volumePctLabel.setTextColor(
-                Color.parseColor(if (AudioBridge.speakerOn) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_SECONDARY)
+                Color.parseColor(if (spkOnHere) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_SECONDARY)
             )
         }
     }
 
     private fun onSpkButtonClicked() {
         val curKey = currentHostKey()
-        if (AudioBridge.isActiveForOtherHost(curKey)) {
-            promptSwitchAudioSource(wantSpk = true, wantMic = AudioBridge.micOn)
-        } else {
-            val nextSpk = !AudioBridge.speakerOn
-            if (nextSpk && AudioBridge.volumePercent == 0) {
-                AudioBridge.setVolumePercent(100)
-                prefs.edit().putInt("audio_volume_pct", 100).apply()
+        val nextSpk = !AudioBridge.isSpeakerOn(curKey)
+        if (nextSpk && currentHostVolumePercent(curKey) == 0) {
+            AudioBridge.setVolumePercent(100, curKey)
+            prefs.edit().apply {
+                if (curKey.isNotEmpty()) putInt("audio_volume_pct_$curKey", 100)
+                putInt("audio_volume_pct", 100)
+                apply()
             }
-            applyAudioToggle(nextSpk, AudioBridge.micOn, AudioBridge.mutePcOn)
         }
+        applyAudioToggle(nextSpk, AudioBridge.isMicOn(curKey), AudioBridge.mutePcOn)
     }
 
     private fun onMicButtonClicked() {
-        if (!AudioBridge.micOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        val curKey = currentHostKey()
+        val micOnHere = AudioBridge.isMicOn(curKey)
+        if (!micOnHere && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
             return
         }
-        val curKey = currentHostKey()
-        if (AudioBridge.isActiveForOtherHost(curKey)) {
-            promptSwitchAudioSource(wantSpk = AudioBridge.speakerOn, wantMic = true)
+        if (!micOnHere && AudioBridge.isMicActiveOnOtherHost(curKey)) {
+            promptSwitchAudioSource(wantSpk = AudioBridge.isSpeakerOn(curKey), wantMic = true)
         } else {
-            applyAudioToggle(AudioBridge.speakerOn, !AudioBridge.micOn, AudioBridge.mutePcOn)
+            applyAudioToggle(AudioBridge.isSpeakerOn(curKey), !micOnHere, AudioBridge.mutePcOn)
         }
     }
 
     private fun promptSwitchAudioSource(wantSpk: Boolean, wantMic: Boolean) {
         val s = AppI18n.s(this)
-        val otherName = AudioBridge.currentHostName.ifEmpty { "PC" }
+        val otherName = AudioBridge.activeMicHostName().ifEmpty { AudioBridge.currentHostName.ifEmpty { "PC" } }
         val curName = currentHost?.name ?: currentHostKey()
         MaterialAlertDialogBuilder(this)
             .setTitle(AppI18n.fmt(s.switchAudioHostTitleFmt, otherName))
@@ -4022,7 +3849,11 @@ class LauncherActivity : AppCompatActivity() {
                 when (idx) {
                     0 -> applyAudioToggle(wantSpk, wantMic, AudioBridge.mutePcOn)
                     1 -> {
-                        prefs.edit().putBoolean("speaker_on", false).apply()
+                        val ed = prefs.edit().putBoolean("speaker_on", false)
+                        for (k in prefs.all.keys) {
+                            if (k.startsWith("speaker_on_")) ed.putBoolean(k, false)
+                        }
+                        ed.apply()
                         AudioBridge.stopAll()
                     }
                 }
@@ -4033,6 +3864,15 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun updatePcKbControlUi() {
         if (!::pcKbBtn.isInitialized) return
+        val devEnabled = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)
+        val showBtn = devEnabled || PcKeyboardBridge.isRunning
+        val vis = if (showBtn) View.VISIBLE else View.GONE
+        if (::pcKbDivider.isInitialized) {
+            pcKbDivider.visibility = vis
+        }
+        pcKbBtn.visibility = vis
+        if (!showBtn) return
+
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
         if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForOtherHost(curKey)) {
@@ -4048,7 +3888,7 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun startPcKbCapture(clipOnly: Boolean) {
+    private fun startPcKbCapture(clipOnly: Boolean, adbPort: Int = 0) {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -4056,15 +3896,11 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
-        if (lastDisplayState?.vddAvailable == false) {
-            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
-            statusText.text = s.vddRequiredForModeToast
-            return
-        }
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         PcKeyboardBridge.start(
             ip, port, token, this, currentHostKey(),
-            clipOnly = clipOnly, hostName = currentHost?.name ?: ""
+            clipOnly = clipOnly, hostName = currentHost?.name ?: "",
+            adbPort = adbPort
         )
         Toast.makeText(this, s.pcKbStartedToast, Toast.LENGTH_SHORT).show()
     }
@@ -4107,47 +3943,248 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
-        if (lastDisplayState?.vddAvailable == false) {
-            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
-            statusText.text = s.vddRequiredForModeToast
+        val isUsb = (currentHost?.isUsbWired == true || ip == "127.0.0.1")
+        if (isUsb && !XrDeveloperModeHelper.isUsbDebuggingEnabled(this)) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(s.devModeNeedUsbTitle)
+                .setMessage(s.devModeNeedUsbMsg)
+                .setPositiveButton(s.setupDevOpenDevOptionsBtn) { _, _ ->
+                    XrDeveloperModeHelper.openDeveloperOptionsSettings(this)
+                }
+                .setNegativeButton(s.cancelBtn, null)
+                .show()
             return
         }
-        PcKeyboardBridge.saveCurrentImeIfExternal(this)
-        val switchedNow = PcKeyboardBridge.trySelectImeSilently(this)
-        startPcKbCapture(clipOnly = false)
-        if (!switchedNow && !PcKeyboardBridge.isImeSelected(this)) {
-            displayStageFrame.postDelayed({
-                if (isFinishing || isDestroyed || !PcKeyboardBridge.isRunning || PcKeyboardBridge.clipboardOnly) {
-                    return@postDelayed
+        if (!isUsb && !XrDeveloperModeHelper.isWirelessDebuggingEnabled(this) &&
+            !XrDeveloperModeHelper.isUsbDebuggingEnabled(this)
+        ) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(s.devModeNeedWifiTitle)
+                .setMessage(s.devModeNeedWifiMsg)
+                .setPositiveButton(s.setupDevOpenDevOptionsBtn) { _, _ ->
+                    XrDeveloperModeHelper.openDeveloperOptionsSettings(this)
                 }
-                if (PcKeyboardBridge.isImeSelected(this) || PcKeyboardBridge.trySelectImeSilently(this)) {
-                    return@postDelayed
+                .setNegativeButton(s.cancelBtn, null)
+                .show()
+            return
+        }
+
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+        scope.launch {
+            val adbConnectPort = if (!isUsb && XrDeveloperModeHelper.isWirelessDebuggingEnabled(this@LauncherActivity)) {
+                withContext(Dispatchers.IO) {
+                    XrDeveloperModeHelper.discoverLocalAdbPort(
+                        this@LauncherActivity,
+                        "_adb-tls-connect._tcp.",
+                        700L
+                    )
                 }
-                if (!PcKeyboardBridge.isImeEnabled(this)) {
-                    PcKeyboardBridge.stop(restoreKeyboard = false)
-                    MaterialAlertDialogBuilder(this)
-                        .setTitle(s.pcKbSetupTitle)
-                        .setMessage(s.pcKbSetupMsg)
-                        .setPositiveButton(s.pcKbOpenSettingsBtn) { _, _ ->
-                            pendingImePickerOnResume = true
-                            try {
-                                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                            } catch (_: Exception) {
-                                pendingImePickerOnResume = false
-                            }
-                        }
-                        .setNeutralButton(s.pcKbClipOnlyBtn) { _, _ ->
-                            startPcKbCapture(clipOnly = true)
+            } else {
+                0
+            }
+            if (isFinishing || isDestroyed) return@launch
+
+            PcKeyboardBridge.saveCurrentImeIfExternal(this@LauncherActivity)
+            startPcKbCapture(clipOnly = false, adbPort = adbConnectPort)
+            if (isUsb) {
+                PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
+            }
+
+            val deadlineMs = android.os.SystemClock.uptimeMillis() + 2800L
+            while (!PcKeyboardBridge.capsReceived &&
+                PcKeyboardBridge.isRunning &&
+                android.os.SystemClock.uptimeMillis() < deadlineMs
+            ) {
+                delay(150L)
+            }
+            if (isFinishing || isDestroyed) return@launch
+
+            if (!isUsb && PcKeyboardBridge.isRunning && PcKeyboardBridge.capsReceived && !PcKeyboardBridge.mouseActive) {
+                PcKeyboardBridge.stop(restoreKeyboard = true, context = this@LauncherActivity)
+                if (!XrDeveloperModeHelper.isWirelessDebuggingEnabled(this@LauncherActivity)) {
+                    MaterialAlertDialogBuilder(this@LauncherActivity)
+                        .setTitle(s.devModeNeedWifiTitle)
+                        .setMessage(s.devModeNeedWifiMsg)
+                        .setPositiveButton(s.setupDevOpenDevOptionsBtn) { _, _ ->
+                            XrDeveloperModeHelper.openDeveloperOptionsSettings(this@LauncherActivity)
                         }
                         .setNegativeButton(s.cancelBtn, null)
                         .show()
                 } else {
-                    Toast.makeText(this, s.pcKbSelectPickerToast, Toast.LENGTH_LONG).show()
-                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-                    imm?.showInputMethodPicker()
+                    showWirelessAdbPairingDialog(ip, port, token)
                 }
-            }, 750L)
+                return@launch
+            }
+
+            if (PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive) {
+                if (!PcKeyboardBridge.isImeSelected(this@LauncherActivity)) {
+                    PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
+                }
+                delay(1200L)
+                if (isFinishing || isDestroyed || !PcKeyboardBridge.isRunning || PcKeyboardBridge.clipboardOnly) {
+                    return@launch
+                }
+                if (!PcKeyboardBridge.isImeSelected(this@LauncherActivity) &&
+                    !PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
+                ) {
+                    if (PcKeyboardBridge.isImeEnabled(this@LauncherActivity)) {
+                        Toast.makeText(
+                            this@LauncherActivity,
+                            AppI18n.s(this@LauncherActivity).pcKbSelectPickerToast,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
         }
+    }
+
+    private fun showWirelessAdbPairingDialog(hostIp: String, hostPort: Int, token: String) {
+        val s = AppI18n.s(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(4))
+        }
+
+        val stepsTv = TextView(this).apply {
+            text = s.wirelessAdbPairSteps
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setLineSpacing(dp(4).toFloat(), 1.0f)
+        }
+        container.addView(stepsTv)
+
+        val openDevBtn = makeButton(
+            s.wirelessAdbOpenDevBtn,
+            MonochromeTokens.SURFACE_CONTAINER_HIGH,
+            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+            cornerDp = 10,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE
+        ) {
+            XrDeveloperModeHelper.openDeveloperOptionsSettings(this)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        container.addView(openDevBtn)
+
+        val portStatusTv = TextView(this).apply {
+            text = s.wirelessAdbPortWait
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        container.addView(portStatusTv)
+
+        val inputsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        val portInput = EditText(this).apply {
+            hint = s.wirelessAdbPortHint
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(5))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val codeInput = EditText(this).apply {
+            hint = s.wirelessAdbCodeHint
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(6))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                leftMargin = dp(10)
+            }
+        }
+        inputsRow.addView(portInput)
+        inputsRow.addView(codeInput)
+        container.addView(inputsRow)
+
+        val errTv = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_DESTRUCTIVE))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        container.addView(errTv)
+
+        wirelessPairWatcherCleanup?.invoke()
+        wirelessPairWatcherCleanup = XrDeveloperModeHelper.watchLocalPairingPort(this) { detectedPort ->
+            portStatusTv.text = AppI18n.fmt(s.wirelessAdbPortFoundFmt, detectedPort)
+            portStatusTv.setTextColor(Color.parseColor("#A7F3D0"))
+            portInput.setText(detectedPort.toString())
+        }
+
+        val dlg = MaterialAlertDialogBuilder(this)
+            .setTitle(s.wirelessAdbPairTitle)
+            .setView(container)
+            .setPositiveButton(s.wirelessAdbPairBtn, null)
+            .setNegativeButton(s.cancelBtn, null)
+            .setOnDismissListener {
+                wirelessPairWatcherCleanup?.invoke()
+                wirelessPairWatcherCleanup = null
+            }
+            .create()
+
+        dlg.setOnShowListener {
+            val posBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            posBtn.setOnClickListener {
+                val pVal = portInput.text.toString().trim().toIntOrNull() ?: 0
+                val codeStr = codeInput.text.toString().trim()
+                if (pVal !in 1024..65535 || codeStr.length != 6 || !codeStr.all { it.isDigit() }) {
+                    errTv.text = s.wirelessAdbPairInvalidInput
+                    errTv.visibility = View.VISIBLE
+                    return@setOnClickListener
+                }
+                errTv.visibility = View.GONE
+                posBtn.isEnabled = false
+                posBtn.text = s.wirelessAdbPairingBusy
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        val connectPort = XrDeveloperModeHelper.discoverLocalAdbPort(
+                            this@LauncherActivity,
+                            "_adb-tls-connect._tcp.",
+                            500L
+                        )
+                        try {
+                            Desk2XRProtocol.pairHostWirelessAdb(hostIp, hostPort, token, pVal, codeStr, connectPort)
+                        } catch (e: Exception) {
+                            AdbPairResult(ok = false, connected = false, error = e.message ?: "error")
+                        }
+                    }
+                    if (!dlg.isShowing || isFinishing || isDestroyed) return@launch
+                    if (res.ok) {
+                        Toast.makeText(this@LauncherActivity, s.wirelessAdbPairSuccessToast, Toast.LENGTH_SHORT).show()
+                        dlg.dismiss()
+                        activatePcKbForCurrentHost()
+                    } else {
+                        val reason = res.detail.ifEmpty { res.error }.ifEmpty { "error" }
+                        errTv.text = AppI18n.fmt(s.wirelessAdbPairFailedFmt, reason)
+                        errTv.visibility = View.VISIBLE
+                        posBtn.isEnabled = true
+                        posBtn.text = s.wirelessAdbPairBtn
+                    }
+                }
+            }
+        }
+        dlg.show()
     }
 
     private fun currentHostKey(): String {
@@ -4167,14 +4204,33 @@ class LauncherActivity : AppCompatActivity() {
         return null
     }
 
+    private fun currentHostVolumePercent(hostKey: String = currentHostKey()): Int {
+        if (hostKey.isNotEmpty() && loadedHostVolumes.add(hostKey)) {
+            val prefKey = "audio_volume_pct_$hostKey"
+            if (prefs.contains(prefKey)) {
+                AudioBridge.setVolumePercent(
+                    prefs.getInt(prefKey, AudioBridge.getVolumePercent("")),
+                    hostKey,
+                    notify = false
+                )
+            }
+        }
+        return AudioBridge.getVolumePercent(hostKey)
+    }
+
     private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
-        prefs.edit().putBoolean("speaker_on", spk).apply()
+        val hKey = currentHostKey()
+        prefs.edit().apply {
+            if (hKey.isNotEmpty()) putBoolean("speaker_on_$hKey", spk)
+            putBoolean("speaker_on", spk)
+            apply()
+        }
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
         val token = currentToken() ?: ""
         AudioBridge.updateConfig(
             ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, spk, mic, mutePc,
-            context = this, hostId = currentHostKey(), hostName = currentHost?.name ?: ""
+            context = this, hostId = hKey, hostName = currentHost?.name ?: ""
         )
     }
 
@@ -4334,7 +4390,7 @@ class LauncherActivity : AppCompatActivity() {
                         currentHost = wired
                         lastConnectedIp = wired.ip
                         StreamWindowRegistry.notifyTransportChanged(currentHostKey(), wired.ip, token, wired.isUsbWired)
-                        if (AudioBridge.speakerOn || AudioBridge.micOn) {
+                        if (AudioBridge.isActiveForHost(wired.hostId)) {
                             AudioBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
                         }
                         PcKeyboardBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
@@ -4352,10 +4408,6 @@ class LauncherActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                         null
                     }
-                }
-                if (pingUpd != null && (pingUpd.macs.isNotEmpty() || pingUpd.wolBroadcasts.isNotEmpty())) {
-                    val hKey = currentHostKey()
-                    HostStore.updateWolInfo(prefs, hKey, pingUpd.macs, pingUpd.wolBroadcasts)
                 }
                 if (pingUpd != null && !isHostUpdatePolling &&
                     (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable || hostUpdateStatus.state != "idle")
@@ -4377,7 +4429,7 @@ class LauncherActivity : AppCompatActivity() {
                             currentHost = fallback
                             lastConnectedIp = fallback.ip
                             StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token, fallback.isUsbWired)
-                            if (AudioBridge.speakerOn || AudioBridge.micOn) {
+                            if (AudioBridge.isActiveForHost(fallback.hostId)) {
                                 AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
                             }
                             PcKeyboardBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
@@ -4927,11 +4979,16 @@ class LauncherActivity : AppCompatActivity() {
                     for (pid in oldPhysicalIds) {
                         StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(currentHostKey(), "monitor", pid))
                     }
-                    if (!AudioBridge.speakerOn && !AudioBridge.isActiveForOtherHost(currentHostKey())) {
-                        prefs.edit().putBoolean("speaker_on", true).apply()
+                    val arAudioHostKey = currentHostKey()
+                    if (!AudioBridge.isSpeakerOn(arAudioHostKey)) {
+                        prefs.edit().apply {
+                            if (arAudioHostKey.isNotEmpty()) putBoolean("speaker_on_$arAudioHostKey", true)
+                            putBoolean("speaker_on", true)
+                            apply()
+                        }
                         AudioBridge.updateConfig(
-                            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.micOn, true,
-                            context = this@LauncherActivity, hostId = currentHostKey(),
+                            ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, true, AudioBridge.isMicOn(arAudioHostKey), AudioBridge.mutePcOn,
+                            context = this@LauncherActivity, hostId = arAudioHostKey,
                             hostName = currentHost?.name ?: ""
                         )
                     }
@@ -5375,6 +5432,10 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun renderSources(ip: String, res: SourcesResult) {
         val hostKey = currentHostKey()
+        AudioBridge.updatePrimaryMonitorForHost(
+            hostKey,
+            res.monitors.firstOrNull { it.isPrimary }?.id
+        )
         val openMonIds = res.monitors
             .filter { StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id)) }
             .map { it.id }
@@ -5607,7 +5668,7 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("hostId", currentHost?.hostId ?: "")
             putExtra("hostName", currentHost?.name ?: "")
             putExtra("isUsbWired", currentHost?.isUsbWired == true || liveIp == "127.0.0.1")
-            putExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
+            putExtra("port", currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)
             putExtra("type", type)
             putExtra("id", id)
@@ -5617,6 +5678,7 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("codec", selectedCodec)
             putExtra("srcWidth", srcW)
             putExtra("srcHeight", srcH)
+            putExtra("is_primary", type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true)
             putExtra("showPlacementOverlay", showPlacementOverlay)
             if (showPlacementOverlay) {
                 putExtra("overlayMonitorsJson", encodeOverlayMonitorsJson(overlayMonitors))

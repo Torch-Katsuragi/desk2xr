@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "logger_win.hpp"
@@ -81,6 +82,23 @@ private:
     UsbBridgeStatus status_;
 
     static std::string find_adb_path() {
+        char exeBuf[MAX_PATH] = {};
+        DWORD exeLen = GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+        if (exeLen > 0 && exeLen < MAX_PATH) {
+            std::string exeStr(exeBuf, exeLen);
+            size_t slash = exeStr.find_last_of("\\/");
+            if (slash != std::string::npos) {
+                std::string exeDir = exeStr.substr(0, slash);
+                std::string bundledSub = exeDir + "\\adb\\adb.exe";
+                if (GetFileAttributesA(bundledSub.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return bundledSub;
+                }
+                std::string bundledSame = exeDir + "\\adb.exe";
+                if (GetFileAttributesA(bundledSame.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return bundledSame;
+                }
+            }
+        }
         char buf[MAX_PATH] = {};
         if (SearchPathA(nullptr, "adb.exe", nullptr, MAX_PATH, buf, nullptr) > 0) {
             return std::string(buf);
@@ -107,6 +125,8 @@ private:
     static bool is_usb_serial(const std::string& serial) {
         if (serial.empty()) return false;
         if (serial.find(':') != std::string::npos) return false;
+        if (serial.find("_adb-tls-") != std::string::npos) return false;
+        if (serial.find("._tcp") != std::string::npos) return false;
         if (serial.rfind("emulator-", 0) == 0) return false;
         if (serial.find("no serial") != std::string::npos) return false;
         return true;
@@ -373,6 +393,61 @@ private:
         closesocket(s);
     }
 
+    static bool exec_adb_shell_5037(const std::string& serial, const std::string& shellCmd, std::string& outText, int timeoutMs = 1800) {
+        outText.clear();
+        if (serial.empty()) return false;
+        bool timedOut = false;
+        bool connRefused = false;
+        SOCKET s = adb_connect_5037(timeoutMs, timedOut, connRefused);
+        if (s == INVALID_SOCKET) return false;
+        std::string dummy, err;
+        if (!adb_send_cmd(s, "host:transport:" + serial, timedOut) ||
+            !adb_read_reply(s, dummy, err, false, timedOut) ||
+            !adb_send_cmd(s, "shell:" + shellCmd, timedOut) ||
+            !adb_read_reply(s, dummy, err, false, timedOut)) {
+            closesocket(s);
+            return false;
+        }
+        char buf[1024];
+        while (outText.size() < 8192) {
+            int n = recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            size_t cap = 8192 - outText.size();
+            outText.append(buf, std::min(static_cast<size_t>(n), cap));
+        }
+        closesocket(s);
+        return true;
+    }
+
+    bool is_xr_usb_serial(const std::string& serial) {
+        {
+            std::lock_guard<std::mutex> lk(xrCacheMu_);
+            auto it = xrCache_.find(serial);
+            if (it != xrCache_.end()) {
+                return it->second;
+            }
+        }
+        std::string out;
+        bool ok = exec_adb_shell_5037(
+            serial,
+            "if [ -e /system_ext/framework/com.android.extensions.xr.jar ] || [ \"$(getprop ro.product.brand)\" = \"androidxr\" ]; then echo XR_OK; fi",
+            out,
+            1800
+        );
+        if (!ok) {
+            return false;
+        }
+        bool isXr = (out.find("XR_OK") != std::string::npos);
+        {
+            std::lock_guard<std::mutex> lk(xrCacheMu_);
+            xrCache_[serial] = isXr;
+        }
+        if (!isXr) {
+            DESK2XR_LOG_INFO("[usb] Skipping non-XR USB ADB device (%s)", serial.c_str());
+        }
+        return isXr;
+    }
+
     static void adb_grant_write_secure_settings(const std::string& serial) {
         if (serial.empty()) return;
         bool timedOut = false;
@@ -482,8 +557,11 @@ private:
                 std::string serial = line.substr(0, tab);
                 std::string state = line.substr(tab + 1);
                 if (state == "device" && is_usb_serial(serial)) {
-                    foundSerial = serial;
-                    break;
+                    if (is_xr_usb_serial(serial)) {
+                        foundSerial = serial;
+                        break;
+                    }
+                    continue;
                 }
                 if (state == "offline" && (is_usb_serial(serial) || serial.find("no serial") != std::string::npos)) {
                     sawOffline = true;
@@ -509,17 +587,19 @@ private:
         std::string lastErr = err;
 
         if (!foundSerial.empty()) {
-            std::string targetSpec = "tcp:" + std::to_string(port_);
+            std::string remoteSpec = "tcp:49152";
+            std::string localSpec = "tcp:" + std::to_string(port_);
+            std::string exactEntry = remoteSpec + " " + localSpec;
             std::string revList;
             bool revTimedOut = false;
             if (adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 3000)) {
-                if (revList.find(targetSpec) != std::string::npos) {
+                if (revList.find(exactEntry) != std::string::npos) {
                     reverseActive = true;
                 }
             }
             if (!reverseActive && !revTimedOut) {
                 std::string revOut;
-                std::string fwdCmd = "reverse:forward:" + targetSpec + ";" + targetSpec;
+                std::string fwdCmd = "reverse:forward:" + remoteSpec + ";" + localSpec;
                 if (adb_transport_query(foundSerial, fwdCmd, revOut, lastErr, false, revTimedOut, 3000)) {
                     reverseActive = true;
                     lastErr.clear();
@@ -566,6 +646,8 @@ private:
 
     bool loggedMissingAdb_ = false;
     bool loggedFoundAdb_ = false;
+    std::mutex xrCacheMu_;
+    std::unordered_map<std::string, bool> xrCache_;
 
     void run_loop() {
         while (running_.load()) {

@@ -62,6 +62,7 @@ enum class VirtualAspectRatio(val landscapeRatio: String, val portraitRatio: Str
     AR_16_10("16:10", "10:16"),
     AR_4_3("4:3", "3:4"),
     AR_21_9("21:9", "9:21"),
+    AR_32_9("32:9", "32:9"),
 }
 
 object VirtualResolutionMatrix {
@@ -85,8 +86,9 @@ object VirtualResolutionMatrix {
             VirtualAspectRatio.AR_16_10 -> s.aspect16x10
             VirtualAspectRatio.AR_4_3 -> s.aspect4x3
             VirtualAspectRatio.AR_21_9 -> s.aspect21x9
+            VirtualAspectRatio.AR_32_9 -> s.aspect32x9
         }
-        return if (portrait) "$base (${aspect.portraitRatio})" else base
+        return if (portrait && aspect != VirtualAspectRatio.AR_32_9) "$base (${aspect.portraitRatio})" else base
     }
 
     fun resolveDimensions(tier: VirtualResTier, aspect: VirtualAspectRatio, portrait: Boolean): Pair<Int, Int> {
@@ -96,27 +98,31 @@ object VirtualResolutionMatrix {
                 VirtualAspectRatio.AR_16_10 -> 1280 to 800
                 VirtualAspectRatio.AR_4_3 -> 1024 to 768
                 VirtualAspectRatio.AR_21_9 -> 1720 to 720
+                VirtualAspectRatio.AR_32_9 -> 2560 to 720
             }
             VirtualResTier.R900P -> when (aspect) {
                 VirtualAspectRatio.AR_16_9 -> 1600 to 900
                 VirtualAspectRatio.AR_16_10 -> 1600 to 1000
                 VirtualAspectRatio.AR_4_3 -> 1280 to 960
                 VirtualAspectRatio.AR_21_9 -> 2160 to 900
+                VirtualAspectRatio.AR_32_9 -> 3200 to 900
             }
             VirtualResTier.R1080P -> when (aspect) {
                 VirtualAspectRatio.AR_16_9 -> 1920 to 1080
                 VirtualAspectRatio.AR_16_10 -> 1920 to 1200
                 VirtualAspectRatio.AR_4_3 -> 1440 to 1080
                 VirtualAspectRatio.AR_21_9 -> 2560 to 1080
+                VirtualAspectRatio.AR_32_9 -> 3840 to 1080
             }
             VirtualResTier.R1440P -> when (aspect) {
                 VirtualAspectRatio.AR_16_9 -> 2560 to 1440
                 VirtualAspectRatio.AR_16_10 -> 2560 to 1600
                 VirtualAspectRatio.AR_4_3 -> 1920 to 1440
                 VirtualAspectRatio.AR_21_9 -> 3440 to 1440
+                VirtualAspectRatio.AR_32_9 -> 4096 to 1152
             }
         }
-        return if (portrait) (h to w) else (w to h)
+        return if (portrait && aspect != VirtualAspectRatio.AR_32_9) (h to w) else (w to h)
     }
 
     fun infer(width: Int, height: Int): InferredSelection {

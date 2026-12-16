@@ -13,6 +13,7 @@
 #include <dwmapi.h>
 #include "sys_bridge_win.hpp"
 #include "cursor_vis_win.hpp"
+#include "blackout_cursor_win.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -536,6 +537,11 @@ public:
         m_forceMouseOnNonPrimary = enable;
     }
 
+    void set_force_no_feedback(bool v) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_forceNoFeedback = v;
+    }
+
     bool verify_device_coverage(uint64_t topologyEpoch, RECT& outVirtualRect, RECT& outDeviceDisplayRect, bool& outCoversVirtual) {
         std::lock_guard<std::mutex> lk(m_mtx);
         bool ok = ensure_device_locked(topologyEpoch);
@@ -562,6 +568,10 @@ public:
         if (cmd == KDI_CMD_TOUCH_CANCEL) {
             if (rawParam < 0) {
                 cancel_session_locked(sessionId);
+                if (count_active_touch_slots_locked() == 0 && m_device && want_no_feedback_locked() != m_noFeedback) {
+                    DestroySyntheticPointerDevice(m_device);
+                    m_device = nullptr;
+                }
                 if (total_active_slots_locked() == 0) {
                     TouchCursorVisibility::instance().on_touch_cancel_all();
                 }
@@ -571,6 +581,10 @@ public:
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx >= 0) {
                 release_slot_locked(idx, true);
+            }
+            if (count_active_touch_slots_locked() == 0 && m_device && want_no_feedback_locked() != m_noFeedback) {
+                DestroySyntheticPointerDevice(m_device);
+                m_device = nullptr;
             }
             if (total_active_slots_locked() == 0) {
                 TouchCursorVisibility::instance().on_touch_cancel_all();
@@ -696,6 +710,10 @@ public:
                 inject_batch_locked(-1, 0);
             }
             release_slot_locked(idx, false);
+            if (count_active_touch_slots_locked() == 0 && m_device && want_no_feedback_locked() != m_noFeedback) {
+                DestroySyntheticPointerDevice(m_device);
+                m_device = nullptr;
+            }
             TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
         }
     }
@@ -788,11 +806,17 @@ private:
         return handles;
     }
 
+    bool want_no_feedback_locked() const {
+        return m_forceNoFeedback || BlackoutCursorManager::instance().is_physical_blackout_active();
+    }
+
     bool ensure_device_locked(uint64_t topologyEpoch) {
         RECT curVirt = query_virtual_desktop_rect();
         int actTouch = count_active_touch_slots_locked();
+        bool wantNoFeedback = want_no_feedback_locked();
 
-        if (m_device && (!EqualRect(&curVirt, &m_virtualRect) || topologyEpoch != m_topologyEpoch) && actTouch == 0) {
+        if (m_device && (!EqualRect(&curVirt, &m_virtualRect) || topologyEpoch != m_topologyEpoch ||
+                         wantNoFeedback != m_noFeedback) && actTouch == 0) {
             DestroySyntheticPointerDevice(m_device);
             m_device = nullptr;
             m_deviceDisplayRect = {};
@@ -812,7 +836,11 @@ private:
 
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto beforeHandles = snapshot_pointer_handles();
-            HSYNTHETICPOINTERDEVICE cand = CreateSyntheticPointerDevice(PT_TOUCH, MAX_SLOTS, POINTER_FEEDBACK_DEFAULT);
+            HSYNTHETICPOINTERDEVICE cand = CreateSyntheticPointerDevice(
+                PT_TOUCH,
+                MAX_SLOTS,
+                wantNoFeedback ? POINTER_FEEDBACK_NONE : POINTER_FEEDBACK_DEFAULT
+            );
             if (!cand) break;
 
             RECT devRc{};
@@ -853,6 +881,7 @@ private:
         }
 
         m_device = chosen;
+        m_noFeedback = wantNoFeedback;
         m_deviceDisplayRect = chosenDispRc;
         m_hasDeviceRect = chosenHasRect;
         m_coversVirtual = chosenCoversVirtual;
@@ -1023,6 +1052,8 @@ private:
     uint64_t m_topologyEpoch = 0;
     bool m_forceMouseOnNegativeCoords = false;
     bool m_forceMouseOnNonPrimary = false;
+    bool m_noFeedback = false;
+    bool m_forceNoFeedback = false;
     Slot m_slots[MAX_SLOTS]{};
 };
 

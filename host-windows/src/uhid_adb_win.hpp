@@ -14,16 +14,19 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "qos_win.hpp"
@@ -138,11 +141,12 @@ public:
     UhidAdbBridge(const UhidAdbBridge&) = delete;
     UhidAdbBridge& operator=(const UhidAdbBridge&) = delete;
 
-    bool start(const std::string& clientIp, const std::string& adbPathHint) {
+    bool start(const std::string& clientIp, const std::string& adbPathHint, int clientAdbPort = 0) {
         stop();
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             m_clientIp = clientIp;
+            m_clientAdbPort = clientAdbPort;
             m_adbPath = adbPathHint.empty() ? find_adb_exe() : adbPathHint;
             m_pendingDx = 0;
             m_pendingDy = 0;
@@ -386,12 +390,31 @@ private:
     static bool is_usb_serial(const std::string& serial) {
         if (serial.empty()) return false;
         if (serial.find(':') != std::string::npos) return false;
+        if (serial.find("_adb-tls-") != std::string::npos) return false;
+        if (serial.find("._tcp") != std::string::npos) return false;
         if (serial.rfind("emulator-", 0) == 0) return false;
         if (serial.find("no serial") != std::string::npos) return false;
         return true;
     }
 
     static std::string find_adb_exe() {
+        char exeBuf[MAX_PATH]{};
+        DWORD exeLen = GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+        if (exeLen > 0 && exeLen < MAX_PATH) {
+            std::string exeStr(exeBuf, exeLen);
+            size_t slash = exeStr.find_last_of("\\/");
+            if (slash != std::string::npos) {
+                std::string exeDir = exeStr.substr(0, slash);
+                std::string bundledSub = exeDir + "\\adb\\adb.exe";
+                if (GetFileAttributesA(bundledSub.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return bundledSub;
+                }
+                std::string bundledSame = exeDir + "\\adb.exe";
+                if (GetFileAttributesA(bundledSame.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return bundledSame;
+                }
+            }
+        }
         char buf[MAX_PATH]{};
         if (SearchPathA(nullptr, "adb.exe", nullptr, MAX_PATH, buf, nullptr) > 0) {
             return std::string(buf);
@@ -587,11 +610,58 @@ private:
         return out;
     }
 
-    static std::string pick_best_serial(const std::string& devOut, const std::string& clientIp) {
+    static bool is_valid_ipv4_non_loopback(const std::string& ip) {
+        if (ip.empty() || ip == "127.0.0.1") return false;
+        int dots = 0;
+        int seg = -1;
+        for (unsigned char uc : ip) {
+            char c = static_cast<char>(uc);
+            if (c == '.') {
+                if (seg < 0 || seg > 255) return false;
+                dots++;
+                seg = -1;
+            } else if (c >= '0' && c <= '9') {
+                seg = (seg < 0) ? (c - '0') : (seg * 10 + (c - '0'));
+                if (seg > 255) return false;
+            } else {
+                return false;
+            }
+        }
+        return dots == 3 && seg >= 0 && seg <= 255;
+    }
+
+    static bool is_xr_device_serial_live(const std::string& serial) {
+        if (serial.empty()) return false;
+        static std::mutex cacheMtx;
+        static std::unordered_map<std::string, bool> cache;
+        {
+            std::lock_guard<std::mutex> lk(cacheMtx);
+            auto it = cache.find(serial);
+            if (it != cache.end()) return it->second;
+        }
+        std::string out;
+        if (!exec_adb_shell_5037(
+                serial,
+                "if [ -e /system_ext/framework/com.android.extensions.xr.jar ] || [ \"$(getprop ro.product.brand)\" = \"androidxr\" ]; then echo XR_OK; fi",
+                out,
+                1800)) {
+            return false;
+        }
+        bool isXr = (out.find("XR_OK") != std::string::npos);
+        {
+            std::lock_guard<std::mutex> lk(cacheMtx);
+            cache[serial] = isXr;
+        }
+        return isXr;
+    }
+
+    static std::string pick_best_serial(
+        const std::string& devOut,
+        const std::string& clientIp,
+        const std::function<bool(const std::string&)>& xrFilter = is_xr_device_serial_live
+    ) {
         std::string usbSerial;
         std::string ipMatchSerial;
-        std::string tlsSerial;
-        std::string anyWireless;
 
         std::istringstream iss(devOut);
         std::string line;
@@ -605,41 +675,46 @@ private:
             std::string state = line.substr(tab + 1);
             if (state != "device") continue;
             if (is_usb_serial(serial)) {
-                if (usbSerial.empty()) usbSerial = serial;
-            } else {
-                if (!clientIp.empty() && clientIp != "127.0.0.1" && serial.rfind(clientIp + ":", 0) == 0) {
-                    if (ipMatchSerial.empty()) ipMatchSerial = serial;
-                } else if (serial.find("_adb-tls-connect._tcp") != std::string::npos) {
-                    if (tlsSerial.empty()) tlsSerial = serial;
-                } else if (anyWireless.empty()) {
-                    anyWireless = serial;
+                if (usbSerial.empty() && (!xrFilter || xrFilter(serial))) {
+                    usbSerial = serial;
+                }
+            } else if (!clientIp.empty() && clientIp != "127.0.0.1" && serial.rfind(clientIp + ":", 0) == 0) {
+                if (ipMatchSerial.empty() && (!xrFilter || xrFilter(serial))) {
+                    ipMatchSerial = serial;
                 }
             }
         }
-        if (!usbSerial.empty()) return usbSerial;
+        if (clientIp == "127.0.0.1") {
+            return usbSerial;
+        }
         if (!ipMatchSerial.empty()) return ipMatchSerial;
-        if (!tlsSerial.empty()) return tlsSerial;
-        return anyWireless;
+        return usbSerial;
     }
 
     std::string resolve_adb_serial() {
+        if (!m_clientIp.empty() && m_clientIp != "127.0.0.1" &&
+            m_clientAdbPort >= 1024 && m_clientAdbPort <= 65535 && !m_adbPath.empty()) {
+            std::string connOut;
+            run_adb_cli(m_adbPath, "connect " + m_clientIp + ":" + std::to_string(m_clientAdbPort), connOut, 2500);
+        }
         std::string devs = query_devices_list(m_adbPath);
         std::string serial = pick_best_serial(devs, m_clientIp);
         if (!serial.empty()) return serial;
 
-        if (!m_adbPath.empty()) {
+        if (!m_adbPath.empty() && is_valid_ipv4_non_loopback(m_clientIp)) {
             std::string mdnsOut;
             if (run_adb_cli(m_adbPath, "mdns services", mdnsOut, 1500) == 0) {
                 std::istringstream iss(mdnsOut);
                 std::string line;
+                const std::string ipPrefix = m_clientIp + ":";
                 while (std::getline(iss, line)) {
                     if (line.find("_adb-tls-connect._tcp") == std::string::npos) continue;
                     std::istringstream ls(line);
                     std::string svc, typ, addr;
                     ls >> svc >> typ >> addr;
-                    if (!addr.empty() && addr.find(':') != std::string::npos) {
+                    if (addr.rfind(ipPrefix, 0) == 0) {
                         std::string connOut;
-                        run_adb_cli(m_adbPath, "connect " + addr, connOut, 2000);
+                        run_adb_cli(m_adbPath, "connect " + addr, connOut, 2500);
                     }
                 }
                 devs = query_devices_list(m_adbPath);
@@ -648,6 +723,142 @@ private:
         }
         return serial;
     }
+
+public:
+    static bool pair_wireless_adb(
+        const std::string& adbPathHint,
+        const std::string& clientIp,
+        int pairPort,
+        const std::string& sixDigitCode,
+        int connectPort,
+        bool& outConnected,
+        std::string& outDetail
+    ) {
+        outConnected = false;
+        outDetail.clear();
+        if (!is_valid_ipv4_non_loopback(clientIp)) {
+            outDetail = "invalid_client_ip";
+            return false;
+        }
+        if (pairPort < 1024 || pairPort > 65535) {
+            outDetail = "invalid_pair_port";
+            return false;
+        }
+        if (sixDigitCode.size() != 6 ||
+            !std::all_of(sixDigitCode.begin(), sixDigitCode.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            outDetail = "invalid_pairing_code";
+            return false;
+        }
+        std::string adbPath = adbPathHint.empty() ? find_adb_exe() : adbPathHint;
+        if (adbPath.empty()) {
+            outDetail = "adb_not_found";
+            return false;
+        }
+
+        query_devices_list(adbPath);
+        std::string pairOut;
+        int rc = run_adb_cli(
+            adbPath,
+            "pair " + clientIp + ":" + std::to_string(pairPort) + " " + sixDigitCode,
+            pairOut,
+            8000
+        );
+        while (!pairOut.empty() && (pairOut.back() == '\r' || pairOut.back() == '\n' || pairOut.back() == ' ')) {
+            pairOut.pop_back();
+        }
+        bool ok = (rc == 0) &&
+            (pairOut.find("Successfully paired") != std::string::npos || pairOut.find("paired to") != std::string::npos);
+        if (!ok) {
+            outDetail = pairOut.empty() ? "adb_pair_failed" : pairOut;
+            return false;
+        }
+
+        if (connectPort >= 1024 && connectPort <= 65535) {
+            std::string connOut;
+            run_adb_cli(adbPath, "connect " + clientIp + ":" + std::to_string(connectPort), connOut, 2500);
+        } else {
+            std::string mdnsOut;
+            if (run_adb_cli(adbPath, "mdns services", mdnsOut, 1500) == 0) {
+                std::istringstream iss(mdnsOut);
+                std::string line;
+                const std::string ipPrefix = clientIp + ":";
+                while (std::getline(iss, line)) {
+                    if (line.find("_adb-tls-connect._tcp") == std::string::npos) continue;
+                    std::istringstream ls(line);
+                    std::string svc, typ, addr;
+                    ls >> svc >> typ >> addr;
+                    if (addr.rfind(ipPrefix, 0) == 0) {
+                        std::string connOut;
+                        run_adb_cli(adbPath, "connect " + addr, connOut, 2500);
+                    }
+                }
+            }
+        }
+        std::string devs = query_devices_list(adbPath);
+        const std::string ipPrefix = clientIp + ":";
+        std::istringstream diss(devs);
+        std::string dline;
+        while (std::getline(diss, dline)) {
+            while (!dline.empty() && (dline.back() == '\r' || dline.back() == '\n' || dline.back() == ' ')) {
+                dline.pop_back();
+            }
+            auto tab = dline.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string ser = dline.substr(0, tab);
+            std::string st = dline.substr(tab + 1);
+            if (st == "device" && ser.rfind(ipPrefix, 0) == 0) {
+                outConnected = true;
+                break;
+            }
+        }
+        outDetail = pairOut;
+        return true;
+    }
+
+    static bool run_self_tests() {
+        const std::string fakeDevs =
+            "USB_XR_001\tdevice\n"
+            "USB_PHONE_002\tdevice\n"
+            "adb-OTHERPHONE._adb-tls-connect._tcp\tdevice\n"
+            "198.51.100.42:39999\tdevice\n"
+            "192.0.2.50:41234\tdevice\n";
+        auto allowAllXr = [](const std::string&) { return true; };
+        auto strictXr = [](const std::string& ser) {
+            return ser == "USB_XR_001" || ser == "192.0.2.50:41234";
+        };
+
+        // Never pick phone wireless or mismatched IP when targeting 192.0.2.99
+        const std::string onlyPhoneDevs =
+            "adb-OTHERPHONE._adb-tls-connect._tcp\tdevice\n"
+            "198.51.100.42:39999\tdevice\n";
+        if (!pick_best_serial(onlyPhoneDevs, "192.0.2.99", allowAllXr).empty()) {
+            return false;
+        }
+        // Wired 127.0.0.1 only picks USB XR serial
+        if (pick_best_serial(fakeDevs, "127.0.0.1", strictXr) != "USB_XR_001") {
+            return false;
+        }
+        // Wi-Fi 192.0.2.50 picks exact matching IP XR serial
+        if (pick_best_serial(fakeDevs, "192.0.2.50", strictXr) != "192.0.2.50:41234") {
+            return false;
+        }
+        // Non-XR USB device must be filtered out even on 127.0.0.1
+        if (!pick_best_serial("USB_PHONE_002\tdevice\n", "127.0.0.1", strictXr).empty()) {
+            return false;
+        }
+
+        // Validation guards in pair_wireless_adb
+        bool conn = false;
+        std::string detail;
+        if (pair_wireless_adb("", "127.0.0.1", 37000, "123456", 0, conn, detail)) return false;
+        if (pair_wireless_adb("", "192.0.2.50", 0, "123456", 0, conn, detail)) return false;
+        if (pair_wireless_adb("", "192.0.2.50", 37000, "12345", 0, conn, detail)) return false;
+        if (pair_wireless_adb("", "192.0.2.50", 37000, "12345a", 0, conn, detail)) return false;
+        if (pair_wireless_adb("", "192.0.2.50;calc", 37000, "123456", 0, conn, detail)) return false;
+        return !find_adb_exe().empty();
+    }
+
+private:
 
     bool open_hid_stream() {
         std::string serial = resolve_adb_serial();
@@ -813,6 +1024,7 @@ private:
     }
 
     std::string m_clientIp;
+    int m_clientAdbPort = 0;
     std::string m_adbPath;
     std::string m_lastSerial;
     std::string m_prevDefaultIme;

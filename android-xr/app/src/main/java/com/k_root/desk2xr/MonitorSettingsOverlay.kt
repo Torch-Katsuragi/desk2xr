@@ -127,9 +127,10 @@ class MonitorSettingsPageController(
             title = s.monitorAspectRatioRowTitle,
             summary = VirtualResolutionMatrix.labelForAspect(sel.aspect, sel.portrait, s),
             choices = VirtualAspectRatio.entries.map { ar ->
-                val (aw, ah) = VirtualResolutionMatrix.resolveDimensions(sel.tier, ar, sel.portrait)
+                val effPortrait = if (ar == VirtualAspectRatio.AR_32_9) false else sel.portrait
+                val (aw, ah) = VirtualResolutionMatrix.resolveDimensions(sel.tier, ar, effPortrait)
                 ExpandableChoiceItem(
-                    title = VirtualResolutionMatrix.labelForAspect(ar, sel.portrait, s),
+                    title = VirtualResolutionMatrix.labelForAspect(ar, effPortrait, s),
                     summary = "$aw × $ah",
                     selected = (ar == sel.aspect)
                 ) {
@@ -137,13 +138,15 @@ class MonitorSettingsPageController(
                 }
             }
         )
-        addSwitchRow(
-            title = s.monitorPortraitTitle,
-            summary = AppI18n.fmt(s.monitorPortraitSummaryFmt, curW, curH),
-            checked = sel.portrait
-        ) { nextPortrait ->
-            val (pw, ph) = VirtualResolutionMatrix.resolveDimensions(sel.tier, sel.aspect, nextPortrait)
-            onApplyResolution(pw, ph, curHz)
+        if (sel.aspect != VirtualAspectRatio.AR_32_9) {
+            addSwitchRow(
+                title = s.monitorPortraitTitle,
+                summary = AppI18n.fmt(s.monitorPortraitSummaryFmt, curW, curH),
+                checked = sel.portrait
+            ) { nextPortrait ->
+                val (pw, ph) = VirtualResolutionMatrix.resolveDimensions(sel.tier, sel.aspect, nextPortrait)
+                onApplyResolution(pw, ph, curHz)
+            }
         }
         val hzChoices = listOf(
             72 to s.hz72Recommended,

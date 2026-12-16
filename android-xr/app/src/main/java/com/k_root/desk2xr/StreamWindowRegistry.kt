@@ -1,10 +1,14 @@
 package com.k_root.desk2xr
 
 import android.app.ActivityManager
+import android.app.KeyguardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
@@ -25,6 +29,127 @@ object StreamWindowRegistry {
 
     @Volatile
     private var activeMouseDragRef: WeakReference<StreamWindowActivity>? = null
+
+    @Volatile
+    var isLauncherStarted: Boolean = false
+        private set
+
+    fun setLauncherStarted(started: Boolean, context: Context? = null) {
+        isLauncherStarted = started
+        if (started && context != null) {
+            val appContext = context.applicationContext
+            mainHandler.postDelayed({
+                if (isLauncherStarted) {
+                    purgeEvictedStreams(appContext)
+                }
+            }, 320L)
+        }
+    }
+
+    fun isDeviceInteractiveAndUnlocked(context: Context): Boolean {
+        val pm = context.getSystemService(PowerManager::class.java)
+        val km = context.getSystemService(KeyguardManager::class.java)
+        val interactive = pm == null || pm.isInteractive
+        val unlocked = km == null || !km.isKeyguardLocked
+        return interactive && unlocked
+    }
+
+    fun isAppTaskVisible(context: Context, targetTaskId: Int): Boolean {
+        if (targetTaskId <= 0) return false
+        val am = context.getSystemService(ActivityManager::class.java) ?: return false
+        for (task in am.appTasks) {
+            val info = try {
+                task.taskInfo
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (info.taskId == targetTaskId) {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+                    info.isVisible
+                } else {
+                    false
+                }
+            }
+        }
+        return false
+    }
+
+    fun hasAnyStartedDesk2XrWindow(exclude: StreamWindowActivity? = null): Boolean {
+        if (isLauncherStarted) return true
+        return active.values.any { ref ->
+            val a = ref.get()
+            a != null && a !== exclude && isAlive(a) && a.isActivityStarted
+        }
+    }
+
+    fun shouldAutoCloseStoppedStream(activity: StreamWindowActivity): Boolean {
+        if (!isAlive(activity) || activity.isActivityStarted || activity.isChangingConfigurations) {
+            return false
+        }
+        if (!isDeviceInteractiveAndUnlocked(activity)) return false
+        if (isAppTaskVisible(activity, activity.taskId)) return false
+        return hasAnyStartedDesk2XrWindow(exclude = activity)
+    }
+
+    fun purgeEvictedStreams(context: Context) {
+        purgeZombieTasks(context)
+        if (!isLauncherStarted || !isDeviceInteractiveAndUnlocked(context)) return
+        val nowMs = System.currentTimeMillis()
+        val nowUptime = SystemClock.uptimeMillis()
+        val toClose = HashSet<String>()
+
+        for ((uriStr, ref) in active.entries) {
+            if (isPendingLaunch(uriStr, nowMs)) continue
+            val act = ref.get()
+            if (act == null || !isAlive(act)) {
+                toClose.add(uriStr)
+            } else if (
+                !act.isActivityStarted &&
+                !act.isChangingConfigurations &&
+                act.stoppedAtUptimeMs > 0L &&
+                (nowUptime - act.stoppedAtUptimeMs) >= 250L &&
+                !isAppTaskVisible(context, act.taskId)
+            ) {
+                toClose.add(uriStr)
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+            val am = context.getSystemService(ActivityManager::class.java)
+            if (am != null) {
+                for (task in am.appTasks) {
+                    val info = try {
+                        task.taskInfo
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    if (!isStreamTask(info) || info.isVisible) continue
+                    val rawUri = info.baseIntent?.data
+                    val uriStr = rawUri?.buildUpon()?.clearQuery()?.build()?.toString().orEmpty()
+                    if (uriStr.isNotEmpty() && !isPendingLaunch(uriStr, nowMs)) {
+                        val live = active[uriStr]?.get()
+                        if (
+                            live == null ||
+                            !isAlive(live) ||
+                            (
+                                !live.isActivityStarted &&
+                                    !live.isChangingConfigurations &&
+                                    live.stoppedAtUptimeMs > 0L &&
+                                    (nowUptime - live.stoppedAtUptimeMs) >= 250L
+                                )
+                        ) {
+                            toClose.add(uriStr)
+                        }
+                    }
+                }
+            }
+        }
+
+        for (u in toClose) {
+            android.util.Log.i("Desk2XR", "Purging evicted/minimized XR stream window: $u")
+            close(context, Uri.parse(u))
+        }
+    }
 
     @Volatile
     var onSourceInvalidated: ((String) -> Unit)? = null
@@ -288,6 +413,34 @@ object StreamWindowRegistry {
 
     fun firstAliveActivity(): StreamWindowActivity? =
         active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) }
+
+    fun preferredAudioActivityForHost(hostKey: String, primaryMonitorId: String = ""): StreamWindowActivity? {
+        if (hostKey.isEmpty()) return null
+        val hostActs = active.entries.asSequence()
+            .mapNotNull { (uri, ref) ->
+                val act = ref.get()
+                if (isAlive(act) && act != null && act.matchesHostKey(hostKey)) uri to act else null
+            }
+            .toList()
+        if (hostActs.isEmpty()) return null
+
+        val monitors = hostActs.filter { it.second.isMonitorStream() }
+        if (monitors.isNotEmpty()) {
+            if (primaryMonitorId.isNotEmpty()) {
+                monitors.firstOrNull { it.second.sourceIdForRegistry() == primaryMonitorId }
+                    ?.let { return it.second }
+            }
+            monitors.firstOrNull { it.second.isPrimaryMonitor() }
+                ?.let { return it.second }
+            val prefUri = lastInteractedUri
+            if (prefUri.isNotEmpty()) {
+                monitors.firstOrNull { it.first == prefUri }
+                    ?.let { return it.second }
+            }
+            return monitors.first().second
+        }
+        return hostActs.first().second
+    }
 
     fun findFocusedRemoteStream(excludeHostKey: String): StreamWindowActivity? {
         if (PcKeyboardBridge.isExternalEditorActiveNow()) return null

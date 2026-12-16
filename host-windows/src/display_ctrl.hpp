@@ -780,8 +780,8 @@ public:
         AspectCandidateMode& outBest
     ) {
         if (modes.empty() || targetRatio <= 0.05) return false;
-        double clampedRatio = std::clamp(targetRatio, 0.35, 3.0);
-        int64_t safeAnchor = std::clamp<int64_t>(anchorArea, 750000LL, 4200000LL);
+        double clampedRatio = std::clamp(targetRatio, 0.35, 3.65);
+        int64_t safeAnchor = std::clamp<int64_t>(anchorArea, 750000LL, 4800000LL);
         double logAnchor = std::log(static_cast<double>(safeAnchor));
 
         double bestScore = 1e18;
@@ -789,7 +789,7 @@ public:
         for (const auto& m : modes) {
             if (m.width < 720 || m.height < 720) continue;
             int64_t area = static_cast<int64_t>(m.width) * static_cast<int64_t>(m.height);
-            if (area < 750000LL || area > 5200000LL) continue;
+            if (area < 750000LL || area > 5400000LL) continue;
             double mr = static_cast<double>(m.width) / static_cast<double>(m.height);
             double aspectErr = std::abs(std::log(mr / clampedRatio));
             double areaErr = std::abs(std::log(static_cast<double>(area)) - logAnchor);
@@ -802,6 +802,38 @@ public:
             }
         }
         return found;
+    }
+
+    static bool is_monitor_cloned_in_ccd(const MonitorSource& target) {
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(numPaths);
+        const DISPLAYCONFIG_PATH_INFO* targetPath = nullptr;
+        for (const auto& p : paths) {
+            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) &&
+                same_luid(p.targetInfo.adapterId, target.ccd_adapter_id) &&
+                p.targetInfo.id == target.ccd_target_id) {
+                targetPath = &p;
+                break;
+            }
+        }
+        if (!targetPath) return false;
+        int sharingCount = 0;
+        for (const auto& p : paths) {
+            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) &&
+                same_luid(p.sourceInfo.adapterId, targetPath->sourceInfo.adapterId) &&
+                p.sourceInfo.id == targetPath->sourceInfo.id) {
+                sharingCount++;
+            }
+        }
+        return sharingCount > 1;
     }
 
     bool adapt_monitor_aspect(
@@ -831,6 +863,14 @@ public:
         if (!target->is_virtual) {
             errOut = "not_virtual_monitor";
             return false;
+        }
+        if (is_monitor_cloned_in_ccd(*target)) {
+            outW = target->width;
+            outH = target->height;
+            outHz = target->refresh_hz;
+            outChanged = false;
+            DESK2XR_LOG_INFO("[display] Skipping aspect adaptation for %s while in duplicate/clone mode", target->id.c_str());
+            return true;
         }
 
         ensure_vdd_extra_resolutions_xml(true);
