@@ -64,6 +64,8 @@ data class SetupWizardStrings(
     val wirelessAdbPairInvalidInput: String = "Please enter the port and 6-digit pairing code shown on AURA",
     val wirelessAdbPairFailedFmt: String = "Pairing failed (%1\$s). Please check the code and port and try again.",
     val aspect32x9: String = "32:9 (Super Ultrawide)",
+    val appUpdatePlayBannerFmt: String = "AURA app update available on Google Play (Current: v%1\$s)",
+    val appUpdateOpenGithubBtn: String = "GitHub Releases",
 )
 
 data class AppSettingsStrings(
@@ -728,6 +730,8 @@ data class AppStrings(
     val wirelessAdbPairSuccessToast: String get() = settingsExtra.setupExtra.wirelessAdbPairSuccessToast
     val wirelessAdbPairInvalidInput: String get() = settingsExtra.setupExtra.wirelessAdbPairInvalidInput
     val wirelessAdbPairFailedFmt: String get() = settingsExtra.setupExtra.wirelessAdbPairFailedFmt
+    val appUpdatePlayBannerFmt: String get() = settingsExtra.setupExtra.appUpdatePlayBannerFmt
+    val appUpdateOpenGithubBtn: String get() = settingsExtra.setupExtra.appUpdateOpenGithubBtn
 }
 
 object AppI18n {
@@ -1353,6 +1357,8 @@ object AppI18n {
                 wirelessAdbPairInvalidInput = "画面に表示されたポート番号と 6 桁のペアリングコードを入力してください",
                 wirelessAdbPairFailedFmt = "ペアリングに失敗しました (%1\$s)。番号とポートをご確認の上もう一度お試しください。",
                 aspect32x9 = "32:9 (スーパーウルトラワイド)",
+                appUpdatePlayBannerFmt = "AURAアプリの更新が配信されています（現在 v%1\$s）",
+                appUpdateOpenGithubBtn = "GitHubを開く",
             ),
         ),
     )

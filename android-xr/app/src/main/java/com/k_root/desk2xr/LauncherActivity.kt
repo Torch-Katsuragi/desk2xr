@@ -41,6 +41,12 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.play.core.appupdate.AppUpdateInfo
+import com.google.android.play.core.appupdate.AppUpdateManager
+import com.google.android.play.core.appupdate.AppUpdateManagerFactory
+import com.google.android.play.core.appupdate.AppUpdateOptions
+import com.google.android.play.core.install.model.AppUpdateType
+import com.google.android.play.core.install.model.UpdateAvailability
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -115,6 +121,12 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var appUpdateBannerText: TextView
     private lateinit var appUpdateActionBtn: Button
     private var dismissedAppUpdateVer: String = ""
+    private var dismissedPlayUpdateVersionCode: Int = -1
+    private var appUpdateManager: AppUpdateManager? = null
+    private var playAvailableUpdateInfo: AppUpdateInfo? = null
+    @Volatile
+    private var githubLatestReleaseVer: String = ""
+    private var lastGithubReleaseCheckMs: Long = 0L
 
     private var selectedBitrateMbps = 50
     private var selectedFps = 60
@@ -239,6 +251,7 @@ class LauncherActivity : AppCompatActivity() {
         PcKeyboardBridge.addListener(pcKbListener)
         updateAudioControlUi()
         updatePcKbControlUi()
+        refreshAppUpdateAvailability()
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
         }
@@ -290,6 +303,7 @@ class LauncherActivity : AppCompatActivity() {
         refreshToggleStates()
         updateAudioControlUi()
         updatePcKbControlUi()
+        refreshAppUpdateAvailability()
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
         }
@@ -616,7 +630,7 @@ class LauncherActivity : AppCompatActivity() {
             Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
             cornerDp = 8
         ) {
-            openPlayStoreForAppUpdate()
+            onAppUpdateActionClicked()
         }
         val appUpdateDismissBtn = makeButton(
             "✕",
@@ -624,8 +638,7 @@ class LauncherActivity : AppCompatActivity() {
             Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
             cornerDp = 8
         ) {
-            dismissedAppUpdateVer = resolveNewestKnownReleaseVer()
-            updateAppUpdateBannerUi()
+            onAppUpdateDismissClicked()
         }.apply {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
@@ -1977,6 +1990,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         updateAudioControlUi()
         updatePcKbControlUi()
+        refreshAppUpdateAvailability()
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
         }
@@ -2585,11 +2599,22 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun isInstalledFromGooglePlay(): Boolean {
+        return try {
+            val src = packageManager.getInstallSourceInfo(packageName)
+            src.installingPackageName == "com.android.vending" ||
+                src.initiatingPackageName == "com.android.vending"
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun resolveNewestKnownReleaseVer(): String {
         val candidates = listOf(
             hostUpdateStatus.latestVersion,
             hostUpdateStatus.version,
-            currentHost?.version ?: ""
+            currentHost?.version ?: "",
+            githubLatestReleaseVer
         )
         var best = ""
         for (c in candidates) {
@@ -2599,6 +2624,75 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
         return best
+    }
+
+    private fun refreshAppUpdateAvailability() {
+        if (isInstalledFromGooglePlay()) {
+            try {
+                val mgr = appUpdateManager ?: AppUpdateManagerFactory.create(this).also {
+                    appUpdateManager = it
+                }
+                mgr.appUpdateInfo.addOnSuccessListener { info ->
+                    val avail = info.updateAvailability()
+                    playAvailableUpdateInfo = if (
+                        avail == UpdateAvailability.UPDATE_AVAILABLE ||
+                        avail == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS
+                    ) {
+                        info
+                    } else {
+                        null
+                    }
+                    runOnUiThread { updateAppUpdateBannerUi() }
+                }.addOnFailureListener {
+                    playAvailableUpdateInfo = null
+                    runOnUiThread { updateAppUpdateBannerUi() }
+                }
+            } catch (_: Throwable) {
+                playAvailableUpdateInfo = null
+                updateAppUpdateBannerUi()
+            }
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (now - lastGithubReleaseCheckMs > 30L * 60_000L) {
+            lastGithubReleaseCheckMs = now
+            scope.launch {
+                val fetched = withContext(Dispatchers.IO) {
+                    fetchGithubLatestReleaseVersion()
+                }
+                if (fetched.isNotEmpty()) {
+                    githubLatestReleaseVer = fetched
+                    updateAppUpdateBannerUi()
+                }
+            }
+        }
+    }
+
+    private fun fetchGithubLatestReleaseVersion(): String {
+        var conn: java.net.HttpURLConnection? = null
+        return try {
+            val url = java.net.URL("https://api.github.com/repos/Torch-Katsuragi/desk2xr/releases/latest")
+            conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = 4000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "Desk2XR-AndroidXR")
+            }
+            if (conn.responseCode != 200) return ""
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val match = Regex("\"tag_name\"\\s*:\\s*\"([^\"]+)\"").find(body) ?: return ""
+            val raw = match.groupValues[1].trim().removePrefix("v").removePrefix("V")
+            if (Desk2XRProtocol.parseSemverTriple(raw) != null) raw else ""
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun openPlayStoreForAppUpdate() {
@@ -2613,10 +2707,66 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun openGithubReleasesForAppUpdate() {
+        try {
+            startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://github.com/Torch-Katsuragi/desk2xr/releases/latest")
+                )
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, AppI18n.s(this).browserOpenFailedToast, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun onAppUpdateActionClicked() {
+        if (isInstalledFromGooglePlay()) {
+            val mgr = appUpdateManager
+            val info = playAvailableUpdateInfo
+            if (mgr != null && info != null && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) {
+                try {
+                    mgr.startUpdateFlowForResult(
+                        info,
+                        this,
+                        AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE),
+                        1009
+                    )
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+            openPlayStoreForAppUpdate()
+        } else {
+            openGithubReleasesForAppUpdate()
+        }
+    }
+
+    private fun onAppUpdateDismissClicked() {
+        if (isInstalledFromGooglePlay()) {
+            dismissedPlayUpdateVersionCode = playAvailableUpdateInfo?.availableVersionCode() ?: -1
+        } else {
+            dismissedAppUpdateVer = resolveNewestKnownReleaseVer()
+        }
+        updateAppUpdateBannerUi()
+    }
+
     private fun updateAppUpdateBannerUi() {
         if (!::appUpdateBanner.isInitialized) return
         val s = AppI18n.s(this)
         val myVer = installedAppVersionName()
+        if (isInstalledFromGooglePlay()) {
+            val info = playAvailableUpdateInfo
+            val show = info != null && info.availableVersionCode() != dismissedPlayUpdateVersionCode
+            if (!show) {
+                appUpdateBanner.visibility = View.GONE
+                return
+            }
+            appUpdateBanner.visibility = View.VISIBLE
+            appUpdateBannerText.text = AppI18n.fmt(s.appUpdatePlayBannerFmt, myVer.ifEmpty { "?" })
+            appUpdateActionBtn.text = s.appUpdateOpenPlayBtn
+            return
+        }
         val newest = resolveNewestKnownReleaseVer()
         val show = myVer.isNotEmpty() &&
             newest.isNotEmpty() &&
@@ -2628,7 +2778,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         appUpdateBanner.visibility = View.VISIBLE
         appUpdateBannerText.text = AppI18n.fmt(s.appUpdateBannerFmt, newest, myVer)
-        appUpdateActionBtn.text = s.appUpdateOpenPlayBtn
+        appUpdateActionBtn.text = s.appUpdateOpenGithubBtn
     }
 
     private fun checkHostUpdateFromSettings() {
