@@ -9,12 +9,14 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -38,7 +40,10 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -87,6 +92,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private var streamWaitBanner: TextView? = null
     private var placementOverlayView: View? = null
+    private var quickDeckWrap: FrameLayout? = null
+    private var deckCtrlBtn: TextView? = null
+    private var deckShiftBtn: TextView? = null
+    private var deckAltBtn: TextView? = null
+    private var deckWinBtn: TextView? = null
+    private var deckRightClickBtn: TextView? = null
+    private var deckAltTabBtn: TextView? = null
+    private var quickDeckEnabled = false
+    private val deckPacketQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>()
+    @Volatile
+    private var isHostProtoV2 = false
     private var placementOverlayActive = false
     private var placementOverlayDismissing = false
     private var overlayMonitorBoxes: List<OverlayMonitorBox> = emptyList()
@@ -111,6 +127,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     private var needKeyframe = true
     private val renderedFrames = AtomicInteger(0)
+    private val inFlightDecFrames = AtomicInteger(0)
+    private var wifiLowLatencyLock: WifiManager.WifiLock? = null
+    private val wifiLockGuard = Any()
     private val usbUpgradeProbing = AtomicBoolean(false)
     private var statsTickCount = 0
     private val submitPtsUs = LongArray(64)
@@ -123,6 +142,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var codecHeight = 0
     private var codecIsHevc = false
     private var codecIs10Bit = false
+    private var codecIsAv1 = false
     private var lastAppliedXrW = 0
     private var lastAppliedXrH = 0
     private var suppressAspectAdaptUntilMs = 0L
@@ -142,7 +162,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val touchSlotOwner = IntArray(10) { -1 }
     private var rightClickArmed = false
     private var activeTouchBtn: Short = 1
+    private var mouseDownSentBtn: Short = 0
     private var twoFingerRightArmed = false
+    private data class HeldDispatchKey(val vk: Int, val isExt: Boolean)
+    private val heldDispatchKeys = HashMap<Int, HeldDispatchKey>()
     private var isResettingIme = false
     private var softKbRequested = false
 
@@ -170,6 +193,37 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val evictionCheckRunnable = Runnable { checkAndAutoCloseIfEvicted() }
 
     private val rawKeyPacerLock = Any()
+    private val lastModTapUptimeByBit = HashMap<Int, Long>()
+    private var deckScrollRepeatRunnable: Runnable? = null
+    private val deckAltTabTimeoutRunnable = Runnable {
+        val hk = hostKeyForRegistry()
+        val cur = StreamWindowRegistry.getHostDeckState(hk)
+        if (cur.altTab) {
+            StreamWindowRegistry.setHostDeckState(hk, cur.copy(altTab = false))
+        }
+    }
+    private val deckHeartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (stopFlag.get() || isFinishing || isDestroyed) return
+            val st = StreamWindowRegistry.getHostDeckState(hostKeyForRegistry())
+            if (st.latched != 0 || st.altTab) {
+                enqueueDeckStateToHost(Desk2XRProtocol.TYPE_DECK_STATE, st.latched, st.locked, 0)
+                mainHandler.postDelayed(this, 900L)
+            }
+        }
+    }
+    private val deckStateListener: (String, StreamWindowRegistry.HostDeckState) -> Unit = { hk, st ->
+        if (hk == hostKeyForRegistry() && !isFinishing && !isDestroyed) {
+            updateQuickDeckButtonsUi()
+            mainHandler.removeCallbacks(deckHeartbeatRunnable)
+            if (st.latched != 0 || st.altTab) {
+                mainHandler.postDelayed(deckHeartbeatRunnable, 900L)
+            }
+            if (!st.altTab) {
+                mainHandler.removeCallbacks(deckAltTabTimeoutRunnable)
+            }
+        }
+    }
     private val lastSlotScheduledUptimeMs = LongArray(512)
     private var minGlobalRawKeyUptimeMs = 0L
     @Volatile
@@ -223,6 +277,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var reqBitrate = 50_000_000
     @Volatile
     private var reqCodec = "h264"
+    @Volatile
+    private var reqOstEnhance = true
+    @Volatile
+    private var reqTextSharpen = true
+    @Volatile
+    private var reqGrayscaleAa = false
     private var initSrcW = 1920
     private var initSrcH = 1080
     private var wasRestoredFromKill = false
@@ -245,12 +305,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         reqFps = intent.getIntExtra("fps", 60)
         reqBitrate = intent.getIntExtra("bitrate", 50_000_000)
         reqCodec = intent.getStringExtra("codec") ?: "h264"
+        reqOstEnhance = intent.getBooleanExtra("ostEnhance", MonitorControlPrefs.isOstEnhanceEnabled(this))
+        reqTextSharpen = intent.getBooleanExtra("textSharpen", MonitorControlPrefs.isTextSharpenEnabled(this))
+        reqGrayscaleAa = intent.getBooleanExtra("grayscaleAa", MonitorControlPrefs.isGrayscaleAaEnabled(this))
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
         touchInputEnabled = MonitorControlPrefs.isTouchEnabled(this, srcType, srcId, hostKey)
         preferTouchMode = MonitorControlPrefs.isPreferTouchMode(this, srcType, srcId, hostKey)
         aspectRatioLocked = MonitorControlPrefs.isAspectLocked(this, srcType, srcId, hostKey)
+        quickDeckEnabled = MonitorControlPrefs.isQuickDeckEnabled(this, srcType, srcId, hostKey)
         streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
         if (hostIp.isEmpty() || token.isEmpty()) {
             finishAndRemoveTask()
@@ -267,6 +331,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         StreamWindowRegistry.addListener(multiPcBorderListener)
+        StreamWindowRegistry.addDeckListener(deckStateListener)
         PcKeyboardBridge.addListener(kbBridgeCursorListener)
         ClipboardSyncCoordinator.init(this)
         PcKeyboardBridge.init(this)
@@ -552,6 +617,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         cancelCrossMonitorMouseDrag()
+        releaseLocalWindowHeldInputs(cancelTouchAndMouse = true)
         pushWindowFocusState(forceUnfocused = true)
     }
 
@@ -580,6 +646,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         stopFlag.set(true)
         isActivityStarted = false
         mainHandler.removeCallbacks(evictionCheckRunnable)
+        mainHandler.removeCallbacks(deckHeartbeatRunnable)
+        mainHandler.removeCallbacks(deckAltTabTimeoutRunnable)
+        stopDeckScrollRepeat()
         cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false
@@ -590,9 +659,39 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
         PcKeyboardBridge.removeListener(kbBridgeCursorListener)
         StreamWindowRegistry.removeListener(multiPcBorderListener)
+        StreamWindowRegistry.removeDeckListener(deckStateListener)
         StreamWindowRegistry.unregister(streamUriStr, this)
+        StreamWindowRegistry.clearHostDeckStateIfNoWindows(hostKeyForRegistry())
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
+        updateLowLatencyWifiLock(false)
+    }
+
+    private fun updateLowLatencyWifiLock(activeWifiStream: Boolean) {
+        synchronized(wifiLockGuard) {
+            if (activeWifiStream && Build.VERSION.SDK_INT >= 29) {
+                try {
+                    if (wifiLowLatencyLock == null) {
+                        val wm = applicationContext.getSystemService(WifiManager::class.java)
+                        @Suppress("DEPRECATION")
+                        wifiLowLatencyLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Desk2XR:LowLatencyStream")?.apply {
+                            setReferenceCounted(false)
+                        }
+                    }
+                    if (wifiLowLatencyLock?.isHeld == false) {
+                        wifiLowLatencyLock?.acquire()
+                    }
+                } catch (_: Exception) {
+                }
+            } else {
+                try {
+                    if (wifiLowLatencyLock?.isHeld == true) {
+                        wifiLowLatencyLock?.release()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     fun buildHostSessionSnapshot(curMonitor: MonitorItem? = null): MonitorSettingsCoordinator.SessionSnapshot {
@@ -631,8 +730,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             dismissPlacementOverlay()
             val ctrl = settingsPageCtrl ?: return@post
             settingsMonitorItem = monitor
-            clearTouchSlots()
-            enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            releaseLocalWindowHeldInputs(cancelTouchAndMouse = true)
             ctrl.bind(monitor, this, resetScroll = true)
             ctrl.rootView.visibility = View.VISIBLE
             ctrl.rootView.bringToFront()
@@ -677,6 +775,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun notifyStateChanged() {
         val cb = onStateChanged
         mainHandler.post {
+            updateQuickDeckButtonsUi()
             refreshOpenOverlayButtons()
             cb?.invoke()
         }
@@ -717,9 +816,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             if (!enabled) {
                 cancelCrossMonitorMouseDrag()
+                releaseLocalWindowHeldInputs(cancelTouchAndMouse = true)
                 isCrossStreamSelected = false
-                clearTouchSlots()
-                enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
             }
             isEffectiveWindowFocused = enabled && !isFinishing && !isDestroyed && (hasWindowFocus() || isCrossStreamSelected) && !isSettingsOverlayVisible()
             PcKeyboardBridge.refreshRemoteStreamFocusState()
@@ -784,6 +882,164 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             rightClickArmed = armed
             notifyStateChanged()
         }
+    }
+
+    fun setQuickDeckEnabledFromControl(enabled: Boolean) {
+        mainHandler.post {
+            quickDeckEnabled = enabled
+            MonitorControlPrefs.setQuickDeckEnabled(this, srcType, srcId, enabled, hostKey)
+            quickDeckWrap?.visibility = if (enabled) View.VISIBLE else View.GONE
+            updateSurfaceAspectRatio()
+            updateQuickDeckButtonsUi()
+            notifyStateChanged()
+        }
+    }
+
+    fun dispatchExternalHardwareKey(event: KeyEvent): Boolean {
+        if (!touchInputEnabled || isSettingsOverlayVisible()) return false
+        return dispatchKeyEvent(event)
+    }
+
+    private fun enqueueDeckStateToHost(type: Int, latched: Int, locked: Int, actionId: Int) {
+        if (isHostProtoV2) {
+            val payload = Desk2XRProtocol.buildDeckPayload(latched, locked, actionId)
+            deckPacketQueue.offer(type to payload)
+            sendQueue.offer(ByteArray(0))
+            return
+        }
+        if (type == Desk2XRProtocol.TYPE_DECK_ACTION && actionId != 0) {
+            dispatchV1FallbackDeckAction(actionId)
+        }
+    }
+
+    private fun dispatchV1FallbackDeckAction(actionId: Int) {
+        fun tapChord(modVk: Int, vk: Int, ext: Boolean = false) {
+            if (modVk != 0) sendVkEvent(modVk, true, false)
+            sendVkEvent(vk, true, ext)
+            mainHandler.postDelayed({
+                sendVkEvent(vk, false, ext)
+                if (modVk != 0) sendVkEvent(modVk, false, false)
+            }, 28L)
+        }
+        when (actionId) {
+            Desk2XRProtocol.ACT_ESC -> tapChord(0, 0x1B)
+            Desk2XRProtocol.ACT_TAB -> tapChord(0, 0x09)
+            Desk2XRProtocol.ACT_ENTER -> tapChord(0, 0x0D)
+            Desk2XRProtocol.ACT_BACKSPACE -> tapChord(0, 0x08)
+            Desk2XRProtocol.ACT_COPY -> tapChord(0xA2, 0x43)
+            Desk2XRProtocol.ACT_PASTE -> tapChord(0xA2, 0x56)
+            Desk2XRProtocol.ACT_CUT -> tapChord(0xA2, 0x58)
+            Desk2XRProtocol.ACT_UNDO -> tapChord(0xA2, 0x5A)
+            Desk2XRProtocol.ACT_REDO -> tapChord(0xA2, 0x59)
+            Desk2XRProtocol.ACT_SELECT_ALL -> tapChord(0xA2, 0x41)
+            Desk2XRProtocol.ACT_ALT_TAB_STEP -> tapChord(0xA4, 0x09)
+            Desk2XRProtocol.ACT_SNIP -> {
+                sendVkEvent(0x5B, true, true)
+                sendVkEvent(0xA0, true, false)
+                sendVkEvent(0x53, true, false)
+                mainHandler.postDelayed({
+                    sendVkEvent(0x53, false, false)
+                    sendVkEvent(0xA0, false, false)
+                    sendVkEvent(0x5B, false, true)
+                }, 32L)
+            }
+            Desk2XRProtocol.ACT_TASK_VIEW -> tapChord(0x5B, 0x09, true)
+        }
+    }
+
+    private fun handleModifierPillTap(bit: Int) {
+        val hk = hostKeyForRegistry()
+        val cur = StreamWindowRegistry.getHostDeckState(hk)
+        val now = SystemClock.uptimeMillis()
+        val prevTap = lastModTapUptimeByBit[bit] ?: 0L
+        lastModTapUptimeByBit[bit] = now
+
+        val isLatched = (cur.latched and bit) != 0
+        val isLocked = (cur.locked and bit) != 0
+        val next = when {
+            isLocked -> cur.copy(latched = cur.latched and bit.inv(), locked = cur.locked and bit.inv())
+            isLatched && (now - prevTap) <= 380L -> cur.copy(latched = cur.latched or bit, locked = cur.locked or bit)
+            isLatched -> cur.copy(latched = cur.latched and bit.inv(), locked = cur.locked and bit.inv())
+            else -> cur.copy(latched = cur.latched or bit)
+        }
+        StreamWindowRegistry.setHostDeckState(hk, next)
+        enqueueDeckStateToHost(Desk2XRProtocol.TYPE_DECK_STATE, next.latched, next.locked, 0)
+    }
+
+    private fun handleModifierPillLongPress(bit: Int) {
+        val hk = hostKeyForRegistry()
+        val cur = StreamWindowRegistry.getHostDeckState(hk)
+        val isLocked = (cur.locked and bit) != 0
+        val next = if (isLocked) {
+            cur.copy(latched = cur.latched and bit.inv(), locked = cur.locked and bit.inv())
+        } else {
+            cur.copy(latched = cur.latched or bit, locked = cur.locked or bit)
+        }
+        StreamWindowRegistry.setHostDeckState(hk, next)
+        enqueueDeckStateToHost(Desk2XRProtocol.TYPE_DECK_STATE, next.latched, next.locked, 0)
+    }
+
+    private fun triggerDeckAction(actionId: Int) {
+        val hk = hostKeyForRegistry()
+        val cur = StreamWindowRegistry.getHostDeckState(hk)
+        if (actionId == Desk2XRProtocol.ACT_ALT_TAB_STEP) {
+            val next = cur.copy(altTab = true)
+            StreamWindowRegistry.setHostDeckState(hk, next)
+            mainHandler.removeCallbacks(deckAltTabTimeoutRunnable)
+            mainHandler.postDelayed(deckAltTabTimeoutRunnable, 2400L)
+            enqueueDeckStateToHost(Desk2XRProtocol.TYPE_DECK_ACTION, next.latched, next.locked, actionId)
+            return
+        }
+        enqueueDeckStateToHost(Desk2XRProtocol.TYPE_DECK_ACTION, cur.latched, cur.locked, actionId)
+        val cleared = cur.copy(latched = cur.latched and cur.locked, altTab = false)
+        if (cleared != cur) {
+            StreamWindowRegistry.setHostDeckState(hk, cleared)
+        }
+    }
+
+    private fun stopDeckScrollRepeat() {
+        deckScrollRepeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        deckScrollRepeatRunnable = null
+    }
+
+    private fun startDeckScrollRepeat(delta: Int) {
+        stopDeckScrollRepeat()
+        val nx = if (hoverHistory.isNotEmpty()) hoverHistory.last().nx else 0.5f
+        val ny = if (hoverHistory.isNotEmpty()) hoverHistory.last().ny else 0.5f
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta.toShort(), nx, ny)
+        val runner = object : Runnable {
+            override fun run() {
+                if (stopFlag.get() || isFinishing || isDestroyed) return
+                val sx = if (hoverHistory.isNotEmpty()) hoverHistory.last().nx else 0.5f
+                val sy = if (hoverHistory.isNotEmpty()) hoverHistory.last().ny else 0.5f
+                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta.toShort(), sx, sy)
+                mainHandler.postDelayed(this, 75L)
+            }
+        }
+        deckScrollRepeatRunnable = runner
+        mainHandler.postDelayed(runner, 220L)
+    }
+
+    private fun styleDeckPill(btn: TextView?, baseLabel: String, active: Boolean, locked: Boolean = false) {
+        btn ?: return
+        btn.text = if (locked) "● $baseLabel" else baseLabel
+        btn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (active) "#E2E8F0" else "#202736"))
+            cornerRadius = dp(8).toFloat()
+            setStroke(dp(1), Color.parseColor(if (active) "#FFFFFF" else "#334155"))
+        }
+        btn.setTextColor(Color.parseColor(if (active) "#0B0E14" else "#E2E8F0"))
+    }
+
+    private fun updateQuickDeckButtonsUi() {
+        val st = StreamWindowRegistry.getHostDeckState(hostKeyForRegistry())
+        val s = AppI18n.s(this)
+        styleDeckPill(deckCtrlBtn, "Ctrl", (st.latched and Desk2XRProtocol.MOD_CTRL) != 0, (st.locked and Desk2XRProtocol.MOD_CTRL) != 0)
+        styleDeckPill(deckShiftBtn, "Shift", (st.latched and Desk2XRProtocol.MOD_SHIFT) != 0, (st.locked and Desk2XRProtocol.MOD_SHIFT) != 0)
+        styleDeckPill(deckAltBtn, "Alt", (st.latched and Desk2XRProtocol.MOD_ALT) != 0, (st.locked and Desk2XRProtocol.MOD_ALT) != 0)
+        styleDeckPill(deckWinBtn, "Win", (st.latched and Desk2XRProtocol.MOD_WIN) != 0, (st.locked and Desk2XRProtocol.MOD_WIN) != 0)
+        styleDeckPill(deckRightClickBtn, s.quickDeckRightClickBtn, rightClickArmed)
+        styleDeckPill(deckAltTabBtn, "Alt+Tab", st.altTab)
     }
 
     fun applyNative1To1FromControl() {
@@ -854,6 +1110,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 applyXrPreferredAspectRatio(dw, dh, aspectRatioLocked, snapNowIfUnlocked = true, snapHsmSize = true)
             }
         } else {
+            releaseLocalWindowHeldInputs(cancelTouchAndMouse = false)
             pushWindowFocusState(forceUnfocused = true)
         }
     }
@@ -1093,6 +1350,136 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         rootFrame.addView(imeCatcher)
 
+        val sUi = AppI18n.s(this)
+        val deckBar = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#FF12151C"))
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(54),
+                Gravity.BOTTOM
+            )
+            visibility = if (quickDeckEnabled) View.VISIBLE else View.GONE
+        }
+        deckBar.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#FF283040"))
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(1), Gravity.TOP)
+        })
+        val deckScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val deckRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+        fun addDeckSpacer(dpVal: Int = 6) {
+            deckRow.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(dpVal), 1)
+            })
+        }
+        fun makeDeckPill(label: String, onClick: (() -> Unit)? = null): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minWidth = dp(46)
+                minHeight = dp(40)
+                setPadding(dp(11), dp(6), dp(11), dp(6))
+                isFocusable = false
+                isFocusableInTouchMode = false
+                isClickable = true
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#202736"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor("#334155"))
+                }
+                setTextColor(Color.parseColor("#E2E8F0"))
+                if (onClick != null) {
+                    setOnClickListener { onClick() }
+                }
+            }
+        }
+        fun makeModPill(label: String, bit: Int): TextView {
+            return makeDeckPill(label) { handleModifierPillTap(bit) }.apply {
+                setOnLongClickListener {
+                    handleModifierPillLongPress(bit)
+                    true
+                }
+            }
+        }
+        fun makeScrollPill(label: String, delta: Int): TextView {
+            return makeDeckPill(label).apply {
+                setOnTouchListener { v, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            v.isPressed = true
+                            startDeckScrollRepeat(delta)
+                            true
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.isPressed = false
+                            stopDeckScrollRepeat()
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            }
+        }
+        deckCtrlBtn = makeModPill("Ctrl", Desk2XRProtocol.MOD_CTRL)
+        deckShiftBtn = makeModPill("Shift", Desk2XRProtocol.MOD_SHIFT)
+        deckAltBtn = makeModPill("Alt", Desk2XRProtocol.MOD_ALT)
+        deckWinBtn = makeModPill("Win", Desk2XRProtocol.MOD_WIN)
+        deckRightClickBtn = makeDeckPill(sUi.quickDeckRightClickBtn) {
+            setRightClickArmedFromControl(!rightClickArmed)
+        }
+        deckAltTabBtn = makeDeckPill("Alt+Tab") {
+            triggerDeckAction(Desk2XRProtocol.ACT_ALT_TAB_STEP)
+        }
+
+        val deckWidgets = listOf(
+            deckCtrlBtn!!,
+            deckShiftBtn!!,
+            deckAltBtn!!,
+            deckWinBtn!!,
+            deckRightClickBtn!!,
+            makeScrollPill("▲", 120),
+            makeScrollPill("▼", -120),
+            makeDeckPill("Esc") { triggerDeckAction(Desk2XRProtocol.ACT_ESC) },
+            makeDeckPill("Tab") { triggerDeckAction(Desk2XRProtocol.ACT_TAB) },
+            deckAltTabBtn!!,
+            makeDeckPill(sUi.quickDeckCopyBtn) { triggerDeckAction(Desk2XRProtocol.ACT_COPY) },
+            makeDeckPill(sUi.quickDeckPasteBtn) { triggerDeckAction(Desk2XRProtocol.ACT_PASTE) },
+            makeDeckPill(sUi.quickDeckUndoBtn) { triggerDeckAction(Desk2XRProtocol.ACT_UNDO) },
+            makeDeckPill(sUi.quickDeckSnipBtn) { triggerDeckAction(Desk2XRProtocol.ACT_SNIP) },
+            makeDeckPill("⌨") { openSoftKeyboardFromControl() },
+            makeDeckPill("✕") {
+                setQuickDeckEnabledFromControl(false)
+                Toast.makeText(this, AppI18n.s(this).quickDeckHiddenToast, Toast.LENGTH_SHORT).show()
+            },
+        )
+        for ((idx, w) in deckWidgets.withIndex()) {
+            if (idx > 0) addDeckSpacer(6)
+            deckRow.addView(w)
+        }
+        deckScroll.addView(deckRow)
+        deckBar.addView(deckScroll)
+        quickDeckWrap = deckBar
+        rootFrame.addView(deckBar)
+        updateQuickDeckButtonsUi()
+
         val ctrl = MonitorSettingsPageController(this) { hideSettingsOverlay() }
         settingsPageCtrl = ctrl
         ctrl.rootView.visibility = View.GONE
@@ -1150,26 +1537,31 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (pw <= 0 || ph <= 0 || codecWidth <= 0 || codecHeight <= 0) return
         val innerW = (pw - rootFrame.paddingLeft - rootFrame.paddingRight).coerceAtLeast(1)
         val innerH = (ph - rootFrame.paddingTop - rootFrame.paddingBottom).coerceAtLeast(1)
+        val deckH = if (quickDeckEnabled && quickDeckWrap?.visibility == View.VISIBLE) dp(54) else 0
+        val availH = (innerH - deckH).coerceAtLeast(1)
 
         val videoRatio = codecWidth.toFloat() / codecHeight.toFloat()
-        val innerRatio = innerW.toFloat() / innerH.toFloat()
+        val innerRatio = innerW.toFloat() / availH.toFloat()
         val targetW: Int
         val targetH: Int
         if (kotlin.math.abs(videoRatio - innerRatio) / videoRatio.coerceAtLeast(0.01f) <= 0.02f) {
             targetW = innerW
-            targetH = innerH
+            targetH = availH
         } else if (videoRatio > innerRatio) {
             targetW = innerW
             targetH = (innerW / videoRatio).toInt().coerceAtLeast(1)
         } else {
-            targetH = innerH
-            targetW = (innerH * videoRatio).toInt().coerceAtLeast(1)
+            targetH = availH
+            targetW = (availH * videoRatio).toInt().coerceAtLeast(1)
         }
+        val wantGravity = if (deckH > 0) (Gravity.TOP or Gravity.CENTER_HORIZONTAL) else Gravity.CENTER
+        val wantTopMargin = if (deckH > 0) ((availH - targetH) / 2).coerceAtLeast(0) else 0
         val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
-        if (lp.width != targetW || lp.height != targetH) {
+        if (lp.width != targetW || lp.height != targetH || lp.gravity != wantGravity || lp.topMargin != wantTopMargin) {
             lp.width = targetW
             lp.height = targetH
-            lp.gravity = Gravity.CENTER
+            lp.gravity = wantGravity
+            lp.topMargin = wantTopMargin
             surfaceView.layoutParams = lp
         }
         rootFrame.foreground?.invalidateSelf()
@@ -1323,6 +1715,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     cancelCrossMonitorMouseDrag()
                 }
                 enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, activeTouchBtn, stabNx, stabNy)
+                mouseDownSentBtn = activeTouchBtn
                 return@setOnTouchListener true
             }
 
@@ -1392,6 +1785,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             enqueueKdi(Desk2XRProtocol.CMD_TOUCH_UP, (slot or Desk2XRProtocol.TOUCH_FLAG_FLUSH).toShort(), nx, ny)
                         }
                         clearTouchSlots()
+                        StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         clearTouchSlots()
@@ -1470,6 +1864,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         StreamWindowRegistry.clearActiveMouseDragStream(this)
                     }
                     enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, upNx, upNy)
+                    mouseDownSentBtn = 0
                     if (twoFingerRightArmed) {
                         twoFingerRightArmed = false
                         val rcNx = upNx.coerceIn(-8f, 9f)
@@ -1478,6 +1873,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, rcNx, rcNy)
                     }
                     activeTouchBtn = 1
+                    StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
                 }
             }
             true
@@ -1623,14 +2019,42 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         isResettingIme = false
     }
 
+    private fun releaseLocalWindowHeldInputs(cancelTouchAndMouse: Boolean) {
+        if (heldDispatchKeys.isNotEmpty()) {
+            val snapshot = ArrayList(heldDispatchKeys.values)
+            heldDispatchKeys.clear()
+            for (hk in snapshot) {
+                sendVkEvent(hk.vk, false, hk.isExt)
+            }
+        }
+        if (cancelTouchAndMouse) {
+            val hadTouch = touchSlotOwner.any { it != -1 }
+            clearTouchSlots()
+            if (hadTouch) {
+                enqueueKdi(Desk2XRProtocol.CMD_TOUCH_CANCEL, (-1).toShort(), 0f, 0f)
+            }
+            val heldBtn = mouseDownSentBtn
+            if (heldBtn != 0.toShort() && !isCrossMonitorMouseDrag) {
+                mouseDownSentBtn = 0
+                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, heldBtn, pinchAnchorNx.coerceIn(0f, 1f), pinchAnchorNy.coerceIn(0f, 1f))
+            }
+        }
+    }
+
     private fun sendVkEvent(vk: Int, isDown: Boolean, isExtended: Boolean, scanCode: Int = 0) {
         val packed = (vk and 0xFF) or (if (isDown) 0x0100 else 0) or (if (isExtended) 0x0200 else 0)
         val scFloat = if (scanCode in 1..255) scanCode.toFloat() else 0f
         enqueueKdi(Desk2XRProtocol.CMD_KEY_EVENT, packed.toShort(), scFloat, 0f)
     }
 
-    fun handleForwardedPcRawKey(vk: Int, scanCode: Int, isDown: Boolean, isExt: Boolean) {
-        if (!touchInputEnabled || isSettingsOverlayVisible()) return
+    fun handleForwardedPcRawKey(
+        vk: Int,
+        scanCode: Int,
+        isDown: Boolean,
+        isExt: Boolean,
+        bypassFocusGuard: Boolean = false,
+    ) {
+        if (isDown && !bypassFocusGuard && (!touchInputEnabled || isSettingsOverlayVisible())) return
         val normVk = when (vk) {
             0x10 -> 0xA0
             0x11 -> 0xA2
@@ -1715,7 +2139,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 val mapped = mapAndroidKeyToVk(event.keyCode)
                 if (mapped != null) {
+                    val dSlot = (mapped.first and 0xFF) or (if (mapped.second) 0x100 else 0)
+                    if (isDown) {
+                        heldDispatchKeys[dSlot] = HeldDispatchKey(mapped.first, mapped.second)
+                    } else if (isUp) {
+                        heldDispatchKeys.remove(dSlot)
+                    }
                     sendVkEvent(mapped.first, isDown, mapped.second)
+                    val vk = mapped.first
+                    val isModVk = vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5B || vk == 0x5C ||
+                        vk in 0xA0..0xA5
+                    if (isUp && !isModVk) {
+                        StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                    }
                     return true
                 }
                 if (isDown && event.unicodeChar > 0) {
@@ -1728,6 +2164,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, c.code.toShort(), 0f, 0f)
                         }
                     }
+                    StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
                     return true
                 }
             }
@@ -1831,12 +2268,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val encId = URLEncoder.encode(srcId, "UTF-8")
                     val encTok = URLEncoder.encode(token, "UTF-8")
                     val isUsbNow = currentIsUsb || hostIp == "127.0.0.1"
+                    updateLowLatencyWifiLock(!isUsbNow)
                     val effectiveBitrate = if (!isUsbNow && reqBitrate > 80_000_000) 80_000_000 else reqBitrate
                     val reqMaxEdge = if (isUsbNow) 0 else if (reqBitrate >= 50_000_000) 4096 else 2560
+                    val ostQ = if (MonitorControlPrefs.isOstEnhanceEnabled(this)) 1 else 0
+                    val sharpQ = if (MonitorControlPrefs.isTextSharpenEnabled(this)) 1 else 0
+                    val grayQ = if (MonitorControlPrefs.isGrayscaleAaEnabled(this)) 1 else 0
                     val req = (
-                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&max_edge=$reqMaxEdge&token=$encTok HTTP/1.1\r\n" +
+                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&max_edge=$reqMaxEdge&ost=$ostQ&sharp=$sharpQ&grayscale_aa=$grayQ&token=$encTok HTTP/1.1\r\n" +
                             "Host: $hostIp:$hostPort\r\n" +
-                            "X-Desk2XR-Input-Enc: aes256gcm\r\n\r\n"
+                            "X-Desk2XR-Input-Enc: aes256gcm\r\n" +
+                            "X-Desk2XR-Proto: 2\r\n\r\n"
                         ).toByteArray(Charsets.US_ASCII)
                     val out: OutputStream = s.getOutputStream()
                     out.write(req)
@@ -1926,6 +2368,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         } else {
                             null
                         }
+                        val negotiatedProtoV2 = inputNonceHex.length == 32 &&
+                            Regex("(?im)^X-Desk2XR-Proto:\\s*2\\b").containsMatchIn(httpResp)
+                        isHostProtoV2 = negotiatedProtoV2
+                        val v2ChanKeys = if (negotiatedProtoV2) {
+                            Desk2XRProtocol.deriveV2SessionChannelKeys(token, inputNonceHex, Desk2XRProtocol.DIR_C2H)
+                        } else {
+                            null
+                        }
+                        val fbKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_FEEDBACK)
+                        val deckKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_DECK)
+                        val pendingUdpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
+                        val pendingTcpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
+                        val v2UdpSeqByChan = IntArray(Desk2XRProtocol.CHAN_COUNT) { 1 }
+                        val v2TcpSeqByChan = LongArray(Desk2XRProtocol.CHAN_COUNT) { 1L }
                         val udpTargetAddr = if (!isUsbNow && udpInputPort > 0 && udpInputKey != 0L) {
                             try { InetAddress.getByName(hostIp) } catch (_: Exception) { null }
                         } else {
@@ -1988,7 +2444,59 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val kuiBuf = ByteArray(if (inputAesKey != null) 44 else 32)
                             try {
                                 while (!stopFlag.get() && connAlive.get() && !s.isClosed) {
-                                    val first = sendQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                                    val fbUdp = pendingUdpFeedback.getAndSet(null)
+                                    if (fbUdp != null && fbKey != null && udpVerified.get() && udpSock != null && udpTargetAddr != null) {
+                                        try {
+                                            val seq = v2UdpSeqByChan[Desk2XRProtocol.CHAN_FEEDBACK]++
+                                            val pkt2 = Desk2XRProtocol.buildKue2Packet(
+                                                fbKey,
+                                                udpInputKey,
+                                                Desk2XRProtocol.DIR_C2H,
+                                                Desk2XRProtocol.CHAN_FEEDBACK,
+                                                Desk2XRProtocol.TYPE_FEEDBACK_METRICS,
+                                                0,
+                                                seq,
+                                                fbUdp,
+                                            )
+                                            udpSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, udpInputPort))
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                    val fbTcp = pendingTcpFeedback.getAndSet(null)
+                                    if (fbTcp != null && fbKey != null) {
+                                        val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_FEEDBACK]++
+                                        val pkt2 = Desk2XRProtocol.buildKde2Packet(
+                                            fbKey,
+                                            Desk2XRProtocol.DIR_C2H,
+                                            Desk2XRProtocol.CHAN_FEEDBACK,
+                                            Desk2XRProtocol.TYPE_FEEDBACK_METRICS,
+                                            0,
+                                            seq,
+                                            fbTcp,
+                                        )
+                                        out.write(pkt2)
+                                        out.flush()
+                                    }
+                                    var flushedDeck = false
+                                    while (true) {
+                                        val item = deckPacketQueue.poll() ?: break
+                                        if (deckKey != null) {
+                                            val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_DECK]++
+                                            val pkt2 = Desk2XRProtocol.buildKde2Packet(
+                                                deckKey,
+                                                Desk2XRProtocol.DIR_C2H,
+                                                Desk2XRProtocol.CHAN_DECK,
+                                                item.first,
+                                                0,
+                                                seq,
+                                                item.second,
+                                            )
+                                            out.write(pkt2)
+                                            flushedDeck = true
+                                        }
+                                    }
+                                    if (flushedDeck) out.flush()
+                                    val first = sendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                                     rawBatch.clear()
                                     rawBatch.add(first)
                                     while (rawBatch.size < 128) {
@@ -1999,6 +2507,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     val count = rawBatch.size
                                     for (i in 0 until count) {
                                         val pkt = rawBatch[i]
+                                        if (pkt.size < 16) continue
                                         val cmd = Desk2XRProtocol.peekKdiCmd(pkt)
                                         if (cmd == Desk2XRProtocol.CMD_MOUSE_MOVE &&
                                             i + 1 < count &&
@@ -2056,21 +2565,60 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         var sessionPackets = 0
                         var sessionDecodedFrames = 0
                         val sessionStartMs = System.currentTimeMillis()
-                        val hdrBytes = ByteArray(24)
+                        val magicBytes = ByteArray(4)
+                        val hdrBytesV1 = ByteArray(20)
+                        val hdrBytesV2 = ByteArray(32)
                         var statBytes = 0L
                         var statLastMs = System.currentTimeMillis()
+                        var lastAbrTier = if (isUsbNow) Desk2XRProtocol.ABR_TIER_USB else Desk2XRProtocol.ABR_TIER_LAN
+                        var fbAccumBytes = 0
+                        var fbAccumFrames = 0
+                        var fbHighestFrameId = 0
+                        var fbLastSentMs = System.currentTimeMillis()
+                        val owdRingT = DoubleArray(32)
+                        val owdRingY = DoubleArray(32)
+                        var owdRingCount = 0
+                        var owdRingHead = 0
+                        var owdT0Us = 0L
+                        var owdBaselineUs = 0L
+                        var hasOwdBase = false
+                        var encAccumUs = 0L
+                        var encSampleCount = 0
 
                         while (!stopFlag.get() && surfaceReady) {
-                            if (!Desk2XRProtocol.readExact(input, hdrBytes, 24)) break
-                            val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
-                            val magic = bb.getInt()
-                            if (magic != Desk2XRProtocol.KDV1_MAGIC) break
-                            val flags = bb.getShort().toInt() and 0xFFFF
-                            val w = bb.getShort().toInt() and 0xFFFF
-                            val h = bb.getShort().toInt() and 0xFFFF
-                            bb.getShort() // reserved
-                            val ptsUs = bb.getLong()
-                            val payloadLen = bb.getInt()
+                            if (!Desk2XRProtocol.readExact(input, magicBytes, 4)) break
+                            val magic = ByteBuffer.wrap(magicBytes).order(ByteOrder.LITTLE_ENDIAN).getInt()
+                            val flags: Int
+                            val w: Int
+                            val h: Int
+                            val ptsUs: Long
+                            val payloadLen: Int
+                            var frameId = 0
+                            var hostSendTsUs = 0L
+                            if (magic == Desk2XRProtocol.KDV2_MAGIC && negotiatedProtoV2) {
+                                if (!Desk2XRProtocol.readExact(input, hdrBytesV2, 32)) break
+                                val bb = ByteBuffer.wrap(hdrBytesV2).order(ByteOrder.LITTLE_ENDIAN)
+                                flags = bb.getShort().toInt() and 0xFFFF
+                                w = bb.getShort().toInt() and 0xFFFF
+                                h = bb.getShort().toInt() and 0xFFFF
+                                bb.get() // codec_id
+                                lastAbrTier = bb.get().toInt() and 0xFF
+                                frameId = bb.getInt()
+                                ptsUs = bb.getLong()
+                                hostSendTsUs = bb.getLong()
+                                payloadLen = bb.getInt()
+                            } else if (magic == Desk2XRProtocol.KDV1_MAGIC) {
+                                if (!Desk2XRProtocol.readExact(input, hdrBytesV1, 20)) break
+                                val bb = ByteBuffer.wrap(hdrBytesV1).order(ByteOrder.LITTLE_ENDIAN)
+                                flags = bb.getShort().toInt() and 0xFFFF
+                                w = bb.getShort().toInt() and 0xFFFF
+                                h = bb.getShort().toInt() and 0xFFFF
+                                bb.getShort() // reserved
+                                ptsUs = bb.getLong()
+                                payloadLen = bb.getInt()
+                            } else {
+                                break
+                            }
                             if ((flags and Desk2XRProtocol.FLAG_HOST_SHUTDOWN) != 0 && payloadLen == 0) {
                                 hostAnnouncedShutdown = true
                                 android.util.Log.i("Desk2XR", "Host announced shutdown [$hostName $srcType:$srcId]")
@@ -2100,8 +2648,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val resChanged = (flags and Desk2XRProtocol.FLAG_RES_CHANGED) != 0
                             val isHevc = (flags and Desk2XRProtocol.FLAG_HEVC) != 0
                             val is10Bit = (flags and Desk2XRProtocol.FLAG_10BIT) != 0
-                            if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
-                                if (isHevc) {
+                            val isAv1 = (flags and Desk2XRProtocol.FLAG_AV1) != 0
+                            if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isAv1 != codecIsAv1 || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
+                                if (isAv1) {
+                                    configureAv1Codec(w, h)
+                                } else if (isHevc) {
                                     val csd0 = Desk2XRProtocol.extractHevcCsd0(payloadBuf, payloadLen)
                                     if (csd0 != null) {
                                         configureHevcCodec(w, h, csd0, is10Bit)
@@ -2118,6 +2669,76 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                             statBytes += payloadLen
                             val nowMs = System.currentTimeMillis()
+                            if (negotiatedProtoV2 && fbKey != null && frameId != 0) {
+                                fbHighestFrameId = frameId
+                                fbAccumBytes += payloadLen
+                                fbAccumFrames++
+                                if (hostSendTsUs >= ptsUs && (hostSendTsUs - ptsUs) < 500_000L) {
+                                    encAccumUs += (hostSendTsUs - ptsUs)
+                                    encSampleCount++
+                                }
+                                val arrUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                                val rawDiffUs = arrUs - hostSendTsUs
+                                if (!hasOwdBase) {
+                                    owdT0Us = arrUs
+                                    owdBaselineUs = rawDiffUs
+                                    hasOwdBase = true
+                                } else if (rawDiffUs < owdBaselineUs) {
+                                    owdBaselineUs = rawDiffUs
+                                }
+                                owdRingT[owdRingHead] = (arrUs - owdT0Us) / 1_000_000.0
+                                owdRingY[owdRingHead] = (rawDiffUs - owdBaselineUs).toDouble()
+                                owdRingHead = (owdRingHead + 1) and 31
+                                if (owdRingCount < 32) owdRingCount++
+
+                                val fbDtMs = nowMs - fbLastSentMs
+                                if (fbDtMs >= 120L) {
+                                    var slopeUsPerS = 0
+                                    if (owdRingCount >= 6) {
+                                        var sumT = 0.0
+                                        var sumY = 0.0
+                                        for (k in 0 until owdRingCount) {
+                                            sumT += owdRingT[k]
+                                            sumY += owdRingY[k]
+                                        }
+                                        val meanT = sumT / owdRingCount
+                                        val meanY = sumY / owdRingCount
+                                        var num = 0.0
+                                        var den = 0.0
+                                        for (k in 0 until owdRingCount) {
+                                            val dt = owdRingT[k] - meanT
+                                            num += dt * (owdRingY[k] - meanY)
+                                            den += dt * dt
+                                        }
+                                        if (den > 1e-4) {
+                                            slopeUsPerS = (num / den).toInt().coerceIn(-500_000, 500_000)
+                                        }
+                                    }
+                                    val decUsAvg = synchronized(decTimeLock) {
+                                        if (decCount > 0) (decAccumNs / 1000L) / decCount else 0L
+                                    }
+                                    val qDepth = inFlightDecFrames.get().coerceAtLeast(0)
+                                    val cFlags = if (qDepth >= 4) 2 else 0
+                                    val fbBytes = Desk2XRProtocol.buildFeedbackPayload(
+                                        highestFrameId = fbHighestFrameId,
+                                        rxBytesDelta = fbAccumBytes,
+                                        rxFramesDelta = fbAccumFrames,
+                                        decodeAvgUsDiv10 = (decUsAvg / 10L).toInt().coerceIn(0, 65535),
+                                        owdSlopeUsPerS = slopeUsPerS,
+                                        decodeQueueDepth = qDepth,
+                                        clientFlags = cFlags,
+                                        intervalMs = fbDtMs.toInt().coerceAtLeast(1),
+                                    )
+                                    if (udpVerified.get() && udpTargetAddr != null) {
+                                        pendingUdpFeedback.set(fbBytes)
+                                    } else {
+                                        pendingTcpFeedback.set(fbBytes)
+                                    }
+                                    fbAccumBytes = 0
+                                    fbAccumFrames = 0
+                                    fbLastSentMs = nowMs
+                                }
+                            }
                             if (nowMs - statLastMs >= 1000) {
                                 val elapsedMs = (nowMs - statLastMs).coerceAtLeast(1L)
                                 val rendered = renderedFrames.getAndSet(0)
@@ -2130,21 +2751,35 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     decAccumNs = 0L
                                     decCount = 0
                                 }
+                                val avgEncMs = if (encSampleCount > 0) (encAccumUs / 1000.0) / encSampleCount else 0.0
+                                encAccumUs = 0L
+                                encSampleCount = 0
                                 val codecTag = when {
+                                    codecIsAv1 -> "AV1"
                                     codecIsHevc && codecIs10Bit -> "HEVC10"
                                     codecIsHevc -> "HEVC"
                                     else -> "H264"
                                 }
-                                val linkTag = if (currentIsUsb || hostIp == "127.0.0.1") "USB" else "Wi-Fi"
-                                val msg = String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
+                                val linkTag = when {
+                                    currentIsUsb || hostIp == "127.0.0.1" -> "USB"
+                                    negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_WAN_RELAY -> "Relay"
+                                    negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_TAILSCALE_DIRECT -> "Tailscale"
+                                    else -> "Wi-Fi"
+                                }
+                                val msg = if (negotiatedProtoV2 && avgEncMs > 0.05) {
+                                    String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | enc %.1fms dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgEncMs, avgDecMs)
+                                } else {
+                                    String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
+                                }
                                 android.util.Log.i("Desk2XR", "STATS [$srcType:$srcId] $msg")
                                 notifyStatsChanged(msg)
                                 statBytes = 0
                                 statLastMs = nowMs
 
                                 if (codec == null && reqCodec != "h264" && (nowMs - sessionStartMs) >= 2200L) {
-                                    android.util.Log.w("Desk2XR", "Stream received $sessionPackets packets over ${nowMs - sessionStartMs}ms on $hostName ($srcType:$srcId) without configuring $reqCodec decoder; falling back to h264")
-                                    reqCodec = "h264"
+                                    val nextFallback = if (reqCodec == "av1") "hevc" else "h264"
+                                    android.util.Log.w("Desk2XR", "Stream received $sessionPackets packets over ${nowMs - sessionStartMs}ms on $hostName ($srcType:$srcId) without configuring $reqCodec decoder; falling back to $nextFallback")
+                                    reqCodec = nextFallback
                                     pendingHandover = true
                                     notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
                                     break
@@ -2179,8 +2814,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (!stopFlag.get() && surfaceReady && !shouldCloseWindow && !pendingHandover &&
                             sessionDecodedFrames == 0 && !hasRenderedFirstFrame.get() && reqCodec != "h264"
                         ) {
-                            android.util.Log.w("Desk2XR", "Stream ended with 0 rendered frames (packets=$sessionPackets) using codec=$reqCodec on $hostName ($srcType:$srcId); falling back to h264")
-                            reqCodec = "h264"
+                            val nextFallback = if (reqCodec == "av1") "hevc" else "h264"
+                            android.util.Log.w("Desk2XR", "Stream ended with 0 rendered frames (packets=$sessionPackets) using codec=$reqCodec on $hostName ($srcType:$srcId); falling back to $nextFallback")
+                            reqCodec = nextFallback
                             pendingHandover = true
                             notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
                         } else if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {
@@ -2645,6 +3281,44 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun configureAv1Codec(w: Int, h: Int) {
+        val surf = currentSurface ?: return
+        releaseCodec()
+        try {
+            val (mc, decName) = selectLowLatencyDecoder("video/av01")
+            val fmt = MediaFormat.createVideoFormat("video/av01", w, h).apply {
+                applyLowLatencyFormat(this, decName)
+            }
+            mc.configure(fmt, surf, null, 0)
+            mc.start()
+            try {
+                mc.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, 1)
+                    putInt("priority", 0)
+                })
+            } catch (_: Exception) {}
+            synchronized(codecLock) {
+                codec = mc
+                codecWidth = w
+                codecHeight = h
+                codecIsAv1 = true
+                codecIsHevc = false
+                codecIs10Bit = false
+                needKeyframe = true
+                startDrainThreadLocked(mc)
+            }
+            onCodecConfigured(w, h)
+        } catch (e: Exception) {
+            android.util.Log.e("Desk2XR", "AV1 configure failed: ${e.message}")
+            releaseCodec()
+            if (reqCodec == "av1") {
+                reqCodec = "hevc"
+                pendingHandover = true
+                Thread { try { streamSocket?.close() } catch (_: Exception) {} }.start()
+            }
+        }
+    }
+
     private fun configureHevcCodec(w: Int, h: Int, csd0: ByteArray, is10Bit: Boolean) {
         val surf = currentSurface ?: return
         releaseCodec()
@@ -2666,6 +3340,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 codec = mc
                 codecWidth = w
                 codecHeight = h
+                codecIsAv1 = false
                 codecIsHevc = true
                 codecIs10Bit = is10Bit
                 needKeyframe = true
@@ -2705,6 +3380,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 codec = mc
                 codecWidth = w
                 codecHeight = h
+                codecIsAv1 = false
                 codecIsHevc = false
                 codecIs10Bit = false
                 needKeyframe = true
@@ -2842,6 +3518,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 }
                             }
                             mc.releaseOutputBuffer(outIdx, false)
+                            inFlightDecFrames.updateAndGet { v -> if (v > 0) v - 1 else 0 }
                             info.set(nextInfo.offset, nextInfo.size, nextInfo.presentationTimeUs, nextInfo.flags)
                             outIdx = nextIdx
                             nextIdx = mc.dequeueOutputBuffer(nextInfo, 0)
@@ -2859,6 +3536,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                         mc.releaseOutputBuffer(outIdx, true)
+                        inFlightDecFrames.updateAndGet { v -> if (v > 0) v - 1 else 0 }
                         renderedFrames.incrementAndGet()
                         val firstNow = hasRenderedFirstFrame.compareAndSet(false, true)
                         val reconnectedNow = streamDisconnectedOverlay.compareAndSet(true, false)
@@ -2909,6 +3587,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     submitNano[slot] = System.nanoTime()
                 }
                 val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                inFlightDecFrames.incrementAndGet()
                 mc.queueInputBuffer(inIdx, 0, length, ptsUs, flags)
             } else {
                 needKeyframe = true
@@ -2932,6 +3611,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             try { codec?.release() } catch (_: Exception) {}
             codec = null
             needKeyframe = true
+            inFlightDecFrames.set(0)
         }
     }
 }

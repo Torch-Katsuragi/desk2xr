@@ -14,21 +14,34 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 data class HostUpdateStatus(
     val version: String = "",
     val updateAvailable: Boolean = false,
+    val manualUpdateRequired: Boolean = false,
     val latestVersion: String = "",
+    val minVddVersion: String = "",
     val state: String = "idle",
     val progress: Int = 0,
     val error: String = "",
+    val setupIssue: String = "",
+    val vddVersion: String = "",
+    val requiredVddVersion: String = "",
+    val hostArch: String = "",
     val clipSeq: Long = 0L,
     val clipKind: String = "",
     val clipHash: String = "",
     val clipFilesBytes: Long = 0L,
     val clipFilesCount: Int = 0,
+)
+
+data class HostSetupActionResult(
+    val ok: Boolean,
+    val error: String = "",
+    val updateStatus: HostUpdateStatus = HostUpdateStatus(),
 )
 
 data class HostClipboardPayload(
@@ -136,10 +149,47 @@ object Desk2XRProtocol {
     const val DEFAULT_TCP_PORT = 49152
     const val DEFAULT_UDP_PORT = 49153
     const val KDV1_MAGIC = 0x4B445631
+    const val KDV2_MAGIC = 0x4B445632
     const val KDI1_MAGIC = 0x4B444931
     const val KUI1_MAGIC = 0x4B554931
     const val KDE1_MAGIC = 0x4B444531
     const val KUE1_MAGIC = 0x4B554531
+    const val KDE2_MAGIC = 0x4B444532
+    const val KUE2_MAGIC = 0x4B554532
+    const val PROTO_VER_2 = 2
+    const val DIR_C2H = 0
+    const val CHAN_INPUT = 0
+    const val CHAN_FEEDBACK = 1
+    const val CHAN_DECK = 2
+    const val CHAN_GAMEPAD = 3
+    const val CHAN_CONTROL = 4
+    const val CHAN_COUNT = 5
+    const val TYPE_FEEDBACK_METRICS = 1
+    const val ABR_TIER_USB = 0
+    const val ABR_TIER_LAN = 1
+    const val ABR_TIER_TAILSCALE_DIRECT = 2
+    const val ABR_TIER_WAN_RELAY = 3
+
+    const val TYPE_DECK_STATE = 1
+    const val TYPE_DECK_ACTION = 2
+    const val MOD_CTRL = 0x01
+    const val MOD_SHIFT = 0x02
+    const val MOD_ALT = 0x04
+    const val MOD_WIN = 0x08
+    const val ACT_ESC = 1
+    const val ACT_TAB = 2
+    const val ACT_COPY = 3
+    const val ACT_PASTE = 4
+    const val ACT_CUT = 5
+    const val ACT_UNDO = 6
+    const val ACT_REDO = 7
+    const val ACT_SELECT_ALL = 8
+    const val ACT_ALT_TAB_STEP = 9
+    const val ACT_ALT_TAB_DONE = 10
+    const val ACT_SNIP = 11
+    const val ACT_TASK_VIEW = 12
+    const val ACT_ENTER = 13
+    const val ACT_BACKSPACE = 14
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2
@@ -147,6 +197,7 @@ object Desk2XRProtocol {
     const val FLAG_10BIT = 8
     const val FLAG_HOST_SHUTDOWN = 16
     const val FLAG_HOST_SHUTDOWN_CANCELLED = 32
+    const val FLAG_AV1 = 256
 
     const val CMD_REQUEST_IDR: Short = 1
     const val CMD_MOUSE_MOVE: Short = 2
@@ -413,10 +464,16 @@ object Desk2XRProtocol {
     fun parseHostUpdateStatus(json: JSONObject): HostUpdateStatus = HostUpdateStatus(
         version = json.optString("version", ""),
         updateAvailable = json.optBoolean("update_available", false),
+        manualUpdateRequired = json.optBoolean("manual_update_required", false),
         latestVersion = json.optString("latest_version", ""),
+        minVddVersion = json.optString("min_vdd_version", ""),
         state = json.optString("update_state", "idle"),
         progress = json.optInt("update_progress", 0),
         error = json.optString("update_error", ""),
+        setupIssue = json.optString("setup_issue", ""),
+        vddVersion = json.optString("vdd_version", ""),
+        requiredVddVersion = json.optString("required_vdd_version", ""),
+        hostArch = json.optString("host_arch", ""),
         clipSeq = json.optLong("clip_seq", 0L),
         clipKind = json.optString("clip_kind", ""),
         clipHash = json.optString("clip_hash", ""),
@@ -530,6 +587,38 @@ object Desk2XRProtocol {
 
     fun applyHostUpdate(ip: String, port: Int, token: String): HostUpdateStatus =
         postHostUpdateAction(ip, port, token, "/api/host/update/apply", 5000)
+
+    fun triggerHostSetupAction(ip: String, port: Int, token: String, action: String): HostSetupActionResult {
+        val url = URL("http://$ip:$port/api/host/setup/action")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 4000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            val payload = JSONObject().put("action", action).toString()
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code == 401) throw SecurityException("Unauthorized")
+            val obj = try {
+                if (text.isNotEmpty()) JSONObject(text) else JSONObject()
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            val parsed = parseHostUpdateStatus(obj)
+            val err = obj.optString("error", if (code !in 200..299 && parsed.error.isEmpty()) "HTTP $code" else parsed.error)
+            val ok = (code in 200..299) && obj.optBoolean("ok", false)
+            return HostSetupActionResult(ok = ok, error = err, updateStatus = parsed)
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
 
     fun disconnectHostSession(ip: String, port: Int, token: String): DisplayState? {
         val url = URL("http://$ip:$port/api/session/disconnect")
@@ -742,6 +831,43 @@ object Desk2XRProtocol {
     fun setPhysicalBlackout(ip: String, port: Int, token: String, enabled: Boolean): DisplayState {
         val body = JSONObject().apply { put("enabled", enabled) }
         return postDisplayJson(ip, port, token, "/api/display/blackout", body)
+    }
+
+    fun setVisualTuning(
+        ip: String,
+        port: Int,
+        token: String,
+        ostEnhance: Boolean,
+        textSharpen: Boolean,
+        grayscaleAa: Boolean,
+    ): Boolean {
+        val url = URL("http://$ip:$port/api/display/visual_tuning")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 2500
+            readTimeout = 3500
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("ost_enhance", ostEnhance)
+                put("text_sharpen", textSharpen)
+                put("grayscale_aa", grayscaleAa)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)?.use {
+                it.readBytes().toString(Charsets.UTF_8)
+            } ?: ""
+            code in 200..299 && JSONObject(raw).optBoolean("ok", false)
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun downloadHostClipboardFilesToFile(
@@ -1137,6 +1263,162 @@ object Desk2XRProtocol {
         return out
     }
 
+    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal(data)
+    }
+
+    fun deriveV2ChannelAesKey(
+        authToken: String,
+        nonceHex: String,
+        dir: Int,
+        chan: Int,
+    ): SecretKeySpec? {
+        if (authToken.isEmpty() || nonceHex.isEmpty()) return null
+        val salt = "Desk2XR-v2-Salt|$nonceHex".toByteArray(Charsets.UTF_8)
+        val prk = hmacSha256(salt, authToken.toByteArray(Charsets.UTF_8))
+        val infoPrefix = "d2x/v2|$dir|$chan".toByteArray(Charsets.UTF_8)
+        val info = ByteArray(infoPrefix.size + 1)
+        System.arraycopy(infoPrefix, 0, info, 0, infoPrefix.size)
+        info[infoPrefix.size] = 1
+        val okm = hmacSha256(prk, info)
+        prk.fill(0)
+        return SecretKeySpec(okm, "AES")
+    }
+
+    fun deriveV2SessionChannelKeys(
+        authToken: String,
+        nonceHex: String,
+        dir: Int = DIR_C2H,
+    ): Array<SecretKeySpec?> {
+        return Array(CHAN_COUNT) { ch ->
+            deriveV2ChannelAesKey(authToken, nonceHex, dir, ch)
+        }
+    }
+
+    fun buildKde2Packet(
+        key: SecretKeySpec,
+        dir: Int,
+        chan: Int,
+        type: Int,
+        flags: Int,
+        seq: Long,
+        plain: ByteArray,
+    ): ByteArray {
+        val hdr = ByteArray(20)
+        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(KDE2_MAGIC)
+            put(PROTO_VER_2.toByte())
+            put(chan.toByte())
+            putShort(type.toShort())
+            putShort(plain.size.toShort())
+            putShort(flags.toShort())
+            putLong(seq)
+        }
+        val iv = ByteArray(12)
+        iv[0] = 'K'.code.toByte()
+        iv[1] = '2'.code.toByte()
+        iv[2] = dir.toByte()
+        iv[3] = chan.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(hdr)
+        val encAndTag = cipher.doFinal(plain)
+
+        val out = ByteArray(20 + encAndTag.size)
+        System.arraycopy(hdr, 0, out, 0, 20)
+        System.arraycopy(encAndTag, 0, out, 20, encAndTag.size)
+        return out
+    }
+
+    fun buildKue2Packet(
+        key: SecretKeySpec,
+        sessionKey: Long,
+        dir: Int,
+        chan: Int,
+        type: Int,
+        flags: Int,
+        seq: Int,
+        plain: ByteArray,
+    ): ByteArray {
+        val hdr = ByteArray(24)
+        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(KUE2_MAGIC)
+            putLong(sessionKey)
+            put(PROTO_VER_2.toByte())
+            put(chan.toByte())
+            putShort(type.toShort())
+            putShort(plain.size.toShort())
+            putShort(flags.toShort())
+            putInt(seq)
+        }
+        val iv = ByteArray(12)
+        iv[0] = 'U'.code.toByte()
+        iv[1] = '2'.code.toByte()
+        iv[2] = dir.toByte()
+        iv[3] = chan.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt((sessionKey and 0xFFFFFFFFL).toInt())
+            putInt(seq)
+        }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(hdr)
+        val encAndTag = cipher.doFinal(plain)
+
+        val out = ByteArray(24 + encAndTag.size)
+        System.arraycopy(hdr, 0, out, 0, 24)
+        System.arraycopy(encAndTag, 0, out, 24, encAndTag.size)
+        return out
+    }
+
+    fun buildFeedbackPayload(
+        highestFrameId: Int,
+        rxBytesDelta: Int,
+        rxFramesDelta: Int,
+        decodeAvgUsDiv10: Int,
+        owdSlopeUsPerS: Int,
+        decodeQueueDepth: Int,
+        clientFlags: Int,
+        intervalMs: Int,
+    ): ByteArray {
+        val buf = ByteArray(24)
+        ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(highestFrameId)
+            putInt(rxBytesDelta)
+            putShort(rxFramesDelta.coerceIn(0, 65535).toShort())
+            putShort(decodeAvgUsDiv10.coerceIn(0, 65535).toShort())
+            putInt(owdSlopeUsPerS)
+            putShort(decodeQueueDepth.coerceIn(0, 65535).toShort())
+            putShort(clientFlags.coerceIn(0, 65535).toShort())
+            putInt(intervalMs)
+        }
+        return buf
+    }
+
+    fun buildDeckPayload(
+        latchedMods: Int,
+        lockedMods: Int,
+        actionId: Int = 0,
+        param1: Int = 0,
+        flags: Int = 0,
+    ): ByteArray {
+        val buf = ByteArray(8)
+        ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put((latchedMods and 0x0F).toByte())
+            put((lockedMods and latchedMods and 0x0F).toByte())
+            put((actionId and 0xFF).toByte())
+            put(0)
+            putShort(param1.toShort())
+            putShort(flags.toShort())
+        }
+        return buf
+    }
+
     fun peekKdiCmd(pkt: ByteArray): Short {
         if (pkt.size < 6) return 0
         return ((pkt[4].toInt() and 0xFF) or ((pkt[5].toInt() and 0xFF) shl 8)).toShort()
@@ -1420,6 +1702,49 @@ object MonitorControlPrefs {
     fun setPreferredPixelArea(context: android.content.Context, id: String, area: Long, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit().putLong(scopedAreaKey(hostKey, id), area).apply()
+    }
+
+    fun isQuickDeckEnabled(context: android.content.Context, type: String, id: String, hostKey: String = ""): Boolean {
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val sk = "quick_deck_${scopedKey(hostKey, type, id)}"
+        if (p.contains(sk)) return p.getBoolean(sk, false)
+        if (hostKey.isNotEmpty()) {
+            val legacyK = "quick_deck_${key(type, id)}"
+            if (p.contains(legacyK)) return p.getBoolean(legacyK, false)
+        }
+        return false
+    }
+
+    fun setQuickDeckEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean, hostKey: String = "") {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("quick_deck_${scopedKey(hostKey, type, id)}", enabled).apply()
+    }
+
+    fun isOstEnhanceEnabled(context: android.content.Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getBoolean("visual_ost_enhance", true)
+
+    fun setOstEnhanceEnabled(context: android.content.Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("visual_ost_enhance", enabled).apply()
+    }
+
+    fun isTextSharpenEnabled(context: android.content.Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getBoolean("visual_text_sharpen", true)
+
+    fun setTextSharpenEnabled(context: android.content.Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("visual_text_sharpen", enabled).apply()
+    }
+
+    fun isGrayscaleAaEnabled(context: android.content.Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .getBoolean("visual_grayscale_aa", false)
+
+    fun setGrayscaleAaEnabled(context: android.content.Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("visual_grayscale_aa", enabled).apply()
     }
 }
 

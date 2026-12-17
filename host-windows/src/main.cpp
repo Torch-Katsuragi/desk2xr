@@ -527,6 +527,112 @@ int run_self_test() {
         std::printf("PASS [InputCrypto]: KDE1 (%zuB) + KUE1 (%zuB) AES-256-GCM + replay/tamper/const-time verified | vec_kde_ct=%02x%02x%02x%02x\n",
                     sizeof(desk2xr::KdePacket), sizeof(desk2xr::KuePacket),
                     kde.ciphertext[0], kde.ciphertext[1], kde.tag[0], kde.tag[1]);
+
+        // v2 HKDF channel separation + KDE2/KUE2 + 1024-bit UDP replay window
+        std::array<uint8_t, 32> v2KeyFb{}, v2KeyIn{};
+        if (!desk2xr::derive_v2_channel_aes256_key("test_token_123", "000102030405060708090a0b0c0d0e0f",
+                                                   desk2xr::D2X_DIR_C2H, desk2xr::D2X_CHAN_FEEDBACK, v2KeyFb) ||
+            !desk2xr::derive_v2_channel_aes256_key("test_token_123", "000102030405060708090a0b0c0d0e0f",
+                                                   desk2xr::D2X_DIR_C2H, desk2xr::D2X_CHAN_INPUT, v2KeyIn) ||
+            v2KeyFb == v2KeyIn) {
+            std::fprintf(stderr, "FAIL [InputCryptoV2]: HKDF channel key separation failed\n");
+            return 19;
+        }
+        desk2xr::V2SessionCiphers v2Enc, v2Dec;
+        if (!v2Enc.init("test_token_123", "000102030405060708090a0b0c0d0e0f", desk2xr::D2X_DIR_C2H) ||
+            !v2Dec.init("test_token_123", "000102030405060708090a0b0c0d0e0f", desk2xr::D2X_DIR_C2H)) {
+            std::fprintf(stderr, "FAIL [InputCryptoV2]: V2SessionCiphers init failed\n");
+            return 19;
+        }
+        desk2xr::D2xFeedbackPayload fbIn{ 42u, 150000u, 30u, 220u, -1500, 1u, 0u, 120u };
+        std::vector<uint8_t> kde2Frame, kue2Frame, decOut;
+        auto* encFb = v2Enc.channel(desk2xr::D2X_CHAN_FEEDBACK);
+        auto* decFb = v2Dec.channel(desk2xr::D2X_CHAN_FEEDBACK);
+        if (!encFb || !decFb ||
+            !encFb->encrypt_kde2(desk2xr::D2X_TYPE_FEEDBACK_METRICS, 0, 1,
+                                 reinterpret_cast<const uint8_t*>(&fbIn), sizeof(fbIn), kde2Frame)) {
+            std::fprintf(stderr, "FAIL [InputCryptoV2]: encrypt_kde2 failed\n");
+            return 19;
+        }
+        desk2xr::Kde2Header k2h{};
+        std::memcpy(&k2h, kde2Frame.data(), sizeof(k2h));
+        if (!decFb->decrypt_kde2(k2h, kde2Frame.data() + sizeof(k2h),
+                                 kde2Frame.data() + sizeof(k2h) + k2h.payload_len, decOut) ||
+            decOut.size() != sizeof(fbIn) || std::memcmp(decOut.data(), &fbIn, sizeof(fbIn)) != 0 ||
+            decFb->decrypt_kde2(k2h, kde2Frame.data() + sizeof(k2h),
+                                kde2Frame.data() + sizeof(k2h) + k2h.payload_len, decOut)) {
+            std::fprintf(stderr, "FAIL [InputCryptoV2]: KDE2 decrypt or replay guard failed\n");
+            return 19;
+        }
+        auto testUdpSeq = [&](uint32_t seq, bool expectOk) -> bool {
+            if (!encFb->encrypt_kue2(0x9988776655443322ULL, desk2xr::D2X_TYPE_FEEDBACK_METRICS, 0,
+                                     seq, reinterpret_cast<const uint8_t*>(&fbIn), sizeof(fbIn), kue2Frame)) {
+                return false;
+            }
+            desk2xr::Kue2Header u2h{};
+            std::memcpy(&u2h, kue2Frame.data(), sizeof(u2h));
+            bool ok = decFb->decrypt_kue2(u2h, kue2Frame.data() + sizeof(u2h),
+                                          kue2Frame.data() + sizeof(u2h) + u2h.payload_len, decOut);
+            return ok == expectOk;
+        };
+        if (!testUdpSeq(5, true) || !testUdpSeq(1050, true) || !testUdpSeq(1048, true) ||
+            !testUdpSeq(1048, false) || !testUdpSeq(26, false) || !testUdpSeq(27, true)) {
+            std::fprintf(stderr, "FAIL [InputCryptoV2]: KUE2 1024-bit sliding replay window failed\n");
+            return 19;
+        }
+        std::printf("PASS [InputCryptoV2]: HKDF-SHA256 + KDE2/KUE2 + 1024-bit replay verified | hkdf_fb=%02x%02x%02x%02x\n",
+                    v2KeyFb[0], v2KeyFb[1], v2KeyFb[2], v2KeyFb[3]);
+    }
+
+    // Quick Deck modifier latch, sticky lock, Alt+Tab, & 2.5s watchdog verification
+    {
+        std::vector<std::pair<uint16_t, bool>> events;
+        desk2xr::DeckModifierController deck([&](uint16_t vk, bool down) {
+            events.emplace_back(vk, down);
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        // 1-shot Ctrl latch auto-releases after input completion
+        deck.apply_state(desk2xr::D2X_MOD_CTRL, 0, t0);
+        deck.on_user_input_completed();
+        if (deck.held_mask() != 0 || events.size() != 2 ||
+            events[0] != std::make_pair<uint16_t, bool>(VK_LCONTROL, true) ||
+            events[1] != std::make_pair<uint16_t, bool>(VK_LCONTROL, false)) {
+            std::fprintf(stderr, "FAIL [QuickDeckWatchdog]: 1-shot latch release failed\n");
+            return 20;
+        }
+        // Sticky-locked Shift survives input completion, then releases cleanly after 2.5s timeout
+        events.clear();
+        deck.apply_state(desk2xr::D2X_MOD_SHIFT, desk2xr::D2X_MOD_SHIFT, t0);
+        deck.on_user_input_completed();
+        if (deck.held_mask() != desk2xr::D2X_MOD_SHIFT) {
+            std::fprintf(stderr, "FAIL [QuickDeckWatchdog]: sticky lock dropped early\n");
+            return 20;
+        }
+        deck.tick_watchdog(t0 + std::chrono::milliseconds(2000));
+        if (deck.held_mask() != desk2xr::D2X_MOD_SHIFT) {
+            std::fprintf(stderr, "FAIL [QuickDeckWatchdog]: watchdog fired prematurely\n");
+            return 20;
+        }
+        deck.tick_watchdog(t0 + std::chrono::milliseconds(2600));
+        if (deck.held_mask() != 0 || events.size() != 2 ||
+            events[0] != std::make_pair<uint16_t, bool>(VK_LSHIFT, true) ||
+            events[1] != std::make_pair<uint16_t, bool>(VK_LSHIFT, false)) {
+            std::fprintf(stderr, "FAIL [QuickDeckWatchdog]: sticky watchdog force-release failed\n");
+            return 20;
+        }
+        // Alt+Tab session auto-releases Alt after 2.4s timeout
+        events.clear();
+        deck.execute_action(desk2xr::D2X_ACT_ALT_TAB_STEP, 0, 0, t0);
+        if (!deck.is_alt_tab_held()) {
+            std::fprintf(stderr, "FAIL [QuickDeckWatchdog]: Alt+Tab did not hold Alt\n");
+            return 20;
+        }
+        deck.tick_watchdog(t0 + std::chrono::milliseconds(2450));
+        if (deck.is_alt_tab_held() || events.back() != std::make_pair<uint16_t, bool>(VK_LMENU, false)) {
+            std::fprintf(stderr, "FAIL [QuickDeckWatchdog]: Alt+Tab watchdog failed to release Alt\n");
+            return 20;
+        }
+        std::printf("PASS [QuickDeckWatchdog]: 1-shot release, sticky lock, Alt+Tab, & 2.5s watchdog verified\n");
     }
 
     // WinlogonCapturer DXGI OutputDuplication + non-black WAIT_TIMEOUT cache verification
@@ -571,6 +677,11 @@ int run_self_test() {
         std::printf("PASS [audio-hidden]: hidden Steam mic probe cap=%s ren=%s\n",
                     hidCap.empty() ? "none" : "found",
                     hidRen.empty() ? "none" : "found");
+    }
+
+    if (!desk2xr::test_phase3_ost_shader_and_av1_self_test()) {
+        std::fprintf(stderr, "FAIL [OstShader+AV1Parser]: GPU shader or AV1 OBU parser self-test failed\n");
+        return 26;
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");
@@ -740,9 +851,11 @@ int main(int argc, char** argv) {
             rc = 0;
         } else {
             desk2xr::BlackoutCursorManager::recover_stale_blank_on_boot();
+            desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             std::atexit([]() {
                 desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
                 desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+                desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             });
             desk2xr::ensure_vdd_extra_resolutions_xml(true);
             std::string dataDir = get_writable_data_dir(get_exe_dir());

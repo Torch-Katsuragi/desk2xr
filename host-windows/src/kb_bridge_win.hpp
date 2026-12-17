@@ -666,6 +666,7 @@ private:
                 }
 
                 case WM_HOST_STOP:
+                    self->uhid.release_keyboard();
                     self->send_packet(KDK_CMD_HOST_STOPPED);
                     self->alive.store(false);
                     DestroyWindow(hw);
@@ -767,6 +768,7 @@ private:
                 }
 
                 case WM_SUMMON_LAUNCHER: {
+                    self->uhid.release_keyboard();
                     self->send_packet(KDK_CMD_SUMMON_LAUNCHER);
                     return 0;
                 }

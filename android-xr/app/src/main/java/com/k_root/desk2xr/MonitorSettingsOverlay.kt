@@ -407,6 +407,42 @@ class MonitorSettingsPageController(
                             streamAct.applyNative1To1FromControl()
                         }
                     }
+                    val ostOn = MonitorControlPrefs.isOstEnhanceEnabled(activity)
+                    val sharpOn = MonitorControlPrefs.isTextSharpenEnabled(activity)
+                    val grayOn = MonitorControlPrefs.isGrayscaleAaEnabled(activity)
+                    fun pushVisualTuningFromOverlay(newOst: Boolean, newSharp: Boolean, newGray: Boolean) {
+                        if (ip.isEmpty() || token.isEmpty()) return
+                        Thread {
+                            Desk2XRProtocol.setVisualTuning(ip, port, token, newOst, newSharp, newGray)
+                        }.start()
+                    }
+                    addSwitchRow(
+                        title = s.ostEnhanceTitle,
+                        summary = s.ostEnhanceSummary,
+                        checked = ostOn
+                    ) { next ->
+                        MonitorControlPrefs.setOstEnhanceEnabled(activity, next)
+                        pushVisualTuningFromOverlay(next, sharpOn, grayOn)
+                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
+                    }
+                    addSwitchRow(
+                        title = s.textSharpenTitle,
+                        summary = s.textSharpenSummary,
+                        checked = sharpOn
+                    ) { next ->
+                        MonitorControlPrefs.setTextSharpenEnabled(activity, next)
+                        pushVisualTuningFromOverlay(ostOn, next, grayOn)
+                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
+                    }
+                    addSwitchRow(
+                        title = s.grayscaleAaTitle,
+                        summary = s.grayscaleAaSummary,
+                        checked = grayOn
+                    ) { next ->
+                        MonitorControlPrefs.setGrayscaleAaEnabled(activity, next)
+                        pushVisualTuningFromOverlay(ostOn, sharpOn, next)
+                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
+                    }
                 }
                 if (monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
                     val cannotDeleteLast = snap.arOnlyMode && snap.virtualCount <= 1
@@ -501,6 +537,18 @@ class MonitorSettingsPageController(
                     }
                 }
                 pane.addSection(s.monitorSecKeyboard) {
+                    val quickDeckOn = MonitorControlPrefs.isQuickDeckEnabled(activity, "monitor", monitor.id, hostKey)
+                    addSwitchRow(
+                        title = s.monitorQuickDeckTitle,
+                        summary = s.monitorQuickDeckSummary,
+                        checked = quickDeckOn,
+                        enabled = activeStreamAct != null
+                    ) { next ->
+                        MonitorControlPrefs.setQuickDeckEnabled(activity, "monitor", monitor.id, next, hostKey)
+                        val streamAct = liveAct ?: StreamWindowRegistry.getActivity(uri)
+                        streamAct?.setQuickDeckEnabledFromControl(next)
+                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap)
+                    }
                     addActionRow(
                         title = s.softKbBtn,
                         summary = s.monitorSoftKbSummary,

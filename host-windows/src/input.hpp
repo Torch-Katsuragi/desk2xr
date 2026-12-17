@@ -14,10 +14,13 @@
 #include "sys_bridge_win.hpp"
 #include "cursor_vis_win.hpp"
 #include "blackout_cursor_win.hpp"
+#include "input_crypto_win.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -220,6 +223,183 @@ inline void send_inputs_smart(const INPUT* inps, UINT count, bool forceSys = fal
     }
     SendInput(count, const_cast<LPINPUT>(inps), sizeof(INPUT));
 }
+
+class DeckModifierController {
+public:
+    using KeyEmitter = std::function<void(uint16_t vk, bool isDown)>;
+
+    explicit DeckModifierController(KeyEmitter customEmitter = nullptr)
+        : m_emitter(std::move(customEmitter)) {
+        auto now = std::chrono::steady_clock::now();
+        m_lastHeartbeatAt = now;
+        m_lastAltTabAt = now;
+    }
+
+    ~DeckModifierController() { release_all(); }
+
+    DeckModifierController(const DeckModifierController&) = delete;
+    DeckModifierController& operator=(const DeckModifierController&) = delete;
+
+    void apply_state(uint8_t latched, uint8_t locked, std::chrono::steady_clock::time_point now) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_lastHeartbeatAt = now;
+        latched &= 0x0Fu;
+        locked &= latched;
+        sync_target_mods_locked(latched, m_altTabHeld);
+        m_lockedMask = locked;
+    }
+
+    void execute_action(uint8_t actionId, uint8_t latched, uint8_t locked, std::chrono::steady_clock::time_point now) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_lastHeartbeatAt = now;
+        latched &= 0x0Fu;
+        locked &= latched;
+        sync_target_mods_locked(latched, m_altTabHeld);
+        m_lockedMask = locked;
+
+        if (actionId == D2X_ACT_ALT_TAB_STEP) {
+            if (!m_altTabHeld) {
+                sync_target_mods_locked(m_heldMask, true);
+            }
+            m_lastAltTabAt = now;
+            tap_vk_locked(VK_TAB);
+            return;
+        }
+        if (actionId == D2X_ACT_ALT_TAB_DONE) {
+            if (m_altTabHeld) {
+                sync_target_mods_locked(m_heldMask, false);
+            }
+            return;
+        }
+        if (m_altTabHeld && (actionId == D2X_ACT_ENTER || actionId == D2X_ACT_ESC)) {
+            tap_vk_locked(actionId == D2X_ACT_ENTER ? VK_RETURN : VK_ESCAPE);
+            sync_target_mods_locked(m_heldMask, false);
+            return;
+        }
+
+        uint8_t chordMods = 0;
+        uint16_t primVk = 0;
+        switch (actionId) {
+            case D2X_ACT_ESC:        primVk = VK_ESCAPE; break;
+            case D2X_ACT_TAB:        primVk = VK_TAB; break;
+            case D2X_ACT_ENTER:      primVk = VK_RETURN; break;
+            case D2X_ACT_BACKSPACE:  primVk = VK_BACK; break;
+            case D2X_ACT_COPY:       chordMods = D2X_MOD_CTRL; primVk = 'C'; break;
+            case D2X_ACT_PASTE:      chordMods = D2X_MOD_CTRL; primVk = 'V'; break;
+            case D2X_ACT_CUT:        chordMods = D2X_MOD_CTRL; primVk = 'X'; break;
+            case D2X_ACT_UNDO:       chordMods = D2X_MOD_CTRL; primVk = 'Z'; break;
+            case D2X_ACT_REDO:       chordMods = D2X_MOD_CTRL; primVk = 'Y'; break;
+            case D2X_ACT_SELECT_ALL: chordMods = D2X_MOD_CTRL; primVk = 'A'; break;
+            case D2X_ACT_SNIP:       chordMods = static_cast<uint8_t>(D2X_MOD_WIN | D2X_MOD_SHIFT); primVk = 'S'; break;
+            case D2X_ACT_TASK_VIEW:  chordMods = D2X_MOD_WIN; primVk = VK_TAB; break;
+            default: return;
+        }
+
+        uint8_t savedHeld = m_heldMask;
+        bool savedAltTab = m_altTabHeld;
+        if (chordMods != 0) {
+            sync_target_mods_locked(static_cast<uint8_t>(savedHeld | chordMods), savedAltTab);
+        }
+        tap_vk_locked(primVk);
+        if (chordMods != 0) {
+            sync_target_mods_locked(savedHeld, savedAltTab);
+        }
+        consume_oneshot_locked();
+    }
+
+    void on_user_input_completed() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_altTabHeld) {
+            sync_target_mods_locked(m_heldMask, false);
+        }
+        consume_oneshot_locked();
+    }
+
+    void tick_watchdog(std::chrono::steady_clock::time_point now) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_altTabHeld && (now - m_lastAltTabAt) > std::chrono::milliseconds(2400)) {
+            sync_target_mods_locked(m_heldMask, false);
+        }
+        if ((m_heldMask != 0 || m_altTabHeld) && (now - m_lastHeartbeatAt) > std::chrono::milliseconds(2500)) {
+            m_lockedMask = 0;
+            sync_target_mods_locked(0, false);
+        }
+    }
+
+    void release_all() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_lockedMask = 0;
+        sync_target_mods_locked(0, false);
+    }
+
+    uint8_t held_mask() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_heldMask;
+    }
+
+    bool is_alt_tab_held() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_altTabHeld;
+    }
+
+private:
+    static bool bit_physically_down(uint8_t mask, bool altTab, uint8_t bit) {
+        if (bit == D2X_MOD_ALT && altTab) return true;
+        return (mask & bit) != 0;
+    }
+
+    void emit_vk_locked(uint16_t vk, bool isDown) {
+        if (m_emitter) {
+            m_emitter(vk, isDown);
+            return;
+        }
+        INPUT inp{};
+        inp.type = INPUT_KEYBOARD;
+        inp.ki.wVk = vk;
+        inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (vk == VK_RMENU ? KEYEVENTF_EXTENDEDKEY : 0);
+        send_inputs_smart(&inp, 1);
+    }
+
+    void tap_vk_locked(uint16_t vk) {
+        emit_vk_locked(vk, true);
+        emit_vk_locked(vk, false);
+    }
+
+    void sync_target_mods_locked(uint8_t nextHeld, bool nextAltTab) {
+        struct ModMap { uint8_t bit; uint16_t vk; };
+        static constexpr ModMap kMods[4] = {
+            { D2X_MOD_CTRL,  VK_LCONTROL },
+            { D2X_MOD_SHIFT, VK_LSHIFT },
+            { D2X_MOD_ALT,   VK_LMENU },
+            { D2X_MOD_WIN,   VK_LWIN },
+        };
+        for (const auto& mm : kMods) {
+            bool wasDown = bit_physically_down(m_heldMask, m_altTabHeld, mm.bit);
+            bool nowDown = bit_physically_down(nextHeld, nextAltTab, mm.bit);
+            if (wasDown != nowDown) {
+                emit_vk_locked(mm.vk, nowDown);
+            }
+        }
+        m_heldMask = nextHeld;
+        m_altTabHeld = nextAltTab;
+    }
+
+    void consume_oneshot_locked() {
+        uint8_t next = static_cast<uint8_t>(m_heldMask & m_lockedMask);
+        if (next != m_heldMask) {
+            sync_target_mods_locked(next, m_altTabHeld);
+        }
+    }
+
+    mutable std::mutex m_mtx;
+    KeyEmitter m_emitter;
+    uint8_t m_heldMask = 0;
+    uint8_t m_lockedMask = 0;
+    bool m_altTabHeld = false;
+    std::chrono::steady_clock::time_point m_lastHeartbeatAt{};
+    std::chrono::steady_clock::time_point m_lastAltTabAt{};
+};
 
 inline void flush_auto_release_entries(HeldKeysTracker& tracker) {
     auto stale = tracker.take_auto_release_entries();

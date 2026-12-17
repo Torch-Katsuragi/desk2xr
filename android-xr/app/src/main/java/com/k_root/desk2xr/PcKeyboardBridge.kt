@@ -94,6 +94,34 @@ object PcKeyboardBridge {
     @Volatile
     private var lastRemoteStreamFocused: Boolean = false
 
+    private data class ForwardedRawKey(
+        val vk: Int,
+        val scanCode: Int,
+        val isExt: Boolean,
+        val targetRef: java.lang.ref.WeakReference<StreamWindowActivity>,
+    )
+    private val activeForwardedRawKeys = java.util.concurrent.ConcurrentHashMap<Int, ForwardedRawKey>()
+
+    private fun rawKeyTrackSlot(vk: Int, scanCode: Int, isExt: Boolean): Int {
+        return if (scanCode in 1..255) {
+            (scanCode and 0xFF) or (if (isExt) 0x100 else 0)
+        } else {
+            0x200 or (vk and 0xFF) or (if (isExt) 0x100 else 0)
+        }
+    }
+
+    fun releaseAllForwardedRawKeys() {
+        if (activeForwardedRawKeys.isEmpty()) return
+        val keys = ArrayList<Int>(activeForwardedRawKeys.keys)
+        for (k in keys) {
+            val entry = activeForwardedRawKeys.remove(k) ?: continue
+            val act = entry.targetRef.get()
+            if (act != null && !act.isFinishing && !act.isDestroyed) {
+                act.handleForwardedPcRawKey(entry.vk, entry.scanCode, false, entry.isExt, bypassFocusGuard = true)
+            }
+        }
+    }
+
     private val stopFlag = AtomicBoolean(true)
     private var activeSock: Socket? = null
     private var netThread: Thread? = null
@@ -166,13 +194,19 @@ object PcKeyboardBridge {
             val cr = context.contentResolver
             val imeComp = desk2xrImeComponent(context)
             val imeId = desk2xrImeId(context)
-            val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
-            val alreadyEnabled = enabled.split(':').any {
-                ComponentName.unflattenFromString(it.substringBefore(';')) == imeComp
-            }
+            val alreadyEnabled = isImeEnabled(context)
             if (!alreadyEnabled) {
-                val nextEnabled = if (enabled.isBlank()) imeId else "$enabled:$imeId"
-                Settings.Secure.putString(cr, Settings.Secure.ENABLED_INPUT_METHODS, nextEnabled)
+                try {
+                    val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
+                    val listed = enabled.split(':').any {
+                        ComponentName.unflattenFromString(it.substringBefore(';')) == imeComp
+                    }
+                    if (!listed) {
+                        val nextEnabled = if (enabled.isBlank()) imeId else "$enabled:$imeId"
+                        Settings.Secure.putString(cr, Settings.Secure.ENABLED_INPUT_METHODS, nextEnabled)
+                    }
+                } catch (_: Throwable) {
+                }
             }
             Settings.Secure.putString(cr, Settings.Secure.DEFAULT_INPUT_METHOD, imeId)
             isImeSelected(context)
@@ -196,10 +230,20 @@ object PcKeyboardBridge {
             try {
                 val cr = ctx.contentResolver
                 val imeComp = desk2xrImeComponent(ctx)
-                val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
-                val candidates = enabled.split(':')
-                    .map { it.substringBefore(';').trim() }
-                    .filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                var candidates = imm?.enabledInputMethodList
+                    ?.map { it.id.trim() }
+                    ?.filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                    .orEmpty()
+                if (candidates.isEmpty()) {
+                    try {
+                        val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: ""
+                        candidates = enabled.split(':')
+                            .map { it.substringBefore(';').trim() }
+                            .filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                    } catch (_: Throwable) {
+                    }
+                }
                 val target = when {
                     !saved.isNullOrBlank() &&
                         (candidates.isEmpty() || candidates.any {
@@ -343,9 +387,13 @@ object PcKeyboardBridge {
         lastEditorActive && lastExternalWindowFocused
 
     fun refreshRemoteStreamFocusState() {
+        val prevRemote = lastRemoteStreamFocused
         val remoteFocused = !isExternalEditorActiveNow() && StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
-        if (remoteFocused != lastRemoteStreamFocused) {
-            lastRemoteStreamFocused = remoteFocused
+        lastRemoteStreamFocused = remoteFocused
+        if (prevRemote && !remoteFocused) {
+            releaseAllForwardedRawKeys()
+        }
+        if (remoteFocused != prevRemote) {
             if (!isRunning) return
             sendEditorState(lastEditorActive, lastExternalWindowFocused)
         }
@@ -357,9 +405,13 @@ object PcKeyboardBridge {
         if (active && externalWindowFocused) {
             StreamWindowRegistry.clearInteractedStreamFocus()
         }
+        val prevRemote = lastRemoteStreamFocused
         val remoteFocused = !(active && externalWindowFocused) &&
             StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
         lastRemoteStreamFocused = remoteFocused
+        if (prevRemote && !remoteFocused) {
+            releaseAllForwardedRawKeys()
+        }
         if (!isRunning) return
         val flags = (if (active) EDITOR_FLAG_ACTIVE else 0) or
             (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
@@ -377,6 +429,7 @@ object PcKeyboardBridge {
         mouseActive = false
         capsReceived = false
         lastRemoteStreamFocused = false
+        releaseAllForwardedRawKeys()
         currentHostId = ""
         currentHostName = ""
         currentAdbPort = 0
@@ -501,6 +554,7 @@ object PcKeyboardBridge {
                     }
 
                     if (cmd == CMD_HOST_STOPPED) {
+                        releaseAllForwardedRawKeys()
                         stopFlag.set(true)
                         isRunning = false
                         mouseActive = false
@@ -531,8 +585,24 @@ object PcKeyboardBridge {
                         } else {
                             0
                         }
-                        StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
-                            ?.handleForwardedPcRawKey(vk, scanCode, isDown, isExt)
+                        val slot = rawKeyTrackSlot(vk, scanCode, isExt)
+                        if (isDown) {
+                            val target = StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                            if (target != null) {
+                                activeForwardedRawKeys[slot] = ForwardedRawKey(
+                                    vk, scanCode, isExt, java.lang.ref.WeakReference(target)
+                                )
+                                target.handleForwardedPcRawKey(vk, scanCode, true, isExt)
+                            }
+                        } else {
+                            val tracked = activeForwardedRawKeys.remove(slot)?.targetRef?.get()
+                            val target = if (tracked != null && !tracked.isFinishing && !tracked.isDestroyed) {
+                                tracked
+                            } else {
+                                StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                            }
+                            target?.handleForwardedPcRawKey(vk, scanCode, false, isExt, bypassFocusGuard = true)
+                        }
                         continue
                     }
 
@@ -567,6 +637,7 @@ object PcKeyboardBridge {
                     }
 
                     if (cmd == CMD_SUMMON_LAUNCHER) {
+                        releaseAllForwardedRawKeys()
                         val ctx = appCtx
                         if (ctx != null) {
                             mainHandler.post {
@@ -591,6 +662,7 @@ object PcKeyboardBridge {
             } catch (e: Exception) {
                 Log.w(TAG, "Bridge loop error: ${e.message}")
             } finally {
+                releaseAllForwardedRawKeys()
                 try { hbThread?.interrupt() } catch (_: Exception) {}
                 try { wrThread?.interrupt() } catch (_: Exception) {}
                 try { sock?.close() } catch (_: Exception) {}

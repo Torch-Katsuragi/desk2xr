@@ -9,16 +9,26 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
 
 object StreamWindowRegistry {
+    data class HostDeckState(
+        val latched: Int = 0,
+        val locked: Int = 0,
+        val altTab: Boolean = false,
+    )
+
     private data class PendingLaunch(val seq: Long, val timeMs: Long)
 
     private val active = ConcurrentHashMap<String, WeakReference<StreamWindowActivity>>()
     private val pendingLaunches = ConcurrentHashMap<String, PendingLaunch>()
+    private val hostDeckStates = ConcurrentHashMap<String, HostDeckState>()
+    private val deckListeners = CopyOnWriteArraySet<(String, HostDeckState) -> Unit>()
     private val nextLaunchSeq = AtomicLong(1L)
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -682,5 +692,85 @@ object StreamWindowRegistry {
             }
         }
         notifyListeners()
+    }
+
+    fun getHostDeckState(hostKey: String): HostDeckState =
+        if (hostKey.isEmpty()) HostDeckState() else (hostDeckStates[hostKey] ?: HostDeckState())
+
+    fun setHostDeckState(hostKey: String, state: HostDeckState) {
+        if (hostKey.isEmpty()) return
+        val clamped = HostDeckState(
+            latched = state.latched and 0x0F,
+            locked = (state.locked and state.latched) and 0x0F,
+            altTab = state.altTab
+        )
+        hostDeckStates[hostKey] = clamped
+        for (l in deckListeners) {
+            mainHandler.post { l(hostKey, clamped) }
+        }
+    }
+
+    fun consumeOneShotForHost(hostKey: String) {
+        if (hostKey.isEmpty()) return
+        val cur = hostDeckStates[hostKey] ?: return
+        val nextLatched = cur.latched and cur.locked
+        if (nextLatched == cur.latched && !cur.altTab) return
+        setHostDeckState(hostKey, HostDeckState(nextLatched, cur.locked, false))
+    }
+
+    fun clearHostDeckStateIfNoWindows(hostKey: String) {
+        if (hostKey.isEmpty()) return
+        val anyLeft = active.entries.any { (uri, ref) ->
+            val a = ref.get()
+            a != null && isAlive(a) && (extractHostKey(android.net.Uri.parse(uri)) == hostKey || a.hostKeyForRegistry() == hostKey)
+        }
+        if (!anyLeft) {
+            hostDeckStates.remove(hostKey)
+            for (l in deckListeners) {
+                mainHandler.post { l(hostKey, HostDeckState()) }
+            }
+        }
+    }
+
+    fun addDeckListener(listener: (String, HostDeckState) -> Unit) {
+        deckListeners.add(listener)
+    }
+
+    fun removeDeckListener(listener: (String, HostDeckState) -> Unit) {
+        deckListeners.remove(listener)
+    }
+
+    fun routeExternalHardwareKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK ||
+            event.keyCode == KeyEvent.KEYCODE_HOME ||
+            event.keyCode == KeyEvent.KEYCODE_APP_SWITCH ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+        ) {
+            return false
+        }
+        val dev = event.device
+        val isPhysKb = event.deviceId > 0 && dev != null && !dev.isVirtual &&
+            dev.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
+            dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+        if (!isPhysKb) return false
+
+        var target: StreamWindowActivity? = null
+        val lastUri = lastInteractedUri
+        if (lastUri.isNotEmpty()) {
+            val cand = active[lastUri]?.get()
+            if (cand != null && isAlive(cand) && cand.isTouchEnabled()) {
+                target = cand
+            }
+        }
+        if (target == null) {
+            target = active.values.asSequence()
+                .mapNotNull { it.get() }
+                .filter { isAlive(it) && it.isTouchEnabled() && it.isActivityStarted }
+                .firstOrNull()
+        }
+        if (target == null) return false
+        return target.dispatchExternalHardwareKey(event)
     }
 }

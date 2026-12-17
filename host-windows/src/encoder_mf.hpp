@@ -15,8 +15,10 @@
 #include <winrt/base.h>
 
 #include "logger_win.hpp"
+#include "ost_shader_win.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -61,7 +63,15 @@ struct EncodedFrame {
     bool resolution_changed = false;
     bool is_hevc = false;
     bool is_10bit = false;
+    bool is_av1 = false;
 };
+
+namespace detail {
+// MFVideoFormat_AV1 ('AV01') defined explicitly so older Windows SDKs build cleanly.
+inline constexpr GUID kMFVideoFormat_AV1 = {
+    0x31305641u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u }
+};
+} // namespace detail
 
 class VideoEncoderMF {
 public:
@@ -71,6 +81,16 @@ public:
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
               const LUID* adapterLuid = nullptr, bool preferHevc = true,
               uint32_t maxEdge = 0) {
+        VisualTuningParams defaults{};
+        return init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate,
+                    preferHevc ? VideoCodecPref::HEVC_8 : VideoCodecPref::H264,
+                    defaults, adapterLuid, maxEdge);
+    }
+
+    bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
+              uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
+              VideoCodecPref codecPref, const VisualTuningParams& visualParams,
+              const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0) {
         shutdown();
 
         m_device.copy_from(d3dDevice);
@@ -80,6 +100,8 @@ public:
         compute_scaled_encode_size(srcW, srcH, maxEdge, m_encW, m_encH);
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
+        set_visual_tuning(visualParams);
+        m_gpuNv12Allowed = true;
         if (adapterLuid) {
             m_adapterLuid = *adapterLuid;
             m_hasAdapterLuid = true;
@@ -88,24 +110,43 @@ public:
             m_hasAdapterLuid = false;
         }
 
+        if (!m_ostProc.init(m_device.get(), m_context.get())) {
+            DESK2XR_LOG_WARN("[encoder] OstFusedGpuProcessor init failed; using VideoProcessorBlt fallback");
+        }
+
         if (!init_video_processor()) {
             DESK2XR_LOG_ERR("[encoder] init_video_processor failed");
             return false;
         }
 
+        const bool wantAv1 = codec_pref_is_av1(codecPref);
+        const bool wantHevc = wantAv1 || codec_pref_is_hevc(codecPref);
+
         for (int attempt = 0; attempt < 4; ++attempt) {
-            if (preferHevc && init_mft(true, true)) {
+            if (wantAv1 && init_mft(true, VideoCodecPref::AV1_8)) {
                 m_isHardware = true;
-                m_isHevc = true;
+                m_isHevc = false;
+                m_isAv1 = true;
                 return true;
             }
-            if (preferHevc) {
+            if (wantAv1) {
                 shutdown_mft();
             }
 
-            if (init_mft(true, false)) {
+            if (wantHevc && init_mft(true, VideoCodecPref::HEVC_8)) {
+                m_isHardware = true;
+                m_isHevc = true;
+                m_isAv1 = false;
+                return true;
+            }
+            if (wantHevc) {
+                shutdown_mft();
+            }
+
+            if (init_mft(true, VideoCodecPref::H264)) {
                 m_isHardware = true;
                 m_isHevc = false;
+                m_isAv1 = false;
                 return true;
             }
             shutdown_mft();
@@ -115,9 +156,10 @@ public:
         }
         DESK2XR_LOG_WARN("[encoder] Hardware MFT failed after retries, falling back to software H.264 MFT");
 
-        if (init_mft(false, false)) {
+        if (init_mft(false, VideoCodecPref::H264)) {
             m_isHardware = false;
             m_isHevc = false;
+            m_isAv1 = false;
             return true;
         }
         DESK2XR_LOG_ERR("[encoder] Software MFT also failed");
@@ -127,6 +169,7 @@ public:
 
     void shutdown() {
         shutdown_mft();
+        m_ostProc.shutdown();
         m_vpOutView = nullptr;
         m_vpInView = nullptr;
         m_vp = nullptr;
@@ -147,10 +190,16 @@ public:
         m_encoderName.clear();
         m_isHardware = false;
         m_isHevc = false;
+        m_isAv1 = false;
     }
 
     bool is_hardware() const { return m_isHardware; }
     bool is_hevc() const { return m_isHevc; }
+    bool is_av1() const { return m_isAv1; }
+    void set_visual_tuning(const VisualTuningParams& params) {
+        m_optOstEnhance.store(params.ostEnhance, std::memory_order_relaxed);
+        m_optTextSharpen.store(params.textSharpen, std::memory_order_relaxed);
+    }
     const std::string& encoder_name() const { return m_encoderName; }
     uint32_t enc_width() const { return m_encW; }
     uint32_t enc_height() const { return m_encH; }
@@ -263,11 +312,24 @@ public:
 
         if (rawAnnexB.empty()) return false;
 
-        process_annexb_nals(rawAnnexB, outFrame);
+        if (m_isAv1) {
+            bool isKey = false;
+            auto norm = BitstreamParser::normalize_av1_packet(rawAnnexB.data(), rawAnnexB.size(), isKey);
+            if (!norm.empty()) {
+                outFrame.data = std::move(norm);
+                outFrame.is_keyframe = isKey;
+            } else {
+                outFrame.data = std::move(rawAnnexB);
+                outFrame.is_keyframe = false;
+            }
+        } else {
+            process_annexb_nals(rawAnnexB, outFrame);
+        }
         outFrame.width = static_cast<uint16_t>(m_encW);
         outFrame.height = static_cast<uint16_t>(m_encH);
         outFrame.pts_us = ptsUs;
         outFrame.is_hevc = m_isHevc;
+        outFrame.is_av1 = m_isAv1;
         return !outFrame.data.empty();
     }
 
@@ -337,25 +399,52 @@ private:
     }
 
     bool convert_bgra_to_nv12(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH) {
-        if (bgraTex != m_lastInTex || texW != m_lastInW || texH != m_lastInH || !m_vpInView) {
+        ID3D11Texture2D* vpSrcTex = bgraTex;
+        uint32_t vpSrcW = texW;
+        uint32_t vpSrcH = texH;
+
+        const VisualTuningParams vpParams{
+            m_optOstEnhance.load(std::memory_order_relaxed),
+            m_optTextSharpen.load(std::memory_order_relaxed),
+            false
+        };
+        if (m_ostProc.is_initialized() &&
+            (vpParams.ostEnhance || vpParams.textSharpen || texW != m_encW || texH != m_encH)) {
+            ID3D11Texture2D* interm = nullptr;
+            if (m_gpuNv12Allowed && m_ostProc.render_to_nv12(
+                    bgraTex, texW, texH, m_encW, m_encH, vpParams, m_nv12Tex.get(), interm)) {
+                return true;
+            }
+            if (m_gpuNv12Allowed && interm) {
+                DESK2XR_LOG_WARN("[encoder] Planar NV12 RTV unsupported on adapter; falling back to VideoProcessorBlt after fused RGB shader");
+                m_gpuNv12Allowed = false;
+            }
+            if (interm) {
+                vpSrcTex = interm;
+                vpSrcW = m_encW;
+                vpSrcH = m_encH;
+            }
+        }
+
+        if (vpSrcTex != m_lastInTex || vpSrcW != m_lastInW || vpSrcH != m_lastInH || !m_vpInView) {
             m_vpInView = nullptr;
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
             ivDesc.FourCC = 0;
             ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
             ivDesc.Texture2D.MipSlice = 0;
             ivDesc.Texture2D.ArraySlice = 0;
-            if (FAILED(m_videoDev->CreateVideoProcessorInputView(bgraTex, m_vpEnum.get(), &ivDesc, m_vpInView.put()))) {
+            if (FAILED(m_videoDev->CreateVideoProcessorInputView(vpSrcTex, m_vpEnum.get(), &ivDesc, m_vpInView.put()))) {
                 m_lastInTex = nullptr;
                 m_lastInW = 0;
                 m_lastInH = 0;
                 return false;
             }
-            m_lastInTex = bgraTex;
-            m_lastInW = texW;
-            m_lastInH = texH;
+            m_lastInTex = vpSrcTex;
+            m_lastInW = vpSrcW;
+            m_lastInH = vpSrcH;
         }
 
-        RECT srcRect{ 0, 0, static_cast<LONG>(texW), static_cast<LONG>(texH) };
+        RECT srcRect{ 0, 0, static_cast<LONG>(vpSrcW), static_cast<LONG>(vpSrcH) };
         RECT dstRect{ 0, 0, static_cast<LONG>(m_encW), static_cast<LONG>(m_encH) };
         m_videoCtx->VideoProcessorSetStreamSourceRect(m_vp.get(), 0, TRUE, &srcRect);
         m_videoCtx->VideoProcessorSetStreamDestRect(m_vp.get(), 0, TRUE, &dstRect);
@@ -437,8 +526,13 @@ private:
         }
     }
 
-    bool init_mft(bool tryHardware, bool useHevc) {
-        MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, useHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264 };
+    bool init_mft(bool tryHardware, VideoCodecPref codec) {
+        const bool isAv1 = codec_pref_is_av1(codec);
+        const bool isHevc = codec_pref_is_hevc(codec);
+        GUID subType = MFVideoFormat_H264;
+        if (isAv1) subType = detail::kMFVideoFormat_AV1;
+        else if (isHevc) subType = MFVideoFormat_HEVC;
+        MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, subType };
         UINT32 flags = tryHardware
             ? (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)
             : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
@@ -499,7 +593,7 @@ private:
             winrt::com_ptr<IMFTransform> candidate;
             if (SUCCEEDED(act->ActivateObject(IID_PPV_ARGS(candidate.put()))) && candidate) {
                 bool isNvidiaLegacyMft = (c.name.find("NVIDIA") != std::string::npos);
-                if (configure_mft(candidate.get(), tryHardware, useHevc, isNvidiaLegacyMft)) {
+                if (configure_mft(candidate.get(), tryHardware, codec, isNvidiaLegacyMft)) {
                     m_mft = candidate;
                     m_encoderName = c.name.empty() ? (tryHardware ? "HardwareMFT" : "SoftwareMFT") : c.name;
                     ok = true;
@@ -516,8 +610,11 @@ private:
         return ok;
     }
 
-    bool configure_mft(IMFTransform* mft, bool tryHardware, bool useHevc, bool isNvidiaLegacyMft = false) {
-        m_isHevc = useHevc;
+    bool configure_mft(IMFTransform* mft, bool tryHardware, VideoCodecPref codec, bool isNvidiaLegacyMft = false) {
+        const bool isAv1 = codec_pref_is_av1(codec);
+        const bool isHevc = codec_pref_is_hevc(codec);
+        m_isHevc = isHevc;
+        m_isAv1 = isAv1;
         m_useD3DManager = false;
         m_isAsync = false;
         m_eventGen = nullptr;
@@ -557,14 +654,18 @@ private:
         winrt::com_ptr<IMFMediaType> outType;
         if (FAILED(MFCreateMediaType(outType.put()))) return false;
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        outType->SetGUID(MF_MT_SUBTYPE, useHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264);
+        outType->SetGUID(MF_MT_SUBTYPE, isAv1 ? detail::kMFVideoFormat_AV1 : (isHevc ? MFVideoFormat_HEVC : MFVideoFormat_H264));
         outType->SetUINT32(MF_MT_AVG_BITRATE, m_bitrate);
         MFSetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, m_encW, m_encH);
         MFSetAttributeRatio(outType.get(), MF_MT_FRAME_RATE, m_fps, 1);
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
 
         bool outSet = false;
-        if (useHevc) {
+        if (isAv1) {
+            if (SUCCEEDED(mft->SetOutputType(0, outType.get(), 0))) {
+                outSet = true;
+            }
+        } else if (isHevc) {
             outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
             if (SUCCEEDED(mft->SetOutputType(0, outType.get(), 0))) {
                 outSet = true;
@@ -592,8 +693,8 @@ private:
         apply_codec_tuning();
 
         winrt::com_ptr<IMFMediaType> curOutType;
-        if (SUCCEEDED(mft->GetOutputCurrentType(0, curOutType.put())) && curOutType) {
-            cache_sequence_header_from_type(curOutType.get(), useHevc);
+        if (!isAv1 && SUCCEEDED(mft->GetOutputCurrentType(0, curOutType.put())) && curOutType) {
+            cache_sequence_header_from_type(curOutType.get(), isHevc);
         }
 
         // Set Input Type SECOND
@@ -743,7 +844,7 @@ private:
             winrt::com_ptr<IMFMediaType> newType;
             if (SUCCEEDED(m_mft->GetOutputAvailableType(0, 0, newType.put())) && newType) {
                 if (SUCCEEDED(m_mft->SetOutputType(0, newType.get(), 0))) {
-                    cache_sequence_header_from_type(newType.get(), m_isHevc);
+                    if (!m_isAv1) cache_sequence_header_from_type(newType.get(), m_isHevc);
                     MFT_OUTPUT_STREAM_INFO osi{};
                     if (SUCCEEDED(m_mft->GetOutputStreamInfo(0, &osi))) {
                         m_mftProvidesOutput = (osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
@@ -909,6 +1010,11 @@ private:
     uint32_t m_bitrate = 80000000;
     bool m_isHardware = false;
     bool m_isHevc = false;
+    bool m_isAv1 = false;
+    bool m_gpuNv12Allowed = true;
+    std::atomic<bool> m_optOstEnhance{ true };
+    std::atomic<bool> m_optTextSharpen{ true };
+    OstFusedGpuProcessor m_ostProc;
     bool m_useD3DManager = false;
     bool m_isAsync = false;
     bool m_mftProvidesOutput = false;

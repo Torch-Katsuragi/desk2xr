@@ -701,13 +701,27 @@ object HostDiscovery {
         }
     }
 
+    fun isTailscaleOrCgnatAddress(addr: String): Boolean {
+        val trimmed = addr.trim().lowercase()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.endsWith(".ts.net")) return true
+        val parts = trimmed.split('.')
+        val isIpv4Literal = parts.size == 4 && parts.all { seg ->
+            val v = seg.toIntOrNull()
+            v != null && v in 0..255
+        }
+        if (!isIpv4Literal) return true
+        return parts[0] == "100" && (parts[1].toInt() in 64..127)
+    }
+
     suspend fun probeSavedHostFast(host: SavedHost, timeoutMs: Int = 650): DiscoveredHost? = withContext(Dispatchers.IO) {
         val candidates = host.addresses.distinct()
         coroutineScope {
             val usbJob = async { probeUsbFast(host.hostId, host.port) }
             val addrJobs = candidates.map { addr ->
                 async {
-                    Desk2XRProtocol.fetchHostInfo(addr, host.port, timeoutMs)
+                    val toMs = if (isTailscaleOrCgnatAddress(addr)) maxOf(timeoutMs, 2500) else timeoutMs
+                    Desk2XRProtocol.fetchHostInfo(addr, host.port, toMs)
                 }
             }
             val results = (listOf(usbJob.await()) + addrJobs.awaitAll())
@@ -779,14 +793,15 @@ object HostDiscovery {
                     }
                 }
 
-                // 1. Saved host address probe (handles DHCP + Tailscale)
+                // 1. Saved host address probe (parallel Happy Eyeballs: LAN 700ms, Tailscale/DNS 2500ms)
                 val savedJob = launch {
                     val addrsToProbe = savedHosts.flatMap { sh ->
                         sh.addresses.map { it to sh.port }
                     }.distinct()
                     addrsToProbe.map { (addr, port) ->
                         async {
-                            Desk2XRProtocol.fetchHostInfo(addr, port, 700)?.let { record(it) }
+                            val toMs = if (isTailscaleOrCgnatAddress(addr)) 2500 else 700
+                            Desk2XRProtocol.fetchHostInfo(addr, port, toMs)?.let { record(it) }
                         }
                     }.awaitAll()
                 }

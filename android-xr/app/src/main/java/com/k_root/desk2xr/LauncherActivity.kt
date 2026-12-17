@@ -117,6 +117,11 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var hostUpdateBanner: LinearLayout
     private lateinit var hostUpdateBannerText: TextView
     private lateinit var hostUpdateActionBtn: Button
+    private lateinit var hostSetupBanner: LinearLayout
+    private lateinit var hostSetupBannerText: TextView
+    private lateinit var hostSetupActionBtn: Button
+    private var currentHostSetupAction: String = ""
+    private val dismissedHostSetupIssues = HashSet<String>()
     private lateinit var appUpdateBanner: LinearLayout
     private lateinit var appUpdateBannerText: TextView
     private lateinit var appUpdateActionBtn: Button
@@ -593,12 +598,73 @@ class LauncherActivity : AppCompatActivity() {
             Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
             cornerDp = 8
         ) {
-            startRemoteHostUpdate()
+            if (hostUpdateStatus.manualUpdateRequired) {
+                runRemoteHostSetupAction("open_release_page")
+            } else {
+                startRemoteHostUpdate()
+            }
         }
         hostUpdateBanner.addView(hostUpdateBannerText)
         hostUpdateBanner.addView(spacer(8))
         hostUpdateBanner.addView(hostUpdateActionBtn)
         statusHeaderBox.addView(hostUpdateBanner)
+
+        // PC Host Environment / Driver / Service Setup Banner
+        hostSetupBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 0, 0, dp(8))
+            layoutParams = lp
+            visibility = View.GONE
+        }
+        hostSetupBannerText = TextView(this).apply {
+            textSize = 13f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        hostSetupActionBtn = makeButton(
+            s.hostSetupRepairServiceBtn,
+            MonochromeTokens.ACCENT_LIGHT,
+            Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+            cornerDp = 8
+        ) {
+            val act = currentHostSetupAction
+            if (act.isNotEmpty()) {
+                runRemoteHostSetupAction(act)
+            }
+        }
+        val hostSetupDismissBtn = makeButton(
+            "✕",
+            MonochromeTokens.SURFACE_CARD_OPAQUE,
+            Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
+            cornerDp = 8
+        ) {
+            val hk = currentHostKey()
+            val iss = hostUpdateStatus.setupIssue
+            if (hk.isNotEmpty() && iss.isNotEmpty()) {
+                dismissedHostSetupIssues.add("$hk:$iss")
+            }
+            updateHostSetupBannerUi()
+        }.apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        hostSetupBanner.addView(hostSetupBannerText)
+        hostSetupBanner.addView(spacer(8))
+        hostSetupBanner.addView(hostSetupActionBtn)
+        hostSetupBanner.addView(spacer(6))
+        hostSetupBanner.addView(hostSetupDismissBtn)
+        statusHeaderBox.addView(hostSetupBanner)
         updateHostUpdateBannerUi()
 
         // Android XR App Play Store Update Banner
@@ -1420,6 +1486,11 @@ class LauncherActivity : AppCompatActivity() {
                 return true
             }
         }
+        if (currentFocus !is android.widget.EditText &&
+            StreamWindowRegistry.routeExternalHardwareKeyEvent(event)
+        ) {
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -1554,7 +1625,7 @@ class LauncherActivity : AppCompatActivity() {
                             }
                         }
                     )
-                    val codecs = listOf("hevc10", "hevc", "h264")
+                    val codecs = listOf("av1", "hevc10", "hevc", "h264")
                     addExpandableChoiceRow(
                         id = "codec",
                         title = s.streamCodecTitle,
@@ -1571,6 +1642,44 @@ class LauncherActivity : AppCompatActivity() {
                             }
                         }
                     )
+                    val ostOn = MonitorControlPrefs.isOstEnhanceEnabled(this@LauncherActivity)
+                    val sharpOn = MonitorControlPrefs.isTextSharpenEnabled(this@LauncherActivity)
+                    val grayOn = MonitorControlPrefs.isGrayscaleAaEnabled(this@LauncherActivity)
+                    fun pushVisualTuningToHost(newOst: Boolean, newSharp: Boolean, newGray: Boolean) {
+                        val ip = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: return
+                        val tok = currentToken()?.takeIf { it.isNotEmpty() } ?: return
+                        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+                        scope.launch(Dispatchers.IO) {
+                            Desk2XRProtocol.setVisualTuning(ip, port, tok, newOst, newSharp, newGray)
+                        }
+                    }
+                    addSwitchRow(
+                        title = s.ostEnhanceTitle,
+                        summary = s.ostEnhanceSummary,
+                        checked = ostOn
+                    ) { next ->
+                        MonitorControlPrefs.setOstEnhanceEnabled(this@LauncherActivity, next)
+                        pushVisualTuningToHost(next, sharpOn, grayOn)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    addSwitchRow(
+                        title = s.textSharpenTitle,
+                        summary = s.textSharpenSummary,
+                        checked = sharpOn
+                    ) { next ->
+                        MonitorControlPrefs.setTextSharpenEnabled(this@LauncherActivity, next)
+                        pushVisualTuningToHost(ostOn, next, grayOn)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    addSwitchRow(
+                        title = s.grayscaleAaTitle,
+                        summary = s.grayscaleAaSummary,
+                        checked = grayOn
+                    ) { next ->
+                        MonitorControlPrefs.setGrayscaleAaEnabled(this@LauncherActivity, next)
+                        pushVisualTuningToHost(ostOn, sharpOn, next)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
                 }
                 pane.addSection(s.appSettingsSecVirtual) {
                     addNavRow(
@@ -2602,22 +2711,186 @@ class LauncherActivity : AppCompatActivity() {
         val show = u.updateAvailable || inProg || (u.state == "error" && u.error.isNotEmpty())
         if (!show) {
             hostUpdateBanner.visibility = View.GONE
+        } else {
+            hostUpdateBanner.visibility = View.VISIBLE
+            val targetVer = u.latestVersion.ifEmpty { "?" }
+            val curVer = u.version.ifEmpty { currentHost?.version ?: "?" }
+            if (u.manualUpdateRequired && !inProg && u.state != "error") {
+                hostUpdateBannerText.text = AppI18n.fmt(s.hostManualUpdateBannerFmt, targetVer, curVer)
+                hostUpdateActionBtn.text = s.hostOpenOnPcBtn
+                hostUpdateActionBtn.visibility = View.VISIBLE
+                hostUpdateActionBtn.isEnabled = true
+            } else {
+                hostUpdateBannerText.text = when (u.state) {
+                    "downloading" -> AppI18n.fmt(s.hostUpdateDownloadingFmt, targetVer, u.progress)
+                    "verifying", "installing" -> s.hostUpdateInstallingMsg
+                    "error" -> AppI18n.fmt(s.hostUpdateFailedFmt, u.error)
+                    else -> AppI18n.fmt(s.hostUpdateBannerFmt, targetVer, curVer)
+                }
+                val canClick = u.updateAvailable && !inProg
+                hostUpdateActionBtn.text = s.hostUpdateNowBtn
+                hostUpdateActionBtn.visibility = if (canClick) View.VISIBLE else View.GONE
+                hostUpdateActionBtn.isEnabled = canClick
+            }
+        }
+        updateHostSetupBannerUi()
+        updateAppUpdateBannerUi()
+    }
+
+    private fun updateHostSetupBannerUi() {
+        if (!::hostSetupBanner.isInitialized) return
+        val s = AppI18n.s(this)
+        val u = hostUpdateStatus
+        val hk = currentHostKey()
+        val inProg = isHostUpdatePolling ||
+            u.state == "downloading" || u.state == "verifying" || u.state == "installing"
+        val issue = u.setupIssue
+        if (currentHost == null ||
+            isManuallyDisconnectedStandby ||
+            hk.isEmpty() ||
+            inProg ||
+            issue.isEmpty() ||
+            dismissedHostSetupIssues.contains("$hk:$issue")
+        ) {
+            currentHostSetupAction = ""
+            hostSetupBanner.visibility = View.GONE
             return
         }
-        hostUpdateBanner.visibility = View.VISIBLE
-        val targetVer = u.latestVersion.ifEmpty { "?" }
-        val curVer = u.version.ifEmpty { currentHost?.version ?: "?" }
-        hostUpdateBannerText.text = when (u.state) {
-            "downloading" -> AppI18n.fmt(s.hostUpdateDownloadingFmt, targetVer, u.progress)
-            "verifying", "installing" -> s.hostUpdateInstallingMsg
-            "error" -> AppI18n.fmt(s.hostUpdateFailedFmt, u.error)
-            else -> AppI18n.fmt(s.hostUpdateBannerFmt, targetVer, curVer)
+        when (issue) {
+            "arm64_emulated" -> {
+                hostSetupBannerText.text = s.hostSetupArm64Banner
+                hostSetupActionBtn.text = s.hostSetupInstallArm64Btn
+                currentHostSetupAction = "reinstall_setup"
+            }
+            "vdd_missing" -> {
+                hostSetupBannerText.text = s.hostSetupVddMissingBanner
+                hostSetupActionBtn.text = s.hostSetupInstallVddBtn
+                currentHostSetupAction = "install_vdd"
+            }
+            "vdd_outdated" -> {
+                val reqVer = u.requiredVddVersion.ifEmpty { "26.12.3" }
+                val curVdd = u.vddVersion.ifEmpty { "?" }
+                hostSetupBannerText.text = AppI18n.fmt(s.hostSetupVddOutdatedBannerFmt, reqVer, curVdd)
+                hostSetupActionBtn.text = s.hostSetupInstallVddBtn
+                currentHostSetupAction = "install_vdd"
+            }
+            "sys_service_mismatch" -> {
+                hostSetupBannerText.text = s.hostSetupSysServiceBanner
+                hostSetupActionBtn.text = s.hostSetupRepairServiceBtn
+                currentHostSetupAction = "repair_service"
+            }
+            "adb_missing" -> {
+                hostSetupBannerText.text = s.hostSetupAdbMissingBanner
+                hostSetupActionBtn.text = s.hostOpenOnPcBtn
+                currentHostSetupAction = "open_release_page"
+            }
+            else -> {
+                currentHostSetupAction = ""
+                hostSetupBanner.visibility = View.GONE
+                return
+            }
         }
-        val canClick = u.updateAvailable && !inProg
-        hostUpdateActionBtn.text = s.hostUpdateNowBtn
-        hostUpdateActionBtn.visibility = if (canClick) View.VISIBLE else View.GONE
-        hostUpdateActionBtn.isEnabled = canClick
-        updateAppUpdateBannerUi()
+        hostSetupBanner.visibility = View.VISIBLE
+        hostSetupActionBtn.isEnabled = true
+    }
+
+    private fun isConnectedHostArm64(): Boolean =
+        hostUpdateStatus.hostArch.equals("arm64", ignoreCase = true)
+
+    private fun resurfaceVddSetupBanner() {
+        val hk = currentHostKey()
+        if (hk.isNotEmpty()) {
+            dismissedHostSetupIssues.remove("$hk:vdd_missing")
+            dismissedHostSetupIssues.remove("$hk:vdd_outdated")
+        }
+        updateHostSetupBannerUi()
+    }
+
+    private fun showVddRequiredToast(updateStatusBar: Boolean = false) {
+        val s = AppI18n.s(this)
+        val arm64 = isConnectedHostArm64()
+        if (!arm64) {
+            resurfaceVddSetupBanner()
+        }
+        val msg = if (arm64) s.vddArm64UnsupportedToast else s.vddRequiredForModeToast
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        if (updateStatusBar) {
+            statusText.text = msg
+        }
+    }
+
+    private fun showArOnlyVddFallbackDialog() {
+        val s = AppI18n.s(this)
+        val arm64 = isConnectedHostArm64()
+        val cur = lastDisplayState
+        if (!arm64) {
+            resurfaceVddSetupBanner()
+        }
+        statusText.text = if (arm64) s.vddArm64UnsupportedToast else s.vddRequiredForModeToast
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle(s.arOnlyFallbackDimDialogTitle)
+            .setMessage(if (arm64) s.arOnlyFallbackDimArm64Body else s.arOnlyFallbackDimX64Body)
+            .setNegativeButton(s.closeBtn, null)
+        if (cur != null && cur.physicalActiveCount > 0 && !cur.physicalBlackout) {
+            builder.setPositiveButton(s.arOnlyFallbackEnableDimBtn) { _, _ ->
+                togglePhysicalBlackout()
+            }
+        }
+        if (!arm64) {
+            builder.setNeutralButton(s.hostSetupInstallVddBtn) { _, _ ->
+                runRemoteHostSetupAction("install_vdd")
+            }
+        }
+        builder.show()
+    }
+
+    private fun runRemoteHostSetupAction(action: String) {
+        if (action == "reinstall_setup") {
+            startRemoteHostUpdate(forceReinstallSetup = true)
+            return
+        }
+        val h = currentHost ?: return
+        val tok = currentToken() ?: return
+        if (::hostSetupActionBtn.isInitialized) {
+            hostSetupActionBtn.isEnabled = false
+        }
+        scope.launch {
+            val uiS = AppI18n.s(this@LauncherActivity)
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.triggerHostSetupAction(h.ip, h.port, tok, action)
+                }
+                if (res.ok) {
+                    Toast.makeText(this@LauncherActivity, uiS.hostSetupActionStartedToast, Toast.LENGTH_LONG).show()
+                    if (action == "install_vdd" || action == "repair_service") {
+                        delay(4000L)
+                        val refreshed = withContext(Dispatchers.IO) {
+                            Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 1200, h.via)
+                        }
+                        if (refreshed != null && currentHost?.hostId == h.hostId) {
+                            hostUpdateStatus = refreshed.updateStatus
+                            updateHostUpdateBannerUi()
+                        }
+                    }
+                } else {
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        AppI18n.fmt(uiS.hostSetupActionFailedFmt, res.error),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this@LauncherActivity,
+                    AppI18n.fmt(uiS.hostSetupActionFailedFmt, e.message ?: ""),
+                    Toast.LENGTH_LONG
+                ).show()
+            } finally {
+                if (::hostSetupActionBtn.isInitialized) {
+                    hostSetupActionBtn.isEnabled = true
+                }
+            }
+        }
     }
 
     private fun installedAppVersionName(): String {
@@ -2841,7 +3114,7 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun startRemoteHostUpdate() {
+    private fun startRemoteHostUpdate(forceReinstallSetup: Boolean = false) {
         val h = currentHost ?: return
         val tok = currentToken() ?: return
         if (isHostUpdatePolling) return
@@ -2854,7 +3127,19 @@ class LauncherActivity : AppCompatActivity() {
             val uiS = AppI18n.s(this@LauncherActivity)
             try {
                 val initRes = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.applyHostUpdate(h.ip, h.port, tok)
+                    if (forceReinstallSetup) {
+                        val actionRes = Desk2XRProtocol.triggerHostSetupAction(h.ip, h.port, tok, "reinstall_setup")
+                        if (actionRes.ok) {
+                            actionRes.updateStatus
+                        } else {
+                            actionRes.updateStatus.copy(
+                                state = "error",
+                                error = actionRes.error.ifEmpty { "reinstall_failed" }
+                            )
+                        }
+                    } else {
+                        Desk2XRProtocol.applyHostUpdate(h.ip, h.port, tok)
+                    }
                 }
                 hostUpdateStatus = initRes
                 updateHostUpdateBannerUi()
@@ -2883,11 +3168,11 @@ class LauncherActivity : AppCompatActivity() {
                         continue
                     }
                     val u = info.updateStatus
-                    if (targetVer.isNotEmpty() && info.version == targetVer) {
+                    if (!forceReinstallSetup && targetVer.isNotEmpty() && info.version == targetVer) {
                         completedInfo = info
                         break
                     }
-                    if (sawDrop && u.state == "idle" && !u.updateAvailable) {
+                    if (sawDrop && u.state == "idle" && (forceReinstallSetup || !u.updateAvailable)) {
                         completedInfo = info
                         break
                     }
@@ -3827,7 +4112,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private fun pairWithQrPayload(payload: QrPairPayload) {
-        if (payload.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
+        if (payload.recommendedCodec in listOf("av1", "hevc10", "hevc", "h264")) {
             selectedCodec = payload.recommendedCodec!!
             prefs.edit().putString("selected_codec", selectedCodec).apply()
             syncSettingsCoordinatorSnapshot()
@@ -3903,7 +4188,7 @@ class LauncherActivity : AppCompatActivity() {
                     name = pr.name,
                     addresses = mergedAddrs,
                 )
-                if (pr.recommendedCodec in listOf("hevc10", "hevc", "h264")) {
+                if (pr.recommendedCodec in listOf("av1", "hevc10", "hevc", "h264")) {
                     selectedCodec = pr.recommendedCodec!!
                     prefs.edit().putString("selected_codec", selectedCodec).apply()
                     syncSettingsCoordinatorSnapshot()
@@ -4661,6 +4946,7 @@ class LauncherActivity : AppCompatActivity() {
     private fun formatCodecLabel(codec: String): String {
         val s = AppI18n.s(this)
         return when (codec) {
+            "av1" -> s.codecAv1
             "hevc10" -> s.codecHevc10
             "hevc" -> s.codecHevc8
             else -> s.codecH264
@@ -4779,7 +5065,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         val stCur = lastDisplayState
         if (stCur?.vddAvailable == false) {
-            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+            showVddRequiredToast(updateStatusBar = false)
             return
         }
         val hKey = currentHostKey()
@@ -4827,7 +5113,7 @@ class LauncherActivity : AppCompatActivity() {
             val stNow = lastDisplayState ?: return
             if (isBusyTopology) return
             if (!stNow.vddAvailable) {
-                Toast.makeText(this, AppI18n.s(this).vddRequiredForModeToast, Toast.LENGTH_LONG).show()
+                showVddRequiredToast(updateStatusBar = false)
                 return
             }
             isBusyTopology = true
@@ -5155,8 +5441,7 @@ class LauncherActivity : AppCompatActivity() {
         val cur = lastDisplayState
         val s = AppI18n.s(this)
         if (cur?.vddAvailable == false && !cur.arOnlyMode) {
-            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
-            statusText.text = s.vddRequiredForModeToast
+            showArOnlyVddFallbackDialog()
             return
         }
         val targetArOnly = !(cur?.arOnlyMode ?: false)
@@ -5289,8 +5574,7 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
         if (lastDisplayState?.vddAvailable == false) {
-            Toast.makeText(this, s.vddRequiredForModeToast, Toast.LENGTH_LONG).show()
-            statusText.text = s.vddRequiredForModeToast
+            showVddRequiredToast(updateStatusBar = true)
             return
         }
         val curVirt = lastDisplayState?.virtualCount ?: lastMonitors.count { it.isVirtual }
@@ -5885,6 +6169,9 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("fps", selectedFps)
             putExtra("bitrate", selectedBitrateMbps * 1_000_000)
             putExtra("codec", selectedCodec)
+            putExtra("ostEnhance", MonitorControlPrefs.isOstEnhanceEnabled(this@LauncherActivity))
+            putExtra("textSharpen", MonitorControlPrefs.isTextSharpenEnabled(this@LauncherActivity))
+            putExtra("grayscaleAa", MonitorControlPrefs.isGrayscaleAaEnabled(this@LauncherActivity))
             putExtra("srcWidth", srcW)
             putExtra("srcHeight", srcH)
             putExtra("is_primary", type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true)

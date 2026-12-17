@@ -1003,6 +1003,11 @@ private:
                 if (m_srv.is_vdd_installed()) {
                     m_toastMsg = s.toastVddAlready;
                     InvalidateRect(m_hwnd, nullptr, FALSE);
+                } else if (is_native_os_arm64()) {
+                    m_toastMsg = (active_lang().rfind("ja", 0) == 0)
+                        ? L"Windows 11 ARM64\u306E\u30C9\u30E9\u30A4\u30D0\u7F72\u540D\u5236\u9650\uFF08WHQL\u5FC5\u9808\uFF09\u306B\u3088\u308A\u73FE\u5728MttVDD\u306F\u5C0E\u5165\u3067\u304D\u307E\u305B\u3093"
+                        : L"MttVDD is currently blocked on Windows 11 ARM64 due to WHQL driver signing limits";
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
                 } else {
                     std::wstring curExe = get_current_exe_path_w();
                     size_t sl = curExe.find_last_of(L"\\/");

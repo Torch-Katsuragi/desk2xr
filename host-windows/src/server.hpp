@@ -5,6 +5,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 
 #include "sources.hpp"
@@ -52,6 +53,205 @@ struct KdvHeader {
 };
 static_assert(sizeof(KdvHeader) == 24, "KdvHeader must be 24 bytes");
 
+struct Kdv2Header {
+    uint32_t magic;            // 0x4B445632 ("KDV2")
+    uint16_t flags;            // bit0..5 same as KdvHeader; bit8: av1
+    uint16_t width;
+    uint16_t height;
+    uint8_t  codec_id;         // 0=h264, 1=hevc, 2=hevc10, 3=av1
+    uint8_t  abr_tier;         // 0=USB, 1=LAN, 2=Tailscale/Direct, 3=WAN/Relay
+    uint32_t frame_id;         // monotonic >= 1
+    uint64_t pts_us;           // capture/encode timestamp
+    uint64_t host_send_ts_us;  // steady clock microseconds before send
+    uint32_t payload_len;
+};
+static_assert(sizeof(Kdv2Header) == 36, "Kdv2Header must be 36 bytes");
+static constexpr uint16_t KDV_FLAG_AV1 = 256;
+
+struct SocketTcpSnapshot {
+    bool valid = false;
+    uint32_t rttUs = 0;
+    uint32_t minRttUs = 0;
+    uint32_t bytesInFlight = 0;
+    uint32_t cwnd = 0;
+};
+
+inline SocketTcpSnapshot query_socket_tcp_info(SOCKET s) {
+    SocketTcpSnapshot snap;
+#if defined(SIO_TCP_INFO) && (NTDDI_VERSION >= NTDDI_WIN10_RS2)
+    if (s == INVALID_SOCKET) return snap;
+    DWORD infoVer = 0;
+    TCP_INFO_v0 info{};
+    DWORD bytesReturned = 0;
+    if (WSAIoctl(s, SIO_TCP_INFO, &infoVer, sizeof(infoVer),
+                 &info, sizeof(info), &bytesReturned, nullptr, nullptr) == 0 &&
+        bytesReturned >= sizeof(TCP_INFO_v0)) {
+        snap.valid = true;
+        snap.rttUs = info.RttUs;
+        snap.minRttUs = info.MinRttUs;
+        snap.bytesInFlight = info.BytesInFlight;
+        snap.cwnd = info.Cwnd;
+    }
+#else
+    (void)s;
+#endif
+    return snap;
+}
+
+class StreamAbrController {
+public:
+    enum Tier : uint8_t {
+        TIER_USB = 0,
+        TIER_LAN = 1,
+        TIER_TAILSCALE_DIRECT = 2,
+        TIER_WAN_RELAY = 3,
+    };
+
+    StreamAbrController(bool isUsb, uint32_t initBitrate, uint32_t userCeiling, uint8_t initTier)
+        : m_isUsb(isUsb),
+          m_currentBitrate(initBitrate),
+          m_userCeiling(userCeiling),
+          m_tier(initTier),
+          m_tierAtomic(initTier),
+          m_bitrateAtomic(initBitrate) {
+        auto now = std::chrono::steady_clock::now();
+        m_lastReconfigAt = now - std::chrono::seconds(1);
+        m_lastOveruseAt = now - std::chrono::seconds(2);
+    }
+
+    uint8_t current_tier() const { return m_tierAtomic.load(std::memory_order_relaxed); }
+    uint32_t current_bitrate() const { return m_bitrateAtomic.load(std::memory_order_relaxed); }
+
+    void on_client_feedback(const D2xFeedbackPayload& fb) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_lastFb = fb;
+        m_hasFb = true;
+        m_lastFbAt = std::chrono::steady_clock::now();
+    }
+
+    bool should_gate_pre_encode(const SocketTcpSnapshot& tcp, bool forceKeyOrInitial) const {
+        if (forceKeyOrInitial || !tcp.valid) return false;
+        uint32_t br = m_bitrateAtomic.load(std::memory_order_relaxed);
+        uint64_t bdpMs = std::clamp<uint64_t>(static_cast<uint64_t>(tcp.rttUs / 1000u) + 28ULL, 28ULL, 180ULL);
+        uint32_t maxInFlight = static_cast<uint32_t>(std::max<uint64_t>(
+            131072ULL, (static_cast<uint64_t>(br) / 8ULL) * bdpMs / 1000ULL));
+        return tcp.bytesInFlight > maxInFlight;
+    }
+
+    bool evaluate_bitrate(
+        std::chrono::steady_clock::time_point now,
+        const SocketTcpSnapshot& tcp,
+        double lastSendMs,
+        bool isFg,
+        uint32_t multiStreamCapBps,
+        uint32_t& outNewBitrate
+    ) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        uint32_t effectiveCap = std::min(m_userCeiling, multiStreamCapBps);
+
+        if (m_isUsb) {
+            m_tier = TIER_USB;
+        } else if (tcp.valid && tcp.rttUs > 0) {
+            uint32_t baseRtt = (tcp.minRttUs > 0) ? tcp.minRttUs : tcp.rttUs;
+            if (m_minRttObservedUs == 0 || baseRtt < m_minRttObservedUs) {
+                m_minRttObservedUs = baseRtt;
+            }
+            if (tcp.rttUs >= 45000u && baseRtt >= 35000u) {
+                m_tier = TIER_WAN_RELAY;
+                m_lastRelayAt = now;
+            } else if (tcp.rttUs < 20000u && (m_tier != TIER_WAN_RELAY || (now - m_lastRelayAt) >= std::chrono::milliseconds(1500))) {
+                m_tier = (m_minRttObservedUs >= 12000u) ? TIER_TAILSCALE_DIRECT : TIER_LAN;
+            } else if (m_tier == TIER_LAN && m_minRttObservedUs >= 12000u) {
+                m_tier = TIER_TAILSCALE_DIRECT;
+            }
+        }
+        m_tierAtomic.store(m_tier, std::memory_order_relaxed);
+
+        uint32_t tierCeiling = effectiveCap;
+        if (m_tier == TIER_WAN_RELAY) {
+            tierCeiling = std::min<uint32_t>(effectiveCap, 18000000u);
+        } else if (m_tier == TIER_TAILSCALE_DIRECT) {
+            tierCeiling = std::min<uint32_t>(effectiveCap, 45000000u);
+        }
+
+        if (m_isUsb) {
+            outNewBitrate = effectiveCap;
+            bool diffBig = std::abs(static_cast<int64_t>(outNewBitrate) - static_cast<int64_t>(m_currentBitrate)) >
+                           static_cast<int64_t>(m_currentBitrate / 10);
+            if (!diffBig) return false;
+            m_currentBitrate = outNewBitrate;
+            m_bitrateAtomic.store(m_currentBitrate, std::memory_order_relaxed);
+            m_lastReconfigAt = now;
+            return true;
+        }
+
+        bool fbFresh = m_hasFb && (now - m_lastFbAt) < std::chrono::milliseconds(600);
+        uint32_t minRtt = (tcp.valid && tcp.minRttUs > 0) ? tcp.minRttUs : m_minRttObservedUs;
+        bool tcpBloat = tcp.valid && minRtt > 0 &&
+                        tcp.rttUs > minRtt + std::max<uint32_t>(20000u, minRtt / 2u);
+        bool fbOveruse = fbFresh && (m_lastFb.owd_slope_us_per_s > 25000 ||
+                                     (m_lastFb.client_flags & 2u) != 0 ||
+                                     m_lastFb.decode_queue_depth >= 4u);
+        bool sendSlow = lastSendMs > 30.0;
+
+        uint32_t target = m_currentBitrate;
+        if (tcpBloat || fbOveruse || sendSlow) {
+            m_lastOveruseAt = now;
+            uint32_t measuredBps = 0;
+            if (fbFresh && m_lastFb.interval_ms >= 50u && m_lastFb.rx_bytes_delta > 0u) {
+                measuredBps = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(m_lastFb.rx_bytes_delta) * 8000ULL) / m_lastFb.interval_ms);
+            }
+            uint32_t aimdCut = static_cast<uint32_t>(static_cast<uint64_t>(m_currentBitrate) * 82ULL / 100ULL);
+            if (measuredBps > 1500000u) {
+                uint32_t rxCut = static_cast<uint32_t>(static_cast<uint64_t>(measuredBps) * 85ULL / 100ULL);
+                target = std::min(aimdCut, rxCut);
+            } else {
+                target = aimdCut;
+            }
+            target = std::clamp<uint32_t>(target, 3000000u, tierCeiling);
+        } else {
+            if (m_currentBitrate > tierCeiling) {
+                target = tierCeiling;
+            } else if ((now - m_lastOveruseAt) >= std::chrono::milliseconds(900) && isFg) {
+                target = std::min<uint32_t>(
+                    tierCeiling,
+                    static_cast<uint32_t>(static_cast<uint64_t>(m_currentBitrate) * 108ULL / 100ULL + 500000ULL)
+                );
+            }
+        }
+
+        if ((now - m_lastReconfigAt) < std::chrono::milliseconds(500)) {
+            return false;
+        }
+        bool bigChange = std::abs(static_cast<int64_t>(target) - static_cast<int64_t>(m_currentBitrate)) >=
+                         static_cast<int64_t>(std::max<uint32_t>(500000u, m_currentBitrate / 10u));
+        if (!bigChange) return false;
+
+        m_currentBitrate = target;
+        m_bitrateAtomic.store(target, std::memory_order_relaxed);
+        m_lastReconfigAt = now;
+        outNewBitrate = target;
+        return true;
+    }
+
+private:
+    bool m_isUsb = false;
+    std::mutex m_mtx;
+    uint32_t m_currentBitrate = 50000000u;
+    uint32_t m_userCeiling = 50000000u;
+    uint8_t m_tier = TIER_LAN;
+    uint32_t m_minRttObservedUs = 0;
+    D2xFeedbackPayload m_lastFb{};
+    bool m_hasFb = false;
+    std::chrono::steady_clock::time_point m_lastFbAt{};
+    std::chrono::steady_clock::time_point m_lastReconfigAt{};
+    std::chrono::steady_clock::time_point m_lastOveruseAt{};
+    std::chrono::steady_clock::time_point m_lastRelayAt{};
+    std::atomic<uint8_t> m_tierAtomic{ TIER_LAN };
+    std::atomic<uint32_t> m_bitrateAtomic{ 50000000u };
+};
+
 struct KdiPacket {
     uint32_t magic;       // 0x4B444931 ("KDI1")
     uint16_t cmd;
@@ -71,6 +271,7 @@ static_assert(sizeof(KuiPacket) == 32, "KuiPacket must be 32 bytes");
 #pragma pack(pop)
 
 constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
+constexpr uint32_t KDV2_MAGIC = 0x4B445632u;
 constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
 constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
 constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;
@@ -360,9 +561,15 @@ public:
         m_displayMgr.set_on_system_shutdown_callback([this](bool queryPhase, bool confirmedEnd) {
             notify_system_session_ending(queryPhase, confirmedEnd);
         });
+        HostUpdater::instance().set_setup_diag_provider([this](const std::string& reqVddMin) {
+            return compute_setup_diagnostics_cached(reqVddMin);
+        });
     }
 
-    ~Desk2XRHostServer() { stop(); }
+    ~Desk2XRHostServer() {
+        HostUpdater::instance().set_setup_diag_provider(nullptr);
+        stop();
+    }
 
     void notify_system_session_ending(bool queryPhase, bool confirmedEnd) {
         if (queryPhase) {
@@ -440,6 +647,7 @@ public:
     bool is_vdd_installed() const { return m_displayMgr.is_vdd_available(); }
 
     void force_restore_displays() {
+        m_clearTypeGuard.restore();
         ScreenToolsManager::instance().clear_blackout();
         std::string err;
         m_displayMgr.set_ar_only_mode(false, 0, err);
@@ -478,6 +686,7 @@ public:
 
     void stop() {
         m_stop.store(true);
+        m_clearTypeGuard.restore();
         ClipboardWatcher::instance().stop();
         ScreenToolsManager::instance().stop();
         HostUpdater::instance().stop();
@@ -621,6 +830,55 @@ private:
                     join_multicast_interfaces();
                 }
                 continue;
+            }
+            if (n >= static_cast<int>(sizeof(Kue2Header) + 16u)) {
+                Kue2Header u2h{};
+                std::memcpy(&u2h, buf, sizeof(u2h));
+                if (u2h.magic == KUE2_MAGIC && u2h.ver == D2X_PROTO_VER_2 &&
+                    u2h.session_key != 0 && u2h.seq != 0 &&
+                    u2h.payload_len <= D2X_V2_MAX_PAYLOAD &&
+                    n == static_cast<int>(sizeof(Kue2Header) + u2h.payload_len + 16u)) {
+                    std::shared_ptr<UdpStreamTarget> target;
+                    {
+                        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                        for (const auto& st : m_activeStreams) {
+                            if (st.isVideo && st.udpTarget && st.udpTarget->key == u2h.session_key &&
+                                st.alive && st.alive->load(std::memory_order_relaxed)) {
+                                target = st.udpTarget;
+                                break;
+                            }
+                        }
+                    }
+                    if (target && target->alive.load(std::memory_order_relaxed) && target->encEnabled) {
+                        if (auto* ch = target->udpV2.channel(u2h.chan)) {
+                            const uint8_t* ct = reinterpret_cast<const uint8_t*>(buf) + sizeof(Kue2Header);
+                            const uint8_t* tag = ct + u2h.payload_len;
+                            std::vector<uint8_t> plain;
+                            if (ch->decrypt_kue2(u2h, ct, tag, plain)) {
+                                if (u2h.chan == D2X_CHAN_FEEDBACK &&
+                                    u2h.type == D2X_TYPE_FEEDBACK_METRICS &&
+                                    plain.size() == sizeof(D2xFeedbackPayload)) {
+                                    D2xFeedbackPayload fb{};
+                                    std::memcpy(&fb, plain.data(), sizeof(fb));
+                                    if (target->abr) {
+                                        target->abr->on_client_feedback(fb);
+                                    }
+                                } else if (u2h.chan == D2X_CHAN_DECK &&
+                                           plain.size() == sizeof(D2xDeckPayload)) {
+                                    D2xDeckPayload dk{};
+                                    std::memcpy(&dk, plain.data(), sizeof(dk));
+                                    auto nowTp = std::chrono::steady_clock::now();
+                                    if (u2h.type == D2X_TYPE_DECK_ACTION) {
+                                        m_deckCtrl.execute_action(dk.action_id, dk.latched_mods, dk.locked_mods, nowTp);
+                                    } else {
+                                        m_deckCtrl.apply_state(dk.latched_mods, dk.locked_mods, nowTp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             if (n == static_cast<int>(sizeof(KuePacket)) || n == static_cast<int>(sizeof(KuiPacket))) {
                 KdiPacket kdi{};
@@ -1037,6 +1295,108 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/host/setup/action") {
+            std::string body;
+            if (!readFullBody(4096u, body)) return;
+            std::string action = extract_json_string(body, "action");
+            if (action == "reinstall_setup") {
+                bool started = HostUpdater::instance().start_force_reinstall_latest_async();
+                auto upd = HostUpdater::instance().snapshot();
+                send_http_json(
+                    s,
+                    started ? 200 : 400,
+                    started ? "OK" : "Bad Request",
+                    std::string("{\"ok\":") + (started ? "true,\"action\":\"reinstall_setup\"," : "false,\"action\":\"reinstall_setup\",")
+                        + upd.to_json_fields() + "}"
+                );
+                return;
+            }
+            if (action == "install_vdd") {
+                if (is_native_os_arm64() && !m_displayMgr.is_vdd_available()) {
+                    send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"arm64_vdd_whql_unsupported\"}");
+                    return;
+                }
+                wchar_t curExe[MAX_PATH]{};
+                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+                size_t sl = curW.find_last_of(L"\\/");
+                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
+                std::wstring ps1 = dirW + L"\\Update-VirtualDisplayDriver.ps1";
+                if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    std::wstring ps2 = dirW + L"\\..\\..\\scripts\\Update-VirtualDisplayDriver.ps1";
+                    if (GetFileAttributesW(ps2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        ps1 = ps2;
+                    } else {
+                        ps1.clear();
+                    }
+                }
+                const char* mode = "release_page";
+                if (!ps1.empty()) {
+                    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
+                    mode = "script";
+                } else {
+                    ShellExecuteW(
+                        nullptr,
+                        L"open",
+                        L"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest",
+                        nullptr,
+                        nullptr,
+                        SW_SHOWNORMAL
+                    );
+                }
+                invalidate_setup_diag_cache();
+                DESK2XR_LOG_INFO("[setup] Triggered install_vdd from remote action (%s)", mode);
+                send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vdd\",\"launched\":\"") + mode + "\"}");
+                return;
+            }
+            if (action == "repair_service") {
+                wchar_t curExe[MAX_PATH]{};
+                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+                if (curW.empty()) {
+                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"exe_path_unavailable\"}");
+                    return;
+                }
+                size_t sl = curW.find_last_of(L"\\/");
+                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(sei);
+                sei.lpVerb = L"runas";
+                sei.lpFile = curW.c_str();
+                sei.lpParameters = L"--install-service";
+                sei.lpDirectory = dirW.c_str();
+                sei.nShow = SW_SHOWNORMAL;
+                if (!ShellExecuteExW(&sei)) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_CANCELLED) {
+                        send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"uac_cancelled\"}");
+                    } else {
+                        send_http_json(
+                            s,
+                            500,
+                            "Internal Server Error",
+                            "{\"ok\":false,\"error\":\"repair_launch_failed_" + std::to_string(err) + "\"}"
+                        );
+                    }
+                    return;
+                }
+                invalidate_setup_diag_cache();
+                DESK2XR_LOG_INFO("[setup] Triggered repair_service (--install-service)");
+                send_http_json(s, 200, "OK", "{\"ok\":true,\"action\":\"repair_service\"}");
+                return;
+            }
+            if (action == "open_release_page") {
+                std::wstring urlW = utf8_to_wide_upd(DESK2XR_RELEASES_HTML_URL);
+                ShellExecuteW(nullptr, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                DESK2XR_LOG_INFO("[setup] Opened release page on host browser");
+                send_http_json(s, 200, "OK", "{\"ok\":true,\"action\":\"open_release_page\"}");
+                return;
+            }
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_action\"}");
+            return;
+        }
+
         if (method == "GET" && path == "/api/display/state") {
             send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
             return;
@@ -1244,8 +1604,31 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/api/display/visual_tuning") {
+            if (body.find("\"ost_enhance\"") != std::string::npos) {
+                m_ostEnhanceEnabled.store(extract_json_bool(body, "ost_enhance", true), std::memory_order_relaxed);
+            }
+            if (body.find("\"text_sharpen\"") != std::string::npos) {
+                m_textSharpenEnabled.store(extract_json_bool(body, "text_sharpen", true), std::memory_order_relaxed);
+            }
+            if (body.find("\"grayscale_aa\"") != std::string::npos) {
+                m_grayscaleAaRequested.store(extract_json_bool(body, "grayscale_aa", false), std::memory_order_relaxed);
+            }
+            refresh_grayscale_aa_state();
+            std::ostringstream oss;
+            oss << "{\"ok\":true,"
+                << "\"ost_enhance\":" << (m_ostEnhanceEnabled.load(std::memory_order_relaxed) ? "true" : "false") << ","
+                << "\"text_sharpen\":" << (m_textSharpenEnabled.load(std::memory_order_relaxed) ? "true" : "false") << ","
+                << "\"grayscale_aa\":" << (m_grayscaleAaRequested.load(std::memory_order_relaxed) ? "true" : "false") << ","
+                << "\"grayscale_aa_active\":" << (m_clearTypeGuard.is_active() ? "true" : "false") << "}";
+            send_http_json(s, 200, "OK", oss.str());
+            return;
+        }
+
         if (method == "POST" && path == "/api/session/disconnect") {
             clear_all_video_stream_focus();
+            m_grayscaleAaRequested.store(false, std::memory_order_relaxed);
+            m_clearTypeGuard.restore();
             PcKeyboardBridgeSession::request_stop_from_host();
             std::string err;
             m_displayMgr.disconnect_to_normal_physical(err);
@@ -1401,7 +1784,9 @@ private:
                 return static_cast<char>(std::tolower(c));
             });
             bool reqAesGcm = (encHdr.find("aes256gcm") != std::string::npos);
-            handle_stream_session(s, target, clientIp, authToken, reqAesGcm);
+            std::string protoHdr = extract_header_value(headerBlock, "x-desk2xr-proto");
+            bool reqProtoV2 = (!protoHdr.empty() && std::atoi(protoHdr.c_str()) >= 2);
+            handle_stream_session(s, target, clientIp, authToken, reqAesGcm, reqProtoV2);
             return;
         }
 
@@ -1455,12 +1840,27 @@ private:
     }
 
     void handle_stream_session(SOCKET s, const std::string& target, const std::string& clientIp,
-                               const std::string& authToken = "", bool reqAesGcm = false) {
+                               const std::string& authToken = "", bool reqAesGcm = false, bool reqProtoV2 = false) {
         std::string type = get_query_param(target, "type");
         std::string id = get_query_param(target, "id");
         std::string codecReq = get_query_param(target, "codec");
-        bool prefer10Bit = (codecReq == "hevc10");
-        bool preferHevc = prefer10Bit || (codecReq == "hevc");
+        VideoCodecPref codecPref = codec_pref_from_string(codecReq);
+        if (get_query_param(target, "av1") == "1") {
+            codecPref = VideoCodecPref::AV1_8;
+        }
+        std::string ostQ = get_query_param(target, "ost");
+        if (!ostQ.empty()) {
+            m_ostEnhanceEnabled.store(ostQ != "0" && ostQ != "false", std::memory_order_relaxed);
+        }
+        std::string sharpQ = get_query_param(target, "sharp");
+        if (!sharpQ.empty()) {
+            m_textSharpenEnabled.store(sharpQ != "0" && sharpQ != "false", std::memory_order_relaxed);
+        }
+        std::string grayQ = get_query_param(target, "grayscale_aa");
+        if (!grayQ.empty()) {
+            m_grayscaleAaRequested.store(grayQ == "1" || grayQ == "true", std::memory_order_relaxed);
+        }
+        VisualTuningParams appliedVp = current_visual_tuning();
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         int maxEdgeReq = std::atoi(get_query_param(target, "max_edge").c_str());
@@ -1530,7 +1930,19 @@ private:
         bool wgcNeedsInitialBind = false;
 
         bool isWiredUsb = is_client_wired_usb(clientIp);
-        uint32_t effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
+        SocketTcpSnapshot initTcp = query_socket_tcp_info(s);
+        uint32_t multiMonDefaultBr = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u)
+            ? 30000000u : bitrate;
+        uint8_t initTier = isWiredUsb ? StreamAbrController::TIER_USB : StreamAbrController::TIER_LAN;
+        uint32_t effectiveBitrate = multiMonDefaultBr;
+        if (!isWiredUsb && initTcp.valid && initTcp.rttUs >= 45000u) {
+            initTier = StreamAbrController::TIER_WAN_RELAY;
+            effectiveBitrate = std::min(multiMonDefaultBr, 6000000u);
+        } else if (!isWiredUsb && initTcp.valid && initTcp.rttUs >= 12000u) {
+            initTier = StreamAbrController::TIER_TAILSCALE_DIRECT;
+            effectiveBitrate = std::min(multiMonDefaultBr, 30000000u);
+        }
+        auto abr = std::make_shared<StreamAbrController>(isWiredUsb, effectiveBitrate, bitrate, initTier);
         VideoEncoder enc;
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
@@ -1559,18 +1971,19 @@ private:
             return;
         }
         if (!enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
-                      d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
+                      codecPref, appliedVp, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
         }
         enc.force_keyframe();
-        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps (max_edge=%u)",
+        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps (max_edge=%u ost=%d sharp=%d)",
                          type.c_str(), id.c_str(), clientIp.c_str(),
                          isWiredUsb ? "USB" : "LAN",
-                         enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
+                         enc.is_av1() ? "AV1" : (enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264")),
                          enc.is_hardware() ? 1 : 0,
                          enc.encoder_name().c_str(),
-                         enc.enc_width(), enc.enc_height(), effectiveBitrate, maxEdge);
+                         enc.enc_width(), enc.enc_height(), effectiveBitrate, maxEdge,
+                         appliedVp.ostEnhance ? 1 : 0, appliedVp.textSharpen ? 1 : 0);
 
         int sndBuf = isWiredUsb ? 524288 : 131072;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
@@ -1582,12 +1995,17 @@ private:
         if (udpKey == 0) udpKey = 1;
 
         bool encEnabled = false;
+        bool useProtoV2 = false;
         std::string encNonceHex;
         std::array<uint8_t, 32> aesKey{};
         InputAesGcmCipher tcpCipher;
+        V2SessionCiphers tcpV2;
         if (reqAesGcm && !authToken.empty() && generate_random_nonce_hex(encNonceHex) &&
             derive_input_aes256_key(authToken, encNonceHex, aesKey) && tcpCipher.init(aesKey)) {
             encEnabled = true;
+            if (reqProtoV2 && tcpV2.init(authToken, encNonceHex, D2X_DIR_C2H)) {
+                useProtoV2 = true;
+            }
         }
 
         std::ostringstream okHdrOss;
@@ -1598,6 +2016,9 @@ private:
                  << std::hex << std::setw(16) << std::setfill('0') << udpKey << std::dec << "\r\n";
         if (encEnabled) {
             okHdrOss << "X-Desk2XR-Input-Nonce: " << encNonceHex << "\r\n";
+        }
+        if (useProtoV2) {
+            okHdrOss << "X-Desk2XR-Proto: 2\r\n";
         }
         okHdrOss << "\r\n";
         std::string okHdrStr = okHdrOss.str();
@@ -1612,12 +2033,16 @@ private:
         };
         auto udpTarget = std::make_shared<UdpStreamTarget>();
         udpTarget->key = udpKey;
+        udpTarget->abr = abr;
         udpTarget->isWindowStream.store(isWindow, std::memory_order_relaxed);
         udpTarget->lastInputMs.store(now_steady_ms());
         if (encEnabled) {
             std::lock_guard<std::mutex> clk(udpTarget->udpCryptoMtx);
             if (udpTarget->udpCipher.init(aesKey)) {
                 udpTarget->encEnabled = true;
+            }
+            if (useProtoV2) {
+                udpTarget->udpV2.init(authToken, encNonceHex, D2X_DIR_C2H);
             }
         }
         std::fill(aesKey.begin(), aesKey.end(), 0);
@@ -1642,6 +2067,7 @@ private:
         std::string streamKey = clientIp + "|" + type + "|" + id;
         std::atomic<bool> clientWindowFocused{ false };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
+        std::atomic<int64_t> unfocusedSinceMs{ 0 };
         HeldKeysTracker heldKeys;
         const uint64_t streamSessionId = m_nextStreamSessionId.fetch_add(1);
         std::atomic<HMONITOR> liveHmon{ targetHmon };
@@ -1695,12 +2121,15 @@ private:
             HeldKeysTracker& keys;
             TouchInjector& touch;
             uint64_t touchSessionId;
+            DeckModifierController& deckCtrl;
+            ClearTypeGrayscaleGuard& clearTypeGuard;
             std::shared_ptr<UdpStreamTarget> udpTarget;
             std::thread readerThread;
             bool registered = false;
             ~StreamSessionGuard() {
                 alive.store(false);
                 if (udpTarget) udpTarget->alive.store(false);
+                bool anyVideoLeft = false;
                 if (registered) {
                     {
                         std::lock_guard<std::mutex> lock(mtx);
@@ -1711,9 +2140,11 @@ private:
                         );
                         bool any = false;
                         for (const auto& a : list) {
-                            if (a.isVideo && a.alive && a.alive->load() && a.isFocused && a.isFocused->load()) {
-                                any = true;
-                                break;
+                            if (a.isVideo && a.alive && a.alive->load()) {
+                                anyVideoLeft = true;
+                                if (a.isFocused && a.isFocused->load()) {
+                                    any = true;
+                                }
                             }
                         }
                         anyFocusedFlag.store(any, std::memory_order_relaxed);
@@ -1724,10 +2155,14 @@ private:
                 if (readerThread.joinable()) {
                     readerThread.join();
                 }
+                if (!anyVideoLeft) {
+                    deckCtrl.release_all();
+                    clearTypeGuard.restore();
+                }
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, udpTarget };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_clearTypeGuard, udpTarget };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1740,6 +2175,7 @@ private:
             refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
         }
+        refresh_grayscale_aa_state();
 
         ScopedThreadQoS streamQos(THREAD_PRIORITY_ABOVE_NORMAL);
         sessionGuard.readerThread = std::thread([&]() {
@@ -1747,12 +2183,58 @@ private:
             KdiPacket pkt{};
             while (sessionAlive.load()) {
                 if (encEnabled) {
-                    KdePacket encPkt{};
-                    if (!recv_exact(s, &encPkt, sizeof(encPkt))) {
+                    uint32_t magic = 0;
+                    if (!recv_exact(s, &magic, sizeof(magic))) {
                         sessionAlive.store(false);
                         break;
                     }
-                    if (encPkt.magic != KDE1_MAGIC) {
+                    if (magic == KDE2_MAGIC && useProtoV2) {
+                        Kde2Header k2h{};
+                        k2h.magic = magic;
+                        if (!recv_exact(s, reinterpret_cast<uint8_t*>(&k2h) + sizeof(magic), sizeof(Kde2Header) - sizeof(magic))) {
+                            sessionAlive.store(false);
+                            break;
+                        }
+                        if (k2h.ver != D2X_PROTO_VER_2 || k2h.payload_len > D2X_V2_MAX_PAYLOAD) {
+                            sessionAlive.store(false);
+                            break;
+                        }
+                        std::vector<uint8_t> ctAndTag(static_cast<size_t>(k2h.payload_len) + 16u);
+                        if (!recv_exact(s, ctAndTag.data(), ctAndTag.size())) {
+                            sessionAlive.store(false);
+                            break;
+                        }
+                        if (auto* ch = tcpV2.channel(k2h.chan)) {
+                            std::vector<uint8_t> plain;
+                            if (ch->decrypt_kde2(k2h, ctAndTag.data(), ctAndTag.data() + k2h.payload_len, plain)) {
+                                if (k2h.chan == D2X_CHAN_FEEDBACK &&
+                                    k2h.type == D2X_TYPE_FEEDBACK_METRICS &&
+                                    plain.size() == sizeof(D2xFeedbackPayload)) {
+                                    D2xFeedbackPayload fb{};
+                                    std::memcpy(&fb, plain.data(), sizeof(fb));
+                                    abr->on_client_feedback(fb);
+                                } else if (k2h.chan == D2X_CHAN_DECK &&
+                                           plain.size() == sizeof(D2xDeckPayload)) {
+                                    D2xDeckPayload dk{};
+                                    std::memcpy(&dk, plain.data(), sizeof(dk));
+                                    auto nowTp = std::chrono::steady_clock::now();
+                                    if (k2h.type == D2X_TYPE_DECK_ACTION) {
+                                        m_deckCtrl.execute_action(dk.action_id, dk.latched_mods, dk.locked_mods, nowTp);
+                                    } else {
+                                        m_deckCtrl.apply_state(dk.latched_mods, dk.locked_mods, nowTp);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (magic != KDE1_MAGIC) {
+                        sessionAlive.store(false);
+                        break;
+                    }
+                    KdePacket encPkt{};
+                    encPkt.magic = magic;
+                    if (!recv_exact(s, reinterpret_cast<uint8_t*>(&encPkt) + sizeof(magic), sizeof(KdePacket) - sizeof(magic))) {
                         sessionAlive.store(false);
                         break;
                     }
@@ -1773,6 +2255,12 @@ private:
                     forceIdrFlag.store(true);
                 } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
                     bool focusedNow = (pkt.button_or_delta != 0);
+                    if (focusedNow) {
+                        unfocusedSinceMs.store(0, std::memory_order_relaxed);
+                    } else {
+                        unfocusedSinceMs.store(now_steady_ms(), std::memory_order_relaxed);
+                        m_touchInjector.cancel_session(streamSessionId);
+                    }
                     bool prevFocused = false;
                     {
                         std::lock_guard<std::mutex> lock(m_sessionsMutex);
@@ -1819,6 +2307,9 @@ private:
                                         (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
                         TouchCursorVisibility::instance().on_explicit_mouse_input();
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
+                        if (pkt.cmd == KDI_CMD_MOUSE_UP) {
+                            m_deckCtrl.on_user_input_completed();
+                        }
                     } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
                         if (streamShowingSecure.load()) {
                             int slotIdx = static_cast<int>(pkt.button_or_delta & 0xFF);
@@ -1841,6 +2332,9 @@ private:
                                 else if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) { mouseCmd = KDI_CMD_MOUSE_UP; btn = 1; }
                                 TouchCursorVisibility::instance().on_explicit_mouse_input();
                                 inject_mouse_for_rect(mouseCmd, btn, inNx, inNy, capRectCopy, false);
+                                if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
+                                    m_deckCtrl.on_user_input_completed();
+                                }
                             }
                             continue;
                         }
@@ -1866,6 +2360,9 @@ private:
                         }
                         m_touchInjector.handle_packet(streamSessionId, pkt.cmd, pkt.button_or_delta,
                                                       inNx, inNy, liveRect, m_displayMgr.topology_epoch());
+                        if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
+                            m_deckCtrl.on_user_input_completed();
+                        }
                     } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
                         uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
                         uint16_t vk = raw & 0xFFu;
@@ -1875,8 +2372,16 @@ private:
                             ? static_cast<uint16_t>(pkt.norm_x + 0.5f)
                             : 0u;
                         inject_key_event(vk, isDown, isExt, heldKeys, rawScan);
+                        bool isModVk = (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                                        vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                                        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                                        vk == VK_LWIN || vk == VK_RWIN);
+                        if (!isDown && !isModVk) {
+                            m_deckCtrl.on_user_input_completed();
+                        }
                     } else if (pkt.cmd == KDI_CMD_UNICODE_CHAR) {
                         inject_unicode_unit(static_cast<uint16_t>(pkt.button_or_delta));
+                        m_deckCtrl.on_user_input_completed();
                     }
                 }
             }
@@ -1913,22 +2418,59 @@ private:
         std::vector<uint8_t> secureBgra;
         uint64_t lastSecureShmSeq = 0;
 
+        double lastSendMsSample = 0.0;
+        uint32_t nextFrameId = 1u;
+        auto sendVideoPacket = [&](uint16_t flags, uint16_t wOut, uint16_t hOut, uint64_t ptsUs,
+                                   const uint8_t* data, uint32_t dataLen, uint8_t codecId) -> bool {
+            if (useProtoV2) {
+                Kdv2Header hdr{};
+                hdr.magic = KDV2_MAGIC;
+                hdr.flags = flags;
+                hdr.width = wOut;
+                hdr.height = hOut;
+                hdr.codec_id = codecId;
+                hdr.abr_tier = abr->current_tier();
+                hdr.frame_id = (dataLen > 0) ? nextFrameId++ : 0u;
+                hdr.pts_us = ptsUs;
+                hdr.host_send_ts_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - tStart).count());
+                hdr.payload_len = dataLen;
+                if (!send_all(s, &hdr, sizeof(hdr))) return false;
+                return (dataLen == 0) || send_all(s, data, dataLen);
+            }
+            KdvHeader hdr{};
+            hdr.magic = KDV1_MAGIC;
+            hdr.flags = flags;
+            hdr.width = wOut;
+            hdr.height = hOut;
+            hdr.reserved = 0;
+            hdr.pts_us = ptsUs;
+            hdr.payload_len = dataLen;
+            if (!send_all(s, &hdr, sizeof(hdr))) return false;
+            return (dataLen == 0) || send_all(s, data, dataLen);
+        };
+
         bool sentShutdownFlag = false;
         while (sessionAlive.load() && !m_stop.load()) {
+            m_deckCtrl.tick_watchdog(std::chrono::steady_clock::now());
+            if (!clientWindowFocused.load(std::memory_order_relaxed) &&
+                !m_anyVideoStreamFocused.load(std::memory_order_relaxed) &&
+                heldKeys.held_count() > 0) {
+                int64_t refMs = std::max(unfocusedSinceMs.load(std::memory_order_relaxed),
+                                         lastStreamInputMs.load(std::memory_order_relaxed));
+                if (now_steady_ms() - refMs >= 350) {
+                    heldKeys.release_all();
+                }
+            }
             if (m_hostShutdownAnnounced.load(std::memory_order_acquire) && !sentShutdownFlag) {
-                KdvHeader shHdr{};
-                shHdr.magic = KDV1_MAGIC;
-                shHdr.flags = KDV_FLAG_HOST_SHUTDOWN;
-                if (!send_all(s, &shHdr, sizeof(shHdr))) {
+                if (!sendVideoPacket(KDV_FLAG_HOST_SHUTDOWN, 0, 0, 0, nullptr, 0, 0)) {
                     sessionAlive.store(false);
                     break;
                 }
                 sentShutdownFlag = true;
             } else if (!m_hostShutdownAnnounced.load(std::memory_order_acquire) && sentShutdownFlag) {
-                KdvHeader caHdr{};
-                caHdr.magic = KDV1_MAGIC;
-                caHdr.flags = KDV_FLAG_HOST_SHUTDOWN_CANCELLED;
-                if (!send_all(s, &caHdr, sizeof(caHdr))) {
+                if (!sendVideoPacket(KDV_FLAG_HOST_SHUTDOWN_CANCELLED, 0, 0, 0, nullptr, 0, 0)) {
                     sessionAlive.store(false);
                     break;
                 }
@@ -1992,15 +2534,10 @@ private:
                             );
                             EncodedFrame ef;
                             if (enc.encode_bgra(frameCopy.get(), curW, curH, ptsUs, ef)) {
-                                KdvHeader hdr{};
-                                hdr.magic = KDV1_MAGIC;
-                                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
-                                hdr.width = ef.width;
-                                hdr.height = ef.height;
-                                hdr.reserved = 0;
-                                hdr.pts_us = ef.pts_us;
-                                hdr.payload_len = static_cast<uint32_t>(ef.data.size());
-                                if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
+                                uint16_t fl = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
+                                uint8_t cid = ef.is_hevc ? (ef.is_10bit ? 2u : 1u) : 0u;
+                                if (!sendVideoPacket(fl, ef.width, ef.height, ef.pts_us,
+                                                     ef.data.data(), static_cast<uint32_t>(ef.data.size()), cid)) {
                                     sessionAlive.store(false);
                                     break;
                                 }
@@ -2196,7 +2733,7 @@ private:
             }
             uint64_t curSeq = cap.latest_seq();
             auto now = std::chrono::steady_clock::now();
-            if ((now - lastTierEval) >= std::chrono::milliseconds(500)) {
+            if ((now - lastTierEval) >= std::chrono::milliseconds(250)) {
                 lastTierEval = now;
                 size_t videoStreams = 0;
                 size_t fgStreams = 0;
@@ -2232,16 +2769,18 @@ private:
                     curStaticInterval = std::chrono::milliseconds(50);
                 }
                 uint32_t pool = std::max<uint32_t>(bitrate, isWiredUsb ? 220000000u : 90000000u);
-                uint32_t desiredBr = (videoStreams <= 1) ? bitrate
+                uint32_t multiStreamCap = (videoStreams <= 1) ? bitrate
                     : std::clamp<uint32_t>(
                         static_cast<uint32_t>(static_cast<uint64_t>(pool) * (isFg ? 2ULL : 1ULL) /
                             std::max<size_t>(2, fgStreams * 2 + (videoStreams - fgStreams))),
                         8000000u, bitrate);
-                if (encoderReady && (isFg != curIsFg ||
-                    std::abs(static_cast<int64_t>(desiredBr) - static_cast<int64_t>(effectiveBitrate)) >
-                        static_cast<int64_t>(effectiveBitrate / 7))) {
-                    enc.reconfigure_bitrate_fps(desiredBr, isFg ? fps : 30u);
-                    effectiveBitrate = desiredBr;
+                SocketTcpSnapshot evalTcp = query_socket_tcp_info(s);
+                uint32_t nextAbrBitrate = effectiveBitrate;
+                bool abrReconf = abr->evaluate_bitrate(now, evalTcp, lastSendMsSample, isFg, multiStreamCap, nextAbrBitrate);
+                if (encoderReady && (abrReconf || isFg != curIsFg)) {
+                    uint32_t applyBr = abrReconf ? nextAbrBitrate : abr->current_bitrate();
+                    enc.reconfigure_bitrate_fps(applyBr, isFg ? fps : 30u);
+                    effectiveBitrate = applyBr;
                 }
                 curIsFg = isFg;
             }
@@ -2253,6 +2792,12 @@ private:
 
             if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
                 cap.wait_for_frame(lastSeq, 16);
+                continue;
+            }
+
+            SocketTcpSnapshot preTcp = query_socket_tcp_info(s);
+            if (abr->should_gate_pre_encode(preTcp, needInitialBurst || forceIdrFlag.load())) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
                 continue;
             }
 
@@ -2270,9 +2815,10 @@ private:
 
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
-                effectiveBitrate = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u) ? 30000000u : bitrate;
+                effectiveBitrate = abr->current_bitrate();
+                appliedVp = current_visual_tuning();
                 if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
-                              d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, preferHevc, prefer10Bit, maxEdge)) {
+                              codecPref, appliedVp, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
                     if (++consecutiveEncFailures <= 6 && sessionAlive.load() && !m_stop.load()) {
                         DESK2XR_LOG_WARN("[stream] %s:%s enc.init failed (%d/6); rebuilding D3D context...",
                                          type.c_str(), id.c_str(), consecutiveEncFailures);
@@ -2286,7 +2832,7 @@ private:
                 DESK2XR_LOG_INFO("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps",
                                  type.c_str(), id.c_str(),
                                  isWiredUsb ? "USB" : "LAN",
-                                 enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
+                                 enc.is_av1() ? "AV1" : (enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264")),
                                  enc.is_hardware() ? 1 : 0,
                                  enc.encoder_name().c_str(),
                                  enc.enc_width(), enc.enc_height(), effectiveBitrate);
@@ -2301,6 +2847,14 @@ private:
                 enc.force_keyframe();
             }
 
+            {
+                VisualTuningParams liveVp = current_visual_tuning();
+                if (liveVp != appliedVp) {
+                    enc.set_visual_tuning(liveVp);
+                    appliedVp = liveVp;
+                }
+            }
+
             uint64_t ptsUs = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(now - tStart).count()
             );
@@ -2310,21 +2864,21 @@ private:
             if (enc.encode_bgra(frameCopy.get(), w, h, ptsUs, ef)) {
                 consecutiveEncFailures = 0;
                 auto tEnc1 = std::chrono::steady_clock::now();
-                KdvHeader hdr{};
-                hdr.magic = KDV1_MAGIC;
-                hdr.flags = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (resChanged ? 2 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
-                hdr.width = ef.width;
-                hdr.height = ef.height;
-                hdr.reserved = 0;
-                hdr.pts_us = ef.pts_us;
-                hdr.payload_len = static_cast<uint32_t>(ef.data.size());
-
                 auto tSend0 = std::chrono::steady_clock::now();
-                if (!send_all(s, &hdr, sizeof(hdr)) || !send_all(s, ef.data.data(), ef.data.size())) {
+                uint16_t fl = static_cast<uint16_t>(
+                    (ef.is_keyframe ? 1 : 0) |
+                    (resChanged ? 2 : 0) |
+                    (ef.is_hevc ? 4 : 0) |
+                    (ef.is_10bit ? 8 : 0) |
+                    (ef.is_av1 ? KDV_FLAG_AV1 : 0));
+                uint8_t cid = ef.is_av1 ? 3u : (ef.is_hevc ? (ef.is_10bit ? 2u : 1u) : 0u);
+                if (!sendVideoPacket(fl, ef.width, ef.height, ef.pts_us,
+                                     ef.data.data(), static_cast<uint32_t>(ef.data.size()), cid)) {
                     sessionAlive.store(false);
                     break;
                 }
                 auto tSend1 = std::chrono::steady_clock::now();
+                lastSendMsSample = std::chrono::duration_cast<std::chrono::microseconds>(tSend1 - tSend0).count() / 1000.0;
 
                 framesSent++;
                 lastSeq = seq;
@@ -2483,6 +3037,8 @@ private:
         bool encEnabled = false;
         std::mutex udpCryptoMtx;
         InputAesGcmCipher udpCipher;
+        V2SessionCiphers udpV2;
+        std::shared_ptr<StreamAbrController> abr;
         std::mutex rectMtx;
         RECT liveRect{};
         RECT secureViewport{};
@@ -2516,11 +3072,60 @@ private:
     UsbBridgeWatcher m_usbBridge;
     WgcThumbnailManager m_thumbMgr;
     TouchInjector m_touchInjector;
+    DeckModifierController m_deckCtrl;
     std::atomic<uint64_t> m_nextStreamSessionId{ 1 };
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;
     std::thread m_udpThread;
     std::atomic<bool> m_stop{ false };
+
+    HostSetupDiagnostics compute_setup_diagnostics_cached(const std::string& reqVddMin) {
+        std::lock_guard<std::mutex> lk(m_diagCacheMutex);
+        auto now = std::chrono::steady_clock::now();
+        std::string reqEff = reqVddMin.empty() ? std::string(DESK2XR_RECOMMENDED_VDD_VERSION) : reqVddMin;
+        if (m_diagCacheValid && m_diagCacheReqVdd == reqEff && (now - m_diagCacheAt) < std::chrono::seconds(6)) {
+            return m_diagCache;
+        }
+
+        HostSetupDiagnostics diag;
+        diag.required_vdd_version = reqEff;
+
+        bool nativeArm64 = is_native_os_arm64();
+        bool emulatedArm64 = is_current_process_emulated_on_arm64();
+        diag.host_arch = nativeArm64 ? "arm64" : "x64";
+        auto vddReg = query_installed_mttvdd_info();
+        bool vddAvail = m_displayMgr.is_vdd_available();
+        diag.vdd_version = vddReg.version;
+
+        auto svc = query_system_service_health();
+        auto usbSt = m_usbBridge.status();
+        bool adbOk = usbSt.adb_found || !usbSt.adb_path.empty() || UsbBridgeWatcher::is_adb_available();
+
+        if (emulatedArm64) {
+            diag.setup_issue = "arm64_emulated";
+        } else if (!vddAvail && !nativeArm64) {
+            diag.setup_issue = "vdd_missing";
+        } else if (vddAvail && vddReg.installed && !vddReg.version.empty() &&
+                   !parse_semver_parts(vddReg.version).empty() &&
+                   compare_semver_n(vddReg.version, reqEff, 3) < 0) {
+            diag.setup_issue = "vdd_outdated";
+        } else if (!svc.installed || !svc.running || !svc.binary_matches_current_exe) {
+            diag.setup_issue = "sys_service_mismatch";
+        } else if (!adbOk) {
+            diag.setup_issue = "adb_missing";
+        }
+
+        m_diagCache = diag;
+        m_diagCacheReqVdd = reqEff;
+        m_diagCacheAt = now;
+        m_diagCacheValid = true;
+        return diag;
+    }
+
+    void invalidate_setup_diag_cache() {
+        std::lock_guard<std::mutex> lk(m_diagCacheMutex);
+        m_diagCacheValid = false;
+    }
 
     bool is_client_wired_usb(const std::string& clientIp) const {
         if (clientIp == "127.0.0.1") {
@@ -2529,6 +3134,38 @@ private:
         return is_wired_usb_client_ip(clientIp);
     }
 
+    std::mutex m_diagCacheMutex;
+    HostSetupDiagnostics m_diagCache;
+    std::string m_diagCacheReqVdd;
+    std::chrono::steady_clock::time_point m_diagCacheAt{};
+    bool m_diagCacheValid = false;
+    VisualTuningParams current_visual_tuning() const {
+        return {
+            m_ostEnhanceEnabled.load(std::memory_order_relaxed),
+            m_textSharpenEnabled.load(std::memory_order_relaxed),
+            m_grayscaleAaRequested.load(std::memory_order_relaxed)
+        };
+    }
+
+    void refresh_grayscale_aa_state() {
+        bool anyVideo = false;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (const auto& a : m_activeStreams) {
+                if (a.isVideo && a.alive && a.alive->load()) {
+                    anyVideo = true;
+                    break;
+                }
+            }
+        }
+        const bool want = anyVideo && m_grayscaleAaRequested.load(std::memory_order_relaxed);
+        m_clearTypeGuard.set_grayscale_active(want);
+    }
+
+    std::atomic<bool> m_ostEnhanceEnabled{ true };
+    std::atomic<bool> m_textSharpenEnabled{ true };
+    std::atomic<bool> m_grayscaleAaRequested{ false };
+    ClearTypeGrayscaleGuard m_clearTypeGuard;
     std::atomic<bool> m_hostShutdownAnnounced{ false };
     std::atomic<bool> m_hostShutdownConfirmed{ false };
 };

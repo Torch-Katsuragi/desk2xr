@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwctype>
 #include <functional>
 #include <mutex>
 #include <sstream>
@@ -32,9 +33,12 @@ namespace desk2xr {
 
 inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.12";
 inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.12";
+inline constexpr const char* DESK2XR_RECOMMENDED_VDD_VERSION = "26.12.3";
 
 inline constexpr const char* DESK2XR_RELEASES_API_URL =
     "https://api.github.com/repos/Torch-Katsuragi/desk2xr/releases/latest";
+inline constexpr const char* DESK2XR_RELEASES_HTML_URL =
+    "https://github.com/Torch-Katsuragi/desk2xr/releases/latest";
 inline constexpr const char* DESK2XR_TRUSTED_DL_PREFIX =
     "https://github.com/Torch-Katsuragi/desk2xr/releases/download/";
 
@@ -96,26 +100,45 @@ inline std::string upd_json_escape(const std::string& s) {
     return out;
 }
 
+struct HostSetupDiagnostics {
+    std::string setup_issue;
+    std::string vdd_version;
+    std::string required_vdd_version = DESK2XR_RECOMMENDED_VDD_VERSION;
+    std::string host_arch;
+};
+
 struct HostUpdateSnapshot {
     HostUpdatePhase phase = HostUpdatePhase::Idle;
     bool update_available = false;
+    bool manual_update_required = false;
     std::string current_version = DESK2XR_HOST_VERSION;
     std::string latest_version;
+    std::string min_vdd_version;
     std::string asset_name;
     std::string download_url;
     std::string expected_sha256;
     uint64_t expected_size = 0;
     int progress_pct = 0;
     std::string last_error;
+    std::string setup_issue;
+    std::string vdd_version;
+    std::string required_vdd_version = DESK2XR_RECOMMENDED_VDD_VERSION;
+    std::string host_arch;
 
     std::string to_json_fields() const {
         std::ostringstream oss;
         oss << "\"version\":\"" << upd_json_escape(current_version) << "\","
             << "\"update_available\":" << (update_available ? "true" : "false") << ","
+            << "\"manual_update_required\":" << (manual_update_required ? "true" : "false") << ","
             << "\"latest_version\":\"" << upd_json_escape(latest_version) << "\","
+            << "\"min_vdd_version\":\"" << upd_json_escape(min_vdd_version) << "\","
             << "\"update_state\":\"" << host_update_phase_str(phase) << "\","
             << "\"update_progress\":" << progress_pct << ","
-            << "\"update_error\":\"" << upd_json_escape(last_error) << "\"";
+            << "\"update_error\":\"" << upd_json_escape(last_error) << "\","
+            << "\"setup_issue\":\"" << upd_json_escape(setup_issue) << "\","
+            << "\"vdd_version\":\"" << upd_json_escape(vdd_version) << "\","
+            << "\"required_vdd_version\":\"" << upd_json_escape(required_vdd_version) << "\","
+            << "\"host_arch\":\"" << upd_json_escape(host_arch) << "\"";
         return oss.str();
     }
 };
@@ -151,18 +174,123 @@ inline std::vector<int> parse_semver_parts(const std::string& raw) {
     return parts;
 }
 
+inline int compare_semver_n(const std::string& a, const std::string& b, size_t maxParts = 0) {
+    auto va = parse_semver_parts(a);
+    auto vb = parse_semver_parts(b);
+    size_t n = std::max(va.size(), vb.size());
+    if (maxParts > 0) n = std::min(n, maxParts);
+    for (size_t i = 0; i < n; ++i) {
+        int pa = (i < va.size()) ? va[i] : 0;
+        int pb = (i < vb.size()) ? vb[i] : 0;
+        if (pa < pb) return -1;
+        if (pa > pb) return 1;
+    }
+    return 0;
+}
+
+inline std::string effective_required_vdd_version(const std::string& releaseMinVdd) {
+    if (parse_semver_parts(releaseMinVdd).empty()) {
+        return DESK2XR_RECOMMENDED_VDD_VERSION;
+    }
+    if (compare_semver_n(releaseMinVdd, DESK2XR_RECOMMENDED_VDD_VERSION, 3) > 0) {
+        return strip_version_prefix(releaseMinVdd);
+    }
+    return DESK2XR_RECOMMENDED_VDD_VERSION;
+}
+
 inline bool is_newer_version(const std::string& currentVer, const std::string& candidateTag) {
-    auto cur = parse_semver_parts(currentVer);
     auto cand = parse_semver_parts(candidateTag);
     if (cand.empty()) return false;
-    size_t n = std::max(cur.size(), cand.size());
-    for (size_t i = 0; i < n; ++i) {
-        int a = (i < cur.size()) ? cur[i] : 0;
-        int b = (i < cand.size()) ? cand[i] : 0;
-        if (b > a) return true;
-        if (b < a) return false;
-    }
+    return compare_semver_n(currentVer, candidateTag) < 0;
+}
+
+inline bool is_native_os_arm64() {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return true;
+#else
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hK32) return false;
+    auto pFn = reinterpret_cast<BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*)>(
+        GetProcAddress(hK32, "IsWow64Process2"));
+    if (!pFn) return false;
+    USHORT procMach = 0;
+    USHORT nativeMach = 0;
+    if (!pFn(GetCurrentProcess(), &procMach, &nativeMach)) return false;
+    (void)procMach;
+    // IMAGE_FILE_MACHINE_ARM64 == 0xAA64
+    return nativeMach == 0xAA64;
+#endif
+}
+
+inline bool is_current_process_emulated_on_arm64() {
+#if defined(_M_ARM64) || defined(__aarch64__)
     return false;
+#else
+    return is_native_os_arm64();
+#endif
+}
+
+struct InstalledVddInfo {
+    bool installed = false;
+    std::string version;
+};
+
+inline InstalledVddInfo query_installed_mttvdd_info() {
+    InstalledVddInfo info;
+    static const wchar_t* kDisplayClassKey =
+        L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    HKEY hClass = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kDisplayClassKey, 0, KEY_READ | KEY_WOW64_64KEY, &hClass) != ERROR_SUCCESS) {
+        return info;
+    }
+
+    auto readRegSz = [](HKEY hk, const wchar_t* valName) -> std::wstring {
+        DWORD type = 0;
+        DWORD bytes = 0;
+        if (RegQueryValueExW(hk, valName, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) {
+            return {};
+        }
+        std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
+        DWORD actual = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+        if (RegQueryValueExW(hk, valName, nullptr, &type, reinterpret_cast<LPBYTE>(&buf[0]), &actual) != ERROR_SUCCESS) {
+            return {};
+        }
+        size_t nul = buf.find(L'\0');
+        if (nul != std::wstring::npos) buf.resize(nul);
+        return buf;
+    };
+
+    for (DWORD idx = 0;; ++idx) {
+        wchar_t subName[64]{};
+        DWORD subLen = static_cast<DWORD>(std::size(subName));
+        LONG er = RegEnumKeyExW(hClass, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr);
+        if (er == ERROR_NO_MORE_ITEMS) break;
+        if (er != ERROR_SUCCESS) continue;
+        HKEY hSub = nullptr;
+        if (RegOpenKeyExW(hClass, subName, 0, KEY_READ | KEY_WOW64_64KEY, &hSub) != ERROR_SUCCESS) {
+            continue;
+        }
+        std::wstring matchId = readRegSz(hSub, L"MatchingDeviceId");
+        for (auto& ch : matchId) ch = static_cast<wchar_t>(std::towlower(ch));
+        if (matchId.find(L"mttvdd") != std::wstring::npos) {
+            info.installed = true;
+            std::wstring verW = readRegSz(hSub, L"DriverVersion");
+            if (!verW.empty()) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, verW.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1) {
+                    std::string verUtf8(n - 1, '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, verW.c_str(), -1, &verUtf8[0], n, nullptr, nullptr);
+                    if (info.version.empty() || compare_semver_n(verUtf8, info.version) > 0) {
+                        info.version = verUtf8;
+                    }
+                }
+            }
+        }
+        RegCloseKey(hSub);
+    }
+    RegCloseKey(hClass);
+    return info;
 }
 
 inline std::string bytes_to_lower_hex(const uint8_t* data, size_t len) {
@@ -429,7 +557,48 @@ inline bool parse_github_release_json(const std::string& json, const std::string
         }
     }
 
+    std::string bodyText = detail::extract_json_string_field(json, "body", 1);
+    if (bodyText.empty()) {
+        bodyText = detail::extract_json_string_field(json, "body", -1);
+    }
+    bool manualMarker = false;
+    std::string minVddParsed;
+    if (!bodyText.empty()) {
+        std::string lowerBody = bodyText;
+        for (char& ch : lowerBody) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (lowerBody.find("desk2xr-manual-update-only") != std::string::npos ||
+            lowerBody.find("desk2xr-requires-full-setup") != std::string::npos) {
+            manualMarker = true;
+        }
+        size_t pos = lowerBody.find("desk2xr-min-vdd:");
+        if (pos != std::string::npos) {
+            pos += std::strlen("desk2xr-min-vdd:");
+            while (pos < bodyText.size() && (bodyText[pos] == ' ' || bodyText[pos] == '\t')) ++pos;
+            if (pos < bodyText.size() && (bodyText[pos] == 'v' || bodyText[pos] == 'V')) ++pos;
+            size_t start = pos;
+            while (pos < bodyText.size() &&
+                   (std::isdigit(static_cast<unsigned char>(bodyText[pos])) || bodyText[pos] == '.')) {
+                ++pos;
+            }
+            std::string cand = bodyText.substr(start, pos - start);
+            while (!cand.empty() && cand.back() == '.') cand.pop_back();
+            if (!parse_semver_parts(cand).empty()) {
+                minVddParsed = cand;
+            }
+        }
+    }
+    outSnap.min_vdd_version = minVddParsed;
+    outSnap.required_vdd_version = effective_required_vdd_version(minVddParsed);
+
     if (is_newer_version(curVer, tag)) {
+        outSnap.manual_update_required = manualMarker;
+        if (manualMarker) {
+            outSnap.update_available = true;
+            outSnap.phase = HostUpdatePhase::Available;
+            return true;
+        }
         if (outSnap.download_url.empty()) {
             outSnap.update_available = false;
             outSnap.phase = HostUpdatePhase::Idle;
@@ -438,6 +607,7 @@ inline bool parse_github_release_json(const std::string& json, const std::string
         outSnap.update_available = true;
         outSnap.phase = HostUpdatePhase::Available;
     } else {
+        outSnap.manual_update_required = false;
         outSnap.update_available = false;
         outSnap.phase = HostUpdatePhase::Idle;
     }
@@ -652,9 +822,39 @@ public:
         if (apThread.joinable()) apThread.join();
     }
 
+    using SetupDiagProvider = std::function<HostSetupDiagnostics(const std::string& requiredVddMin)>;
+
+    void set_setup_diag_provider(SetupDiagProvider provider) {
+        std::lock_guard<std::mutex> lk(m_diagMu);
+        m_setupDiagProvider = std::move(provider);
+    }
+
     HostUpdateSnapshot snapshot() const {
-        std::lock_guard<std::mutex> lk(m_mu);
-        return m_snap;
+        HostUpdateSnapshot snap;
+        SetupDiagProvider provider;
+        {
+            std::lock_guard<std::mutex> lk(m_mu);
+            snap = m_snap;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_diagMu);
+            provider = m_setupDiagProvider;
+        }
+        std::string reqVdd = effective_required_vdd_version(snap.min_vdd_version);
+        snap.required_vdd_version = reqVdd;
+        snap.host_arch = is_native_os_arm64() ? "arm64" : "x64";
+        if (provider) {
+            HostSetupDiagnostics d = provider(reqVdd);
+            snap.setup_issue = d.setup_issue;
+            snap.vdd_version = d.vdd_version;
+            if (!d.required_vdd_version.empty()) {
+                snap.required_vdd_version = d.required_vdd_version;
+            }
+            if (!d.host_arch.empty()) {
+                snap.host_arch = d.host_arch;
+            }
+        }
+        return snap;
     }
 
     HostUpdateSnapshot check_now_blocking(DWORD maxWaitMs = 4500) {
@@ -686,6 +886,10 @@ public:
             m_snap.phase == HostUpdatePhase::Installing) {
             return true;
         }
+        if (m_snap.manual_update_required) {
+            m_snap.last_error = "manual_update_required";
+            return false;
+        }
         if (!m_snap.update_available || m_snap.download_url.empty()) {
             return false;
         }
@@ -698,6 +902,50 @@ public:
         HostUpdateSnapshot jobSnap = m_snap;
         notify_gui();
         m_applyThread = std::thread([this, jobSnap]() {
+            run_download_and_install(jobSnap);
+        });
+        return true;
+    }
+
+    bool start_force_reinstall_latest_async() {
+        HostUpdateSnapshot jobSnap;
+        {
+            std::lock_guard<std::mutex> lk(m_mu);
+            if (m_snap.phase == HostUpdatePhase::Downloading ||
+                m_snap.phase == HostUpdatePhase::Verifying ||
+                m_snap.phase == HostUpdatePhase::Installing) {
+                return true;
+            }
+            if (m_applyThread.joinable()) {
+                m_applyThread.join();
+            }
+            m_snap.phase = HostUpdatePhase::Downloading;
+            m_snap.progress_pct = 0;
+            m_snap.last_error.clear();
+            jobSnap = m_snap;
+        }
+        notify_gui();
+        m_applyThread = std::thread([this, jobSnap]() mutable {
+            if (jobSnap.download_url.empty()) {
+                std::string relBody, relErr;
+                if (winhttp_fetch(utf8_to_wide_upd(DESK2XR_RELEASES_API_URL), true, &relBody, nullptr, 0, relErr, nullptr, nullptr)) {
+                    HostUpdateSnapshot parsed;
+                    if (parse_github_release_json(relBody, DESK2XR_HOST_VERSION, parsed) && !parsed.download_url.empty()) {
+                        jobSnap.latest_version = parsed.latest_version;
+                        jobSnap.asset_name = parsed.asset_name;
+                        jobSnap.download_url = parsed.download_url;
+                        jobSnap.expected_sha256 = parsed.expected_sha256;
+                        jobSnap.expected_size = parsed.expected_size;
+                    }
+                }
+                if (jobSnap.download_url.empty()) {
+                    std::lock_guard<std::mutex> lk(m_mu);
+                    m_snap.phase = HostUpdatePhase::Error;
+                    m_snap.last_error = "no_installer_asset";
+                    notify_gui();
+                    return;
+                }
+            }
             run_download_and_install(jobSnap);
         });
         return true;
@@ -1024,6 +1272,8 @@ private:
     std::condition_variable m_bgCv;
     std::thread m_bgThread;
     std::thread m_applyThread;
+    mutable std::mutex m_diagMu;
+    SetupDiagProvider m_setupDiagProvider;
     std::mutex m_guiMu;
     HWND m_guiHwnd = nullptr;
     UINT m_guiMsg = 0;
@@ -1089,6 +1339,47 @@ inline bool test_updater_self_tests() {
     if (!parse_github_release_json(evilJson, "0.3.2", s3) || s3.update_available) {
         return false;
     }
+
+    // Semver 3-part comparison and release metadata markers
+    if (compare_semver_n("26.12.3.103", "26.12.3", 3) != 0 ||
+        compare_semver_n("26.12.2.999", "26.12.3", 3) >= 0 ||
+        compare_semver_n("25.9.1.0", "26.12.3", 3) >= 0) {
+        return false;
+    }
+
+    std::string manualJson = R"JSON({
+      "tag_name": "v0.4.0",
+      "body": "Major installer update.\n<!-- desk2xr-manual-update-only -->\n<!-- desk2xr-min-vdd: 27.1.0 -->",
+      "assets": [
+        {
+          "name": "Desk2XR-Host-Setup-v0.4.0.exe",
+          "size": 3000000,
+          "browser_download_url": "https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.4.0/Desk2XR-Host-Setup-v0.4.0.exe"
+        }
+      ]
+    })JSON";
+    HostUpdateSnapshot s4;
+    if (!parse_github_release_json(manualJson, "0.3.12", s4) ||
+        !s4.update_available ||
+        !s4.manual_update_required ||
+        s4.min_vdd_version != "27.1.0" ||
+        s4.required_vdd_version != "27.1.0") {
+        return false;
+    }
+
+    HostUpdateSnapshot s5;
+    if (!parse_github_release_json(manualJson, "0.4.0", s5) ||
+        s5.update_available ||
+        s5.manual_update_required ||
+        s5.min_vdd_version != "27.1.0") {
+        return false;
+    }
+
+    s5.host_arch = "arm64";
+    if (s5.to_json_fields().find("\"host_arch\":\"arm64\"") == std::string::npos) {
+        return false;
+    }
+
     return true;
 }
 

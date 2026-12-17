@@ -70,6 +70,10 @@ public:
         cv_.notify_all();
     }
 
+    static bool is_adb_available() {
+        return !find_adb_path().empty();
+    }
+
 private:
     std::atomic<bool> running_{ false };
     std::atomic<bool> forcePoll_{ false };
