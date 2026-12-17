@@ -67,6 +67,7 @@ data class DiscoveredHost(
     val isUsbWired: Boolean = false,
     val version: String = "",
     val updateStatus: HostUpdateStatus = HostUpdateStatus(),
+    val recommendedCodec: String? = null,
 )
 
 data class AdbPairResult(
@@ -311,6 +312,7 @@ object Desk2XRProtocol {
             isUsbWired = usbWired || ip == "127.0.0.1" || detectedVia.startsWith("USB"),
             version = json.optString("version", ""),
             updateStatus = parseHostUpdateStatus(json),
+            recommendedCodec = json.optString("recommended_codec", "").ifEmpty { null },
         )
     }
 

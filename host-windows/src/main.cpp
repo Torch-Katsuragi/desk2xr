@@ -114,7 +114,7 @@ int run_self_test() {
 
         std::printf("PASS [%s]: %ux%u -> enc %ux%u | codec=%s | encoder=%s | hw=%s | frames=%d/20 | keyframes=%d | avg=%.2f ms/frame\n",
                     label, w, h, enc.enc_width(), enc.enc_height(),
-                    enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264"),
+                    enc.is_av1() ? "AV1" : (enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264")),
                     enc.encoder_name().c_str(),
                     enc.is_hardware() ? "true" : "false",
                     totalFrames, keyCount, totalFrames > 0 ? totalMs / totalFrames : 0.0);
@@ -122,6 +122,45 @@ int run_self_test() {
     };
 
     if (!test_target("PrimaryMonitor", false, mons[0].hmon, nullptr)) return 3;
+
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 640;
+        td.Height = 360;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        std::vector<uint32_t> bgraPx(640u * 360u, 0xFF204060u);
+        D3D11_SUBRESOURCE_DATA initData{ bgraPx.data(), 640u * 4u, 0u };
+        winrt::com_ptr<ID3D11Texture2D> probeTex;
+        VideoEncoder av1Probe;
+        if (FAILED(d3d.device->CreateTexture2D(&td, &initData, probeTex.put())) ||
+            !av1Probe.init(d3d.device.get(), d3d.context.get(), 640, 360, 60, 15000000,
+                           VideoCodecPref::AV1_8,
+                           d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr)) {
+            std::fprintf(stderr, "FAIL [AV1FallbackProbe]: VideoEncoder AV1_8 init failed\n");
+            return 35;
+        }
+        std::string lowerEnc = detail::ascii_lower_copy(av1Probe.encoder_name());
+        if (!av1Probe.is_hardware() || lowerEnc.find("hybrid") != std::string::npos) {
+            std::fprintf(stderr, "FAIL [AV1FallbackProbe]: unexpected encoder=%s (hw=%d)\n",
+                         av1Probe.encoder_name().c_str(), av1Probe.is_hardware() ? 1 : 0);
+            return 36;
+        }
+        EncodedFrame probeFrame;
+        if (!av1Probe.encode_bgra(probeTex.get(), 640, 360, 16666ULL, probeFrame)) {
+            std::fprintf(stderr, "FAIL [AV1FallbackProbe]: encode_bgra failed for %s\n",
+                         av1Probe.encoder_name().c_str());
+            return 37;
+        }
+        const char* actualCodec = av1Probe.is_av1() ? "AV1" :
+                                  (av1Probe.is_10bit() ? "HEVC10" : (av1Probe.is_hevc() ? "HEVC" : "H264"));
+        std::printf("PASS [AV1FallbackProbe]: requested=AV1 -> actual=%s encoder=%s\n",
+                    actualCodec, av1Probe.encoder_name().c_str());
+    }
 
     if (!wins.empty()) {
         if (!test_target("AppWindow", true, nullptr, wins[0].hwnd)) return 4;
@@ -776,7 +815,23 @@ int run_self_test() {
                          lanAbr.current_bitrate());
             return 34;
         }
-        std::printf("PASS [TailscaleABR]: CGNAT detection, tier escalation, BDP gating, and full 50Mbps AIMD recovery verified\n");
+        StreamAbrController staticLanAbr(false, 50000000u, 50000000u, StreamAbrController::TIER_LAN, false);
+        SocketTcpSnapshot staticCleanTcp{ true, 5500u, 4500u, 0u, 10u };
+        staticLanAbr.evaluate_bitrate(simNow, staticCleanTcp, 1.0, true, 50000000u, outBr);
+        simNow += std::chrono::milliseconds(600);
+        D2xFeedbackPayload staticFb{};
+        staticFb.interval_ms = 200u;
+        staticFb.rx_bytes_delta = 60000u;
+        staticFb.owd_slope_us_per_s = 40000;
+        staticFb.decode_queue_depth = 4u;
+        staticLanAbr.on_client_feedback(staticFb, simNow);
+        staticLanAbr.evaluate_bitrate(simNow, staticCleanTcp, 1.0, true, 50000000u, outBr);
+        if (staticLanAbr.current_bitrate() < 38000000u) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: static-desktop LAN ABR cliff cut bitrate to %u bps\n",
+                         staticLanAbr.current_bitrate());
+            return 38;
+        }
+        std::printf("PASS [TailscaleABR]: CGNAT detection, tier escalation, BDP gating, full 50Mbps AIMD recovery, and static-desktop guard verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

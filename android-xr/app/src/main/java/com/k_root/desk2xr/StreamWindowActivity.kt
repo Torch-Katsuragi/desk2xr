@@ -617,6 +617,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    private fun persistHostCodecFallback(fallbackCodec: String) {
+        reqCodec = fallbackCodec
+        if (hostKey.isNotEmpty()) {
+            getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("selected_codec_$hostKey", fallbackCodec)
+                .apply()
+        }
+        notifyStateChanged()
+    }
+
     fun onStreamQualityUpdated(newCodec: String, newBitrateMbps: Int) {
         val nextCodec = newCodec.lowercase().trim().ifEmpty { reqCodec }
         val nextBitrate = (newBitrateMbps.coerceIn(5, 300) * 1_000_000)
@@ -2425,6 +2436,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 var sock: Socket? = null
                 var localSendThread: Thread? = null
                 var shouldCloseWindow = false
+                var sessionDecodedFrames = 0
                 try {
                     val s = Socket()
                     try { s.sendBufferSize = 32768 } catch (_: Exception) {}
@@ -2778,8 +2790,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         pushWindowFocusState()
 
                         android.util.Log.i("Desk2XR", "Stream HTTP 200 OK [$hostName $hostIp $srcType:$srcId codec=$reqCodec]")
+                        var sessionDecoderReady = false
                         var sessionPackets = 0
-                        var sessionDecodedFrames = 0
                         val sessionStartMs = System.currentTimeMillis()
                         val magicBytes = ByteArray(4)
                         val hdrBytesV1 = ByteArray(20)
@@ -2900,6 +2912,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val isHevc = (flags and Desk2XRProtocol.FLAG_HEVC) != 0
                             val is10Bit = (flags and Desk2XRProtocol.FLAG_10BIT) != 0
                             val isAv1 = (flags and Desk2XRProtocol.FLAG_AV1) != 0
+                            val deliveredCodec = when {
+                                isAv1 -> "av1"
+                                isHevc && is10Bit -> "hevc10"
+                                isHevc -> "hevc"
+                                else -> "h264"
+                            }
+                            if (isKey && deliveredCodec != reqCodec) {
+                                android.util.Log.i("Desk2XR", "Host delivered fallback codec=$deliveredCodec (requested=$reqCodec) [$hostName $srcType:$srcId]")
+                                persistHostCodecFallback(deliveredCodec)
+                            }
                             if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isAv1 != codecIsAv1 || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
                                 if (isAv1) {
                                     configureAv1Codec(w, h)
@@ -2914,6 +2936,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         configureAvcCodec(w, h, sps, pps)
                                     }
                                 }
+                            }
+                            if (codec != null && codecIsAv1 == isAv1 && codecIsHevc == isHevc && codecIs10Bit == is10Bit) {
+                                sessionDecoderReady = true
                             }
 
                             feedDecoder(payloadBuf, payloadLen, ptsUs, isKey)
@@ -3028,10 +3053,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 statBytes = 0
                                 statLastMs = nowMs
 
-                                if (codec == null && reqCodec != "h264" && (nowMs - sessionStartMs) >= 2200L) {
+                                if (!sessionDecoderReady && reqCodec != "h264" && (nowMs - sessionStartMs) >= 2200L) {
                                     val nextFallback = if (reqCodec == "av1") "hevc" else "h264"
                                     android.util.Log.w("Desk2XR", "Stream received $sessionPackets packets over ${nowMs - sessionStartMs}ms on $hostName ($srcType:$srcId) without configuring $reqCodec decoder; falling back to $nextFallback")
-                                    reqCodec = nextFallback
+                                    persistHostCodecFallback(nextFallback)
                                     pendingHandover = true
                                     notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
                                     break
@@ -3064,11 +3089,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                         if (!stopFlag.get() && surfaceReady && !shouldCloseWindow && !pendingHandover &&
-                            sessionDecodedFrames == 0 && !hasRenderedFirstFrame.get() && reqCodec != "h264"
+                            sessionDecodedFrames == 0 && !sessionDecoderReady && reqCodec != "h264"
                         ) {
                             val nextFallback = if (reqCodec == "av1") "hevc" else "h264"
                             android.util.Log.w("Desk2XR", "Stream ended with 0 rendered frames (packets=$sessionPackets) using codec=$reqCodec on $hostName ($srcType:$srcId); falling back to $nextFallback")
-                            reqCodec = nextFallback
+                            persistHostCodecFallback(nextFallback)
                             pendingHandover = true
                             notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
                         } else if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {
@@ -3081,8 +3106,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         android.util.Log.w("Desk2XR", "Stream socket exception [$hostName $hostIp $srcType:$srcId codec=$reqCodec]: ${e.javaClass.simpleName}: ${e.message}")
                     }
                     if (!stopFlag.get()) {
-                        if (!hasRenderedFirstFrame.get() && reqCodec != "h264" && e is SocketTimeoutException) {
-                            reqCodec = "h264"
+                        if (sessionDecodedFrames == 0 && reqCodec != "h264" && e is SocketTimeoutException) {
+                            persistHostCodecFallback("h264")
                             pendingHandover = true
                             notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
                         } else {
@@ -3576,7 +3601,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             android.util.Log.e("Desk2XR", "AV1 configure failed: ${e.message}")
             releaseCodec()
             if (reqCodec == "av1") {
-                reqCodec = "hevc"
+                persistHostCodecFallback("hevc")
                 pendingHandover = true
                 Thread { try { streamSocket?.close() } catch (_: Exception) {} }.start()
             }
@@ -3615,7 +3640,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             android.util.Log.e("Desk2XR", "HEVC configure failed (10bit=$is10Bit): ${e.message}")
             releaseCodec()
             if (is10Bit && reqCodec == "hevc10") {
-                reqCodec = "hevc"
+                persistHostCodecFallback("hevc")
                 pendingHandover = true
                 Thread { try { streamSocket?.close() } catch (_: Exception) {} }.start()
             }

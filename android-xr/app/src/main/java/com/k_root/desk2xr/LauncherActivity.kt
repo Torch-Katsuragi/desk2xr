@@ -1650,7 +1650,7 @@ class LauncherActivity : AppCompatActivity() {
                                 selectedBitrateMbps = rate
                                 prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
                                 syncSettingsCoordinatorSnapshot()
-                                StreamWindowRegistry.notifyStreamSettingsChanged("", selectedCodec, selectedBitrateMbps)
+                                StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
                                 rebuildAppSettingsPage(preserveNavigation = true)
                             }
                         }
@@ -1666,9 +1666,9 @@ class LauncherActivity : AppCompatActivity() {
                                 selected = (codec == selectedCodec)
                             ) {
                                 selectedCodec = codec
-                                prefs.edit().putString("selected_codec", selectedCodec).apply()
+                                saveCodecPreference(currentHostKey(), selectedCodec)
                                 syncSettingsCoordinatorSnapshot()
-                                StreamWindowRegistry.notifyStreamSettingsChanged("", selectedCodec, selectedBitrateMbps)
+                                StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
                                 rebuildAppSettingsPage(preserveNavigation = true)
                             }
                         }
@@ -3406,6 +3406,7 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
                 val activeHostKey = activeHost.hostId.ifEmpty { activeHost.ip }
+                selectedCodec = resolveCodecForHost(activeHostKey, activeHost.recommendedCodec)
                 var finalRes = res
                 var finalSt = st
                 var didAutoRestore = false
@@ -4128,7 +4129,7 @@ class LauncherActivity : AppCompatActivity() {
     private fun pairWithQrPayload(payload: QrPairPayload) {
         if (payload.recommendedCodec in listOf("av1", "hevc10", "hevc", "h264")) {
             selectedCodec = payload.recommendedCodec!!
-            prefs.edit().putString("selected_codec", selectedCodec).apply()
+            saveCodecPreference(payload.hostId, selectedCodec)
             syncSettingsCoordinatorSnapshot()
         }
 
@@ -4204,7 +4205,7 @@ class LauncherActivity : AppCompatActivity() {
                 )
                 if (pr.recommendedCodec in listOf("av1", "hevc10", "hevc", "h264")) {
                     selectedCodec = pr.recommendedCodec!!
-                    prefs.edit().putString("selected_codec", selectedCodec).apply()
+                    saveCodecPreference(updatedHost.hostId, selectedCodec)
                     syncSettingsCoordinatorSnapshot()
                 }
                 HostStore.upsertHost(prefs, updatedHost, pr.token, setAsLast = true)
@@ -5074,6 +5075,30 @@ class LauncherActivity : AppCompatActivity() {
     private fun formatBitrateLabel(mbps: Int): String {
         val s = AppI18n.s(this)
         return if (mbps >= 150) AppI18n.fmt(s.bitrateUsbFmt, mbps) else AppI18n.fmt(s.bitrateFmt, mbps)
+    }
+
+    private fun resolveCodecForHost(hostKey: String, recommended: String? = null): String {
+        val valid = listOf("av1", "hevc10", "hevc", "h264")
+        if (hostKey.isNotEmpty()) {
+            val perHost = prefs.getString("selected_codec_$hostKey", null)
+            if (perHost in valid) return perHost!!
+            if (recommended in valid) {
+                prefs.edit().putString("selected_codec_$hostKey", recommended!!).apply()
+                return recommended
+            }
+        } else if (recommended in valid) {
+            return recommended!!
+        }
+        val global = prefs.getString("selected_codec", "hevc10")
+        return if (global in valid) global!! else "hevc10"
+    }
+
+    private fun saveCodecPreference(hostKey: String, codec: String) {
+        val ed = prefs.edit().putString("selected_codec", codec)
+        if (hostKey.isNotEmpty()) {
+            ed.putString("selected_codec_$hostKey", codec)
+        }
+        ed.apply()
     }
 
     private fun formatCodecLabel(codec: String): String {

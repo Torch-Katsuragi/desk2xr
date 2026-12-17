@@ -199,12 +199,18 @@ public:
         }
 
         bool fbFresh = m_hasFb && (now - m_lastFbAt) < std::chrono::milliseconds(600);
+        if (!m_hasFirstEval) {
+            m_hasFirstEval = true;
+            m_firstEvalAt = now;
+        }
         uint32_t minRtt = (tcp.valid && tcp.minRttUs > 0) ? tcp.minRttUs : m_minRttObservedUs;
         bool tcpBloat = tcp.valid && minRtt > 0 &&
                         tcp.rttUs > minRtt + std::max<uint32_t>(20000u, minRtt / 2u);
-        bool fbOveruse = fbFresh && (m_lastFb.owd_slope_us_per_s > 25000 ||
-                                     (m_lastFb.client_flags & 2u) != 0 ||
-                                     m_lastFb.decode_queue_depth >= 4u);
+        bool fbOveruse = fbFresh &&
+                         (now - m_firstEvalAt) >= std::chrono::milliseconds(450) &&
+                         (m_lastFb.owd_slope_us_per_s > 25000 ||
+                          (m_lastFb.client_flags & 2u) != 0 ||
+                          m_lastFb.decode_queue_depth >= 4u);
         bool sendSlow = lastSendMs > 30.0;
 
         if (tcpBloat || fbOveruse || sendSlow) {
@@ -217,9 +223,11 @@ public:
                 }
                 uint32_t aimdCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 82ULL / 100ULL);
                 uint32_t targetCut = aimdCut;
-                if (measuredBps > 1500000u) {
+                const bool pipeSaturated = tcpBloat || sendSlow || (tcp.valid && tcp.bytesInFlight > 131072u);
+                if (pipeSaturated && measuredBps > 1500000u) {
                     uint32_t rxCut = static_cast<uint32_t>(static_cast<uint64_t>(measuredBps) * 85ULL / 100ULL);
-                    targetCut = std::min(aimdCut, rxCut);
+                    uint32_t minStepCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 55ULL / 100ULL);
+                    targetCut = std::min(aimdCut, std::max(rxCut, minStepCut));
                 }
                 m_estBitrate = std::clamp<uint32_t>(targetCut, 3000000u, tierCeiling);
                 m_lastCutAt = now;
@@ -265,6 +273,8 @@ private:
     uint32_t m_minRttObservedUs = 0;
     D2xFeedbackPayload m_lastFb{};
     bool m_hasFb = false;
+    bool m_hasFirstEval = false;
+    std::chrono::steady_clock::time_point m_firstEvalAt{};
     std::chrono::steady_clock::time_point m_lastFbAt{};
     std::chrono::steady_clock::time_point m_lastReconfigAt{};
     std::chrono::steady_clock::time_point m_lastOveruseAt{};
@@ -580,6 +590,7 @@ public:
               std::lock_guard<std::mutex> l(m_sessionsMutex);
               return m_activeStreams.size();
           }) {
+        m_recommendedCodec = detect_recommended_codec();
         SysBridgeClient::instance().set_secure_desktop_control_allowed(m_cfg.allow_lock_screen_input);
         m_displayMgr.set_on_system_shutdown_callback([this](bool queryPhase, bool confirmedEnd) {
             notify_system_session_ending(queryPhase, confirmedEnd);
@@ -782,7 +793,7 @@ public:
         DESK2XR_LOG_INFO("[server] Listening TCP %u / UDP %u | IPs=[%s] | vdd=%d | codec=%s",
                          m_tcpPort, m_udpPort, addrList.c_str(),
                          m_displayMgr.is_vdd_available() ? 1 : 0,
-                         detect_recommended_codec().c_str());
+                         m_recommendedCodec.c_str());
 
         while (!m_stop.load()) {
             sockaddr_in clientAddr{};
@@ -1164,6 +1175,7 @@ private:
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                 << upd.to_json_fields() << ","
                 << "\"port\":" << m_tcpPort << ","
+                << "\"recommended_codec\":\"" << json_escape(m_recommendedCodec) << "\","
                 << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
                 << "\"requires_pair\":true}";
@@ -1229,7 +1241,7 @@ private:
                 auto addrs = get_local_ipv4_addresses();
                 bool usbWired = is_client_wired_usb(clientIp);
                 bool vdd = m_displayMgr.is_vdd_available();
-                std::string codec = detect_recommended_codec();
+                std::string codec = m_recommendedCodec.empty() ? detect_recommended_codec() : m_recommendedCodec;
                 vddSnap = vdd;
                 codecSnap = codec;
                 pairedOk = true;
@@ -3214,6 +3226,7 @@ private:
     }
 
     std::mutex m_diagCacheMutex;
+    std::string m_recommendedCodec;
     HostSetupDiagnostics m_diagCache;
     std::string m_diagCacheReqVdd;
     std::chrono::steady_clock::time_point m_diagCacheAt{};

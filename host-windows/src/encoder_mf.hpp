@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -71,6 +72,45 @@ namespace detail {
 inline constexpr GUID kMFVideoFormat_AV1 = {
     0x31305641u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u }
 };
+
+// Intel registers mfx_mft_av1hve_64.dll under CLSID {62C053CE-5357-4794-8C5A-FBEFFEFFB82D}
+// with MFT_ENUM_FLAG_HARDWARE and the friendly name "Intel Hardware Accelerated AV1 Encoder MFT"
+// even on 11th-13th Gen Iris Xe iGPUs that lack fixed-function AV1 encode silicon.
+inline constexpr GUID kClsidIntelHybridAv1Mft = {
+    0x62C053CEu, 0x5357u, 0x4794u, { 0x8Cu, 0x5Au, 0xFBu, 0xEFu, 0xFEu, 0xFFu, 0xB8u, 0x2Du }
+};
+
+inline std::string ascii_lower_copy(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+inline bool is_hybrid_av1_module_for_object(IUnknown* obj, std::string& outModulePath) {
+    outModulePath.clear();
+    if (!obj) return false;
+    void* const* vtbl = *reinterpret_cast<void* const* const*>(obj);
+    LPCWSTR addr = vtbl ? reinterpret_cast<LPCWSTR>(vtbl) : reinterpret_cast<LPCWSTR>(obj);
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr, &hMod) || !hMod) {
+        return false;
+    }
+    wchar_t modPathW[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(hMod, modPathW, MAX_PATH);
+    if (n == 0) return false;
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, modPathW, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) return false;
+    std::string raw(static_cast<size_t>(utf8Len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, modPathW, static_cast<int>(n), raw.data(), utf8Len, nullptr, nullptr);
+    outModulePath = ascii_lower_copy(raw);
+    return outModulePath.find("av1hve") != std::string::npos ||
+           outModulePath.find("av1e_gacc") != std::string::npos ||
+           outModulePath.find("hybrid") != std::string::npos;
+}
 } // namespace detail
 
 class VideoEncoderMF {
@@ -564,6 +604,25 @@ private:
                 candName = wstr_to_utf8(nameW);
                 CoTaskMemFree(nameW);
             }
+            if (tryHardware && isAv1) {
+                GUID clsid{};
+                bool skipNonFixedAv1 = false;
+                if (SUCCEEDED(activates[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid)) &&
+                    clsid == detail::kClsidIntelHybridAv1Mft) {
+                    skipNonFixedAv1 = true;
+                } else {
+                    std::string lowerName = detail::ascii_lower_copy(candName);
+                    if (lowerName.find("hybrid") != std::string::npos ||
+                        lowerName.find("software") != std::string::npos) {
+                        skipNonFixedAv1 = true;
+                    }
+                }
+                if (skipNonFixedAv1) {
+                    DESK2XR_LOG_INFO("[encoder] Skipping non-fixed-function AV1 MFT candidate: %s",
+                                     candName.empty() ? "<unnamed>" : candName.c_str());
+                    continue;
+                }
+            }
             int prio = 2;
             if (candName.find("NVIDIA") != std::string::npos ||
                 candName.find("Intel") != std::string::npos ||
@@ -580,6 +639,17 @@ private:
             IMFActivate* act = activates[c.index];
             winrt::com_ptr<IMFTransform> candidate;
             if (SUCCEEDED(act->ActivateObject(IID_PPV_ARGS(candidate.put()))) && candidate) {
+                if (tryHardware && isAv1) {
+                    std::string modPath;
+                    if (detail::is_hybrid_av1_module_for_object(candidate.get(), modPath)) {
+                        DESK2XR_LOG_INFO("[encoder] Rejecting hybrid AV1 MFT module: %s (%s)",
+                                         c.name.empty() ? "<unnamed>" : c.name.c_str(),
+                                         modPath.c_str());
+                        candidate = nullptr;
+                        act->ShutdownObject();
+                        continue;
+                    }
+                }
                 bool isNvidiaLegacyMft = (c.name.find("NVIDIA") != std::string::npos);
                 if (configure_mft(candidate.get(), tryHardware, codec, isNvidiaLegacyMft)) {
                     m_mft = candidate;
