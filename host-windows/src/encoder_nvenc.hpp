@@ -31,13 +31,12 @@ public:
         VideoCodecPref pref = VideoCodecPref::H264;
         if (preferHevc && prefer10Bit) pref = VideoCodecPref::HEVC_10;
         else if (preferHevc) pref = VideoCodecPref::HEVC_8;
-        VisualTuningParams defaults{};
-        return init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, pref, defaults, maxEdge);
+        return init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, pref, maxEdge);
     }
 
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              VideoCodecPref codecPref, const VisualTuningParams& visualParams,
+              VideoCodecPref codecPref,
               uint32_t maxEdge = 0) {
         shutdown();
         if (!d3dDevice || !d3dContext) return false;
@@ -80,7 +79,6 @@ public:
         compute_scaled_encode_size(srcW, srcH, maxEdge, m_encW, m_encH);
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
-        set_visual_tuning(visualParams);
 
         if (!m_ostProc.init(m_device.get(), m_context.get())) {
             DESK2XR_LOG_WARN("[nvenc] OstFusedGpuProcessor init failed; using direct copy / VideoProcessorBlt");
@@ -188,10 +186,6 @@ public:
     bool is_hevc() const { return m_isHevc; }
     bool is_10bit() const { return m_is10Bit; }
     bool is_av1() const { return m_isAv1; }
-    void set_visual_tuning(const VisualTuningParams& params) {
-        m_optOstEnhance.store(params.ostEnhance, std::memory_order_relaxed);
-        m_optTextSharpen.store(params.textSharpen, std::memory_order_relaxed);
-    }
     const std::string& encoder_name() const { return m_name; }
     uint32_t enc_width() const { return m_encW; }
     uint32_t enc_height() const { return m_encH; }
@@ -225,14 +219,8 @@ public:
         ID3D11Texture2D* srcForInput = bgraTex;
         uint32_t srcW = texW;
         uint32_t srcH = texH;
-        const VisualTuningParams vpParams{
-            m_optOstEnhance.load(std::memory_order_relaxed),
-            m_optTextSharpen.load(std::memory_order_relaxed),
-            false
-        };
-        if (m_ostProc.is_initialized() &&
-            (vpParams.ostEnhance || vpParams.textSharpen || texW != m_encW || texH != m_encH)) {
-            if (ID3D11Texture2D* gpuOut = m_ostProc.render_to_rgb(bgraTex, texW, texH, m_encW, m_encH, vpParams)) {
+        if (m_ostProc.is_initialized() && (texW != m_encW || texH != m_encH)) {
+            if (ID3D11Texture2D* gpuOut = m_ostProc.render_to_rgb(bgraTex, texW, texH, m_encW, m_encH)) {
                 srcForInput = gpuOut;
                 srcW = m_encW;
                 srcH = m_encH;
@@ -605,8 +593,6 @@ private:
     bool m_isHevc = false;
     bool m_is10Bit = false;
     bool m_isAv1 = false;
-    std::atomic<bool> m_optOstEnhance{ true };
-    std::atomic<bool> m_optTextSharpen{ true };
     OstFusedGpuProcessor m_ostProc;
     bool m_use10BitSurface = false;
     bool m_useVp = false;
@@ -623,21 +609,20 @@ public:
         VideoCodecPref pref = VideoCodecPref::H264;
         if (preferHevc && prefer10Bit) pref = VideoCodecPref::HEVC_10;
         else if (preferHevc) pref = VideoCodecPref::HEVC_8;
-        VisualTuningParams defaults{};
-        return init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, pref, defaults, adapterLuid, maxEdge);
+        return init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, pref, adapterLuid, maxEdge);
     }
 
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              VideoCodecPref codecPref, const VisualTuningParams& visualParams,
+              VideoCodecPref codecPref,
               const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0) {
         shutdown();
-        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, visualParams, maxEdge)) {
+        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, maxEdge)) {
             m_useNvenc = true;
             return true;
         }
         m_nvenc.shutdown();
-        if (m_mf.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, visualParams, adapterLuid, maxEdge)) {
+        if (m_mf.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, adapterLuid, maxEdge)) {
             m_useNvenc = false;
             return true;
         }
@@ -654,10 +639,6 @@ public:
     bool is_hevc() const { return m_useNvenc ? m_nvenc.is_hevc() : m_mf.is_hevc(); }
     bool is_10bit() const { return m_useNvenc ? m_nvenc.is_10bit() : false; }
     bool is_av1() const { return m_useNvenc ? m_nvenc.is_av1() : m_mf.is_av1(); }
-    void set_visual_tuning(const VisualTuningParams& params) {
-        m_nvenc.set_visual_tuning(params);
-        m_mf.set_visual_tuning(params);
-    }
     const std::string& encoder_name() const { return m_useNvenc ? m_nvenc.encoder_name() : m_mf.encoder_name(); }
     uint32_t enc_width() const { return m_useNvenc ? m_nvenc.enc_width() : m_mf.enc_width(); }
     uint32_t enc_height() const { return m_useNvenc ? m_nvenc.enc_height() : m_mf.enc_height(); }

@@ -815,14 +815,4 @@ object StreamWindowRegistry {
         if (items.size == 1) return items[0].latestStatsLine
         return items.joinToString("\n") { "${it.sourceIdForRegistry()}: ${it.latestStatsLine}" }
     }
-
-    fun notifyVisualTuningChanged() {
-        for (ref in active.values) {
-            val act = ref.get() ?: continue
-            if (isAlive(act)) {
-                act.onVisualTuningChangedFromSettings()
-            }
-        }
-        notifyListeners()
-    }
 }

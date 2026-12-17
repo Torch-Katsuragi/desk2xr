@@ -407,45 +407,6 @@ class MonitorSettingsPageController(
                             streamAct.applyNative1To1FromControl()
                         }
                     }
-                    val ostOn = MonitorControlPrefs.isOstEnhanceEnabled(activity)
-                    val sharpOn = MonitorControlPrefs.isTextSharpenEnabled(activity)
-                    val grayOn = MonitorControlPrefs.isGrayscaleAaEnabled(activity)
-                    fun pushVisualTuningFromOverlay(newOst: Boolean, newSharp: Boolean, newGray: Boolean) {
-                        if (ip.isEmpty() || token.isEmpty()) return
-                        Thread {
-                            Desk2XRProtocol.setVisualTuning(ip, port, token, newOst, newSharp, newGray)
-                        }.start()
-                    }
-                    addSwitchRow(
-                        title = s.ostEnhanceTitle,
-                        summary = s.ostEnhanceSummary,
-                        checked = ostOn
-                    ) { next ->
-                        MonitorControlPrefs.setOstEnhanceEnabled(activity, next)
-                        pushVisualTuningFromOverlay(next, sharpOn, grayOn)
-                        StreamWindowRegistry.notifyVisualTuningChanged()
-                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
-                    }
-                    addSwitchRow(
-                        title = s.textSharpenTitle,
-                        summary = s.textSharpenSummary,
-                        checked = sharpOn
-                    ) { next ->
-                        MonitorControlPrefs.setTextSharpenEnabled(activity, next)
-                        pushVisualTuningFromOverlay(ostOn, next, grayOn)
-                        StreamWindowRegistry.notifyVisualTuningChanged()
-                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
-                    }
-                    addSwitchRow(
-                        title = s.grayscaleAaTitle,
-                        summary = s.grayscaleAaSummary,
-                        checked = grayOn
-                    ) { next ->
-                        MonitorControlPrefs.setGrayscaleAaEnabled(activity, next)
-                        pushVisualTuningFromOverlay(ostOn, sharpOn, next)
-                        StreamWindowRegistry.notifyVisualTuningChanged()
-                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
-                    }
                 }
                 if (monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
                     val cannotDeleteLast = snap.arOnlyMode && snap.virtualCount <= 1

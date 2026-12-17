@@ -55,19 +55,6 @@ inline bool codec_pref_is_av1(VideoCodecPref p) {
     return p == VideoCodecPref::AV1_8;
 }
 
-struct VisualTuningParams {
-    bool ostEnhance = false;
-    bool textSharpen = true;
-    bool grayscaleFontAa = false;
-
-    bool operator==(const VisualTuningParams& o) const {
-        return ostEnhance == o.ostEnhance &&
-               textSharpen == o.textSharpen &&
-               grayscaleFontAa == o.grayscaleFontAa;
-    }
-    bool operator!=(const VisualTuningParams& o) const { return !(*this == o); }
-};
-
 class BitstreamParser {
 public:
     static bool parse_leb128(const uint8_t* data, size_t len, uint64_t& outVal, size_t& outConsumed) {
@@ -432,9 +419,6 @@ public:
         m_scaledTex.Reset();
         m_scaledSrv.Reset();
         m_scaledRtv.Reset();
-        m_intermTex.Reset();
-        m_intermSrv.Reset();
-        m_intermRtv.Reset();
         m_cachedW = 0;
         m_cachedH = 0;
         m_rsState.Reset();
@@ -442,7 +426,6 @@ public:
         m_cb.Reset();
         m_vs.Reset();
         m_psLanczos.Reset();
-        m_psFusedRgb.Reset();
         m_psNv12Y.Reset();
         m_psNv12Uv.Reset();
         m_context.Reset();
@@ -460,17 +443,14 @@ public:
 
     bool is_initialized() const { return m_initialized; }
 
-    // Renders srcBgra (srcW x srcH) through Lanczos-2 (if dstW!=srcW || dstH!=srcH) +
-    // ClearType 4:2:0 de-fringing + contrast-adaptive Luma sharpen + zero-black-anchored
-    // OST Shadow Toe Curve into an internal BGRA texture (dstW x dstH).
+    // Downscales srcBgra (srcW x srcH) with Lanczos-2 (anti-ringing 2x2 clamp) into a BGRA texture (dstW x dstH).
     ID3D11Texture2D* render_to_rgb(ID3D11Texture2D* srcBgra,
                                    uint32_t srcW, uint32_t srcH,
-                                   uint32_t dstW, uint32_t dstH,
-                                   const VisualTuningParams& params) {
+                                   uint32_t dstW, uint32_t dstH) {
         if (!m_initialized || !srcBgra || srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) {
             return nullptr;
         }
-        if (!ensure_intermediate_targets(dstW, dstH)) {
+        if (!ensure_scaled_target(dstW, dstH)) {
             return nullptr;
         }
 
@@ -479,7 +459,6 @@ public:
             return nullptr;
         }
 
-        // Save only minimal pipeline bindings we touch; keep setup overhead near zero.
         ID3D11RenderTargetView* nullRtv = nullptr;
         ID3D11ShaderResourceView* nullSrv = nullptr;
 
@@ -503,51 +482,28 @@ public:
         vp.MaxDepth = 1.0f;
         m_context->RSSetViewports(1, &vp);
 
-        const bool needScale = (srcW != dstW || srcH != dstH);
-        ID3D11ShaderResourceView* postInputSrv = srcSrv;
-
-        if (needScale) {
-            if (!update_cb(srcW, srcH, dstW, dstH, params)) {
-                return nullptr;
-            }
-            ID3D11RenderTargetView* scaleRtv = m_scaledRtv.Get();
-            m_context->OMSetRenderTargets(1, &scaleRtv, nullptr);
-            m_context->PSSetShader(m_psLanczos.Get(), nullptr, 0);
-            m_context->PSSetShaderResources(0, 1, &srcSrv);
-            m_context->Draw(3, 0);
-
-            m_context->PSSetShaderResources(0, 1, &nullSrv);
-            m_context->OMSetRenderTargets(1, &nullRtv, nullptr);
-            postInputSrv = m_scaledSrv.Get();
-        }
-
-        // Pass 2 (or sole pass when 1:1): ClearType de-fringe + contrast-adaptive Luma sharpen + OST Toe
-        if (!update_cb(dstW, dstH, dstW, dstH, params)) {
+        if (!update_cb(srcW, srcH, dstW, dstH)) {
             return nullptr;
         }
-        ID3D11RenderTargetView* outRtv = m_intermRtv.Get();
-        m_context->OMSetRenderTargets(1, &outRtv, nullptr);
-        m_context->PSSetShader(m_psFusedRgb.Get(), nullptr, 0);
-        m_context->PSSetShaderResources(0, 1, &postInputSrv);
+        ID3D11RenderTargetView* scaleRtv = m_scaledRtv.Get();
+        m_context->OMSetRenderTargets(1, &scaleRtv, nullptr);
+        m_context->PSSetShader(m_psLanczos.Get(), nullptr, 0);
+        m_context->PSSetShaderResources(0, 1, &srcSrv);
         m_context->Draw(3, 0);
 
         m_context->PSSetShaderResources(0, 1, &nullSrv);
         m_context->OMSetRenderTargets(1, &nullRtv, nullptr);
-        return m_intermTex.Get();
+        return m_scaledTex.Get();
     }
 
-    // Runs render_to_rgb and attempts planar GPU BT.709 Studio-swing NV12 output directly into
+    // Runs render_to_rgb (Lanczos-2 downscale) and attempts planar GPU BT.709 Studio-swing NV12 output directly into
     // dstNv12Tex (which must be DXGI_FORMAT_NV12 created with D3D11_BIND_RENDER_TARGET).
-    // Returns true if dstNv12Tex received Y & UV planes directly on GPU.
-    // On drivers where planar NV12 RTVs are unsupported, returns false while setting
-    // outIntermediateBgra so caller can hand the already-processed BGRA texture to VideoProcessorBlt.
     bool render_to_nv12(ID3D11Texture2D* srcBgra,
                         uint32_t srcW, uint32_t srcH,
                         uint32_t dstW, uint32_t dstH,
-                        const VisualTuningParams& params,
                         ID3D11Texture2D* dstNv12Tex,
                         ID3D11Texture2D*& outIntermediateBgra) {
-        outIntermediateBgra = render_to_rgb(srcBgra, srcW, srcH, dstW, dstH, params);
+        outIntermediateBgra = render_to_rgb(srcBgra, srcW, srcH, dstW, dstH);
         if (!outIntermediateBgra || !dstNv12Tex) {
             return false;
         }
@@ -556,13 +512,13 @@ public:
             return false;
         }
 
-        if (!update_cb(dstW, dstH, dstW, dstH, params)) {
+        if (!update_cb(dstW, dstH, dstW, dstH)) {
             return false;
         }
 
         ID3D11ShaderResourceView* nullSrv = nullptr;
         ID3D11RenderTargetView* nullRtv = nullptr;
-        ID3D11ShaderResourceView* bgraSrv = m_intermSrv.Get();
+        ID3D11ShaderResourceView* bgraSrv = m_scaledSrv.Get();
 
         m_context->IASetInputLayout(nullptr);
         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -608,10 +564,6 @@ private:
         float srcH;
         float dstW;
         float dstH;
-        float ostEnhance;
-        float textSharpen;
-        float reserved0;
-        float reserved1;
     };
 
     typedef HRESULT(WINAPI* PFN_D3DCompile)(
@@ -649,10 +601,6 @@ cbuffer Params : register(b0) {
     float gSrcH;
     float gDstW;
     float gDstH;
-    float gOstEnhance;
-    float gTextSharpen;
-    float gPad0;
-    float gPad1;
 };
 
 Texture2D<float4> gTex : register(t0);
@@ -723,79 +671,6 @@ float luma709(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-float ostToeCurve(float v) {
-    // Pure black and near-black (<= 3/255) stay unchanged for additive OST/AR optics.
-    const float kFloor = 3.0f / 255.0f;
-    if (v <= kFloor) return v;
-    float vn = (v - kFloor) / (1.0f - kFloor);
-    float gate = saturate(vn * 48.0f);
-    float boost = (0.48f * vn * (1.0f - vn) * exp(-2.2f * vn)) / (0.055f + vn);
-    return saturate(v + boost * gate);
-}
-
-float4 PS_FusedRgb(VSOut inp) : SV_Target {
-    int2 maxCoord = int2((int)gSrcW - 1, (int)gSrcH - 1);
-    int2 p = clamp((int2)floor(inp.uv * float2(gSrcW, gSrcH)), int2(0, 0), maxCoord);
-
-    float3 cC = gTex.Load(int3(p, 0)).rgb;
-
-    if (gTextSharpen > 0.5f) {
-        int2 pL = int2(max(p.x - 1, 0), p.y);
-        int2 pR = int2(min(p.x + 1, maxCoord.x), p.y);
-        int2 pU = int2(p.x, max(p.y - 1, 0));
-        int2 pD = int2(p.x, min(p.y + 1, maxCoord.y));
-
-        float3 cL = gTex.Load(int3(pL, 0)).rgb;
-        float3 cR = gTex.Load(int3(pR, 0)).rgb;
-        float3 cU = gTex.Load(int3(pU, 0)).rgb;
-        float3 cD = gTex.Load(int3(pD, 0)).rgb;
-
-        float lC = luma709(cC);
-        float lL = luma709(cL);
-        float lR = luma709(cR);
-        float lU = luma709(cU);
-        float lD = luma709(cD);
-
-        // 1) ClearType 4:2:0 subpixel chroma de-fringing along steep horizontal monochrome edges:
-        // preserve luma while dampening R/B subpixel fringes across 3 horizontal taps when neighbor tint is neutral.
-        float3 avgRgb = (cL + cC + cR) * (1.0f / 3.0f);
-        float avgSat = max(avgRgb.r, max(avgRgb.g, avgRgb.b)) - min(avgRgb.r, min(avgRgb.g, avgRgb.b));
-        float rbDiff = abs(cC.r - cC.b);
-        float edgeH = max(abs(lC - lL), abs(lC - lR));
-        if (edgeH > 0.08f && rbDiff > 0.04f && avgSat < 0.14f) {
-            float avgLuma = luma709(avgRgb);
-            float3 smoothChroma = avgRgb - avgLuma;
-            float fringeMix = saturate((0.14f - avgSat) * 7.0f) * saturate(edgeH * 2.0f) * 0.75f;
-            cC = lerp(cC, saturate(lC + smoothChroma), fringeMix);
-        }
-
-        // 2) Contrast-Adaptive Luma Sharpen (clamped to local cross bounds => zero haloing, zero pure-black lift)
-        float minL = min(lC, min(min(lL, lR), min(lU, lD)));
-        float maxL = max(lC, max(max(lL, lR), max(lU, lD)));
-        float amp = saturate(min(minL, 1.0f - maxL) / max(maxL, 1e-4f));
-        float w = sqrt(amp) * (-0.16f);
-        float sharpL = clamp((lC + w * (lL + lR + lU + lD)) / (1.0f + 4.0f * w), minL, maxL);
-        cC = saturate(cC + (sharpL - lC));
-    }
-
-    if (gOstEnhance > 0.5f) {
-        float l = luma709(cC);
-        if (l <= 1e-6f) {
-            // Anchored strictly to zero so pure black remains pitch-black
-            if (max(cC.r, max(cC.g, cC.b)) <= 1e-6f) {
-                return float4(0.0f, 0.0f, 0.0f, 1.0f);
-            }
-            cC = float3(ostToeCurve(cC.r), ostToeCurve(cC.g), ostToeCurve(cC.b));
-        } else {
-            float lNew = ostToeCurve(l);
-            float ratio = lNew / l;
-            cC = saturate(cC * ratio);
-        }
-    }
-
-    return float4(saturate(cC), 1.0f);
-}
-
 float PS_Nv12_Y(VSOut inp) : SV_Target {
     int2 maxCoord = int2((int)gDstW - 1, (int)gDstH - 1);
     int2 p = clamp((int2)floor(inp.uv * float2(gDstW, gDstH)), int2(0, 0), maxCoord);
@@ -827,54 +702,42 @@ float2 PS_Nv12_UV(VSOut inp) : SV_Target {
 }
 )";
 
-        Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psLBlob, psFBlob, psYBlob, psUvBlob;
+        Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psLBlob, psYBlob, psUvBlob;
         if (!compile_shader_blob(kHlsl, "VS_Main", "vs_4_0", vsBlob)) return false;
         if (!compile_shader_blob(kHlsl, "PS_Lanczos2", "ps_4_0", psLBlob)) return false;
-        if (!compile_shader_blob(kHlsl, "PS_FusedRgb", "ps_4_0", psFBlob)) return false;
         if (!compile_shader_blob(kHlsl, "PS_Nv12_Y", "ps_4_0", psYBlob)) return false;
         if (!compile_shader_blob(kHlsl, "PS_Nv12_UV", "ps_4_0", psUvBlob)) return false;
 
         if (FAILED(m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_vs))) return false;
         if (FAILED(m_device->CreatePixelShader(psLBlob->GetBufferPointer(), psLBlob->GetBufferSize(), nullptr, &m_psLanczos))) return false;
-        if (FAILED(m_device->CreatePixelShader(psFBlob->GetBufferPointer(), psFBlob->GetBufferSize(), nullptr, &m_psFusedRgb))) return false;
         if (FAILED(m_device->CreatePixelShader(psYBlob->GetBufferPointer(), psYBlob->GetBufferSize(), nullptr, &m_psNv12Y))) return false;
         if (FAILED(m_device->CreatePixelShader(psUvBlob->GetBufferPointer(), psUvBlob->GetBufferSize(), nullptr, &m_psNv12Uv))) return false;
         return true;
     }
 
-    bool ensure_intermediate_targets(uint32_t w, uint32_t h) {
-        if (m_cachedW == w && m_cachedH == h && m_intermTex && m_scaledTex) {
+    bool ensure_scaled_target(uint32_t w, uint32_t h) {
+        if (m_cachedW == w && m_cachedH == h && m_scaledTex) {
             return true;
         }
         m_scaledRtv.Reset();
         m_scaledSrv.Reset();
         m_scaledTex.Reset();
-        m_intermRtv.Reset();
-        m_intermSrv.Reset();
-        m_intermTex.Reset();
         m_cachedW = 0;
         m_cachedH = 0;
 
-        auto makeBgra = [&](Microsoft::WRL::ComPtr<ID3D11Texture2D>& tex,
-                            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv,
-                            Microsoft::WRL::ComPtr<ID3D11RenderTargetView>& rtv) -> bool {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = w;
-            td.Height = h;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            if (FAILED(m_device->CreateTexture2D(&td, nullptr, &tex))) return false;
-            if (FAILED(m_device->CreateShaderResourceView(tex.Get(), nullptr, &srv))) return false;
-            if (FAILED(m_device->CreateRenderTargetView(tex.Get(), nullptr, &rtv))) return false;
-            return true;
-        };
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_scaledTex))) return false;
+        if (FAILED(m_device->CreateShaderResourceView(m_scaledTex.Get(), nullptr, &m_scaledSrv))) return false;
+        if (FAILED(m_device->CreateRenderTargetView(m_scaledTex.Get(), nullptr, &m_scaledRtv))) return false;
 
-        if (!makeBgra(m_scaledTex, m_scaledSrv, m_scaledRtv)) return false;
-        if (!makeBgra(m_intermTex, m_intermSrv, m_intermRtv)) return false;
         m_cachedW = w;
         m_cachedH = h;
         return true;
@@ -929,8 +792,7 @@ float2 PS_Nv12_UV(VSOut inp) : SV_Target {
         return true;
     }
 
-    bool update_cb(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH,
-                   const VisualTuningParams& params) {
+    bool update_cb(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(m_context->Map(m_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             return false;
@@ -940,10 +802,6 @@ float2 PS_Nv12_UV(VSOut inp) : SV_Target {
         sc->srcH = static_cast<float>(srcH);
         sc->dstW = static_cast<float>(dstW);
         sc->dstH = static_cast<float>(dstH);
-        sc->ostEnhance = params.ostEnhance ? 1.0f : 0.0f;
-        sc->textSharpen = params.textSharpen ? 1.0f : 0.0f;
-        sc->reserved0 = 0.0f;
-        sc->reserved1 = 0.0f;
         m_context->Unmap(m_cb.Get(), 0);
         return true;
     }
@@ -954,7 +812,6 @@ float2 PS_Nv12_UV(VSOut inp) : SV_Target {
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psLanczos;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psFusedRgb;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psNv12Y;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psNv12Uv;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cb;
@@ -966,9 +823,6 @@ float2 PS_Nv12_UV(VSOut inp) : SV_Target {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_scaledTex;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_scaledSrv;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_scaledRtv;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_intermTex;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_intermSrv;
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_intermRtv;
 
     ID3D11Texture2D* m_cachedSrcPtr = nullptr;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_cachedSrcSrv;
@@ -1102,11 +956,17 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
             return false;
         }
 
-        // 64x64 functional pixel verification: (0,0) = pure black (0,0,0), (32,32) = dark gray (16,16,16)
+        // 4) Real D3D11 Lanczos-2 downscaler verification & 2560x1440->1920x1080 benchmark
         constexpr uint32_t kTestW = 64;
         constexpr uint32_t kTestH = 64;
+        constexpr uint32_t kOutW = 32;
+        constexpr uint32_t kOutH = 32;
         std::vector<uint32_t> pixels(kTestW * kTestH, 0xFF000000u);
-        pixels[32 * kTestW + 32] = 0xFF101010u; // BGRA dark gray 16
+        for (uint32_t y = 32; y < kTestH; ++y) {
+            for (uint32_t x = 32; x < kTestW; ++x) {
+                pixels[y * kTestW + x] = 0xFF404040u; // BGRA 64
+            }
+        }
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = kTestW;
@@ -1121,12 +981,9 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> srcSmall;
         if (FAILED(dev->CreateTexture2D(&td, &initData, &srcSmall))) return false;
 
-        VisualTuningParams vpParams{};
-        vpParams.ostEnhance = true;
-        vpParams.textSharpen = true;
-        ID3D11Texture2D* outSmall = proc.render_to_rgb(srcSmall.Get(), kTestW, kTestH, kTestW, kTestH, vpParams);
+        ID3D11Texture2D* outSmall = proc.render_to_rgb(srcSmall.Get(), kTestW, kTestH, kOutW, kOutH);
         if (!outSmall) {
-            std::fprintf(stderr, "FAIL: render_to_rgb(64x64) returned null\n");
+            std::fprintf(stderr, "FAIL: render_to_rgb(64x64->32x32) returned null\n");
             return false;
         }
 
@@ -1141,21 +998,22 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
         const auto* outRows = static_cast<const uint8_t*>(map.pData);
-        const uint8_t* p0 = outRows; // pixel (0, 0) must stay pitch-black 0
-        const uint8_t* pDark = outRows + 32 * map.RowPitch + 32 * 4;
+        const uint8_t* p0 = outRows;
+        const uint8_t* pGray = outRows + 24 * map.RowPitch + 24 * 4;
         const bool blackOk = (p0[0] == 0 && p0[1] == 0 && p0[2] == 0);
-        const bool darkBoosted = (pDark[0] > 16 && pDark[1] > 16 && pDark[2] > 16);
-        const uint8_t boostedVal = pDark[0];
+        const bool grayOk = (pGray[0] >= 56 && pGray[0] <= 72);
+        const uint8_t grayVal = pGray[0];
         ctx->Unmap(staging.Get(), 0);
-        if (!blackOk || !darkBoosted) {
-            std::fprintf(stderr, "FAIL: OST pixel check blackOk=%d darkBoosted=%d (16->%u)\n",
-                         blackOk ? 1 : 0, darkBoosted ? 1 : 0, boostedVal);
+        if (!blackOk || !grayOk) {
+            std::fprintf(stderr, "FAIL: Lanczos pixel check blackOk=%d grayOk=%d (64->%u)\n",
+                         blackOk ? 1 : 0, grayOk ? 1 : 0, grayVal);
             return false;
         }
 
-        // 2560x1440 benchmark (downscaled to 1920x1080 + direct 2560x1440 NV12 path)
+        // 2560x1440 -> 1920x1080 benchmark
         proc.clear_cached_targets();
         constexpr uint32_t kW = 2560, kH = 1440;
+        constexpr uint32_t kDW = 1920, kDH = 1080;
         D3D11_TEXTURE2D_DESC bigDesc{};
         bigDesc.Width = kW;
         bigDesc.Height = kH;
@@ -1169,8 +1027,8 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
         if (FAILED(dev->CreateTexture2D(&bigDesc, nullptr, &srcBig))) return false;
 
         D3D11_TEXTURE2D_DESC nvDesc{};
-        nvDesc.Width = kW;
-        nvDesc.Height = kH;
+        nvDesc.Width = kDW;
+        nvDesc.Height = kDH;
         nvDesc.MipLevels = 1;
         nvDesc.ArraySize = 1;
         nvDesc.Format = DXGI_FORMAT_NV12;
@@ -1183,12 +1041,12 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
         ID3D11Texture2D* interm = nullptr;
         bool nv12Direct = false;
         if (SUCCEEDED(hr) && dstNv12) {
-            nv12Direct = proc.render_to_nv12(srcBig.Get(), kW, kH, kW, kH, vpParams, dstNv12.Get(), interm);
+            nv12Direct = proc.render_to_nv12(srcBig.Get(), kW, kH, kDW, kDH, dstNv12.Get(), interm);
         } else {
-            interm = proc.render_to_rgb(srcBig.Get(), kW, kH, kW, kH, vpParams);
+            interm = proc.render_to_rgb(srcBig.Get(), kW, kH, kDW, kDH);
         }
         if (!interm) {
-            std::fprintf(stderr, "FAIL: 2560x1440 warmup render failed\n");
+            std::fprintf(stderr, "FAIL: 2560x1440->1920x1080 warmup render failed\n");
             return false;
         }
         ctx->Flush();
@@ -1198,12 +1056,11 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
         for (int i = 0; i < kIters; ++i) {
             ID3D11Texture2D* outTmp = nullptr;
             if (nv12Direct) {
-                proc.render_to_nv12(srcBig.Get(), kW, kH, kW, kH, vpParams, dstNv12.Get(), outTmp);
+                proc.render_to_nv12(srcBig.Get(), kW, kH, kDW, kDH, dstNv12.Get(), outTmp);
             } else {
-                outTmp = proc.render_to_rgb(srcBig.Get(), kW, kH, kW, kH, vpParams);
+                outTmp = proc.render_to_rgb(srcBig.Get(), kW, kH, kDW, kDH);
             }
         }
-        // Sync via staging readback of 1 pixel? Even Flush() + 1x1 staging copy waits for GPU completion.
         D3D11_TEXTURE2D_DESC syncDesc{};
         syncDesc.Width = 1;
         syncDesc.Height = 1;
@@ -1224,8 +1081,8 @@ inline bool test_phase3_ost_shader_and_av1_self_test() {
         }
         const auto t1 = std::chrono::steady_clock::now();
         const double avgMs = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
-        std::printf("PASS [OstShader+AV1Parser]: black=0 shadow16->%u nv12Direct=%d 2560x1440 avg=%.3f ms\n",
-                    boostedVal, nv12Direct ? 1 : 0, avgMs);
+        std::printf("PASS [LanczosScaler+AV1Parser]: black=0 scaled64->%u nv12Direct=%d 2560x1440->1920x1080 avg=%.3f ms\n",
+                    grayVal, nv12Direct ? 1 : 0, avgMs);
     }
 
     return true;

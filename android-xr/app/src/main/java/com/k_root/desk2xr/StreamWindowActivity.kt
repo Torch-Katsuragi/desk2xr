@@ -285,12 +285,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var reqBitrate = 50_000_000
     @Volatile
     private var reqCodec = "h264"
-    @Volatile
-    private var reqOstEnhance = true
-    @Volatile
-    private var reqTextSharpen = true
-    @Volatile
-    private var reqGrayscaleAa = false
     private var initSrcW = 1920
     private var initSrcH = 1080
     private var wasRestoredFromKill = false
@@ -313,9 +307,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         reqFps = intent.getIntExtra("fps", 60)
         reqBitrate = intent.getIntExtra("bitrate", 50_000_000)
         reqCodec = intent.getStringExtra("codec") ?: "h264"
-        reqOstEnhance = intent.getBooleanExtra("ostEnhance", MonitorControlPrefs.isOstEnhanceEnabled(this))
-        reqTextSharpen = intent.getBooleanExtra("textSharpen", MonitorControlPrefs.isTextSharpenEnabled(this))
-        reqGrayscaleAa = intent.getBooleanExtra("grayscaleAa", MonitorControlPrefs.isGrayscaleAaEnabled(this))
         initSrcW = intent.getIntExtra("srcWidth", 1920)
         initSrcH = intent.getIntExtra("srcHeight", 1080)
         currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
@@ -841,10 +832,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             ?: return
         settingsMonitorItem = cur
         settingsPageCtrl?.bind(cur, this, resetScroll = false)
-    }
-
-    fun onVisualTuningChangedFromSettings() {
-        mainHandler.post { refreshOpenOverlayButtons() }
     }
 
     private fun notifyStateChanged() {
@@ -2454,11 +2441,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     updateLowLatencyWifiLock(!isUsbNow)
                     val effectiveBitrate = if (!isUsbNow && reqBitrate > 80_000_000) 80_000_000 else reqBitrate
                     val reqMaxEdge = if (isUsbNow) 0 else if (reqBitrate >= 50_000_000) 4096 else 2560
-                    val ostQ = if (MonitorControlPrefs.isOstEnhanceEnabled(this)) 1 else 0
-                    val sharpQ = if (MonitorControlPrefs.isTextSharpenEnabled(this)) 1 else 0
-                    val grayQ = if (MonitorControlPrefs.isGrayscaleAaEnabled(this)) 1 else 0
                     val req = (
-                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&max_edge=$reqMaxEdge&ost=$ostQ&sharp=$sharpQ&grayscale_aa=$grayQ&token=$encTok HTTP/1.1\r\n" +
+                        "GET /stream?type=$srcType&id=$encId&fps=$reqFps&bitrate=$effectiveBitrate&codec=$reqCodec&max_edge=$reqMaxEdge&token=$encTok HTTP/1.1\r\n" +
                             "Host: $hostIp:$hostPort\r\n" +
                             "X-Desk2XR-Input-Enc: aes256gcm\r\n" +
                             "X-Desk2XR-Proto: 2\r\n\r\n"

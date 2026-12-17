@@ -1675,47 +1675,6 @@ class LauncherActivity : AppCompatActivity() {
                         s.activeStreamStatusTitle,
                         StreamWindowRegistry.activeStreamsTelemetrySummary() ?: s.activeStreamNoneMsg
                     )
-                    val ostOn = MonitorControlPrefs.isOstEnhanceEnabled(this@LauncherActivity)
-                    val sharpOn = MonitorControlPrefs.isTextSharpenEnabled(this@LauncherActivity)
-                    val grayOn = MonitorControlPrefs.isGrayscaleAaEnabled(this@LauncherActivity)
-                    fun pushVisualTuningToHost(newOst: Boolean, newSharp: Boolean, newGray: Boolean) {
-                        val ip = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: return
-                        val tok = currentToken()?.takeIf { it.isNotEmpty() } ?: return
-                        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
-                        scope.launch(Dispatchers.IO) {
-                            Desk2XRProtocol.setVisualTuning(ip, port, tok, newOst, newSharp, newGray)
-                        }
-                    }
-                    addSwitchRow(
-                        title = s.ostEnhanceTitle,
-                        summary = s.ostEnhanceSummary,
-                        checked = ostOn
-                    ) { next ->
-                        MonitorControlPrefs.setOstEnhanceEnabled(this@LauncherActivity, next)
-                        pushVisualTuningToHost(next, sharpOn, grayOn)
-                        StreamWindowRegistry.notifyVisualTuningChanged()
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                    addSwitchRow(
-                        title = s.textSharpenTitle,
-                        summary = s.textSharpenSummary,
-                        checked = sharpOn
-                    ) { next ->
-                        MonitorControlPrefs.setTextSharpenEnabled(this@LauncherActivity, next)
-                        pushVisualTuningToHost(ostOn, next, grayOn)
-                        StreamWindowRegistry.notifyVisualTuningChanged()
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                    addSwitchRow(
-                        title = s.grayscaleAaTitle,
-                        summary = s.grayscaleAaSummary,
-                        checked = grayOn
-                    ) { next ->
-                        MonitorControlPrefs.setGrayscaleAaEnabled(this@LauncherActivity, next)
-                        pushVisualTuningToHost(ostOn, sharpOn, next)
-                        StreamWindowRegistry.notifyVisualTuningChanged()
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
                 }
                 pane.addSection(s.appSettingsSecVirtual) {
                     addNavRow(
@@ -6205,9 +6164,6 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("fps", selectedFps)
             putExtra("bitrate", selectedBitrateMbps * 1_000_000)
             putExtra("codec", selectedCodec)
-            putExtra("ostEnhance", MonitorControlPrefs.isOstEnhanceEnabled(this@LauncherActivity))
-            putExtra("textSharpen", MonitorControlPrefs.isTextSharpenEnabled(this@LauncherActivity))
-            putExtra("grayscaleAa", MonitorControlPrefs.isGrayscaleAaEnabled(this@LauncherActivity))
             putExtra("srcWidth", srcW)
             putExtra("srcHeight", srcH)
             putExtra("is_primary", type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true)

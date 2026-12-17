@@ -648,7 +648,6 @@ public:
     bool is_vdd_installed() const { return m_displayMgr.is_vdd_available(); }
 
     void force_restore_displays() {
-        m_clearTypeGuard.restore();
         ScreenToolsManager::instance().clear_blackout();
         std::string err;
         m_displayMgr.set_ar_only_mode(false, 0, err);
@@ -688,7 +687,6 @@ public:
     void stop() {
         m_stop.store(true);
         m_gamepadCtrl.unplug_all();
-        m_clearTypeGuard.restore();
         ClipboardWatcher::instance().stop();
         ScreenToolsManager::instance().stop();
         HostUpdater::instance().stop();
@@ -1651,33 +1649,9 @@ private:
             return;
         }
 
-        if (method == "POST" && path == "/api/display/visual_tuning") {
-            if (body.find("\"ost_enhance\"") != std::string::npos) {
-                m_ostEnhanceEnabled.store(extract_json_bool(body, "ost_enhance", false), std::memory_order_relaxed);
-            }
-            if (body.find("\"text_sharpen\"") != std::string::npos) {
-                m_textSharpenEnabled.store(extract_json_bool(body, "text_sharpen", true), std::memory_order_relaxed);
-            }
-            if (body.find("\"grayscale_aa\"") != std::string::npos) {
-                m_grayscaleAaRequested.store(extract_json_bool(body, "grayscale_aa", false), std::memory_order_relaxed);
-            }
-            refresh_grayscale_aa_state();
-            m_visualTuningEpoch.fetch_add(1, std::memory_order_release);
-            std::ostringstream oss;
-            oss << "{\"ok\":true,"
-                << "\"ost_enhance\":" << (m_ostEnhanceEnabled.load(std::memory_order_relaxed) ? "true" : "false") << ","
-                << "\"text_sharpen\":" << (m_textSharpenEnabled.load(std::memory_order_relaxed) ? "true" : "false") << ","
-                << "\"grayscale_aa\":" << (m_grayscaleAaRequested.load(std::memory_order_relaxed) ? "true" : "false") << ","
-                << "\"grayscale_aa_active\":" << (m_clearTypeGuard.is_active() ? "true" : "false") << "}";
-            send_http_json(s, 200, "OK", oss.str());
-            return;
-        }
-
         if (method == "POST" && path == "/api/session/disconnect") {
             clear_all_video_stream_focus();
             m_gamepadCtrl.unplug_all();
-            m_grayscaleAaRequested.store(false, std::memory_order_relaxed);
-            m_clearTypeGuard.restore();
             PcKeyboardBridgeSession::request_stop_from_host();
             std::string err;
             m_displayMgr.disconnect_to_normal_physical(err);
@@ -1897,19 +1871,6 @@ private:
         if (get_query_param(target, "av1") == "1") {
             codecPref = VideoCodecPref::AV1_8;
         }
-        std::string ostQ = get_query_param(target, "ost");
-        if (!ostQ.empty()) {
-            m_ostEnhanceEnabled.store(ostQ != "0" && ostQ != "false", std::memory_order_relaxed);
-        }
-        std::string sharpQ = get_query_param(target, "sharp");
-        if (!sharpQ.empty()) {
-            m_textSharpenEnabled.store(sharpQ != "0" && sharpQ != "false", std::memory_order_relaxed);
-        }
-        std::string grayQ = get_query_param(target, "grayscale_aa");
-        if (!grayQ.empty()) {
-            m_grayscaleAaRequested.store(grayQ == "1" || grayQ == "true", std::memory_order_relaxed);
-        }
-        VisualTuningParams appliedVp = current_visual_tuning();
         int fpsReq = std::atoi(get_query_param(target, "fps").c_str());
         int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         int maxEdgeReq = std::atoi(get_query_param(target, "max_edge").c_str());
@@ -2020,19 +1981,18 @@ private:
             return;
         }
         if (!enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
-                      codecPref, appliedVp, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
+                      codecPref, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
         }
         enc.force_keyframe();
-        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps (max_edge=%u ost=%d sharp=%d)",
+        DESK2XR_LOG_INFO("[stream] START %s:%s (%s) transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps (max_edge=%u)",
                          type.c_str(), id.c_str(), clientIp.c_str(),
                          isWiredUsb ? "USB" : "LAN",
                          enc.is_av1() ? "AV1" : (enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264")),
                          enc.is_hardware() ? 1 : 0,
                          enc.encoder_name().c_str(),
-                         enc.enc_width(), enc.enc_height(), effectiveBitrate, maxEdge,
-                         appliedVp.ostEnhance ? 1 : 0, appliedVp.textSharpen ? 1 : 0);
+                         enc.enc_width(), enc.enc_height(), effectiveBitrate, maxEdge);
 
         int sndBuf = isWiredUsb ? 524288 : 131072;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
@@ -2175,7 +2135,6 @@ private:
             uint64_t touchSessionId;
             DeckModifierController& deckCtrl;
             GamepadController& gamepadCtrl;
-            ClearTypeGrayscaleGuard& clearTypeGuard;
             std::shared_ptr<UdpStreamTarget> udpTarget;
             std::thread readerThread;
             bool registered = false;
@@ -2211,12 +2170,11 @@ private:
                 if (!anyVideoLeft) {
                     deckCtrl.release_all();
                     gamepadCtrl.unplug_all();
-                    clearTypeGuard.restore();
                 }
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, m_clearTypeGuard, udpTarget };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, udpTarget };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -2229,7 +2187,6 @@ private:
             refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
         }
-        refresh_grayscale_aa_state();
 
         ScopedThreadQoS streamQos(THREAD_PRIORITY_ABOVE_NORMAL);
         sessionGuard.readerThread = std::thread([&]() {
@@ -2453,7 +2410,6 @@ private:
         int consecutiveEncFailures = 0;
         uint64_t framesSent = 0;
         uint64_t seenEpoch = m_displayMgr.topology_epoch();
-        uint64_t seenVisualEpoch = m_visualTuningEpoch.load(std::memory_order_acquire);
         auto lastTopologyProbe = std::chrono::steady_clock::now();
         GpuThumbResources streamThumbRes;
         auto lastThumbPush = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -2878,15 +2834,12 @@ private:
                 curIsFg = isFg;
             }
 
-            uint64_t curVisEpoch = m_visualTuningEpoch.load(std::memory_order_acquire);
-            bool visualTuningChanged = (curVisEpoch != seenVisualEpoch);
-
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq);
             bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= curMinInterval);
             bool needStaticFrame = (!seqAdvanced && (now - lastEncode) >= curStaticInterval);
 
-            if (!needInitialBurst && !hasNewFrame && !needStaticFrame && !visualTuningChanged) {
+            if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
                 cap.wait_for_frame(lastSeq, 16);
                 continue;
             }
@@ -2912,9 +2865,8 @@ private:
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
                 effectiveBitrate = abr->current_bitrate();
-                appliedVp = current_visual_tuning();
                 if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
-                              codecPref, appliedVp, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
+                              codecPref, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
                     if (++consecutiveEncFailures <= 6 && sessionAlive.load() && !m_stop.load()) {
                         DESK2XR_LOG_WARN("[stream] %s:%s enc.init failed (%d/6); rebuilding D3D context...",
                                          type.c_str(), id.c_str(), consecutiveEncFailures);
@@ -2941,16 +2893,6 @@ private:
 
             if (forceIdrFlag.exchange(false)) {
                 enc.force_keyframe();
-            }
-
-            {
-                VisualTuningParams liveVp = current_visual_tuning();
-                if (visualTuningChanged || liveVp != appliedVp) {
-                    enc.set_visual_tuning(liveVp);
-                    appliedVp = liveVp;
-                    seenVisualEpoch = curVisEpoch;
-                    enc.force_keyframe();
-                }
             }
 
             uint64_t ptsUs = static_cast<uint64_t>(
@@ -3240,34 +3182,6 @@ private:
     std::string m_diagCacheReqVdd;
     std::chrono::steady_clock::time_point m_diagCacheAt{};
     bool m_diagCacheValid = false;
-    VisualTuningParams current_visual_tuning() const {
-        return {
-            m_ostEnhanceEnabled.load(std::memory_order_relaxed),
-            m_textSharpenEnabled.load(std::memory_order_relaxed),
-            m_grayscaleAaRequested.load(std::memory_order_relaxed)
-        };
-    }
-
-    void refresh_grayscale_aa_state() {
-        bool anyVideo = false;
-        {
-            std::lock_guard<std::mutex> lock(m_sessionsMutex);
-            for (const auto& a : m_activeStreams) {
-                if (a.isVideo && a.alive && a.alive->load()) {
-                    anyVideo = true;
-                    break;
-                }
-            }
-        }
-        const bool want = anyVideo && m_grayscaleAaRequested.load(std::memory_order_relaxed);
-        m_clearTypeGuard.set_grayscale_active(want);
-    }
-
-    std::atomic<bool> m_ostEnhanceEnabled{ false };
-    std::atomic<uint64_t> m_visualTuningEpoch{ 1 };
-    std::atomic<bool> m_textSharpenEnabled{ true };
-    std::atomic<bool> m_grayscaleAaRequested{ false };
-    ClearTypeGrayscaleGuard m_clearTypeGuard;
     std::atomic<bool> m_hostShutdownAnnounced{ false };
     std::atomic<bool> m_hostShutdownConfirmed{ false };
 };

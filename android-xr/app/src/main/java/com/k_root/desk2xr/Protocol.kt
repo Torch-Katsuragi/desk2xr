@@ -853,43 +853,6 @@ object Desk2XRProtocol {
         return postDisplayJson(ip, port, token, "/api/display/blackout", body)
     }
 
-    fun setVisualTuning(
-        ip: String,
-        port: Int,
-        token: String,
-        ostEnhance: Boolean,
-        textSharpen: Boolean,
-        grayscaleAa: Boolean,
-    ): Boolean {
-        val url = URL("http://$ip:$port/api/display/visual_tuning")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 2500
-            readTimeout = 3500
-            doOutput = true
-            setRequestProperty("Authorization", "Bearer $token")
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Connection", "close")
-        }
-        return try {
-            val payload = JSONObject().apply {
-                put("ost_enhance", ostEnhance)
-                put("text_sharpen", textSharpen)
-                put("grayscale_aa", grayscaleAa)
-            }.toString().toByteArray(Charsets.UTF_8)
-            conn.outputStream.use { it.write(payload) }
-            val code = conn.responseCode
-            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)?.use {
-                it.readBytes().toString(Charsets.UTF_8)
-            } ?: ""
-            code in 200..299 && JSONObject(raw).optBoolean("ok", false)
-        } catch (_: Exception) {
-            false
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     fun downloadHostClipboardFilesToFile(
         ip: String,
         port: Int,
@@ -1795,33 +1758,6 @@ object MonitorControlPrefs {
     fun setQuickDeckEnabled(context: android.content.Context, type: String, id: String, enabled: Boolean, hostKey: String = "") {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean("quick_deck_${scopedKey(hostKey, type, id)}", enabled).apply()
-    }
-
-    fun isOstEnhanceEnabled(context: android.content.Context): Boolean =
-        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .getBoolean("visual_ost_enhance_v2", false)
-
-    fun setOstEnhanceEnabled(context: android.content.Context, enabled: Boolean) {
-        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("visual_ost_enhance_v2", enabled).apply()
-    }
-
-    fun isTextSharpenEnabled(context: android.content.Context): Boolean =
-        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .getBoolean("visual_text_sharpen", true)
-
-    fun setTextSharpenEnabled(context: android.content.Context, enabled: Boolean) {
-        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("visual_text_sharpen", enabled).apply()
-    }
-
-    fun isGrayscaleAaEnabled(context: android.content.Context): Boolean =
-        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .getBoolean("visual_grayscale_aa", false)
-
-    fun setGrayscaleAaEnabled(context: android.content.Context, enabled: Boolean) {
-        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("visual_grayscale_aa", enabled).apply()
     }
 }
 

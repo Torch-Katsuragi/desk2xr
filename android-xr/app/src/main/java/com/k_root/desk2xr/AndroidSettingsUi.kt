@@ -28,13 +28,13 @@ import kotlin.math.roundToInt
  */
 object MonochromeTokens {
     const val BG_PAGE_OPAQUE = "#FF111214"
-    const val BG_PAGE_TRANSLUCENT = "#C8111214"
+    const val BG_PAGE_TRANSLUCENT = "#ED111214"
     const val BG_RAIL_OPAQUE = "#FF0D0E10"
-    const val BG_RAIL_TRANSLUCENT = "#CC0D0E10"
+    const val BG_RAIL_TRANSLUCENT = "#EC0D0E10"
     const val BG_PANE_OPAQUE = "#FF121316"
-    const val BG_PANE_TRANSLUCENT = "#C8121316"
+    const val BG_PANE_TRANSLUCENT = "#ED121316"
     const val SURFACE_CARD_OPAQUE = "#FF1B1C1F"
-    const val SURFACE_CARD_TRANSLUCENT = "#E01B1C20"
+    const val SURFACE_CARD_TRANSLUCENT = "#EA1B1C20"
     const val SURFACE_CONTAINER_HIGH = "#25272B"
     const val RAIL_SELECTED_BG = "#2A2D33"
     const val RAIL_SELECTED_BORDER = "#3A3E46"
@@ -48,54 +48,6 @@ object MonochromeTokens {
     const val ACCENT_LIGHT = "#E2E4E9"
     const val ON_ACCENT_DARK = "#111214"
     const val TEXT_DESTRUCTIVE = "#EE675C"
-}
-
-object OstColorCurve {
-    private const val FLOOR = 3f / 255f
-
-    fun toeCurve(v: Float): Float {
-        if (v <= FLOOR) return v
-        val vn = (v - FLOOR) / (1f - FLOOR)
-        val gate = (vn * 48f).coerceIn(0f, 1f)
-        val boost = (0.48f * vn * (1f - vn) * kotlin.math.exp(-2.2f * vn)) / (0.055f + vn)
-        return (v + boost * gate).coerceIn(0f, 1f)
-    }
-
-    fun transformColor(color: Int, enabled: Boolean): Int {
-        if (!enabled) return color
-        val a = Color.alpha(color)
-        val r = Color.red(color) / 255f
-        val g = Color.green(color) / 255f
-        val b = Color.blue(color) / 255f
-        val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
-        val nr: Float
-        val ng: Float
-        val nb: Float
-        if (l <= 1e-6f) {
-            if (maxOf(r, g, b) <= 1e-6f) {
-                return Color.argb(a, 0, 0, 0)
-            }
-            nr = toeCurve(r)
-            ng = toeCurve(g)
-            nb = toeCurve(b)
-        } else {
-            val ratio = toeCurve(l) / l
-            nr = (r * ratio).coerceIn(0f, 1f)
-            ng = (g * ratio).coerceIn(0f, 1f)
-            nb = (b * ratio).coerceIn(0f, 1f)
-        }
-        return Color.argb(
-            a,
-            (nr * 255f).roundToInt().coerceIn(0, 255),
-            (ng * 255f).roundToInt().coerceIn(0, 255),
-            (nb * 255f).roundToInt().coerceIn(0, 255),
-        )
-    }
-
-    fun parse(ctx: Context, hex: String): Int {
-        val base = Color.parseColor(hex)
-        return transformColor(base, MonitorControlPrefs.isOstEnhanceEnabled(ctx))
-    }
 }
 
 enum class VirtualResTier(val shortLabel: String) {
@@ -444,12 +396,12 @@ private class RadioIndicatorView(ctx: Context, private var checked: Boolean) : V
         val r = s * 0.40f
         ringPaint.strokeWidth = (s * 0.09f).coerceAtLeast(2.2f)
         if (checked) {
-            ringPaint.color = OstColorCurve.parse(context, MonochromeTokens.ACCENT_LIGHT)
-            dotPaint.color = OstColorCurve.parse(context, MonochromeTokens.ACCENT_LIGHT)
+            ringPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+            dotPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
             canvas.drawCircle(cx, cy, r, ringPaint)
             canvas.drawCircle(cx, cy, r * 0.50f, dotPaint)
         } else {
-            ringPaint.color = OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY)
+            ringPaint.color = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
             canvas.drawCircle(cx, cy, r, ringPaint)
         }
     }
@@ -484,8 +436,7 @@ private class ExpandChevronView(ctx: Context, private var expanded: Boolean) : V
         val cx = width * 0.5f
         val cy = height * 0.5f
         paint.strokeWidth = (s * 0.095f).coerceAtLeast(2.2f)
-        paint.color = OstColorCurve.parse(
-            context,
+        paint.color = Color.parseColor(
             if (expanded) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.TEXT_SECONDARY
         )
         val dx = s * 0.25f
@@ -568,8 +519,7 @@ class SettingsTwoPaneView(
             isClickable = true
             isFocusable = true
             setBackgroundColor(
-                OstColorCurve.parse(
-                    ctx,
+                Color.parseColor(
                     if (translucent) MonochromeTokens.BG_PAGE_TRANSLUCENT else MonochromeTokens.BG_PAGE_OPAQUE
                 )
             )
@@ -579,8 +529,7 @@ class SettingsTwoPaneView(
         leftRailContainer = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(
-                OstColorCurve.parse(
-                    ctx,
+                Color.parseColor(
                     if (translucent) MonochromeTokens.BG_RAIL_TRANSLUCENT else MonochromeTokens.BG_RAIL_OPAQUE
                 )
             )
@@ -594,7 +543,7 @@ class SettingsTwoPaneView(
             setPadding(dp(10), dp(10), dp(16), dp(8))
         }
         leftBackBtn = SettingsIconView(
-            ctx, SettingsIcon.BACK, OstColorCurve.parse(ctx, MonochromeTokens.TEXT_PRIMARY)
+            ctx, SettingsIcon.BACK, Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
         ).apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             val outVal = TypedValue()
@@ -612,13 +561,13 @@ class SettingsTwoPaneView(
         leftTitleView = TextView(ctx).apply {
             textSize = 19f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(OstColorCurve.parse(ctx, MonochromeTokens.TEXT_PRIMARY))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         leftSubtitleView = TextView(ctx).apply {
             textSize = 12f
-            setTextColor(OstColorCurve.parse(ctx, MonochromeTokens.TEXT_SECONDARY))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
@@ -649,7 +598,7 @@ class SettingsTwoPaneView(
 
         // === Vertical Divider ===
         verticalDivider = View(ctx).apply {
-            setBackgroundColor(OstColorCurve.parse(ctx, MonochromeTokens.DIVIDER))
+            setBackgroundColor(Color.parseColor(MonochromeTokens.DIVIDER))
             layoutParams = LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT)
         }
 
@@ -657,8 +606,7 @@ class SettingsTwoPaneView(
         rightPaneContainer = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(
-                OstColorCurve.parse(
-                    ctx,
+                Color.parseColor(
                     if (translucent) MonochromeTokens.BG_PANE_TRANSLUCENT else MonochromeTokens.BG_PANE_OPAQUE
                 )
             )
@@ -672,7 +620,7 @@ class SettingsTwoPaneView(
             setPadding(dp(14), dp(10), dp(20), dp(8))
         }
         rightBackBtn = SettingsIconView(
-            ctx, SettingsIcon.BACK, OstColorCurve.parse(ctx, MonochromeTokens.TEXT_PRIMARY)
+            ctx, SettingsIcon.BACK, Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
         ).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(4) }
@@ -689,7 +637,7 @@ class SettingsTwoPaneView(
         }
         rightBreadcrumbView = TextView(ctx).apply {
             textSize = 12f
-            setTextColor(OstColorCurve.parse(ctx, MonochromeTokens.TEXT_SECONDARY))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
@@ -697,7 +645,7 @@ class SettingsTwoPaneView(
         rightTitleView = TextView(ctx).apply {
             textSize = 20f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(OstColorCurve.parse(ctx, MonochromeTokens.TEXT_PRIMARY))
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -754,37 +702,6 @@ class SettingsTwoPaneView(
             }
         }
         applyResponsiveLayout()
-        refreshThemeColors()
-    }
-
-    fun refreshThemeColors() {
-        rootLayout.setBackgroundColor(
-            OstColorCurve.parse(
-                ctx,
-                if (translucent) MonochromeTokens.BG_PAGE_TRANSLUCENT else MonochromeTokens.BG_PAGE_OPAQUE
-            )
-        )
-        leftRailContainer.setBackgroundColor(
-            OstColorCurve.parse(
-                ctx,
-                if (translucent) MonochromeTokens.BG_RAIL_TRANSLUCENT else MonochromeTokens.BG_RAIL_OPAQUE
-            )
-        )
-        verticalDivider.setBackgroundColor(OstColorCurve.parse(ctx, MonochromeTokens.DIVIDER))
-        rightPaneContainer.setBackgroundColor(
-            OstColorCurve.parse(
-                ctx,
-                if (translucent) MonochromeTokens.BG_PANE_TRANSLUCENT else MonochromeTokens.BG_PANE_OPAQUE
-            )
-        )
-        val primaryColor = OstColorCurve.parse(ctx, MonochromeTokens.TEXT_PRIMARY)
-        val secondaryColor = OstColorCurve.parse(ctx, MonochromeTokens.TEXT_SECONDARY)
-        (leftBackBtn as? SettingsIconView)?.setTintColor(primaryColor)
-        (rightBackBtn as? SettingsIconView)?.setTintColor(primaryColor)
-        leftTitleView.setTextColor(primaryColor)
-        leftSubtitleView.setTextColor(secondaryColor)
-        rightTitleView.setTextColor(primaryColor)
-        rightBreadcrumbView.setTextColor(secondaryColor)
     }
 
     private fun attachWheelScroll(sv: ScrollView) {
@@ -840,7 +757,6 @@ class SettingsTwoPaneView(
         initialCategoryId: String? = null,
         preserveNavigation: Boolean = true,
     ) {
-        refreshThemeColors()
         val prevCatId = selectedCategoryId
         val prevScrollY = rightScrollView.scrollY
         categories = list
@@ -948,9 +864,9 @@ class SettingsTwoPaneView(
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 if (isSelected) {
                     background = GradientDrawable().apply {
-                        setColor(OstColorCurve.parse(ctx, MonochromeTokens.RAIL_SELECTED_BG))
+                        setColor(Color.parseColor(MonochromeTokens.RAIL_SELECTED_BG))
                         cornerRadius = dp(18).toFloat()
-                        setStroke(dp(1), OstColorCurve.parse(ctx, MonochromeTokens.RAIL_SELECTED_BORDER))
+                        setStroke(dp(1), Color.parseColor(MonochromeTokens.RAIL_SELECTED_BORDER))
                     }
                 } else {
                     val outVal = TypedValue()
@@ -965,8 +881,7 @@ class SettingsTwoPaneView(
                 setOnClickListener { selectCategory(cat.id) }
             }
 
-            val iconColor = OstColorCurve.parse(
-                ctx,
+            val iconColor = Color.parseColor(
                 if (isSelected) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.TEXT_SECONDARY
             )
             val iconView = SettingsIconView(ctx, cat.icon, iconColor).apply {
@@ -983,8 +898,7 @@ class SettingsTwoPaneView(
                 textSize = 15f
                 typeface = if (isSelected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
                 setTextColor(
-                    OstColorCurve.parse(
-                        ctx,
+                    Color.parseColor(
                         if (isSelected) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.ACCENT_LIGHT
                     )
                 )
@@ -995,7 +909,7 @@ class SettingsTwoPaneView(
                 textCol.addView(TextView(ctx).apply {
                     text = cat.summary
                     textSize = 12f
-                    setTextColor(OstColorCurve.parse(ctx, MonochromeTokens.TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(0, dp(2), 0, 0)
@@ -1008,7 +922,7 @@ class SettingsTwoPaneView(
                 row.addView(TextView(ctx).apply {
                     text = "›"
                     textSize = 20f
-                    setTextColor(OstColorCurve.parse(ctx, MonochromeTokens.TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                     setPadding(dp(8), 0, 0, dp(2))
                 })
             }
@@ -1099,13 +1013,12 @@ class SettingsTwoPaneView(
                 setPadding(dp(22), dp(14), dp(20), dp(14))
                 background = GradientDrawable().apply {
                     setColor(
-                        OstColorCurve.parse(
-                            context,
+                        Color.parseColor(
                             if (checked) MonochromeTokens.MASTER_BAR_ON else MonochromeTokens.MASTER_BAR_OFF
                         )
                     )
                     cornerRadius = dp(26).toFloat()
-                    setStroke(dp(1), OstColorCurve.parse(context, MonochromeTokens.BORDER_SUBTLE))
+                    setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1119,7 +1032,7 @@ class SettingsTwoPaneView(
                 text = title
                 textSize = 17f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_PRIMARY))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val sw = createMonochromeSwitch(checked, true)
@@ -1134,7 +1047,7 @@ class SettingsTwoPaneView(
                 this.text = text
                 textSize = 13.5f
                 setLineSpacing(dp(3).toFloat(), 1f)
-                setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 setPadding(dp(16), dp(4), dp(16), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1149,7 +1062,7 @@ class SettingsTwoPaneView(
                     text = title
                     textSize = 13.5f
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                     setPadding(dp(16), dp(10), dp(16), dp(8))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1163,14 +1076,13 @@ class SettingsTwoPaneView(
                 clipToOutline = true
                 background = GradientDrawable().apply {
                     setColor(
-                        OstColorCurve.parse(
-                            context,
+                        Color.parseColor(
                             if (isTranslucent) MonochromeTokens.SURFACE_CARD_TRANSLUCENT
                             else MonochromeTokens.SURFACE_CARD_OPAQUE
                         )
                     )
                     cornerRadius = dp(20).toFloat()
-                    setStroke(dp(1), OstColorCurve.parse(context, MonochromeTokens.BORDER_SUBTLE))
+                    setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1195,22 +1107,22 @@ class SettingsTwoPaneView(
             thumbTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(
-                    OstColorCurve.parse(ctx, MonochromeTokens.ON_ACCENT_DARK),
-                    OstColorCurve.parse(ctx, MonochromeTokens.TEXT_SECONDARY)
+                    Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+                    Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
                 )
             )
             trackTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(
-                    OstColorCurve.parse(ctx, MonochromeTokens.ACCENT_LIGHT),
-                    OstColorCurve.parse(ctx, MonochromeTokens.SURFACE_CONTAINER_HIGH)
+                    Color.parseColor(MonochromeTokens.ACCENT_LIGHT),
+                    Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH)
                 )
             )
             trackDecorationTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                 intArrayOf(
-                    OstColorCurve.parse(ctx, MonochromeTokens.ACCENT_LIGHT),
-                    OstColorCurve.parse(ctx, MonochromeTokens.TEXT_DISABLED)
+                    Color.parseColor(MonochromeTokens.ACCENT_LIGHT),
+                    Color.parseColor(MonochromeTokens.TEXT_DISABLED)
                 )
             )
         }
@@ -1225,7 +1137,7 @@ class SettingsTwoPaneView(
         private fun appendDividerIfNeeded() {
             if (rowCount > 0) {
                 val div = View(context).apply {
-                    setBackgroundColor(OstColorCurve.parse(context, MonochromeTokens.DIVIDER))
+                    setBackgroundColor(Color.parseColor(MonochromeTokens.DIVIDER))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         dp(1)
@@ -1281,7 +1193,7 @@ class SettingsTwoPaneView(
                 text = title
                 textSize = 15.5f
                 typeface = if (boldTitle) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
-                setTextColor(OstColorCurve.parse(context, titleColorHex))
+                setTextColor(Color.parseColor(titleColorHex))
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             })
@@ -1289,7 +1201,7 @@ class SettingsTwoPaneView(
                 col.addView(TextView(context).apply {
                     text = summary
                     textSize = 13f
-                    setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                     setPadding(0, dp(2), 0, 0)
                     maxLines = 3
                     ellipsize = TextUtils.TruncateAt.END
@@ -1309,7 +1221,7 @@ class SettingsTwoPaneView(
             row.addView(TextView(context).apply {
                 text = "›"
                 textSize = 21f
-                setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 setPadding(dp(6), 0, 0, dp(2))
             })
             container.addView(row)
@@ -1356,7 +1268,7 @@ class SettingsTwoPaneView(
                 orientation = LinearLayout.VERTICAL
                 visibility = if (isExpanded) View.VISIBLE else View.GONE
                 setBackgroundColor(
-                    OstColorCurve.parse(context, if (translucent) "#D8141519" else "#FF15161A")
+                    Color.parseColor(if (translucent) "#D8141519" else "#FF15161A")
                 )
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1364,7 +1276,7 @@ class SettingsTwoPaneView(
                 )
             }
             optionsBox.addView(View(context).apply {
-                setBackgroundColor(OstColorCurve.parse(context, "#23252A"))
+                setBackgroundColor(Color.parseColor("#23252A"))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
                 )
@@ -1373,7 +1285,7 @@ class SettingsTwoPaneView(
             choices.forEachIndexed { idx, item ->
                 if (idx > 0) {
                     optionsBox.addView(View(context).apply {
-                        setBackgroundColor(OstColorCurve.parse(context, "#222429"))
+                        setBackgroundColor(Color.parseColor("#222429"))
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
                         ).apply {
@@ -1520,7 +1432,7 @@ class SettingsTwoPaneView(
                 row.addView(TextView(context).apply {
                     text = trailingText
                     textSize = 13f
-                    setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 })
             }
             container.addView(row)
@@ -1538,7 +1450,7 @@ class SettingsTwoPaneView(
                 text = title
                 textSize = 15.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_PRIMARY))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     rightMargin = dp(12)
                 }
@@ -1546,7 +1458,7 @@ class SettingsTwoPaneView(
             val valueView = TextView(context).apply {
                 text = value
                 textSize = 13.5f
-                setTextColor(OstColorCurve.parse(context, MonochromeTokens.TEXT_SECONDARY))
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 gravity = Gravity.END
                 maxLines = 4
                 ellipsize = TextUtils.TruncateAt.END

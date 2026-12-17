@@ -81,15 +81,14 @@ public:
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
               const LUID* adapterLuid = nullptr, bool preferHevc = true,
               uint32_t maxEdge = 0) {
-        VisualTuningParams defaults{};
         return init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate,
                     preferHevc ? VideoCodecPref::HEVC_8 : VideoCodecPref::H264,
-                    defaults, adapterLuid, maxEdge);
+                    adapterLuid, maxEdge);
     }
 
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
-              VideoCodecPref codecPref, const VisualTuningParams& visualParams,
+              VideoCodecPref codecPref,
               const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0) {
         shutdown();
 
@@ -100,7 +99,6 @@ public:
         compute_scaled_encode_size(srcW, srcH, maxEdge, m_encW, m_encH);
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
-        set_visual_tuning(visualParams);
         m_gpuNv12Allowed = true;
         if (adapterLuid) {
             m_adapterLuid = *adapterLuid;
@@ -196,10 +194,6 @@ public:
     bool is_hardware() const { return m_isHardware; }
     bool is_hevc() const { return m_isHevc; }
     bool is_av1() const { return m_isAv1; }
-    void set_visual_tuning(const VisualTuningParams& params) {
-        m_optOstEnhance.store(params.ostEnhance, std::memory_order_relaxed);
-        m_optTextSharpen.store(params.textSharpen, std::memory_order_relaxed);
-    }
     const std::string& encoder_name() const { return m_encoderName; }
     uint32_t enc_width() const { return m_encW; }
     uint32_t enc_height() const { return m_encH; }
@@ -403,20 +397,14 @@ private:
         uint32_t vpSrcW = texW;
         uint32_t vpSrcH = texH;
 
-        const VisualTuningParams vpParams{
-            m_optOstEnhance.load(std::memory_order_relaxed),
-            m_optTextSharpen.load(std::memory_order_relaxed),
-            false
-        };
-        if (m_ostProc.is_initialized() &&
-            (vpParams.ostEnhance || vpParams.textSharpen || texW != m_encW || texH != m_encH)) {
+        if (m_ostProc.is_initialized() && (texW != m_encW || texH != m_encH)) {
             ID3D11Texture2D* interm = nullptr;
             if (m_gpuNv12Allowed && m_ostProc.render_to_nv12(
-                    bgraTex, texW, texH, m_encW, m_encH, vpParams, m_nv12Tex.get(), interm)) {
+                    bgraTex, texW, texH, m_encW, m_encH, m_nv12Tex.get(), interm)) {
                 return true;
             }
             if (m_gpuNv12Allowed && interm) {
-                DESK2XR_LOG_WARN("[encoder] Planar NV12 RTV unsupported on adapter; falling back to VideoProcessorBlt after fused RGB shader");
+                DESK2XR_LOG_WARN("[encoder] Planar NV12 RTV unsupported on adapter; falling back to VideoProcessorBlt after Lanczos scaler");
                 m_gpuNv12Allowed = false;
             }
             if (interm) {
@@ -1012,8 +1000,6 @@ private:
     bool m_isHevc = false;
     bool m_isAv1 = false;
     bool m_gpuNv12Allowed = true;
-    std::atomic<bool> m_optOstEnhance{ true };
-    std::atomic<bool> m_optTextSharpen{ true };
     OstFusedGpuProcessor m_ostProc;
     bool m_useD3DManager = false;
     bool m_isAsync = false;
