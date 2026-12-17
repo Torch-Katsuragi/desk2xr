@@ -1778,6 +1778,7 @@ data class HostDisplayProfile(
     val virtualMonitors: List<SavedVirtualMonitorSpec>,
     val layoutPositions: List<MonitorPositionSpec>,
     val updatedAtMs: Long,
+    val kbMouseShare: Boolean? = null,
 )
 
 data class ArLayoutPreset(
@@ -1800,6 +1801,29 @@ object HostDisplayProfileStore {
     private const val KEY_PROFILES = "host_display_profiles_v1"
     private const val KEY_NAMED_PRESETS = "host_named_display_profiles_v1"
     private const val KEY_GLOBAL_AR_PRESETS = "global_ar_layout_presets_v1"
+
+    private fun kbSharePrefKey(hostKey: String): String = "kb_share_on_$hostKey"
+
+    fun isSavedKbShareEnabled(context: android.content.Context, hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val pk = kbSharePrefKey(hostKey)
+        if (p.contains(pk)) return p.getBoolean(pk, false)
+        return readRoot(context).optJSONObject(hostKey)?.optBoolean("kb_mouse_share", false) ?: false
+    }
+
+    @Synchronized
+    fun setSavedKbShareEnabled(context: android.content.Context, hostKey: String, enabled: Boolean) {
+        if (hostKey.isEmpty()) return
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(kbSharePrefKey(hostKey), enabled).apply()
+        val root = readRoot(context)
+        val o = root.optJSONObject(hostKey)
+        if (o != null) {
+            o.put("kb_mouse_share", enabled)
+            writeRoot(context, root)
+        }
+    }
 
     fun isAutoRestoreEnabled(context: android.content.Context, hostKey: String): Boolean {
         if (hostKey.isEmpty()) return false
@@ -1865,17 +1889,27 @@ object HostDisplayProfileStore {
                 }
             }
         }
+        val p = context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+        val pk = kbSharePrefKey(hostKey)
+        val kbShare: Boolean? = when {
+            o.has("kb_mouse_share") -> o.optBoolean("kb_mouse_share", false)
+            p.contains(pk) -> p.getBoolean(pk, false)
+            else -> null
+        }
         return HostDisplayProfile(
             hostKey = hostKey,
             arOnlyMode = o.optBoolean("ar_only", false),
             virtualMonitors = vList.sortedBy { it.id },
             layoutPositions = lList,
             updatedAtMs = o.optLong("updated_at_ms", 0L),
+            kbMouseShare = kbShare,
         )
     }
 
     fun clear(context: android.content.Context, hostKey: String) {
         if (hostKey.isEmpty()) return
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().remove(kbSharePrefKey(hostKey)).apply()
         val root = readRoot(context)
         if (root.has(hostKey)) {
             root.remove(hostKey)
@@ -1914,6 +1948,9 @@ object HostDisplayProfileStore {
             put("virtual_monitors", vArr)
             put("layout_positions", lArr)
             put("updated_at_ms", profile.updatedAtMs)
+            if (profile.kbMouseShare != null) {
+                put("kb_mouse_share", profile.kbMouseShare)
+            }
         }
     }
 
@@ -1923,8 +1960,16 @@ object HostDisplayProfileStore {
         hostKey: String,
         arOnlyMode: Boolean,
         monitors: List<MonitorItem>,
+        explicitKbShare: Boolean? = null,
     ) {
         if (hostKey.isEmpty() || monitors.isEmpty()) return
+        val kbShare = explicitKbShare ?: if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly && PcKeyboardBridge.isActiveForHost(hostKey)) {
+            true
+        } else {
+            isSavedKbShareEnabled(context, hostKey)
+        }
+        context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(kbSharePrefKey(hostKey), kbShare).apply()
         val vSpecs = monitors.filter { it.isVirtual }.sortedBy { it.id }.map { m ->
             SavedVirtualMonitorSpec(
                 id = m.id,
@@ -1944,6 +1989,7 @@ object HostDisplayProfileStore {
             virtualMonitors = vSpecs,
             layoutPositions = layout,
             updatedAtMs = System.currentTimeMillis(),
+            kbMouseShare = kbShare,
         )
         val root = readRoot(context)
         root.put(hostKey, serializeProfile(profile))

@@ -336,12 +336,12 @@ object PcKeyboardBridge {
     }
 
     @Synchronized
-    fun stop(restoreKeyboard: Boolean = false, context: Context? = null) {
+    fun stop(restoreKeyboard: Boolean = false, context: Context? = null, silent: Boolean = false) {
         if (context != null) appCtx = context.applicationContext
         val ctx = context?.applicationContext ?: appCtx
         val wasRunning = isRunning
         stopSessionLocked(sendStopPacket = true, restoreKeyboard = restoreKeyboard, context = ctx)
-        if (wasRunning) {
+        if (wasRunning && !silent) {
             if (ctx != null) {
                 mainHandler.post {
                     Toast.makeText(ctx, AppI18n.s(ctx).pcKbStoppedToast, Toast.LENGTH_SHORT).show()
@@ -572,6 +572,13 @@ object PcKeyboardBridge {
                     if (cmd == CMD_BRIDGE_CAPS) {
                         mouseActive = (arg1 and 0x02) != 0
                         capsReceived = true
+                        if (mouseActive && !clipboardOnly) {
+                            val ctx = appCtx
+                            val hk = currentHostId
+                            if (ctx != null && hk.isNotEmpty()) {
+                                HostDisplayProfileStore.setSavedKbShareEnabled(ctx, hk, true)
+                            }
+                        }
                         notifyListeners()
                         continue
                     }

@@ -170,6 +170,8 @@ class LauncherActivity : AppCompatActivity() {
     private val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastSourcesSyncMs = 0L
     private val restoringHostKeys = HashSet<String>()
+    private val autoKbAttemptedTransportIsUsb = HashMap<String, Boolean>()
+    private val autoKbRestoringKeys = HashSet<String>()
     private var isCurrentHostConnected = false
     private var isInitialHostSearching = true
     private val tabOrderKeys = ArrayList<String>()
@@ -1887,9 +1889,10 @@ class LauncherActivity : AppCompatActivity() {
                     val hKey = currentHostKey()
                     val hName = currentHost?.name ?: hKey
                     val savedProf = HostDisplayProfileStore.load(this@LauncherActivity, hKey)
+                    val savedKbOn = HostDisplayProfileStore.isSavedKbShareEnabled(this@LauncherActivity, hKey)
                     val autoRestoreOn = HostDisplayProfileStore.isAutoRestoreEnabled(this@LauncherActivity, hKey)
                     val profSummary = if (savedProf == null) {
-                        s.autoRestoreProfileNone
+                        if (savedKbOn) "${s.pcKbShareShortBtn}: ON" else s.autoRestoreProfileNone
                     } else {
                         val modeShort = if (savedProf.arOnlyMode) s.modeShortArOnly else s.modeShortNormal
                         val resDetail = if (savedProf.virtualMonitors.isEmpty()) {
@@ -1897,7 +1900,8 @@ class LauncherActivity : AppCompatActivity() {
                         } else {
                             " (" + savedProf.virtualMonitors.joinToString(", ") { "${it.width}×${it.height}" } + ")"
                         }
-                        AppI18n.fmt(s.autoRestoreProfileSavedFmt, modeShort, savedProf.virtualMonitors.size, resDetail)
+                        val base = AppI18n.fmt(s.autoRestoreProfileSavedFmt, modeShort, savedProf.virtualMonitors.size, resDetail)
+                        if (savedKbOn) "$base • ${s.pcKbShareShortBtn}: ON" else base
                     }
                     pane.addSection(s.appSettingsSecHostProfile) {
                         addSwitchRow(
@@ -1913,11 +1917,15 @@ class LauncherActivity : AppCompatActivity() {
                             summary = s.saveCurrentProfileNowSummary,
                             enabled = lastMonitors.isNotEmpty()
                         ) {
+                            val liveKbHere = PcKeyboardBridge.isRunning &&
+                                !PcKeyboardBridge.clipboardOnly &&
+                                PcKeyboardBridge.isActiveForHost(hKey)
                             HostDisplayProfileStore.saveFromLiveState(
                                 this@LauncherActivity,
                                 hKey,
                                 lastDisplayState?.arOnlyMode ?: false,
-                                lastMonitors
+                                lastMonitors,
+                                explicitKbShare = liveKbHere
                             )
                             Toast.makeText(
                                 this@LauncherActivity,
@@ -1929,7 +1937,7 @@ class LauncherActivity : AppCompatActivity() {
                         addActionRow(
                             title = s.restoreSavedProfileNowBtn,
                             summary = profSummary,
-                            enabled = (savedProf != null && lastDisplayState?.vddAvailable == true && !isBusyTopology)
+                            enabled = (((savedProf != null && lastDisplayState?.vddAvailable == true) || savedKbOn) && !isBusyTopology)
                         ) {
                             closeAppSettings()
                             applySavedProfileForCurrentHost()
@@ -1938,7 +1946,7 @@ class LauncherActivity : AppCompatActivity() {
                             title = s.clearSavedProfileBtn,
                             summary = hName,
                             destructive = true,
-                            enabled = (savedProf != null)
+                            enabled = (savedProf != null || savedKbOn)
                         ) {
                             HostDisplayProfileStore.clear(this@LauncherActivity, hKey)
                             Toast.makeText(
@@ -3281,6 +3289,7 @@ class LauncherActivity : AppCompatActivity() {
         val targetIp = (if (wasCurrent) currentHost?.ip else null)?.ifEmpty { disc.ip } ?: disc.ip
 
         activatedSessionHostKeys.remove(key)
+        autoKbAttemptedTransportIsUsb.remove(key)
         if (wasCurrent) {
             closeAllMonitorSettings()
         }
@@ -3456,6 +3465,9 @@ class LauncherActivity : AppCompatActivity() {
                         context = this@LauncherActivity, hostId = activeHostKey,
                         hostName = activeHost.name
                     )
+                }
+                if (!activeToken.isNullOrEmpty()) {
+                    maybeAutoRestorePcKbForHost(activeHost, activeToken)
                 }
                 showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), finalRes)
@@ -4214,10 +4226,18 @@ class LauncherActivity : AppCompatActivity() {
         val h = currentHost ?: return
         val ip = h.ip.ifEmpty { lastConnectedIp }
         val token = currentToken()
-        val st = lastDisplayState
-        if (ip.isEmpty() || token.isNullOrEmpty() || st == null || isBusyTopology) return
+        if (ip.isEmpty() || token.isNullOrEmpty() || isBusyTopology) return
         val hKey = currentHostKey()
-        val prof = HostDisplayProfileStore.load(this, hKey) ?: return
+        val st = lastDisplayState
+        val prof = HostDisplayProfileStore.load(this, hKey)
+        val wantKb = HostDisplayProfileStore.isSavedKbShareEnabled(this, hKey)
+        val canRestoreDisplay = (prof != null && st != null && st.vddAvailable)
+        if (!canRestoreDisplay) {
+            if (wantKb) {
+                maybeAutoRestorePcKbForHost(h, token, forceRetry = true)
+            }
+            return
+        }
         isBusyTopology = true
         restoringHostKeys.add(hKey)
         statusText.text = AppI18n.fmt(AppI18n.s(this).restoringSavedProfileFmt, h.name)
@@ -4225,7 +4245,7 @@ class LauncherActivity : AppCompatActivity() {
             try {
                 val (rRes, rSt) = withContext(Dispatchers.IO) {
                     HostDisplayProfileStore.applyProfileToHost(
-                        this@LauncherActivity, ip, h.port, token, prof, st, lastMonitors
+                        this@LauncherActivity, ip, h.port, token, prof!!, st!!, lastMonitors
                     )
                 }
                 if (rSt.arOnlyMode) {
@@ -4238,6 +4258,7 @@ class LauncherActivity : AppCompatActivity() {
                     openMonitorBatch(ip, hKey, rRes.monitors.filter { it.isVirtual }, rRes.monitors)
                     refreshToggleStates()
                 }
+                maybeAutoRestorePcKbForHost(h, token, forceRetry = true)
             } catch (e: Exception) {
                 statusText.text = formatModeSwitchError(e.message ?: "")
             } finally {
@@ -4401,7 +4422,13 @@ class LauncherActivity : AppCompatActivity() {
                 ) { _, idx ->
                     when (idx) {
                         0 -> activatePcKbForCurrentHost()
-                        1 -> PcKeyboardBridge.stop(restoreKeyboard = true)
+                        1 -> {
+                            val prevKey = PcKeyboardBridge.currentHostId
+                            if (prevKey.isNotEmpty()) {
+                                HostDisplayProfileStore.setSavedKbShareEnabled(this, prevKey, false)
+                            }
+                            PcKeyboardBridge.stop(restoreKeyboard = true)
+                        }
                     }
                 }
                 .setNegativeButton(s.cancelBtn, null)
@@ -4409,10 +4436,107 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
         if (PcKeyboardBridge.isRunning) {
+            val prevKey = PcKeyboardBridge.currentHostId.ifEmpty { curKey }
+            if (prevKey.isNotEmpty()) {
+                HostDisplayProfileStore.setSavedKbShareEnabled(this, prevKey, false)
+            }
             PcKeyboardBridge.stop(restoreKeyboard = true)
             return
         }
         activatePcKbForCurrentHost()
+    }
+
+    private fun maybeAutoRestorePcKbForHost(
+        host: DiscoveredHost,
+        token: String,
+        forceRetry: Boolean = false,
+    ) {
+        val hKey = host.hostId.ifEmpty { host.ip }
+        val ip = host.ip
+        if (hKey.isEmpty() || ip.isEmpty() || token.isEmpty()) return
+        if (!HostDisplayProfileStore.isAutoRestoreEnabled(this, hKey)) return
+        if (!HostDisplayProfileStore.isSavedKbShareEnabled(this, hKey)) return
+        if (PcKeyboardBridge.isRunning) return
+
+        val isUsb = (host.isUsbWired || ip == "127.0.0.1")
+        val prevAttemptUsb = autoKbAttemptedTransportIsUsb[hKey]
+        if (!forceRetry && prevAttemptUsb != null) {
+            if (prevAttemptUsb || !isUsb) return
+        }
+        if (hKey in autoKbRestoringKeys) return
+
+        if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) return
+        if (isUsb && !XrDeveloperModeHelper.isUsbDebuggingEnabled(this)) return
+        if (!isUsb && !XrDeveloperModeHelper.isWirelessDebuggingEnabled(this) &&
+            !XrDeveloperModeHelper.isUsbDebuggingEnabled(this)
+        ) {
+            autoKbAttemptedTransportIsUsb[hKey] = false
+            return
+        }
+
+        autoKbAttemptedTransportIsUsb[hKey] = isUsb
+        autoKbRestoringKeys.add(hKey)
+        scope.launch {
+            try {
+                val adbConnectPort = if (!isUsb && XrDeveloperModeHelper.isWirelessDebuggingEnabled(this@LauncherActivity)) {
+                    withContext(Dispatchers.IO) {
+                        XrDeveloperModeHelper.discoverLocalAdbPort(
+                            this@LauncherActivity,
+                            "_adb-tls-connect._tcp.",
+                            700L
+                        )
+                    }
+                } else {
+                    0
+                }
+                if (isFinishing || isDestroyed || PcKeyboardBridge.isRunning) return@launch
+
+                PcKeyboardBridge.saveCurrentImeIfExternal(this@LauncherActivity)
+                PcKeyboardBridge.start(
+                    ip = ip,
+                    port = host.port,
+                    token = token,
+                    context = this@LauncherActivity,
+                    hostId = hKey,
+                    clipOnly = false,
+                    hostName = host.name,
+                    adbPort = adbConnectPort
+                )
+                if (isUsb) {
+                    PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
+                }
+
+                val deadlineMs = android.os.SystemClock.uptimeMillis() + 2800L
+                while (!PcKeyboardBridge.capsReceived &&
+                    PcKeyboardBridge.isRunning &&
+                    PcKeyboardBridge.isActiveForHost(hKey) &&
+                    android.os.SystemClock.uptimeMillis() < deadlineMs
+                ) {
+                    delay(150L)
+                }
+                if (isFinishing || isDestroyed) return@launch
+
+                if (!isUsb && PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(hKey) &&
+                    PcKeyboardBridge.capsReceived && !PcKeyboardBridge.mouseActive
+                ) {
+                    PcKeyboardBridge.stop(restoreKeyboard = true, context = this@LauncherActivity, silent = true)
+                    return@launch
+                }
+
+                if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(hKey) && PcKeyboardBridge.mouseActive) {
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        AppI18n.s(this@LauncherActivity).pcKbStartedToast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    if (!PcKeyboardBridge.isImeSelected(this@LauncherActivity)) {
+                        PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
+                    }
+                }
+            } finally {
+                autoKbRestoringKeys.remove(hKey)
+            }
+        }
     }
 
     private fun activatePcKbForCurrentHost() {
@@ -4424,6 +4548,7 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
         val isUsb = (currentHost?.isUsbWired == true || ip == "127.0.0.1")
+        autoKbAttemptedTransportIsUsb[currentHostKey()] = isUsb
         if (isUsb && !XrDeveloperModeHelper.isUsbDebuggingEnabled(this)) {
             MaterialAlertDialogBuilder(this)
                 .setTitle(s.devModeNeedUsbTitle)
@@ -4793,6 +4918,7 @@ class LauncherActivity : AppCompatActivity() {
                 lastSources = res
                 lastConnectedIp = activeHost.ip
                 lastSourcesSyncMs = System.currentTimeMillis()
+                maybeAutoRestorePcKbForHost(activeHost, activeTok)
                 showOnboardingCard(false)
                 if (prevIp != activeHost.ip) {
                     StreamWindowRegistry.notifyTransportChanged(currentHostKey(), activeHost.ip, activeTok, activeHost.isUsbWired)
@@ -4874,6 +5000,7 @@ class LauncherActivity : AppCompatActivity() {
                             AudioBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
                         }
                         PcKeyboardBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
+                        maybeAutoRestorePcKbForHost(wired, token)
                         updateHostSelectorUi(connected = true)
                         val uiS = AppI18n.s(this@LauncherActivity)
                         statusText.text = AppI18n.fmt(uiS.switchedToUsbFmt, wired.name, AppI18n.localizeVia(uiS, wired.via))

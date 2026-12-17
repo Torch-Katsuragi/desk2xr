@@ -115,6 +115,10 @@ class PcKeyboardImeService : InputMethodService() {
         }
 
         switchBackBtn = makeBarBtn("#EF4444", Color.WHITE) {
+            val activeKey = PcKeyboardBridge.currentHostId
+            if (activeKey.isNotEmpty()) {
+                HostDisplayProfileStore.setSavedKbShareEnabled(this@PcKeyboardImeService, activeKey, false)
+            }
             PcKeyboardBridge.stop(restoreKeyboard = true, context = this@PcKeyboardImeService)
             if (!restorePreviousKeyboard() || PcKeyboardBridge.isImeSelected(this@PcKeyboardImeService)) {
                 mainHandler.postDelayed({
