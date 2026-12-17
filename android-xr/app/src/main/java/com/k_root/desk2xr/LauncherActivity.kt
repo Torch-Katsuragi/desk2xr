@@ -1631,6 +1631,7 @@ class LauncherActivity : AppCompatActivity() {
                                 selectedBitrateMbps = rate
                                 prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
                                 syncSettingsCoordinatorSnapshot()
+                                StreamWindowRegistry.notifyStreamSettingsChanged("", selectedCodec, selectedBitrateMbps)
                                 rebuildAppSettingsPage(preserveNavigation = true)
                             }
                         }
@@ -1648,6 +1649,7 @@ class LauncherActivity : AppCompatActivity() {
                                 selectedCodec = codec
                                 prefs.edit().putString("selected_codec", selectedCodec).apply()
                                 syncSettingsCoordinatorSnapshot()
+                                StreamWindowRegistry.notifyStreamSettingsChanged("", selectedCodec, selectedBitrateMbps)
                                 rebuildAppSettingsPage(preserveNavigation = true)
                             }
                         }

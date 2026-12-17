@@ -258,6 +258,19 @@ object StreamWindowRegistry {
         }
     }
 
+    fun notifyStreamSettingsChanged(hostKey: String, newCodec: String, newBitrateMbps: Int) {
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act) && (hostKey.isEmpty() || act.matchesHostKey(hostKey))) {
+                act.runOnUiThread {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.onStreamQualityUpdated(newCodec, newBitrateMbps)
+                    }
+                }
+            }
+        }
+    }
+
     fun openCountForHost(hostKey: String): Int {
         if (hostKey.isEmpty()) return 0
         val keys = HashSet<String>()

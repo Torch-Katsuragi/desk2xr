@@ -1799,11 +1799,11 @@ object MonitorControlPrefs {
 
     fun isOstEnhanceEnabled(context: android.content.Context): Boolean =
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .getBoolean("visual_ost_enhance", true)
+            .getBoolean("visual_ost_enhance_v2", false)
 
     fun setOstEnhanceEnabled(context: android.content.Context, enabled: Boolean) {
         context.getSharedPreferences(PREF_NAME, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("visual_ost_enhance", enabled).apply()
+            .edit().putBoolean("visual_ost_enhance_v2", enabled).apply()
     }
 
     fun isTextSharpenEnabled(context: android.content.Context): Boolean =

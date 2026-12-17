@@ -186,6 +186,14 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
         } else if (GetFileAttributesW(vddSrc2.c_str()) != INVALID_FILE_ATTRIBUTES) {
             CopyFileW(vddSrc2.c_str(), vddDst.c_str(), FALSE);
         }
+        std::wstring vigemSrc1 = curDir + L"\\Install-ViGEmBusDriver.ps1";
+        std::wstring vigemSrc2 = curDir + L"\\..\\..\\scripts\\Install-ViGEmBusDriver.ps1";
+        std::wstring vigemDst = instDir + L"\\Install-ViGEmBusDriver.ps1";
+        if (GetFileAttributesW(vigemSrc1.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileW(vigemSrc1.c_str(), vigemDst.c_str(), FALSE);
+        } else if (GetFileAttributesW(vigemSrc2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileW(vigemSrc2.c_str(), vigemDst.c_str(), FALSE);
+        }
         std::wstring adbSrcDir1 = curDir + L"\\adb";
         std::wstring adbSrcDir2 = curDir + L"\\..\\build\\adb";
         std::wstring adbSrcDir;

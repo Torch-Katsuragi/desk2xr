@@ -45,6 +45,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.OutputStream
@@ -93,6 +94,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var streamWaitBanner: TextView? = null
     private var placementOverlayView: View? = null
     private var quickDeckWrap: FrameLayout? = null
+    private var quickDeckRow: LinearLayout? = null
+    private val deckPills = ArrayList<TextView>()
+    @Volatile
+    private var viGEmPromptShown = false
     private var deckCtrlBtn: TextView? = null
     private var deckShiftBtn: TextView? = null
     private var deckAltBtn: TextView? = null
@@ -607,6 +612,53 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    fun onStreamQualityUpdated(newCodec: String, newBitrateMbps: Int) {
+        val nextCodec = newCodec.lowercase().trim().ifEmpty { reqCodec }
+        val nextBitrate = (newBitrateMbps.coerceIn(5, 300) * 1_000_000)
+        val changed = (nextCodec != reqCodec || nextBitrate != reqBitrate)
+        reqCodec = nextCodec
+        reqBitrate = nextBitrate
+        if (!changed) return
+        notifyStateChanged()
+        pendingHandover = true
+        Thread {
+            try { streamSocket?.close() } catch (_: Exception) {}
+        }.start()
+    }
+
+    fun promptViGEmInstallDialog() {
+        mainHandler.post {
+            if (viGEmPromptShown || stopFlag.get() || isFinishing || isDestroyed) return@post
+            if (hostIp.isEmpty() || token.isEmpty()) return@post
+            viGEmPromptShown = true
+            val s = AppI18n.s(this)
+            MaterialAlertDialogBuilder(this)
+                .setTitle(s.vigemInstallDialogTitle)
+                .setMessage(s.vigemInstallDialogBody)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(s.vigemInstallNowBtn) { _, _ ->
+                    Toast.makeText(this, s.vigemInstallLaunching, Toast.LENGTH_LONG).show()
+                    val ipSnap = hostIp
+                    val portSnap = hostPort
+                    val tokSnap = token
+                    Thread {
+                        val msg = try {
+                            val res = Desk2XRProtocol.triggerHostSetupAction(ipSnap, portSnap, tokSnap, "install_vigem")
+                            if (res.ok) s.vigemInstallLaunched else "${s.vigemInstallFailed}: ${res.error}"
+                        } catch (e: Exception) {
+                            "${s.vigemInstallFailed}: ${e.message ?: "error"}"
+                        }
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@StreamWindowActivity, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
+                .show()
+        }
+    }
+
     private fun cancelCrossMonitorMouseDrag() {
         synchronized(crossDragLock) {
             isCrossMonitorMouseDrag = false
@@ -892,9 +944,28 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.post {
             quickDeckEnabled = enabled
             MonitorControlPrefs.setQuickDeckEnabled(this, srcType, srcId, enabled, hostKey)
-            quickDeckWrap?.visibility = if (enabled) View.VISIBLE else View.GONE
+            quickDeckWrap?.visibility = if (enabled && isMonitorStream()) View.VISIBLE else View.GONE
             updateSurfaceAspectRatio()
             updateQuickDeckButtonsUi()
+            if (isMonitorStream()) {
+                mainHandler.removeCallbacks(aspectAdaptRunnable)
+                suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 2600L
+                val w = if (codecWidth > 0) codecWidth else initSrcW
+                val h = if (codecHeight > 0) codecHeight else initSrcH
+                val curWinW = if (::rootFrame.isInitialized && rootFrame.width > 0) rootFrame.width else 0
+                applyXrPreferredAspectRatio(
+                    w,
+                    h,
+                    aspectRatioLocked,
+                    snapNowIfUnlocked = true,
+                    snapHsmSize = true,
+                    overridePinnedWidthPx = curWinW
+                ) {
+                    if (w > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                        requestXrSpatialPixelSize(w, h)
+                    }
+                }
+            }
             notifyStateChanged()
         }
     }
@@ -1034,11 +1105,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         btn ?: return
         btn.text = if (locked) "● $baseLabel" else baseLabel
         btn.background = GradientDrawable().apply {
-            setColor(Color.parseColor(if (active) "#E2E8F0" else "#202736"))
+            setColor(Color.parseColor(if (active) "#FFE2E8F0" else "#FF333B4D"))
             cornerRadius = dp(8).toFloat()
-            setStroke(dp(1), Color.parseColor(if (active) "#FFFFFF" else "#334155"))
+            setStroke(dp(1), Color.parseColor(if (active) "#FFFFFFFF" else "#FF64748B"))
         }
-        btn.setTextColor(Color.parseColor(if (active) "#0B0E14" else "#E2E8F0"))
+        btn.setTextColor(Color.parseColor(if (active) "#FF0B0E14" else "#FFF8FAFC"))
     }
 
     private fun updateQuickDeckButtonsUi() {
@@ -1158,6 +1229,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            window?.decorView?.defaultFocusHighlightEnabled = false
+        }
         rootFrame = object : FrameLayout(this) {
             override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
                 if (shouldHideXrCursor(event)) {
@@ -1167,6 +1241,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }.apply {
             setBackgroundColor(Color.BLACK)
+            if (Build.VERSION.SDK_INT >= 26) {
+                defaultFocusHighlightEnabled = false
+            }
         }
 
         surfaceView = object : SurfaceView(this) {
@@ -1184,6 +1261,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
             isFocusable = true
             isFocusableInTouchMode = true
+            if (Build.VERSION.SDK_INT >= 26) {
+                defaultFocusHighlightEnabled = false
+            }
             holder.addCallback(this@StreamWindowActivity)
         }
         attachVideoInputListeners(surfaceView)
@@ -1362,19 +1442,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         val sUi = AppI18n.s(this)
         val deckBar = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#FF12151C"))
+            setBackgroundColor(Color.parseColor("#FF222733"))
             isFocusable = false
             isFocusableInTouchMode = false
+            if (Build.VERSION.SDK_INT >= 26) {
+                defaultFocusHighlightEnabled = false
+            }
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                dp(54),
+                deckBarHeightForWidth(0).coerceAtLeast(dp(64)),
                 Gravity.BOTTOM
             )
-            visibility = if (quickDeckEnabled) View.VISIBLE else View.GONE
+            visibility = if (quickDeckEnabled && isMonitorStream()) View.VISIBLE else View.GONE
         }
         deckBar.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#FF283040"))
+            setBackgroundColor(Color.parseColor("#FF475569"))
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(1), Gravity.TOP)
         })
         val deckScroll = HorizontalScrollView(this).apply {
@@ -1393,6 +1476,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             isFocusable = false
             isFocusableInTouchMode = false
         }
+        quickDeckRow = deckRow
+        deckPills.clear()
         fun addDeckSpacer(dpVal: Int = 6) {
             deckRow.addView(View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(dpVal), 1)
@@ -1401,25 +1486,28 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         fun makeDeckPill(label: String, onClick: (() -> Unit)? = null): TextView {
             return TextView(this).apply {
                 text = label
-                textSize = 12f
+                textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-                minWidth = dp(46)
-                minHeight = dp(40)
-                setPadding(dp(11), dp(6), dp(11), dp(6))
+                minWidth = dp(48)
+                minHeight = dp(44)
+                setPadding(dp(14), dp(8), dp(14), dp(8))
                 isFocusable = false
                 isFocusableInTouchMode = false
+                if (Build.VERSION.SDK_INT >= 26) {
+                    defaultFocusHighlightEnabled = false
+                }
                 isClickable = true
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#202736"))
+                    setColor(Color.parseColor("#FF333B4D"))
                     cornerRadius = dp(8).toFloat()
-                    setStroke(dp(1), Color.parseColor("#334155"))
+                    setStroke(dp(1), Color.parseColor("#FF64748B"))
                 }
-                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextColor(Color.parseColor("#FFF8FAFC"))
                 if (onClick != null) {
                     setOnClickListener { onClick() }
                 }
-            }
+            }.also { deckPills.add(it) }
         }
         fun makeModPill(label: String, bit: Int): TextView {
             return makeDeckPill(label) { handleModifierPillTap(bit) }.apply {
@@ -1517,8 +1605,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         mainHandler.postDelayed({
                             if (!stopFlag.get() && !isFinishing && !isDestroyed && aspectSnapGeneration == genNow) {
                                 suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 1200L)
-                                val relaxRatio = if (codecWidth > 0 && codecHeight > 0) {
-                                    (codecWidth.toFloat() / codecHeight.toFloat()).coerceIn(0.1f, 10f)
+                                val (effCw, effCh) = effectiveWindowDims(codecWidth, codecHeight)
+                                val relaxRatio = if (effCw > 0 && effCh > 0) {
+                                    (effCw.toFloat() / effCh.toFloat()).coerceIn(0.1f, 10f)
                                 } else {
                                     0f
                                 }
@@ -1541,13 +1630,60 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         setContentView(rootFrame)
     }
 
+    private fun deckBarHeightForWidth(winW: Int): Int {
+        if (!quickDeckEnabled || !isMonitorStream()) return 0
+        val refW = if (winW > 0) winW else dp(960)
+        return (refW * 0.085f).toInt().coerceIn(dp(64), dp(144))
+    }
+
+    private fun effectiveWindowDims(videoW: Int, videoH: Int, refWinW: Int = 0): Pair<Int, Int> {
+        if (videoW <= 0 || videoH <= 0) return videoW to videoH
+        if (!quickDeckEnabled || !isMonitorStream()) return videoW to videoH
+        val wRef = when {
+            refWinW > 0 -> refWinW
+            ::rootFrame.isInitialized && rootFrame.width > 0 -> rootFrame.width
+            else -> computeHsmTargetBounds(videoW, videoH).first
+        }
+        val deckH = deckBarHeightForWidth(wRef)
+        val extraUnits = (deckH.toFloat() * videoW.toFloat() / wRef.toFloat()).toInt().coerceAtLeast(1)
+        return videoW to (videoH + extraUnits)
+    }
+
+    private fun applyQuickDeckSizing(winW: Int, deckH: Int) {
+        val bar = quickDeckWrap ?: return
+        if (deckH <= 0) {
+            if (bar.visibility != View.GONE) bar.visibility = View.GONE
+            return
+        }
+        if (bar.visibility != View.VISIBLE) bar.visibility = View.VISIBLE
+        val blp = bar.layoutParams as? FrameLayout.LayoutParams
+        if (blp != null && blp.height != deckH) {
+            blp.height = deckH
+            bar.layoutParams = blp
+        }
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val deckDp = deckH / density
+        val pillSp = (deckDp * 0.21f).coerceIn(13f, 20f)
+        val pillMinH = (deckH * 0.72f).toInt().coerceAtLeast(dp(42))
+        val pillMinW = (deckH * 0.85f).toInt().coerceAtLeast(dp(48))
+        val hPad = (deckH * 0.20f).toInt().coerceIn(dp(12), dp(24))
+        val vPad = (deckH * 0.10f).toInt().coerceIn(dp(6), dp(14))
+        for (pill in deckPills) {
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, pillSp)
+            pill.minHeight = pillMinH
+            pill.minWidth = pillMinW
+            pill.setPadding(hPad, vPad, hPad, vPad)
+        }
+    }
+
     private fun updateSurfaceAspectRatio() {
         val pw = rootFrame.width
         val ph = rootFrame.height
         if (pw <= 0 || ph <= 0 || codecWidth <= 0 || codecHeight <= 0) return
         val innerW = (pw - rootFrame.paddingLeft - rootFrame.paddingRight).coerceAtLeast(1)
         val innerH = (ph - rootFrame.paddingTop - rootFrame.paddingBottom).coerceAtLeast(1)
-        val deckH = if (quickDeckEnabled && quickDeckWrap?.visibility == View.VISIBLE) dp(54) else 0
+        val deckH = if (quickDeckEnabled && isMonitorStream()) deckBarHeightForWidth(pw) else 0
+        applyQuickDeckSizing(pw, deckH)
         val availH = (innerH - deckH).coerceAtLeast(1)
 
         val videoRatio = codecWidth.toFloat() / codecHeight.toFloat()
@@ -1565,13 +1701,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             targetW = (availH * videoRatio).toInt().coerceAtLeast(1)
         }
         val wantGravity = if (deckH > 0) (Gravity.TOP or Gravity.CENTER_HORIZONTAL) else Gravity.CENTER
-        val wantTopMargin = if (deckH > 0) ((availH - targetH) / 2).coerceAtLeast(0) else 0
         val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
-        if (lp.width != targetW || lp.height != targetH || lp.gravity != wantGravity || lp.topMargin != wantTopMargin) {
+        if (lp.width != targetW || lp.height != targetH || lp.gravity != wantGravity || lp.topMargin != 0) {
             lp.width = targetW
             lp.height = targetH
             lp.gravity = wantGravity
-            lp.topMargin = wantTopMargin
+            lp.topMargin = 0
             surfaceView.layoutParams = lp
         }
         rootFrame.foreground?.invalidateSelf()
@@ -2974,7 +3109,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 var hostReachable = false
                 val wasHandover = pendingHandover
                 pendingHandover = false
-                if (token.isNotEmpty() && hostIp.isNotEmpty()) {
+                if (token.isNotEmpty() && hostIp.isNotEmpty() && !wasHandover) {
                     try {
                         val src = Desk2XRProtocol.fetchSources(hostIp, hostPort, token)
                         hostReachable = true
@@ -3054,6 +3189,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
 
+                if (wasHandover) {
+                    hostReachable = true
+                }
                 if (!hostReachable && !wasHandover) {
                     consecutiveFailures++
                     if (hostAnnouncedShutdown || (wasRestoredFromKill && consecutiveFailures >= 2) || consecutiveFailures >= 5) {
@@ -3069,7 +3207,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
 
                 try {
-                    Thread.sleep(if (hostReachable) 350L else 800L)
+                    Thread.sleep(if (wasHandover) 25L else if (hostReachable) 350L else 800L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -3080,8 +3218,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun requestXrSpatialPixelSize(rawW: Int, rawH: Int) {
         if (rawW <= 0 || rawH <= 0) return
-        var targetW = rawW
-        var targetH = rawH
+        val (effW, effH) = effectiveWindowDims(rawW, rawH)
+        var targetW = effW
+        var targetH = effH
         val minEdge = 480
         if (targetW < minEdge || targetH < minEdge) {
             val up = maxOf(minEdge.toFloat() / targetW.toFloat(), minEdge.toFloat() / targetH.toFloat())
@@ -3285,16 +3424,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         locked: Boolean,
         snapNowIfUnlocked: Boolean = false,
         snapHsmSize: Boolean = false,
+        overridePinnedWidthPx: Int = 0,
         onApplied: (() -> Unit)? = null,
     ) {
         val gen = ++aspectSnapGeneration
-        val validRatio = if (rawW > 0 && rawH > 0) {
-            (rawW.toFloat() / rawH.toFloat()).coerceIn(0.1f, 10f)
+        val (effW, effH) = effectiveWindowDims(rawW, rawH, overridePinnedWidthPx)
+        val validRatio = if (effW > 0 && effH > 0) {
+            (effW.toFloat() / effH.toFloat()).coerceIn(0.1f, 10f)
         } else {
             0f
         }
-        if (snapHsmSize && validRatio > 0f && rawW > 0 && rawH > 0) {
-            val (hsmW, _) = computeHsmTargetBounds(rawW, rawH)
+        if (snapHsmSize && validRatio > 0f && effW > 0 && effH > 0) {
+            val hsmW = if (overridePinnedWidthPx in 513..3408) {
+                overridePinnedWidthPx
+            } else {
+                computeHsmTargetBounds(effW, effH).first
+            }
             mainHandler.removeCallbacks(aspectAdaptRunnable)
             suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, SystemClock.uptimeMillis() + 2800L)
             sendXrHsmAspectConfig(validRatio, pinnedWidthPx = hsmW) { resObj ->
@@ -3375,6 +3520,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
         fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         if (decoderName.contains("qti", ignoreCase = true) || decoderName.contains("qcom", ignoreCase = true)) {
             fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
             fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", if (decoderName.startsWith("c2.", ignoreCase = true)) 1 else 0)
@@ -3501,7 +3648,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (srcType != "monitor" || !srcId.startsWith("VIRTUAL") || aspectRatioLocked) return
         if (nw < 320 || nh < 320 || codecWidth <= 0 || codecHeight <= 0) return
         if (SystemClock.uptimeMillis() < suppressAspectAdaptUntilMs) return
-        val winRatio = nw.toFloat() / nh.toFloat()
+        val deckH = deckBarHeightForWidth(nw)
+        val vidH = (nh - deckH).coerceAtLeast(160)
+        val winRatio = nw.toFloat() / vidH.toFloat()
         val vidRatio = codecWidth.toFloat() / codecHeight.toFloat()
         if (abs(ln((winRatio / vidRatio).toDouble())) < 0.075) return
         lastUserDragW = nw
@@ -3515,7 +3664,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val nw = rootFrame.width
         val nh = rootFrame.height
         if (nw < 320 || nh < 320 || codecWidth <= 0 || codecHeight <= 0) return
-        val winRatio = nw.toFloat() / nh.toFloat()
+        val deckH = deckBarHeightForWidth(nw)
+        val vidH = (nh - deckH).coerceAtLeast(160)
+        val winRatio = nw.toFloat() / vidH.toFloat()
         val vidRatio = codecWidth.toFloat() / codecHeight.toFloat()
         if (abs(ln((winRatio / vidRatio).toDouble())) < 0.075) return
         if (hostIp.isEmpty() || token.isEmpty()) return
@@ -3573,7 +3724,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val wasUserAreaDrag = pendingSnapToUserArea && lastUserDragW > 0 && lastUserDragH > 0
                 val (reqW, reqH) = if (wasUserAreaDrag) {
                     pendingSnapToUserArea = false
-                    val userArea = lastUserDragW.toDouble() * lastUserDragH.toDouble()
+                    val dragVidH = (lastUserDragH - deckBarHeightForWidth(lastUserDragW)).coerceAtLeast(160)
+                    val userArea = lastUserDragW.toDouble() * dragVidH.toDouble()
                     val newRatio = w.toDouble() / h.toDouble()
                     val snapH = sqrt(userArea / newRatio).toInt().coerceAtLeast(480)
                     val snapW = (snapH * newRatio).toInt().coerceAtLeast(480)

@@ -68,12 +68,15 @@ english.TaskFirewall=Allow Desk2XR ports (TCP 49152 / UDP 49153) in Windows Fire
 japanese.TaskFirewall=Windows ファイアウォールで Desk2XR 通信 (TCP 49152 / UDP 49153) を許可する
 english.TaskInstallVdd=Also install Virtual Display Driver (MttVDD) for virtual screens & AR-Only mode
 japanese.TaskInstallVdd=仮想モニタードライバ (MttVDD) もセットアップする（AR専用モード・仮想画面追加用）
+english.TaskInstallVigem=Also install ViGEmBus driver (v1.22.0) for Bluetooth gamepad passthrough
+japanese.TaskInstallVigem=Bluetoothゲームパッド転送用ドライバ (ViGEmBus v1.22.0) もインストールする
 
 [Tasks]
 Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Network:"; Check: IsAdminInstallMode
 Name: "installvdd"; Description: "{cm:TaskInstallVdd}"; GroupDescription: "Virtual Display:"; Flags: unchecked
+Name: "installvigem"; Description: "{cm:TaskInstallVigem}"; GroupDescription: "Gamepad Support:"; Flags: unchecked
 
 [InstallDelete]
 Type: filesandordirs; Name: "{userpf}\Desk2XR Host"
@@ -92,6 +95,7 @@ Source: "..\build\adb\AdbWinUsbApi.dll"; DestDir: "{app}\adb"; Flags: ignorevers
 Source: "..\build\adb\NOTICE.txt"; DestDir: "{app}\adb"; Flags: ignoreversion
 #endif
 Source: "..\..\scripts\Update-VirtualDisplayDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\scripts\Install-ViGEmBusDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -110,6 +114,7 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host UDP"" dir=in action=allow protocol=UDP localport=49153"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host App"" dir=in action=allow program=""{app}\desk2xr-host.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "Setting up Virtual Display Driver (MttVDD)..."
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-ViGEmBusDriver.ps1"""; Tasks: installvigem; StatusMsg: "Setting up ViGEmBus Gamepad Driver..."
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; Description: "{cm:LaunchProgram,Desk2XR Host}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--minimized"; Flags: nowait runasoriginaluser; Check: WizardSilent

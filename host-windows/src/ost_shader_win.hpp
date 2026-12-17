@@ -56,7 +56,7 @@ inline bool codec_pref_is_av1(VideoCodecPref p) {
 }
 
 struct VisualTuningParams {
-    bool ostEnhance = true;
+    bool ostEnhance = false;
     bool textSharpen = true;
     bool grayscaleFontAa = false;
 
@@ -724,10 +724,11 @@ float luma709(float3 c) {
 }
 
 float ostToeCurve(float v) {
-    // Pure black stays exactly 0.0 so additive OST/AR waveguide optics remain transparent.
-    if (v <= 0.0f) return 0.0f;
-    float gate = saturate(v * 32.0f);
-    float boost = (0.14f * v * exp(-7.0f * v)) / (0.04f + v);
+    // Pure black and near-black (<= 2/255) stay unchanged for additive OST/AR optics.
+    if (v <= (2.0f / 255.0f)) return v;
+    float vn = (v - (2.0f / 255.0f)) / (253.0f / 255.0f);
+    float gate = saturate(vn * 64.0f);
+    float boost = (0.24f * vn * exp(-4.5f * vn)) / (0.045f + vn);
     return saturate(v + boost * gate);
 }
 

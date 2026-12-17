@@ -1361,6 +1361,42 @@ private:
                 send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vdd\",\"launched\":\"") + mode + "\"}");
                 return;
             }
+            if (action == "install_vigem") {
+                wchar_t curExe[MAX_PATH]{};
+                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+                size_t sl = curW.find_last_of(L"\\/");
+                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
+                std::wstring ps1 = dirW + L"\\Install-ViGEmBusDriver.ps1";
+                if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    std::wstring ps2 = dirW + L"\\..\\..\\scripts\\Install-ViGEmBusDriver.ps1";
+                    if (GetFileAttributesW(ps2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        ps1 = ps2;
+                    } else {
+                        ps1.clear();
+                    }
+                }
+                const char* mode = "release_page";
+                if (!ps1.empty()) {
+                    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
+                    mode = "script";
+                } else {
+                    ShellExecuteW(
+                        nullptr,
+                        L"open",
+                        L"https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0",
+                        nullptr,
+                        nullptr,
+                        SW_SHOWNORMAL
+                    );
+                }
+                m_gamepadCtrl.reset_missing_state();
+                invalidate_setup_diag_cache();
+                DESK2XR_LOG_INFO("[setup] Triggered install_vigem from remote action (%s)", mode);
+                send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vigem\",\"launched\":\"") + mode + "\"}");
+                return;
+            }
             if (action == "repair_service") {
                 wchar_t curExe[MAX_PATH]{};
                 DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
@@ -1617,7 +1653,7 @@ private:
 
         if (method == "POST" && path == "/api/display/visual_tuning") {
             if (body.find("\"ost_enhance\"") != std::string::npos) {
-                m_ostEnhanceEnabled.store(extract_json_bool(body, "ost_enhance", true), std::memory_order_relaxed);
+                m_ostEnhanceEnabled.store(extract_json_bool(body, "ost_enhance", false), std::memory_order_relaxed);
             }
             if (body.find("\"text_sharpen\"") != std::string::npos) {
                 m_textSharpenEnabled.store(extract_json_bool(body, "text_sharpen", true), std::memory_order_relaxed);
@@ -1626,6 +1662,7 @@ private:
                 m_grayscaleAaRequested.store(extract_json_bool(body, "grayscale_aa", false), std::memory_order_relaxed);
             }
             refresh_grayscale_aa_state();
+            m_visualTuningEpoch.fetch_add(1, std::memory_order_release);
             std::ostringstream oss;
             oss << "{\"ok\":true,"
                 << "\"ost_enhance\":" << (m_ostEnhanceEnabled.load(std::memory_order_relaxed) ? "true" : "false") << ","
@@ -2416,6 +2453,7 @@ private:
         int consecutiveEncFailures = 0;
         uint64_t framesSent = 0;
         uint64_t seenEpoch = m_displayMgr.topology_epoch();
+        uint64_t seenVisualEpoch = m_visualTuningEpoch.load(std::memory_order_acquire);
         auto lastTopologyProbe = std::chrono::steady_clock::now();
         GpuThumbResources streamThumbRes;
         auto lastThumbPush = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -2840,12 +2878,15 @@ private:
                 curIsFg = isFg;
             }
 
+            uint64_t curVisEpoch = m_visualTuningEpoch.load(std::memory_order_acquire);
+            bool visualTuningChanged = (curVisEpoch != seenVisualEpoch);
+
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq);
             bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= curMinInterval);
             bool needStaticFrame = (!seqAdvanced && (now - lastEncode) >= curStaticInterval);
 
-            if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
+            if (!needInitialBurst && !hasNewFrame && !needStaticFrame && !visualTuningChanged) {
                 cap.wait_for_frame(lastSeq, 16);
                 continue;
             }
@@ -2904,9 +2945,11 @@ private:
 
             {
                 VisualTuningParams liveVp = current_visual_tuning();
-                if (liveVp != appliedVp) {
+                if (visualTuningChanged || liveVp != appliedVp) {
                     enc.set_visual_tuning(liveVp);
                     appliedVp = liveVp;
+                    seenVisualEpoch = curVisEpoch;
+                    enc.force_keyframe();
                 }
             }
 
@@ -3220,7 +3263,8 @@ private:
         m_clearTypeGuard.set_grayscale_active(want);
     }
 
-    std::atomic<bool> m_ostEnhanceEnabled{ true };
+    std::atomic<bool> m_ostEnhanceEnabled{ false };
+    std::atomic<uint64_t> m_visualTuningEpoch{ 1 };
     std::atomic<bool> m_textSharpenEnabled{ true };
     std::atomic<bool> m_grayscaleAaRequested{ false };
     ClearTypeGrayscaleGuard m_clearTypeGuard;

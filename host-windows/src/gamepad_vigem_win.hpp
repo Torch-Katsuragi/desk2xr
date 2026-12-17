@@ -125,12 +125,18 @@ struct GamepadBackendOps {
     std::function<void(uint8_t slot)> unplug_slot;
     std::function<bool(uint8_t slot, const XusbReport& report)> submit_xusb;
     std::function<void()> close_bus;
+    std::function<void()> reset_probe;
 };
 
 class RealViGEmBusBackend {
 public:
     RealViGEmBusBackend() = default;
     ~RealViGEmBusBackend() { close_bus(); }
+
+    void reset_probe_cooldown() {
+        std::lock_guard<std::mutex> lk(m_busMtx);
+        m_hasProbeFail = false;
+    }
 
     GamepadBackendOps make_ops() {
         GamepadBackendOps ops;
@@ -139,6 +145,7 @@ public:
         ops.unplug_slot = [this](uint8_t slot) { unplug_slot(slot); };
         ops.submit_xusb = [this](uint8_t slot, const XusbReport& rep) { return submit_xusb(slot, rep); };
         ops.close_bus = [this]() { close_bus(); };
+        ops.reset_probe = [this]() { reset_probe_cooldown(); };
         return ops;
     }
 
@@ -514,6 +521,14 @@ public:
             }
         }
         m_missingNotified = false;
+    }
+
+    void reset_missing_state() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_missingNotified = false;
+        if (m_ops.reset_probe) {
+            m_ops.reset_probe();
+        }
     }
 
     uint64_t current_feedback_seq() const {

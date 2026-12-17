@@ -289,7 +289,7 @@ object GamepadRouter {
         bb.get() // led_number
 
         if (status == Desk2XRProtocol.GAMEPAD_STATUS_VIGEM_MISSING) {
-            val shouldToast = synchronized(lock) {
+            val shouldNotify = synchronized(lock) {
                 if (missingBannerShownHostKey != hostKey) {
                     missingBannerShownHostKey = hostKey
                     true
@@ -297,10 +297,15 @@ object GamepadRouter {
                     false
                 }
             }
-            if (shouldToast) {
+            if (shouldNotify) {
                 val app = context.applicationContext
                 mainHandler.post {
-                    Toast.makeText(app, AppI18n.s(app).gamepadVigemMissingToast, Toast.LENGTH_LONG).show()
+                    val targetAct = StreamWindowRegistry.findGamepadTargetWindow()
+                    if (targetAct != null && !targetAct.isFinishing && !targetAct.isDestroyed) {
+                        targetAct.promptViGEmInstallDialog()
+                    } else {
+                        Toast.makeText(app, AppI18n.s(app).gamepadVigemMissingToast, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
             return
