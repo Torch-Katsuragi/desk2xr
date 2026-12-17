@@ -95,6 +95,9 @@ data class AppSettingsStrings(
     val vigemInstallLaunching: String = "Launching ViGEmBus installer on PC (confirm UAC if prompted)...",
     val vigemInstallLaunched: String = "ViGEmBus installer started on PC. Press gamepad buttons again once setup completes.",
     val vigemInstallFailed: String = "Could not launch ViGEmBus installer on PC",
+    val activeStreamStatusTitle: String = "Active Stream Telemetry",
+    val activeStreamNoneMsg: String = "No monitor window currently open",
+    val streamSwitchedToastFmt: String = "Active stream: %1\$s (%2\$d×%3\$d)",
     val appSettingsCatAudioInput: String = "Audio & Input",
     val pcAudioBoostTitle: String = "PC Audio Volume Boost",
     val mutePcWhenPlayingTitle: String = "Mute PC Speakers During Streaming",
@@ -546,6 +549,9 @@ data class AppStrings(
     val vigemInstallLaunching: String get() = settingsExtra.vigemInstallLaunching
     val vigemInstallLaunched: String get() = settingsExtra.vigemInstallLaunched
     val vigemInstallFailed: String get() = settingsExtra.vigemInstallFailed
+    val activeStreamStatusTitle: String get() = settingsExtra.activeStreamStatusTitle
+    val activeStreamNoneMsg: String get() = settingsExtra.activeStreamNoneMsg
+    val streamSwitchedToastFmt: String get() = settingsExtra.streamSwitchedToastFmt
     val appSettingsCatAudioInput: String get() = settingsExtra.appSettingsCatAudioInput
     val pcAudioBoostTitle: String get() = settingsExtra.pcAudioBoostTitle
     val mutePcWhenPlayingTitle: String get() = settingsExtra.mutePcWhenPlayingTitle
@@ -1212,6 +1218,9 @@ object AppI18n {
             vigemInstallLaunching = "PC側で ViGEmBus セットアップを起動中です（UACが表示されたら許可してください）…",
             vigemInstallLaunched = "PC側で ViGEmBus セットアップを開始しました。完了後にコントローラーを再度操作してください。",
             vigemInstallFailed = "PC側での ViGEmBus インストール起動に失敗しました",
+            activeStreamStatusTitle = "稼働中の配信ステータス",
+            activeStreamNoneMsg = "現在開いているモニター画面はありません",
+            streamSwitchedToastFmt = "配信切替完了: %1\$s (%2\$d×%3\$d)",
             appSettingsCatAudioInput = "音声と入力",
             pcAudioBoostTitle = "PC音声の音量ブースト",
             mutePcWhenPlayingTitle = "PC音声再生時にPC本体を消音",

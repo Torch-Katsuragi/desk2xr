@@ -423,6 +423,7 @@ class MonitorSettingsPageController(
                     ) { next ->
                         MonitorControlPrefs.setOstEnhanceEnabled(activity, next)
                         pushVisualTuningFromOverlay(next, sharpOn, grayOn)
+                        StreamWindowRegistry.notifyVisualTuningChanged()
                         bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
                     }
                     addSwitchRow(
@@ -432,6 +433,7 @@ class MonitorSettingsPageController(
                     ) { next ->
                         MonitorControlPrefs.setTextSharpenEnabled(activity, next)
                         pushVisualTuningFromOverlay(ostOn, next, grayOn)
+                        StreamWindowRegistry.notifyVisualTuningChanged()
                         bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
                     }
                     addSwitchRow(
@@ -441,6 +443,7 @@ class MonitorSettingsPageController(
                     ) { next ->
                         MonitorControlPrefs.setGrayscaleAaEnabled(activity, next)
                         pushVisualTuningFromOverlay(ostOn, sharpOn, next)
+                        StreamWindowRegistry.notifyVisualTuningChanged()
                         bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
                     }
                 }

@@ -804,4 +804,25 @@ object StreamWindowRegistry {
             .mapNotNull { it.get() }
             .firstOrNull { isAlive(it) && it.isTouchEnabled() && it.isActivityStarted }
     }
+
+    fun activeStreamsTelemetrySummary(): String? {
+        val items = active.values.asSequence()
+            .mapNotNull { it.get() }
+            .filter { isAlive(it) }
+            .distinctBy { it }
+            .toList()
+        if (items.isEmpty()) return null
+        if (items.size == 1) return items[0].latestStatsLine
+        return items.joinToString("\n") { "${it.sourceIdForRegistry()}: ${it.latestStatsLine}" }
+    }
+
+    fun notifyVisualTuningChanged() {
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act)) {
+                act.onVisualTuningChangedFromSettings()
+            }
+        }
+        notifyListeners()
+    }
 }

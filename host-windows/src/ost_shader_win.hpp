@@ -724,11 +724,12 @@ float luma709(float3 c) {
 }
 
 float ostToeCurve(float v) {
-    // Pure black and near-black (<= 2/255) stay unchanged for additive OST/AR optics.
-    if (v <= (2.0f / 255.0f)) return v;
-    float vn = (v - (2.0f / 255.0f)) / (253.0f / 255.0f);
-    float gate = saturate(vn * 64.0f);
-    float boost = (0.24f * vn * exp(-4.5f * vn)) / (0.045f + vn);
+    // Pure black and near-black (<= 3/255) stay unchanged for additive OST/AR optics.
+    const float kFloor = 3.0f / 255.0f;
+    if (v <= kFloor) return v;
+    float vn = (v - kFloor) / (1.0f - kFloor);
+    float gate = saturate(vn * 48.0f);
+    float boost = (0.48f * vn * (1.0f - vn) * exp(-2.2f * vn)) / (0.055f + vn);
     return saturate(v + boost * gate);
 }
 

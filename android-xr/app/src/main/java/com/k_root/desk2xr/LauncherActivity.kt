@@ -149,6 +149,16 @@ class LauncherActivity : AppCompatActivity() {
     private var isAppWindowsExpanded = false
     private var isActivityVisible = false
     private var isAppSettingsOpen = false
+    private var liveStreamTelemetryView: TextView? = null
+    private val telemetryRefreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val telemetryRefreshRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!isAppSettingsOpen || !isActivityVisible || isFinishing || isDestroyed) return
+            liveStreamTelemetryView?.text =
+                StreamWindowRegistry.activeStreamsTelemetrySummary() ?: AppI18n.s(this@LauncherActivity).activeStreamNoneMsg
+            telemetryRefreshHandler.postDelayed(this, 1000L)
+        }
+    }
     private var savedAppSettingsCatId: String = "display"
     private var savedAppSettingsSubPageId: String? = null
     private var openStageMonitorId: String? = null
@@ -319,6 +329,8 @@ class LauncherActivity : AppCompatActivity() {
         refreshOnlineHostsQuietly(includeSubnetSweep = false)
         if (isAppSettingsOpen) {
             rebuildAppSettingsPage(preserveNavigation = true)
+            telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
+            telemetryRefreshHandler.postDelayed(telemetryRefreshRunnable, 1000L)
         }
         if (pendingImePickerOnResume) {
             pendingImePickerOnResume = false
@@ -354,6 +366,7 @@ class LauncherActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         isActivityVisible = false
+        telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
         StreamWindowRegistry.setLauncherStarted(false)
     }
 
@@ -1510,10 +1523,14 @@ class LauncherActivity : AppCompatActivity() {
         rebuildAppSettingsPage(preserveNavigation = false, initialCategoryId = initialCategoryId)
         appSettingsPage.rootLayout.visibility = View.VISIBLE
         appSettingsPage.rootLayout.bringToFront()
+        telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
+        telemetryRefreshHandler.postDelayed(telemetryRefreshRunnable, 1000L)
     }
 
     private fun closeAppSettings() {
         isAppSettingsOpen = false
+        telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
+        liveStreamTelemetryView = null
         savedAppSettingsSubPageId = null
         if (::appSettingsPage.isInitialized) {
             appSettingsPage.rootLayout.visibility = View.GONE
@@ -1654,6 +1671,10 @@ class LauncherActivity : AppCompatActivity() {
                             }
                         }
                     )
+                    liveStreamTelemetryView = addInfoRow(
+                        s.activeStreamStatusTitle,
+                        StreamWindowRegistry.activeStreamsTelemetrySummary() ?: s.activeStreamNoneMsg
+                    )
                     val ostOn = MonitorControlPrefs.isOstEnhanceEnabled(this@LauncherActivity)
                     val sharpOn = MonitorControlPrefs.isTextSharpenEnabled(this@LauncherActivity)
                     val grayOn = MonitorControlPrefs.isGrayscaleAaEnabled(this@LauncherActivity)
@@ -1672,6 +1693,7 @@ class LauncherActivity : AppCompatActivity() {
                     ) { next ->
                         MonitorControlPrefs.setOstEnhanceEnabled(this@LauncherActivity, next)
                         pushVisualTuningToHost(next, sharpOn, grayOn)
+                        StreamWindowRegistry.notifyVisualTuningChanged()
                         rebuildAppSettingsPage(preserveNavigation = true)
                     }
                     addSwitchRow(
@@ -1681,6 +1703,7 @@ class LauncherActivity : AppCompatActivity() {
                     ) { next ->
                         MonitorControlPrefs.setTextSharpenEnabled(this@LauncherActivity, next)
                         pushVisualTuningToHost(ostOn, next, grayOn)
+                        StreamWindowRegistry.notifyVisualTuningChanged()
                         rebuildAppSettingsPage(preserveNavigation = true)
                     }
                     addSwitchRow(
@@ -1690,6 +1713,7 @@ class LauncherActivity : AppCompatActivity() {
                     ) { next ->
                         MonitorControlPrefs.setGrayscaleAaEnabled(this@LauncherActivity, next)
                         pushVisualTuningToHost(ostOn, sharpOn, next)
+                        StreamWindowRegistry.notifyVisualTuningChanged()
                         rebuildAppSettingsPage(preserveNavigation = true)
                     }
                 }
