@@ -16,6 +16,9 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
    - Commit with a GitHub `noreply` email (`@users.noreply.github.com`); `scripts/Test-PrivacyCheck.ps1` enforces this across commits and artifacts.
 4. **Keep Content Focused on Desk2XR**:
    - Keep source comments, commit messages, and documentation strictly focused on Desk2XR's own behavior without naming competing third-party products.
+5. **Clean-Room & Dual-License Hygiene (`GPL-3.0-or-later` AND `Apache-2.0`)**:
+   - Reference and incorporate external headers or specifications strictly from official OS/SDK documentation and permissive-licensed sources (`Apache-2.0`, `MIT`, `BSD`).
+   - **Never** copy, translate-port, or link code from third-party copyleft (`GPL`, `AGPL`, `LGPL`) repositories, and never include third-party copyleft-only code in contributions.
 
 ## 2. Repository Map
 

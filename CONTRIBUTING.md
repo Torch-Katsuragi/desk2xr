@@ -29,7 +29,11 @@ Desk2XR へのコントリビュートに関心をお寄せいただきありが
 
 ### License
 
-All contributions are licensed under the `GPL-3.0-or-later` license.
+Outwardly, Desk2XR is distributed under the `GPL-3.0-or-later` license (see [`LICENSE`](LICENSE)).
+
+To preserve the project's ability to transition its license in the future (including a repository-wide move to `Apache-2.0` at the maintainers' discretion), **all submitted contributions are dual-licensed under both `GPL-3.0-or-later` and `Apache-2.0`** (explicitly superseding the GitHub Terms of Service Section D.6 inbound=outbound default, and consenting to future `Apache-2.0` relicensing and redistribution by the maintainers).
+
+In addition, contributions must **not** include third-party copyleft-only code (`GPL-only`, `AGPL`, or `LGPL` copies or translated ports). Submitted code must be original work or cleanly compatible with permissive licenses (`Apache-2.0`, `MIT`, `BSD`, or official OS/SDK documentation).
 
 ---
 
@@ -56,4 +60,6 @@ All contributions are licensed under the `GPL-3.0-or-later` license.
 
 ### ライセンス
 
-すべてのコントリビューションは `GPL-3.0-or-later` ライセンスの下で提供されます。
+Desk2XR の外向き配布ライセンスは現行どおり `GPL-3.0-or-later`（[`LICENSE`](LICENSE) を参照）を維持しますが、将来的にメンテナの判断でリポジトリ全体を `Apache-2.0` へ移行・再配布できる権利を保持するため、**すべてのコントリビューションは `GPL-3.0-or-later` および `Apache-2.0` のデュアルライセンスで許諾されます**（GitHub 利用規約 第 D.6 条の原則に対するインバウンド許諾規定として、メンテナによる将来の `Apache-2.0` へのライセンス変更・再配布への同意を含みます）。
+
+あわせて、コントリビューション内には第三者のコピーレフト専用コード（`GPL-only` / `AGPL` / `LGPL` 由来のコードのコピー・翻訳移植）を含めないでください（オリジナル実装、または `Apache-2.0` / `MIT` / `BSD` 等の寛容型互換コード・公式 OS/SDK ドキュメントに基づく実装のみ可とします）。
