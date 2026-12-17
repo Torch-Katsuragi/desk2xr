@@ -108,26 +108,31 @@ public:
         TIER_WAN_RELAY = 3,
     };
 
-    StreamAbrController(bool isUsb, uint32_t initBitrate, uint32_t userCeiling, uint8_t initTier)
+    StreamAbrController(bool isUsb, uint32_t initBitrate, uint32_t userCeiling, uint8_t initTier, bool isTailscaleIp = false)
         : m_isUsb(isUsb),
+          m_isTailscaleIp(isTailscaleIp),
           m_currentBitrate(initBitrate),
+          m_estBitrate(initBitrate),
           m_userCeiling(userCeiling),
-          m_tier(initTier),
-          m_tierAtomic(initTier),
+          m_tier((isTailscaleIp && !isUsb && initTier < TIER_TAILSCALE_DIRECT) ? TIER_TAILSCALE_DIRECT : initTier),
+          m_tierAtomic(m_tier),
           m_bitrateAtomic(initBitrate) {
         auto now = std::chrono::steady_clock::now();
         m_lastReconfigAt = now - std::chrono::seconds(1);
         m_lastOveruseAt = now - std::chrono::seconds(2);
+        m_lastCutAt = now - std::chrono::seconds(1);
+        m_lastGrowAt = now - std::chrono::seconds(1);
     }
 
     uint8_t current_tier() const { return m_tierAtomic.load(std::memory_order_relaxed); }
     uint32_t current_bitrate() const { return m_bitrateAtomic.load(std::memory_order_relaxed); }
 
-    void on_client_feedback(const D2xFeedbackPayload& fb) {
+    void on_client_feedback(const D2xFeedbackPayload& fb,
+                            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
         std::lock_guard<std::mutex> lk(m_mtx);
         m_lastFb = fb;
         m_hasFb = true;
-        m_lastFbAt = std::chrono::steady_clock::now();
+        m_lastFbAt = now;
     }
 
     bool should_gate_pre_encode(const SocketTcpSnapshot& tcp, bool forceKeyOrInitial) const {
@@ -152,18 +157,24 @@ public:
 
         if (m_isUsb) {
             m_tier = TIER_USB;
-        } else if (tcp.valid && tcp.rttUs > 0) {
-            uint32_t baseRtt = (tcp.minRttUs > 0) ? tcp.minRttUs : tcp.rttUs;
-            if (m_minRttObservedUs == 0 || baseRtt < m_minRttObservedUs) {
-                m_minRttObservedUs = baseRtt;
+        } else {
+            const uint8_t floorTier = m_isTailscaleIp ? TIER_TAILSCALE_DIRECT : TIER_LAN;
+            if (tcp.valid && tcp.rttUs > 0) {
+                uint32_t baseRtt = (tcp.minRttUs > 0) ? tcp.minRttUs : tcp.rttUs;
+                if (m_minRttObservedUs == 0 || baseRtt < m_minRttObservedUs) {
+                    m_minRttObservedUs = baseRtt;
+                }
+                if (tcp.rttUs >= 45000u && baseRtt >= 35000u) {
+                    m_tier = TIER_WAN_RELAY;
+                    m_lastRelayAt = now;
+                } else if (tcp.rttUs < 20000u && (m_tier != TIER_WAN_RELAY || (now - m_lastRelayAt) >= std::chrono::milliseconds(1500))) {
+                    m_tier = (m_minRttObservedUs >= 12000u) ? TIER_TAILSCALE_DIRECT : floorTier;
+                } else if (m_tier == TIER_LAN && (m_isTailscaleIp || m_minRttObservedUs >= 12000u)) {
+                    m_tier = TIER_TAILSCALE_DIRECT;
+                }
             }
-            if (tcp.rttUs >= 45000u && baseRtt >= 35000u) {
-                m_tier = TIER_WAN_RELAY;
-                m_lastRelayAt = now;
-            } else if (tcp.rttUs < 20000u && (m_tier != TIER_WAN_RELAY || (now - m_lastRelayAt) >= std::chrono::milliseconds(1500))) {
-                m_tier = (m_minRttObservedUs >= 12000u) ? TIER_TAILSCALE_DIRECT : TIER_LAN;
-            } else if (m_tier == TIER_LAN && m_minRttObservedUs >= 12000u) {
-                m_tier = TIER_TAILSCALE_DIRECT;
+            if (m_tier < floorTier) {
+                m_tier = floorTier;
             }
         }
         m_tierAtomic.store(m_tier, std::memory_order_relaxed);
@@ -177,6 +188,7 @@ public:
 
         if (m_isUsb) {
             outNewBitrate = effectiveCap;
+            m_estBitrate = effectiveCap;
             bool diffBig = std::abs(static_cast<int64_t>(outNewBitrate) - static_cast<int64_t>(m_currentBitrate)) >
                            static_cast<int64_t>(m_currentBitrate / 10);
             if (!diffBig) return false;
@@ -195,51 +207,59 @@ public:
                                      m_lastFb.decode_queue_depth >= 4u);
         bool sendSlow = lastSendMs > 30.0;
 
-        uint32_t target = m_currentBitrate;
         if (tcpBloat || fbOveruse || sendSlow) {
             m_lastOveruseAt = now;
-            uint32_t measuredBps = 0;
-            if (fbFresh && m_lastFb.interval_ms >= 50u && m_lastFb.rx_bytes_delta > 0u) {
-                measuredBps = static_cast<uint32_t>(
-                    (static_cast<uint64_t>(m_lastFb.rx_bytes_delta) * 8000ULL) / m_lastFb.interval_ms);
+            if ((now - m_lastCutAt) >= std::chrono::milliseconds(250)) {
+                uint32_t measuredBps = 0;
+                if (fbFresh && m_lastFb.interval_ms >= 50u && m_lastFb.rx_bytes_delta > 0u) {
+                    measuredBps = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(m_lastFb.rx_bytes_delta) * 8000ULL) / m_lastFb.interval_ms);
+                }
+                uint32_t aimdCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 82ULL / 100ULL);
+                uint32_t targetCut = aimdCut;
+                if (measuredBps > 1500000u) {
+                    uint32_t rxCut = static_cast<uint32_t>(static_cast<uint64_t>(measuredBps) * 85ULL / 100ULL);
+                    targetCut = std::min(aimdCut, rxCut);
+                }
+                m_estBitrate = std::clamp<uint32_t>(targetCut, 3000000u, tierCeiling);
+                m_lastCutAt = now;
             }
-            uint32_t aimdCut = static_cast<uint32_t>(static_cast<uint64_t>(m_currentBitrate) * 82ULL / 100ULL);
-            if (measuredBps > 1500000u) {
-                uint32_t rxCut = static_cast<uint32_t>(static_cast<uint64_t>(measuredBps) * 85ULL / 100ULL);
-                target = std::min(aimdCut, rxCut);
-            } else {
-                target = aimdCut;
-            }
-            target = std::clamp<uint32_t>(target, 3000000u, tierCeiling);
         } else {
-            if (m_currentBitrate > tierCeiling) {
-                target = tierCeiling;
-            } else if ((now - m_lastOveruseAt) >= std::chrono::milliseconds(900) && isFg) {
-                target = std::min<uint32_t>(
+            if (m_estBitrate > tierCeiling) {
+                m_estBitrate = tierCeiling;
+            } else if ((now - m_lastOveruseAt) >= std::chrono::milliseconds(900) &&
+                       isFg &&
+                       (now - m_lastGrowAt) >= std::chrono::milliseconds(350)) {
+                m_estBitrate = std::min<uint32_t>(
                     tierCeiling,
-                    static_cast<uint32_t>(static_cast<uint64_t>(m_currentBitrate) * 108ULL / 100ULL + 500000ULL)
+                    static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 110ULL / 100ULL + 750000ULL)
                 );
+                m_lastGrowAt = now;
             }
         }
 
         if ((now - m_lastReconfigAt) < std::chrono::milliseconds(500)) {
             return false;
         }
-        bool bigChange = std::abs(static_cast<int64_t>(target) - static_cast<int64_t>(m_currentBitrate)) >=
-                         static_cast<int64_t>(std::max<uint32_t>(500000u, m_currentBitrate / 10u));
-        if (!bigChange) return false;
+        bool snapToCeiling = (m_estBitrate == tierCeiling && m_currentBitrate != tierCeiling);
+        bool snapToFloor = (m_estBitrate == 3000000u && m_currentBitrate != 3000000u);
+        bool bigChange = std::abs(static_cast<int64_t>(m_estBitrate) - static_cast<int64_t>(m_currentBitrate)) >=
+                         static_cast<int64_t>(std::max<uint32_t>(500000u, m_currentBitrate / 12u));
+        if (!bigChange && !snapToCeiling && !snapToFloor) return false;
 
-        m_currentBitrate = target;
-        m_bitrateAtomic.store(target, std::memory_order_relaxed);
+        m_currentBitrate = m_estBitrate;
+        m_bitrateAtomic.store(m_currentBitrate, std::memory_order_relaxed);
         m_lastReconfigAt = now;
-        outNewBitrate = target;
+        outNewBitrate = m_currentBitrate;
         return true;
     }
 
 private:
     bool m_isUsb = false;
+    bool m_isTailscaleIp = false;
     std::mutex m_mtx;
     uint32_t m_currentBitrate = 50000000u;
+    uint32_t m_estBitrate = 50000000u;
     uint32_t m_userCeiling = 50000000u;
     uint8_t m_tier = TIER_LAN;
     uint32_t m_minRttObservedUs = 0;
@@ -248,6 +268,8 @@ private:
     std::chrono::steady_clock::time_point m_lastFbAt{};
     std::chrono::steady_clock::time_point m_lastReconfigAt{};
     std::chrono::steady_clock::time_point m_lastOveruseAt{};
+    std::chrono::steady_clock::time_point m_lastCutAt{};
+    std::chrono::steady_clock::time_point m_lastGrowAt{};
     std::chrono::steady_clock::time_point m_lastRelayAt{};
     std::atomic<uint8_t> m_tierAtomic{ TIER_LAN };
     std::atomic<uint32_t> m_bitrateAtomic{ 50000000u };
@@ -1940,6 +1962,7 @@ private:
         bool wgcNeedsInitialBind = false;
 
         bool isWiredUsb = is_client_wired_usb(clientIp);
+        bool isTailscaleIp = !isWiredUsb && is_tailscale_cgnat_ip(clientIp);
         SocketTcpSnapshot initTcp = query_socket_tcp_info(s);
         uint32_t multiMonDefaultBr = (!isWiredUsb && enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000).size() >= 2 && bitrate == 50000000u)
             ? 30000000u : bitrate;
@@ -1951,8 +1974,11 @@ private:
         } else if (!isWiredUsb && initTcp.valid && initTcp.rttUs >= 12000u) {
             initTier = StreamAbrController::TIER_TAILSCALE_DIRECT;
             effectiveBitrate = std::min(multiMonDefaultBr, 30000000u);
+        } else if (isTailscaleIp) {
+            initTier = StreamAbrController::TIER_TAILSCALE_DIRECT;
+            effectiveBitrate = std::min(multiMonDefaultBr, 45000000u);
         }
-        auto abr = std::make_shared<StreamAbrController>(isWiredUsb, effectiveBitrate, bitrate, initTier);
+        auto abr = std::make_shared<StreamAbrController>(isWiredUsb, effectiveBitrate, bitrate, initTier, isTailscaleIp);
         VideoEncoder enc;
         winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
@@ -2827,9 +2853,18 @@ private:
                 uint32_t nextAbrBitrate = effectiveBitrate;
                 bool abrReconf = abr->evaluate_bitrate(now, evalTcp, lastSendMsSample, isFg, multiStreamCap, nextAbrBitrate);
                 if (encoderReady && (abrReconf || isFg != curIsFg)) {
+                    uint32_t prevBr = effectiveBitrate;
                     uint32_t applyBr = abrReconf ? nextAbrBitrate : abr->current_bitrate();
                     enc.reconfigure_bitrate_fps(applyBr, isFg ? fps : 30u);
                     effectiveBitrate = applyBr;
+                    if (abrReconf && HostLogger::instance().should_log_throttled("abr:" + streamKey, 400)) {
+                        DESK2XR_LOG_INFO("[abr] %s:%s tier=%u bitrate=%u -> %u bps (rtt=%uus inFlight=%u)",
+                                         type.c_str(), id.c_str(),
+                                         static_cast<unsigned>(abr->current_tier()),
+                                         prevBr, applyBr,
+                                         evalTcp.valid ? evalTcp.rttUs : 0u,
+                                         evalTcp.valid ? evalTcp.bytesInFlight : 0u);
+                    }
                 }
                 curIsFg = isFg;
             }
@@ -2879,7 +2914,7 @@ private:
                 }
                 DESK2XR_LOG_INFO("[stream] %s:%s reinit transport=%s codec=%s hw=%d encoder=%s %ux%u @ %u bps",
                                  type.c_str(), id.c_str(),
-                                 isWiredUsb ? "USB" : "LAN",
+                                 isWiredUsb ? "USB" : (isTailscaleIp ? "Tailscale" : "LAN"),
                                  enc.is_av1() ? "AV1" : (enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264")),
                                  enc.is_hardware() ? 1 : 0,
                                  enc.encoder_name().c_str(),

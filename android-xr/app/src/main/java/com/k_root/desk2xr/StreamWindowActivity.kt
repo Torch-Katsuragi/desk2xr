@@ -3014,7 +3014,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                 val linkTag = when {
                                     currentIsUsb || hostIp == "127.0.0.1" -> "USB"
                                     negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_WAN_RELAY -> "Relay"
-                                    negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_TAILSCALE_DIRECT -> "Tailscale"
+                                    (negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_TAILSCALE_DIRECT) ||
+                                        HostDiscovery.isTailscaleOrCgnatAddress(hostIp) -> "Tailscale"
                                     else -> "Wi-Fi"
                                 }
                                 val msg = if (negotiatedProtoV2 && avgEncMs > 0.05) {

@@ -690,6 +690,95 @@ int run_self_test() {
     }
     std::printf("PASS [GamepadViGEm]: Xbox 360 ViGEmBus protocol, 200ms neutral watchdog, rumble, & H2C KDE2 verified\n");
 
+    // Tailscale CGNAT detection, WAN/Relay tier escalation, BDP gating, and full >25Mbps AIMD recovery test
+    {
+        if (!is_tailscale_cgnat_ip("100.64.0.1") ||
+            !is_tailscale_cgnat_ip("100.100.50.25") ||
+            !is_tailscale_cgnat_ip("100.127.255.254") ||
+            is_tailscale_cgnat_ip("100.63.255.255") ||
+            is_tailscale_cgnat_ip("100.128.0.1") ||
+            is_tailscale_cgnat_ip("192.0.2.10") ||
+            is_tailscale_cgnat_ip("127.0.0.1")) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: is_tailscale_cgnat_ip boundary check failed\n");
+            return 28;
+        }
+
+        auto simNow = std::chrono::steady_clock::now();
+        StreamAbrController tsAbr(false, 45000000u, 50000000u, StreamAbrController::TIER_TAILSCALE_DIRECT, true);
+        uint32_t outBr = 0;
+
+        // Low-RTT Tailscale session must keep TIER_TAILSCALE_DIRECT (2) and <=45Mbps cap
+        SocketTcpSnapshot tsLowRtt{ true, 4000u, 3500u, 65536u, 10u };
+        tsAbr.evaluate_bitrate(simNow, tsLowRtt, 2.0, true, 50000000u, outBr);
+        if (tsAbr.current_tier() != StreamAbrController::TIER_TAILSCALE_DIRECT || tsAbr.current_bitrate() > 45000000u) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: low-RTT Tailscale tier/cap mismatch (tier=%u br=%u)\n",
+                         tsAbr.current_tier(), tsAbr.current_bitrate());
+            return 29;
+        }
+
+        // High RTT escalation to TIER_WAN_RELAY (3) clamping to <=18Mbps, then recovery back to Tailscale Direct
+        simNow += std::chrono::milliseconds(600);
+        SocketTcpSnapshot tsRelayTcp{ true, 65000u, 45000u, 65536u, 10u };
+        bool relayReconf = tsAbr.evaluate_bitrate(simNow, tsRelayTcp, 2.0, true, 50000000u, outBr);
+        if (!relayReconf || tsAbr.current_tier() != StreamAbrController::TIER_WAN_RELAY || tsAbr.current_bitrate() > 18000000u) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: relay escalation failed (reconf=%d tier=%u br=%u)\n",
+                         relayReconf ? 1 : 0, tsAbr.current_tier(), tsAbr.current_bitrate());
+            return 30;
+        }
+        simNow += std::chrono::milliseconds(1600);
+        tsAbr.evaluate_bitrate(simNow, tsLowRtt, 2.0, true, 50000000u, outBr);
+        if (tsAbr.current_tier() != StreamAbrController::TIER_TAILSCALE_DIRECT) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: relay -> Tailscale direct recovery failed (tier=%u)\n",
+                         tsAbr.current_tier());
+            return 31;
+        }
+
+        // Pre-encode BDP gating checks
+        SocketTcpSnapshot bloatedTcp{ true, 10000u, 10000u, 2000000u, 10u };
+        SocketTcpSnapshot clearTcp{ true, 10000u, 10000u, 32768u, 10u };
+        if (!tsAbr.should_gate_pre_encode(bloatedTcp, false) ||
+            tsAbr.should_gate_pre_encode(bloatedTcp, true) ||
+            tsAbr.should_gate_pre_encode(clearTcp, false)) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: pre-encode BDP gating check failed\n");
+            return 32;
+        }
+
+        // Congestion cut & full recovery back to 50Mbps user ceiling (verifying fix for >25Mbps plateau bug)
+        StreamAbrController lanAbr(false, 50000000u, 50000000u, StreamAbrController::TIER_LAN, false);
+        SocketTcpSnapshot lanCleanTcp{ true, 3000u, 2500u, 32768u, 10u };
+        D2xFeedbackPayload congFb{};
+        congFb.interval_ms = 200u;
+        congFb.rx_bytes_delta = 450000u; // ~18 Mbps observed
+        congFb.owd_slope_us_per_s = 60000;
+        congFb.decode_queue_depth = 5u;
+        for (int i = 0; i < 6; ++i) {
+            simNow += std::chrono::milliseconds(600);
+            lanAbr.on_client_feedback(congFb, simNow);
+            lanAbr.evaluate_bitrate(simNow, lanCleanTcp, 4.0, true, 50000000u, outBr);
+        }
+        if (lanAbr.current_bitrate() >= 24000000u) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: congestion cut insufficient (br=%u)\n", lanAbr.current_bitrate());
+            return 33;
+        }
+
+        D2xFeedbackPayload cleanFb{};
+        cleanFb.interval_ms = 200u;
+        cleanFb.rx_bytes_delta = 1250000u;
+        cleanFb.owd_slope_us_per_s = 0;
+        cleanFb.decode_queue_depth = 1u;
+        for (int i = 0; i < 25; ++i) {
+            simNow += std::chrono::milliseconds(400);
+            lanAbr.on_client_feedback(cleanFb, simNow);
+            lanAbr.evaluate_bitrate(simNow, lanCleanTcp, 2.0, true, 50000000u, outBr);
+        }
+        if (lanAbr.current_bitrate() != 50000000u) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: AIMD failed to recover to 50Mbps ceiling (br=%u)\n",
+                         lanAbr.current_bitrate());
+            return 34;
+        }
+        std::printf("PASS [TailscaleABR]: CGNAT detection, tier escalation, BDP gating, and full 50Mbps AIMD recovery verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

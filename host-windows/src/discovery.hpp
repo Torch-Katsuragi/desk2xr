@@ -154,6 +154,14 @@ inline bool is_wired_usb_client_ip(const std::string& clientIp) {
     return false;
 }
 
+inline bool is_tailscale_cgnat_ip(const std::string& ip) {
+    in_addr addr{};
+    if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) return false;
+    uint32_t hostOrder = ntohl(addr.s_addr);
+    // 100.64.0.0/10 -> mask 0xFFC00000 == 0x64400000 (100.64.0.0 .. 100.127.255.255)
+    return (hostOrder & 0xFFC00000u) == 0x64400000u;
+}
+
 inline std::string ipv4_list_to_json(const std::vector<std::string>& ips) {
     std::ostringstream oss;
     oss << "[";

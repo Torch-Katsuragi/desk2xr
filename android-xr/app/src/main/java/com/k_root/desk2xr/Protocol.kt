@@ -1,5 +1,10 @@
 package com.k_root.desk2xr
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -9,6 +14,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -270,6 +277,43 @@ object Desk2XRProtocol {
         return found.values.toList()
     }
 
+    private fun parseHostInfoJson(text: String, ip: String, port: Int, via: String? = null): DiscoveredHost? {
+        val json = JSONObject(text)
+        val id = json.optString("id", "").ifEmpty { "ip:$ip" }
+        val name = json.optString("name", ip).ifEmpty { ip }
+        val p = json.optInt("port", port)
+        val addrs = ArrayList<String>()
+        addrs.add(ip)
+        val arr = json.optJSONArray("addresses")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val a = arr.optString(i, "")
+                if (a.isNotEmpty() && a !in addrs) {
+                    addrs.add(a)
+                }
+            }
+        }
+        val usbWired = json.optBoolean("usb_wired", ip == "127.0.0.1")
+        val detectedVia = when {
+            ip == "127.0.0.1" -> "USB有線 (ADB)"
+            usbWired -> if (via != null && via.startsWith("USB")) via else "USB有線 (LAN)"
+            via != null -> via
+            HostDiscovery.isTailscaleOrCgnatAddress(ip) -> "Tailscale"
+            else -> "LAN"
+        }
+        return DiscoveredHost(
+            hostId = id,
+            ip = ip,
+            name = name,
+            port = p,
+            addresses = addrs,
+            via = detectedVia,
+            isUsbWired = usbWired || ip == "127.0.0.1" || detectedVia.startsWith("USB"),
+            version = json.optString("version", ""),
+            updateStatus = parseHostUpdateStatus(json),
+        )
+    }
+
     fun fetchHostInfo(ip: String, port: Int = DEFAULT_TCP_PORT, timeoutMs: Int = 600, via: String? = null): DiscoveredHost? {
         var conn: HttpURLConnection? = null
         return try {
@@ -282,44 +326,78 @@ object Desk2XRProtocol {
             }
             if (conn.responseCode !in 200..299) return null
             val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-            val json = JSONObject(text)
-            val id = json.optString("id", "").ifEmpty { "ip:$ip" }
-            val name = json.optString("name", ip).ifEmpty { ip }
-            val p = json.optInt("port", port)
-            val addrs = ArrayList<String>()
-            addrs.add(ip)
-            val arr = json.optJSONArray("addresses")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val a = arr.optString(i, "")
-                    if (a.isNotEmpty() && a !in addrs) {
-                        addrs.add(a)
-                    }
-                }
-            }
-            val usbWired = json.optBoolean("usb_wired", ip == "127.0.0.1")
-            val detectedVia = when {
-                ip == "127.0.0.1" -> "USB有線 (ADB)"
-                usbWired -> if (via != null && via.startsWith("USB")) via else "USB有線 (LAN)"
-                via != null -> via
-                ip.startsWith("100.") -> "Tailscale"
-                else -> "LAN"
-            }
-            DiscoveredHost(
-                hostId = id,
-                ip = ip,
-                name = name,
-                port = p,
-                addresses = addrs,
-                via = detectedVia,
-                isUsbWired = usbWired || ip == "127.0.0.1" || detectedVia.startsWith("USB"),
-                version = json.optString("version", ""),
-                updateStatus = parseHostUpdateStatus(json),
-            )
+            parseHostInfoJson(text, ip, port, via)
         } catch (_: Exception) {
             null
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    suspend fun fetchHostInfoCancellable(
+        ip: String,
+        port: Int = DEFAULT_TCP_PORT,
+        timeoutMs: Int = 600,
+        via: String? = null,
+    ): DiscoveredHost? = withContext(Dispatchers.IO) {
+        val sock = Socket()
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                try { sock.close() } catch (_: Exception) {}
+            }
+        }
+        try {
+            sock.connect(InetSocketAddress(ip, port), timeoutMs)
+            sock.soTimeout = timeoutMs
+            val out = sock.getOutputStream()
+            val req = "GET /api/info HTTP/1.1\r\nHost: $ip:$port\r\nConnection: close\r\n\r\n"
+            out.write(req.toByteArray(Charsets.US_ASCII))
+            out.flush()
+
+            val input = sock.getInputStream()
+            val raw = ByteArrayOutputStream(1024)
+            val tmp = ByteArray(1024)
+            var headerEndIdx = -1
+            var contentLength = -1
+            while (raw.size() < 16384) {
+                val n = input.read(tmp)
+                if (n <= 0) break
+                raw.write(tmp, 0, n)
+                val bytes = raw.toByteArray()
+                if (headerEndIdx < 0) {
+                    for (i in 0..(bytes.size - 4)) {
+                        if (bytes[i] == '\r'.code.toByte() &&
+                            bytes[i + 1] == '\n'.code.toByte() &&
+                            bytes[i + 2] == '\r'.code.toByte() &&
+                            bytes[i + 3] == '\n'.code.toByte()
+                        ) {
+                            headerEndIdx = i + 4
+                            val headStr = String(bytes, 0, i, Charsets.US_ASCII)
+                            val clMatch = Regex("(?im)^Content-Length:\\s*(\\d+)").find(headStr)
+                            contentLength = clMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+                            break
+                        }
+                    }
+                }
+                if (headerEndIdx >= 0 && contentLength >= 0 && (bytes.size - headerEndIdx) >= contentLength) {
+                    break
+                }
+            }
+            val bytes = raw.toByteArray()
+            if (headerEndIdx < 0) return@withContext null
+            val headerStr = String(bytes, 0, headerEndIdx - 4, Charsets.US_ASCII)
+            val statusCode = headerStr.lineSequence().firstOrNull()?.trim()?.split(' ')?.getOrNull(1)?.toIntOrNull()
+            if (statusCode == null || statusCode !in 200..299) return@withContext null
+            val bodyLen = if (contentLength >= 0) minOf(contentLength, bytes.size - headerEndIdx) else (bytes.size - headerEndIdx)
+            val bodyStr = String(bytes, headerEndIdx, bodyLen, Charsets.UTF_8)
+            parseHostInfoJson(bodyStr, ip, port, via)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            cancelHandle?.dispose()
+            try { sock.close() } catch (_: Exception) {}
         }
     }
 

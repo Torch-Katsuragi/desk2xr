@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -618,7 +619,7 @@ object HostDiscovery {
     fun transportRank(h: DiscoveredHost): Int {
         if (h.isUsbWired && h.ip != "127.0.0.1") return 0
         if (h.ip == "127.0.0.1") return 1
-        if (!h.ip.startsWith("100.")) return 2
+        if (!isTailscaleOrCgnatAddress(h.ip)) return 2
         return 3
     }
 
@@ -715,19 +716,41 @@ object HostDiscovery {
     }
 
     suspend fun probeSavedHostFast(host: SavedHost, timeoutMs: Int = 650): DiscoveredHost? = withContext(Dispatchers.IO) {
-        val candidates = host.addresses.distinct()
+        val (tsAddrs, lanAddrs) = host.addresses.distinct().partition { isTailscaleOrCgnatAddress(it) }
         coroutineScope {
             val usbJob = async { probeUsbFast(host.hostId, host.port) }
-            val addrJobs = candidates.map { addr ->
+            val lanJobs = lanAddrs.map { addr ->
                 async {
-                    val toMs = if (isTailscaleOrCgnatAddress(addr)) maxOf(timeoutMs, 2500) else timeoutMs
-                    Desk2XRProtocol.fetchHostInfo(addr, host.port, toMs)
+                    Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, timeoutMs)
                 }
             }
-            val results = (listOf(usbJob.await()) + addrJobs.awaitAll())
-                .filterNotNull()
-                .filter { host.hostId.startsWith("ip:") || it.hostId == host.hostId }
-            results.minByOrNull { transportRank(it) }
+            val tsJobs = tsAddrs.map { addr ->
+                async {
+                    Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, maxOf(timeoutMs, 2500))
+                }
+            }
+
+            fun matchesSavedHost(h: DiscoveredHost?): DiscoveredHost? =
+                h?.takeIf { host.hostId.startsWith("ip:") || it.hostId == host.hostId }
+
+            val usbHit = matchesSavedHost(usbJob.await())
+            if (usbHit != null) {
+                lanJobs.forEach { it.cancel() }
+                tsJobs.forEach { it.cancel() }
+                return@coroutineScope usbHit
+            }
+
+            val lanHit = lanJobs.awaitAll()
+                .mapNotNull(::matchesSavedHost)
+                .minByOrNull { transportRank(it) }
+            if (lanHit != null) {
+                tsJobs.forEach { it.cancel() }
+                return@coroutineScope lanHit
+            }
+
+            tsJobs.awaitAll()
+                .mapNotNull(::matchesSavedHost)
+                .minByOrNull { transportRank(it) }
         }
     }
 
@@ -737,6 +760,12 @@ object HostDiscovery {
         includeSubnetSweepFallback: Boolean = true,
     ): List<DiscoveredHost> = withContext(Dispatchers.IO) {
         val found = ConcurrentHashMap<String, DiscoveredHost>()
+        val pendingTsJobsByHost = ConcurrentHashMap<String, MutableList<Deferred<*>>>()
+        fun cancelPendingTailscaleForHost(hostId: String) {
+            pendingTsJobsByHost.remove(hostId)?.forEach { job ->
+                try { job.cancel() } catch (_: Exception) {}
+            }
+        }
         fun record(h: DiscoveredHost) {
             found.compute(h.hostId) { _, prev ->
                 if (prev == null) {
@@ -755,6 +784,9 @@ object HostDiscovery {
                         isUsbWired = bestUsb,
                     )
                 }
+            }
+            if (transportRank(h) <= 2) {
+                cancelPendingTailscaleForHost(h.hostId)
             }
         }
 
@@ -793,17 +825,38 @@ object HostDiscovery {
                     }
                 }
 
-                // 1. Saved host address probe (parallel Happy Eyeballs: LAN 700ms, Tailscale/DNS 2500ms)
+                // 1. Saved host address probe (parallel Happy Eyeballs: cancel slow Tailscale socket once USB/LAN hits)
                 val savedJob = launch {
-                    val addrsToProbe = savedHosts.flatMap { sh ->
-                        sh.addresses.map { it to sh.port }
-                    }.distinct()
-                    addrsToProbe.map { (addr, port) ->
-                        async {
-                            val toMs = if (isTailscaleOrCgnatAddress(addr)) 2500 else 700
-                            Desk2XRProtocol.fetchHostInfo(addr, port, toMs)?.let { record(it) }
+                    savedHosts.map { sh ->
+                        launch {
+                            val (tsAddrs, lanAddrs) = sh.addresses.distinct().partition { isTailscaleOrCgnatAddress(it) }
+                            val tsJobs = tsAddrs.map { addr ->
+                                async {
+                                    Desk2XRProtocol.fetchHostInfoCancellable(addr, sh.port, 2500)?.let { record(it) }
+                                }
+                            }
+                            if (tsJobs.isNotEmpty()) {
+                                val list = pendingTsJobsByHost.computeIfAbsent(sh.hostId) {
+                                    java.util.Collections.synchronizedList(ArrayList())
+                                }
+                                list.addAll(tsJobs)
+                                found[sh.hostId]?.let { existing ->
+                                    if (transportRank(existing) <= 2) {
+                                        cancelPendingTailscaleForHost(sh.hostId)
+                                    }
+                                }
+                            }
+                            val lanHits = lanAddrs.map { addr ->
+                                async {
+                                    Desk2XRProtocol.fetchHostInfoCancellable(addr, sh.port, 700)?.also { record(it) }
+                                }
+                            }.awaitAll().filterNotNull()
+                            if (lanHits.isNotEmpty()) {
+                                cancelPendingTailscaleForHost(sh.hostId)
+                            }
+                            tsJobs.forEach { it.join() }
                         }
-                    }.awaitAll()
+                    }.forEach { it.join() }
                 }
 
                 // 2. Android NsdManager mDNS discovery (_desk2xr._tcp.)
