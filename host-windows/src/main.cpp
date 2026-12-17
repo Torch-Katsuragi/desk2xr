@@ -990,6 +990,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    desk2xr::HostLogger::instance().shutdown();
     Gdiplus::GdiplusShutdown(gdiplusToken);
     MFShutdown();
     WSACleanup();

@@ -2185,16 +2185,23 @@ class LauncherActivity : AppCompatActivity() {
         } ?: candidates.first()
     }
 
-    private fun refreshOnlineHostsQuietly(includeSubnetSweep: Boolean = false) {
+    private fun refreshOnlineHostsQuietly(
+        includeSubnetSweep: Boolean = false,
+        unicastSavedOnly: Boolean = false,
+    ) {
         if (!onlineScanInFlight.compareAndSet(false, true)) return
         scope.launch {
             try {
                 val allSaved = HostStore.loadAll(prefs)
-                val found = HostDiscovery.discoverAll(
-                    this@LauncherActivity,
-                    allSaved,
-                    includeSubnetSweepFallback = includeSubnetSweep
-                )
+                val found = if (unicastSavedOnly && allSaved.isNotEmpty()) {
+                    HostDiscovery.probeSavedHostsOnly(allSaved)
+                } else {
+                    HostDiscovery.discoverAll(
+                        this@LauncherActivity,
+                        allSaved,
+                        includeSubnetSweepFallback = includeSubnetSweep
+                    )
+                }
                 discoveredHosts = found
                 isInitialHostSearching = false
                 updateHostTabsUi()
@@ -4957,7 +4964,11 @@ class LauncherActivity : AppCompatActivity() {
                 val curKey = currentHostKey()
                 if (heartTick % 3 == 0) {
                     if (isActivityVisible) {
-                        refreshOnlineHostsQuietly(includeSubnetSweep = false)
+                        val hasActiveStream = StreamWindowRegistry.activeHostKeys().isNotEmpty()
+                        refreshOnlineHostsQuietly(
+                            includeSubnetSweep = false,
+                            unicastSavedOnly = hasActiveStream || isCurrentHostConnected
+                        )
                     }
                     val bgKeys = StreamWindowRegistry.activeHostKeys().filter { it.isNotEmpty() && it != curKey }
                     if (bgKeys.isNotEmpty()) {

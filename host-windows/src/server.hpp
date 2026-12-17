@@ -1686,6 +1686,7 @@ private:
             if (maxLines <= 0) maxLines = 200;
             maxLines = std::clamp(maxLines, 10, 1000);
 
+            HostLogger::instance().flush(40);
             std::string pdDir = get_programdata_desk2xr_dir();
             std::wstring pdDirW = utf8_to_wide_log(pdDir);
             std::string hostTail = read_log_file_tail_utf8(HostLogger::instance().log_path_w(), static_cast<size_t>(maxLines));

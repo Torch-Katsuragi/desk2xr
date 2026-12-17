@@ -650,35 +650,11 @@ object HostDiscovery {
         return prefixes.toList()
     }
 
-    private fun readUsbArpNeighbors(): List<String> {
-        val ips = LinkedHashSet<String>()
-        try {
-            val file = java.io.File("/proc/net/arp")
-            if (!file.exists()) return emptyList()
-            file.forEachLine { line ->
-                val cols = line.trim().split(Regex("\\s+"))
-                if (cols.size >= 6) {
-                    val ip = cols[0]
-                    val dev = cols[5].lowercase()
-                    if (ip != "IP" && (dev.startsWith("usb") || dev.startsWith("ncm") ||
-                            dev.startsWith("rndis") || dev.startsWith("eth") || dev.startsWith("p2p"))) {
-                        ips.add(ip)
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return ips.toList()
-    }
-
     suspend fun probeUsbFast(
         expectedHostId: String? = null,
         port: Int = Desk2XRProtocol.DEFAULT_TCP_PORT,
     ): DiscoveredHost? = withContext(Dispatchers.IO) {
         val candidates = LinkedHashMap<String, String>()
-        for (arpIp in readUsbArpNeighbors()) {
-            candidates[arpIp] = "USB有線 (NCM/LAN)"
-        }
         for (prefix in detectUsbInterfaceSubnets()) {
             for (tail in listOf("1", "2", "100", "129")) {
                 candidates.putIfAbsent("$prefix$tail", "USB有線 (NCM/LAN)")
@@ -751,6 +727,24 @@ object HostDiscovery {
             tsJobs.awaitAll()
                 .mapNotNull(::matchesSavedHost)
                 .minByOrNull { transportRank(it) }
+        }
+    }
+
+    suspend fun probeSavedHostsOnly(
+        savedHosts: List<SavedHost>,
+        timeoutMs: Int = 650,
+    ): List<DiscoveredHost> = withContext(Dispatchers.IO) {
+        if (savedHosts.isEmpty()) return@withContext emptyList()
+        coroutineScope {
+            savedHosts.map { sh ->
+                async { probeSavedHostFast(sh, timeoutMs) }
+            }.awaitAll()
+                .filterNotNull()
+                .distinctBy { it.hostId }
+                .sortedWith(
+                    compareBy<DiscoveredHost> { transportRank(it) }
+                        .thenBy { it.name.lowercase() }
+                )
         }
     }
 

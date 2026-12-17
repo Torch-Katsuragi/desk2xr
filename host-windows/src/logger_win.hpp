@@ -7,12 +7,16 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -124,8 +128,7 @@ public:
     }
 
     void init(const std::string& dataDirUtf8, const wchar_t* baseNameW = L"desk2xr-host") {
-        std::lock_guard<std::mutex> lk(mu_);
-        close_unlocked();
+        shutdown();
 
         std::wstring baseW = utf8_to_wide_log(dataDirUtf8);
         if (baseW.empty()) {
@@ -145,24 +148,60 @@ public:
         CreateDirectoryW(logsDirW.c_str(), nullptr);
 
         std::wstring logName = (baseNameW && *baseNameW) ? baseNameW : L"desk2xr-host";
-        logDirW_ = logsDirW;
-        logPathW_ = logsDirW + L"\\" + logName + L".log";
-        prevLogPathW_ = logsDirW + L"\\" + logName + L".prev.log";
+        {
+            std::lock_guard<std::mutex> flk(fileMu_);
+            logDirW_ = logsDirW;
+            logPathW_ = logsDirW + L"\\" + logName + L".log";
+            prevLogPathW_ = logsDirW + L"\\" + logName + L".prev.log";
+            bytesWrittenSinceCheck_ = 0;
+            rotate_if_needed_unlocked();
+            file_ = _wfopen(logPathW_.c_str(), L"ab");
+        }
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            cachedLogPathW_ = logPathW_;
+            queue_.clear();
+            droppedLines_ = 0;
+            enqueuedSeq_ = 0;
+            flushedSeq_ = 0;
+            stopWriter_ = false;
+            initialized_ = true;
+            writerThread_ = std::thread([this]() { writer_loop(); });
+        }
+    }
 
-        rotate_if_needed_unlocked();
-        file_ = _wfopen(logPathW_.c_str(), L"ab");
-        initialized_ = true;
+    void flush(int timeoutMs = 50) {
+        std::unique_lock<std::mutex> qlk(queueMu_);
+        if (!initialized_) return;
+        uint64_t targetSeq = enqueuedSeq_;
+        if (flushedSeq_ >= targetSeq) return;
+        flushCv_.wait_for(qlk, std::chrono::milliseconds(std::max(1, timeoutMs)), [this, targetSeq]() {
+            return flushedSeq_ >= targetSeq || !initialized_ || stopWriter_;
+        });
     }
 
     void shutdown() {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::thread toJoin;
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            stopWriter_ = true;
+            initialized_ = false;
+            if (writerThread_.joinable()) {
+                toJoin = std::move(writerThread_);
+            }
+        }
+        cv_.notify_all();
+        flushCv_.notify_all();
+        if (toJoin.joinable()) {
+            toJoin.join();
+        }
+        std::lock_guard<std::mutex> flk(fileMu_);
         close_unlocked();
-        initialized_ = false;
     }
 
     std::wstring log_path_w() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return logPathW_;
+        std::lock_guard<std::mutex> qlk(queueMu_);
+        return cachedLogPathW_;
     }
 
     std::string log_path_utf8() const {
@@ -259,7 +298,7 @@ public:
 
     bool should_log_throttled(const std::string& throttleKey, int intervalMs) {
         auto now = std::chrono::steady_clock::now();
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(throttleMu_);
         auto it = throttleLast_.find(throttleKey);
         if (it != throttleLast_.end()) {
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count();
@@ -294,44 +333,120 @@ public:
             std::vsnprintf(msgBuf.data(), msgBuf.size(), fmt, args);
         }
 
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        char linePrefix[64]{};
-        std::snprintf(linePrefix, sizeof(linePrefix), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [%s] ",
-                      st.wYear, st.wMonth, st.wDay,
-                      st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                      level ? level : "INFO");
+        const bool isWarnOrErr = level && (level[0] == 'W' || level[0] == 'E');
+        std::string fullLine;
+        bool queued = false;
+        {
+            std::unique_lock<std::mutex> qlk(queueMu_);
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            char linePrefix[64]{};
+            std::snprintf(linePrefix, sizeof(linePrefix), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [%s] ",
+                          st.wYear, st.wMonth, st.wDay,
+                          st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                          level ? level : "INFO");
+            fullLine.reserve(std::strlen(linePrefix) + std::strlen(msgBuf.data()) + 2u);
+            fullLine.append(linePrefix);
+            fullLine.append(msgBuf.data());
+            fullLine.push_back('\n');
 
-        std::string fullLine = std::string(linePrefix) + msgBuf.data() + "\n";
-
-        std::lock_guard<std::mutex> lk(mu_);
-        if (initialized_ && !file_ && !logPathW_.empty()) {
-            file_ = _wfopen(logPathW_.c_str(), L"ab");
-        }
-        if (file_) {
-            if (bytesWrittenSinceCheck_ >= 65536) {
-                bytesWrittenSinceCheck_ = 0;
-                rotate_if_needed_unlocked();
-                if (!file_) {
-                    file_ = _wfopen(logPathW_.c_str(), L"ab");
+            if (initialized_ && !stopWriter_) {
+                if (queue_.size() >= kMaxQueuedLines) {
+                    queue_.pop_front();
+                    ++droppedLines_;
                 }
-            }
-            if (file_) {
-                std::fwrite(fullLine.data(), 1, fullLine.size(), file_);
-                std::fflush(file_);
-                bytesWrittenSinceCheck_ += fullLine.size();
+                const uint64_t seq = ++enqueuedSeq_;
+                queue_.push_back(LogEntry{ std::move(fullLine), isWarnOrErr, seq });
+                queued = true;
             }
         }
+        if (queued) {
+            cv_.notify_one();
+            return;
+        }
 
-        bool isWarnOrErr = level && (level[0] == 'W' || level[0] == 'E');
         FILE* consoleOut = isWarnOrErr ? stderr : stdout;
         std::fwrite(fullLine.data(), 1, fullLine.size(), consoleOut);
         std::fflush(consoleOut);
     }
 
 private:
+    struct LogEntry {
+        std::string line;
+        bool isWarnOrErr = false;
+        uint64_t seq = 0;
+    };
+    static constexpr size_t kMaxQueuedLines = 4096;
+
     HostLogger() = default;
     ~HostLogger() { shutdown(); }
+
+    void writer_loop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::vector<LogEntry> batch;
+        batch.reserve(64);
+        for (;;) {
+            batch.clear();
+            size_t dropped = 0;
+            {
+                std::unique_lock<std::mutex> qlk(queueMu_);
+                cv_.wait(qlk, [this]() { return stopWriter_ || !queue_.empty(); });
+                if (queue_.empty() && stopWriter_) {
+                    break;
+                }
+                while (!queue_.empty()) {
+                    batch.push_back(std::move(queue_.front()));
+                    queue_.pop_front();
+                }
+                dropped = droppedLines_;
+                droppedLines_ = 0;
+            }
+            if (batch.empty()) continue;
+
+            {
+                std::lock_guard<std::mutex> flk(fileMu_);
+                if (!file_ && !logPathW_.empty()) {
+                    file_ = _wfopen(logPathW_.c_str(), L"ab");
+                }
+                if (file_ && dropped > 0) {
+                    char dropNotice[96]{};
+                    std::snprintf(dropNotice, sizeof(dropNotice),
+                                  "[WARN] [logger] dropped %zu lines during disk stall\n", dropped);
+                    std::fwrite(dropNotice, 1, std::strlen(dropNotice), file_);
+                }
+                for (const auto& item : batch) {
+                    if (file_) {
+                        if (bytesWrittenSinceCheck_ >= 65536) {
+                            bytesWrittenSinceCheck_ = 0;
+                            rotate_if_needed_unlocked();
+                            if (!file_) {
+                                file_ = _wfopen(logPathW_.c_str(), L"ab");
+                            }
+                        }
+                        if (file_) {
+                            std::fwrite(item.line.data(), 1, item.line.size(), file_);
+                            bytesWrittenSinceCheck_ += item.line.size();
+                        }
+                    }
+                    FILE* consoleOut = item.isWarnOrErr ? stderr : stdout;
+                    std::fwrite(item.line.data(), 1, item.line.size(), consoleOut);
+                }
+                if (file_) {
+                    std::fflush(file_);
+                }
+                std::fflush(stdout);
+                std::fflush(stderr);
+            }
+
+            {
+                std::lock_guard<std::mutex> qlk(queueMu_);
+                if (batch.back().seq > flushedSeq_) {
+                    flushedSeq_ = batch.back().seq;
+                }
+            }
+            flushCv_.notify_all();
+        }
+    }
 
     void close_unlocked() {
         if (file_) {
@@ -353,13 +468,26 @@ private:
         MoveFileExW(logPathW_.c_str(), prevLogPathW_.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 
-    mutable std::mutex mu_;
-    FILE* file_ = nullptr;
+    mutable std::mutex queueMu_;
+    std::condition_variable cv_;
+    std::condition_variable flushCv_;
+    std::deque<LogEntry> queue_;
+    size_t droppedLines_ = 0;
+    uint64_t enqueuedSeq_ = 0;
+    uint64_t flushedSeq_ = 0;
     bool initialized_ = false;
+    bool stopWriter_ = false;
+    std::thread writerThread_;
+    std::wstring cachedLogPathW_;
+
+    std::mutex fileMu_;
+    FILE* file_ = nullptr;
     size_t bytesWrittenSinceCheck_ = 0;
     std::wstring logDirW_;
     std::wstring logPathW_;
     std::wstring prevLogPathW_;
+
+    std::mutex throttleMu_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> throttleLast_;
 };
 
@@ -377,14 +505,27 @@ inline bool test_logger_self_test() {
 
     HostLogger::instance().init(wide_to_utf8_log(testDirW), L"desk2xr-selftest");
     HostLogger::instance().write("INFO", "self-test logger probe: %s", arch.c_str());
+    {
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([t]() {
+                for (int i = 0; i < 25; ++i) {
+                    HostLogger::instance().write("INFO", "async-burst t=%d i=%d", t, i);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    }
+    HostLogger::instance().flush(1000);
     HostLogger::instance().write("INFO", "self-test tail line 2");
     std::wstring logFile = HostLogger::instance().log_path_w();
     HostLogger::instance().shutdown();
 
     bool ok = false;
-    std::string content = read_log_file_tail_utf8(logFile, 10, 4096);
+    std::string content = read_log_file_tail_utf8(logFile, 120, 16384);
     std::string tail1 = read_log_file_tail_utf8(logFile, 1, 4096);
     ok = (content.find("self-test logger probe") != std::string::npos) &&
+         (content.find("async-burst t=3 i=24") != std::string::npos) &&
          (content.find("[INFO]") != std::string::npos) &&
          (tail1.find("self-test tail line 2") != std::string::npos) &&
          (tail1.find("self-test logger probe") == std::string::npos);

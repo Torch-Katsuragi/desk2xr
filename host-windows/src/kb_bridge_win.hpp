@@ -752,7 +752,9 @@ private:
                             return 0;
                         }
                         lastTap = nowMs;
-                        DESK2XR_LOG_INFO("[kb] raw ime tap vk=0x%02X sc=0x%02X", vk, sc);
+                        if (HostLogger::instance().should_log_throttled("kb_raw_ime", 1000)) {
+                            DESK2XR_LOG_INFO("[kb] raw ime tap vk=0x%02X sc=0x%02X", vk, sc);
+                        }
                         uint16_t argDown = static_cast<uint16_t>(vk | 0x0100u | (isExt ? 0x0200u : 0u));
                         uint16_t argUp   = static_cast<uint16_t>(vk | (isExt ? 0x0200u : 0u));
                         self->send_packet(KDK_CMD_RAW_KEY, argDown, std::string(scBuf, 2));
@@ -760,7 +762,9 @@ private:
                         return 0;
                     }
                     if (is_jis_toggle_tap_vk(vk) || vk == VK_CAPITAL) {
-                        DESK2XR_LOG_INFO("[kb] raw ime key vk=0x%02X sc=0x%02X down=%d", vk, sc, isDown ? 1 : 0);
+                        if (HostLogger::instance().should_log_throttled("kb_raw_ime", 1000)) {
+                            DESK2XR_LOG_INFO("[kb] raw ime key vk=0x%02X sc=0x%02X down=%d", vk, sc, isDown ? 1 : 0);
+                        }
                     }
                     uint16_t arg1 = static_cast<uint16_t>(vk | (isDown ? 0x0100u : 0u) | (isExt ? 0x0200u : 0u));
                     self->send_packet(KDK_CMD_RAW_KEY, arg1, std::string(scBuf, 2));
