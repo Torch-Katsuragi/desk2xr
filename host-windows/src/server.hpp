@@ -14,6 +14,7 @@
 #include "encoder_nvenc.hpp"
 #include "input.hpp"
 #include "input_crypto_win.hpp"
+#include "gamepad_vigem_win.hpp"
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
@@ -686,6 +687,7 @@ public:
 
     void stop() {
         m_stop.store(true);
+        m_gamepadCtrl.unplug_all();
         m_clearTypeGuard.restore();
         ClipboardWatcher::instance().stop();
         ScreenToolsManager::instance().stop();
@@ -873,6 +875,15 @@ private:
                                     } else {
                                         m_deckCtrl.apply_state(dk.latched_mods, dk.locked_mods, nowTp);
                                     }
+                                } else if (u2h.chan == D2X_CHAN_GAMEPAD &&
+                                           u2h.type == D2X_TYPE_GAMEPAD_STATE &&
+                                           plain.size() == sizeof(D2xGamepadPayload)) {
+                                    D2xGamepadPayload gp{};
+                                    std::memcpy(&gp, plain.data(), sizeof(gp));
+                                    if (target->streamSessionId != 0) {
+                                        m_lastGamepadStreamId.store(target->streamSessionId, std::memory_order_relaxed);
+                                    }
+                                    m_gamepadCtrl.apply_snapshot(gp, std::chrono::steady_clock::now());
                                 }
                             }
                         }
@@ -1627,6 +1638,7 @@ private:
 
         if (method == "POST" && path == "/api/session/disconnect") {
             clear_all_video_stream_focus();
+            m_gamepadCtrl.unplug_all();
             m_grayscaleAaRequested.store(false, std::memory_order_relaxed);
             m_clearTypeGuard.restore();
             PcKeyboardBridgeSession::request_stop_from_host();
@@ -2000,11 +2012,13 @@ private:
         std::array<uint8_t, 32> aesKey{};
         InputAesGcmCipher tcpCipher;
         V2SessionCiphers tcpV2;
+        V2SessionCiphers tcpH2C;
         if (reqAesGcm && !authToken.empty() && generate_random_nonce_hex(encNonceHex) &&
             derive_input_aes256_key(authToken, encNonceHex, aesKey) && tcpCipher.init(aesKey)) {
             encEnabled = true;
             if (reqProtoV2 && tcpV2.init(authToken, encNonceHex, D2X_DIR_C2H)) {
                 useProtoV2 = true;
+                tcpH2C.init(authToken, encNonceHex, D2X_DIR_H2C);
             }
         }
 
@@ -2070,6 +2084,7 @@ private:
         std::atomic<int64_t> unfocusedSinceMs{ 0 };
         HeldKeysTracker heldKeys;
         const uint64_t streamSessionId = m_nextStreamSessionId.fetch_add(1);
+        udpTarget->streamSessionId = streamSessionId;
         std::atomic<HMONITOR> liveHmon{ targetHmon };
         std::atomic<bool> streamShowingSecure{ false };
         std::mutex secureGeomMtx;
@@ -2122,6 +2137,7 @@ private:
             TouchInjector& touch;
             uint64_t touchSessionId;
             DeckModifierController& deckCtrl;
+            GamepadController& gamepadCtrl;
             ClearTypeGrayscaleGuard& clearTypeGuard;
             std::shared_ptr<UdpStreamTarget> udpTarget;
             std::thread readerThread;
@@ -2157,12 +2173,13 @@ private:
                 }
                 if (!anyVideoLeft) {
                     deckCtrl.release_all();
+                    gamepadCtrl.unplug_all();
                     clearTypeGuard.restore();
                 }
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_clearTypeGuard, udpTarget };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, m_clearTypeGuard, udpTarget };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -2223,6 +2240,13 @@ private:
                                     } else {
                                         m_deckCtrl.apply_state(dk.latched_mods, dk.locked_mods, nowTp);
                                     }
+                                } else if (k2h.chan == D2X_CHAN_GAMEPAD &&
+                                           k2h.type == D2X_TYPE_GAMEPAD_STATE &&
+                                           plain.size() == sizeof(D2xGamepadPayload)) {
+                                    D2xGamepadPayload gp{};
+                                    std::memcpy(&gp, plain.data(), sizeof(gp));
+                                    m_lastGamepadStreamId.store(streamSessionId, std::memory_order_relaxed);
+                                    m_gamepadCtrl.apply_snapshot(gp, std::chrono::steady_clock::now());
                                 }
                             }
                         }
@@ -2452,8 +2476,35 @@ private:
         };
 
         bool sentShutdownFlag = false;
+        uint64_t h2cGamepadSeq = 1;
+        uint64_t seenGamepadFbSeq = m_gamepadCtrl.current_feedback_seq();
         while (sessionAlive.load() && !m_stop.load()) {
-            m_deckCtrl.tick_watchdog(std::chrono::steady_clock::now());
+            const auto loopNowTp = std::chrono::steady_clock::now();
+            m_deckCtrl.tick_watchdog(loopNowTp);
+            m_gamepadCtrl.tick_watchdog(loopNowTp);
+            if (useProtoV2 && tcpH2C.is_ready()) {
+                uint64_t gpSid = m_lastGamepadStreamId.load(std::memory_order_relaxed);
+                bool isCarrier = (gpSid == streamSessionId) ||
+                                 (gpSid == 0 && clientWindowFocused.load(std::memory_order_relaxed));
+                if (isCarrier) {
+                    D2xGamepadFeedbackPayload gpFb{};
+                    while (m_gamepadCtrl.poll_feedback(seenGamepadFbSeq, gpFb)) {
+                        if (auto* gpCh = tcpH2C.channel(D2X_CHAN_GAMEPAD)) {
+                            std::vector<uint8_t> frame;
+                            if (gpCh->encrypt_kde2(D2X_TYPE_GAMEPAD_FEEDBACK, 0, h2cGamepadSeq++,
+                                                   reinterpret_cast<const uint8_t*>(&gpFb), sizeof(gpFb), frame)) {
+                                if (!send_all(s, frame.data(), frame.size())) {
+                                    sessionAlive.store(false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!sessionAlive.load()) break;
+                } else {
+                    seenGamepadFbSeq = m_gamepadCtrl.current_feedback_seq();
+                }
+            }
             if (!clientWindowFocused.load(std::memory_order_relaxed) &&
                 !m_anyVideoStreamFocused.load(std::memory_order_relaxed) &&
                 heldKeys.held_count() > 0) {
@@ -2534,8 +2585,12 @@ private:
                             );
                             EncodedFrame ef;
                             if (enc.encode_bgra(frameCopy.get(), curW, curH, ptsUs, ef)) {
-                                uint16_t fl = static_cast<uint16_t>((ef.is_keyframe ? 1 : 0) | (ef.is_hevc ? 4 : 0) | (ef.is_10bit ? 8 : 0));
-                                uint8_t cid = ef.is_hevc ? (ef.is_10bit ? 2u : 1u) : 0u;
+                                uint16_t fl = static_cast<uint16_t>(
+                                    (ef.is_keyframe ? 1 : 0) |
+                                    (ef.is_hevc ? 4 : 0) |
+                                    (ef.is_10bit ? 8 : 0) |
+                                    (ef.is_av1 ? KDV_FLAG_AV1 : 0));
+                                uint8_t cid = ef.is_av1 ? 3u : (ef.is_hevc ? (ef.is_10bit ? 2u : 1u) : 0u);
                                 if (!sendVideoPacket(fl, ef.width, ef.height, ef.pts_us,
                                                      ef.data.data(), static_cast<uint32_t>(ef.data.size()), cid)) {
                                     sessionAlive.store(false);
@@ -3029,6 +3084,7 @@ private:
 
     struct UdpStreamTarget {
         uint64_t key = 0;
+        uint64_t streamSessionId = 0;
         std::atomic<bool> alive{ true };
         std::atomic<uint32_t> lastSeq{ 0 };
         std::atomic<int64_t> lastInputMs{ 0 };
@@ -3073,6 +3129,8 @@ private:
     WgcThumbnailManager m_thumbMgr;
     TouchInjector m_touchInjector;
     DeckModifierController m_deckCtrl;
+    GamepadController m_gamepadCtrl;
+    std::atomic<uint64_t> m_lastGamepadStreamId{ 0 };
     std::atomic<uint64_t> m_nextStreamSessionId{ 1 };
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;

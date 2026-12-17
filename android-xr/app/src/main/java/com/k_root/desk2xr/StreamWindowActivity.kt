@@ -101,6 +101,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var deckAltTabBtn: TextView? = null
     private var quickDeckEnabled = false
     private val deckPacketQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>()
+    private val pendingGamepadBySlot = Array(4) { java.util.concurrent.atomic.AtomicReference<ByteArray?>(null) }
     @Volatile
     private var isHostProtoV2 = false
     private var placementOverlayActive = false
@@ -662,6 +663,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.removeDeckListener(deckStateListener)
         StreamWindowRegistry.unregister(streamUriStr, this)
         StreamWindowRegistry.clearHostDeckStateIfNoWindows(hostKeyForRegistry())
+        if (StreamWindowRegistry.findGamepadTargetWindow() == null) {
+            GamepadRouter.releaseAllToNeutral()
+        }
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
         updateLowLatencyWifiLock(false)
@@ -910,6 +914,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (type == Desk2XRProtocol.TYPE_DECK_ACTION && actionId != 0) {
             dispatchV1FallbackDeckAction(actionId)
         }
+    }
+
+    fun enqueueGamepadSnapshot(slot: Int, payload16: ByteArray) {
+        if (!isHostProtoV2 || stopFlag.get()) return
+        pendingGamepadBySlot[slot and 3].set(payload16)
+        sendQueue.offer(ByteArray(0))
     }
 
     private fun dispatchV1FallbackDeckAction(actionId: Int) {
@@ -2112,6 +2122,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             return super.dispatchKeyEvent(event)
         }
+        if (touchInputEnabled && GamepadRouter.handleKeyEvent(this, event)) {
+            return true
+        }
         if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
             val dev = event.device
             val isPhysicalKeyboard = event.deviceId > 0 && dev != null && !dev.isVirtual &&
@@ -2170,6 +2183,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (touchInputEnabled && !isSettingsOverlayVisible() && GamepadRouter.handleGenericMotionEvent(this, event)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
     }
 
     private fun mapAndroidKeyToVk(keyCode: Int): Pair<Int, Boolean>? {
@@ -2376,8 +2396,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         } else {
                             null
                         }
+                        val v2H2cKeys = if (negotiatedProtoV2) {
+                            Desk2XRProtocol.deriveV2SessionChannelKeys(token, inputNonceHex, Desk2XRProtocol.DIR_H2C)
+                        } else {
+                            null
+                        }
                         val fbKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_FEEDBACK)
                         val deckKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_DECK)
+                        val gamepadC2hKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_GAMEPAD)
+                        val gamepadH2cKey = v2H2cKeys?.getOrNull(Desk2XRProtocol.CHAN_GAMEPAD)
+                        val lastH2cSeqByChan = LongArray(Desk2XRProtocol.CHAN_COUNT) { 0L }
                         val pendingUdpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
                         val pendingTcpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
                         val v2UdpSeqByChan = IntArray(Desk2XRProtocol.CHAN_COUNT) { 1 }
@@ -2442,8 +2470,47 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             val tcpBatchBuf = ByteArray(128 * pktSize)
                             val tcpEncTmp = ByteArray(40)
                             val kuiBuf = ByteArray(if (inputAesKey != null) 44 else 32)
+                            fun flushPendingGamepad() {
+                                if (gamepadC2hKey == null) return
+                                var flushedTcp = false
+                                for (gpSlot in 0 until 4) {
+                                    val gpPayload = pendingGamepadBySlot[gpSlot].getAndSet(null) ?: continue
+                                    if (udpVerified.get() && udpSock != null && udpTargetAddr != null) {
+                                        try {
+                                            val seq = v2UdpSeqByChan[Desk2XRProtocol.CHAN_GAMEPAD]++
+                                            val pkt2 = Desk2XRProtocol.buildKue2Packet(
+                                                gamepadC2hKey,
+                                                udpInputKey,
+                                                Desk2XRProtocol.DIR_C2H,
+                                                Desk2XRProtocol.CHAN_GAMEPAD,
+                                                Desk2XRProtocol.TYPE_GAMEPAD_STATE,
+                                                0,
+                                                seq,
+                                                gpPayload,
+                                            )
+                                            udpSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, udpInputPort))
+                                            continue
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                    val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_GAMEPAD]++
+                                    val pkt2 = Desk2XRProtocol.buildKde2Packet(
+                                        gamepadC2hKey,
+                                        Desk2XRProtocol.DIR_C2H,
+                                        Desk2XRProtocol.CHAN_GAMEPAD,
+                                        Desk2XRProtocol.TYPE_GAMEPAD_STATE,
+                                        0,
+                                        seq,
+                                        gpPayload,
+                                    )
+                                    out.write(pkt2)
+                                    flushedTcp = true
+                                }
+                                if (flushedTcp) out.flush()
+                            }
                             try {
                                 while (!stopFlag.get() && connAlive.get() && !s.isClosed) {
+                                    flushPendingGamepad()
                                     val fbUdp = pendingUdpFeedback.getAndSet(null)
                                     if (fbUdp != null && fbKey != null && udpVerified.get() && udpSock != null && udpTargetAddr != null) {
                                         try {
@@ -2496,7 +2563,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         }
                                     }
                                     if (flushedDeck) out.flush()
+                                    flushPendingGamepad()
                                     val first = sendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                                    flushPendingGamepad()
                                     rawBatch.clear()
                                     rawBatch.add(first)
                                     while (rawBatch.size < 128) {
@@ -2585,9 +2654,44 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         var encAccumUs = 0L
                         var encSampleCount = 0
 
+                        val hdrBytesKde2 = ByteArray(16)
                         while (!stopFlag.get() && surfaceReady) {
                             if (!Desk2XRProtocol.readExact(input, magicBytes, 4)) break
                             val magic = ByteBuffer.wrap(magicBytes).order(ByteOrder.LITTLE_ENDIAN).getInt()
+                            if (magic == Desk2XRProtocol.KDE2_MAGIC && negotiatedProtoV2) {
+                                if (!Desk2XRProtocol.readExact(input, hdrBytesKde2, 16)) break
+                                val bb2 = ByteBuffer.wrap(hdrBytesKde2).order(ByteOrder.LITTLE_ENDIAN)
+                                val ver = bb2.get().toInt() and 0xFF
+                                val chan = bb2.get().toInt() and 0xFF
+                                val msgType = bb2.getShort().toInt() and 0xFFFF
+                                val k2Len = bb2.getShort().toInt() and 0xFFFF
+                                bb2.getShort() // flags
+                                val k2Seq = bb2.getLong()
+                                if (ver != Desk2XRProtocol.PROTO_VER_2 || k2Len > 256) break
+                                val ctTag = ByteArray(k2Len + 16)
+                                if (!Desk2XRProtocol.readExact(input, ctTag, ctTag.size)) break
+                                val chKey = if (chan in 0 until Desk2XRProtocol.CHAN_COUNT) v2H2cKeys?.getOrNull(chan) else null
+                                if (chKey != null && k2Seq > lastH2cSeqByChan[chan]) {
+                                    val plain = Desk2XRProtocol.decryptKde2Packet(
+                                        chKey,
+                                        Desk2XRProtocol.DIR_H2C,
+                                        chan,
+                                        hdrBytesKde2,
+                                        k2Seq,
+                                        ctTag,
+                                    )
+                                    if (plain != null) {
+                                        lastH2cSeqByChan[chan] = k2Seq
+                                        if (chan == Desk2XRProtocol.CHAN_GAMEPAD &&
+                                            msgType == Desk2XRProtocol.TYPE_GAMEPAD_FEEDBACK &&
+                                            plain.size == 8
+                                        ) {
+                                            GamepadRouter.onHostFeedback(applicationContext, hostKeyForRegistry(), plain)
+                                        }
+                                    }
+                                }
+                                continue
+                            }
                             val flags: Int
                             val w: Int
                             val h: Int

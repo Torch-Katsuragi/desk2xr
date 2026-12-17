@@ -30,9 +30,13 @@ inline constexpr uint8_t  D2X_CHAN_DECK     = 2u;
 inline constexpr uint8_t  D2X_CHAN_GAMEPAD  = 3u;
 inline constexpr uint8_t  D2X_CHAN_CONTROL  = 4u;
 inline constexpr uint8_t  D2X_CHAN_COUNT    = 5u;
-inline constexpr uint16_t D2X_TYPE_FEEDBACK_METRICS = 1u;
-inline constexpr uint16_t D2X_TYPE_DECK_STATE       = 1u;
-inline constexpr uint16_t D2X_TYPE_DECK_ACTION      = 2u;
+inline constexpr uint16_t D2X_TYPE_FEEDBACK_METRICS    = 1u;
+inline constexpr uint16_t D2X_TYPE_DECK_STATE          = 1u;
+inline constexpr uint16_t D2X_TYPE_DECK_ACTION         = 2u;
+inline constexpr uint16_t D2X_TYPE_GAMEPAD_STATE       = 1u;
+inline constexpr uint16_t D2X_TYPE_GAMEPAD_FEEDBACK    = 2u;
+inline constexpr uint8_t  D2X_GAMEPAD_STATUS_OK            = 0u;
+inline constexpr uint8_t  D2X_GAMEPAD_STATUS_VIGEM_MISSING = 1u;
 inline constexpr uint8_t  D2X_MOD_CTRL  = 0x01u;
 inline constexpr uint8_t  D2X_MOD_SHIFT = 0x02u;
 inline constexpr uint8_t  D2X_MOD_ALT   = 0x04u;
@@ -115,6 +119,30 @@ struct D2xDeckPayload {
     uint16_t flags;
 };
 static_assert(sizeof(D2xDeckPayload) == 8, "D2xDeckPayload must be 8 bytes");
+
+struct D2xGamepadPayload {
+    uint8_t  slot;          // 0..3
+    uint8_t  active;        // 1 = active/plugged, 0 = unplug
+    uint16_t buttons;       // XUSB_BUTTON bitmask
+    uint8_t  left_trigger;  // 0..255
+    uint8_t  right_trigger; // 0..255
+    int16_t  thumb_lx;      // -32768..32767 (+right)
+    int16_t  thumb_ly;      // -32768..32767 (+up)
+    int16_t  thumb_rx;      // -32768..32767 (+right)
+    int16_t  thumb_ry;      // -32768..32767 (+up)
+    uint16_t reserved;
+};
+static_assert(sizeof(D2xGamepadPayload) == 16, "D2xGamepadPayload must be 16 bytes");
+
+struct D2xGamepadFeedbackPayload {
+    uint8_t slot;
+    uint8_t status;       // D2X_GAMEPAD_STATUS_*
+    uint8_t large_motor;  // 0..255
+    uint8_t small_motor;  // 0..255
+    uint8_t led_number;
+    uint8_t reserved[3];
+};
+static_assert(sizeof(D2xGamepadFeedbackPayload) == 8, "D2xGamepadFeedbackPayload must be 8 bytes");
 #pragma pack(pop)
 
 inline bool hmac_sha256_bcrypt(

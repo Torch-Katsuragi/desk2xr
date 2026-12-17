@@ -684,6 +684,12 @@ int run_self_test() {
         return 26;
     }
 
+    if (!desk2xr::test_gamepad_watchdog_and_vigem_self_test()) {
+        std::fprintf(stderr, "FAIL [GamepadViGEm]: gamepad ViGEmBus or 200ms watchdog self-test failed\n");
+        return 27;
+    }
+    std::printf("PASS [GamepadViGEm]: Xbox 360 ViGEmBus protocol, 200ms neutral watchdog, rumble, & H2C KDE2 verified\n");
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

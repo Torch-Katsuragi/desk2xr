@@ -158,6 +158,7 @@ object Desk2XRProtocol {
     const val KUE2_MAGIC = 0x4B554532
     const val PROTO_VER_2 = 2
     const val DIR_C2H = 0
+    const val DIR_H2C = 1
     const val CHAN_INPUT = 0
     const val CHAN_FEEDBACK = 1
     const val CHAN_DECK = 2
@@ -165,6 +166,25 @@ object Desk2XRProtocol {
     const val CHAN_CONTROL = 4
     const val CHAN_COUNT = 5
     const val TYPE_FEEDBACK_METRICS = 1
+    const val TYPE_GAMEPAD_STATE = 1
+    const val TYPE_GAMEPAD_FEEDBACK = 2
+    const val GAMEPAD_STATUS_OK = 0
+    const val GAMEPAD_STATUS_VIGEM_MISSING = 1
+    const val XUSB_DPAD_UP = 0x0001
+    const val XUSB_DPAD_DOWN = 0x0002
+    const val XUSB_DPAD_LEFT = 0x0004
+    const val XUSB_DPAD_RIGHT = 0x0008
+    const val XUSB_START = 0x0010
+    const val XUSB_BACK = 0x0020
+    const val XUSB_LEFT_THUMB = 0x0040
+    const val XUSB_RIGHT_THUMB = 0x0080
+    const val XUSB_LEFT_SHOULDER = 0x0100
+    const val XUSB_RIGHT_SHOULDER = 0x0200
+    const val XUSB_GUIDE = 0x0400
+    const val XUSB_A = 0x1000
+    const val XUSB_B = 0x2000
+    const val XUSB_X = 0x4000
+    const val XUSB_Y = 0x8000
     const val ABR_TIER_USB = 0
     const val ABR_TIER_LAN = 1
     const val ABR_TIER_TAILSCALE_DIRECT = 2
@@ -1417,6 +1437,63 @@ object Desk2XRProtocol {
             putShort(flags.toShort())
         }
         return buf
+    }
+
+    fun buildGamepadPayload(
+        slot: Int,
+        active: Boolean,
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+    ): ByteArray {
+        val buf = ByteArray(16)
+        ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put((slot and 0x03).toByte())
+            put(if (active) 1.toByte() else 0.toByte())
+            putShort((buttons and 0xFFFF).toShort())
+            put(lt.coerceIn(0, 255).toByte())
+            put(rt.coerceIn(0, 255).toByte())
+            putShort(lx.coerceIn(-32768, 32767).toShort())
+            putShort(ly.coerceIn(-32768, 32767).toShort())
+            putShort(rx.coerceIn(-32768, 32767).toShort())
+            putShort(ry.coerceIn(-32768, 32767).toShort())
+            putShort(0)
+        }
+        return buf
+    }
+
+    fun decryptKde2Packet(
+        key: SecretKeySpec,
+        dir: Int,
+        expectedChan: Int,
+        hdrAfterMagic16: ByteArray,
+        seq: Long,
+        ctAndTag: ByteArray,
+    ): ByteArray? {
+        if (hdrAfterMagic16.size != 16 || ctAndTag.size < 16 || seq <= 0L) return null
+        val hdr20 = ByteArray(20)
+        ByteBuffer.wrap(hdr20, 0, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(KDE2_MAGIC)
+        System.arraycopy(hdrAfterMagic16, 0, hdr20, 4, 16)
+
+        val iv = ByteArray(12)
+        iv[0] = 'K'.code.toByte()
+        iv[1] = '2'.code.toByte()
+        iv[2] = dir.toByte()
+        iv[3] = expectedChan.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(hdr20)
+            cipher.doFinal(ctAndTag)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun peekKdiCmd(pkt: ByteArray): Short {

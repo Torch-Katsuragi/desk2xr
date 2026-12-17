@@ -1462,6 +1462,9 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (GamepadRouter.handleKeyEvent(this, event)) {
+            return true
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
                 if (event.action == KeyEvent.ACTION_UP) {
@@ -1492,6 +1495,13 @@ class LauncherActivity : AppCompatActivity() {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (GamepadRouter.handleGenericMotionEvent(this, ev)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     private fun openAppSettings(initialCategoryId: String? = null) {

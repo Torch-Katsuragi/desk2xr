@@ -63,7 +63,7 @@ if errorlevel 1 (
     exit /b 1
 )
 cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" "%~dp0src\main.cpp" "desk2xr_host.res" /Fe:"desk2xr-host.exe" ^
-    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib ^
+    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib ^
     /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%
 set "X64_ERR=%errorlevel%"
 endlocal & set "ERR=%X64_ERR%"
@@ -81,7 +81,7 @@ if exist "%VCVARS_DIR%\vcvarsamd64_arm64.bat" (
             rc /nologo /fo"desk2xr_host_arm64.res" "%~dp0res\desk2xr_host.rc"
             if not errorlevel 1 (
                 cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" "%~dp0src\main.cpp" "desk2xr_host_arm64.res" /Fe:"desk2xr-host-arm64.exe" ^
-                    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib ^
+                    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib ^
                     /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%
                 set "ARM64_ERR=%errorlevel%"
             ) else (

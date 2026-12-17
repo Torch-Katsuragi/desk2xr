@@ -88,6 +88,7 @@ data class AppSettingsStrings(
     val textSharpenSummary: String = "Applies Lanczos-2 scaling, 4:2:0 ClearType de-fringing, and adaptive text sharpen",
     val grayscaleAaTitle: String = "Grayscale Text AA (Host Session)",
     val grayscaleAaSummary: String = "Temporarily switches Windows font smoothing to grayscale during AR streaming for zero subpixel color fringes (experimental)",
+    val gamepadVigemMissingToast: String = "Install ViGEmBus driver on Windows PC to use Bluetooth gamepad passthrough",
     val appSettingsCatAudioInput: String = "Audio & Input",
     val pcAudioBoostTitle: String = "PC Audio Volume Boost",
     val mutePcWhenPlayingTitle: String = "Mute PC Speakers During Streaming",
@@ -532,6 +533,7 @@ data class AppStrings(
     val textSharpenSummary: String get() = settingsExtra.textSharpenSummary
     val grayscaleAaTitle: String get() = settingsExtra.grayscaleAaTitle
     val grayscaleAaSummary: String get() = settingsExtra.grayscaleAaSummary
+    val gamepadVigemMissingToast: String get() = settingsExtra.gamepadVigemMissingToast
     val appSettingsCatAudioInput: String get() = settingsExtra.appSettingsCatAudioInput
     val pcAudioBoostTitle: String get() = settingsExtra.pcAudioBoostTitle
     val mutePcWhenPlayingTitle: String get() = settingsExtra.mutePcWhenPlayingTitle
@@ -1191,6 +1193,7 @@ object AppI18n {
             textSharpenSummary = "Lanczos-2補間・ClearType色滲み除去・適応型シャープネスを適用します",
             grayscaleAaTitle = "ホスト文字グレースケールAA（実験的）",
             grayscaleAaSummary = "配信中のみWindowsの文字補間をグレースケールへ一時切替し、色滲みを抑えます",
+            gamepadVigemMissingToast = "Bluetoothゲームパッドを使うには Windows PC 側に ViGEmBus ドライバを導入してください",
             appSettingsCatAudioInput = "音声と入力",
             pcAudioBoostTitle = "PC音声の音量ブースト",
             mutePcWhenPlayingTitle = "PC音声再生時にPC本体を消音",

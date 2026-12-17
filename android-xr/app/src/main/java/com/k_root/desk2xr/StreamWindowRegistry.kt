@@ -773,4 +773,22 @@ object StreamWindowRegistry {
         if (target == null) return false
         return target.dispatchExternalHardwareKey(event)
     }
+
+    fun findGamepadTargetWindow(): StreamWindowActivity? {
+        val lastUri = lastInteractedUri
+        val lastCand = if (lastUri.isNotEmpty()) active[lastUri]?.get() else null
+        if (lastCand != null && isAlive(lastCand) && lastCand.isTouchEnabled() && lastCand.isEffectiveWindowFocused) {
+            return lastCand
+        }
+        val focused = active.values.asSequence()
+            .mapNotNull { it.get() }
+            .firstOrNull { isAlive(it) && it.isTouchEnabled() && it.isEffectiveWindowFocused }
+        if (focused != null) return focused
+        if (lastCand != null && isAlive(lastCand) && lastCand.isTouchEnabled() && lastCand.isActivityStarted) {
+            return lastCand
+        }
+        return active.values.asSequence()
+            .mapNotNull { it.get() }
+            .firstOrNull { isAlive(it) && it.isTouchEnabled() && it.isActivityStarted }
+    }
 }
