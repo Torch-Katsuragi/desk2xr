@@ -58,10 +58,11 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 
 - **Home Space 多窗口共存**：将每个电脑屏幕或应用窗口作为独立空间窗口显示，不遮挡其他 Android XR 应用
 - **扫码一键配对**：使用 XR 设备摄像头扫描 Windows 主机端二维码，自动配置 IP、端口、推荐编码器与一次性配对密钥
-- **USB 有线与 Wi-Fi / Tailscale 无缝切换**：自动识别并在 `adb reverse` USB 有线桥接与局域网 / Tailscale 之间热切换
-- **10-bit HEVC (`Main10`) 低延迟串流**：支持 NVIDIA NVENC D3D11 零拷贝编码、Intel/AMD Media Foundation 硬件回退及实时 QoS 帧率调度优化
-- **虚拟显示器与窗口比例自适应**：集成 Virtual Display Driver (MttVDD)，支持在关闭物理屏幕（仅 AR 模式）下展开最多 4 块虚拟屏；支持「分辨率 × 宽高比 × 竖屏」矩阵、默认预设、DPI 缩放、切换宽高比时 Home Space 空间窗口自动变形及拖拽调整多屏拓扑
-- **无弹窗「PC 键鼠 -> XR」控制与触控**：可将 PC 鼠标、实体键盘及系统输入法（通过 `WRITE_SECURE_SETTINGS` 实现无弹窗静默切换输入法）无缝转发至 XR 空间，并支持每块屏幕独立切换 10 点触控或鼠标模式与双向剪贴板同步
+- **USB 有线与 Wi-Fi / Tailscale 无缝切换与 WAN ABR**：通过高速 Happy-Eyeballs 探测在 `adb reverse` USB 桥接与局域网 / Tailscale 之间无感切换，支持 Tailscale / WAN 自适应码率（ABR）与 Proto v2（`HKDF-SHA256` 加密输入与 1024 位防重放）
+- **AV1 与 10-bit HEVC (`Main10`) 低延迟串流与实时切换**：支持硬件 AV1 (8-bit)、10-bit HEVC 与 H.264（NVIDIA NVENC D3D11 零拷贝与 Intel / AMD / Qualcomm Media Foundation 硬件回退），支持串流中实时切换编码器与码率、实时 QoS 调度及面向光学透视显示器的纯黑 SDR 渲染
+- **虚拟显示器与窗口比例自适应**：集成 Virtual Display Driver (MttVDD)，支持在关闭物理屏幕（仅 AR 模式）下展开最多 4 块虚拟屏（含 4K `2160p` 与 `21:9` / `32:9` 超宽屏）；支持「分辨率 × 宽高比 × 竖屏」矩阵、默认预设、DPI 保持、切换宽高比时 Home Space 空间窗口自动变形及拖拽调整多屏拓扑
+- **无弹窗「PC 键鼠 -> XR」自动恢复与 Quick Deck**：将 PC 鼠标、实体键盘与系统输入法（支持 `WRITE_SECURE_SETTINGS` 静默切换输入法及双向剪贴板）转发至 XR 空间，支持重连时按 PC 自动恢复键鼠共享状态、单屏切换 10 点触控/鼠标模式，以及可选 Quick Deck 捏合快捷工具栏（Ctrl/Shift/Alt/Win 锁定、复制/粘贴/撤销/截图）
+- **蓝牙手柄透传**：将与 XR 设备配对的蓝牙手柄通过 ViGEmBus 映射为 Windows 原生 Xbox 360 控制器（支持主机端一键安装驱动、震动反馈及断连 200ms 安全归零看门狗）
 - **UAC 与安全桌面支持**：可选安装 `Desk2XRHostService` 系统服务，直接显示并操作 Windows 管理员权限弹窗
 - **免驱动双向音频**：通过 Windows 11 Process Loopback 无需安装虚拟声卡即可低延迟播放 PC 声音到 XR（带软限幅音量增益与 PC 自动静音），并将 XR 麦克风回传至 PC
 - **XR 端一键更新 Windows 主机 & 35 种语言**：在 XR 首页自动检测主机新版并经 SHA-256 校验后一键更新重连；黑白双栏 Android 风格设置支持 35 种语言及内置本地化反馈表单
@@ -76,7 +77,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 
 ## 运行要求
 
-- **Windows PC（主机端）**：Windows 10 / 11 (x64)。推荐使用 NVIDIA 显卡（NVENC 10-bit HEVC），兼容 Intel/AMD Media Foundation 硬件编码。虚拟屏可选 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)。
+- **Windows PC（主机端）**：Windows 10 / 11 (x64 / ARM64)。推荐使用 NVIDIA 显卡（NVENC AV1 / 10-bit HEVC），兼容 Intel / AMD / Qualcomm Media Foundation 硬件编码。虚拟屏可选 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)，手柄透传可选 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)。
 - **Android XR（客户端）**：Android 11 (API 30)+ / Android XR 设备（如 XREAL AURA）。
 
 ## 从源码构建

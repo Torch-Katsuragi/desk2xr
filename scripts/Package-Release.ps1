@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.3.12"
+    [string]$Version = "0.3.13"
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +19,7 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 Copy-Item $HostExe (Join-Path $StageDir "Desk2XRHost.exe") -Force
 Copy-Item (Join-Path $RepoRoot "scripts\Update-VirtualDisplayDriver.ps1") (Join-Path $StageDir "Update-VirtualDisplayDriver.ps1") -Force
+Copy-Item (Join-Path $RepoRoot "scripts\Install-ViGEmBusDriver.ps1") (Join-Path $StageDir "Install-ViGEmBusDriver.ps1") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE.txt") -Force
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md") -Force
 $AdbBuildDir = Join-Path $RepoRoot "host-windows\build\adb"

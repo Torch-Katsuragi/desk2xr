@@ -58,10 +58,11 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 
 - **Home Space 多視窗共存**：將每個電腦螢幕或應用視窗作為獨立空間視窗展開，與其他 Android XR App 同時並存
 - **掃碼一鍵配對**：用 XR 裝置相機掃描 Windows 主機上的 QR Code，自動設定 IP、連接埠、推薦編碼與一次性配對金鑰
-- **USB 有線與 Wi-Fi / Tailscale 無縫切換**：自動偵測並在 `adb reverse` USB 有線橋接與區域網路 / Tailscale 間熱切換
-- **10-bit HEVC (`Main10`) 低延遲串流**：支援 NVIDIA NVENC D3D11 零拷貝編碼、Intel/AMD Media Foundation 硬體備援及即時 QoS 最佳化
-- **虛擬螢幕與比例自動調整**：整合 Virtual Display Driver (MttVDD)，可在關閉實體螢幕（僅 AR 模式）下展開最多 4 個虛擬顯示器；提供「解析度 × 長寬比 × 直向螢幕」矩陣、預設配置、DPI 縮放、切換長寬比時 Home Space 視窗自動變形及拖曳調整螢幕排列
-- **無彈窗「PC 操作 -> XR」跨裝置輸入與觸控**：可將電腦滑鼠、實體鍵盤與系統輸入法（透過 `WRITE_SECURE_SETTINGS` 靜默切換輸入法）直接傳送至 XR 空間並支援雙向剪貼簿，每個螢幕亦可獨立切換 10 點觸控或滑鼠模式
+- **USB 有線與 Wi-Fi / Tailscale 無縫切換及 WAN ABR**：透過高速 Happy-Eyeballs 探測在 `adb reverse` USB 有線橋接與區域網路 / Tailscale 間自動切換，並支援 Tailscale / WAN 調適位元率（ABR）與 Proto v2（`HKDF-SHA256` 加密輸入及 1024-bit 防重放）
+- **AV1 與 10-bit HEVC (`Main10`) 低延遲串流與即時切換**：支援硬體 AV1 (8-bit)、10-bit HEVC 及 H.264（NVIDIA NVENC D3D11 零拷貝與 Intel / AMD / Qualcomm Media Foundation 硬體備援），提供串流中即時切換編碼器與位元率、QoS 排程最佳化及光學穿透顯示器專用純黑 SDR 呈現
+- **虛擬螢幕與比例自動調整**：整合 Virtual Display Driver (MttVDD)，可在關閉實體螢幕（僅 AR 模式）下展開最多 4 個虛擬顯示器（支援 4K `2160p` 與 `21:9` / `32:9` 超寬螢幕）；提供「解析度 × 長寬比 × 直向螢幕」矩陣、預設配置、DPI 維持、切換長寬比時 Home Space 視窗自動變形及拖曳調整螢幕排列
+- **無彈窗「PC 操作 -> XR」自動還原與 Quick Deck**：將電腦滑鼠、實體鍵盤與系統輸入法（透過 `WRITE_SECURE_SETTINGS` 靜默切換輸入法並支援雙向剪貼簿）直接傳送至 XR 空間，支援依 PC 自動還原鍵鼠共用狀態、各螢幕獨立切換 10 點觸控或滑鼠模式，以及選用 Quick Deck 捏合快捷列（Ctrl/Shift/Alt/Win 鎖定、複製/貼上/復原/擷取畫面）
+- **藍牙遊戲手把透傳**：將配對至 XR 裝置的藍牙控制器透過 ViGEmBus 模擬為 Windows 原生 Xbox 360 手把（支援主機端單鍵安裝驅動、震動回饋與斷線 200ms 安全歸零守護）
 - **UAC 與安全桌面支援**：可選安裝 `Desk2XRHostService`，直接檢視並操作 Windows 系統管理員權限提示視窗
 - **免驅動程式雙向音訊**：透過 Windows 11 Process Loopback 無需額外虛擬音效卡即可於 XR 低延遲播放 PC 音訊（支援軟限幅音量增益與 PC 自動靜音），並將 XR 麥克風回傳給 PC
 - **自 XR 端一鍵更新 Windows 主機 & 35 種語言**：可在 XR 主畫面偵測新版並經 SHA-256 驗證後一鍵更新與自動重連；雙欄 Android 風格設定支援 35 種語言與內建意見回饋表單
@@ -76,7 +77,7 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 
 ## 系統需求
 
-- **Windows PC（主機端）**：Windows 10 / 11 (x64)。建議使用 NVIDIA GPU（NVENC 10-bit HEVC），並相容 Intel/AMD Media Foundation。虛擬顯示器可安裝 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)。
+- **Windows PC（主機端）**：Windows 10 / 11 (x64 / ARM64)。建議使用 NVIDIA GPU（NVENC AV1 / 10-bit HEVC），並相容 Intel / AMD / Qualcomm Media Foundation。虛擬顯示器可安裝 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)，手把透傳可安裝 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)。
 - **Android XR（用戶端）**：Android 11 (API 30)+ / Android XR 裝置（例如 XREAL AURA）。
 
 ## 從原始碼建置

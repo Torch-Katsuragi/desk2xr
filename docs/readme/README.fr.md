@@ -58,10 +58,11 @@ La bêta fermée Google Play (`Alpha`) est **en libre-service immédiat** — au
 
 - **Cohabitation multi-fenêtre dans Home Space** : Affichez chaque écran ou application PC sous forme de fenêtre spatiale indépendante aux côtés des autres apps XR
 - **Appairage QR en un scan** : Scannez le QR code affiché par l'hôte Windows avec la caméra du casque XR pour configurer automatiquement IP, port, codec et clé à usage unique
-- **Bascule transparente USB & Wi-Fi / Tailscale** : Détection et bascule automatiques entre le pont filaire `adb reverse` USB et le réseau local / Tailscale
-- **Streaming faible latence HEVC 10 bits (`Main10`)** : Encodage NVIDIA NVENC D3D11 zéro-copie avec repli matériel Media Foundation (Intel/AMD) et QoS temps réel
-- **Écrans virtuels et redimensionnement dynamique** : Intégration Virtual Display Driver (MttVDD) pour éteindre les écrans physiques (mode AR uniquement) avec jusqu'à 4 écrans virtuels ; matrice Résolution × Ratio × Portrait, préréglages par défaut, mise à l'échelle DPI, adaptation automatique de la fenêtre spatiale au changement de ratio et réorganisation par glisser-déposer
-- **Mode `PC Input -> XR` sans fenêtre contextuelle & tactile** : Utilisez la souris et le clavier physique du PC (IME Windows inclus, bascule IME silencieuse via `WRITE_SECURE_SETTINGS` et presse-papiers bidirectionnel) dans tout l'espace XR, ou alternez par écran entre multitouch 10 points et mode souris
+- **Bascule transparente USB & Wi-Fi / Tailscale avec ABR WAN** : Détection Happy-Eyeballs rapide et bascule sans interruption entre le pont filaire `adb reverse` USB et le réseau local / Tailscale, avec débit adaptatif (ABR) pour Tailscale/WAN et Protocol v2 (chiffrement d'entrée `HKDF-SHA256` et fenêtre anti-rejeu 1024 bits)
+- **Streaming faible latence AV1 & HEVC 10 bits (`Main10`)** : Encodage matériel AV1 (8 bits), HEVC 10 bits et H.264 via NVIDIA NVENC D3D11 zéro-copie ou Media Foundation (Intel/AMD/Qualcomm), changement de codec et débit à chaud, QoS temps réel et rendu SDR noir pur pour écrans optiques transparents
+- **Écrans virtuels et redimensionnement dynamique** : Intégration Virtual Display Driver (MttVDD) pour éteindre les écrans physiques (mode AR uniquement) avec jusqu'à 4 écrans virtuels (dont 4K `2160p` et ultrawide `21:9`/`32:9`) ; matrice Résolution × Ratio × Portrait, préréglages par défaut, préservation DPI, adaptation automatique de la fenêtre spatiale au changement de ratio et réorganisation par glisser-déposer
+- **Mode `PC Input -> XR` sans fenêtre contextuelle, restauration auto & Quick Deck** : Utilisez la souris et le clavier physique du PC (IME Windows inclus, bascule silencieuse via `WRITE_SECURE_SETTINGS`, restauration automatique par PC du partage clavier/souris et presse-papiers bidirectionnel) dans tout l'espace XR, alternez par écran entre multitouch 10 points et mode souris, ou activez la barre d'accès rapide Quick Deck (Ctrl/Shift/Alt/Win, Copier/Coller/Annuler/Capture)
+- **Relais de manette Bluetooth (Gamepad Passthrough)** : Transférez les manettes Bluetooth appairées à votre appareil XR comme une manette Xbox 360 native sous Windows via ViGEmBus (avec installation du pilote en un tap, retour de vibration et mise au neutre de sécurité sous 200 ms en cas de déconnexion)
 - **Support UAC et bureau sécurisé** : Le service optionnel `Desk2XRHostService` permet d'afficher et de contrôler les demandes d'élévation administrateur Windows
 - **Audio bidirectionnel sans pilote tiers** : Audio du PC diffusé via Windows 11 Process Loopback sans pilote audio virtuel (limiteur doux et coupure auto du son PC) + micro XR vers le PC
 - **Mise à jour distante de l'hôte en un tap & 35 langues** : Détectez les mises à jour Windows Host depuis l'accueil XR avec vérification SHA-256 et reconnexion automatique ; interface Android à deux panneaux en 35 langues et formulaire de retour intégré
@@ -76,7 +77,7 @@ Avec Desk2XR, un seul clavier et une seule souris connectés uniquement à **PC 
 
 ## Prérequis
 
-- **PC Windows (Hôte)** : Windows 10 / 11 (x64). GPU NVIDIA recommandé (NVENC HEVC 10 bits), compatible Media Foundation Intel/AMD. Pilote [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) en option pour les écrans virtuels.
+- **PC Windows (Hôte)** : Windows 10 / 11 (x64 / ARM64). GPU NVIDIA recommandé (NVENC AV1 / HEVC 10 bits), compatible Media Foundation Intel / AMD / Qualcomm. Pilotes optionnels [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) et [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) pour le relais manette.
 - **Android XR (Client)** : Android 11 (API 30)+ / appareil Android XR (ex. XREAL AURA).
 
 ## Compiler depuis les sources

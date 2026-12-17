@@ -58,10 +58,11 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 
 - **Home Space 멀티 윈도우 공존**: 다른 XR 앱을 가리지 않고 각 PC 모니터나 앱 창을 독립적인 공간 패널로 배치
 - **QR 코드 원스캔 페어링**: Windows 호스트의 QR 코드를 XR 카메라로 스캔하면 IP, 포트, 권장 코덱, 일회용 페어링 키를 자동 설정
-- **USB 유선 & Wi-Fi / Tailscale 자동 전환**: `adb reverse` 유선 브리지와 LAN / Tailscale 무선 연결을 자동 감지 및 무중단 전환
-- **10-bit HEVC (`Main10`) 저지연 스트리밍**: NVIDIA NVENC D3D11 제로 카피 및 Intel/AMD Media Foundation 하드웨어 폴백, 실시간 QoS 최적화 지원
-- **가상 모니터 & 화면 비율 자동 추종**: Virtual Display Driver(MttVDD)와 연동해 물리 모니터를 끈 상태(AR 전용 모드)에서도 최대 4개 가상 모니터 생성. 해상도 × 화면비 × 세로 화면 매트릭스, 기본 프리셋, DPI 조절, 화면비 변경 시 Home Space 창 자동 리사이즈 및 드래그 배치 지원
-- **팝업 없는 `PC 입력 -> XR` 전환, 터치 & 키보드**: PC 마우스와 물리 키보드(Windows IME 변환 및 `WRITE_SECURE_SETTINGS` 기반 무음 자동 IME 전환, 양방향 클립보드 포함)를 XR 공간으로 바로 전송하며, 모니터별로 10포인트 멀티터치/마우스 모드를 전환 가능
+- **USB 유선 & Wi-Fi / Tailscale 자동 전환 · WAN ABR**: `adb reverse` 유선 브리지와 LAN / Tailscale 연결을 고속 Happy-Eyeballs 탐색으로 자동 전환하며, Tailscale / WAN 지연에 대응하는 적응형 비트레이트(ABR)와 Proto v2(`HKDF-SHA256` 암호화 입력 · 1024-bit 재생 방지) 지원
+- **AV1 & 10-bit HEVC (`Main10`) 저지연 스트리밍 · 실시간 코덱 전환**: 하드웨어 AV1(8-bit), 10-bit HEVC, H.264를 NVIDIA NVENC D3D11 제로 카피 또는 Media Foundation(Intel/AMD/Qualcomm)으로 인코딩하며, 스트리밍 중 코덱·비트레이트 즉시 전환 및 광학 시스루(OST)용 순수 블랙 SDR 렌더링 제공
+- **가상 모니터 & 화면 비율 자동 추종**: Virtual Display Driver(MttVDD)와 연동해 물리 모니터를 끈 상태(AR 전용 모드)에서도 최대 4개 가상 모니터 생성(4K `2160p` 및 `21:9` / `32:9` 울트라와이드 지원). 해상도 × 화면비 × 세로 화면 매트릭스, 기본 프리셋, DPI 유지, 화면비 변경 시 Home Space 창 자동 리사이즈 및 드래그 배치 지원
+- **팝업 없는 `PC 입력 -> XR` 자동 복원 & Quick Deck**: PC 마우스와 물리 키보드(Windows IME 변환, 양방향 클립보드, `WRITE_SECURE_SETTINGS` 무음 자동 IME 전환)를 XR 공간으로 전송하며, 연결 시 PC별 키보드·마우스 공유 상태 자동 복원, 모니터별 10포인트 멀티터치/마우스 전환, 선택형 Quick Deck 단축키 바(고정 Ctrl/Shift/Alt/Win, 복사/붙여넣기/실행취소/캡처) 지원
+- **Bluetooth 게임패드 패스스루**: XR 기기에 연결한 Bluetooth 컨트롤러를 ViGEmBus를 통해 Windows Xbox 360 컨트롤러로 전달(호스트 드라이버 원탭 설치, 진동 피드백, 연결 끊김 시 200ms 안전 중립 워치독 포함)
 - **UAC / 관리자 권한 창 지원**: 선택 설치되는 `Desk2XRHostService`를 통해 Windows UAC 프롬프트 및 보안 데스크톱 제어 가능
 - **드라이버 없는 양방향 오디오**: Windows 11 Process Loopback으로 별도 가상 오디오 드라이버 없이 XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크 전송
 - **XR에서 원탭 PC 호스트 업데이트 & 35개 언어**: XR 홈 화면에서 Windows 호스트 업데이트를 감지해 SHA-256 검증 후 원탭 업데이트·자동 재연결 지원. 모노크롬 2단 Android 설정 UI 및 다국어 피드백 폼 내장
@@ -76,7 +77,7 @@ Desk2XR을 사용하면 **PC 1**에만 연결된 물리 키보드와 마우스 1
 
 ## 시스템 요구 사항
 
-- **Windows PC (호스트)**: Windows 10 / 11 (x64). NVIDIA GPU(NVENC 10-bit HEVC 권장) 또는 Intel/AMD Media Foundation 지원 GPU. 가상 모니터용 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)(설치 마법사/스크립트로 설치 가능).
+- **Windows PC (호스트)**: Windows 10 / 11 (x64 / ARM64). NVIDIA GPU(NVENC AV1 / 10-bit HEVC 권장) 또는 Intel/AMD/Qualcomm Media Foundation 지원 GPU. 가상 모니터용 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) 및 게임패드용 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) 선택 설치 지원.
 - **Android XR (클라이언트)**: Android 11 (API 30) 이상 / Android XR 기기(예: XREAL AURA).
 
 ## 소스에서 빌드

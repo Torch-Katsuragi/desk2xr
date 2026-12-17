@@ -50,7 +50,7 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
    - 続いて [**Google Play オプトインページ**](https://play.google.com/apps/testing/com.k_root.desk2xr)（参加後は [Play ストア直リンク](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) も利用可）を開き、テストに参加して Play ストアからインストールします（詳しくは [35言語対応ベータ案内](https://torch-katsuragi.github.io/desk2xr/beta/)）。
    - *（Google Play 一般公開の「12人×14日」条件達成のため、可能な限り上の Google Play 経由でご参加いただけると大変助かります！Play 非搭載環境向けに [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) で `Desk2XR-AndroidXR-v*.apk` も配布しています。）*
 2. **Windows 10 / 11 PC にホストを導入**:
-   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` もあります）。
+   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（x64 / ARM64 両対応）をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・任意のゲームパッド用 ViGEmBus・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` / `arm64.zip` もあります）。
 3. **QR を読み取ってモニターを開く**:
    - PC で **Desk2XR Host** を起動し、XR アプリ側の **QRペアリング** で PC 画面の QR コードを読み取れば設定完了です。モニターのサムネイル（または **全モニターを展開**）をタップすると Home Space に PC 画面が開きます。
 
@@ -58,10 +58,11 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
 
 - **Home Space マルチウィンドウ共存**: 他の XR アプリを隠さず、PC の各モニターや個別アプリウィンドウを独立パネルとして空間に並列配置可能
 - **QR コード一発ペアリング**: PC 側に表示される QR コードを XR 端末のカメラで読み取るだけで、IP・ポート・推奨コーデック・ワンタイム鍵を自動設定して接続
-- **USB 有線 ＆ Wi-Fi / Tailscale シームレス切替**: `adb reverse` による USB 有線ブリッジと LAN / Tailscale 接続を自動判別・自動復帰
-- **10-bit HEVC (`Main10`) 低遅延配信**: NVIDIA NVENC D3D11 ゼロコピー（および Intel Quick Sync / AMD 等の Media Foundation フォールバック）＋リアルタイム QoS 最適化に対応
-- **仮想モニター・空間ウィンドウ比率追従**: Virtual Display Driver (MttVDD) 連携により物理モニターを消灯（AR専用モード）したまま最大 4 枚の仮想画面を展開。「解像度 × アスペクト比 × 縦長画面」選択、仮想モニター既定プリセット設定、DPI 変更、アス比や角ドラッグに応じた XR 空間ウィンドウ自動追従、モニター配置ドラッグ変更に対応
-- **ポップアップ無し「PC操作→XR」連携・マルチタッチ入力**: PC のマウスと物理キーボード（Windows IME 変換や双方向クリップボード、および `WRITE_SECURE_SETTINGS` による無言 IME 切替）をそのまま XR 空間へ転送でき、モニターごとに 10 点マルチタッチ／マウスモードの切替も可能
+- **USB 有線 ＆ Wi-Fi / Tailscale シームレス切替・WAN 対応 ABR**: `adb reverse` USB 有線ブリッジと LAN / Tailscale 接続を高速 Happy-Eyeballs 探索で自動判別・無停止切替し、Tailscale / WAN 遅延に応じたアダプティブビットレート（ABR）と Proto v2（`HKDF-SHA256` 暗号化入力・1024-bit リプレイ保護）に対応
+- **AV1 ＆ 10-bit HEVC (`Main10`) 低遅延配信・ライブ切替**: ハードウェア AV1 (8-bit) / 10-bit HEVC / H.264 に対応し、NVIDIA NVENC D3D11 ゼロコピーおよび Media Foundation（Intel / AMD / Qualcomm）フォールバック、配信中のコーデック・ビットレート即時切替、光学シースルー向けの純黒保持 SDR 表示を実現
+- **仮想モニター・空間ウィンドウ比率追従**: Virtual Display Driver (MttVDD) 連携により物理モニターを消灯（AR専用モード）したまま最大 4 枚の仮想画面を展開。「解像度 × アスペクト比 × 縦長画面」選択（4K `2160p`・`21:9` / `32:9` ウルトラワイド対応）、仮想モニター既定プリセット設定、DPI 維持、アス比や角ドラッグに応じた XR 空間ウィンドウ自動追従、モニター配置ドラッグ変更に対応
+- **ポップアップ無し「PC操作→XR」連携・キーマウ自動復元・Quick Deck**: PC のマウスと物理キーボード（Windows IME 変換、双方向クリップボード、`WRITE_SECURE_SETTINGS` による無言 IME 切替）をそのまま XR 空間へ転送でき、接続時のPC別キーマウ共有状態の排他自動復元、モニターごとの 10 点マルチタッチ／マウス切替、ピンチ操作向けの任意ショートカットバー Quick Deck（Ctrl/Shift/Alt/Win・コピー/ペースト/元に戻す/画面切り抜き）に対応
+- **Bluetooth ゲームパッドパススルー**: XR 端末に繋いだ Bluetooth コントローラーを ViGEmBus 経由で Windows の Xbox 360 コントローラーとして転送（ホスト側ワンタップ導入・振動フィードバック・200ms 切断時安全ニュートラル機能付き）
 - **UAC / 管理者画面対応**: オプションの `Desk2XRHostService` により Windows の UAC 確認画面・セキュアデスクトップもそのまま表示・操作可能
 - **ドライバレス双方向音声**: Windows 11 Process Loopback により追加仮想オーディオドライバなしで PC 音声を XR へ配信（ソフトリミッター付き音量ブースト・PC 自動消音対応）、XR マイクの PC 転送にも対応
 - **AURA からのワンタップ PC 更新 ＆ 35 言語対応**: XR ホーム画面から Windows ホストの更新を検知して SHA-256 検証付きでワンタップ更新・自動再接続が可能。2ペイン Android 風モノクロ設定 UI・35 言語切替・言語別フィードバックフォームを備えます
@@ -76,7 +77,7 @@ Desk2XR を使うと、手元のメイン PC（**PC 1**）にだけ繋いだ 1 �
 
 ## 動作要件
 
-- **Windows PC (ホスト)**: Windows 10 / 11 (x64)。NVIDIA GPU（NVENC 10-bit HEVC 推奨）または Intel / AMD 等の Media Foundation H.264/HEVC 対応 GPU。仮想モニターを使う場合は [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)（同梱スクリプト／ウィザードから導入可能）。
+- **Windows PC (ホスト)**: Windows 10 / 11 (x64 / ARM64)。NVIDIA GPU（NVENC AV1 / 10-bit HEVC 推奨）または Intel / AMD / Qualcomm 等の Media Foundation 対応 GPU。仮想モニター用の [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) およびゲームパッド用の [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)（任意・ワンタップ導入可）。
 - **Android XR (クライアント)**: Android 11 (API 30) 以上、XREAL AURA 等の Android XR デバイス。
 
 ## ソースからのビルド

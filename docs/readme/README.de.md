@@ -58,10 +58,11 @@ Die Google Play Closed Beta (`Alpha`) ist **sofort per Selbstbeitritt zugänglic
 
 - **Home Space Multi-Window**: Jeden PC-Monitor oder jedes Anwendungsfenster als eigenes räumliches Fenster parallel zu anderen XR-Apps öffnen
 - **Ein-Scan-QR-Pairing**: QR-Code auf dem Windows-Host mit der XR-Kamera scannen – IP, Port, Codec und Einmal-Schlüssel werden automatisch eingerichtet
-- **Nahtloser USB- & Wi-Fi / Tailscale-Wechsel**: Automatische Erkennung und Umschaltung zwischen `adb reverse` per USB-Kabel und WLAN / Tailscale
-- **10-bit HEVC (`Main10`) Streaming**: NVIDIA NVENC D3D11 Zero-Copy mit Hardware-Fallback über Media Foundation (Intel/AMD) und Echtzeit-QoS-Optimierung
-- **Virtuelle Displays & dynamisches Seitenverhältnis**: Nutzt Virtual Display Driver (MttVDD) für bis zu 4 virtuelle Monitore bei ausgeschalteten physischen Bildschirmen (AR-Only-Modus); bietet Matrix für Auflösung × Seitenverhältnis × Hochformat, Standard-Presets, DPI-Skalierung, automatische Anpassung der Home-Space-Fensterform und Drag-and-Drop-Anordnung
-- **Pop-up-freier `PC-Eingabe -> XR`-Modus & Touch**: Maus und physische Tastatur des PCs (inkl. Windows-IME-Eingabe, stiller IME-Umschaltung via `WRITE_SECURE_SETTINGS` und bidirektionaler Zwischenablage) direkt im XR-Raum nutzen oder pro Monitor zwischen 10-Punkt-Multitouch und Mausmodus wechseln
+- **Nahtloser USB- & Wi-Fi / Tailscale-Wechsel mit WAN-ABR**: Automatische Erkennung und Umschaltung zwischen `adb reverse` per USB-Kabel und WLAN / Tailscale samt schnellem Happy-Eyeballs-Probing, Tailscale-/WAN-fähigem Adaptive Bitrate (ABR) und Protocol v2 (`HKDF-SHA256`-verschlüsselte Eingaben & 1024-Bit-Replay-Schutz)
+- **AV1 & 10-bit HEVC (`Main10`) Streaming**: Hardware-AV1 (8-bit), 10-bit HEVC und H.264 per NVIDIA NVENC D3D11 Zero-Copy oder Media Foundation (Intel/AMD/Qualcomm) mit nahtlosem Live-Wechsel von Codec & Bitrate, Echtzeit-QoS und reinem Schwarz-SDR-Rendering für optische Durchsicht-Displays
+- **Virtuelle Displays & dynamisches Seitenverhältnis**: Nutzt Virtual Display Driver (MttVDD) für bis zu 4 virtuelle Monitore bei ausgeschalteten physischen Bildschirmen (AR-Only-Modus, inkl. 4K `2160p` & `21:9`/`32:9`-Ultrawide); bietet Matrix für Auflösung × Seitenverhältnis × Hochformat, Standard-Presets, DPI-Erhalt, automatische Anpassung der Home-Space-Fensterform und Drag-and-Drop-Anordnung
+- **Pop-up-freier `PC-Eingabe -> XR`-Modus, Auto-Restore & Quick Deck**: Maus und physische Tastatur des PCs (inkl. Windows-IME-Eingabe, stiller IME-Umschaltung via `WRITE_SECURE_SETTINGS`, automatischer Wiederherstellung der Tastatur-/Mausfreigabe pro PC und bidirektionaler Zwischenablage) direkt im XR-Raum nutzen, pro Monitor zwischen 10-Punkt-Multitouch und Mausmodus wechseln oder die optionale Quick-Deck-Leiste (Ctrl/Shift/Alt/Win, Kopieren/Einfügen/Rückgängig/Screenshot) aktivieren
+- **Bluetooth-Gamepad-Passthrough**: Leitet mit dem XR-Gerät gekoppelte Bluetooth-Controller über ViGEmBus als nativen Xbox-360-Controller an Windows weiter (inkl. Ein-Tipp-Treiberinstallation am Host, Vibrationsfeedback und 200-ms-Neutralstellungs-Watchdog bei Verbindungsabbruch)
 - **UAC- & Secure-Desktop-Unterstützung**: Optionaler `Desk2XRHostService` ermöglicht das Anzeigen und Bedienen von Windows-Administratorabfragen
 - **Treiberloses Zwei-Wege-Audio**: Überträgt PC-Audio via Windows 11 Process Loopback ohne virtuellen Audiotreiber aufs Headset (mit Soft-Limiter-Boost & Auto-Mute am PC) sowie XR-Mikrofon zum PC
 - **Ein-Tipp-Host-Update aus XR & 35 Sprachen**: Host-Updates direkt auf dem XR-Startbildschirm erkennen, per SHA-256 prüfen, installieren und automatisch neu verbinden; zweispaltige Android-Einstellungen in 35 Sprachen samt Feedback-Formular
@@ -76,7 +77,7 @@ Mit Desk2XR genügt eine einzige physische Tastatur und Maus an **PC 1**, um **P
 
 ## Voraussetzungen
 
-- **Windows PC (Host)**: Windows 10 / 11 (x64). NVIDIA-GPU empfohlen (NVENC 10-bit HEVC), alternativ Intel/AMD über Media Foundation. Optional [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest).
+- **Windows PC (Host)**: Windows 10 / 11 (x64 / ARM64). NVIDIA-GPU empfohlen (NVENC AV1 / 10-bit HEVC), alternativ Intel/AMD/Qualcomm über Media Foundation. Optional [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) und [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) für Gamepad-Passthrough.
 - **Android XR (Client)**: Android 11 (API 30)+ / Android XR-Gerät (z. B. XREAL AURA).
 
 ## Aus dem Quellcode erstellen

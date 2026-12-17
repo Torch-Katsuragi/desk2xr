@@ -58,10 +58,11 @@ O Beta Fechado no Google Play (`Alpha`) tem **acesso imediato por autoinscriçã
 
 - **Coexistência multijanela no Home Space**: Abra cada monitor ou janela de aplicativo do PC como uma janela espacial independente junto a outros apps XR
 - **Pareamento QR com um escaneamento**: Leia o código QR exibido no host Windows para configurar automaticamente IPs, porta, codec e chave temporária
-- **Troca automática USB e Wi-Fi / Tailscale**: Detecta e alterna automaticamente entre ponte USB (`adb reverse`) e rede local / Tailscale
-- **Streaming HEVC 10-bit (`Main10`) de baixa latência**: Codificação NVIDIA NVENC D3D11 zero-copy com fallback de hardware Media Foundation (Intel/AMD) e prioridade QoS em tempo real
-- **Monitores virtuais e redimensionamento de proporção**: Integração com Virtual Display Driver (MttVDD) para desligar monitores físicos (modo somente AR) com até 4 telas virtuais; matriz Resolução × Proporção × Retrato, predefinições padrão, escala DPI, ajuste automático da janela espacial e rearranjo de layout via arrastar e soltar
-- **Modo `PC Input -> XR` sem pop-ups e multitoque**: Use o mouse e teclado físico do PC (incluindo conversão IME e troca silenciosa de teclado via `WRITE_SECURE_SETTINGS`, além de área de transferência bidirecional) ou alterne por monitor entre multitoque de 10 pontos e mouse
+- **Troca automática USB e Wi-Fi / Tailscale com ABR WAN**: Sondagem Happy-Eyeballs rápida e alternância automática entre ponte USB (`adb reverse`) e rede local / Tailscale, com bitrate adaptativo (ABR) para Tailscale/WAN e Protocolo v2 (entrada criptografada com `HKDF-SHA256` e proteção anti-replay de 1024 bits)
+- **Streaming de baixa latência AV1 e HEVC 10-bit (`Main10`)**: Codificação por hardware AV1 (8-bit), HEVC 10-bit e H.264 com NVIDIA NVENC D3D11 zero-copy ou Media Foundation (Intel/AMD/Qualcomm), troca ao vivo de codec e bitrate, QoS em tempo real e renderização SDR em preto puro para visores ópticos transparentes
+- **Monitores virtuais e redimensionamento de proporção**: Integração com Virtual Display Driver (MttVDD) para desligar monitores físicos (modo somente AR) com até 4 telas virtuais (incluindo 4K `2160p` e ultrawide `21:9`/`32:9`); matriz Resolução × Proporção × Retrato, predefinições padrão, preservação de DPI, ajuste automático da janela espacial e rearranjo de layout via arrastar e soltar
+- **Modo `PC Input -> XR` sem pop-ups, restauração automática e Quick Deck**: Use o mouse e teclado físico do PC (incluindo conversão IME, troca silenciosa via `WRITE_SECURE_SETTINGS`, restauração automática por PC do compartilhamento de teclado/mouse e área de transferência bidirecional), alterne por monitor entre multitoque de 10 pontos e mouse, ou ative a barra rápida Quick Deck (Ctrl/Shift/Alt/Win, Copiar/Colar/Desfazer/Recortar)
+- **Passthrough de controle Bluetooth**: Encaminhe controles Bluetooth pareados no dispositivo XR como um controle Xbox 360 nativo no Windows via ViGEmBus (instalação do driver em 1 toque, feedback de vibração e watchdog neutro de 200 ms ao desconectar)
 - **Suporte a UAC e área segura**: Serviço opcional `Desk2XRHostService` para visualizar e interagir com prompts de administrador do Windows
 - **Áudio bidirecional sem driver extra**: Áudio do PC no XR via Windows 11 Process Loopback sem drivers virtuais (com limiter e mudo automático no PC) + microfone XR para o PC
 - **Atualização remota do Host em 1 toque e 35 idiomas**: Detecte atualizações do host pela tela inicial do XR com verificação SHA-256, instalação e reconexão automática; ajustes em dois painéis em 35 idiomas e feedback integrado
@@ -76,7 +77,7 @@ Com o Desk2XR, um único teclado e mouse conectados apenas ao **PC 1** controlam
 
 ## Requisitos
 
-- **Windows PC (Host)**: Windows 10 / 11 (x64). GPU NVIDIA recomendada (NVENC 10-bit HEVC) ou GPU Intel/AMD com Media Foundation. [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) opcional para telas virtuais.
+- **Windows PC (Host)**: Windows 10 / 11 (x64 / ARM64). GPU NVIDIA recomendada (NVENC AV1 / 10-bit HEVC) ou GPU Intel/AMD/Qualcomm com Media Foundation. [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) e [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) opcionais.
 - **Android XR (Cliente)**: Android 11 (API 30)+ / dispositivo Android XR (ex.: XREAL AURA).
 
 ## Compilar a partir do código-fonte
