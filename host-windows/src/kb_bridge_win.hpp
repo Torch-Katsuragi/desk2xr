@@ -634,7 +634,45 @@ private:
         std::atomic<bool> xrEditorActive{ false };
         std::atomic<bool> xrRemoteStreamFocused{ false };
         std::atomic<uint8_t> hookModMask{ 0 };
+        std::atomic<uint8_t> localPassedModMask{ 0 };
         bool wasSecureDesktop = false;
+
+        void release_local_passed_modifiers() {
+            uint8_t mask = localPassedModMask.exchange(0, std::memory_order_relaxed);
+            if (mask == 0) return;
+            struct ModSpec { uint8_t bit; WORD vk; bool ext; };
+            static constexpr ModSpec kSpecs[] = {
+                { 0x01u, VK_LSHIFT,   false },
+                { 0x02u, VK_RSHIFT,   true  },
+                { 0x04u, VK_LCONTROL, false },
+                { 0x08u, VK_RCONTROL, true  },
+                { 0x10u, VK_LMENU,    false },
+                { 0x20u, VK_RMENU,    true  },
+                { 0x40u, VK_LWIN,     true  },
+                { 0x80u, VK_RWIN,     true  },
+            };
+            std::vector<INPUT> seq;
+            seq.reserve(10);
+            if ((mask & 0xC0u) != 0) {
+                INPUT dummy{};
+                dummy.type = INPUT_KEYBOARD;
+                dummy.ki.wVk = 0xFF;
+                dummy.ki.dwFlags = KEYEVENTF_KEYUP;
+                seq.push_back(dummy);
+            }
+            for (const auto& s : kSpecs) {
+                if ((mask & s.bit) == 0) continue;
+                INPUT in{};
+                in.type = INPUT_KEYBOARD;
+                in.ki.wVk = s.vk;
+                in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(s.vk, MAPVK_VK_TO_VSC));
+                in.ki.dwFlags = KEYEVENTF_KEYUP | (s.ext ? KEYEVENTF_EXTENDEDKEY : 0u);
+                seq.push_back(in);
+            }
+            if (!seq.empty()) {
+                SendInput(static_cast<UINT>(seq.size()), seq.data(), sizeof(INPUT));
+            }
+        }
         int64_t suppressWinUpUntilMs = 0;
         HWND hwnd = nullptr;
         HWND prevFg = nullptr;
@@ -800,22 +838,22 @@ private:
                 }
                 bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
                 bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+                uint8_t modBit = 0;
                 if (isDown || isUp) {
-                    uint8_t bit = 0;
-                    if (kb->vkCode == VK_LSHIFT) bit = 0x01;
-                    else if (kb->vkCode == VK_RSHIFT) bit = 0x02;
-                    else if (kb->vkCode == VK_SHIFT) bit = 0x03;
-                    else if (kb->vkCode == VK_LCONTROL) bit = 0x04;
-                    else if (kb->vkCode == VK_RCONTROL) bit = 0x08;
-                    else if (kb->vkCode == VK_CONTROL) bit = 0x0C;
-                    else if (kb->vkCode == VK_LMENU) bit = 0x10;
-                    else if (kb->vkCode == VK_RMENU) bit = 0x20;
-                    else if (kb->vkCode == VK_MENU) bit = 0x30;
-                    else if (kb->vkCode == VK_LWIN) bit = 0x40;
-                    else if (kb->vkCode == VK_RWIN) bit = 0x80;
-                    if (bit != 0) {
+                    if (kb->vkCode == VK_LSHIFT) modBit = 0x01;
+                    else if (kb->vkCode == VK_RSHIFT) modBit = 0x02;
+                    else if (kb->vkCode == VK_SHIFT) modBit = 0x03;
+                    else if (kb->vkCode == VK_LCONTROL) modBit = 0x04;
+                    else if (kb->vkCode == VK_RCONTROL) modBit = 0x08;
+                    else if (kb->vkCode == VK_CONTROL) modBit = 0x0C;
+                    else if (kb->vkCode == VK_LMENU) modBit = 0x10;
+                    else if (kb->vkCode == VK_RMENU) modBit = 0x20;
+                    else if (kb->vkCode == VK_MENU) modBit = 0x30;
+                    else if (kb->vkCode == VK_LWIN) modBit = 0x40;
+                    else if (kb->vkCode == VK_RWIN) modBit = 0x80;
+                    if (modBit != 0) {
                         uint8_t cur = ctx->hookModMask.load(std::memory_order_relaxed);
-                        uint8_t next = isDown ? static_cast<uint8_t>(cur | bit) : static_cast<uint8_t>(cur & ~bit);
+                        uint8_t next = isDown ? static_cast<uint8_t>(cur | modBit) : static_cast<uint8_t>(cur & ~modBit);
                         ctx->hookModMask.store(next, std::memory_order_relaxed);
                     }
                 }
@@ -864,10 +902,19 @@ private:
 
                 bool streamFocused = (ctx->isStreamFocusedFn && ctx->isStreamFocusedFn());
                 if (streamFocused) {
+                    if (modBit != 0) {
+                        uint8_t lcur = ctx->localPassedModMask.load(std::memory_order_relaxed);
+                        uint8_t lnext = isDown ? static_cast<uint8_t>(lcur | modBit) : static_cast<uint8_t>(lcur & ~modBit);
+                        ctx->localPassedModMask.store(lnext, std::memory_order_relaxed);
+                    }
                     if (ctx->hwnd && GetForegroundWindow() == ctx->hwnd) {
                         PostMessageW(ctx->hwnd, WM_EDITOR_CHANGED, 0, 0);
                     }
                     return CallNextHookEx(nullptr, nCode, wp, lp);
+                }
+
+                if (ctx->localPassedModMask.load(std::memory_order_relaxed) != 0) {
+                    ctx->release_local_passed_modifiers();
                 }
 
                 if (ctx->xrRemoteStreamFocused.load()) {
@@ -1162,6 +1209,9 @@ private:
 
                 case WM_EDITOR_CHANGED: {
                     bool streamFocused = (self->isStreamFocusedFn && self->isStreamFocusedFn());
+                    if (!streamFocused) {
+                        self->release_local_passed_modifiers();
+                    }
                     if (self->xrRemoteStreamFocused.load()) {
                         self->uhid.release_keyboard();
                         if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
@@ -1296,6 +1346,7 @@ private:
                         if (nowSec != self->wasSecureDesktop) {
                             self->wasSecureDesktop = nowSec;
                             self->hookModMask.store(0, std::memory_order_relaxed);
+                            self->localPassedModMask.store(0, std::memory_order_relaxed);
                             self->dragDeltaDx = 0;
                             self->dragDeltaDy = 0;
                             self->mouseRemX = 0.0;

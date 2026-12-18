@@ -99,6 +99,8 @@ object PcKeyboardBridge {
 
     @Volatile
     private var lastRemoteStreamFocused: Boolean = false
+    @Volatile
+    private var lastRemoteStreamRef: java.lang.ref.WeakReference<StreamWindowActivity>? = null
 
     private data class ForwardedRawKey(
         val vk: Int,
@@ -452,9 +454,16 @@ object PcKeyboardBridge {
 
     fun refreshRemoteStreamFocusState() {
         val prevRemote = lastRemoteStreamFocused
-        val remoteFocused = !isExternalEditorActiveNow() && StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
+        val prevTarget = lastRemoteStreamRef?.get()
+        val curTarget = if (!isExternalEditorActiveNow()) {
+            StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+        } else {
+            null
+        }
+        val remoteFocused = curTarget != null
         lastRemoteStreamFocused = remoteFocused
-        if (prevRemote && !remoteFocused) {
+        lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
+        if ((prevRemote && !remoteFocused) || (prevTarget != null && prevTarget !== curTarget)) {
             releaseAllForwardedRawKeys()
         }
         if (remoteFocused != prevRemote) {
@@ -470,10 +479,16 @@ object PcKeyboardBridge {
             StreamWindowRegistry.clearInteractedStreamFocus()
         }
         val prevRemote = lastRemoteStreamFocused
-        val remoteFocused = !(active && externalWindowFocused) &&
-            StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
+        val prevTarget = lastRemoteStreamRef?.get()
+        val curTarget = if (!(active && externalWindowFocused)) {
+            StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+        } else {
+            null
+        }
+        val remoteFocused = curTarget != null
         lastRemoteStreamFocused = remoteFocused
-        if (prevRemote && !remoteFocused) {
+        lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
+        if ((prevRemote && !remoteFocused) || (prevTarget != null && prevTarget !== curTarget)) {
             releaseAllForwardedRawKeys()
         }
         if (!isRunning) return
@@ -493,6 +508,7 @@ object PcKeyboardBridge {
         mouseActive = false
         capsReceived = false
         lastRemoteStreamFocused = false
+        lastRemoteStreamRef = null
         releaseAllForwardedRawKeys()
         currentHostId = ""
         currentHostName = ""
