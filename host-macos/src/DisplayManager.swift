@@ -1,0 +1,669 @@
+import Foundation
+import CoreGraphics
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+import ScreenCaptureKit
+
+struct MacWindowInfo {
+    var id: String
+    var windowID: CGWindowID
+    var title: String
+    var processName: String
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+}
+
+struct MacMonitorInfo {
+    var id: String
+    var displayID: CGDirectDisplayID
+    var name: String
+    var device: String
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+    var pixelWidth: Int
+    var pixelHeight: Int
+    var refreshHz: Int
+    var dpiPercent: Int
+    var isPrimary: Bool
+    var isVirtual: Bool
+}
+
+final class DisplayManager: @unchecked Sendable {
+    static let shared = DisplayManager()
+    private let lock = NSLock()
+    private var virtualDisplays: [D2XVirtualDisplay] = []
+    private var nextVirtualSerial: UInt32 = 100
+    private var arOnlyMode: Bool = false
+    private var blackoutEnabled: Bool = false
+    private var blackoutWindows: [NSWindow] = []
+    private var savedPhysicalMainId: CGDirectDisplayID = 0
+    private var virtualCountBeforeAr: Int = 0
+
+    private init() {}
+
+    var isVddAvailable: Bool {
+        D2XVirtualDisplay.isAvailable()
+    }
+
+    func enumerateMonitors() -> [MacMonitorInfo] {
+        lock.lock()
+        let virtualIDs = Set(virtualDisplays.map { $0.displayID })
+        lock.unlock()
+
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+
+        let screensById: [CGDirectDisplayID: NSScreen] = {
+            var map: [CGDirectDisplayID: NSScreen] = [:]
+            for scr in NSScreen.screens {
+                if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                    map[CGDirectDisplayID(num.uint32Value)] = scr
+                }
+            }
+            return map
+        }()
+
+        var monitors: [MacMonitorInfo] = []
+        for (idx, did) in ids.enumerated() {
+            let bounds = CGDisplayBounds(did)
+            let mode = CGDisplayCopyDisplayMode(did)
+            let pxW = mode?.pixelWidth ?? Int(bounds.width)
+            let pxH = mode?.pixelHeight ?? Int(bounds.height)
+            let ptW = max(1, Int(bounds.width.rounded()))
+            let ptH = max(1, Int(bounds.height.rounded()))
+            let rawHz = mode?.refreshRate ?? 60.0
+            let hz = rawHz > 1.0 ? Int(rawHz.rounded()) : 60
+            let scale = ptW > 0 ? Double(pxW) / Double(ptW) : 1.0
+            let dpiPct = max(100, Int((scale * 100.0).rounded()))
+            let isMain = CGDisplayIsMain(did) != 0
+            let isVirt = virtualIDs.contains(did)
+            let scrName = screensById[did]?.localizedName ?? (isVirt ? "Desk2XR Virtual \(idx + 1)" : "Display \(idx + 1)")
+            monitors.append(MacMonitorInfo(
+                id: "display_\(did)",
+                displayID: did,
+                name: scrName,
+                device: "CGDisplay-\(did)",
+                x: Int(bounds.origin.x.rounded()),
+                y: Int(bounds.origin.y.rounded()),
+                width: ptW,
+                height: ptH,
+                pixelWidth: pxW,
+                pixelHeight: pxH,
+                refreshHz: hz,
+                dpiPercent: dpiPct,
+                isPrimary: isMain,
+                isVirtual: isVirt
+            ))
+        }
+        return monitors
+    }
+
+    func enumerateWindows() -> [MacWindowInfo] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        var result: [MacWindowInfo] = []
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            if layer != 0 { continue }
+            let pid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
+            if pid == myPid { continue }
+            guard let wid = info[kCGWindowNumber as String] as? UInt32 else { continue }
+            let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let name = (info[kCGWindowName as String] as? String) ?? ""
+            if owner == "Window Server" || owner == "Dock" || owner == "Control Center" { continue }
+            guard let bDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
+            if rect.width < 120 || rect.height < 80 { continue }
+            let title = name.isEmpty ? owner : name
+            if title.isEmpty { continue }
+            result.append(MacWindowInfo(
+                id: "win_\(wid)",
+                windowID: CGWindowID(wid),
+                title: title,
+                processName: owner,
+                x: Int(rect.origin.x.rounded()),
+                y: Int(rect.origin.y.rounded()),
+                width: Int(rect.size.width.rounded()),
+                height: Int(rect.size.height.rounded())
+            ))
+            if result.count >= 40 { break }
+        }
+        return result
+    }
+
+    func resolveWindow(id: String) -> MacWindowInfo? {
+        let clean = id.hasPrefix("win_") ? String(id.dropFirst(4)) : id
+        guard let wid = UInt32(clean) else { return nil }
+        return enumerateWindows().first(where: { $0.windowID == wid })
+    }
+
+    func windowBounds(windowID: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let first = list.first,
+              let bDict = first[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else {
+            return nil
+        }
+        return rect
+    }
+
+    func captureWindowThumbnailJpeg(windowID: CGWindowID, maxW: Int) async -> Data? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scWin = content.windows.first(where: { $0.windowID == windowID }) else { return nil }
+            let filter = SCContentFilter(desktopIndependentWindow: scWin)
+            let cfg = SCStreamConfiguration()
+            let aspect = Double(scWin.frame.height) / max(1.0, Double(scWin.frame.width))
+            let targetW = max(160, min(640, maxW > 0 ? maxW : 320))
+            let targetH = max(90, Int((Double(targetW) * aspect).rounded()))
+            cfg.width = targetW
+            cfg.height = targetH
+            cfg.showsCursor = false
+            let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let data = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.72]
+            CGImageDestinationAddImage(dest, cgImg, opts as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return data as Data
+        } catch {
+            return nil
+        }
+    }
+
+    func resolveDisplay(id: String) -> MacMonitorInfo? {
+        let mons = enumerateMonitors()
+        if let exact = mons.first(where: { $0.id == id || $0.device == id || String($0.displayID) == id }) {
+            return exact
+        }
+        if let idx = Int(id), idx >= 0, idx < mons.count {
+            return mons[idx]
+        }
+        return mons.first(where: { $0.isPrimary }) ?? mons.first
+    }
+
+    var isArOnlyMode: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return arOnlyMode
+    }
+
+    var isBlackoutEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return blackoutEnabled
+    }
+
+    func sourcesJson() -> String {
+        let allMons = enumerateMonitors()
+        let ar = isArOnlyMode
+        let mons = ar ? allMons.filter { $0.isVirtual } : allMons
+        let items = mons.map { m in
+            "{" +
+            "\"id\":\"\(jsonEscape(m.id))\"," +
+            "\"name\":\"\(jsonEscape(m.name))\"," +
+            "\"device\":\"\(jsonEscape(m.device))\"," +
+            "\"x\":\(m.x)," +
+            "\"y\":\(m.y)," +
+            "\"width\":\(m.width)," +
+            "\"height\":\(m.height)," +
+            "\"refresh_hz\":\(m.refreshHz)," +
+            "\"dpi_percent\":\(m.dpiPercent)," +
+            "\"is_primary\":\(m.isPrimary ? "true" : "false")," +
+            "\"is_virtual\":\(m.isVirtual ? "true" : "false")" +
+            "}"
+        }.joined(separator: ",")
+        let wins = enumerateWindows()
+        let winItems = wins.map { w in
+            "{" +
+            "\"id\":\"\(jsonEscape(w.id))\"," +
+            "\"title\":\"\(jsonEscape(w.title))\"," +
+            "\"process\":\"\(jsonEscape(w.processName))\"," +
+            "\"x\":\(w.x),\"y\":\(w.y),\"width\":\(w.width),\"height\":\(w.height)" +
+            "}"
+        }.joined(separator: ",")
+        return "{\"monitors\":[\(items)],\"windows\":[\(winItems)]}" 
+    }
+
+    func stateJson() -> String {
+        let mons = enumerateMonitors()
+        let virt = mons.filter { $0.isVirtual }.count
+        let physReal = mons.count - virt
+        let ar = isArOnlyMode && virt > 0
+        let physReported = ar ? 0 : physReal
+        let bo = isBlackoutEnabled && !ar && physReal > 0
+        return "{\"ok\":true,\"vdd_available\":\(isVddAvailable ? "true" : "false")," +
+               "\"ar_only_mode\":\(ar ? "true" : "false"),\"physical_blackout\":\(bo ? "true" : "false")," +
+               "\"virtual_count\":\(virt),\"physical_active_count\":\(physReported)}"
+    }
+
+    func addVirtualMonitor(width: Int, height: Int, hz: Int) -> (id: String?, error: String?) {
+        guard isVddAvailable else { return (nil, "vdd_unavailable") }
+        lock.lock()
+        defer { lock.unlock() }
+        if virtualDisplays.count >= 4 {
+            return (nil, "max_virtual_monitors_reached")
+        }
+        let w = UInt32(max(640, min(4096, width > 0 ? width : 1920)))
+        let h = UInt32(max(480, min(2560, height > 0 ? height : 1080)))
+        let rate = Double(hz > 0 ? hz : 60)
+        let serial = nextVirtualSerial
+        nextVirtualSerial += 1
+        let name = "Desk2XR Virtual \(virtualDisplays.count + 1)"
+
+        guard let vd = D2XVirtualDisplay(name: name, width: w, height: h, refreshRate: rate, hiDPI: false, serialNo: serial) else {
+            return (nil, "virtual_display_create_failed")
+        }
+        virtualDisplays.append(vd)
+        HostLogger.shared.info("[display] Added virtual display id=display_\(vd.displayID) \(w)x\(h)@\(Int(rate))Hz")
+        return ("display_\(vd.displayID)", nil)
+    }
+
+    func removeVirtualMonitor(id: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let id = id, !id.isEmpty {
+            if let idx = virtualDisplays.firstIndex(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) {
+                let vd = virtualDisplays.remove(at: idx)
+                vd.invalidate()
+                HostLogger.shared.info("[display] Removed virtual display \(id)")
+                return true
+            }
+            return false
+        }
+        if let last = virtualDisplays.popLast() {
+            last.invalidate()
+            HostLogger.shared.info("[display] Removed last virtual display")
+            return true
+        }
+        return false
+    }
+
+    func setVirtualCount(_ count: Int, width: Int, height: Int, hz: Int) {
+        let target = max(0, min(4, count))
+        while true {
+            lock.lock()
+            let cur = virtualDisplays.count
+            lock.unlock()
+            if cur < target {
+                let res = addVirtualMonitor(width: width, height: height, hz: hz)
+                if res.id == nil { break }
+            } else if cur > target {
+                if !removeVirtualMonitor(id: nil) { break }
+            } else {
+                break
+            }
+        }
+    }
+
+    func updateVirtualResolution(id: String, width: Int, height: Int, hz: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) else {
+            return false
+        }
+        let w = UInt32(max(640, min(4096, width & ~1)))
+        let h = UInt32(max(480, min(2560, height & ~1)))
+        let rate = Double(hz > 0 ? hz : Int(vd.refreshRate))
+        return vd.updateModeWidth(w, height: h, refreshRate: rate, hiDPI: vd.hiDPI)
+    }
+
+    func setDpi(id: String, dpi: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) else {
+            return false
+        }
+        let wantHiDpi = (dpi >= 150)
+        return vd.updateModeWidth(vd.width, height: vd.height, refreshRate: vd.refreshRate, hiDPI: wantHiDpi)
+    }
+
+    func adaptAspect(id: String, ratioMilli: Int, areaKpix: Int) -> (ok: Bool, w: Int, h: Int, hz: Int, changed: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) else {
+            return (false, 0, 0, 60, false)
+        }
+        let ratio = max(0.35, min(3.65, Double(ratioMilli) / 1000.0))
+        let area = max(480_000.0, min(8_847_360.0, Double(areaKpix) * 1000.0))
+        var targetW = Int((sqrt(area * ratio)).rounded())
+        var targetH = Int((sqrt(area / ratio)).rounded())
+        if targetW > 4096 {
+            let s = 4096.0 / Double(targetW)
+            targetW = 4096
+            targetH = Int((Double(targetH) * s).rounded())
+        }
+        if targetH > 2560 {
+            let s = 2560.0 / Double(targetH)
+            targetH = 2560
+            targetW = Int((Double(targetW) * s).rounded())
+        }
+        targetW = max(640, (targetW + 1) & ~1)
+        targetH = max(480, (targetH + 1) & ~1)
+        let curW = Int(vd.width)
+        let curH = Int(vd.height)
+        let hz = Int(vd.refreshRate.rounded())
+        if abs(targetW - curW) <= 16 && abs(targetH - curH) <= 16 {
+            return (true, curW, curH, hz, false)
+        }
+        let ok = vd.updateModeWidth(UInt32(targetW), height: UInt32(targetH), refreshRate: vd.refreshRate, hiDPI: vd.hiDPI)
+        if ok {
+            HostLogger.shared.info("[display] adaptAspect \(id) -> \(targetW)x\(targetH)@\(hz)Hz")
+        }
+        return (ok, targetW, targetH, hz, ok)
+    }
+
+    func setLayout(entries: [(id: String, x: Int, y: Int)]) -> Bool {
+        let mons = enumerateMonitors()
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success, let cfgRef = cfg else {
+            return false
+        }
+        var appliedAny = false
+        for e in entries {
+            if let m = mons.first(where: { $0.id == e.id || $0.device == e.id || String($0.displayID) == e.id }) {
+                if CGConfigureDisplayOrigin(cfgRef, m.displayID, Int32(e.x), Int32(e.y)) == .success {
+                    appliedAny = true
+                }
+            }
+        }
+        if !appliedAny {
+            CGCancelDisplayConfiguration(cfgRef)
+            return false
+        }
+        let rc = CGCompleteDisplayConfiguration(cfgRef, .forSession)
+        if rc == .success {
+            HostLogger.shared.info("[display] Applied layout for \(entries.count) displays")
+            return true
+        }
+        return false
+    }
+
+    func setBlackout(_ enabled: Bool) -> (ok: Bool, error: String?) {
+        let physScreens = physicalScreens()
+        if enabled && physScreens.isEmpty {
+            return (false, "no_physical_monitors")
+        }
+        lock.lock()
+        blackoutEnabled = enabled
+        let shouldShow = enabled || arOnlyMode
+        lock.unlock()
+        updateBlackoutOverlays(show: shouldShow)
+        HostLogger.shared.info("[display] blackout enabled=\(enabled)")
+        return (true, nil)
+    }
+
+    func setArOnlyMode(_ arOnly: Bool, virtualCount: Int, width: Int, height: Int, hz: Int, dpi: Int) -> (ok: Bool, error: String?) {
+        if arOnly {
+            guard isVddAvailable else { return (false, "vdd_unavailable") }
+            let monsBefore = enumerateMonitors()
+            lock.lock()
+            if !arOnlyMode {
+                virtualCountBeforeAr = virtualDisplays.count
+                savedPhysicalMainId = monsBefore.first(where: { !$0.isVirtual && $0.isPrimary })?.displayID
+                    ?? monsBefore.first(where: { !$0.isVirtual })?.displayID ?? 0
+            }
+            lock.unlock()
+
+            let wantCount = max(1, min(4, virtualCount > 0 ? virtualCount : 1))
+            let reqW = width > 0 ? width : 1920
+            let reqH = height > 0 ? height : 1080
+            let reqHz = hz > 0 ? hz : 60
+            setVirtualCount(wantCount, width: reqW, height: reqH, hz: reqHz)
+            if dpi > 0 {
+                lock.lock()
+                let vids = virtualDisplays.map { "display_\($0.displayID)" }
+                lock.unlock()
+                for vid in vids { _ = setDpi(id: vid, dpi: dpi) }
+            }
+            usleep(200_000)
+
+            // Make first virtual display primary at (0,0) and shift physical monitors aside
+            let monsNow = enumerateMonitors()
+            let virts = monsNow.filter { $0.isVirtual }
+            let phys = monsNow.filter { !$0.isVirtual }
+            if !virts.isEmpty {
+                var cfg: CGDisplayConfigRef?
+                if CGBeginDisplayConfiguration(&cfg) == .success, let cfgRef = cfg {
+                    var xOff: Int32 = 0
+                    for v in virts {
+                        CGConfigureDisplayOrigin(cfgRef, v.displayID, xOff, 0)
+                        xOff += Int32(v.width)
+                    }
+                    // Place physical monitors to the RIGHT (never below) so macOS keeps the bottom Dock on the primary virtual display
+                    var pxOff: Int32 = xOff
+                    for p in phys {
+                        CGConfigureDisplayOrigin(cfgRef, p.displayID, pxOff, 0)
+                        pxOff += Int32(p.width)
+                    }
+                    _ = CGCompleteDisplayConfiguration(cfgRef, .forSession)
+                }
+            }
+
+            lock.lock()
+            arOnlyMode = true
+            lock.unlock()
+            updateBlackoutOverlays(show: true)
+            DispatchQueue.global(qos: .utility).async {
+                usleep(250_000)
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+                p.arguments = ["Dock"]
+                try? p.run()
+            }
+            HostLogger.shared.info("[display] Entered AR-Only mode (virtual_count=\(virts.count))")
+            return (true, nil)
+        } else {
+            lock.lock()
+            let restoreMain = savedPhysicalMainId
+            let prevVirtCount = virtualCountBeforeAr
+            let keepBlackout = blackoutEnabled
+            arOnlyMode = false
+            lock.unlock()
+
+            updateBlackoutOverlays(show: keepBlackout)
+
+            // Restore physical monitor to origin (0,0)
+            let monsNow = enumerateMonitors()
+            let phys = monsNow.filter { !$0.isVirtual }
+            if let mainPhys = phys.first(where: { $0.displayID == restoreMain }) ?? phys.first {
+                var cfg: CGDisplayConfigRef?
+                if CGBeginDisplayConfiguration(&cfg) == .success, let cfgRef = cfg {
+                    CGConfigureDisplayOrigin(cfgRef, mainPhys.displayID, 0, 0)
+                    var xOff: Int32 = Int32(mainPhys.width)
+                    for m in monsNow where m.displayID != mainPhys.displayID {
+                        CGConfigureDisplayOrigin(cfgRef, m.displayID, xOff, 0)
+                        xOff += Int32(m.width)
+                    }
+                    _ = CGCompleteDisplayConfiguration(cfgRef, .forSession)
+                }
+            }
+            if prevVirtCount == 0 {
+                setVirtualCount(0, width: 1920, height: 1080, hz: 60)
+                usleep(300_000)
+            }
+            DispatchQueue.global(qos: .utility).async {
+                usleep(250_000)
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+                p.arguments = ["Dock"]
+                try? p.run()
+            }
+            HostLogger.shared.info("[display] Exited AR-Only mode")
+            return (true, nil)
+        }
+    }
+
+    func restoreOnExit() {
+        if isArOnlyMode {
+            _ = setArOnlyMode(false, virtualCount: 0, width: 0, height: 0, hz: 0, dpi: 0)
+        }
+        updateBlackoutOverlays(show: false)
+    }
+
+    private func physicalScreens() -> [NSScreen] {
+        lock.lock()
+        let virtualIDs = Set(virtualDisplays.map { $0.displayID })
+        lock.unlock()
+        return NSScreen.screens.filter { scr in
+            if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                return !virtualIDs.contains(CGDirectDisplayID(num.uint32Value))
+            }
+            return true
+        }
+    }
+
+    private func updateBlackoutOverlays(show: Bool) {
+        DispatchQueue.main.async {
+            for w in self.blackoutWindows {
+                w.orderOut(nil)
+            }
+            self.blackoutWindows.removeAll()
+            guard show else { return }
+            let screens = self.physicalScreens()
+            for scr in screens {
+                let win = NSWindow(
+                    contentRect: scr.frame,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.setFrame(scr.frame, display: true)
+                win.backgroundColor = .black
+                win.isOpaque = true
+                win.hasShadow = false
+                win.ignoresMouseEvents = true
+                win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
+                win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+                win.sharingType = .none // Excluded from ScreenCaptureKit!
+                win.orderFrontRegardless()
+                self.blackoutWindows.append(win)
+            }
+        }
+    }
+
+    func captureThumbnailJpeg(displayID: CGDirectDisplayID, maxW: Int) async -> Data? {
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
+                return nil
+            }
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            let aspect = Double(scDisplay.height) / max(1.0, Double(scDisplay.width))
+            let targetW = max(160, min(640, maxW > 0 ? maxW : 320))
+            let targetH = max(90, Int((Double(targetW) * aspect).rounded()))
+            cfg.width = targetW
+            cfg.height = targetH
+            cfg.showsCursor = false
+            let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let data = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.72]
+            CGImageDestinationAddImage(dest, cgImg, opts as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return data as Data
+        } catch {
+            return nil
+        }
+    }
+
+    func fitOverflowingWindows(monitorId: String) -> (ok: Bool, moved: Int, resized: Int, error: String) {
+        guard let mon = resolveDisplay(id: monitorId) else {
+            return (false, 0, 0, "monitor_not_found")
+        }
+        let bounds = CGDisplayBounds(mon.displayID)
+        let workX = bounds.origin.x
+        let workY = bounds.origin.y + (mon.isPrimary ? 28.0 : 0.0)
+        let workW = bounds.size.width
+        let workH = max(200.0, bounds.size.height - (mon.isPrimary ? 28.0 : 0.0))
+
+        guard AXIsProcessTrusted() else {
+            return (true, 0, 0, "")
+        }
+
+        var moved = 0
+        var resized = 0
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular else { continue }
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var winListRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winListRef) == .success,
+                  let axWins = winListRef as? [AXUIElement] else { continue }
+            for w in axWins {
+                var posRef: CFTypeRef?
+                var sizeRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &posRef) == .success,
+                      AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                      let pVal = posRef, let sVal = sizeRef,
+                      CFGetTypeID(pVal) == AXValueGetTypeID(),
+                      CFGetTypeID(sVal) == AXValueGetTypeID() else { continue }
+                var pos = CGPoint.zero
+                var size = CGSize.zero
+                AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
+                AXValueGetValue(sVal as! AXValue, .cgSize, &size)
+                guard size.width >= 100, size.height >= 100 else { continue }
+
+                let cx = pos.x + size.width * 0.5
+                let cy = pos.y + size.height * 0.5
+                guard bounds.contains(CGPoint(x: cx, y: cy)) else { continue }
+
+                var newSize = size
+                var newPos = pos
+                var didResize = false
+                var didMove = false
+
+                if newSize.width > workW {
+                    newSize.width = workW
+                    didResize = true
+                }
+                if newSize.height > workH {
+                    newSize.height = workH
+                    didResize = true
+                }
+                if newPos.x < workX {
+                    newPos.x = workX
+                    didMove = true
+                } else if newPos.x + newSize.width > workX + workW {
+                    newPos.x = max(workX, workX + workW - newSize.width)
+                    didMove = true
+                }
+                if newPos.y < workY {
+                    newPos.y = workY
+                    didMove = true
+                } else if newPos.y + newSize.height > workY + workH {
+                    newPos.y = max(workY, workY + workH - newSize.height)
+                    didMove = true
+                }
+
+                if didResize, let sv = AXValueCreate(.cgSize, &newSize) {
+                    if AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv) == .success {
+                        resized += 1
+                    }
+                }
+                if didMove, let pv = AXValueCreate(.cgPoint, &newPos) {
+                    if AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv) == .success {
+                        moved += 1
+                    }
+                }
+            }
+        }
+        return (true, moved, resized, "")
+    }
+}

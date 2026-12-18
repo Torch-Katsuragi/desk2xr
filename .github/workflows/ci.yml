@@ -49,3 +49,22 @@ jobs:
           gradle-version: '8.11.1'
       - name: Build Android XR Debug APK
         run: gradle -p android-xr assembleDebug
+
+  build-macos-host:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS Host & DMG
+        run: |
+          cd host-macos
+          ./build_dmg.sh
+      - name: Run macOS Host Self-Test (CI headless)
+        env:
+          CI: "true"
+        run: |
+          host-macos/build/Desk2XRHost.app/Contents/MacOS/Desk2XRHost --self-test
+      - name: Upload macOS DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-host-dmg
+          path: host-macos/build/Desk2XRHost-macOS-*.dmg

@@ -36,3 +36,6 @@ Thumbs.db
 # Python
 __pycache__/
 *.pyc
+
+# macOS host build output
+host-macos/build/
