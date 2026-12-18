@@ -1,0 +1,328 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000006
+#endif
+
+#include <winsock2.h>
+#include <windows.h>
+#include <winrt/base.h>
+
+#include "capture.hpp"
+#include "encoder_nvenc.hpp"
+#include "thumbnail.hpp"
+#include "sys_bridge_win.hpp"
+
+#include <chrono>
+#include <cwchar>
+#include <utility>
+
+namespace desk2xr {
+
+inline bool is_input_desktop_non_default() {
+    HDESK hd = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (hd) {
+        wchar_t deskName[128]{};
+        DWORD needed = 0;
+        bool nonDefault = GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed) &&
+                          (_wcsicmp(deskName, L"Default") != 0);
+        CloseDesktop(hd);
+        return nonDefault;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+inline bool is_host_currently_locked() {
+    if (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default()) return true;
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                wchar_t exePath[MAX_PATH * 2]{};
+                DWORD cch = ARRAYSIZE(exePath);
+                bool lockProc = false;
+                if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
+                    const wchar_t* base = std::wcsrchr(exePath, L'\\');
+                    base = base ? (base + 1) : exePath;
+                    lockProc = (_wcsicmp(base, L"LockApp.exe") == 0 ||
+                                _wcsicmp(base, L"LogonUI.exe") == 0);
+                }
+                CloseHandle(hProc);
+                if (lockProc) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Per-session GPU device + staging textures that must be released together whenever the D3D11 device is replaced.
+struct StreamGpuResources {
+    D3DContext d3d;
+    winrt::com_ptr<ID3D11Texture2D> frameCopy;
+    GpuThumbResources streamThumbRes;
+    GpuNonBlackProbe nonBlackProbe;
+
+    void adopt_fresh_device(D3DContext&& fresh, VideoEncoder& enc) {
+        enc.shutdown();
+        frameCopy = nullptr;
+        streamThumbRes.reset();
+        nonBlackProbe.reset();
+        d3d = std::move(fresh);
+    }
+};
+
+// State machine coordinating WGC pause during Winlogon/UAC, DWM settle after unlock, and non-black frame recovery.
+struct SecureDesktopTransition {
+    enum class ExitAction {
+        NotPending = 0,
+        WaitSettle,
+        ReturnedToSecure,
+        ReadyToRebind
+    };
+
+    enum class VerifyResult {
+        Inactive = 0,
+        ConfirmedNonBlack,
+        WaitNextProbe,
+        RebindAgain,
+        Exhausted
+    };
+
+    bool wasRawSecure = false;
+    bool pendingSecureExitRebind = false;
+    bool forceFreshD3dOnRebind = false;
+    int postSecureVerifyRetriesLeft = 0;
+    int lowFreqRecoveryRetriesLeft = 0;
+    uint64_t lastVerifiedBlackSeq = 0;
+    std::chrono::steady_clock::time_point secureExitTime{};
+    std::chrono::steady_clock::time_point lastPostSecureVerifyTime{};
+    std::chrono::steady_clock::time_point lastRawDesktopProbe{};
+    bool cachedFallbackNonDefaultDesk = false;
+
+    bool has_pending_post_unlock_verify() const {
+        return postSecureVerifyRetriesLeft > 0 || lowFreqRecoveryRetriesLeft > 0;
+    }
+
+    void reset(bool initiallySecure, std::chrono::steady_clock::time_point now) {
+        wasRawSecure = false;
+        pendingSecureExitRebind = false;
+        forceFreshD3dOnRebind = false;
+        postSecureVerifyRetriesLeft = 0;
+        lowFreqRecoveryRetriesLeft = 0;
+        lastVerifiedBlackSeq = 0;
+        secureExitTime = now;
+        lastPostSecureVerifyTime = now;
+        lastRawDesktopProbe = now - std::chrono::seconds(1);
+        cachedFallbackNonDefaultDesk = initiallySecure;
+    }
+
+    template <typename FnProbeNonDefault>
+    bool poll_is_secure(
+        bool isWindow,
+        bool sysBridgeRawSecure,
+        std::chrono::steady_clock::time_point now,
+        FnProbeNonDefault&& probeNonDefault
+    ) {
+        if (isWindow) return false;
+        if (sysBridgeRawSecure) {
+            cachedFallbackNonDefaultDesk = true;
+            return true;
+        }
+        auto interval = (wasRawSecure || pendingSecureExitRebind || has_pending_post_unlock_verify())
+            ? std::chrono::milliseconds(50)
+            : std::chrono::milliseconds(250);
+        if ((now - lastRawDesktopProbe) >= interval) {
+            lastRawDesktopProbe = now;
+            cachedFallbackNonDefaultDesk = probeNonDefault();
+        }
+        return cachedFallbackNonDefaultDesk;
+    }
+
+    void on_enter_secure() {
+        wasRawSecure = true;
+        pendingSecureExitRebind = false;
+        postSecureVerifyRetriesLeft = 0;
+        lowFreqRecoveryRetriesLeft = 0;
+        lastVerifiedBlackSeq = 0;
+    }
+
+    void on_exit_secure(std::chrono::steady_clock::time_point now) {
+        wasRawSecure = false;
+        pendingSecureExitRebind = true;
+        forceFreshD3dOnRebind = false;
+        postSecureVerifyRetriesLeft = 4;
+        lowFreqRecoveryRetriesLeft = 2;
+        lastVerifiedBlackSeq = 0;
+        secureExitTime = now;
+        lastPostSecureVerifyTime = now;
+    }
+
+    void on_rebind_completed(std::chrono::steady_clock::time_point now) {
+        lastVerifiedBlackSeq = 0;
+        if (has_pending_post_unlock_verify()) {
+            lastPostSecureVerifyTime = now;
+        }
+    }
+
+    template <typename FnProbeNonDefault>
+    ExitAction check_exit_rebind(
+        std::chrono::steady_clock::time_point now,
+        FnProbeNonDefault&& probeNonDefault,
+        bool& wgcNeedsInitialBind
+    ) {
+        if (!pendingSecureExitRebind) return ExitAction::NotPending;
+        if ((now - secureExitTime) < std::chrono::milliseconds(120)) {
+            return ExitAction::WaitSettle;
+        }
+        if (probeNonDefault()) {
+            cachedFallbackNonDefaultDesk = true;
+            lastRawDesktopProbe = now;
+            return ExitAction::ReturnedToSecure;
+        }
+        pendingSecureExitRebind = false;
+        wgcNeedsInitialBind = false;
+        lastPostSecureVerifyTime = now;
+        lastVerifiedBlackSeq = 0;
+        return ExitAction::ReadyToRebind;
+    }
+
+    template <typename FnIsNonBlack>
+    VerifyResult verify_post_unlock_frame(
+        std::chrono::steady_clock::time_point now,
+        uint64_t frameSeq,
+        FnIsNonBlack&& checkNonBlack
+    ) {
+        if (!has_pending_post_unlock_verify()) return VerifyResult::Inactive;
+        if (frameSeq == 0 || frameSeq != lastVerifiedBlackSeq) {
+            if (checkNonBlack()) {
+                postSecureVerifyRetriesLeft = 0;
+                lowFreqRecoveryRetriesLeft = 0;
+                forceFreshD3dOnRebind = false;
+                lastVerifiedBlackSeq = 0;
+                return VerifyResult::ConfirmedNonBlack;
+            }
+            lastVerifiedBlackSeq = frameSeq;
+        }
+        if (postSecureVerifyRetriesLeft > 0) {
+            if ((now - lastPostSecureVerifyTime) < std::chrono::milliseconds(450)) {
+                return VerifyResult::WaitNextProbe;
+            }
+            lastPostSecureVerifyTime = now;
+            --postSecureVerifyRetriesLeft;
+            if (postSecureVerifyRetriesLeft > 0) {
+                forceFreshD3dOnRebind = (postSecureVerifyRetriesLeft <= 2);
+                lastVerifiedBlackSeq = 0;
+                return VerifyResult::RebindAgain;
+            }
+            if (lowFreqRecoveryRetriesLeft > 0) {
+                return VerifyResult::WaitNextProbe;
+            }
+            return VerifyResult::Exhausted;
+        }
+        if ((now - lastPostSecureVerifyTime) < std::chrono::milliseconds(3000)) {
+            return VerifyResult::WaitNextProbe;
+        }
+        lastPostSecureVerifyTime = now;
+        --lowFreqRecoveryRetriesLeft;
+        if (lowFreqRecoveryRetriesLeft > 0) {
+            forceFreshD3dOnRebind = true;
+            lastVerifiedBlackSeq = 0;
+            return VerifyResult::RebindAgain;
+        }
+        return VerifyResult::Exhausted;
+    }
+};
+
+inline bool test_secure_desktop_transition_self_test() {
+    auto t0 = std::chrono::steady_clock::now();
+    SecureDesktopTransition st;
+    st.reset(false, t0);
+
+    bool sysRaw = false;
+    bool nonDef = false;
+    auto probe = [&]() { return nonDef; };
+
+    // Idle polling caches for 250ms, then picks up non-default desktop.
+    if (st.poll_is_secure(false, sysRaw, t0, probe)) return false;
+    nonDef = true;
+    if (st.poll_is_secure(false, sysRaw, t0 + std::chrono::milliseconds(100), probe)) return false;
+    if (!st.poll_is_secure(false, sysRaw, t0 + std::chrono::milliseconds(260), probe)) return false;
+
+    st.on_enter_secure();
+    if (!st.wasRawSecure || st.pendingSecureExitRebind || st.postSecureVerifyRetriesLeft != 0) return false;
+
+    // Exit secure desktop at t1: should wait 120ms, bounce if Winlogon returns, then rebind when clear.
+    auto t1 = t0 + std::chrono::milliseconds(300);
+    bool wgcNeedsBind = true;
+    st.on_exit_secure(t1);
+    if (st.check_exit_rebind(t1 + std::chrono::milliseconds(60), probe, wgcNeedsBind) !=
+        SecureDesktopTransition::ExitAction::WaitSettle) {
+        return false;
+    }
+    if (st.check_exit_rebind(t1 + std::chrono::milliseconds(130), probe, wgcNeedsBind) !=
+        SecureDesktopTransition::ExitAction::ReturnedToSecure) {
+        return false;
+    }
+    nonDef = false;
+    if (st.check_exit_rebind(t1 + std::chrono::milliseconds(140), probe, wgcNeedsBind) !=
+        SecureDesktopTransition::ExitAction::ReadyToRebind || wgcNeedsBind) {
+        return false;
+    }
+
+    // Black frames after unlock: duplicate frameSeq skips GPU probe; wait 450ms between attempts.
+    auto t2 = t1 + std::chrono::milliseconds(140);
+    bool hasContent = false;
+    int probeCalls = 0;
+    auto checkContent = [&]() { ++probeCalls; return hasContent; };
+    if (st.verify_post_unlock_frame(t2 + std::chrono::milliseconds(100), 101, checkContent) !=
+        SecureDesktopTransition::VerifyResult::WaitNextProbe || probeCalls != 1) {
+        return false;
+    }
+    // Same frameSeq within settle window should NOT invoke checkContent again.
+    if (st.verify_post_unlock_frame(t2 + std::chrono::milliseconds(200), 101, checkContent) !=
+        SecureDesktopTransition::VerifyResult::WaitNextProbe || probeCalls != 1) {
+        return false;
+    }
+    // Retry 4 -> 3 (fresh D3D false)
+    if (st.verify_post_unlock_frame(t2 + std::chrono::milliseconds(460), 101, checkContent) !=
+        SecureDesktopTransition::VerifyResult::RebindAgain || st.forceFreshD3dOnRebind ||
+        st.postSecureVerifyRetriesLeft != 3) {
+        return false;
+    }
+    // Even if rebind takes 1200ms blocking, on_rebind_completed resets the 450ms settle window.
+    auto t3 = t2 + std::chrono::milliseconds(1660);
+    st.on_rebind_completed(t3);
+    if (st.verify_post_unlock_frame(t3 + std::chrono::milliseconds(50), 102, checkContent) !=
+        SecureDesktopTransition::VerifyResult::WaitNextProbe) {
+        return false;
+    }
+    // Retry 3 -> 2 (fresh D3D true)
+    if (st.verify_post_unlock_frame(t3 + std::chrono::milliseconds(460), 102, checkContent) !=
+        SecureDesktopTransition::VerifyResult::RebindAgain || !st.forceFreshD3dOnRebind ||
+        st.postSecureVerifyRetriesLeft != 2) {
+        return false;
+    }
+
+    // First non-black frame clears both fast & low-freq retries and resets escalation flag.
+    hasContent = true;
+    if (st.verify_post_unlock_frame(t3 + std::chrono::milliseconds(500), 103, checkContent) !=
+        SecureDesktopTransition::VerifyResult::ConfirmedNonBlack ||
+        st.has_pending_post_unlock_verify() || st.forceFreshD3dOnRebind) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace desk2xr

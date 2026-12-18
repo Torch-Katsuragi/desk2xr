@@ -12,6 +12,7 @@
 
 #include <winsock2.h>
 #include <windows.h>
+#include <objidl.h>
 #include <gdiplus.h>
 #include <imm.h>
 

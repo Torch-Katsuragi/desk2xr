@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <shlobj.h>
 
+#include "text_json_win.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,24 +24,6 @@
 
 namespace desk2xr {
 
-inline std::wstring utf8_to_wide_log(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
-    return out;
-}
-
-inline std::string wide_to_utf8_log(const std::wstring& w) {
-    if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string out(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
-    return out;
-}
-
 inline std::string get_programdata_desk2xr_dir() {
     std::wstring baseW;
     wchar_t* p = nullptr;
@@ -54,7 +38,7 @@ inline std::string get_programdata_desk2xr_dir() {
     }
     std::wstring dirW = baseW + L"\\Desk2XRHost";
     CreateDirectoryW(dirW.c_str(), nullptr);
-    return wide_to_utf8_log(dirW);
+    return wide_to_utf8(dirW);
 }
 
 inline std::string read_log_file_tail_utf8(const std::wstring& pathW, size_t maxLines = 200, size_t maxBytes = 65536) {
@@ -130,7 +114,7 @@ public:
     void init(const std::string& dataDirUtf8, const wchar_t* baseNameW = L"desk2xr-host") {
         shutdown();
 
-        std::wstring baseW = utf8_to_wide_log(dataDirUtf8);
+        std::wstring baseW = utf8_to_wide(dataDirUtf8);
         if (baseW.empty()) {
             wchar_t tmp[MAX_PATH]{};
             DWORD n = GetTempPathW(MAX_PATH, tmp);
@@ -205,7 +189,7 @@ public:
     }
 
     std::string log_path_utf8() const {
-        return wide_to_utf8_log(log_path_w());
+        return wide_to_utf8(log_path_w());
     }
 
     static const char* machine_arch_name(USHORT machine) {
@@ -503,7 +487,7 @@ inline bool test_logger_self_test() {
     std::wstring testDirW = std::wstring(tmpBase, n) + L"desk2xr_logger_selftest_" + std::to_wstring(GetCurrentProcessId());
     CreateDirectoryW(testDirW.c_str(), nullptr);
 
-    HostLogger::instance().init(wide_to_utf8_log(testDirW), L"desk2xr-selftest");
+    HostLogger::instance().init(wide_to_utf8(testDirW), L"desk2xr-selftest");
     HostLogger::instance().write("INFO", "self-test logger probe: %s", arch.c_str());
     {
         std::vector<std::thread> workers;

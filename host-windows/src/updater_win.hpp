@@ -11,6 +11,7 @@
 #include <shlobj.h>
 
 #include "logger_win.hpp"
+#include "text_json_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -65,41 +66,6 @@ inline const char* host_update_phase_str(HostUpdatePhase p) {
     return "idle";
 }
 
-inline std::wstring utf8_to_wide_upd(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-
-inline std::string upd_json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '\"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b";  break;
-            case '\f': out += "\\f";  break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-        }
-    }
-    return out;
-}
-
 struct HostSetupDiagnostics {
     std::string setup_issue;
     std::string vdd_version;
@@ -127,18 +93,18 @@ struct HostUpdateSnapshot {
 
     std::string to_json_fields() const {
         std::ostringstream oss;
-        oss << "\"version\":\"" << upd_json_escape(current_version) << "\","
+        oss << "\"version\":\"" << json_escape(current_version) << "\","
             << "\"update_available\":" << (update_available ? "true" : "false") << ","
             << "\"manual_update_required\":" << (manual_update_required ? "true" : "false") << ","
-            << "\"latest_version\":\"" << upd_json_escape(latest_version) << "\","
-            << "\"min_vdd_version\":\"" << upd_json_escape(min_vdd_version) << "\","
+            << "\"latest_version\":\"" << json_escape(latest_version) << "\","
+            << "\"min_vdd_version\":\"" << json_escape(min_vdd_version) << "\","
             << "\"update_state\":\"" << host_update_phase_str(phase) << "\","
             << "\"update_progress\":" << progress_pct << ","
-            << "\"update_error\":\"" << upd_json_escape(last_error) << "\","
-            << "\"setup_issue\":\"" << upd_json_escape(setup_issue) << "\","
-            << "\"vdd_version\":\"" << upd_json_escape(vdd_version) << "\","
-            << "\"required_vdd_version\":\"" << upd_json_escape(required_vdd_version) << "\","
-            << "\"host_arch\":\"" << upd_json_escape(host_arch) << "\"";
+            << "\"update_error\":\"" << json_escape(last_error) << "\","
+            << "\"setup_issue\":\"" << json_escape(setup_issue) << "\","
+            << "\"vdd_version\":\"" << json_escape(vdd_version) << "\","
+            << "\"required_vdd_version\":\"" << json_escape(required_vdd_version) << "\","
+            << "\"host_arch\":\"" << json_escape(host_arch) << "\"";
         return oss.str();
     }
 };
@@ -928,7 +894,7 @@ public:
         m_applyThread = std::thread([this, jobSnap]() mutable {
             if (jobSnap.download_url.empty()) {
                 std::string relBody, relErr;
-                if (winhttp_fetch(utf8_to_wide_upd(DESK2XR_RELEASES_API_URL), true, &relBody, nullptr, 0, relErr, nullptr, nullptr)) {
+                if (winhttp_fetch(utf8_to_wide(DESK2XR_RELEASES_API_URL), true, &relBody, nullptr, 0, relErr, nullptr, nullptr)) {
                     HostUpdateSnapshot parsed;
                     if (parse_github_release_json(relBody, DESK2XR_HOST_VERSION, parsed) && !parsed.download_url.empty()) {
                         jobSnap.latest_version = parsed.latest_version;
@@ -997,7 +963,7 @@ private:
 
         std::string body, err;
         bool fetched = winhttp_fetch(
-            utf8_to_wide_upd(DESK2XR_RELEASES_API_URL),
+            utf8_to_wide(DESK2XR_RELEASES_API_URL),
             true,
             &body,
             nullptr,
@@ -1116,13 +1082,13 @@ private:
 
         wchar_t tempDir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tempDir);
-        std::wstring fileName = utf8_to_wide_upd(job.asset_name.empty() ? ("Desk2XR-Host-Setup-v" + job.latest_version + ".exe") : job.asset_name);
+        std::wstring fileName = utf8_to_wide(job.asset_name.empty() ? ("Desk2XR-Host-Setup-v" + job.latest_version + ".exe") : job.asset_name);
         std::wstring partPath = std::wstring(tempDir) + fileName + L".part";
         std::wstring finalPath = std::wstring(tempDir) + fileName;
 
         std::string dlErr;
         bool dlOk = winhttp_fetch(
-            utf8_to_wide_upd(job.download_url),
+            utf8_to_wide(job.download_url),
             false,
             nullptr,
             &partPath,

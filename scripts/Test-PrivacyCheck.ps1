@@ -84,8 +84,8 @@ $genericPatterns = @(
     @{ Name = "HardcodedLanIp"; Pattern = '\b192\.168\.\d{1,3}\.\d{1,3}\b' }
 )
 
-# 3. Scan all tracked files
-$tracked = & git -C $RepoRoot ls-files
+# 3. Scan all tracked and uncommitted non-ignored files
+$tracked = & git -C $RepoRoot ls-files --cached --others --exclude-standard
 foreach ($rel in $tracked) {
     $full = Join-Path $RepoRoot $rel
     if (-not (Test-Path $full -PathType Leaf)) { continue }

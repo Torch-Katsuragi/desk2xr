@@ -47,6 +47,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
+set "CL_COMMON=/nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src""
+set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib"
+set "LINK_COMMON=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%"
+
 set "ARM64_ERR=0"
 pushd "%~dp0build"
 setlocal
@@ -62,9 +66,7 @@ if errorlevel 1 (
     popd
     exit /b 1
 )
-cl /nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" "%~dp0src\main.cpp" "desk2xr_host.res" /Fe:"desk2xr-host.exe" ^
-    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib ^
-    /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%
+cl %CL_COMMON% "%~dp0src\main.cpp" "desk2xr_host.res" /Fe:"desk2xr-host.exe" %CL_LIBS% /link %LINK_COMMON%
 set "X64_ERR=%errorlevel%"
 endlocal & set "ERR=%X64_ERR%"
 if not "%ERR%"=="0" (
@@ -73,27 +75,31 @@ if not "%ERR%"=="0" (
 )
 
 if exist "%VCVARS_DIR%\vcvarsamd64_arm64.bat" (
-    setlocal
+    setlocal EnableDelayedExpansion
     call "%VCVARS_DIR%\vcvarsamd64_arm64.bat" >nul 2>&1
     if not errorlevel 1 (
         where /q cl.exe
         if not errorlevel 1 (
+            if exist "desk2xr-host-arm64.exe" del /q "desk2xr-host-arm64.exe"
             rc /nologo /fo"desk2xr_host_arm64.res" "%~dp0res\desk2xr_host.rc"
             if not errorlevel 1 (
-                cl /nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" "%~dp0src\main.cpp" "desk2xr_host_arm64.res" /Fe:"desk2xr-host-arm64.exe" ^
-                    d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib ^
-                    /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%
-                set "ARM64_ERR=%errorlevel%"
+                cl %CL_COMMON% "%~dp0src\main.cpp" "desk2xr_host_arm64.res" /Fe:"desk2xr-host-arm64.exe" %CL_LIBS% /link %LINK_COMMON%
+                set "ARM64_ERR=!errorlevel!"
             ) else (
                 set "ARM64_ERR=1"
             )
         ) else (
             echo INFO: ARM64 compiler not installed locally; built x64 desk2xr-host.exe
+            set "ARM64_ERR=0"
         )
     ) else (
         echo INFO: ARM64 compiler environment unavailable; built x64 desk2xr-host.exe
+        set "ARM64_ERR=0"
     )
-    endlocal & set "ERR=%ARM64_ERR%"
+    for %%E in ("!ARM64_ERR!") do (
+        endlocal
+        set "ERR=%%~E"
+    )
 ) else (
     echo INFO: ARM64 compiler not installed locally; built x64 desk2xr-host.exe
 )

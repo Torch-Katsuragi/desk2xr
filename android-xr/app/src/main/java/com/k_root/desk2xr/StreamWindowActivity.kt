@@ -4,13 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -83,13 +79,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var imeCatcher: EditText
     private var settingsPageCtrl: MonitorSettingsPageController? = null
     private var settingsMonitorItem: MonitorItem? = null
-    private data class OverlayMonitorBox(
-        val id: String,
-        val x: Int,
-        val y: Int,
-        val width: Int,
-        val height: Int,
-    )
 
     private var streamWaitBanner: TextView? = null
     private var placementOverlayView: View? = null
@@ -177,14 +166,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var isResettingIme = false
     private var softKbRequested = false
 
-    private data class HoverSample(val timeMs: Long, val nx: Float, val ny: Float)
-    private val hoverHistory = ArrayDeque<HoverSample>(16)
-    private var pinchAnchorNx = 0f
-    private var pinchAnchorNy = 0f
-    private var pinchDownTimeMs = 0L
-    private var pinchStartRawX = 0f
-    private var pinchStartRawY = 0f
-    private var pinchDeadzoneBroken = false
+    private val pinchHoverStabilizer = PinchHoverStabilizer()
 
     @Volatile
     var isEffectiveWindowFocused: Boolean = false
@@ -358,26 +340,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun isPlacementOverlayShowing(): Boolean =
         placementOverlayActive && !placementOverlayDismissing && placementOverlayView?.visibility == View.VISIBLE
 
-    private fun parseOverlayMonitorsJson(raw: String?): List<OverlayMonitorBox> {
-        if (raw.isNullOrEmpty()) return emptyList()
-        return try {
-            val arr = org.json.JSONArray(raw)
-            val list = ArrayList<OverlayMonitorBox>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id", "")
-                val w = o.optInt("w", 0)
-                val h = o.optInt("h", 0)
-                if (id.isNotEmpty() && w > 0 && h > 0) {
-                    list.add(OverlayMonitorBox(id, o.optInt("x", 0), o.optInt("y", 0), w, h))
-                }
-            }
-            list
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
     fun updateOverlayMonitorLayout(monitors: List<MonitorItem>) {
         if (!isPlacementOverlayShowing()) return
         val next = monitors.mapNotNull { m ->
@@ -458,125 +420,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 { quickDeckWrap }
             )
         }
-    }
-
-    private class MultiPcBorderDrawable(
-        val accentColor: Int,
-        val isColored: Boolean,
-        var padPx: Int,
-        private val density: Float,
-        private val surfaceProvider: () -> View?,
-        private val deckProvider: () -> View?,
-    ) : Drawable() {
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = accentColor
-        }
-        private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.BLACK
-        }
-        private val innerKeylinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1f
-            color = Color.argb(115, 0, 0, 0)
-        }
-        private val maskPath = Path().apply {
-            fillType = Path.FillType.EVEN_ODD
-        }
-        private val ringPath = Path().apply {
-            fillType = Path.FillType.EVEN_ODD
-        }
-        private val outerRect = RectF()
-        private val innerRect = RectF()
-        private val keyRect = RectF()
-        private val fullRect = RectF()
-
-        override fun draw(canvas: Canvas) {
-            val bw = bounds.width().toFloat()
-            val bh = bounds.height().toFloat()
-            if (bw <= 0f || bh <= 0f) return
-            val pad = padPx.coerceAtLeast(1).toFloat()
-            val sv = surfaceProvider()
-            var inL: Float
-            var inT: Float
-            var inR: Float
-            var inB: Float
-            if (sv != null && sv.width > 0 && sv.height > 0) {
-                inL = sv.left.toFloat()
-                inT = sv.top.toFloat()
-                inR = sv.right.toFloat()
-                inB = sv.bottom.toFloat()
-            } else {
-                inL = bounds.left + pad
-                inT = bounds.top + pad
-                inR = bounds.right - pad
-                inB = bounds.bottom - pad
-            }
-            val dv = deckProvider()
-            if (dv != null && dv.visibility == View.VISIBLE && dv.width > 0 && dv.height > 0) {
-                inL = minOf(inL, dv.left.toFloat())
-                inR = maxOf(inR, dv.right.toFloat())
-                inB = maxOf(inB, dv.bottom.toFloat())
-            }
-            if (inR <= inL || inB <= inT) return
-
-            val minEdge = minOf(bw, bh)
-            val outerR = maxOf(minEdge * 0.0345f, 41.5f * density)
-            val innerR = (outerR - pad).coerceAtLeast(6f * density)
-
-            fullRect.set(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
-            innerRect.set(inL, inT, inR, inB)
-
-            if (!isColored) {
-                maskPath.reset()
-                maskPath.addRect(fullRect, Path.Direction.CW)
-                maskPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
-                canvas.drawPath(maskPath, maskPaint)
-                return
-            }
-
-            val outL = (inL - pad).coerceAtLeast(bounds.left.toFloat())
-            val outT = (inT - pad).coerceAtLeast(bounds.top.toFloat())
-            val outR = (inR + pad).coerceAtMost(bounds.right.toFloat())
-            val outB = (inB + pad).coerceAtMost(bounds.bottom.toFloat())
-            outerRect.set(outL, outT, outR, outB)
-
-            val fullSpanOuter = outL <= bounds.left + 1f &&
-                outT <= bounds.top + 1f &&
-                outR >= bounds.right - 1f &&
-                outB >= bounds.bottom - 1f
-
-            ringPath.reset()
-            if (fullSpanOuter) {
-                ringPath.addRect(outerRect, Path.Direction.CW)
-            } else {
-                maskPath.reset()
-                maskPath.addRect(fullRect, Path.Direction.CW)
-                maskPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
-                canvas.drawPath(maskPath, maskPaint)
-                ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
-            }
-            ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
-            canvas.drawPath(ringPath, borderPaint)
-
-            keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
-            val keyR = (innerR - 0.5f).coerceAtLeast(1f)
-            canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
-        }
-
-        override fun setAlpha(alpha: Int) {
-            borderPaint.alpha = alpha
-            invalidateSelf()
-        }
-
-        override fun setColorFilter(colorFilter: ColorFilter?) {
-            borderPaint.colorFilter = colorFilter
-            invalidateSelf()
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     override fun onStart() {
@@ -1102,14 +945,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun startDeckScrollRepeat(delta: Int) {
         stopDeckScrollRepeat()
-        val nx = if (hoverHistory.isNotEmpty()) hoverHistory.last().nx else 0.5f
-        val ny = if (hoverHistory.isNotEmpty()) hoverHistory.last().ny else 0.5f
+        val (nx, ny) = pinchHoverStabilizer.latestHoverCoordOrCenter()
         enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta.toShort(), nx, ny)
         val runner = object : Runnable {
             override fun run() {
                 if (stopFlag.get() || isFinishing || isDestroyed) return
-                val sx = if (hoverHistory.isNotEmpty()) hoverHistory.last().nx else 0.5f
-                val sy = if (hoverHistory.isNotEmpty()) hoverHistory.last().ny else 0.5f
+                val (sx, sy) = pinchHoverStabilizer.latestHoverCoordOrCenter()
                 enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta.toShort(), sx, sy)
                 mainHandler.postDelayed(this, 75L)
             }
@@ -1756,25 +1597,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         releaseCodec()
     }
 
-    private fun recordHoverSample(timeMs: Long, nx: Float, ny: Float) {
-        if (hoverHistory.size >= 16) hoverHistory.removeFirst()
-        hoverHistory.addLast(HoverSample(timeMs, nx, ny))
-    }
-
-    private fun findStablePrePinchCoord(downTimeMs: Long, rawNx: Float, rawNy: Float): Pair<Float, Float> {
-        var best: HoverSample? = null
-        for (s in hoverHistory) {
-            val age = downTimeMs - s.timeMs
-            if (age in 55..140) {
-                val dist = hypot(s.nx - rawNx, s.ny - rawNy)
-                if (dist <= 0.035f) {
-                    best = s
-                }
-            }
-        }
-        return if (best != null) best.nx to best.ny else rawNx to rawNy
-    }
-
     private fun sendAtomicTextToHost(text: String) {
         if (text.isEmpty() || hostIp.isEmpty() || token.isEmpty()) return
         Thread {
@@ -1843,13 +1665,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 currentGestureIsTouch = preferTouchMode && !rightClickArmed && !hwMouse
                 val rawNx = (ev.getX(0) / w).coerceIn(0f, 1f)
                 val rawNy = (ev.getY(0) / h).coerceIn(0f, 1f)
-                val (stabNx, stabNy) = if (!hwMouse) findStablePrePinchCoord(ev.eventTime, rawNx, rawNy) else (rawNx to rawNy)
-                pinchAnchorNx = stabNx
-                pinchAnchorNy = stabNy
-                pinchDownTimeMs = ev.eventTime
-                pinchStartRawX = ev.getX(0)
-                pinchStartRawY = ev.getY(0)
-                pinchDeadzoneBroken = hwMouse
+                val (stabNx, stabNy) = pinchHoverStabilizer.onPointerDown(
+                    ev.eventTime, ev.getX(0), ev.getY(0), rawNx, rawNy, hwMouse
+                )
 
                 if (currentGestureIsTouch) {
                     clearTouchSlots()
@@ -1890,24 +1708,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 return@setOnTouchListener true
             }
 
-            fun stabilizeSinglePointer(rawX: Float, rawY: Float, allowOutOfBounds: Boolean = false): Pair<Float, Float> {
-                val minBound = if (allowOutOfBounds) -8f else 0f
-                val maxBound = if (allowOutOfBounds) 9f else 1f
-                val rawNx = (rawX / w).coerceIn(minBound, maxBound)
-                val rawNy = (rawY / h).coerceIn(minBound, maxBound)
-                if (hwMouse) return rawNx to rawNy
-                if (!pinchDeadzoneBroken) {
-                    val elapsed = ev.eventTime - pinchDownTimeMs
-                    val travel = hypot(rawX - pinchStartRawX, rawY - pinchStartRawY)
-                    if (elapsed < 260L && travel < dp(12).toFloat()) {
-                        return pinchAnchorNx to pinchAnchorNy
-                    }
-                    pinchDeadzoneBroken = true
-                }
-                val outNx = if (allowOutOfBounds) (rawX / w).coerceIn(-8f, 9f) else rawNx.coerceIn(0f, 1f)
-                val outNy = if (allowOutOfBounds) (rawY / h).coerceIn(-8f, 9f) else rawNy.coerceIn(0f, 1f)
-                return outNx to outNy
-            }
+            fun stabilizeSinglePointer(rawX: Float, rawY: Float, allowOutOfBounds: Boolean = false): Pair<Float, Float> =
+                pinchHoverStabilizer.stabilizePointer(
+                    ev.eventTime, rawX, rawY, w, h, dp(12).toFloat(), hwMouse, allowOutOfBounds
+                )
 
             if (currentGestureIsTouch) {
                 when (action) {
@@ -2065,7 +1869,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         markThisStreamInteracted()
                     }
                     if (!hwMouse) {
-                        recordHoverSample(ev.eventTime, nx, ny)
+                        pinchHoverStabilizer.recordHoverSample(ev.eventTime, nx, ny)
                     }
                     if (!preferTouchMode || hwMouse) {
                         enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
@@ -2207,7 +2011,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val heldBtn = mouseDownSentBtn
             if (heldBtn != 0.toShort() && !isCrossMonitorMouseDrag) {
                 mouseDownSentBtn = 0
-                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, heldBtn, pinchAnchorNx.coerceIn(0f, 1f), pinchAnchorNy.coerceIn(0f, 1f))
+                enqueueKdi(
+                    Desk2XRProtocol.CMD_MOUSE_UP,
+                    heldBtn,
+                    pinchHoverStabilizer.anchorNx.coerceIn(0f, 1f),
+                    pinchHoverStabilizer.anchorNy.coerceIn(0f, 1f)
+                )
             }
         }
     }
@@ -2311,7 +2120,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         return true
                     }
                 }
-                val mapped = mapAndroidKeyToVk(event.keyCode)
+                val mapped = AndroidVkKeyMapper.mapAndroidKeyToVk(event.keyCode)
                 if (mapped != null) {
                     val dSlot = (mapped.first and 0xFF) or (if (mapped.second) 0x100 else 0)
                     if (isDown) {
@@ -2351,73 +2160,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             return true
         }
         return super.dispatchGenericMotionEvent(event)
-    }
-
-    private fun mapAndroidKeyToVk(keyCode: Int): Pair<Int, Boolean>? {
-        if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) {
-            return (0x41 + (keyCode - KeyEvent.KEYCODE_A)) to false
-        }
-        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
-            return (0x30 + (keyCode - KeyEvent.KEYCODE_0)) to false
-        }
-        if (keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) {
-            return (0x70 + (keyCode - KeyEvent.KEYCODE_F1)) to false
-        }
-        if (keyCode in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9) {
-            return (0x60 + (keyCode - KeyEvent.KEYCODE_NUMPAD_0)) to false
-        }
-        return when (keyCode) {
-            KeyEvent.KEYCODE_DEL -> 0x08 to false
-            KeyEvent.KEYCODE_TAB -> 0x09 to false
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D to (keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
-            KeyEvent.KEYCODE_NUMPAD_DIVIDE -> 0x6F to true
-            KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> 0x6A to false
-            KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> 0x6D to false
-            KeyEvent.KEYCODE_NUMPAD_ADD -> 0x6B to false
-            KeyEvent.KEYCODE_NUMPAD_DOT -> 0x6E to false
-            KeyEvent.KEYCODE_NUMPAD_EQUALS -> 0xC0 to false
-            KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0 to false
-            KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1 to true
-            KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2 to false
-            KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3 to true
-            KeyEvent.KEYCODE_ALT_LEFT -> 0xA4 to false
-            KeyEvent.KEYCODE_ALT_RIGHT -> 0xA5 to true
-            KeyEvent.KEYCODE_META_LEFT -> 0x5B to true
-            KeyEvent.KEYCODE_META_RIGHT -> 0x5C to true
-            KeyEvent.KEYCODE_CAPS_LOCK -> 0x14 to false
-            KeyEvent.KEYCODE_ESCAPE -> 0x1B to false
-            KeyEvent.KEYCODE_SPACE -> 0x20 to false
-            KeyEvent.KEYCODE_PAGE_UP -> 0x21 to true
-            KeyEvent.KEYCODE_PAGE_DOWN -> 0x22 to true
-            KeyEvent.KEYCODE_MOVE_END -> 0x23 to true
-            KeyEvent.KEYCODE_MOVE_HOME -> 0x24 to true
-            KeyEvent.KEYCODE_DPAD_LEFT -> 0x25 to true
-            KeyEvent.KEYCODE_DPAD_UP -> 0x26 to true
-            KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27 to true
-            KeyEvent.KEYCODE_DPAD_DOWN -> 0x28 to true
-            KeyEvent.KEYCODE_INSERT -> 0x2D to true
-            KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E to true
-            KeyEvent.KEYCODE_SEMICOLON -> 0xBA to false
-            KeyEvent.KEYCODE_EQUALS -> 0xBB to false
-            KeyEvent.KEYCODE_COMMA -> 0xBC to false
-            KeyEvent.KEYCODE_MINUS -> 0xBD to false
-            KeyEvent.KEYCODE_PERIOD -> 0xBE to false
-            KeyEvent.KEYCODE_SLASH -> 0xBF to false
-            KeyEvent.KEYCODE_GRAVE -> 0xC0 to false
-            KeyEvent.KEYCODE_LEFT_BRACKET -> 0xDB to false
-            KeyEvent.KEYCODE_BACKSLASH -> 0xDC to false
-            KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD to false
-            KeyEvent.KEYCODE_APOSTROPHE -> 0xDE to false
-            KeyEvent.KEYCODE_ZENKAKU_HANKAKU -> 0x19 to false
-            KeyEvent.KEYCODE_HENKAN -> 0x1C to false
-            KeyEvent.KEYCODE_MUHENKAN -> 0x1D to false
-            KeyEvent.KEYCODE_KATAKANA_HIRAGANA -> 0xF2 to false
-            KeyEvent.KEYCODE_KANA -> 0x16 to false
-            KeyEvent.KEYCODE_EISU -> 0xF0 to false
-            KeyEvent.KEYCODE_YEN -> 0xDC to false
-            KeyEvent.KEYCODE_RO -> 0xE2 to false
-            else -> null
-        }
     }
 
     private fun enqueueKdi(cmd: Short, btn: Short, nx: Float, ny: Float) {

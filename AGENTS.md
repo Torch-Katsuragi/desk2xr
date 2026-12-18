@@ -23,27 +23,27 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 ## 2. Repository Map
 
 ### Windows Host (`host-windows/`)
-- `host-windows/src/main.cpp` — Entry point, CLI flags (`--minimized`, `--system-agent`, `--self-test`), orchestration
-- `host-windows/src/server.hpp` — HTTP/REST & binary streaming control server
+- `host-windows/src/main.cpp`, `self_test_win.hpp` — Entry point, CLI flags (`--minimized`, `--system-agent`, `--self-test`), self-test suite, orchestration
+- `host-windows/src/server.hpp`, `net_http_io.hpp`, `wire_packets.hpp`, `stream_abr.hpp` — HTTP/REST & binary streaming server, `HostConfig` persistence, packet structs, ABR controller
 - `host-windows/src/capture.hpp`, `sources.hpp` — DXGI Desktop Duplication / WGC screen & window capture
 - `host-windows/src/encoder_nvenc.hpp`, `encoder_mf.hpp` — 10-bit HEVC NVENC D3D11 zero-copy & Media Foundation fallback (Intel/AMD)
 - `host-windows/src/qos_win.hpp` — Process priority (`ABOVE_NORMAL_PRIORITY_CLASS`), EcoQoS disable, frame/input QoS
 - `host-windows/src/audio.hpp` — Driverless Windows 11 Process Loopback audio + soft-knee limiter + XR mic forwarding
 - `host-windows/src/input.hpp`, `kb_bridge_win.hpp`, `uhid_adb_win.hpp` — Multi-touch/mouse injection + zero-root 200Hz `/dev/uhid` PC-to-XR input crossover
-- `host-windows/src/display_ctrl.hpp` — Virtual Display Driver (`MttVDD`) toggle, DPI scaling, live aspect-ratio reshaping
-- `host-windows/src/sys_bridge_win.hpp` — Optional `Desk2XRHostService` Session-1 `SYSTEM` bridge for UAC / Secure Desktop
+- `host-windows/src/display_ctrl.hpp`, `display_layout_solver.hpp`, `vdd_config_win.hpp` — Virtual Display Driver (`MttVDD`) toggle, DPI scaling, topology layout solver, XML mode config
+- `host-windows/src/sys_bridge_win.hpp`, `secure_desktop_win.hpp` — Optional `Desk2XRHostService` Session-1 `SYSTEM` bridge & Winlogon transition/recovery state machine
 - `host-windows/src/updater_win.hpp` — WinHTTP `releases/latest` check + BCrypt SHA-256 verification + Inno Setup `/SILENT` auto-update
-- `host-windows/src/gui_win.hpp`, `i18n_win.hpp` — Win32 host tray/status window UI & 24-language localization
+- `host-windows/src/gui_win.hpp`, `i18n_win.hpp`, `text_json_win.hpp` — Win32 host tray/status window UI, 24-language localization, UTF-8/JSON helpers
 - `host-windows/src/usb_bridge.hpp`, `discovery.hpp` — `adb reverse` USB bridge & mDNS/LAN discovery
 - `host-windows/installer/desk2xr-host.iss` — Inno Setup 6 wizard (24 languages)
 
 ### Android XR Client (`android-xr/`)
-- `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt` — Control hub, QR pairing, host update banner, settings host
-- `android-xr/app/src/main/java/com/k_root/desk2xr/StreamWindowActivity.kt`, `StreamWindowService.kt` — Per-monitor spatial window, HEVC `MediaCodec` playback, touch/mouse/aspect sync
+- `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt`, `LauncherUiComponents.kt`, `LauncherDialogs.kt` — Control hub, host tab UI components, picker/pairing/preset dialogs, QR pairing, settings host
+- `android-xr/app/src/main/java/com/k_root/desk2xr/StreamWindowActivity.kt`, `StreamWindowService.kt`, `StreamWindowOverlays.kt`, `StreamInputMapper.kt` — Per-monitor spatial window, HEVC `MediaCodec` playback, border/placement overlays, hover stabilizer & VK key mapper
 - `android-xr/app/src/main/java/com/k_root/desk2xr/DisplayCanvasView.kt` — Drag-and-drop monitor arrangement map
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AndroidSettingsUi.kt`, `MonitorSettingsScreen.kt` — Monochrome two-pane settings & virtual monitor matrix
 - `android-xr/app/src/main/java/com/k_root/desk2xr/PcKeyboardImeService.kt`, `PcKeyboardBridge.kt` — Physical PC keyboard / IME crossover bridge
-- `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Protocol.kt`, `AppI18n.kt` — Audio playback/mic, dual USB/Wi-Fi probing, protocol, 35-language UI strings
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Protocol.kt`, `StreamWireCodec.kt`, `MonitorControlPrefs.kt`, `HostDisplayProfileStore.kt`, `AppI18n.kt` — Audio playback/mic, dual USB/Wi-Fi probing, protocol & wire codecs, per-monitor/host stores, 35-language UI strings
 
 ### Docs, CI & Scripts
 - `README.md` & `docs/readme/README.*.md` — Keep top install quick-links and 3-step onboarding aligned when editing `README.md`

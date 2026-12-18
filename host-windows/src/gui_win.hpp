@@ -9,9 +9,11 @@
 #include <shlobj.h>
 #include <propsys.h>
 #include <gdiplus.h>
+#include <winrt/base.h>
 
 #include "qr_encode.hpp"
 #include "server.hpp"
+#include "text_json_win.hpp"
 #include "i18n_win.hpp"
 
 #include <atomic>
@@ -462,7 +464,7 @@ private:
             upd.phase != HostUpdatePhase::Downloading &&
             upd.phase != HostUpdatePhase::Verifying &&
             upd.phase != HostUpdatePhase::Installing) {
-            std::wstring verW = utf8_to_wide_upd(upd.latest_version);
+            std::wstring verW = utf8_to_wide(upd.latest_version);
             std::wstring lbl = isJa
                 ? (L"\u30A2\u30C3\u30D7\u30C7\u30FC\u30C8 v" + verW + L" \u3092\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB")
                 : (L"Install Update v" + verW);
@@ -892,7 +894,7 @@ private:
                             static_cast<float>(updBarW), static_cast<float>(updBarH));
 
             bool isJa = (lang == "ja");
-            std::wstring verW = utf8_to_wide_upd(upd.latest_version);
+            std::wstring verW = utf8_to_wide(upd.latest_version);
             std::wstring updText;
             if (upd.phase == HostUpdatePhase::Downloading) {
                 updText = isJa
@@ -903,7 +905,7 @@ private:
             } else if (upd.phase == HostUpdatePhase::Installing) {
                 updText = isJa ? L"\u30A4\u30F3\u30B9\u30C8\u30FC\u30E9\u30FC\u3092\u8D77\u52D5\u4E2D\u3067\u3059 (UAC \u304C\u51FA\u305F\u3089\u300C\u306F\u3044\u300D\u3092\u62BC\u3057\u3066\u304F\u3060\u3055\u3044)..." : L"Launching installer (approve UAC if prompted)...";
             } else if (upd.phase == HostUpdatePhase::Error) {
-                std::wstring errW = utf8_to_wide_upd(upd.last_error);
+                std::wstring errW = utf8_to_wide(upd.last_error);
                 updText = isJa ? (L"\u66F4\u65B0\u30A8\u30E9\u30FC: " + errW) : (L"Update error: " + errW);
             } else if (upd.last_error == "uac_cancelled") {
                 updText = isJa ? (L"UAC \u304C\u30AD\u30E3\u30F3\u30BB\u30EB\u3055\u308C\u307E\u3057\u305F (v" + verW + L")") : (L"UAC cancelled - v" + verW + L" ready");

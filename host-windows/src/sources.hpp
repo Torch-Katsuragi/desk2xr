@@ -5,6 +5,8 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+
+#include "text_json_win.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -18,38 +20,6 @@
 #include <chrono>
 
 namespace desk2xr {
-
-inline std::string wide_to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string out(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), len, nullptr, nullptr);
-    return out;
-}
-
-inline std::string json_escape(const std::string& s) {
-    std::ostringstream oss;
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': oss << "\\\""; break;
-            case '\\': oss << "\\\\"; break;
-            case '\b': oss << "\\b"; break;
-            case '\f': oss << "\\f"; break;
-            case '\n': oss << "\\n"; break;
-            case '\r': oss << "\\r"; break;
-            case '\t': oss << "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    oss << "\\u" << std::hex << std::setw(4) << std::setfill('0') << (int)c << std::dec;
-                } else {
-                    oss << (char)c;
-                }
-                break;
-        }
-    }
-    return oss.str();
-}
 
 struct MonitorSource {
     std::string id;

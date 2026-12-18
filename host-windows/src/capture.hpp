@@ -15,6 +15,7 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
+#include <algorithm>
 #include <mutex>
 #include <condition_variable>
 #include <cstdint>
@@ -145,6 +146,95 @@ inline bool create_d3d_context(D3DContext& out, HMONITOR targetHmon = nullptr) {
     return true;
 }
 
+class GpuNonBlackProbe {
+public:
+    void reset() {
+        m_staging = nullptr;
+        m_fmt = DXGI_FORMAT_UNKNOWN;
+    }
+
+    // True if >=3 sampled pixels across the 12 desktop/taskbar ROIs rise above DWM pure-black masking.
+    bool has_visible_content(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex) {
+        if (!dev || !ctx || !tex) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        if (desc.SampleDesc.Count != 1 || desc.Width < 16 || desc.Height < 16) {
+            return true;
+        }
+        if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+            desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+            desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+            desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+            return true;
+        }
+        if (!m_staging || m_fmt != desc.Format) {
+            m_staging = nullptr;
+            m_fmt = DXGI_FORMAT_UNKNOWN;
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = 16;
+            sd.Height = 24;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = desc.Format;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&sd, nullptr, m_staging.put()))) {
+                return true;
+            }
+            m_fmt = desc.Format;
+        }
+
+        const uint32_t marginX = std::min<uint32_t>(desc.Width / 12, desc.Width - 16);
+        const uint32_t xs[3] = {
+            marginX,
+            (desc.Width - 16) / 2,
+            desc.Width - 16 - marginX
+        };
+        const uint32_t ys[4] = {
+            std::min<uint32_t>(desc.Height / 8, desc.Height - 2),
+            (desc.Height - 2) / 2,
+            std::min<uint32_t>((desc.Height * 3) / 4, desc.Height - 2),
+            (desc.Height >= 24) ? (desc.Height - 20) : (desc.Height - 2)
+        };
+
+        UINT boxIdx = 0;
+        for (int ry = 0; ry < 4; ++ry) {
+            for (int rx = 0; rx < 3; ++rx) {
+                D3D11_BOX box{ xs[rx], ys[ry], 0, xs[rx] + 16, ys[ry] + 2, 1 };
+                ctx->CopySubresourceRegion(m_staging.get(), 0, 0, boxIdx * 2, 0, tex, 0, &box);
+                ++boxIdx;
+            }
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(m_staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            return true;
+        }
+        int litCount = 0;
+        const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+        for (int row = 0; row < 24; ++row) {
+            const uint8_t* rowPtr = base + static_cast<size_t>(row) * mapped.RowPitch;
+            for (int col = 0; col < 16; ++col) {
+                const uint8_t* px = rowPtr + static_cast<size_t>(col) * 4u;
+                if (px[0] > 6 || px[1] > 6 || px[2] > 6) {
+                    if (++litCount >= 3) {
+                        ctx->Unmap(m_staging.get(), 0);
+                        return true;
+                    }
+                }
+            }
+        }
+        ctx->Unmap(m_staging.get(), 0);
+        return litCount >= 3;
+    }
+
+private:
+    winrt::com_ptr<ID3D11Texture2D> m_staging;
+    DXGI_FORMAT m_fmt = DXGI_FORMAT_UNKNOWN;
+};
+
 class WgcCapture {
 public:
     ~WgcCapture() { stop(); }
@@ -219,10 +309,24 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_latestTex || m_width == 0 || m_height == 0) return false;
 
-        if (!dstTex || m_dstW != m_width || m_dstH != m_height) {
-            D3D11_TEXTURE2D_DESC desc{};
-            m_latestTex->GetDesc(&desc);
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        D3D11_TEXTURE2D_DESC latestDesc{};
+        m_latestTex->GetDesc(&latestDesc);
+        constexpr UINT kReqBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        bool needAlloc = true;
+        if (dstTex) {
+            D3D11_TEXTURE2D_DESC dstDesc{};
+            dstTex->GetDesc(&dstDesc);
+            if (dstDesc.Width == m_width && dstDesc.Height == m_height &&
+                dstDesc.Format == latestDesc.Format &&
+                (dstDesc.BindFlags & kReqBind) == kReqBind) {
+                needAlloc = false;
+                m_dstW = m_width;
+                m_dstH = m_height;
+            }
+        }
+        if (needAlloc) {
+            D3D11_TEXTURE2D_DESC desc = latestDesc;
+            desc.BindFlags = kReqBind;
             desc.MiscFlags = 0;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.CPUAccessFlags = 0;

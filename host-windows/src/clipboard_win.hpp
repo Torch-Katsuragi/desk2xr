@@ -19,6 +19,8 @@
 #include <bcrypt.h>
 
 #include "sources.hpp"
+#include "text_json_win.hpp"
+#include "input.hpp"
 #include "logger_win.hpp"
 
 #include <algorithm>
@@ -53,15 +55,6 @@ inline constexpr DWORD kFileAttrRecallOnDataAccess    = 0x00400000u;
 inline UINT cf_desk2xr_clip_origin() {
     static UINT fmt = RegisterClipboardFormatW(L"Desk2XR.ClipOrigin");
     return fmt;
-}
-
-inline std::wstring utf8_to_wide_clip(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), len);
-    return out;
 }
 
 inline std::string clipboard_sha256_hex16(const char* prefix2, const void* data, size_t len) {
@@ -400,7 +393,7 @@ inline bool is_safe_d2xf_rel_path(const std::string& rel) {
             return false;
         }
     }
-    if (utf8_to_wide_clip(rel).empty()) return false;
+    if (utf8_to_wide_strict(rel).empty()) return false;
     size_t pos = 0;
     while (pos < rel.size()) {
         size_t sl = rel.find('/', pos);
@@ -1693,7 +1686,7 @@ inline bool unpack_d2xf_stream_to_staging(
         while (pos < relUtf8.size()) {
             size_t sl = relUtf8.find('/', pos);
             if (sl == std::string::npos) sl = relUtf8.size();
-            std::wstring segW = utf8_to_wide_clip(relUtf8.substr(pos, sl - pos));
+            std::wstring segW = utf8_to_wide_strict(relUtf8.substr(pos, sl - pos));
             if (segW.empty()) {
                 cleanupOnFail();
                 errOut = "invalid_utf8_segment";

@@ -1,0 +1,421 @@
+package com.k_root.desk2xr
+
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+// Stateless binary packet builders, per-call AES-GCM/HKDF helpers, and bitstream/semver utilities.
+// Each encryption/decryption call instantiates its own Cipher to remain safe across concurrent stream threads.
+object StreamWireCodec {
+
+    fun buildKdiPacket(cmd: Short, btnOrDelta: Short, normX: Float, normY: Float): ByteArray {
+        val bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(Desk2XRProtocol.KDI1_MAGIC)
+        bb.putShort(cmd)
+        bb.putShort(btnOrDelta)
+        bb.putFloat(normX)
+        bb.putFloat(normY)
+        return bb.array()
+    }
+
+    fun buildKuiPacket(sessionKey: Long, seq: Int, kdi16: ByteArray, dst32: ByteArray? = null): ByteArray {
+        val out = if (dst32 != null && dst32.size >= 32) dst32 else ByteArray(32)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(Desk2XRProtocol.KUI1_MAGIC)
+        bb.putLong(sessionKey)
+        bb.putInt(seq)
+        bb.put(kdi16, 0, 16)
+        return out
+    }
+
+    fun deriveInputAesKey(authToken: String, nonceHex: String): SecretKeySpec? {
+        if (authToken.isEmpty() || nonceHex.isEmpty()) return null
+        val material = "Desk2XR-Input-AES256GCM-v1|$authToken|$nonceHex".toByteArray(Charsets.UTF_8)
+        val keyBytes = MessageDigest.getInstance("SHA-256").digest(material)
+        return SecretKeySpec(keyBytes, "AES")
+    }
+
+    fun buildKdePacket(
+        key: SecretKeySpec,
+        seq: Long,
+        kdi16: ByteArray,
+        dst40: ByteArray? = null,
+    ): ByteArray {
+        val out = if (dst40 != null && dst40.size >= 40) dst40 else ByteArray(40)
+        val iv = ByteArray(12)
+        iv[0] = 'T'.code.toByte()
+        iv[1] = 'C'.code.toByte()
+        iv[2] = 'P'.code.toByte()
+        iv[3] = '1'.code.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+
+        val aad = ByteArray(12)
+        ByteBuffer.wrap(aad).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(Desk2XRProtocol.KDE1_MAGIC)
+            putLong(seq)
+        }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        val encAndTag = cipher.doFinal(kdi16, 4, 12) // 12B ciphertext + 16B tag
+
+        System.arraycopy(aad, 0, out, 0, 12)
+        System.arraycopy(encAndTag, 0, out, 12, 28)
+        return out
+    }
+
+    fun buildKuePacket(
+        key: SecretKeySpec,
+        sessionKey: Long,
+        seq: Int,
+        kdi16: ByteArray,
+        dst44: ByteArray? = null,
+    ): ByteArray {
+        val out = if (dst44 != null && dst44.size >= 44) dst44 else ByteArray(44)
+        val iv = ByteArray(12)
+        iv[0] = 'U'.code.toByte()
+        iv[1] = 'D'.code.toByte()
+        iv[2] = 'P'.code.toByte()
+        iv[3] = '1'.code.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt((sessionKey and 0xFFFFFFFFL).toInt())
+            putInt(seq)
+        }
+
+        val aad = ByteArray(16)
+        ByteBuffer.wrap(aad).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(Desk2XRProtocol.KUE1_MAGIC)
+            putLong(sessionKey)
+            putInt(seq)
+        }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(aad)
+        val encAndTag = cipher.doFinal(kdi16, 4, 12)
+
+        System.arraycopy(aad, 0, out, 0, 16)
+        System.arraycopy(encAndTag, 0, out, 16, 28)
+        return out
+    }
+
+    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal(data)
+    }
+
+    fun deriveV2ChannelAesKey(
+        authToken: String,
+        nonceHex: String,
+        dir: Int,
+        chan: Int,
+    ): SecretKeySpec? {
+        if (authToken.isEmpty() || nonceHex.isEmpty()) return null
+        val salt = "Desk2XR-v2-Salt|$nonceHex".toByteArray(Charsets.UTF_8)
+        val prk = hmacSha256(salt, authToken.toByteArray(Charsets.UTF_8))
+        val infoPrefix = "d2x/v2|$dir|$chan".toByteArray(Charsets.UTF_8)
+        val info = ByteArray(infoPrefix.size + 1)
+        System.arraycopy(infoPrefix, 0, info, 0, infoPrefix.size)
+        info[infoPrefix.size] = 1
+        val okm = hmacSha256(prk, info)
+        prk.fill(0)
+        return SecretKeySpec(okm, "AES")
+    }
+
+    fun deriveV2SessionChannelKeys(
+        authToken: String,
+        nonceHex: String,
+        dir: Int = Desk2XRProtocol.DIR_C2H,
+    ): Array<SecretKeySpec?> {
+        return Array(Desk2XRProtocol.CHAN_COUNT) { ch ->
+            deriveV2ChannelAesKey(authToken, nonceHex, dir, ch)
+        }
+    }
+
+    fun buildKde2Packet(
+        key: SecretKeySpec,
+        dir: Int,
+        chan: Int,
+        type: Int,
+        flags: Int,
+        seq: Long,
+        plain: ByteArray,
+    ): ByteArray {
+        val hdr = ByteArray(20)
+        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(Desk2XRProtocol.KDE2_MAGIC)
+            put(Desk2XRProtocol.PROTO_VER_2.toByte())
+            put(chan.toByte())
+            putShort(type.toShort())
+            putShort(plain.size.toShort())
+            putShort(flags.toShort())
+            putLong(seq)
+        }
+        val iv = ByteArray(12)
+        iv[0] = 'K'.code.toByte()
+        iv[1] = '2'.code.toByte()
+        iv[2] = dir.toByte()
+        iv[3] = chan.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(hdr)
+        val encAndTag = cipher.doFinal(plain)
+
+        val out = ByteArray(20 + encAndTag.size)
+        System.arraycopy(hdr, 0, out, 0, 20)
+        System.arraycopy(encAndTag, 0, out, 20, encAndTag.size)
+        return out
+    }
+
+    fun buildKue2Packet(
+        key: SecretKeySpec,
+        sessionKey: Long,
+        dir: Int,
+        chan: Int,
+        type: Int,
+        flags: Int,
+        seq: Int,
+        plain: ByteArray,
+    ): ByteArray {
+        val hdr = ByteArray(24)
+        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(Desk2XRProtocol.KUE2_MAGIC)
+            putLong(sessionKey)
+            put(Desk2XRProtocol.PROTO_VER_2.toByte())
+            put(chan.toByte())
+            putShort(type.toShort())
+            putShort(plain.size.toShort())
+            putShort(flags.toShort())
+            putInt(seq)
+        }
+        val iv = ByteArray(12)
+        iv[0] = 'U'.code.toByte()
+        iv[1] = '2'.code.toByte()
+        iv[2] = dir.toByte()
+        iv[3] = chan.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt((sessionKey and 0xFFFFFFFFL).toInt())
+            putInt(seq)
+        }
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        cipher.updateAAD(hdr)
+        val encAndTag = cipher.doFinal(plain)
+
+        val out = ByteArray(24 + encAndTag.size)
+        System.arraycopy(hdr, 0, out, 0, 24)
+        System.arraycopy(encAndTag, 0, out, 24, encAndTag.size)
+        return out
+    }
+
+    fun buildFeedbackPayload(
+        highestFrameId: Int,
+        rxBytesDelta: Int,
+        rxFramesDelta: Int,
+        decodeAvgUsDiv10: Int,
+        owdSlopeUsPerS: Int,
+        decodeQueueDepth: Int,
+        clientFlags: Int,
+        intervalMs: Int,
+    ): ByteArray {
+        val buf = ByteArray(24)
+        ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(highestFrameId)
+            putInt(rxBytesDelta)
+            putShort(rxFramesDelta.coerceIn(0, 65535).toShort())
+            putShort(decodeAvgUsDiv10.coerceIn(0, 65535).toShort())
+            putInt(owdSlopeUsPerS)
+            putShort(decodeQueueDepth.coerceIn(0, 65535).toShort())
+            putShort(clientFlags.coerceIn(0, 65535).toShort())
+            putInt(intervalMs)
+        }
+        return buf
+    }
+
+    fun buildDeckPayload(
+        latchedMods: Int,
+        lockedMods: Int,
+        actionId: Int = 0,
+        param1: Int = 0,
+        flags: Int = 0,
+    ): ByteArray {
+        val buf = ByteArray(8)
+        ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put((latchedMods and 0x0F).toByte())
+            put((lockedMods and latchedMods and 0x0F).toByte())
+            put((actionId and 0xFF).toByte())
+            put(0)
+            putShort(param1.toShort())
+            putShort(flags.toShort())
+        }
+        return buf
+    }
+
+    fun buildGamepadPayload(
+        slot: Int,
+        active: Boolean,
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+    ): ByteArray {
+        val buf = ByteArray(16)
+        ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put((slot and 0x03).toByte())
+            put(if (active) 1.toByte() else 0.toByte())
+            putShort((buttons and 0xFFFF).toShort())
+            put(lt.coerceIn(0, 255).toByte())
+            put(rt.coerceIn(0, 255).toByte())
+            putShort(lx.coerceIn(-32768, 32767).toShort())
+            putShort(ly.coerceIn(-32768, 32767).toShort())
+            putShort(rx.coerceIn(-32768, 32767).toShort())
+            putShort(ry.coerceIn(-32768, 32767).toShort())
+            putShort(0)
+        }
+        return buf
+    }
+
+    fun decryptKde2Packet(
+        key: SecretKeySpec,
+        dir: Int,
+        expectedChan: Int,
+        hdrAfterMagic16: ByteArray,
+        seq: Long,
+        ctAndTag: ByteArray,
+    ): ByteArray? {
+        if (hdrAfterMagic16.size != 16 || ctAndTag.size < 16 || seq <= 0L) return null
+        val hdr20 = ByteArray(20)
+        ByteBuffer.wrap(hdr20, 0, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(Desk2XRProtocol.KDE2_MAGIC)
+        System.arraycopy(hdrAfterMagic16, 0, hdr20, 4, 16)
+
+        val iv = ByteArray(12)
+        iv[0] = 'K'.code.toByte()
+        iv[1] = '2'.code.toByte()
+        iv[2] = dir.toByte()
+        iv[3] = expectedChan.toByte()
+        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(hdr20)
+            cipher.doFinal(ctAndTag)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun peekKdiCmd(pkt: ByteArray): Short {
+        if (pkt.size < 6) return 0
+        return ((pkt[4].toInt() and 0xFF) or ((pkt[5].toInt() and 0xFF) shl 8)).toShort()
+    }
+
+    fun readExact(input: BufferedInputStream, dst: ByteArray, len: Int = dst.size): Boolean {
+        var off = 0
+        while (off < len) {
+            val n = input.read(dst, off, len - off)
+            if (n <= 0) return false
+            off += n
+        }
+        return true
+    }
+
+    private fun findAnnexBNalStarts(annexB: ByteArray, len: Int): ArrayList<Int> {
+        val starts = ArrayList<Int>()
+        var i = 0
+        while (i + 3 < len) {
+            if (annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0) {
+                if (annexB[i + 2].toInt() == 1) {
+                    starts.add(i)
+                    i += 3
+                    continue
+                } else if (i + 3 < len && annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1) {
+                    starts.add(i)
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        return starts
+    }
+
+    fun extractSpsPps(annexB: ByteArray, length: Int = annexB.size): Pair<ByteArray?, ByteArray?> {
+        val len = length.coerceAtMost(annexB.size)
+        val starts = findAnnexBNalStarts(annexB, len)
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            val scLen = if (annexB[s + 2].toInt() == 1) 3 else 4
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else len
+            if (s + scLen >= e) continue
+            val nalType = annexB[s + scLen].toInt() and 0x1F
+            if (nalType == 7) {
+                sps = annexB.copyOfRange(s, e)
+            } else if (nalType == 8) {
+                pps = annexB.copyOfRange(s, e)
+            }
+        }
+        return sps to pps
+    }
+
+    fun extractHevcCsd0(annexB: ByteArray, length: Int = annexB.size): ByteArray? {
+        val len = length.coerceAtMost(annexB.size)
+        val starts = findAnnexBNalStarts(annexB, len)
+        var vps: ByteArray? = null
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (idx in starts.indices) {
+            val s = starts[idx]
+            val scLen = if (annexB[s + 2].toInt() == 1) 3 else 4
+            val e = if (idx + 1 < starts.size) starts[idx + 1] else len
+            if (s + scLen >= e) continue
+            val nalType = (annexB[s + scLen].toInt() ushr 1) and 0x3F
+            when (nalType) {
+                32 -> vps = annexB.copyOfRange(s, e)
+                33 -> sps = annexB.copyOfRange(s, e)
+                34 -> pps = annexB.copyOfRange(s, e)
+            }
+        }
+        if (vps == null || sps == null || pps == null) return null
+        return ByteArrayOutputStream(vps.size + sps.size + pps.size).apply {
+            write(vps)
+            write(sps)
+            write(pps)
+        }.toByteArray()
+    }
+
+    fun parseSemverTriple(raw: String): IntArray? {
+        val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-')
+        val parts = cleaned.split('.')
+        if (parts.size < 2) return null
+        val major = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val minor = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
+        return intArrayOf(major, minor, patch)
+    }
+
+    fun isNewerSemver(currentVer: String, candidateVer: String): Boolean {
+        val cur = parseSemverTriple(currentVer) ?: return false
+        val cand = parseSemverTriple(candidateVer) ?: return false
+        for (i in 0..2) {
+            if (cand[i] != cur[i]) return cand[i] > cur[i]
+        }
+        return false
+    }
+}

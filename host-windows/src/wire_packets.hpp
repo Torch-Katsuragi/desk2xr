@@ -1,0 +1,59 @@
+#pragma once
+
+#include <cstdint>
+
+namespace desk2xr {
+
+#pragma pack(push, 1)
+struct KdvHeader {
+    uint32_t magic;       // 0x4B445631 ("KDV1")
+    uint16_t flags;       // bit0: keyframe, bit1: resolution changed
+    uint16_t width;
+    uint16_t height;
+    uint16_t reserved;
+    uint64_t pts_us;
+    uint32_t payload_len;
+};
+static_assert(sizeof(KdvHeader) == 24, "KdvHeader must be 24 bytes");
+
+struct Kdv2Header {
+    uint32_t magic;            // 0x4B445632 ("KDV2")
+    uint16_t flags;            // bit0..5 same as KdvHeader; bit8: av1
+    uint16_t width;
+    uint16_t height;
+    uint8_t  codec_id;         // 0=h264, 1=hevc, 2=hevc10, 3=av1
+    uint8_t  abr_tier;         // 0=USB, 1=LAN, 2=Tailscale/Direct, 3=WAN/Relay
+    uint32_t frame_id;         // monotonic >= 1
+    uint64_t pts_us;           // capture/encode timestamp
+    uint64_t host_send_ts_us;  // steady clock microseconds before send
+    uint32_t payload_len;
+};
+static_assert(sizeof(Kdv2Header) == 36, "Kdv2Header must be 36 bytes");
+
+struct KdiPacket {
+    uint32_t magic;       // 0x4B444931 ("KDI1")
+    uint16_t cmd;
+    int16_t button_or_delta;
+    float norm_x;
+    float norm_y;
+};
+static_assert(sizeof(KdiPacket) == 16, "KdiPacket must be 16 bytes");
+
+struct KuiPacket {
+    uint32_t magic;       // 0x4B554931 ("KUI1")
+    uint64_t session_key;
+    uint32_t seq;
+    KdiPacket kdi;
+};
+static_assert(sizeof(KuiPacket) == 32, "KuiPacket must be 32 bytes");
+#pragma pack(pop)
+
+inline constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
+inline constexpr uint32_t KDV2_MAGIC = 0x4B445632u;
+inline constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
+inline constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
+inline constexpr uint16_t KDV_FLAG_AV1                     = 0x0100u;
+inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;
+inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN_CANCELLED = 0x0020u;
+
+} // namespace desk2xr

@@ -9,6 +9,11 @@
 #include <windows.h>
 
 #include "sources.hpp"
+#include "text_json_win.hpp"
+#include "wire_packets.hpp"
+#include "stream_abr.hpp"
+#include "net_http_io.hpp"
+#include "secure_desktop_win.hpp"
 #include "display_ctrl.hpp"
 #include "capture.hpp"
 #include "encoder_nvenc.hpp"
@@ -18,6 +23,7 @@
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
+#include "clipboard_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
 #include "usb_bridge.hpp"
@@ -41,543 +47,6 @@
 #include <vector>
 
 namespace desk2xr {
-
-#pragma pack(push, 1)
-struct KdvHeader {
-    uint32_t magic;       // 0x4B445631 ("KDV1")
-    uint16_t flags;       // bit0: keyframe, bit1: resolution changed
-    uint16_t width;
-    uint16_t height;
-    uint16_t reserved;
-    uint64_t pts_us;
-    uint32_t payload_len;
-};
-static_assert(sizeof(KdvHeader) == 24, "KdvHeader must be 24 bytes");
-
-struct Kdv2Header {
-    uint32_t magic;            // 0x4B445632 ("KDV2")
-    uint16_t flags;            // bit0..5 same as KdvHeader; bit8: av1
-    uint16_t width;
-    uint16_t height;
-    uint8_t  codec_id;         // 0=h264, 1=hevc, 2=hevc10, 3=av1
-    uint8_t  abr_tier;         // 0=USB, 1=LAN, 2=Tailscale/Direct, 3=WAN/Relay
-    uint32_t frame_id;         // monotonic >= 1
-    uint64_t pts_us;           // capture/encode timestamp
-    uint64_t host_send_ts_us;  // steady clock microseconds before send
-    uint32_t payload_len;
-};
-static_assert(sizeof(Kdv2Header) == 36, "Kdv2Header must be 36 bytes");
-static constexpr uint16_t KDV_FLAG_AV1 = 256;
-
-struct SocketTcpSnapshot {
-    bool valid = false;
-    uint32_t rttUs = 0;
-    uint32_t minRttUs = 0;
-    uint32_t bytesInFlight = 0;
-    uint32_t cwnd = 0;
-};
-
-inline SocketTcpSnapshot query_socket_tcp_info(SOCKET s) {
-    SocketTcpSnapshot snap;
-#if defined(SIO_TCP_INFO) && (NTDDI_VERSION >= NTDDI_WIN10_RS2)
-    if (s == INVALID_SOCKET) return snap;
-    DWORD infoVer = 0;
-    TCP_INFO_v0 info{};
-    DWORD bytesReturned = 0;
-    if (WSAIoctl(s, SIO_TCP_INFO, &infoVer, sizeof(infoVer),
-                 &info, sizeof(info), &bytesReturned, nullptr, nullptr) == 0 &&
-        bytesReturned >= sizeof(TCP_INFO_v0)) {
-        snap.valid = true;
-        snap.rttUs = info.RttUs;
-        snap.minRttUs = info.MinRttUs;
-        snap.bytesInFlight = info.BytesInFlight;
-        snap.cwnd = info.Cwnd;
-    }
-#else
-    (void)s;
-#endif
-    return snap;
-}
-
-class StreamAbrController {
-public:
-    enum Tier : uint8_t {
-        TIER_USB = 0,
-        TIER_LAN = 1,
-        TIER_TAILSCALE_DIRECT = 2,
-        TIER_WAN_RELAY = 3,
-    };
-
-    StreamAbrController(bool isUsb, uint32_t initBitrate, uint32_t userCeiling, uint8_t initTier, bool isTailscaleIp = false)
-        : m_isUsb(isUsb),
-          m_isTailscaleIp(isTailscaleIp),
-          m_currentBitrate(initBitrate),
-          m_estBitrate(initBitrate),
-          m_userCeiling(userCeiling),
-          m_tier((isTailscaleIp && !isUsb && initTier < TIER_TAILSCALE_DIRECT) ? TIER_TAILSCALE_DIRECT : initTier),
-          m_tierAtomic(m_tier),
-          m_bitrateAtomic(initBitrate) {
-        auto now = std::chrono::steady_clock::now();
-        m_lastReconfigAt = now - std::chrono::seconds(1);
-        m_lastOveruseAt = now - std::chrono::seconds(2);
-        m_lastCutAt = now - std::chrono::seconds(1);
-        m_lastGrowAt = now - std::chrono::seconds(1);
-    }
-
-    uint8_t current_tier() const { return m_tierAtomic.load(std::memory_order_relaxed); }
-    uint32_t current_bitrate() const { return m_bitrateAtomic.load(std::memory_order_relaxed); }
-
-    void on_client_feedback(const D2xFeedbackPayload& fb,
-                            std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
-        std::lock_guard<std::mutex> lk(m_mtx);
-        m_lastFb = fb;
-        m_hasFb = true;
-        m_lastFbAt = now;
-    }
-
-    bool should_gate_pre_encode(const SocketTcpSnapshot& tcp, bool forceKeyOrInitial) const {
-        if (forceKeyOrInitial || !tcp.valid) return false;
-        uint32_t br = m_bitrateAtomic.load(std::memory_order_relaxed);
-        uint64_t bdpMs = std::clamp<uint64_t>(static_cast<uint64_t>(tcp.rttUs / 1000u) + 28ULL, 28ULL, 180ULL);
-        uint32_t maxInFlight = static_cast<uint32_t>(std::max<uint64_t>(
-            131072ULL, (static_cast<uint64_t>(br) / 8ULL) * bdpMs / 1000ULL));
-        return tcp.bytesInFlight > maxInFlight;
-    }
-
-    bool evaluate_bitrate(
-        std::chrono::steady_clock::time_point now,
-        const SocketTcpSnapshot& tcp,
-        double lastSendMs,
-        bool isFg,
-        uint32_t multiStreamCapBps,
-        uint32_t& outNewBitrate
-    ) {
-        std::lock_guard<std::mutex> lk(m_mtx);
-        uint32_t effectiveCap = std::min(m_userCeiling, multiStreamCapBps);
-
-        if (m_isUsb) {
-            m_tier = TIER_USB;
-        } else {
-            const uint8_t floorTier = m_isTailscaleIp ? TIER_TAILSCALE_DIRECT : TIER_LAN;
-            if (tcp.valid && tcp.rttUs > 0) {
-                uint32_t baseRtt = (tcp.minRttUs > 0) ? tcp.minRttUs : tcp.rttUs;
-                if (m_minRttObservedUs == 0 || baseRtt < m_minRttObservedUs) {
-                    m_minRttObservedUs = baseRtt;
-                }
-                if (tcp.rttUs >= 45000u && baseRtt >= 35000u) {
-                    m_tier = TIER_WAN_RELAY;
-                    m_lastRelayAt = now;
-                } else if (tcp.rttUs < 20000u && (m_tier != TIER_WAN_RELAY || (now - m_lastRelayAt) >= std::chrono::milliseconds(1500))) {
-                    m_tier = (m_minRttObservedUs >= 12000u) ? TIER_TAILSCALE_DIRECT : floorTier;
-                } else if (m_tier == TIER_LAN && (m_isTailscaleIp || m_minRttObservedUs >= 12000u)) {
-                    m_tier = TIER_TAILSCALE_DIRECT;
-                }
-            }
-            if (m_tier < floorTier) {
-                m_tier = floorTier;
-            }
-        }
-        m_tierAtomic.store(m_tier, std::memory_order_relaxed);
-
-        uint32_t tierCeiling = effectiveCap;
-        if (m_tier == TIER_WAN_RELAY) {
-            tierCeiling = std::min<uint32_t>(effectiveCap, 18000000u);
-        } else if (m_tier == TIER_TAILSCALE_DIRECT) {
-            tierCeiling = std::min<uint32_t>(effectiveCap, 45000000u);
-        }
-
-        if (m_isUsb) {
-            outNewBitrate = effectiveCap;
-            m_estBitrate = effectiveCap;
-            bool diffBig = std::abs(static_cast<int64_t>(outNewBitrate) - static_cast<int64_t>(m_currentBitrate)) >
-                           static_cast<int64_t>(m_currentBitrate / 10);
-            if (!diffBig) return false;
-            m_currentBitrate = outNewBitrate;
-            m_bitrateAtomic.store(m_currentBitrate, std::memory_order_relaxed);
-            m_lastReconfigAt = now;
-            return true;
-        }
-
-        bool fbFresh = m_hasFb && (now - m_lastFbAt) < std::chrono::milliseconds(600);
-        if (!m_hasFirstEval) {
-            m_hasFirstEval = true;
-            m_firstEvalAt = now;
-        }
-        uint32_t minRtt = (tcp.valid && tcp.minRttUs > 0) ? tcp.minRttUs : m_minRttObservedUs;
-        bool tcpBloat = tcp.valid && minRtt > 0 &&
-                        tcp.rttUs > minRtt + std::max<uint32_t>(20000u, minRtt / 2u);
-        bool fbOveruse = fbFresh &&
-                         (now - m_firstEvalAt) >= std::chrono::milliseconds(450) &&
-                         (m_lastFb.owd_slope_us_per_s > 25000 ||
-                          (m_lastFb.client_flags & 2u) != 0 ||
-                          m_lastFb.decode_queue_depth >= 4u);
-        bool sendSlow = lastSendMs > 30.0;
-
-        if (tcpBloat || fbOveruse || sendSlow) {
-            m_lastOveruseAt = now;
-            if ((now - m_lastCutAt) >= std::chrono::milliseconds(250)) {
-                uint32_t measuredBps = 0;
-                if (fbFresh && m_lastFb.interval_ms >= 50u && m_lastFb.rx_bytes_delta > 0u) {
-                    measuredBps = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(m_lastFb.rx_bytes_delta) * 8000ULL) / m_lastFb.interval_ms);
-                }
-                uint32_t aimdCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 82ULL / 100ULL);
-                uint32_t targetCut = aimdCut;
-                const bool pipeSaturated = tcpBloat || sendSlow || (tcp.valid && tcp.bytesInFlight > 131072u);
-                if (pipeSaturated && measuredBps > 1500000u) {
-                    uint32_t rxCut = static_cast<uint32_t>(static_cast<uint64_t>(measuredBps) * 85ULL / 100ULL);
-                    uint32_t minStepCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 55ULL / 100ULL);
-                    targetCut = std::min(aimdCut, std::max(rxCut, minStepCut));
-                }
-                m_estBitrate = std::clamp<uint32_t>(targetCut, 3000000u, tierCeiling);
-                m_lastCutAt = now;
-            }
-        } else {
-            if (m_estBitrate > tierCeiling) {
-                m_estBitrate = tierCeiling;
-            } else if ((now - m_lastOveruseAt) >= std::chrono::milliseconds(900) &&
-                       isFg &&
-                       (now - m_lastGrowAt) >= std::chrono::milliseconds(350)) {
-                m_estBitrate = std::min<uint32_t>(
-                    tierCeiling,
-                    static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 110ULL / 100ULL + 750000ULL)
-                );
-                m_lastGrowAt = now;
-            }
-        }
-
-        if ((now - m_lastReconfigAt) < std::chrono::milliseconds(500)) {
-            return false;
-        }
-        bool snapToCeiling = (m_estBitrate == tierCeiling && m_currentBitrate != tierCeiling);
-        bool snapToFloor = (m_estBitrate == 3000000u && m_currentBitrate != 3000000u);
-        bool bigChange = std::abs(static_cast<int64_t>(m_estBitrate) - static_cast<int64_t>(m_currentBitrate)) >=
-                         static_cast<int64_t>(std::max<uint32_t>(500000u, m_currentBitrate / 12u));
-        if (!bigChange && !snapToCeiling && !snapToFloor) return false;
-
-        m_currentBitrate = m_estBitrate;
-        m_bitrateAtomic.store(m_currentBitrate, std::memory_order_relaxed);
-        m_lastReconfigAt = now;
-        outNewBitrate = m_currentBitrate;
-        return true;
-    }
-
-private:
-    bool m_isUsb = false;
-    bool m_isTailscaleIp = false;
-    std::mutex m_mtx;
-    uint32_t m_currentBitrate = 50000000u;
-    uint32_t m_estBitrate = 50000000u;
-    uint32_t m_userCeiling = 50000000u;
-    uint8_t m_tier = TIER_LAN;
-    uint32_t m_minRttObservedUs = 0;
-    D2xFeedbackPayload m_lastFb{};
-    bool m_hasFb = false;
-    bool m_hasFirstEval = false;
-    std::chrono::steady_clock::time_point m_firstEvalAt{};
-    std::chrono::steady_clock::time_point m_lastFbAt{};
-    std::chrono::steady_clock::time_point m_lastReconfigAt{};
-    std::chrono::steady_clock::time_point m_lastOveruseAt{};
-    std::chrono::steady_clock::time_point m_lastCutAt{};
-    std::chrono::steady_clock::time_point m_lastGrowAt{};
-    std::chrono::steady_clock::time_point m_lastRelayAt{};
-    std::atomic<uint8_t> m_tierAtomic{ TIER_LAN };
-    std::atomic<uint32_t> m_bitrateAtomic{ 50000000u };
-};
-
-struct KdiPacket {
-    uint32_t magic;       // 0x4B444931 ("KDI1")
-    uint16_t cmd;
-    int16_t button_or_delta;
-    float norm_x;
-    float norm_y;
-};
-static_assert(sizeof(KdiPacket) == 16, "KdiPacket must be 16 bytes");
-
-struct KuiPacket {
-    uint32_t magic;       // 0x4B554931 ("KUI1")
-    uint64_t session_key;
-    uint32_t seq;
-    KdiPacket kdi;
-};
-static_assert(sizeof(KuiPacket) == 32, "KuiPacket must be 32 bytes");
-#pragma pack(pop)
-
-constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
-constexpr uint32_t KDV2_MAGIC = 0x4B445632u;
-constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
-constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
-constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;
-constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN_CANCELLED = 0x0020u;
-
-struct HostConfig {
-    std::string host_id;
-    std::string server_name;
-    std::string pairing_pin;
-    std::string ui_lang = "auto";
-    bool allow_lock_screen_input = true;
-    std::vector<std::string> paired_tokens;
-    std::string config_path;
-};
-
-inline std::string random_hex(size_t bytes) {
-    static std::random_device rd;
-    static std::mt19937_64 gen(rd());
-    std::ostringstream oss;
-    for (size_t i = 0; i < bytes; ++i) {
-        uint8_t b = static_cast<uint8_t>(gen() & 0xFF);
-        oss << std::hex << std::setw(2) << std::setfill('0') << (int)b;
-    }
-    return oss.str();
-}
-
-inline std::string random_pin_6() {
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(100000, 999999);
-    return std::to_string(dist(gen));
-}
-
-inline std::string get_computer_name_utf8() {
-    wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
-    DWORD sz = MAX_COMPUTERNAME_LENGTH + 1;
-    if (GetComputerNameW(buf, &sz)) {
-        return wide_to_utf8(std::wstring(buf, sz));
-    }
-    return "Desk2XRHost";
-}
-
-inline std::string extract_json_string(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return {};
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return {};
-    pos = json.find('"', pos + 1);
-    if (pos == std::string::npos) return {};
-    size_t end = json.find('"', pos + 1);
-    if (end == std::string::npos) return {};
-    return json.substr(pos + 1, end - pos - 1);
-}
-
-inline bool constant_time_equals(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    uint8_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
-    }
-    return diff == 0;
-}
-
-inline std::string extract_header_value(const std::string& headers, const std::string& headerNameLower) {
-    std::string lower = headers;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    std::string needle = "\n" + headerNameLower + ":";
-    size_t pos = lower.find(needle);
-    size_t valStart = 0;
-    if (pos != std::string::npos) {
-        valStart = pos + needle.size();
-    } else if (lower.rfind(headerNameLower + ":", 0) == 0) {
-        valStart = headerNameLower.size() + 1;
-    } else {
-        return {};
-    }
-    size_t eol = headers.find("\r\n", valStart);
-    if (eol == std::string::npos) eol = headers.size();
-    std::string val = headers.substr(valStart, eol - valStart);
-    size_t first = val.find_first_not_of(" \t");
-    if (first == std::string::npos) return {};
-    size_t last = val.find_last_not_of(" \t");
-    return val.substr(first, last - first + 1);
-}
-
-inline bool is_host_currently_locked() {
-    if (SysBridgeClient::instance().is_raw_secure_desktop_active()) return true;
-    HDESK hd = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (hd) {
-        wchar_t deskName[128]{};
-        DWORD needed = 0;
-        bool nonDefault = GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed) &&
-                          (_wcsicmp(deskName, L"Default") != 0);
-        CloseDesktop(hd);
-        if (nonDefault) return true;
-    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-        return true;
-    }
-    HWND fg = GetForegroundWindow();
-    if (fg) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(fg, &pid);
-        if (pid != 0) {
-            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (hProc) {
-                wchar_t exePath[MAX_PATH * 2]{};
-                DWORD cch = ARRAYSIZE(exePath);
-                bool lockProc = false;
-                if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
-                    const wchar_t* base = std::wcsrchr(exePath, L'\\');
-                    base = base ? (base + 1) : exePath;
-                    lockProc = (_wcsicmp(base, L"LockApp.exe") == 0 ||
-                                _wcsicmp(base, L"LogonUI.exe") == 0);
-                }
-                CloseHandle(hProc);
-                if (lockProc) return true;
-            }
-        }
-    }
-    return false;
-}
-
-inline void save_host_config(const HostConfig& cfg) {
-    std::ofstream ofs(cfg.config_path, std::ios::trunc | std::ios::binary);
-    if (!ofs) return;
-    ofs << "{\n"
-        << "  \"host_id\": \"" << json_escape(cfg.host_id) << "\",\n"
-        << "  \"server_name\": \"" << json_escape(cfg.server_name) << "\",\n"
-        << "  \"pairing_pin\": \"" << json_escape(cfg.pairing_pin) << "\",\n"
-        << "  \"ui_lang\": \"" << json_escape(cfg.ui_lang.empty() ? "auto" : cfg.ui_lang) << "\",\n"
-        << "  \"allow_lock_screen_input\": " << (cfg.allow_lock_screen_input ? "true" : "false") << ",\n"
-        << "  \"paired_tokens\": [";
-    for (size_t i = 0; i < cfg.paired_tokens.size(); ++i) {
-        if (i > 0) ofs << ", ";
-        ofs << "\"" << json_escape(cfg.paired_tokens[i]) << "\"";
-    }
-    ofs << "]\n}\n";
-}
-
-inline HostConfig load_or_init_config(const std::string& path, const std::string& pinOverride) {
-    HostConfig cfg;
-    cfg.config_path = path;
-    cfg.host_id = random_hex(16);
-    cfg.server_name = get_computer_name_utf8();
-    cfg.pairing_pin = pinOverride.empty() ? random_pin_6() : pinOverride;
-
-    std::ifstream ifs(path, std::ios::binary);
-    if (ifs) {
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        std::string content = ss.str();
-        std::string hid = extract_json_string(content, "host_id");
-        if (!hid.empty()) cfg.host_id = hid;
-        std::string name = extract_json_string(content, "server_name");
-        if (!name.empty()) cfg.server_name = name;
-        std::string lang = extract_json_string(content, "ui_lang");
-        if (!lang.empty()) cfg.ui_lang = lang;
-        {
-            std::string pat = "\"allow_lock_screen_input\"";
-            size_t bPos = content.find(pat);
-            if (bPos != std::string::npos) {
-                size_t col = content.find(':', bPos + pat.size());
-                if (col != std::string::npos) {
-                    size_t valPos = content.find_first_not_of(" \t\r\n", col + 1);
-                    if (valPos != std::string::npos) {
-                        if (content.compare(valPos, 5, "false") == 0) cfg.allow_lock_screen_input = false;
-                        else if (content.compare(valPos, 4, "true") == 0) cfg.allow_lock_screen_input = true;
-                    }
-                }
-            }
-        }
-        if (pinOverride.empty()) {
-            std::string pin = extract_json_string(content, "pairing_pin");
-            if (pin.size() == 6) cfg.pairing_pin = pin;
-        }
-        size_t arrPos = content.find("\"paired_tokens\"");
-        if (arrPos != std::string::npos) {
-            size_t lb = content.find('[', arrPos);
-            size_t rb = content.find(']', lb == std::string::npos ? arrPos : lb);
-            if (lb != std::string::npos && rb != std::string::npos) {
-                std::string arr = content.substr(lb + 1, rb - lb - 1);
-                size_t p = 0;
-                while (true) {
-                    size_t q1 = arr.find('"', p);
-                    if (q1 == std::string::npos) break;
-                    size_t q2 = arr.find('"', q1 + 1);
-                    if (q2 == std::string::npos) break;
-                    std::string tok = arr.substr(q1 + 1, q2 - q1 - 1);
-                    if (!tok.empty()) cfg.paired_tokens.push_back(tok);
-                    p = q2 + 1;
-                }
-            }
-        }
-    }
-    save_host_config(cfg);
-    return cfg;
-}
-
-inline bool send_all(SOCKET s, const void* data, size_t len) {
-    const char* p = static_cast<const char*>(data);
-    size_t sent = 0;
-    while (sent < len) {
-        int n = send(s, p + sent, static_cast<int>(len - sent), 0);
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-inline bool recv_exact(SOCKET s, void* dst, size_t len) {
-    char* p = static_cast<char*>(dst);
-    size_t got = 0;
-    while (got < len) {
-        int n = recv(s, p + got, static_cast<int>(len - got), 0);
-        if (n <= 0) return false;
-        got += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-inline std::string get_query_param(const std::string& target, const std::string& key) {
-    size_t q = target.find('?');
-    if (q == std::string::npos) return {};
-    std::string qs = target.substr(q + 1);
-    std::istringstream iss(qs);
-    std::string kv;
-    while (std::getline(iss, kv, '&')) {
-        size_t eq = kv.find('=');
-        if (eq != std::string::npos) {
-            if (kv.substr(0, eq) == key) {
-                return kv.substr(eq + 1);
-            }
-        }
-    }
-    return {};
-}
-
-inline std::string url_encode_utf8(const std::string& s) {
-    static const char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(s.size() * 3);
-    for (unsigned char c : s) {
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
-        }
-    }
-    return out;
-}
-
-inline std::string detect_recommended_codec() {
-    winrt::com_ptr<IDXGIFactory1> factory;
-    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.put_void())) && factory) {
-        for (UINT i = 0;; ++i) {
-            winrt::com_ptr<IDXGIAdapter1> adapter;
-            if (factory->EnumAdapters1(i, adapter.put()) == DXGI_ERROR_NOT_FOUND) break;
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 && desc.VendorId == 0x10DE) {
-                    return "hevc10";
-                }
-            }
-        }
-    }
-    return "hevc";
-}
 
 class Desk2XRHostServer {
 public:
@@ -1064,35 +533,589 @@ private:
         return false;
     }
 
-    void send_http_json(SOCKET s, int code, const std::string& status, const std::string& json) {
-        std::ostringstream oss;
-        oss << "HTTP/1.1 " << code << " " << status << "\r\n"
-            << "Content-Type: application/json; charset=utf-8\r\n"
-            << "Content-Length: " << json.size() << "\r\n"
-            << "Connection: close\r\n\r\n"
-            << json;
-        std::string resp = oss.str();
-        send_all(s, resp.data(), resp.size());
+    bool handle_host_admin_route(
+        SOCKET s,
+        const std::string& method,
+        const std::string& path,
+        const std::string& target,
+        const std::string& body,
+        const std::string& clientIp
+    ) {
+        if (method == "GET" && path == "/api/ping") {
+            auto upd = HostUpdater::instance().snapshot();
+            auto clip = ClipboardWatcher::instance().snapshot();
+            std::ostringstream oss;
+            oss << "{\"ok\":true,\"ar_only_mode\":"
+                << (m_displayMgr.is_ar_only_mode() ? "true," : "false,")
+                << "\"physical_blackout\":"
+                << (ScreenToolsManager::instance().is_blackout_enabled() ? "true," : "false,")
+                << upd.to_json_fields()
+                << ",\"clip_seq\":" << clip.seq
+                << ",\"clip_kind\":\"" << json_escape(clip.kind) << "\""
+                << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\""
+                << ",\"clip_files_bytes\":" << clip.files_total_bytes
+                << ",\"clip_files_count\":" << clip.files_count << "}";
+            send_http_json(s, 200, "OK", oss.str());
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/host/update/check") {
+            auto upd = HostUpdater::instance().check_now_blocking(4500);
+            send_http_json(s, 200, "OK", std::string("{\"ok\":true,") + upd.to_json_fields() + "}");
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/host/update/apply") {
+            bool started = HostUpdater::instance().start_apply_update_async();
+            auto upd = HostUpdater::instance().snapshot();
+            send_http_json(
+                s,
+                started ? 200 : 400,
+                started ? "OK" : "Bad Request",
+                std::string("{\"ok\":") + (started ? "true," : "false,") + upd.to_json_fields() + "}"
+            );
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/host/setup/action") {
+            std::string action = extract_json_string(body, "action");
+            if (action == "reinstall_setup") {
+                bool started = HostUpdater::instance().start_force_reinstall_latest_async();
+                auto upd = HostUpdater::instance().snapshot();
+                send_http_json(
+                    s,
+                    started ? 200 : 400,
+                    started ? "OK" : "Bad Request",
+                    std::string("{\"ok\":") + (started ? "true,\"action\":\"reinstall_setup\"," : "false,\"action\":\"reinstall_setup\",")
+                        + upd.to_json_fields() + "}"
+                );
+                return true;
+            }
+            if (action == "install_vdd") {
+                if (is_native_os_arm64() && !m_displayMgr.is_vdd_available()) {
+                    send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"arm64_vdd_whql_unsupported\"}");
+                    return true;
+                }
+                wchar_t curExe[MAX_PATH]{};
+                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+                size_t sl = curW.find_last_of(L"\\/");
+                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
+                std::wstring ps1 = dirW + L"\\Update-VirtualDisplayDriver.ps1";
+                if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    std::wstring ps2 = dirW + L"\\..\\..\\scripts\\Update-VirtualDisplayDriver.ps1";
+                    if (GetFileAttributesW(ps2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        ps1 = ps2;
+                    } else {
+                        ps1.clear();
+                    }
+                }
+                const char* mode = "release_page";
+                if (!ps1.empty()) {
+                    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
+                    mode = "script";
+                } else {
+                    ShellExecuteW(
+                        nullptr,
+                        L"open",
+                        L"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest",
+                        nullptr,
+                        nullptr,
+                        SW_SHOWNORMAL
+                    );
+                }
+                invalidate_setup_diag_cache();
+                DESK2XR_LOG_INFO("[setup] Triggered install_vdd from remote action (%s)", mode);
+                send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vdd\",\"launched\":\"") + mode + "\"}");
+                return true;
+            }
+            if (action == "install_vigem") {
+                wchar_t curExe[MAX_PATH]{};
+                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+                size_t sl = curW.find_last_of(L"\\/");
+                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
+                std::wstring ps1 = dirW + L"\\Install-ViGEmBusDriver.ps1";
+                if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    std::wstring ps2 = dirW + L"\\..\\..\\scripts\\Install-ViGEmBusDriver.ps1";
+                    if (GetFileAttributesW(ps2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        ps1 = ps2;
+                    } else {
+                        ps1.clear();
+                    }
+                }
+                const char* mode = "release_page";
+                if (!ps1.empty()) {
+                    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
+                    mode = "script";
+                } else {
+                    ShellExecuteW(
+                        nullptr,
+                        L"open",
+                        L"https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0",
+                        nullptr,
+                        nullptr,
+                        SW_SHOWNORMAL
+                    );
+                }
+                m_gamepadCtrl.reset_missing_state();
+                invalidate_setup_diag_cache();
+                DESK2XR_LOG_INFO("[setup] Triggered install_vigem from remote action (%s)", mode);
+                send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vigem\",\"launched\":\"") + mode + "\"}");
+                return true;
+            }
+            if (action == "repair_service") {
+                wchar_t curExe[MAX_PATH]{};
+                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
+                if (curW.empty()) {
+                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"exe_path_unavailable\"}");
+                    return true;
+                }
+                size_t sl = curW.find_last_of(L"\\/");
+                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(sei);
+                sei.lpVerb = L"runas";
+                sei.lpFile = curW.c_str();
+                sei.lpParameters = L"--install-service";
+                sei.lpDirectory = dirW.c_str();
+                sei.nShow = SW_SHOWNORMAL;
+                if (!ShellExecuteExW(&sei)) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_CANCELLED) {
+                        send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"uac_cancelled\"}");
+                    } else {
+                        send_http_json(
+                            s,
+                            500,
+                            "Internal Server Error",
+                            "{\"ok\":false,\"error\":\"repair_launch_failed_" + std::to_string(err) + "\"}"
+                        );
+                    }
+                    return true;
+                }
+                invalidate_setup_diag_cache();
+                DESK2XR_LOG_INFO("[setup] Triggered repair_service (--install-service)");
+                send_http_json(s, 200, "OK", "{\"ok\":true,\"action\":\"repair_service\"}");
+                return true;
+            }
+            if (action == "open_release_page") {
+                std::wstring urlW = utf8_to_wide(DESK2XR_RELEASES_HTML_URL);
+                ShellExecuteW(nullptr, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                DESK2XR_LOG_INFO("[setup] Opened release page on host browser");
+                send_http_json(s, 200, "OK", "{\"ok\":true,\"action\":\"open_release_page\"}");
+                return true;
+            }
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_action\"}");
+            return true;
+        }
+
+        if (method == "GET" && path == "/api/host/logs") {
+            int maxLines = std::atoi(get_query_param(target, "lines").c_str());
+            if (maxLines <= 0) maxLines = 200;
+            maxLines = std::clamp(maxLines, 10, 1000);
+
+            HostLogger::instance().flush(40);
+            std::string pdDir = get_programdata_desk2xr_dir();
+            std::wstring pdDirW = utf8_to_wide(pdDir);
+            std::string hostTail = read_log_file_tail_utf8(HostLogger::instance().log_path_w(), static_cast<size_t>(maxLines));
+            std::string sysTail = pdDirW.empty() ? std::string()
+                : read_log_file_tail_utf8(pdDirW + L"\\logs\\desk2xr-sysbridge.log", static_cast<size_t>(maxLines));
+            std::string svcTail = pdDirW.empty() ? std::string()
+                : read_log_file_tail_utf8(pdDirW + L"\\logs\\desk2xr-service.log", static_cast<size_t>(maxLines));
+
+            std::ostringstream oss;
+            oss << "=== desk2xr-host.log ===\n" << (hostTail.empty() ? "(empty)\n" : hostTail)
+                << "\n=== desk2xr-sysbridge.log ===\n" << (sysTail.empty() ? "(empty)\n" : sysTail)
+                << "\n=== desk2xr-service.log ===\n" << (svcTail.empty() ? "(empty)\n" : svcTail);
+            std::string combined = oss.str();
+
+            std::vector<std::string> secrets;
+            {
+                std::lock_guard<std::mutex> lock(m_cfgMutex);
+                if (m_cfg.pairing_pin.size() >= 4) secrets.push_back(m_cfg.pairing_pin);
+                if (m_oneTimeKey.size() >= 4) secrets.push_back(m_oneTimeKey);
+                for (const auto& tok : m_cfg.paired_tokens) {
+                    if (tok.size() >= 4) secrets.push_back(tok);
+                }
+            }
+            for (const auto& sec : secrets) {
+                size_t p = 0;
+                while ((p = combined.find(sec, p)) != std::string::npos) {
+                    combined.replace(p, sec.size(), "[REDACTED]");
+                    p += 10;
+                }
+            }
+            send_http_binary(s, "text/plain; charset=utf-8", combined.data(), combined.size());
+            return true;
+        }
+
+        if (method == "GET" && path == "/api/sources") {
+            auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
+            auto wins = enumerate_windows();
+            send_http_json(s, 200, "OK", sources_to_json(mons, wins));
+            return true;
+        }
+
+        if (method == "GET" && path == "/api/thumbnail") {
+            std::string id = get_query_param(target, "id");
+            int reqW = std::atoi(get_query_param(target, "w").c_str());
+            if (reqW <= 0) reqW = 256;
+            auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000);
+            const MonitorSource* found = nullptr;
+            for (const auto& m : mons) {
+                if (m.id == id || m.device_name == id) {
+                    found = &m;
+                    break;
+                }
+            }
+            if (!found) {
+                send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"monitor_not_found\"}");
+                return true;
+            }
+            std::vector<uint8_t> jpeg;
+            if (!m_thumbMgr.get_thumbnail_jpeg(*found, 60, jpeg)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"thumbnail_capture_failed\"}");
+                return true;
+            }
+            send_http_binary(s, "image/jpeg", jpeg.data(), jpeg.size());
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/adb/pair") {
+            int pairPort = extract_json_int(body, "pair_port", 0);
+            int connectPort = extract_json_int(body, "connect_port", 0);
+            std::string code = extract_json_string(body, "code");
+            bool connected = false;
+            std::string detail;
+            bool ok = UhidAdbBridge::pair_wireless_adb(
+                m_usbBridge.status().adb_path,
+                clientIp,
+                pairPort,
+                code,
+                connectPort,
+                connected,
+                detail
+            );
+            if (ok) {
+                m_usbBridge.trigger_now();
+                DESK2XR_LOG_INFO("[adb] Paired wireless debugging with %s:%d (connected=%d)",
+                                 clientIp.c_str(), pairPort, connected ? 1 : 0);
+                std::ostringstream oss;
+                oss << "{\"ok\":true,\"connected\":" << (connected ? "true" : "false")
+                    << ",\"detail\":\"" << json_escape(detail) << "\"}";
+                send_http_json(s, 200, "OK", oss.str());
+            } else {
+                DESK2XR_LOG_WARN("[adb] Wireless debugging pair failed for %s:%d -> %s",
+                                 clientIp.c_str(), pairPort, detail.c_str());
+                std::ostringstream oss;
+                oss << "{\"ok\":false,\"error\":\"pair_failed\",\"detail\":\"" << json_escape(detail) << "\"}";
+                send_http_json(s, 400, "Bad Request", oss.str());
+            }
+            return true;
+        }
+
+        return false;
     }
 
-    void send_http_binary(
+    bool handle_display_route(
         SOCKET s,
-        const char* contentType,
-        const void* data,
-        size_t len,
-        const std::string& extraHeaderLines = ""
+        const std::string& method,
+        const std::string& path,
+        const std::string& body
     ) {
-        std::ostringstream oss;
-        oss << "HTTP/1.1 200 OK\r\n"
-            << "Content-Type: " << contentType << "\r\n"
-            << "Content-Length: " << len << "\r\n"
-            << "Cache-Control: no-cache\r\n"
-            << extraHeaderLines
-            << "Connection: close\r\n\r\n";
-        std::string hdr = oss.str();
-        if (send_all(s, hdr.data(), hdr.size()) && len > 0) {
-            send_all(s, data, len);
+        if (method == "GET" && path == "/api/display/state") {
+            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            return true;
         }
+
+        if (method == "POST" && path == "/api/display/mode") {
+            bool arOnly = extract_json_bool(body, "ar_only", false);
+            int virtCount = extract_json_int(body, "virtual_count", 1);
+            int reqW = extract_json_int(body, "width", 0);
+            int reqH = extract_json_int(body, "height", 0);
+            int reqHz = extract_json_int(body, "hz", 0);
+            int reqDpi = extract_json_int(body, "dpi", 0);
+            std::string err;
+            if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err, reqW, reqH, reqHz, reqDpi)) {
+                DESK2XR_LOG_WARN("[display] mode ar_only=%d virt=%d failed: %s", arOnly ? 1 : 0, virtCount, err.c_str());
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                DESK2XR_LOG_INFO("[display] mode ar_only=%d virt=%d OK", arOnly ? 1 : 0, virtCount);
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/virtual_count") {
+            int count = extract_json_int(body, "count", 1);
+            int reqW = extract_json_int(body, "width", 0);
+            int reqH = extract_json_int(body, "height", 0);
+            int reqHz = extract_json_int(body, "hz", 0);
+            int reqDpi = extract_json_int(body, "dpi", 0);
+            std::string err;
+            if (!m_displayMgr.set_virtual_count(count, err, reqW, reqH, reqHz, reqDpi)) {
+                DESK2XR_LOG_WARN("[display] virtual_count=%d failed: %s", count, err.c_str());
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                DESK2XR_LOG_INFO("[display] virtual_count=%d OK", count);
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/add_virtual") {
+            int reqW = extract_json_int(body, "width", 0);
+            int reqH = extract_json_int(body, "height", 0);
+            int reqHz = extract_json_int(body, "hz", 0);
+            int reqDpi = extract_json_int(body, "dpi", 0);
+            std::string addedId;
+            std::string err;
+            if (!m_displayMgr.add_virtual_monitor(addedId, err, reqW, reqH, reqHz, reqDpi)) {
+                int code = (err == "max_virtual_monitors_reached" || err == "vdd_targets_unavailable") ? 400 : 500;
+                const char* statusText = (code == 400) ? "Bad Request" : "Internal Server Error";
+                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                m_thumbMgr.invalidate(addedId);
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/remove_virtual") {
+            std::string id = extract_json_string(body, "id");
+            std::string err;
+            if (id.empty()) {
+                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id\"}");
+            } else if (!m_displayMgr.remove_virtual_monitor(id, err)) {
+                int code = 500;
+                const char* statusText = "Internal Server Error";
+                if (err == "monitor_not_found") {
+                    code = 404;
+                    statusText = "Not Found";
+                } else if (err == "not_virtual_monitor" || err == "cannot_remove_last_in_ar_only" || err == "cannot_remove_last_headless_display") {
+                    code = 400;
+                    statusText = "Bad Request";
+                }
+                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                m_thumbMgr.invalidate(id);
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/resolution") {
+            std::string id = extract_json_string(body, "id");
+            int w = extract_json_int(body, "width", 1920);
+            int h = extract_json_int(body, "height", 1080);
+            int hz = extract_json_int(body, "hz", 60);
+            int dpi = extract_json_int(body, "dpi", 0);
+            std::string err;
+            if (!m_displayMgr.set_monitor_resolution(id, w, h, hz, err, dpi)) {
+                DESK2XR_LOG_WARN("[display] resolution %s %dx%d@%d failed: %s", id.c_str(), w, h, hz, err.c_str());
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                DESK2XR_LOG_INFO("[display] resolution %s %dx%d@%d dpi=%d OK", id.c_str(), w, h, hz, dpi);
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/adapt_aspect") {
+            std::string id = extract_json_string(body, "id");
+            int ratioMilli = extract_json_int(body, "ratio_milli", 1778);
+            int areaKpix = extract_json_int(body, "area_kpix", 2074);
+            int appW = 0, appH = 0, appHz = 60;
+            bool changed = false;
+            std::string err;
+            if (!m_displayMgr.adapt_monitor_aspect(
+                    id, static_cast<double>(ratioMilli) / 1000.0,
+                    static_cast<int64_t>(areaKpix) * 1000LL,
+                    appW, appH, appHz, changed, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                std::ostringstream os;
+                os << "{\"ok\":true"
+                   << ",\"applied_width\":" << appW
+                   << ",\"applied_height\":" << appH
+                   << ",\"applied_hz\":" << appHz
+                   << ",\"changed\":" << (changed ? "true" : "false")
+                   << ",\"state\":" << m_displayMgr.get_state_json()
+                   << "}";
+                send_http_json(s, 200, "OK", os.str());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/dpi") {
+            std::string id = extract_json_string(body, "id");
+            int dpi = extract_json_int(body, "dpi", 100);
+            std::string err;
+            if (!m_displayMgr.set_monitor_dpi(id, dpi, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/layout") {
+            std::vector<MonitorLayoutEntry> entries;
+            size_t arrPos = body.find("\"monitors\"");
+            if (arrPos != std::string::npos) {
+                size_t lb = body.find('[', arrPos);
+                size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
+                if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+                    size_t p = lb + 1;
+                    while (p < rb) {
+                        size_t ob = body.find('{', p);
+                        if (ob == std::string::npos || ob >= rb) break;
+                        size_t cb = body.find('}', ob);
+                        if (cb == std::string::npos || cb > rb) break;
+                        std::string obj = body.substr(ob, cb - ob + 1);
+                        MonitorLayoutEntry e;
+                        e.id = extract_json_string(obj, "id");
+                        e.x = extract_json_int(obj, "x", 0);
+                        e.y = extract_json_int(obj, "y", 0);
+                        if (!e.id.empty()) {
+                            entries.push_back(std::move(e));
+                        }
+                        p = cb + 1;
+                    }
+                }
+            }
+            if (entries.empty()) {
+                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty_layout\"}");
+                return true;
+            }
+            std::string err;
+            if (!m_displayMgr.set_monitor_layout(entries, err)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/blackout") {
+            bool enabled = extract_json_bool(body, "enabled", true);
+            std::string err;
+            if (!ScreenToolsManager::instance().set_blackout(enabled, err)) {
+                int code = (err == "os_build_below_19041" || err == "no_physical_monitors") ? 400 : 500;
+                const char* statusText = (code == 400) ? "Bad Request" : "Internal Server Error";
+                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            } else {
+                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/display/fit_window") {
+            std::string id = extract_json_string(body, "id");
+            auto fit = m_displayMgr.fit_overflowing_windows(id);
+            if (!fit.ok) {
+                int status = (fit.error == "monitor_not_found") ? 404 : 500;
+                const char* statusText = (status == 404) ? "Not Found" : "Internal Server Error";
+                send_http_json(s, status, statusText, "{\"ok\":false,\"error\":\"" + json_escape(fit.error) + "\"}");
+            } else {
+                std::ostringstream oss;
+                oss << "{\"ok\":true,\"fitted_count\":" << fit.fitted_count << ",\"titles\":[";
+                for (size_t i = 0; i < fit.titles.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << "\"" << json_escape(fit.titles[i]) << "\"";
+                }
+                oss << "]}";
+                send_http_json(s, 200, "OK", oss.str());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/session/disconnect") {
+            clear_all_video_stream_focus();
+            m_gamepadCtrl.unplug_all();
+            PcKeyboardBridgeSession::request_stop_from_host();
+            std::string err;
+            m_displayMgr.disconnect_to_normal_physical(err);
+            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+            return true;
+        }
+
+        return false;
+    }
+
+    bool handle_clipboard_route(
+        SOCKET s,
+        const std::string& method,
+        const std::string& path,
+        const std::string& target,
+        const std::string& headerBlock,
+        const std::string& body
+    ) {
+        if (method == "GET" && path == "/api/clipboard/files") {
+            bool noFiles = false;
+            if (!stream_clipboard_files_d2xf(s, noFiles)) {
+                if (noFiles) {
+                    static const char kNoContent[] = "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    send_all(s, kNoContent, sizeof(kNoContent) - 1);
+                } else {
+                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_files_failed\"}");
+                }
+            }
+            return true;
+        }
+
+        if (method == "GET" && path == "/api/clipboard") {
+            if (get_query_param(target, "accept") == "any") {
+                std::string mime;
+                std::vector<uint8_t> bytes;
+                std::string hash;
+                bool isFiles = false;
+                if (!ClipboardWatcher::instance().fetch_current_payload(mime, bytes, hash, &isFiles)) {
+                    if (isFiles) {
+                        static const char kNoContent[] = "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                        send_all(s, kNoContent, sizeof(kNoContent) - 1);
+                    } else {
+                        send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
+                    }
+                } else {
+                    std::string extraHdr = hash.empty() ? "" : ("X-Desk2XR-Clip-Hash: " + hash + "\r\n");
+                    send_http_binary(s, mime.empty() ? "text/plain; charset=utf-8" : mime.c_str(),
+                                     bytes.data(), bytes.size(), extraHdr);
+                }
+                return true;
+            }
+            std::string txt;
+            if (!get_clipboard_utf8(txt)) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
+            } else {
+                send_http_binary(s, "text/plain; charset=utf-8", txt.data(), txt.size());
+            }
+            return true;
+        }
+
+        if (method == "POST" && path == "/api/clipboard") {
+            bool doPaste = (get_query_param(target, "paste") == "1");
+            bool preserve = (get_query_param(target, "preserve") == "1");
+            std::string ctLower = ascii_lower_copy(extract_header_value(headerBlock, "content-type"));
+            bool ok = false;
+            if (ctLower.find("image/png") != std::string::npos) {
+                ok = set_clipboard_png(body.data(), body.size(), doPaste);
+            } else {
+                ok = set_clipboard_utf8(body, doPaste, preserve);
+            }
+            if (!ok) {
+                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_set_failed\"}");
+            } else {
+                send_http_json(s, 200, "OK", "{\"ok\":true}");
+            }
+            return true;
+        }
+
+        return false;
     }
 
     void handle_client(SOCKET s, std::string clientIp) {
@@ -1302,545 +1325,12 @@ private:
             if (!readFullBody(maxBodyBytes, body)) return;
         }
 
-        if (method == "GET" && path == "/api/ping") {
-            auto upd = HostUpdater::instance().snapshot();
-            auto clip = ClipboardWatcher::instance().snapshot();
-            std::ostringstream oss;
-            oss << "{\"ok\":true,\"ar_only_mode\":"
-                << (m_displayMgr.is_ar_only_mode() ? "true," : "false,")
-                << "\"physical_blackout\":"
-                << (ScreenToolsManager::instance().is_blackout_enabled() ? "true," : "false,")
-                << upd.to_json_fields()
-                << ",\"clip_seq\":" << clip.seq
-                << ",\"clip_kind\":\"" << json_escape(clip.kind) << "\""
-                << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\""
-                << ",\"clip_files_bytes\":" << clip.files_total_bytes
-                << ",\"clip_files_count\":" << clip.files_count << "}";
-            send_http_json(s, 200, "OK", oss.str());
-            return;
-        }
-
-        if (method == "POST" && path == "/api/host/update/check") {
-            auto upd = HostUpdater::instance().check_now_blocking(4500);
-            send_http_json(s, 200, "OK", std::string("{\"ok\":true,") + upd.to_json_fields() + "}");
-            return;
-        }
-
-        if (method == "POST" && path == "/api/host/update/apply") {
-            bool started = HostUpdater::instance().start_apply_update_async();
-            auto upd = HostUpdater::instance().snapshot();
-            send_http_json(
-                s,
-                started ? 200 : 400,
-                started ? "OK" : "Bad Request",
-                std::string("{\"ok\":") + (started ? "true," : "false,") + upd.to_json_fields() + "}"
-            );
-            return;
-        }
-
-        if (method == "POST" && path == "/api/host/setup/action") {
-            std::string body;
-            if (!readFullBody(4096u, body)) return;
-            std::string action = extract_json_string(body, "action");
-            if (action == "reinstall_setup") {
-                bool started = HostUpdater::instance().start_force_reinstall_latest_async();
-                auto upd = HostUpdater::instance().snapshot();
-                send_http_json(
-                    s,
-                    started ? 200 : 400,
-                    started ? "OK" : "Bad Request",
-                    std::string("{\"ok\":") + (started ? "true,\"action\":\"reinstall_setup\"," : "false,\"action\":\"reinstall_setup\",")
-                        + upd.to_json_fields() + "}"
-                );
-                return;
-            }
-            if (action == "install_vdd") {
-                if (is_native_os_arm64() && !m_displayMgr.is_vdd_available()) {
-                    send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"arm64_vdd_whql_unsupported\"}");
-                    return;
-                }
-                wchar_t curExe[MAX_PATH]{};
-                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
-                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
-                size_t sl = curW.find_last_of(L"\\/");
-                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
-                std::wstring ps1 = dirW + L"\\Update-VirtualDisplayDriver.ps1";
-                if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                    std::wstring ps2 = dirW + L"\\..\\..\\scripts\\Update-VirtualDisplayDriver.ps1";
-                    if (GetFileAttributesW(ps2.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        ps1 = ps2;
-                    } else {
-                        ps1.clear();
-                    }
-                }
-                const char* mode = "release_page";
-                if (!ps1.empty()) {
-                    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
-                    ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
-                    mode = "script";
-                } else {
-                    ShellExecuteW(
-                        nullptr,
-                        L"open",
-                        L"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest",
-                        nullptr,
-                        nullptr,
-                        SW_SHOWNORMAL
-                    );
-                }
-                invalidate_setup_diag_cache();
-                DESK2XR_LOG_INFO("[setup] Triggered install_vdd from remote action (%s)", mode);
-                send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vdd\",\"launched\":\"") + mode + "\"}");
-                return;
-            }
-            if (action == "install_vigem") {
-                wchar_t curExe[MAX_PATH]{};
-                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
-                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
-                size_t sl = curW.find_last_of(L"\\/");
-                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
-                std::wstring ps1 = dirW + L"\\Install-ViGEmBusDriver.ps1";
-                if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                    std::wstring ps2 = dirW + L"\\..\\..\\scripts\\Install-ViGEmBusDriver.ps1";
-                    if (GetFileAttributesW(ps2.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        ps1 = ps2;
-                    } else {
-                        ps1.clear();
-                    }
-                }
-                const char* mode = "release_page";
-                if (!ps1.empty()) {
-                    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
-                    ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
-                    mode = "script";
-                } else {
-                    ShellExecuteW(
-                        nullptr,
-                        L"open",
-                        L"https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0",
-                        nullptr,
-                        nullptr,
-                        SW_SHOWNORMAL
-                    );
-                }
-                m_gamepadCtrl.reset_missing_state();
-                invalidate_setup_diag_cache();
-                DESK2XR_LOG_INFO("[setup] Triggered install_vigem from remote action (%s)", mode);
-                send_http_json(s, 200, "OK", std::string("{\"ok\":true,\"action\":\"install_vigem\",\"launched\":\"") + mode + "\"}");
-                return;
-            }
-            if (action == "repair_service") {
-                wchar_t curExe[MAX_PATH]{};
-                DWORD n = GetModuleFileNameW(nullptr, curExe, MAX_PATH);
-                std::wstring curW = (n > 0 && n < MAX_PATH) ? std::wstring(curExe, n) : std::wstring();
-                if (curW.empty()) {
-                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"exe_path_unavailable\"}");
-                    return;
-                }
-                size_t sl = curW.find_last_of(L"\\/");
-                std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
-                SHELLEXECUTEINFOW sei{};
-                sei.cbSize = sizeof(sei);
-                sei.lpVerb = L"runas";
-                sei.lpFile = curW.c_str();
-                sei.lpParameters = L"--install-service";
-                sei.lpDirectory = dirW.c_str();
-                sei.nShow = SW_SHOWNORMAL;
-                if (!ShellExecuteExW(&sei)) {
-                    DWORD err = GetLastError();
-                    if (err == ERROR_CANCELLED) {
-                        send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"uac_cancelled\"}");
-                    } else {
-                        send_http_json(
-                            s,
-                            500,
-                            "Internal Server Error",
-                            "{\"ok\":false,\"error\":\"repair_launch_failed_" + std::to_string(err) + "\"}"
-                        );
-                    }
-                    return;
-                }
-                invalidate_setup_diag_cache();
-                DESK2XR_LOG_INFO("[setup] Triggered repair_service (--install-service)");
-                send_http_json(s, 200, "OK", "{\"ok\":true,\"action\":\"repair_service\"}");
-                return;
-            }
-            if (action == "open_release_page") {
-                std::wstring urlW = utf8_to_wide_upd(DESK2XR_RELEASES_HTML_URL);
-                ShellExecuteW(nullptr, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-                DESK2XR_LOG_INFO("[setup] Opened release page on host browser");
-                send_http_json(s, 200, "OK", "{\"ok\":true,\"action\":\"open_release_page\"}");
-                return;
-            }
-            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_action\"}");
-            return;
-        }
-
-        if (method == "GET" && path == "/api/display/state") {
-            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/mode") {
-            bool arOnly = extract_json_bool(body, "ar_only", false);
-            int virtCount = extract_json_int(body, "virtual_count", 1);
-            int reqW = extract_json_int(body, "width", 0);
-            int reqH = extract_json_int(body, "height", 0);
-            int reqHz = extract_json_int(body, "hz", 0);
-            int reqDpi = extract_json_int(body, "dpi", 0);
-            std::string err;
-            if (!m_displayMgr.set_ar_only_mode(arOnly, virtCount, err, reqW, reqH, reqHz, reqDpi)) {
-                DESK2XR_LOG_WARN("[display] mode ar_only=%d virt=%d failed: %s", arOnly ? 1 : 0, virtCount, err.c_str());
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                DESK2XR_LOG_INFO("[display] mode ar_only=%d virt=%d OK", arOnly ? 1 : 0, virtCount);
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/virtual_count") {
-            int count = extract_json_int(body, "count", 1);
-            int reqW = extract_json_int(body, "width", 0);
-            int reqH = extract_json_int(body, "height", 0);
-            int reqHz = extract_json_int(body, "hz", 0);
-            int reqDpi = extract_json_int(body, "dpi", 0);
-            std::string err;
-            if (!m_displayMgr.set_virtual_count(count, err, reqW, reqH, reqHz, reqDpi)) {
-                DESK2XR_LOG_WARN("[display] virtual_count=%d failed: %s", count, err.c_str());
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                DESK2XR_LOG_INFO("[display] virtual_count=%d OK", count);
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/add_virtual") {
-            int reqW = extract_json_int(body, "width", 0);
-            int reqH = extract_json_int(body, "height", 0);
-            int reqHz = extract_json_int(body, "hz", 0);
-            int reqDpi = extract_json_int(body, "dpi", 0);
-            std::string addedId;
-            std::string err;
-            if (!m_displayMgr.add_virtual_monitor(addedId, err, reqW, reqH, reqHz, reqDpi)) {
-                int code = (err == "max_virtual_monitors_reached" || err == "vdd_targets_unavailable") ? 400 : 500;
-                const char* statusText = (code == 400) ? "Bad Request" : "Internal Server Error";
-                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                m_thumbMgr.invalidate(addedId);
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/remove_virtual") {
-            std::string id = extract_json_string(body, "id");
-            std::string err;
-            if (id.empty()) {
-                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id\"}");
-            } else if (!m_displayMgr.remove_virtual_monitor(id, err)) {
-                int code = 500;
-                const char* statusText = "Internal Server Error";
-                if (err == "monitor_not_found") {
-                    code = 404;
-                    statusText = "Not Found";
-                } else if (err == "not_virtual_monitor" || err == "cannot_remove_last_in_ar_only" || err == "cannot_remove_last_headless_display") {
-                    code = 400;
-                    statusText = "Bad Request";
-                }
-                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                m_thumbMgr.invalidate(id);
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/resolution") {
-            std::string id = extract_json_string(body, "id");
-            int w = extract_json_int(body, "width", 1920);
-            int h = extract_json_int(body, "height", 1080);
-            int hz = extract_json_int(body, "hz", 60);
-            int dpi = extract_json_int(body, "dpi", 0);
-            std::string err;
-            if (!m_displayMgr.set_monitor_resolution(id, w, h, hz, err, dpi)) {
-                DESK2XR_LOG_WARN("[display] resolution %s %dx%d@%d failed: %s", id.c_str(), w, h, hz, err.c_str());
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                DESK2XR_LOG_INFO("[display] resolution %s %dx%d@%d dpi=%d OK", id.c_str(), w, h, hz, dpi);
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/adapt_aspect") {
-            std::string id = extract_json_string(body, "id");
-            int ratioMilli = extract_json_int(body, "ratio_milli", 1778);
-            int areaKpix = extract_json_int(body, "area_kpix", 2074);
-            int appW = 0, appH = 0, appHz = 60;
-            bool changed = false;
-            std::string err;
-            if (!m_displayMgr.adapt_monitor_aspect(
-                    id, static_cast<double>(ratioMilli) / 1000.0,
-                    static_cast<int64_t>(areaKpix) * 1000LL,
-                    appW, appH, appHz, changed, err)) {
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                std::ostringstream os;
-                os << "{\"ok\":true"
-                   << ",\"applied_width\":" << appW
-                   << ",\"applied_height\":" << appH
-                   << ",\"applied_hz\":" << appHz
-                   << ",\"changed\":" << (changed ? "true" : "false")
-                   << ",\"state\":" << m_displayMgr.get_state_json()
-                   << "}";
-                send_http_json(s, 200, "OK", os.str());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/dpi") {
-            std::string id = extract_json_string(body, "id");
-            int dpi = extract_json_int(body, "dpi", 100);
-            std::string err;
-            if (!m_displayMgr.set_monitor_dpi(id, dpi, err)) {
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/layout") {
-            std::vector<MonitorLayoutEntry> entries;
-            size_t arrPos = body.find("\"monitors\"");
-            if (arrPos != std::string::npos) {
-                size_t lb = body.find('[', arrPos);
-                size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
-                if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
-                    size_t p = lb + 1;
-                    while (p < rb) {
-                        size_t ob = body.find('{', p);
-                        if (ob == std::string::npos || ob >= rb) break;
-                        size_t cb = body.find('}', ob);
-                        if (cb == std::string::npos || cb > rb) break;
-                        std::string obj = body.substr(ob, cb - ob + 1);
-                        MonitorLayoutEntry e;
-                        e.id = extract_json_string(obj, "id");
-                        e.x = extract_json_int(obj, "x", 0);
-                        e.y = extract_json_int(obj, "y", 0);
-                        if (!e.id.empty()) {
-                            entries.push_back(std::move(e));
-                        }
-                        p = cb + 1;
-                    }
-                }
-            }
-            if (entries.empty()) {
-                send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty_layout\"}");
-                return;
-            }
-            std::string err;
-            if (!m_displayMgr.set_monitor_layout(entries, err)) {
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/blackout") {
-            bool enabled = extract_json_bool(body, "enabled", true);
-            std::string err;
-            if (!ScreenToolsManager::instance().set_blackout(enabled, err)) {
-                int code = (err == "os_build_below_19041" || err == "no_physical_monitors") ? 400 : 500;
-                const char* statusText = (code == 400) ? "Bad Request" : "Internal Server Error";
-                send_http_json(s, code, statusText, "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
-            } else {
-                send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/display/fit_window") {
-            std::string id = extract_json_string(body, "id");
-            auto fit = m_displayMgr.fit_overflowing_windows(id);
-            if (!fit.ok) {
-                int status = (fit.error == "monitor_not_found") ? 404 : 500;
-                const char* statusText = (status == 404) ? "Not Found" : "Internal Server Error";
-                send_http_json(s, status, statusText, "{\"ok\":false,\"error\":\"" + json_escape(fit.error) + "\"}");
-            } else {
-                std::ostringstream oss;
-                oss << "{\"ok\":true,\"fitted_count\":" << fit.fitted_count << ",\"titles\":[";
-                for (size_t i = 0; i < fit.titles.size(); ++i) {
-                    if (i > 0) oss << ",";
-                    oss << "\"" << json_escape(fit.titles[i]) << "\"";
-                }
-                oss << "]}";
-                send_http_json(s, 200, "OK", oss.str());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/session/disconnect") {
-            clear_all_video_stream_focus();
-            m_gamepadCtrl.unplug_all();
-            PcKeyboardBridgeSession::request_stop_from_host();
-            std::string err;
-            m_displayMgr.disconnect_to_normal_physical(err);
-            send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
-            return;
-        }
-
-        if (method == "GET" && path == "/api/host/logs") {
-            int maxLines = std::atoi(get_query_param(target, "lines").c_str());
-            if (maxLines <= 0) maxLines = 200;
-            maxLines = std::clamp(maxLines, 10, 1000);
-
-            HostLogger::instance().flush(40);
-            std::string pdDir = get_programdata_desk2xr_dir();
-            std::wstring pdDirW = utf8_to_wide_log(pdDir);
-            std::string hostTail = read_log_file_tail_utf8(HostLogger::instance().log_path_w(), static_cast<size_t>(maxLines));
-            std::string sysTail = pdDirW.empty() ? std::string()
-                : read_log_file_tail_utf8(pdDirW + L"\\logs\\desk2xr-sysbridge.log", static_cast<size_t>(maxLines));
-            std::string svcTail = pdDirW.empty() ? std::string()
-                : read_log_file_tail_utf8(pdDirW + L"\\logs\\desk2xr-service.log", static_cast<size_t>(maxLines));
-
-            std::ostringstream oss;
-            oss << "=== desk2xr-host.log ===\n" << (hostTail.empty() ? "(empty)\n" : hostTail)
-                << "\n=== desk2xr-sysbridge.log ===\n" << (sysTail.empty() ? "(empty)\n" : sysTail)
-                << "\n=== desk2xr-service.log ===\n" << (svcTail.empty() ? "(empty)\n" : svcTail);
-            std::string combined = oss.str();
-
-            std::vector<std::string> secrets;
-            {
-                std::lock_guard<std::mutex> lock(m_cfgMutex);
-                if (m_cfg.pairing_pin.size() >= 4) secrets.push_back(m_cfg.pairing_pin);
-                if (m_oneTimeKey.size() >= 4) secrets.push_back(m_oneTimeKey);
-                for (const auto& tok : m_cfg.paired_tokens) {
-                    if (tok.size() >= 4) secrets.push_back(tok);
-                }
-            }
-            for (const auto& sec : secrets) {
-                size_t p = 0;
-                while ((p = combined.find(sec, p)) != std::string::npos) {
-                    combined.replace(p, sec.size(), "[REDACTED]");
-                    p += 10;
-                }
-            }
-            send_http_binary(s, "text/plain; charset=utf-8", combined.data(), combined.size());
-            return;
-        }
-
-        if (method == "GET" && path == "/api/sources") {
-            auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
-            auto wins = enumerate_windows();
-            send_http_json(s, 200, "OK", sources_to_json(mons, wins));
-            return;
-        }
-
-        if (method == "GET" && path == "/api/thumbnail") {
-            std::string id = get_query_param(target, "id");
-            int reqW = std::atoi(get_query_param(target, "w").c_str());
-            if (reqW <= 0) reqW = 256;
-            auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 1000);
-            const MonitorSource* found = nullptr;
-            for (const auto& m : mons) {
-                if (m.id == id || m.device_name == id) {
-                    found = &m;
-                    break;
-                }
-            }
-            if (!found) {
-                send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"monitor_not_found\"}");
-                return;
-            }
-            std::vector<uint8_t> jpeg;
-            if (!m_thumbMgr.get_thumbnail_jpeg(*found, 60, jpeg)) {
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"thumbnail_capture_failed\"}");
-                return;
-            }
-            send_http_binary(s, "image/jpeg", jpeg.data(), jpeg.size());
-            return;
-        }
-
-        if (method == "GET" && path == "/api/clipboard/files") {
-            bool noFiles = false;
-            if (!stream_clipboard_files_d2xf(s, noFiles)) {
-                if (noFiles) {
-                    static const char kNoContent[] = "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                    send_all(s, kNoContent, sizeof(kNoContent) - 1);
-                } else {
-                    send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_files_failed\"}");
-                }
-            }
-            return;
-        }
-
-        if (method == "GET" && path == "/api/clipboard") {
-            if (get_query_param(target, "accept") == "any") {
-                std::string mime;
-                std::vector<uint8_t> bytes;
-                std::string hash;
-                bool isFiles = false;
-                if (!ClipboardWatcher::instance().fetch_current_payload(mime, bytes, hash, &isFiles)) {
-                    if (isFiles) {
-                        static const char kNoContent[] = "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                        send_all(s, kNoContent, sizeof(kNoContent) - 1);
-                    } else {
-                        send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
-                    }
-                } else {
-                    std::string extraHdr = hash.empty() ? "" : ("X-Desk2XR-Clip-Hash: " + hash + "\r\n");
-                    send_http_binary(s, mime.empty() ? "text/plain; charset=utf-8" : mime.c_str(),
-                                     bytes.data(), bytes.size(), extraHdr);
-                }
-                return;
-            }
-            std::string txt;
-            if (!get_clipboard_utf8(txt)) {
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_open_failed\"}");
-            } else {
-                send_http_binary(s, "text/plain; charset=utf-8", txt.data(), txt.size());
-            }
-            return;
-        }
-
-        if (method == "POST" && path == "/api/clipboard") {
-            bool doPaste = (get_query_param(target, "paste") == "1");
-            bool preserve = (get_query_param(target, "preserve") == "1");
-            std::string ctLower;
-            {
-                std::string hdrLower = headerBlock;
-                std::transform(hdrLower.begin(), hdrLower.end(), hdrLower.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-                size_t ctPos = hdrLower.find("content-type:");
-                if (ctPos != std::string::npos) {
-                    size_t ctEol = hdrLower.find("\r\n", ctPos);
-                    ctLower = hdrLower.substr(ctPos + 13, ctEol - (ctPos + 13));
-                }
-            }
-            bool ok = false;
-            if (ctLower.find("image/png") != std::string::npos) {
-                ok = set_clipboard_png(body.data(), body.size(), doPaste);
-            } else {
-                ok = set_clipboard_utf8(body, doPaste, preserve);
-            }
-            if (!ok) {
-                send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"clipboard_set_failed\"}");
-            } else {
-                send_http_json(s, 200, "OK", "{\"ok\":true}");
-            }
-            return;
-        }
+        if (handle_host_admin_route(s, method, path, target, body, clientIp)) return;
+        if (handle_display_route(s, method, path, body)) return;
+        if (handle_clipboard_route(s, method, path, target, headerBlock, body)) return;
 
         if (method == "GET" && path == "/stream") {
-            std::string encHdr = extract_header_value(headerBlock, "x-desk2xr-input-enc");
-            std::transform(encHdr.begin(), encHdr.end(), encHdr.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
+            std::string encHdr = ascii_lower_copy(extract_header_value(headerBlock, "x-desk2xr-input-enc"));
             bool reqAesGcm = (encHdr.find("aes256gcm") != std::string::npos);
             std::string protoHdr = extract_header_value(headerBlock, "x-desk2xr-proto");
             bool reqProtoV2 = (!protoHdr.empty() && std::atoi(protoHdr.c_str()) >= 2);
@@ -1856,39 +1346,6 @@ private:
         if (method == "GET" && path == "/kb_bridge") {
             int adbPort = std::atoi(get_query_param(target, "adb_port").c_str());
             handle_kb_bridge_session(s, clientIp, adbPort);
-            return;
-        }
-
-        if (method == "POST" && path == "/api/adb/pair") {
-            int pairPort = extract_json_int(body, "pair_port", 0);
-            int connectPort = extract_json_int(body, "connect_port", 0);
-            std::string code = extract_json_string(body, "code");
-            bool connected = false;
-            std::string detail;
-            bool ok = UhidAdbBridge::pair_wireless_adb(
-                m_usbBridge.status().adb_path,
-                clientIp,
-                pairPort,
-                code,
-                connectPort,
-                connected,
-                detail
-            );
-            if (ok) {
-                m_usbBridge.trigger_now();
-                DESK2XR_LOG_INFO("[adb] Paired wireless debugging with %s:%d (connected=%d)",
-                                 clientIp.c_str(), pairPort, connected ? 1 : 0);
-                std::ostringstream oss;
-                oss << "{\"ok\":true,\"connected\":" << (connected ? "true" : "false")
-                    << ",\"detail\":\"" << json_escape(detail) << "\"}";
-                send_http_json(s, 200, "OK", oss.str());
-            } else {
-                DESK2XR_LOG_WARN("[adb] Wireless debugging pair failed for %s:%d -> %s",
-                                 clientIp.c_str(), pairPort, detail.c_str());
-                std::ostringstream oss;
-                oss << "{\"ok\":false,\"error\":\"pair_failed\",\"detail\":\"" << json_escape(detail) << "\"}";
-                send_http_json(s, 400, "Bad Request", oss.str());
-            }
             return;
         }
 
@@ -1959,19 +1416,22 @@ private:
             }
         }
 
-        D3DContext d3d;
-        if (!create_d3d_context(d3d, isWindow ? nullptr : targetHmon)) {
+        StreamGpuResources gpu;
+        if (!create_d3d_context(gpu.d3d, isWindow ? nullptr : targetHmon)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"d3d_init_failed\"}");
             return;
         }
 
-        bool secureCapReady = !isWindow &&
-            SysBridgeClient::instance().is_secure_desktop_control_allowed() &&
-            SysBridgeClient::instance().is_secure_desktop_active();
+        bool initialRawSecure = !isWindow &&
+            (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default());
 
         WgcCapture cap;
-        bool started = isWindow ? cap.start_window(d3d, targetHwnd) : cap.start_monitor(d3d, targetHmon);
-        bool gotWgcFrame = started && cap.wait_first_frame(secureCapReady ? 700 : 3000);
+        bool started = false;
+        bool gotWgcFrame = false;
+        if (!initialRawSecure) {
+            started = isWindow ? cap.start_window(gpu.d3d, targetHwnd) : cap.start_monitor(gpu.d3d, targetHmon);
+            gotWgcFrame = started && cap.wait_first_frame(3000);
+        }
         bool wgcNeedsInitialBind = false;
 
         bool isWiredUsb = is_client_wired_usb(clientIp);
@@ -1993,12 +1453,11 @@ private:
         }
         auto abr = std::make_shared<StreamAbrController>(isWiredUsb, effectiveBitrate, bitrate, initTier, isTailscaleIp);
         VideoEncoder enc;
-        winrt::com_ptr<ID3D11Texture2D> frameCopy;
         uint32_t curW = 0, curH = 0;
         uint64_t initSeq = 0;
-        if (gotWgcFrame && cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, curW, curH, initSeq)) {
+        if (gotWgcFrame && cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, curW, curH, initSeq)) {
             // WGC frame ready
-        } else if (secureCapReady) {
+        } else if (initialRawSecure) {
             curW = static_cast<uint32_t>(std::max<LONG>(64, targetRect.right - targetRect.left));
             curH = static_cast<uint32_t>(std::max<LONG>(64, targetRect.bottom - targetRect.top));
             D3D11_TEXTURE2D_DESC td{};
@@ -2009,8 +1468,8 @@ private:
             td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(d3d.device->CreateTexture2D(&td, nullptr, frameCopy.put()))) {
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            if (FAILED(gpu.d3d.device->CreateTexture2D(&td, nullptr, gpu.frameCopy.put()))) {
                 send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"d3d_init_failed\"}");
                 return;
             }
@@ -2019,8 +1478,8 @@ private:
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"capture_start_failed\"}");
             return;
         }
-        if (!enc.init(d3d.device.get(), d3d.context.get(), curW, curH, fps, effectiveBitrate,
-                      codecPref, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
+        if (!enc.init(gpu.d3d.device.get(), gpu.d3d.context.get(), curW, curH, fps, effectiveBitrate,
+                      codecPref, gpu.d3d.hasAdapterLuid ? &gpu.d3d.adapterLuid : nullptr, maxEdge)) {
             send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"encoder_init_failed\"}");
             return;
         }
@@ -2450,7 +1909,6 @@ private:
         uint64_t framesSent = 0;
         uint64_t seenEpoch = m_displayMgr.topology_epoch();
         auto lastTopologyProbe = std::chrono::steady_clock::now();
-        GpuThumbResources streamThumbRes;
         auto lastThumbPush = std::chrono::steady_clock::now() - std::chrono::seconds(5);
 
         auto tStart = std::chrono::steady_clock::now();
@@ -2467,11 +1925,8 @@ private:
         uint64_t perfEncUs = 0;
         uint64_t perfSendUs = 0;
 
-        bool wasSecure = false;
-        bool reboundWgcForSecure = false;
-        bool checkSecureRebind = false;
-        auto secureExitTime = tStart;
-        uint64_t secureExitSeq = 0;
+        SecureDesktopTransition secTrans;
+        secTrans.reset(initialRawSecure, tStart);
         std::vector<uint8_t> secureBgra;
         uint64_t lastSecureShmSeq = 0;
 
@@ -2567,19 +2022,26 @@ private:
             }
 
             bool needRebind = false;
-            bool fallThroughToWgc = false;
-            if (!isWindow && SysBridgeClient::instance().is_secure_desktop_active()) {
+            bool rawSecureActive = secTrans.poll_is_secure(
+                isWindow,
+                SysBridgeClient::instance().is_raw_secure_desktop_active(),
+                loopNowTp,
+                is_input_desktop_non_default
+            );
+
+            if (!isWindow && rawSecureActive) {
                 auto secNow = std::chrono::steady_clock::now();
-                if (!wasSecure) {
-                    wasSecure = true;
-                    reboundWgcForSecure = false;
-                    checkSecureRebind = false;
-                    streamShowingSecure.store(true);
-                    udpTarget->showingSecure.store(true);
+                if (!secTrans.wasRawSecure) {
+                    secTrans.on_enter_secure();
+                    cap.stop();
+                    wgcNeedsInitialBind = true;
                     forceIdrFlag.store(true);
                     lastSecureShmSeq = 0;
                 }
-                if (encoderReady && curW > 0 && curH > 0) {
+                bool canShowSecure = SysBridgeClient::instance().is_secure_desktop_control_allowed();
+                streamShowingSecure.store(canShowSecure);
+                udpTarget->showingSecure.store(canShowSecure);
+                if (canShowSecure && encoderReady && curW > 0 && curH > 0) {
                     uint64_t shmSeq = 0;
                     RECT vp{}, capRc{};
                     bool gotSys = SysBridgeClient::instance().copy_secure_letterboxed(
@@ -2588,7 +2050,7 @@ private:
                     bool nonBlackSys = gotSys && detail::WinlogonCapturer::is_bgra_mostly_nonblack(
                         secureBgra.data(), static_cast<int>(curW), static_cast<int>(curH),
                         static_cast<size_t>(curW) * 4u);
-                    if (nonBlackSys && frameCopy) {
+                    if (nonBlackSys && gpu.frameCopy) {
                         {
                             std::lock_guard<std::mutex> lk(secureGeomMtx);
                             secureViewport = vp;
@@ -2604,11 +2066,11 @@ private:
                             udpTarget->secureStreamH = curH;
                         }
                         if ((secNow - lastEncode) >= std::chrono::milliseconds(16)) {
-                            d3d.context->UpdateSubresource(frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
+                            gpu.d3d.context->UpdateSubresource(gpu.frameCopy.get(), 0, nullptr, secureBgra.data(), curW * 4, 0);
                             if (!isWindow && !targetLogicalId.empty() && (secNow - lastThumbPush) >= std::chrono::milliseconds(1600)) {
                                 lastThumbPush = secNow;
-                                m_thumbMgr.update_from_stream(targetLogicalId, d3d.device.get(), d3d.context.get(),
-                                                              frameCopy.get(), curW, curH, streamThumbRes);
+                                m_thumbMgr.update_from_stream(targetLogicalId, gpu.d3d.device.get(), gpu.d3d.context.get(),
+                                                              gpu.frameCopy.get(), curW, curH, gpu.streamThumbRes);
                             }
                             if (forceIdrFlag.exchange(false)) {
                                 enc.force_keyframe();
@@ -2617,7 +2079,7 @@ private:
                                 std::chrono::duration_cast<std::chrono::microseconds>(secNow - tStart).count()
                             );
                             EncodedFrame ef;
-                            if (enc.encode_bgra(frameCopy.get(), curW, curH, ptsUs, ef)) {
+                            if (enc.encode_bgra(gpu.frameCopy.get(), curW, curH, ptsUs, ef)) {
                                 uint16_t fl = static_cast<uint16_t>(
                                     (ef.is_keyframe ? 1 : 0) |
                                     (ef.is_hevc ? 4 : 0) |
@@ -2634,66 +2096,43 @@ private:
                             }
                             lastSecureShmSeq = shmSeq;
                         }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                        continue;
-                    }
-                    if (!wgcNeedsInitialBind) {
-                        RECT monRc = resolveRealtimeTargetRect(false);
-                        RECT fullVp{ 0, 0, static_cast<LONG>(curW), static_cast<LONG>(curH) };
-                        {
-                            std::lock_guard<std::mutex> lk(secureGeomMtx);
-                            secureViewport = fullVp;
-                            secureCapRect = monRc;
-                            secureStreamW.store(curW);
-                            secureStreamH.store(curH);
-                        }
-                        {
-                            std::lock_guard<std::mutex> ulk(udpTarget->rectMtx);
-                            udpTarget->secureViewport = fullVp;
-                            udpTarget->secureCapRect = monRc;
-                            udpTarget->secureStreamW = curW;
-                            udpTarget->secureStreamH = curH;
-                        }
-                        fallThroughToWgc = true;
-                        if (!reboundWgcForSecure) {
-                            reboundWgcForSecure = true;
-                            needRebind = true;
-                        }
                     }
                 }
-                if (!fallThroughToWgc) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                    continue;
-                }
-            } else if (wasSecure) {
-                wasSecure = false;
-                reboundWgcForSecure = false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            } else if (secTrans.wasRawSecure) {
                 streamShowingSecure.store(false);
                 udpTarget->showingSecure.store(false);
                 lastSeq = 0;
                 forceIdrFlag.store(true);
-                checkSecureRebind = !wgcNeedsInitialBind;
-                if (wgcNeedsInitialBind) {
+                secTrans.on_exit_secure(std::chrono::steady_clock::now());
+                DESK2XR_LOG_INFO("[stream] %s:%s secure desktop exited -> scheduling Default desktop WGC rebind",
+                                 type.c_str(), id.c_str());
+            }
+
+            {
+                auto exitAct = secTrans.check_exit_rebind(
+                    std::chrono::steady_clock::now(), is_input_desktop_non_default, wgcNeedsInitialBind);
+                if (exitAct == SecureDesktopTransition::ExitAction::WaitSettle ||
+                    exitAct == SecureDesktopTransition::ExitAction::ReturnedToSecure) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    continue;
+                }
+                if (exitAct == SecureDesktopTransition::ExitAction::ReadyToRebind) {
+                    needRebind = true;
+                } else if (wgcNeedsInitialBind) {
+                    if (!isWindow && is_input_desktop_non_default()) {
+                        secTrans.cachedFallbackNonDefaultDesk = true;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                        continue;
+                    }
                     needRebind = true;
                     wgcNeedsInitialBind = false;
                 }
-                secureExitTime = std::chrono::steady_clock::now();
-                secureExitSeq = cap.latest_seq();
-            } else if (wgcNeedsInitialBind) {
-                needRebind = true;
-                wgcNeedsInitialBind = false;
             }
 
             uint64_t curEpoch = m_displayMgr.topology_epoch();
             bool epochChanged = (!isWindow && curEpoch != seenEpoch);
-            if (checkSecureRebind) {
-                if (cap.latest_seq() != secureExitSeq) {
-                    checkSecureRebind = false;
-                } else if ((std::chrono::steady_clock::now() - secureExitTime) >= std::chrono::milliseconds(450)) {
-                    checkSecureRebind = false;
-                    needRebind = true;
-                }
-            }
             auto probeNow = std::chrono::steady_clock::now();
             if (!isWindow && !epochChanged && (probeNow - lastTopologyProbe) >= std::chrono::milliseconds(1000)) {
                 lastTopologyProbe = probeNow;
@@ -2711,7 +2150,11 @@ private:
                 }
             }
 
-            bool deviceLost = (!d3d.device || d3d.device->GetDeviceRemovedReason() != S_OK);
+            bool deviceLost = (!gpu.d3d.device || gpu.d3d.device->GetDeviceRemovedReason() != S_OK);
+            if (secTrans.forceFreshD3dOnRebind) {
+                deviceLost = true;
+                secTrans.forceFreshD3dOnRebind = false;
+            }
             if (deviceLost) {
                 needRebind = true;
             }
@@ -2726,6 +2169,12 @@ private:
                     }
                     bool reconnected = false;
                     for (int retry = 0; retry < 16 && sessionAlive.load() && !m_stop.load(); ++retry) {
+                        if (is_input_desktop_non_default()) {
+                            secTrans.cachedFallbackNonDefaultDesk = true;
+                            wgcNeedsInitialBind = true;
+                            reconnected = true;
+                            break;
+                        }
                         uint64_t attemptEpoch = m_displayMgr.topology_epoch();
                         HMONITOR newHmon = nullptr;
                         RECT foundRect{};
@@ -2746,24 +2195,23 @@ private:
                             cap.stop();
                             bool ok = false;
                             if (!deviceLost) {
-                                ok = cap.start_monitor(d3d, newHmon);
+                                ok = cap.start_monitor(gpu.d3d, newHmon);
                                 if (ok) {
                                     InvalidateRect(nullptr, nullptr, FALSE);
+                                    RedrawWindow(GetDesktopWindow(), nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
                                     ok = cap.wait_first_frame(1500);
                                 }
                             }
                             if (!ok) {
                                 D3DContext freshD3d;
                                 if (create_d3d_context(freshD3d, newHmon)) {
-                                    enc.shutdown();
-                                    frameCopy = nullptr;
-                                    streamThumbRes.reset();
-                                    d3d = std::move(freshD3d);
+                                    gpu.adopt_fresh_device(std::move(freshD3d), enc);
                                     encoderReady = false;
                                     deviceLost = false;
-                                    ok = cap.start_monitor(d3d, newHmon);
+                                    ok = cap.start_monitor(gpu.d3d, newHmon);
                                     if (ok) {
                                         InvalidateRect(nullptr, nullptr, FALSE);
+                                        RedrawWindow(GetDesktopWindow(), nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
                                         ok = cap.wait_first_frame(1500);
                                     }
                                 }
@@ -2777,6 +2225,7 @@ private:
                                 lastTopologyProbe = std::chrono::steady_clock::now();
                                 lastSeq = 0;
                                 consecutiveEncFailures = 0;
+                                secTrans.on_rebind_completed(lastTopologyProbe);
                                 enc.force_keyframe();
                                 forceIdrFlag.store(true);
                                 DESK2XR_LOG_INFO("[stream] monitor:%s rebound after topology/device change (%ldx%ld at %ld,%ld)",
@@ -2795,22 +2244,20 @@ private:
                     cap.stop();
                     bool ok = false;
                     if (!deviceLost) {
-                        ok = cap.start_window(d3d, targetHwnd) && cap.wait_first_frame(1500);
+                        ok = cap.start_window(gpu.d3d, targetHwnd) && cap.wait_first_frame(1500);
                     }
                     if (!ok) {
                         D3DContext freshD3d;
                         if (create_d3d_context(freshD3d, nullptr)) {
-                            enc.shutdown();
-                            frameCopy = nullptr;
-                            streamThumbRes.reset();
-                            d3d = std::move(freshD3d);
+                            gpu.adopt_fresh_device(std::move(freshD3d), enc);
                             encoderReady = false;
-                            ok = cap.start_window(d3d, targetHwnd) && cap.wait_first_frame(1500);
+                            ok = cap.start_window(gpu.d3d, targetHwnd) && cap.wait_first_frame(1500);
                         }
                     }
                     if (ok) {
                         lastSeq = 0;
                         consecutiveEncFailures = 0;
+                        secTrans.on_rebind_completed(std::chrono::steady_clock::now());
                         enc.force_keyframe();
                         forceIdrFlag.store(true);
                         DESK2XR_LOG_INFO("[stream] window:%s rebound after capture/device reset", id.c_str());
@@ -2900,26 +2347,48 @@ private:
 
             uint32_t w = 0, h = 0;
             uint64_t seq = 0;
-            if (!cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameCopy, w, h, seq)) {
+            if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
+            if (!isWindow && secTrans.has_pending_post_unlock_verify()) {
+                int retriesBefore = secTrans.postSecureVerifyRetriesLeft;
+                auto vr = secTrans.verify_post_unlock_frame(now, seq, [&]() {
+                    return gpu.nonBlackProbe.has_visible_content(
+                        gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy.get());
+                });
+                if (vr == SecureDesktopTransition::VerifyResult::ConfirmedNonBlack) {
+                    DESK2XR_LOG_INFO("[stream] %s:%s post-unlock capture verified non-black (retries_left=%d)",
+                                     type.c_str(), id.c_str(), retriesBefore);
+                } else if (vr == SecureDesktopTransition::VerifyResult::WaitNextProbe) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    continue;
+                } else if (vr == SecureDesktopTransition::VerifyResult::RebindAgain) {
+                    wgcNeedsInitialBind = true;
+                    DESK2XR_LOG_WARN("[stream] %s:%s post-unlock frame still black -> rebinding WGC (fresh_d3d=%d retries_left=%d)",
+                                     type.c_str(), id.c_str(), secTrans.forceFreshD3dOnRebind ? 1 : 0, secTrans.postSecureVerifyRetriesLeft);
+                    continue;
+                } else if (vr == SecureDesktopTransition::VerifyResult::Exhausted) {
+                    DESK2XR_LOG_WARN("[stream] %s:%s post-unlock frame remained dark after retries; proceeding normally",
+                                     type.c_str(), id.c_str());
+                }
+            }
             if (!isWindow && !targetLogicalId.empty() && (now - lastThumbPush) >= std::chrono::milliseconds(1600)) {
                 lastThumbPush = now;
-                m_thumbMgr.update_from_stream(targetLogicalId, d3d.device.get(), d3d.context.get(),
-                                              frameCopy.get(), w, h, streamThumbRes);
+                m_thumbMgr.update_from_stream(targetLogicalId, gpu.d3d.device.get(), gpu.d3d.context.get(),
+                                              gpu.frameCopy.get(), w, h, gpu.streamThumbRes);
             }
 
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
                 effectiveBitrate = abr->current_bitrate();
-                if (!enc.init(d3d.device.get(), d3d.context.get(), w, h, fps, effectiveBitrate,
-                              codecPref, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, maxEdge)) {
+                if (!enc.init(gpu.d3d.device.get(), gpu.d3d.context.get(), w, h, fps, effectiveBitrate,
+                              codecPref, gpu.d3d.hasAdapterLuid ? &gpu.d3d.adapterLuid : nullptr, maxEdge)) {
                     if (++consecutiveEncFailures <= 6 && sessionAlive.load() && !m_stop.load()) {
                         DESK2XR_LOG_WARN("[stream] %s:%s enc.init failed (%d/6); rebuilding D3D context...",
                                          type.c_str(), id.c_str(), consecutiveEncFailures);
                         encoderReady = false;
-                        d3d.device = nullptr; // Trigger deviceLost recovery on next loop iteration
+                        gpu.d3d.device = nullptr; // Trigger deviceLost recovery on next loop iteration
                         std::this_thread::sleep_for(std::chrono::milliseconds(150));
                         continue;
                     }
@@ -2949,7 +2418,7 @@ private:
 
             EncodedFrame ef;
             auto tEnc0 = std::chrono::steady_clock::now();
-            if (enc.encode_bgra(frameCopy.get(), w, h, ptsUs, ef)) {
+            if (enc.encode_bgra(gpu.frameCopy.get(), w, h, ptsUs, ef)) {
                 consecutiveEncFailures = 0;
                 auto tEnc1 = std::chrono::steady_clock::now();
                 auto tSend0 = std::chrono::steady_clock::now();
@@ -2997,12 +2466,12 @@ private:
                     perfSendUs = 0;
                 }
             } else {
-                bool removed = (d3d.device && d3d.device->GetDeviceRemovedReason() != S_OK);
+                bool removed = (gpu.d3d.device && gpu.d3d.device->GetDeviceRemovedReason() != S_OK);
                 if (removed || ++consecutiveEncFailures >= 6) {
                     DESK2XR_LOG_WARN("[stream] %s:%s encode failure (removed=%d streak=%d) -> forcing recovery",
                                      type.c_str(), id.c_str(), removed ? 1 : 0, consecutiveEncFailures);
                     encoderReady = false;
-                    d3d.device = nullptr;
+                    gpu.d3d.device = nullptr;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(removed ? 50 : 2));
             }

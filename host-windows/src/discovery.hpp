@@ -11,6 +11,7 @@
 #include <windns.h>
 
 #include "sources.hpp"
+#include "text_json_win.hpp"
 #include "updater_win.hpp"
 #include "logger_win.hpp"
 
@@ -25,15 +26,6 @@
 #include <vector>
 
 namespace desk2xr {
-
-inline std::wstring utf8_to_wide_disc(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
-    return out;
-}
 
 inline bool contains_icase_w(const wchar_t* haystack, const wchar_t* needle) {
     if (!haystack || !needle || !*needle) return false;
@@ -184,10 +176,10 @@ public:
         for (char& c : safeName) {
             if (c == '.') c = '-';
         }
-        m_serviceNameW = utf8_to_wide_disc(safeName + "._desk2xr._tcp.local");
-        m_hostNameW = utf8_to_wide_disc(safeName + ".local");
-        m_idW = utf8_to_wide_disc(hostId);
-        m_nameW = utf8_to_wide_disc(serverName);
+        m_serviceNameW = utf8_to_wide(safeName + "._desk2xr._tcp.local");
+        m_hostNameW = utf8_to_wide(safeName + ".local");
+        m_idW = utf8_to_wide(hostId);
+        m_nameW = utf8_to_wide(serverName);
         m_verW = DESK2XR_HOST_VERSION_W;
 
         PCWSTR keys[3] = { L"id", L"name", L"ver" };

@@ -15,6 +15,7 @@
 #include <winrt/base.h>
 
 #include "logger_win.hpp"
+#include "text_json_win.hpp"
 #include "ost_shader_win.hpp"
 
 #include <algorithm>
@@ -80,14 +81,6 @@ inline constexpr GUID kClsidIntelHybridAv1Mft = {
     0x62C053CEu, 0x5357u, 0x4794u, { 0x8Cu, 0x5Au, 0xFBu, 0xEFu, 0xFEu, 0xFFu, 0xB8u, 0x2Du }
 };
 
-inline std::string ascii_lower_copy(const std::string& s) {
-    std::string out = s;
-    for (char& ch : out) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return out;
-}
-
 inline bool is_hybrid_av1_module_for_object(IUnknown* obj, std::string& outModulePath) {
     outModulePath.clear();
     if (!obj) return false;
@@ -102,11 +95,9 @@ inline bool is_hybrid_av1_module_for_object(IUnknown* obj, std::string& outModul
     wchar_t modPathW[MAX_PATH]{};
     DWORD n = GetModuleFileNameW(hMod, modPathW, MAX_PATH);
     if (n == 0) return false;
-    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, modPathW, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
-    if (utf8Len <= 0) return false;
-    std::string raw(static_cast<size_t>(utf8Len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, modPathW, static_cast<int>(n), raw.data(), utf8Len, nullptr, nullptr);
-    outModulePath = ascii_lower_copy(raw);
+    std::string raw = desk2xr::wide_to_utf8(std::wstring(modPathW, n));
+    if (raw.empty()) return false;
+    outModulePath = desk2xr::ascii_lower_copy(raw);
     return outModulePath.find("av1hve") != std::string::npos ||
            outModulePath.find("av1e_gacc") != std::string::npos ||
            outModulePath.find("hybrid") != std::string::npos;
@@ -611,7 +602,7 @@ private:
                     clsid == detail::kClsidIntelHybridAv1Mft) {
                     skipNonFixedAv1 = true;
                 } else {
-                    std::string lowerName = detail::ascii_lower_copy(candName);
+                    std::string lowerName = desk2xr::ascii_lower_copy(candName);
                     if (lowerName.find("hybrid") != std::string::npos ||
                         lowerName.find("software") != std::string::npos) {
                         skipNonFixedAv1 = true;
