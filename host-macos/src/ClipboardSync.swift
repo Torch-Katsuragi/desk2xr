@@ -101,7 +101,7 @@ enum D2xfWire {
             appendLE(endMagic)
         }
 
-        let digest = SHA256.hash(data: Data(manifestSig.utf8))
+        var h2 = SHA256(); h2.update(data: Data("F:".utf8)); h2.update(data: Data(manifestSig.utf8)); let digest = h2.finalize()
         let h = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         return (out, totalData, entries.count, h)
     }
@@ -168,6 +168,7 @@ final class ClipboardSyncManager: @unchecked Sendable {
     private var filesCount: Int = 0
     private var lastChangeCount: Int = -1
     private var ignoreChangeCount: Int = -1
+    private var suppressUntilNs: UInt64 = 0
     private var timer: DispatchSourceTimer?
 
     private init() {}
@@ -211,6 +212,7 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     private func pollPasteboard() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         let curCount = NSPasteboard.general.changeCount
         lock.lock()
         if curCount == lastChangeCount {
@@ -218,8 +220,8 @@ final class ClipboardSyncManager: @unchecked Sendable {
             return
         }
         lastChangeCount = curCount
-        if curCount == ignoreChangeCount {
-            ignoreChangeCount = -1
+        if curCount == ignoreChangeCount || nowNs < suppressUntilNs {
+            if curCount == ignoreChangeCount { ignoreChangeCount = -1 }
             lock.unlock()
             return
         }
@@ -261,21 +263,22 @@ final class ClipboardSyncManager: @unchecked Sendable {
 
     func writeFilesBundle(_ data: Data, doPaste: Bool) -> Bool {
         guard let urls = D2xfWire.decodeAndStage(data), !urls.isEmpty else { return false }
+        lock.lock()
         let pb = NSPasteboard.general
         pb.clearContents()
         let ok = pb.writeObjects(urls as [NSURL])
         if ok {
             let newCount = pb.changeCount
-            let h = shortSha256(data)
-            lock.lock()
+            let h = shortSha256(prefix: "F:", data: data)
             ignoreChangeCount = newCount
             lastChangeCount = newCount
+            suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
             kind = "files"
             hash = h
             filesCount = urls.count
-            lock.unlock()
-            if doPaste { sendCmdV() }
         }
+        lock.unlock()
+        if ok && doPaste { sendCmdV() }
         return ok
     }
 
@@ -284,15 +287,15 @@ final class ClipboardSyncManager: @unchecked Sendable {
         if !readFileUrls().isEmpty { return nil }
         if let str = pb.string(forType: .string), !str.isEmpty {
             let data = Data(str.utf8)
-            return ("text/plain; charset=utf-8", data, shortSha256(data), "text")
+            return ("text/plain; charset=utf-8", data, shortSha256(prefix: "T:", data: data), "text")
         }
         if let pngData = pb.data(forType: .png), !pngData.isEmpty {
-            return ("image/png", pngData, shortSha256(pngData), "image")
+            return ("image/png", pngData, shortSha256(prefix: "I:", data: pngData), "image")
         }
         if let tiffData = pb.data(forType: .tiff),
            let rep = NSBitmapImageRep(data: tiffData),
            let pngData = rep.representation(using: .png, properties: [:]) {
-            return ("image/png", pngData, shortSha256(pngData), "image")
+            return ("image/png", pngData, shortSha256(prefix: "I:", data: pngData), "image")
         }
         return nil
     }
@@ -302,36 +305,39 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     func writeUtf8Text(_ text: String, doPaste: Bool) -> Bool {
+        lock.lock()
         let pb = NSPasteboard.general
         pb.clearContents()
         let ok = pb.setString(text, forType: .string)
         if ok {
             let newCount = pb.changeCount
-            let h = shortSha256(Data(text.utf8))
-            lock.lock()
+            let h = shortSha256(prefix: "T:", data: Data(text.utf8))
             ignoreChangeCount = newCount
             lastChangeCount = newCount
+            suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
             kind = "text"
             hash = h
             filesBytes = 0
             filesCount = 0
-            lock.unlock()
-            if doPaste { sendCmdV() }
         }
+        lock.unlock()
+        if ok && doPaste { sendCmdV() }
         return ok
     }
 
     func writePng(_ pngData: Data, doPaste: Bool) -> Bool {
         guard let img = NSImage(data: pngData) else { return false }
+        let tiff = img.tiffRepresentation
+        lock.lock()
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setData(pngData, forType: .png)
-        if let tiff = img.tiffRepresentation { pb.setData(tiff, forType: .tiff) }
+        if let t = tiff { pb.setData(t, forType: .tiff) }
         let newCount = pb.changeCount
-        let h = shortSha256(pngData)
-        lock.lock()
+        let h = shortSha256(prefix: "I:", data: pngData)
         ignoreChangeCount = newCount
         lastChangeCount = newCount
+        suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
         kind = "image"
         hash = h
         filesBytes = 0
@@ -353,8 +359,11 @@ final class ClipboardSyncManager: @unchecked Sendable {
         }
     }
 
-    private func shortSha256(_ data: Data) -> String {
-        let digest = SHA256.hash(data: data)
+    private func shortSha256(prefix: String, data: Data) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(prefix.utf8))
+        hasher.update(data: data)
+        let digest = hasher.finalize()
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }

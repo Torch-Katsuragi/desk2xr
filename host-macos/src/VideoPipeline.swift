@@ -184,6 +184,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         vtSession = nil
         stateLock.unlock()
 
+        timer?.cancel()
         if let stream = stream {
             Task { try? await stream.stopCapture() }
         }
