@@ -200,6 +200,123 @@ inline bool extract_cursor_sprite(HCURSOR hCur, int targetW, int targetH, Extrac
     return true;
 }
 
+// Dynamic Magnification.dll wrapper for DWM-level global system cursor hiding (including custom app HCURSORs).
+class MagApiCursorHider {
+public:
+    static bool is_supported() {
+        HMODULE mod = load_mag_module();
+        return mod &&
+               GetProcAddress(mod, "MagInitialize") != nullptr &&
+               GetProcAddress(mod, "MagUninitialize") != nullptr &&
+               GetProcAddress(mod, "MagShowSystemCursor") != nullptr;
+    }
+
+    bool hide_cursor() {
+        ensure_procs();
+        if (!m_pInit || !m_pShow) return false;
+        if (!m_magInitialized) {
+            m_magInitialized = (m_pInit() != FALSE);
+        }
+        return m_pShow(FALSE) != FALSE;
+    }
+
+    void show_and_uninit() {
+        ensure_procs();
+        if (!m_pShow) return;
+        if (!m_magInitialized && m_pInit) {
+            m_magInitialized = (m_pInit() != FALSE);
+        }
+        m_pShow(TRUE);
+        if (m_magInitialized && m_pUninit) {
+            m_pUninit();
+            m_magInitialized = false;
+        }
+    }
+
+    static void force_show_os() {
+        HMODULE mod = load_mag_module();
+        if (!mod) return;
+        auto pInit = reinterpret_cast<PFN_MagInitialize>(GetProcAddress(mod, "MagInitialize"));
+        auto pUninit = reinterpret_cast<PFN_MagUninitialize>(GetProcAddress(mod, "MagUninitialize"));
+        auto pShow = reinterpret_cast<PFN_MagShowSystemCursor>(GetProcAddress(mod, "MagShowSystemCursor"));
+        if (!pShow) return;
+        BOOL inited = pInit ? pInit() : FALSE;
+        pShow(TRUE);
+        if (inited && pUninit) {
+            pUninit();
+        }
+    }
+
+private:
+    using PFN_MagInitialize = BOOL(WINAPI*)();
+    using PFN_MagUninitialize = BOOL(WINAPI*)();
+    using PFN_MagShowSystemCursor = BOOL(WINAPI*)(BOOL);
+
+    static HMODULE load_mag_module() {
+        static HMODULE s_mod = LoadLibraryW(L"Magnification.dll");
+        return s_mod;
+    }
+
+    void ensure_procs() {
+        if (m_resolved) return;
+        m_resolved = true;
+        HMODULE mod = load_mag_module();
+        if (!mod) return;
+        m_pInit = reinterpret_cast<PFN_MagInitialize>(GetProcAddress(mod, "MagInitialize"));
+        m_pUninit = reinterpret_cast<PFN_MagUninitialize>(GetProcAddress(mod, "MagUninitialize"));
+        m_pShow = reinterpret_cast<PFN_MagShowSystemCursor>(GetProcAddress(mod, "MagShowSystemCursor"));
+    }
+
+    bool m_resolved = false;
+    bool m_magInitialized = false;
+    PFN_MagInitialize m_pInit = nullptr;
+    PFN_MagUninitialize m_pUninit = nullptr;
+    PFN_MagShowSystemCursor m_pShow = nullptr;
+};
+
+// Creates a modern 32x32 32-bpp alpha-zero transparent cursor for x64 and ARM64 WDDM drivers.
+inline HCURSOR create_transparent_argb_cursor() {
+    static const std::array<uint8_t, 128> kAndMask = []() {
+        std::array<uint8_t, 128> a{};
+        a.fill(0xFFu);
+        return a;
+    }();
+    static const std::array<uint8_t, 128> kXorMask{};
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 32;
+    bmi.bmiHeader.biHeight = -32;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC scrDc = GetDC(nullptr);
+    HBITMAP hColor = scrDc ? CreateDIBSection(scrDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (scrDc) ReleaseDC(nullptr, scrDc);
+    HBITMAP hMask = CreateBitmap(32, 32, 1, 1, kAndMask.data());
+
+    HCURSOR hCur = nullptr;
+    if (hColor && bits && hMask) {
+        std::memset(bits, 0, 32u * 32u * 4u);
+        ICONINFO ii{};
+        ii.fIcon = FALSE;
+        ii.xHotspot = 0;
+        ii.yHotspot = 0;
+        ii.hbmMask = hMask;
+        ii.hbmColor = hColor;
+        hCur = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
+    }
+    if (hColor) DeleteObject(hColor);
+    if (hMask) DeleteObject(hMask);
+
+    if (!hCur) {
+        hCur = CreateCursor(GetModuleHandleW(nullptr), 0, 0, 32, 32, kAndMask.data(), kXorMask.data());
+    }
+    return hCur;
+}
+
 class BlackoutCursorManager {
 public:
     static BlackoutCursorManager& instance() {
@@ -232,6 +349,7 @@ public:
     }
 
     static void force_restore_system_cursors_os(int savedTrails = -1) {
+        MagApiCursorHider::force_show_os();
         SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
         if (savedTrails > 1) {
             SystemParametersInfoW(SPI_SETMOUSETRAILS, static_cast<UINT>(savedTrails), nullptr, 0);
@@ -314,34 +432,21 @@ public:
                 SystemParametersInfoW(SPI_SETMOUSETRAILS, 0, nullptr, 0);
             }
 
-            static const std::array<uint8_t, 128> andMask = []() {
-                std::array<uint8_t, 128> a{};
-                a.fill(0xFFu);
-                return a;
-            }();
-            static const std::array<uint8_t, 128> xorMask{};
-
-            HINSTANCE hInst = GetModuleHandleW(nullptr);
-            for (UINT id : kSystemCursorIds) {
-                HCURSOR hShared = LoadCursorW(nullptr, MAKEINTRESOURCEW(id));
-                if (!hShared) continue;
-                HCURSOR hBlank = CreateCursor(hInst, 0, 0, 32, 32, andMask.data(), xorMask.data());
-                if (!hBlank) continue;
-                if (!SetSystemCursor(hBlank, id)) {
-                    DestroyCursor(hBlank);
-                }
-            }
+            bool magOk = m_magHider.hide_cursor();
+            apply_blank_system_cursors_locked();
 
             m_spriteCache.clear();
+            m_reassertTick = 0;
             m_epoch.fetch_add(1, std::memory_order_acq_rel);
             m_blanked.store(true, std::memory_order_release);
-            DESK2XR_LOG_INFO("[blackout] System cursors blanked (saved=%zu trails=%d)",
-                             m_savedCursors.size(), m_savedMouseTrails);
+            DESK2XR_LOG_INFO("[blackout] System cursors blanked (mag=%d saved=%zu trails=%d)",
+                             magOk ? 1 : 0, m_savedCursors.size(), m_savedMouseTrails);
         } else {
             bool hadState = m_blanked.load(std::memory_order_acquire) || !m_savedCursors.empty() || m_guardStopEv != nullptr;
             if (!hadState) return;
 
             m_blanked.store(false, std::memory_order_release);
+            m_magHider.show_and_uninit();
             force_restore_system_cursors_os(m_savedMouseTrails);
             m_savedMouseTrails = 0;
 
@@ -357,6 +462,26 @@ public:
         }
     }
 
+    void reassert_blanked_if_active(bool forceProbe = false) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_blanked.load(std::memory_order_acquire)) return;
+        m_magHider.hide_cursor();
+        m_reassertTick++;
+        if (forceProbe || (m_reassertTick % 5u) == 0u) {
+            HCURSOR hCurArrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+            if (hCurArrow) {
+                ExtractedCursorSprite probe;
+                if (extract_cursor_sprite(hCurArrow, 32, 32, probe) && probe.hasVisiblePixels) {
+                    clone_all_system_cursors_locked();
+                    apply_blank_system_cursors_locked();
+                    m_spriteCache.clear();
+                    m_epoch.fetch_add(1, std::memory_order_acq_rel);
+                    DESK2XR_LOG_INFO("[blackout] System cursors reset by OS -> re-blanked");
+                }
+            }
+        }
+    }
+
     bool resolve_cursor_sprite(HCURSOR hLiveCursor, HMONITOR hmon, ExtractedCursorSprite& outSprite) {
         if (!hLiveCursor) return false;
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -367,6 +492,13 @@ public:
         if (itSys != m_savedCursors.end() && itSys->second) {
             srcCursor = itSys->second;
             isSystem = true;
+        } else {
+            for (UINT sysId : kSystemCursorIds) {
+                if (LoadCursorW(nullptr, MAKEINTRESOURCEW(sysId)) == hLiveCursor) {
+                    isSystem = true;
+                    break;
+                }
+            }
         }
 
         UINT dpiX = 96, dpiY = 96;
@@ -535,10 +667,24 @@ private:
         }
     }
 
+    void apply_blank_system_cursors_locked() {
+        for (UINT id : kSystemCursorIds) {
+            HCURSOR hShared = LoadCursorW(nullptr, MAKEINTRESOURCEW(id));
+            if (!hShared) continue;
+            HCURSOR hBlank = create_transparent_argb_cursor();
+            if (!hBlank) continue;
+            if (!SetSystemCursor(hBlank, id)) {
+                DestroyCursor(hBlank);
+            }
+        }
+    }
+
     std::atomic<bool> m_physicalBlackoutActive{ false };
     std::atomic<bool> m_blanked{ false };
     std::atomic<uint64_t> m_epoch{ 1 };
     std::mutex m_mtx;
+    MagApiCursorHider m_magHider;
+    uint32_t m_reassertTick = 0;
     int m_savedMouseTrails = 0;
     HANDLE m_guardStopEv = nullptr;
     std::unordered_map<uintptr_t, HCURSOR> m_savedCursors;
@@ -999,6 +1145,23 @@ inline bool test_blackout_cursor_and_band_self_test(ID3D11Device* dev, ID3D11Dev
 
     if (band != 16u || !wdaOk || !getWdaOk || actualAff != 0x00000011u) {
         std::fprintf(stderr, "FAIL [blackout]: Band16=%lu wdaOk=%d aff=0x%lX\n", band, wdaOk ? 1 : 0, actualAff);
+        return false;
+    }
+
+    if (!MagApiCursorHider::is_supported()) {
+        std::fprintf(stderr, "FAIL [blackout]: Magnification.dll MagShowSystemCursor unavailable\n");
+        return false;
+    }
+    HCURSOR hBlankTest = create_transparent_argb_cursor();
+    if (!hBlankTest) {
+        std::fprintf(stderr, "FAIL [blackout]: create_transparent_argb_cursor failed\n");
+        return false;
+    }
+    ExtractedCursorSprite blankSpr;
+    bool blankOk = extract_cursor_sprite(hBlankTest, 32, 32, blankSpr) && !blankSpr.hasVisiblePixels;
+    DestroyCursor(hBlankTest);
+    if (!blankOk) {
+        std::fprintf(stderr, "FAIL [blackout]: blank ARGB cursor sprite was not transparent\n");
         return false;
     }
     return true;

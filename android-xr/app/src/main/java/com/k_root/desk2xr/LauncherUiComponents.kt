@@ -1,5 +1,6 @@
 package com.k_root.desk2xr
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,9 +13,12 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal enum class TabTransportKind { NONE, USB, WIFI }
@@ -236,33 +240,136 @@ internal class AudioIconButtonView(
     }
 }
 
-internal class VolumeBarView(
+/**
+ * Shared monochrome value slider bar with optional unity/default reference notch ("--------|---"),
+ * supporting both touch/pointer drag and mouse-wheel hover scrolling.
+ */
+internal open class ValueSliderBarView(
     context: Context,
-    private val onVolumeChanged: (pct: Int, persist: Boolean) -> Unit,
+    minVal: Int = 0,
+    maxVal: Int = 200,
+    stepVal: Int = 5,
+    refVal: Int? = 100,
+    var onValueChanged: (newValue: Int, persist: Boolean) -> Unit = { _, _ -> },
 ) : View(context) {
-    var percent: Int = 100
-        set(value) {
-            val c = value.coerceIn(0, 200)
+    var minValue: Int = minVal
+        set(v) {
+            field = v
+            if (maxValue <= field) maxValue = field + 1
+            value = value.coerceIn(field, maxValue)
+            invalidate()
+        }
+    var maxValue: Int = maxOf(maxVal, minVal + 1)
+        set(v) {
+            field = maxOf(v, minValue + 1)
+            value = value.coerceIn(minValue, field)
+            invalidate()
+        }
+    var stepValue: Int = stepVal.coerceAtLeast(1)
+        set(v) {
+            field = v.coerceAtLeast(1)
+        }
+    var referenceValue: Int? = refVal
+        set(v) {
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
+    var value: Int = (refVal ?: minVal).coerceIn(minValue, maxValue)
+        set(v) {
+            val c = v.coerceIn(minValue, maxValue)
             if (field != c) {
                 field = c
                 invalidate()
             }
         }
-    var highlighted: Boolean = false
-        set(value) {
-            if (field != value) {
-                field = value
+    var highlighted: Boolean = true
+        set(v) {
+            if (field != v) {
+                field = v
                 invalidate()
             }
         }
+    var onUserInteraction: (() -> Unit)? = null
+    var consumeOwnWheel: Boolean = true
+    var meterLevelProvider: (() -> Float)? = null
+        set(v) {
+            field = v
+            if (v == null) {
+                smoothedMeter = 0f
+                removeCallbacks(meterTickRunnable)
+                meterAnimScheduled = false
+            } else {
+                scheduleNextMeterTick()
+            }
+            invalidate()
+        }
+
+    private var smoothedMeter: Float = 0f
+    private var meterAnimScheduled: Boolean = false
+    private val meterTickRunnable = object : Runnable {
+        override fun run() {
+            meterAnimScheduled = false
+            if (meterLevelProvider != null && isAttachedToWindow && isShown && visibility == VISIBLE) {
+                invalidate()
+                scheduleNextMeterTick()
+            }
+        }
+    }
+
+    private fun scheduleNextMeterTick() {
+        if (!meterAnimScheduled && meterLevelProvider != null && isAttachedToWindow && isShown && visibility == VISIBLE) {
+            meterAnimScheduled = true
+            postOnAnimation(meterTickRunnable)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        scheduleNextMeterTick()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(meterTickRunnable)
+        meterAnimScheduled = false
+        super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE) {
+            scheduleNextMeterTick()
+        } else {
+            removeCallbacks(meterTickRunnable)
+            meterAnimScheduled = false
+        }
+    }
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val thinActivePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val thumbRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = context.dpPx(1).toFloat() * 1.4f
+    }
+
+    fun stepByWheelDelta(scrollDelta: Float): Int? {
+        if (!isEnabled || scrollDelta == 0f || !scrollDelta.isFinite()) return null
+        val dir = if (scrollDelta > 0f) 1 else -1
+        val aligned = ((value.toFloat() / stepValue.toFloat()).roundToInt() * stepValue)
+        var next = (aligned + dir * stepValue).coerceIn(minValue, maxValue)
+        if (next == value && ((dir > 0 && value < maxValue) || (dir < 0 && value > minValue))) {
+            next = (value + dir * stepValue).coerceIn(minValue, maxValue)
+        }
+        onUserInteraction?.invoke()
+        if (next != value) {
+            value = next
+            onValueChanged(next, true)
+        }
+        return value
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -273,27 +380,66 @@ internal class VolumeBarView(
         val pad = context.dpPx(8).toFloat()
         val usableW = (w - pad * 2f).coerceAtLeast(1f)
         val cy = h * 0.5f
-        val trackH = context.dpPx(6).toFloat()
-        val halfH = trackH * 0.5f
-
-        trackPaint.color = Color.parseColor("#2A2D35")
-        canvas.drawRoundRect(RectF(pad, cy - halfH, w - pad, cy + halfH), halfH, halfH, trackPaint)
-
-        // 100% unity reference notch at center
-        val midX = pad + usableW * 0.5f
-        tickPaint.color = Color.parseColor("#6B7280")
-        canvas.drawRoundRect(
-            RectF(midX - context.dpPx(1), cy - context.dpPx(6), midX + context.dpPx(1), cy + context.dpPx(6)),
-            context.dpPx(1).toFloat(),
-            context.dpPx(1).toFloat(),
-            tickPaint
-        )
-
-        val frac = (percent / 200f).coerceIn(0f, 1f)
+        val span = (maxValue - minValue).coerceAtLeast(1).toFloat()
+        val frac = ((value - minValue).toFloat() / span).coerceIn(0f, 1f)
         val thumbX = pad + usableW * frac
-        fillPaint.color = Color.parseColor(if (highlighted) MonochromeTokens.ACCENT_LIGHT else "#9CA3AF")
-        if (thumbX > pad + 1f) {
-            canvas.drawRoundRect(RectF(pad, cy - halfH, thumbX, cy + halfH), halfH, halfH, fillPaint)
+        val meterFn = meterLevelProvider
+
+        if (meterFn != null) {
+            // Windows 11 Sound Settings style dual-weight waveform ratio bar:
+            // - Left active portion (0 .. value * liveLevel): thick bold bright bar ("太字部分")
+            // - Right active portion (value * liveLevel .. value): thin muted bar ("細字部分")
+            // - Beyond thumb (value .. max): thin dark inactive track
+            val targetLvl = meterFn.invoke().coerceIn(0f, 1f)
+            smoothedMeter = if (targetLvl >= smoothedMeter) {
+                smoothedMeter * 0.40f + targetLvl * 0.60f
+            } else {
+                smoothedMeter * 0.84f + targetLvl * 0.16f
+            }
+            if (smoothedMeter < 0.004f) smoothedMeter = 0f
+
+            val thinH = (context.dpPx(4).toFloat() * 0.86f).coerceAtLeast(2.5f)
+            val thinHalf = thinH * 0.5f
+            trackPaint.color = Color.parseColor("#23262F")
+            canvas.drawRoundRect(RectF(pad, cy - thinHalf, w - pad, cy + thinHalf), thinHalf, thinHalf, trackPaint)
+
+            if (thumbX > pad + 1f) {
+                thinActivePaint.color = Color.parseColor(if (highlighted) "#6E778A" else "#555C6B")
+                canvas.drawRoundRect(RectF(pad, cy - thinHalf, thumbX, cy + thinHalf), thinHalf, thinHalf, thinActivePaint)
+
+                val activeSpan = (thumbX - pad).coerceAtLeast(0f)
+                val waveX = pad + activeSpan * smoothedMeter
+                if (waveX > pad + 1.2f) {
+                    val boldH = (context.dpPx(9).toFloat() * 0.95f).coerceAtLeast(thinH * 2.1f)
+                    val boldHalf = boldH * 0.5f
+                    fillPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+                    canvas.drawRoundRect(RectF(pad, cy - boldHalf, waveX, cy + boldHalf), boldHalf, boldHalf, fillPaint)
+                }
+            }
+            scheduleNextMeterTick()
+        } else {
+            val trackH = context.dpPx(6).toFloat()
+            val halfH = trackH * 0.5f
+            trackPaint.color = Color.parseColor("#2A2D35")
+            canvas.drawRoundRect(RectF(pad, cy - halfH, w - pad, cy + halfH), halfH, halfH, trackPaint)
+
+            fillPaint.color = Color.parseColor(if (highlighted) MonochromeTokens.ACCENT_LIGHT else "#9CA3AF")
+            if (thumbX > pad + 1f) {
+                canvas.drawRoundRect(RectF(pad, cy - halfH, thumbX, cy + halfH), halfH, halfH, fillPaint)
+            }
+        }
+
+        val ref = referenceValue
+        if (ref != null && ref in minValue..maxValue) {
+            val refFrac = ((ref - minValue).toFloat() / span).coerceIn(0f, 1f)
+            val refX = pad + usableW * refFrac
+            tickPaint.color = Color.parseColor("#8A93A6")
+            canvas.drawRoundRect(
+                RectF(refX - context.dpPx(1), cy - context.dpPx(7), refX + context.dpPx(1), cy + context.dpPx(7)),
+                context.dpPx(1).toFloat(),
+                context.dpPx(1).toFloat(),
+                tickPaint
+            )
         }
 
         val r = context.dpPx(7).toFloat()
@@ -304,19 +450,23 @@ internal class VolumeBarView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isEnabled) return false
         val pad = context.dpPx(8).toFloat()
         val usableW = (width.toFloat() - pad * 2f).coerceAtLeast(1f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                onUserInteraction?.invoke()
                 updateFromX(event.x, pad, usableW, persist = false)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                onUserInteraction?.invoke()
                 updateFromX(event.x, pad, usableW, persist = false)
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                onUserInteraction?.invoke()
                 updateFromX(event.x, pad, usableW, persist = true)
                 parent?.requestDisallowInterceptTouchEvent(false)
                 return true
@@ -325,12 +475,459 @@ internal class VolumeBarView(
         return super.onTouchEvent(event)
     }
 
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (consumeOwnWheel && isEnabled && event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            val delta = if (vScroll != 0f) vScroll else hScroll
+            if (stepByWheelDelta(delta) != null) {
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
     private fun updateFromX(x: Float, pad: Float, usableW: Float, persist: Boolean) {
         val rawFrac = ((x - pad) / usableW).coerceIn(0f, 1f)
-        var pct = (rawFrac * 200f).roundToInt()
-        if (kotlin.math.abs(pct - 100) <= 3) pct = 100
-        percent = pct
-        onVolumeChanged(pct, persist)
+        val span = (maxValue - minValue).coerceAtLeast(1)
+        var rawVal = minValue + (rawFrac * span.toFloat()).roundToInt()
+        val snapTol = maxOf(stepValue, (span * 0.018f).roundToInt())
+        val ref = referenceValue
+        if (ref != null && abs(rawVal - ref) <= snapTol) {
+            rawVal = ref
+        } else if (stepValue > 1) {
+            rawVal = ((rawVal.toFloat() / stepValue.toFloat()).roundToInt() * stepValue)
+        }
+        val clamped = rawVal.coerceIn(minValue, maxValue)
+        value = clamped
+        onValueChanged(clamped, persist)
+    }
+}
+
+internal class VolumeBarView(
+    context: Context,
+    onVolumeChanged: (pct: Int, persist: Boolean) -> Unit,
+) : ValueSliderBarView(
+    context = context,
+    minVal = 0,
+    maxVal = 200,
+    stepVal = 5,
+    refVal = 100,
+    onValueChanged = onVolumeChanged,
+) {
+    var percent: Int
+        get() = value
+        set(v) {
+            value = v
+        }
+    init {
+        highlighted = false
+    }
+}
+
+/**
+ * Reusable "[Label + Value]  [ValueSliderBarView]" horizontal bar row used in both the temporary
+ * hover-wheel floating HUD and inline Settings rows; only the left label/value changes per setting.
+ */
+internal class QuickValueBarRow(
+    context: Context,
+    barWidthDp: Int = 200,
+) : LinearLayout(context) {
+    val labelView: TextView
+    val valueView: TextView
+    val sliderBar: ValueSliderBarView
+    private var formatter: (Int) -> String = { "${it}%" }
+
+    init {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+
+        labelView = TextView(context).apply {
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+            isSingleLine = true
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        }
+
+        valueView = TextView(context).apply {
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
+            gravity = Gravity.END
+            isSingleLine = true
+            minWidth = context.dpPx(56)
+            setPadding(context.dpPx(8), context.dpPx(2), context.dpPx(10), context.dpPx(2))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        }
+
+        sliderBar = ValueSliderBarView(context).apply {
+            highlighted = true
+            layoutParams = LayoutParams(context.dpPx(barWidthDp), context.dpPx(30))
+        }
+
+        valueView.setOnClickListener {
+            val ref = sliderBar.referenceValue ?: return@setOnClickListener
+            if (sliderBar.isEnabled && ref in sliderBar.minValue..sliderBar.maxValue) {
+                sliderBar.onUserInteraction?.invoke()
+                sliderBar.value = ref
+                valueView.text = formatter(ref)
+                sliderBar.onValueChanged(ref, true)
+            }
+        }
+
+        addView(labelView)
+        addView(valueView)
+        addView(sliderBar)
+    }
+
+    fun configure(
+        label: String,
+        minVal: Int,
+        maxVal: Int,
+        stepVal: Int,
+        refVal: Int?,
+        currentVal: Int,
+        meterProvider: (() -> Float)? = null,
+        formatValue: (Int) -> String = { "${it}%" },
+        onChanged: (newVal: Int, persist: Boolean) -> Unit,
+    ) {
+        formatter = formatValue
+        labelView.text = label
+        sliderBar.minValue = minVal
+        sliderBar.maxValue = maxVal
+        sliderBar.stepValue = stepVal
+        sliderBar.referenceValue = refVal
+        sliderBar.value = currentVal
+        sliderBar.meterLevelProvider = meterProvider
+        valueView.text = formatValue(sliderBar.value)
+        sliderBar.onValueChanged = { nv, persist ->
+            valueView.text = formatter(nv)
+            onChanged(nv, persist)
+        }
+    }
+}
+
+/**
+ * Temporary floating HUD pill ("[Setting Label  100%] [--------|---] | ↔ Drag / Wheel") that appears
+ * immediately when hovering or pinching bound quick-action buttons, supports wheel + horizontal button drag
+ * (hand-gesture friendly!), and renders live Windows 11-style thick/thin waveform bars for Speaker & Mic.
+ */
+internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
+    private val pillCard: LinearLayout
+    val barRow: QuickValueBarRow
+    private val guideView: TextView
+    private val hideRunnable = Runnable { fadeOut() }
+    private var activeSettingKey: String = ""
+    private var hoveredTarget: View? = null
+    private var isHudHovered: Boolean = false
+    private var isTargetDragging: Boolean = false
+    private var isBarDragging: Boolean = false
+
+    init {
+        visibility = GONE
+        alpha = 0f
+        clipChildren = false
+        clipToPadding = false
+
+        pillCard = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            setPadding(context.dpPx(18), context.dpPx(10), context.dpPx(16), context.dpPx(10))
+            elevation = context.dpPx(14).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F416181E"))
+                cornerRadius = context.dpPx(18).toFloat()
+                setStroke(context.dpPx(1), Color.parseColor("#454B59"))
+            }
+            layoutParams = LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = context.dpPx(22)
+                leftMargin = context.dpPx(16)
+                rightMargin = context.dpPx(16)
+            }
+        }
+
+        barRow = QuickValueBarRow(context, barWidthDp = 200)
+        barRow.sliderBar.onUserInteraction = {
+            cancelAutoHide()
+            scheduleAutoHideIfIdle(1400L)
+        }
+
+        val sep = View(context).apply {
+            setBackgroundColor(Color.parseColor("#343844"))
+            layoutParams = LinearLayout.LayoutParams(context.dpPx(1), context.dpPx(16)).apply {
+                leftMargin = context.dpPx(10)
+                rightMargin = context.dpPx(10)
+            }
+        }
+
+        guideView = TextView(context).apply {
+            text = AppI18n.s(context).quickAdjustGuideHint
+            textSize = 11.5f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        pillCard.setOnGenericMotionListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    isHudHovered = true
+                    cancelAutoHide()
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    isHudHovered = false
+                    scheduleAutoHideIfIdle(900L)
+                }
+            }
+            false
+        }
+
+        pillCard.addView(barRow)
+        pillCard.addView(sep)
+        pillCard.addView(guideView)
+        addView(pillCard)
+    }
+
+    private fun cancelAutoHide() {
+        removeCallbacks(hideRunnable)
+    }
+
+    private fun scheduleAutoHideIfIdle(delayMs: Long = 1150L) {
+        removeCallbacks(hideRunnable)
+        if (hoveredTarget == null && !isHudHovered && !isTargetDragging && !isBarDragging) {
+            postDelayed(hideRunnable, delayMs)
+        }
+    }
+
+    private fun fadeOut() {
+        if (hoveredTarget != null || isHudHovered || isTargetDragging || isBarDragging) {
+            return
+        }
+        animate().cancel()
+        animate()
+            .alpha(0f)
+            .setDuration(190L)
+            .withEndAction {
+                if (hoveredTarget == null && !isHudHovered && !isTargetDragging) {
+                    visibility = GONE
+                    barRow.sliderBar.meterLevelProvider = null
+                    activeSettingKey = ""
+                }
+            }
+            .start()
+    }
+
+    fun showOrUpdate(
+        settingKey: String,
+        label: String,
+        minVal: Int,
+        maxVal: Int,
+        stepVal: Int,
+        refVal: Int?,
+        currentVal: Int,
+        meterProvider: (() -> Float)? = null,
+        formatValue: (Int) -> String = { "${it}%" },
+        keepOpenWhileHovered: Boolean = false,
+        onInteractiveChange: (newVal: Int, persist: Boolean) -> Unit,
+    ) {
+        activeSettingKey = settingKey
+        guideView.text = AppI18n.s(context).quickAdjustGuideHint
+        barRow.configure(
+            label = label,
+            minVal = minVal,
+            maxVal = maxVal,
+            stepVal = stepVal,
+            refVal = refVal,
+            currentVal = currentVal,
+            meterProvider = meterProvider,
+            formatValue = formatValue,
+            onChanged = { nv, persist ->
+                isBarDragging = !persist
+                if (persist) {
+                    scheduleAutoHideIfIdle(1300L)
+                } else {
+                    cancelAutoHide()
+                }
+                onInteractiveChange(nv, persist)
+            }
+        )
+        animate().cancel()
+        if (visibility != VISIBLE) {
+            visibility = VISIBLE
+            alpha = 0f
+        }
+        animate().alpha(1f).setDuration(120L).start()
+        if (keepOpenWhileHovered) {
+            cancelAutoHide()
+        } else {
+            scheduleAutoHideIfIdle(1300L)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    fun bindQuickControl(
+        targetView: View,
+        settingKey: (MotionEvent?) -> String,
+        labelProvider: (MotionEvent?) -> String,
+        minProvider: (MotionEvent?) -> Int,
+        maxProvider: (MotionEvent?) -> Int,
+        stepProvider: (MotionEvent?) -> Int = { 5 },
+        refProvider: (MotionEvent?) -> Int? = { 100 },
+        meterProvider: ((MotionEvent?) -> (() -> Float)?)? = null,
+        formatValue: (Int) -> String = { "${it}%" },
+        getCurrentValue: (MotionEvent?) -> Int,
+        onApplyValue: (MotionEvent?, Int, Boolean) -> Unit,
+    ) {
+        fun presentForEvent(ev: MotionEvent?, curValOverride: Int? = null, keepOpen: Boolean = false) {
+            val minV = minProvider(ev)
+            val maxV = maxOf(maxProvider(ev), minV + 1)
+            val stepV = stepProvider(ev).coerceAtLeast(1)
+            val refV = refProvider(ev)
+            val curV = (curValOverride ?: getCurrentValue(ev)).coerceIn(minV, maxV)
+            showOrUpdate(
+                settingKey = settingKey(ev),
+                label = labelProvider(ev),
+                minVal = minV,
+                maxVal = maxV,
+                stepVal = stepV,
+                refVal = refV,
+                currentVal = curV,
+                meterProvider = meterProvider?.invoke(ev),
+                formatValue = formatValue,
+                keepOpenWhileHovered = keepOpen,
+                onInteractiveChange = { nv, persist -> onApplyValue(ev, nv, persist) }
+            )
+        }
+
+        targetView.setOnGenericMotionListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    val keyNow = settingKey(ev)
+                    val wasHoveredHere = (hoveredTarget === targetView)
+                    hoveredTarget = targetView
+                    if (!wasHoveredHere || visibility != VISIBLE || activeSettingKey != keyNow) {
+                        presentForEvent(ev, keepOpen = true)
+                    } else {
+                        cancelAutoHide()
+                    }
+                    false
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    if (hoveredTarget === targetView) {
+                        hoveredTarget = null
+                    }
+                    scheduleAutoHideIfIdle(950L)
+                    false
+                }
+                MotionEvent.ACTION_SCROLL -> {
+                    val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    val rawDelta = if (vScroll != 0f) vScroll else hScroll
+                    if (rawDelta == 0f || !rawDelta.isFinite()) return@setOnGenericMotionListener false
+
+                    val minV = minProvider(ev)
+                    val maxV = maxOf(maxProvider(ev), minV + 1)
+                    val stepV = stepProvider(ev).coerceAtLeast(1)
+                    val curV = getCurrentValue(ev).coerceIn(minV, maxV)
+                    val dir = if (rawDelta > 0f) 1 else -1
+                    val aligned = ((curV.toFloat() / stepV.toFloat()).roundToInt() * stepV)
+                    var nextV = (aligned + dir * stepV).coerceIn(minV, maxV)
+                    if (nextV == curV && ((dir > 0 && curV < maxV) || (dir < 0 && curV > minV))) {
+                        nextV = (curV + dir * stepV).coerceIn(minV, maxV)
+                    }
+                    onApplyValue(ev, nextV, true)
+                    presentForEvent(ev, curValOverride = nextV, keepOpen = hoveredTarget === targetView)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.coerceAtLeast(context.dpPx(8))
+        val fullDragSpanPx = context.dpPx(220).toFloat().coerceAtLeast(1f)
+        var downRawX = 0f
+        var downRawY = 0f
+        var dragStartVal = 0
+        var lastScrubVal = 0
+        var isScrubbing = false
+
+        targetView.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    dragStartVal = getCurrentValue(ev)
+                    lastScrubVal = dragStartVal
+                    isScrubbing = false
+                    isTargetDragging = false
+                    presentForEvent(ev, curValOverride = dragStartVal, keepOpen = true)
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!isScrubbing && abs(dx) >= touchSlop && abs(dx) > abs(dy) * 1.1f) {
+                        isScrubbing = true
+                        isTargetDragging = true
+                        v.cancelLongPress()
+                        v.isPressed = false
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (isScrubbing) {
+                        val minV = minProvider(ev)
+                        val maxV = maxOf(maxProvider(ev), minV + 1)
+                        val stepV = stepProvider(ev).coerceAtLeast(1)
+                        val refV = refProvider(ev)
+                        val span = (maxV - minV).coerceAtLeast(1)
+                        var rawNext = dragStartVal + ((dx / fullDragSpanPx) * span.toFloat()).roundToInt()
+                        val snapTol = maxOf(stepV, (span * 0.018f).roundToInt())
+                        if (refV != null && abs(rawNext - refV) <= snapTol) {
+                            rawNext = refV
+                        } else if (stepV > 1) {
+                            rawNext = ((rawNext.toFloat() / stepV.toFloat()).roundToInt() * stepV)
+                        }
+                        val nextV = rawNext.coerceIn(minV, maxV)
+                        if (nextV != lastScrubVal) {
+                            lastScrubVal = nextV
+                            onApplyValue(ev, nextV, false)
+                        }
+                        presentForEvent(ev, curValOverride = nextV, keepOpen = true)
+                        return@setOnTouchListener true
+                    }
+                    false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isScrubbing) {
+                        isScrubbing = false
+                        isTargetDragging = false
+                        v.isPressed = false
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        onApplyValue(ev, lastScrubVal, true)
+                        presentForEvent(ev, curValOverride = lastScrubVal, keepOpen = hoveredTarget === targetView)
+                        scheduleAutoHideIfIdle(1250L)
+                        return@setOnTouchListener true
+                    }
+                    isTargetDragging = false
+                    v.post {
+                        if (visibility == VISIBLE) {
+                            presentForEvent(null, keepOpen = hoveredTarget === targetView)
+                        }
+                        scheduleAutoHideIfIdle(1150L)
+                    }
+                    false
+                }
+                else -> false
+            }
+        }
     }
 }
 

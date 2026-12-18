@@ -35,6 +35,8 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -96,13 +98,13 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var addVirtMonBtn: Button
     private lateinit var blackoutBtn: Button
     private lateinit var presetsBtn: Button
+    private lateinit var xrViewBtn: Button
     private lateinit var spkBtn: AudioIconButtonView
     private lateinit var micBtn: AudioIconButtonView
     private lateinit var otherAudioHostLabel: TextView
-    private lateinit var volumePctLabel: TextView
-    private lateinit var volumeBarView: VolumeBarView
     private lateinit var pcKbDivider: View
     private lateinit var pcKbBtn: Button
+    private lateinit var quickAdjustHud: QuickAdjustHudOverlay
     private lateinit var initialSetupOverlay: InitialSetupOverlayView
     private var devModeObserver: ContentObserver? = null
     private var wirelessPairWatcherCleanup: (() -> Unit)? = null
@@ -136,6 +138,7 @@ class LauncherActivity : AppCompatActivity() {
     private var lastDisplayState: DisplayState? = null
     private var hostUpdateStatus: HostUpdateStatus = HostUpdateStatus()
     private var isHostUpdatePolling = false
+    private var userInitiatedUpdateHostKey: String = ""
     private val autoHostUpdateCheckMs = HashMap<String, Long>()
     private var isBusyTopology = false
     private var isAppWindowsExpanded = false
@@ -175,6 +178,7 @@ class LauncherActivity : AppCompatActivity() {
         updateHostTabsUi()
     }
     private val loadedHostVolumes = HashSet<String>()
+    private val loadedHostMicGains = HashSet<String>()
     private val audioListener: () -> Unit = {
         updateAudioControlUi()
         updateHostTabsUi()
@@ -182,6 +186,15 @@ class LauncherActivity : AppCompatActivity() {
     private val pcKbListener: () -> Unit = {
         updatePcKbControlUi()
         updateHostTabsUi()
+    }
+    private val xrViewListener: () -> Unit = {
+        updateXrViewControlUi()
+        updateHostTabsUi()
+    }
+    private val xrViewMediaProjLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        XrViewShareController.onMediaProjectionResult(this, result.resultCode, result.data)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -191,6 +204,7 @@ class LauncherActivity : AppCompatActivity() {
         ClipboardSyncCoordinator.init(this)
         PcKeyboardBridge.init(this)
         PcKeyboardBridge.ensureRestoredIfInactive(this)
+        XrViewShareController.cleanupStaleLeaseFile(this)
         val initVolPct = if (prefs.contains("audio_volume_pct")) {
             prefs.getInt("audio_volume_pct", 100)
         } else {
@@ -203,6 +217,7 @@ class LauncherActivity : AppCompatActivity() {
             migrated
         }
         AudioBridge.setVolumePercent(initVolPct)
+        AudioBridge.setMicGainPercent(prefs.getInt("audio_mic_gain_pct", 100).coerceIn(0, 200))
         AudioBridge.setMutePcPref(prefs.getBoolean("mute_pc_on", true))
         AudioBridge.setAutoNormalizePref(prefs.getBoolean("audio_auto_normalize_on", true))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
@@ -259,8 +274,10 @@ class LauncherActivity : AppCompatActivity() {
         }
         AudioBridge.addListener(audioListener)
         PcKeyboardBridge.addListener(pcKbListener)
+        XrViewShareController.addListener(xrViewListener)
         updateAudioControlUi()
         updatePcKbControlUi()
+        updateXrViewControlUi()
         refreshAppUpdateAvailability()
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
@@ -313,6 +330,7 @@ class LauncherActivity : AppCompatActivity() {
         refreshToggleStates()
         updateAudioControlUi()
         updatePcKbControlUi()
+        updateXrViewControlUi()
         refreshAppUpdateAvailability()
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
@@ -375,6 +393,10 @@ class LauncherActivity : AppCompatActivity() {
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
+        XrViewShareController.removeListener(xrViewListener)
+        if (isFinishing) {
+            XrViewShareController.stop(this)
+        }
         XrDeveloperModeHelper.unregisterSettingsObserver(this, devModeObserver)
         devModeObserver = null
         wirelessPairWatcherCleanup?.invoke()
@@ -807,6 +829,14 @@ class LauncherActivity : AppCompatActivity() {
         presetsBtn = makeSidebarBtn(s.sidebarPresetsBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             showLayoutPresetsDialog()
         }
+        xrViewBtn = makeSidebarBtn(s.sidebarXrViewOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            onXrViewButtonClicked()
+        }.apply {
+            setOnLongClickListener {
+                showXrViewModePickerDialog(startAfterPick = XrViewShareController.isRunning)
+                true
+            }
+        }
         pcKbBtn = makeSidebarBtn(s.pcKbShareShortBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             onPcKbButtonClicked()
         }
@@ -847,71 +877,6 @@ class LauncherActivity : AppCompatActivity() {
             }
         }
 
-        val volHdrRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(10)
-            }
-        }
-        val volMiniIcon = object : View(this) {
-            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                drawSpeakerVector(
-                    canvas,
-                    width * 0.5f,
-                    height * 0.5f,
-                    minOf(width, height) * 0.85f,
-                    Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
-                    active = currentHostVolumePercent() > 0,
-                    p = p
-                )
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15))
-        }
-        volumePctLabel = TextView(this).apply {
-            text = "${currentHostVolumePercent()}%"
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        volHdrRow.addView(volMiniIcon)
-        volHdrRow.addView(volumePctLabel)
-
-        volumeBarView = VolumeBarView(this) { pct, persist ->
-            if (::volumePctLabel.isInitialized) {
-                volumePctLabel.text = "${pct}%"
-            }
-            val hKey = currentHostKey()
-            if (hKey.isNotEmpty()) loadedHostVolumes.add(hKey)
-            AudioBridge.setVolumePercent(pct, hKey)
-            if (persist) {
-                prefs.edit().apply {
-                    if (hKey.isNotEmpty()) putInt("audio_volume_pct_$hKey", pct)
-                    putInt("audio_volume_pct", pct)
-                    apply()
-                }
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(30)
-            ).apply {
-                topMargin = dp(2)
-            }
-        }
-
         sidebarCol.addView(modeBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(addVirtMonBtn)
@@ -921,14 +886,14 @@ class LauncherActivity : AppCompatActivity() {
         sidebarCol.addView(blackoutBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(presetsBtn)
+        sidebarCol.addView(sidebarVSpace(7))
+        sidebarCol.addView(xrViewBtn)
         pcKbDivider = sidebarDivider()
         sidebarCol.addView(pcKbDivider)
         sidebarCol.addView(pcKbBtn)
         sidebarCol.addView(sidebarDivider())
         sidebarCol.addView(audioIconRow)
         sidebarCol.addView(otherAudioHostLabel)
-        sidebarCol.addView(volHdrRow)
-        sidebarCol.addView(volumeBarView)
         sidebarCol.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
         })
@@ -1174,7 +1139,112 @@ class LauncherActivity : AppCompatActivity() {
         }
         outerFrame.addView(initialSetupOverlay)
 
+        quickAdjustHud = QuickAdjustHudOverlay(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        outerFrame.addView(quickAdjustHud)
+
+        // Unified hover-instant + horizontal-drag + mouse-wheel quick adjustment HUD:
+        // 1. "KB & Mouse" button: Mouse Pointer Speed (Shift: Scroll Wheel Speed)
+        quickAdjustHud.bindQuickControl(
+            targetView = pcKbBtn,
+            settingKey = { ev ->
+                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) "wheel_speed" else "mouse_speed"
+            },
+            labelProvider = { ev ->
+                val st = AppI18n.s(this)
+                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) st.pcKbWheelSpeedTitle else st.pcKbMouseSpeedTitle
+            },
+            minProvider = { 25 },
+            maxProvider = { ev ->
+                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) 250 else 300
+            },
+            stepProvider = { 5 },
+            refProvider = { 100 },
+            getCurrentValue = { ev ->
+                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) {
+                    PcKeyboardBridge.getWheelSpeedPct(this)
+                } else {
+                    PcKeyboardBridge.getMouseSpeedPct(this)
+                }
+            },
+            onApplyValue = { ev, nextPct, persist ->
+                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) {
+                    val curM = PcKeyboardBridge.getMouseSpeedPct(this)
+                    PcKeyboardBridge.setSensitivityPrefs(this, curM, nextPct, persist = persist)
+                } else {
+                    val curW = PcKeyboardBridge.getWheelSpeedPct(this)
+                    PcKeyboardBridge.setSensitivityPrefs(this, nextPct, curW, persist = persist)
+                }
+            }
+        )
+
+        // 2. Speaker button: Speaker Volume (0%..200%, 100% unity notch, live Windows 11-style output waveform bar)
+        quickAdjustHud.bindQuickControl(
+            targetView = spkBtn,
+            settingKey = { "pc_audio_volume" },
+            labelProvider = { AppI18n.s(this).spkVolumeShortTitle },
+            minProvider = { 0 },
+            maxProvider = { 200 },
+            stepProvider = { 5 },
+            refProvider = { 100 },
+            meterProvider = { { AudioBridge.getSpeakerMeterLevel(currentHostKey()) } },
+            getCurrentValue = { currentHostVolumePercent() },
+            onApplyValue = { _, nextPct, persist ->
+                applyHostVolumePercent(nextPct, persist)
+            }
+        )
+
+        // 3. Mic button: Mic Sensitivity (0%..200%, 100% unity notch, live Windows 11-style input waveform bar)
+        quickAdjustHud.bindQuickControl(
+            targetView = micBtn,
+            settingKey = { "pc_mic_sensitivity" },
+            labelProvider = { AppI18n.s(this).micSensitivityTitle },
+            minProvider = { 0 },
+            maxProvider = { 200 },
+            stepProvider = { 5 },
+            refProvider = { 100 },
+            meterProvider = { { AudioBridge.getMicMeterLevel(currentHostKey()) } },
+            getCurrentValue = { currentHostMicGainPercent() },
+            onApplyValue = { _, nextPct, persist ->
+                applyHostMicGainPercent(nextPct, persist)
+            }
+        )
+
         setContentView(outerFrame)
+    }
+
+    private fun applyHostVolumePercent(pct: Int, persist: Boolean) {
+        val clamped = pct.coerceIn(0, 200)
+        val hKey = currentHostKey()
+        if (hKey.isNotEmpty()) loadedHostVolumes.add(hKey)
+        AudioBridge.setVolumePercent(clamped, hKey)
+        spkBtn.invalidate()
+        if (persist) {
+            prefs.edit().apply {
+                if (hKey.isNotEmpty()) putInt("audio_volume_pct_$hKey", clamped)
+                putInt("audio_volume_pct", clamped)
+                apply()
+            }
+        }
+    }
+
+    private fun applyHostMicGainPercent(pct: Int, persist: Boolean) {
+        val clamped = pct.coerceIn(0, 200)
+        val hKey = currentHostKey()
+        if (hKey.isNotEmpty()) loadedHostMicGains.add(hKey)
+        AudioBridge.setMicGainPercent(clamped, hKey)
+        micBtn.invalidate()
+        if (persist) {
+            prefs.edit().apply {
+                if (hKey.isNotEmpty()) putInt("audio_mic_gain_pct_$hKey", clamped)
+                putInt("audio_mic_gain_pct", clamped)
+                apply()
+            }
+        }
     }
 
     private fun stylePillButton(
@@ -1357,24 +1427,23 @@ class LauncherActivity : AppCompatActivity() {
                 summary = "${formatBitrateLabel(selectedBitrateMbps)} • ${selectedCodec.uppercase()}"
             ) { pane ->
                 pane.addSection(s.appSettingsSecStreaming) {
-                    val rates = listOf(30, 50, 80, 120, 200)
-                    addExpandableChoiceRow(
-                        id = "bitrate",
+                    addSliderRow(
                         title = s.streamBitrateTitle,
-                        summary = formatBitrateLabel(selectedBitrateMbps),
-                        choices = rates.map { rate ->
-                            ExpandableChoiceItem(
-                                title = formatBitrateLabel(rate),
-                                selected = (rate == selectedBitrateMbps)
-                            ) {
-                                selectedBitrateMbps = rate
-                                prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
-                                syncSettingsCoordinatorSnapshot()
-                                StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
-                                rebuildAppSettingsPage(preserveNavigation = true)
-                            }
+                        value = selectedBitrateMbps.coerceIn(10, 200),
+                        minValue = 10,
+                        maxValue = 200,
+                        stepValue = 5,
+                        referenceValue = 50,
+                        wheelCommitDelayMs = 450L,
+                        formatValue = { formatBitrateLabel(it) },
+                    ) { nextRate, persist ->
+                        selectedBitrateMbps = nextRate
+                        if (persist) {
+                            prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
+                            syncSettingsCoordinatorSnapshot()
+                            StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
                         }
-                    )
+                    }
                     val codecs = listOf("av1", "hevc10", "hevc", "h264")
                     addExpandableChoiceRow(
                         id = "codec",
@@ -1397,6 +1466,29 @@ class LauncherActivity : AppCompatActivity() {
                         s.activeStreamStatusTitle,
                         StreamWindowRegistry.activeStreamsTelemetrySummary() ?: s.activeStreamNoneMsg
                     )
+                    val curXrMode = XrViewShareController.getCaptureMode(this@LauncherActivity)
+                    val xrModes = listOf(
+                        XrViewShareController.MODE_SINGLE_APP_NO_CAM,
+                        XrViewShareController.MODE_FULL_MR_OS,
+                        XrViewShareController.MODE_FULL_MR_ADB
+                    )
+                    addExpandableChoiceRow(
+                        id = "xr_view_mode",
+                        title = s.xrViewModeTitle,
+                        summary = xrViewModeLabel(curXrMode, s),
+                        choices = xrModes.map { mode ->
+                            ExpandableChoiceItem(
+                                title = xrViewModeLabel(mode, s),
+                                selected = (mode == curXrMode)
+                            ) {
+                                XrViewShareController.setCaptureMode(this@LauncherActivity, mode)
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                                if (XrViewShareController.isRunning) {
+                                    startXrViewForCurrentHost(mode)
+                                }
+                            }
+                        }
+                    )
                 }
                 pane.addSection(s.appSettingsSecVirtual) {
                     addNavRow(
@@ -1414,6 +1506,29 @@ class LauncherActivity : AppCompatActivity() {
                 summary = "${currentHostVolumePercent()}%"
             ) { pane ->
                 pane.addSection(s.appSettingsSecAudio) {
+                    addSliderRow(
+                        title = s.spkVolumeShortTitle,
+                        summary = s.pcAudioBoostTitle,
+                        value = currentHostVolumePercent(),
+                        minValue = 0,
+                        maxValue = 200,
+                        stepValue = 5,
+                        referenceValue = 100,
+                        meterLevelProvider = { AudioBridge.getSpeakerMeterLevel(currentHostKey()) },
+                    ) { nextPct, persist ->
+                        applyHostVolumePercent(nextPct, persist)
+                    }
+                    addSliderRow(
+                        title = s.micSensitivityTitle,
+                        value = currentHostMicGainPercent(),
+                        minValue = 0,
+                        maxValue = 200,
+                        stepValue = 5,
+                        referenceValue = 100,
+                        meterLevelProvider = { AudioBridge.getMicMeterLevel(currentHostKey()) },
+                    ) { nextPct, persist ->
+                        applyHostMicGainPercent(nextPct, persist)
+                    }
                     addSwitchRow(
                         title = s.autoNormalizeAudioTitle,
                         summary = s.autoNormalizeAudioSummary,
@@ -1436,6 +1551,14 @@ class LauncherActivity : AppCompatActivity() {
                         }
                         rebuildAppSettingsPage(preserveNavigation = true)
                     }
+                    addSwitchRow(
+                        title = s.interceptWinHWithAuraTitle,
+                        summary = s.interceptWinHWithAuraSummary,
+                        checked = AuraVoiceTypingController.isInterceptWinHEnabled(this@LauncherActivity)
+                    ) { next ->
+                        AuraVoiceTypingController.setInterceptWinHEnabled(this@LauncherActivity, next)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
                 }
                 pane.addSection(s.appSettingsSecKeyboard) {
                     val devUnlocked = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this@LauncherActivity)
@@ -1454,6 +1577,30 @@ class LauncherActivity : AppCompatActivity() {
                         } else {
                             XrDeveloperModeHelper.openDeviceInfoSettings(this@LauncherActivity)
                         }
+                    }
+                    val curMousePct = PcKeyboardBridge.getMouseSpeedPct(this@LauncherActivity)
+                    val curWheelPct = PcKeyboardBridge.getWheelSpeedPct(this@LauncherActivity)
+                    addSliderRow(
+                        title = s.pcKbMouseSpeedTitle,
+                        value = curMousePct,
+                        minValue = 25,
+                        maxValue = 300,
+                        stepValue = 5,
+                        referenceValue = 100,
+                    ) { pct, persist ->
+                        val liveWheel = PcKeyboardBridge.getWheelSpeedPct(this@LauncherActivity)
+                        PcKeyboardBridge.setSensitivityPrefs(this@LauncherActivity, pct, liveWheel, persist = persist)
+                    }
+                    addSliderRow(
+                        title = s.pcKbWheelSpeedTitle,
+                        value = curWheelPct,
+                        minValue = 25,
+                        maxValue = 250,
+                        stepValue = 5,
+                        referenceValue = 100,
+                    ) { pct, persist ->
+                        val liveMouse = PcKeyboardBridge.getMouseSpeedPct(this@LauncherActivity)
+                        PcKeyboardBridge.setSensitivityPrefs(this@LauncherActivity, liveMouse, pct, persist = persist)
                     }
                     val imeEnabled = PcKeyboardBridge.isImeEnabled(this@LauncherActivity)
                     addSubPageRow(
@@ -1832,6 +1979,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         updateAudioControlUi()
         updatePcKbControlUi()
+        updateXrViewControlUi()
         refreshAppUpdateAvailability()
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
@@ -2057,10 +2205,27 @@ class LauncherActivity : AppCompatActivity() {
                 val cur = currentHost
                 val curKey = cur?.hostId?.ifEmpty { cur.ip } ?: ""
                 if (!isHostUpdatePolling && curKey == key) {
-                    hostUpdateStatus = u
+                    applyLiveHostUpdateStatus(u, key)
                     updateHostUpdateBannerUi()
                 }
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun applyLiveHostUpdateStatus(u: HostUpdateStatus, targetKey: String = currentHostKey()) {
+        val curKey = currentHostKey()
+        if (targetKey.isNotEmpty() && curKey.isNotEmpty() && targetKey != curKey) return
+        hostUpdateStatus = u
+        currentHost?.let { cur ->
+            val ck = cur.hostId.ifEmpty { cur.ip }
+            if (targetKey.isEmpty() || ck == targetKey) {
+                val synced = cur.copy(
+                    version = u.version.ifEmpty { cur.version },
+                    updateStatus = u,
+                )
+                currentHost = synced
+                upsertOnlineHost(synced)
             }
         }
     }
@@ -2070,9 +2235,11 @@ class LauncherActivity : AppCompatActivity() {
         maybeAutoCheckOlderHostUpdate()
         val s = AppI18n.s(this)
         val u = hostUpdateStatus
+        val curHk = currentHostKey()
         val inProg = isHostUpdatePolling ||
             u.state == "downloading" || u.state == "verifying" || u.state == "installing"
-        val show = u.updateAvailable || inProg || (u.state == "error" && u.error.isNotEmpty())
+        val showExplicitError = (u.state == "error" && u.error.isNotEmpty() && userInitiatedUpdateHostKey == curHk && curHk.isNotEmpty())
+        val show = u.updateAvailable || inProg || showExplicitError
         if (!show) {
             hostUpdateBanner.visibility = View.GONE
         } else {
@@ -2482,9 +2649,11 @@ class LauncherActivity : AppCompatActivity() {
         val h = currentHost ?: return
         val tok = currentToken() ?: return
         if (isHostUpdatePolling) return
+        val targetHostKey = currentHostKey()
         val targetVer = hostUpdateStatus.latestVersion
         isHostUpdatePolling = true
-        hostUpdateStatus = hostUpdateStatus.copy(state = "downloading", progress = 0, error = "")
+        userInitiatedUpdateHostKey = targetHostKey
+        applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "downloading", progress = 0, error = ""), targetHostKey)
         updateHostUpdateBannerUi()
 
         scope.launch {
@@ -2505,10 +2674,10 @@ class LauncherActivity : AppCompatActivity() {
                         Desk2XRProtocol.applyHostUpdate(h.ip, h.port, tok)
                     }
                 }
-                hostUpdateStatus = initRes
+                if (currentHostKey() != targetHostKey) return@launch
+                applyLiveHostUpdateStatus(initRes, targetHostKey)
                 updateHostUpdateBannerUi()
                 if (initRes.state == "error") {
-                    isHostUpdatePolling = false
                     Toast.makeText(
                         this@LauncherActivity,
                         AppI18n.fmt(uiS.hostUpdateFailedFmt, initRes.error),
@@ -2518,19 +2687,26 @@ class LauncherActivity : AppCompatActivity() {
                 }
 
                 var sawDrop = false
+                var consecutiveDrops = 0
                 var completedInfo: DiscoveredHost? = null
                 val deadline = System.currentTimeMillis() + 90_000L
                 while (isActive && System.currentTimeMillis() < deadline) {
                     delay(700L)
+                    if (currentHostKey() != targetHostKey) return@launch
                     val info = withContext(Dispatchers.IO) {
-                        Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 900, h.via)
+                        Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 2500, h.via)
                     }
+                    if (currentHostKey() != targetHostKey) return@launch
                     if (info == null) {
-                        sawDrop = true
-                        hostUpdateStatus = hostUpdateStatus.copy(state = "installing")
-                        updateHostUpdateBannerUi()
+                        consecutiveDrops++
+                        if (consecutiveDrops >= 2) {
+                            sawDrop = true
+                            applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "installing"), targetHostKey)
+                            updateHostUpdateBannerUi()
+                        }
                         continue
                     }
+                    consecutiveDrops = 0
                     val u = info.updateStatus
                     if (!forceReinstallSetup && targetVer.isNotEmpty() && info.version == targetVer) {
                         completedInfo = info
@@ -2540,16 +2716,14 @@ class LauncherActivity : AppCompatActivity() {
                         completedInfo = info
                         break
                     }
-                    hostUpdateStatus = u
+                    applyLiveHostUpdateStatus(u, targetHostKey)
                     updateHostUpdateBannerUi()
                     if (u.state == "available" && u.error == "uac_cancelled") {
-                        isHostUpdatePolling = false
+                        userInitiatedUpdateHostKey = ""
                         updateHostUpdateBannerUi()
                         return@launch
                     }
                     if (u.state == "error") {
-                        isHostUpdatePolling = false
-                        updateHostUpdateBannerUi()
                         Toast.makeText(
                             this@LauncherActivity,
                             AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error),
@@ -2559,9 +2733,9 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
 
-                isHostUpdatePolling = false
-                if (completedInfo != null) {
-                    hostUpdateStatus = completedInfo.updateStatus
+                if (completedInfo != null && currentHostKey() == targetHostKey) {
+                    userInitiatedUpdateHostKey = ""
+                    applyLiveHostUpdateStatus(completedInfo.updateStatus, targetHostKey)
                     updateHostUpdateBannerUi()
                     Toast.makeText(
                         this@LauncherActivity,
@@ -2572,13 +2746,19 @@ class LauncherActivity : AppCompatActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                     connectToHost(completedInfo)
-                } else {
+                } else if (currentHostKey() == targetHostKey) {
                     updateHostUpdateBannerUi()
                 }
             } catch (e: Exception) {
-                isHostUpdatePolling = false
-                hostUpdateStatus = hostUpdateStatus.copy(state = "error", error = e.message ?: "")
-                updateHostUpdateBannerUi()
+                if (currentHostKey() == targetHostKey) {
+                    applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "error", error = e.message ?: ""), targetHostKey)
+                    updateHostUpdateBannerUi()
+                }
+            } finally {
+                if (currentHostKey() == targetHostKey) {
+                    isHostUpdatePolling = false
+                    updateHostUpdateBannerUi()
+                }
             }
         }
     }
@@ -2663,6 +2843,9 @@ class LauncherActivity : AppCompatActivity() {
         if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) {
             PcKeyboardBridge.stop(restoreKeyboard = true)
         }
+        if (XrViewShareController.isActiveForHost(key)) {
+            XrViewShareController.stop(this)
+        }
 
         if (wasCurrent) {
             isManuallyDisconnectedStandby = true
@@ -2673,6 +2856,8 @@ class LauncherActivity : AppCompatActivity() {
             lastSources = null
             lastDisplayState = null
             hostUpdateStatus = HostUpdateStatus()
+            isHostUpdatePolling = false
+            userInitiatedUpdateHostKey = ""
             updateHostUpdateBannerUi()
             displayCanvas.clearThumbnails()
             displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
@@ -2685,6 +2870,7 @@ class LauncherActivity : AppCompatActivity() {
             updateBulkMonitorButton()
             updateAudioControlUi()
             updatePcKbControlUi()
+            updateXrViewControlUi()
             val isJa = AppI18n.resolvedCode(this) == "ja"
             statusText.text = if (isJa) {
                 "${disc.name} との接続を終了しました — 上のPCタブを選択すると接続します"
@@ -2709,6 +2895,13 @@ class LauncherActivity : AppCompatActivity() {
         val prevConnectedHost = if (isCurrentHostConnected) currentHost else null
         val prevHostKey = currentHostKey()
         currentHost = host
+        val nextKey = host.hostId.ifEmpty { host.ip }
+        if (nextKey != prevHostKey) {
+            isHostUpdatePolling = false
+            userInitiatedUpdateHostKey = ""
+            hostUpdateStatus = host.updateStatus
+            updateHostUpdateBannerUi()
+        }
         val token = HostStore.findToken(prefs, host)
         if (token.isNullOrEmpty()) {
             updateHostSelectorUi(connected = false)
@@ -2841,8 +3034,10 @@ class LauncherActivity : AppCompatActivity() {
                     updateDisplayControlUi(finalSt)
                 }
                 syncSettingsCoordinatorSnapshot()
-                if (!isHostUpdatePolling && (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable)) {
-                    hostUpdateStatus = pingUpd
+                if (!isHostUpdatePolling && currentHostKey() == activeHostKey &&
+                    (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable)
+                ) {
+                    applyLiveHostUpdateStatus(pingUpd, activeHostKey)
                     updateHostUpdateBannerUi()
                 }
                 if (activeHostKey != prevHostKey) {
@@ -2853,6 +3048,7 @@ class LauncherActivity : AppCompatActivity() {
                 updateHostSelectorUi(connected = true)
                 updateAudioControlUi()
                 updatePcKbControlUi()
+                updateXrViewControlUi()
                 refreshToggleStates()
                 refreshThumbnailsNow()
                 val uiStr = AppI18n.s(this@LauncherActivity)
@@ -3273,7 +3469,8 @@ class LauncherActivity : AppCompatActivity() {
         val otherHosts = AudioBridge.otherActiveAudioHostNames(curKey)
         val anyOtherActive = otherHosts.isNotEmpty()
         val micElsewhere = AudioBridge.isMicActiveOnOtherHost(curKey)
-        val curVol = currentHostVolumePercent(curKey)
+        currentHostVolumePercent(curKey)
+        currentHostMicGainPercent(curKey)
 
         spkBtn.iconActive = spkOnHere
         spkBtn.activeOnOtherHost = !spkOnHere && anyOtherActive
@@ -3291,28 +3488,13 @@ class LauncherActivity : AppCompatActivity() {
                 otherAudioHostLabel.visibility = View.GONE
             }
         }
-        if (::volumeBarView.isInitialized) {
-            volumeBarView.percent = curVol
-            volumeBarView.highlighted = spkOnHere
-        }
-        if (::volumePctLabel.isInitialized) {
-            volumePctLabel.text = "${curVol}%"
-            volumePctLabel.setTextColor(
-                Color.parseColor(if (spkOnHere) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_SECONDARY)
-            )
-        }
     }
 
     private fun onSpkButtonClicked() {
         val curKey = currentHostKey()
         val nextSpk = !AudioBridge.isSpeakerOn(curKey)
         if (nextSpk && currentHostVolumePercent(curKey) == 0) {
-            AudioBridge.setVolumePercent(100, curKey)
-            prefs.edit().apply {
-                if (curKey.isNotEmpty()) putInt("audio_volume_pct_$curKey", 100)
-                putInt("audio_volume_pct", 100)
-                apply()
-            }
+            applyHostVolumePercent(100, persist = true)
         }
         applyAudioToggle(nextSpk, AudioBridge.isMicOn(curKey), AudioBridge.mutePcOn)
     }
@@ -3324,39 +3506,10 @@ class LauncherActivity : AppCompatActivity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
             return
         }
-        if (!micOnHere && AudioBridge.isMicActiveOnOtherHost(curKey)) {
-            promptSwitchAudioSource(wantSpk = AudioBridge.isSpeakerOn(curKey), wantMic = true)
-        } else {
-            applyAudioToggle(AudioBridge.isSpeakerOn(curKey), !micOnHere, AudioBridge.mutePcOn)
+        if (!micOnHere && currentHostMicGainPercent(curKey) == 0) {
+            applyHostMicGainPercent(100, persist = true)
         }
-    }
-
-    private fun promptSwitchAudioSource(wantSpk: Boolean, wantMic: Boolean) {
-        val s = AppI18n.s(this)
-        val otherName = AudioBridge.activeMicHostName().ifEmpty { AudioBridge.currentHostName.ifEmpty { "PC" } }
-        val curName = currentHost?.name ?: currentHostKey()
-        MaterialAlertDialogBuilder(this)
-            .setTitle(AppI18n.fmt(s.switchAudioHostTitleFmt, otherName))
-            .setItems(
-                arrayOf(
-                    AppI18n.fmt(s.switchAudioToThisPcFmt, curName),
-                    s.stopAudioBtn
-                )
-            ) { _, idx ->
-                when (idx) {
-                    0 -> applyAudioToggle(wantSpk, wantMic, AudioBridge.mutePcOn)
-                    1 -> {
-                        val ed = prefs.edit().putBoolean("speaker_on", false)
-                        for (k in prefs.all.keys) {
-                            if (k.startsWith("speaker_on_")) ed.putBoolean(k, false)
-                        }
-                        ed.apply()
-                        AudioBridge.stopAll()
-                    }
-                }
-            }
-            .setNegativeButton(s.cancelBtn, null)
-            .show()
+        applyAudioToggle(AudioBridge.isSpeakerOn(curKey), !micOnHere, AudioBridge.mutePcOn)
     }
 
     private fun updatePcKbControlUi() {
@@ -3440,6 +3593,225 @@ class LauncherActivity : AppCompatActivity() {
             return
         }
         activatePcKbForCurrentHost()
+    }
+
+    private fun updateXrViewControlUi() {
+        if (!::xrViewBtn.isInitialized) return
+        val s = AppI18n.s(this)
+        val curKey = currentHostKey()
+        val connected = (currentHost != null && isCurrentHostConnected)
+        if (XrViewShareController.isActiveForOtherHost(curKey)) {
+            val otherName = XrViewShareController.currentHostName.ifEmpty { "PC" }
+            xrViewBtn.text = AppI18n.fmt(s.xrViewOtherShortFmt, otherName)
+            stylePillButton(
+                xrViewBtn,
+                MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                cornerDp = 10,
+                strokeHex = MonochromeTokens.ACCENT_LIGHT
+            )
+        } else if (XrViewShareController.isActiveForHost(curKey) ||
+            (XrViewShareController.isRunning && curKey.isEmpty())
+        ) {
+            xrViewBtn.text = s.sidebarXrViewOnBtn
+            stylePillButton(
+                xrViewBtn,
+                MonochromeTokens.ACCENT_LIGHT,
+                Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+                cornerDp = 10
+            )
+        } else {
+            xrViewBtn.text = s.sidebarXrViewOffBtn
+            stylePillButton(
+                xrViewBtn,
+                if (connected) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A",
+                Color.parseColor(if (connected) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED),
+                cornerDp = 10,
+                strokeHex = MonochromeTokens.BORDER_SUBTLE
+            )
+        }
+    }
+
+    private fun xrViewModeLabel(mode: String, s: AppStrings): String = when (mode) {
+        XrViewShareController.MODE_FULL_MR_OS -> s.xrViewModeFullMrOs
+        XrViewShareController.MODE_FULL_MR_ADB -> s.xrViewModeFullMrAdb
+        else -> s.xrViewModeSingleNoCam
+    }
+
+    private fun buildXrViewProjectionIntent(
+        mpm: android.media.projection.MediaProjectionManager,
+        captureMode: String,
+    ): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val cfg = if (captureMode == XrViewShareController.MODE_SINGLE_APP_NO_CAM) {
+                    android.media.projection.MediaProjectionConfig.createConfigForUserChoice()
+                } else {
+                    android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                }
+                return mpm.createScreenCaptureIntent(cfg)
+            } catch (_: Throwable) {
+            }
+        }
+        return mpm.createScreenCaptureIntent()
+    }
+
+    private fun showXrViewModePickerDialog(startAfterPick: Boolean) {
+        val s = AppI18n.s(this)
+        val modes = listOf(
+            XrViewShareController.MODE_SINGLE_APP_NO_CAM,
+            XrViewShareController.MODE_FULL_MR_OS,
+            XrViewShareController.MODE_FULL_MR_ADB
+        )
+        val currentMode = XrViewShareController.getCaptureMode(this)
+        var selectedMode = currentMode
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        val hintView = TextView(this).apply {
+            text = s.xrViewModeDialogHint
+            textSize = 13f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        container.addView(hintView)
+
+        val radioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        modes.forEachIndexed { idx, mode ->
+            val rb = RadioButton(this).apply {
+                id = idx + 1
+                text = xrViewModeLabel(mode, s)
+                textSize = 14f
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+                setPadding(dp(8), dp(8), dp(4), dp(8))
+            }
+            radioGroup.addView(rb)
+            if (mode == currentMode) {
+                radioGroup.check(rb.id)
+            }
+        }
+        radioGroup.setOnCheckedChangeListener { _, checkedId ->
+            val idx = checkedId - 1
+            if (idx in modes.indices) {
+                selectedMode = modes[idx]
+            }
+        }
+        container.addView(radioGroup)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(s.xrViewModeTitle)
+            .setView(container)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                XrViewShareController.setCaptureMode(this, selectedMode)
+                if (isAppSettingsOpen) {
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                if (startAfterPick) {
+                    startXrViewForCurrentHost(selectedMode)
+                }
+            }
+            .setNegativeButton(s.cancelBtn, null)
+            .show()
+    }
+
+    private fun startXrViewForCurrentHost(explicitMode: String? = null) {
+        val s = AppI18n.s(this)
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty() || !isCurrentHostConnected) {
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val captureMode = explicitMode ?: XrViewShareController.getCaptureMode(this)
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+        val hostKey = currentHostKey()
+        val hostName = currentHost?.name ?: ip
+        val adbPortNeeded = (
+            captureMode == XrViewShareController.MODE_FULL_MR_ADB &&
+                ip != "127.0.0.1" &&
+                XrDeveloperModeHelper.isWirelessDebuggingEnabled(this)
+            )
+        scope.launch {
+            val adbPort = if (adbPortNeeded) {
+                withContext(Dispatchers.IO) {
+                    XrDeveloperModeHelper.discoverLocalAdbPort(this@LauncherActivity, timeoutMs = 450L)
+                }
+            } else {
+                0
+            }
+            if (isFinishing || isDestroyed) return@launch
+            XrViewShareController.start(
+                ctx = this@LauncherActivity,
+                ip = ip,
+                port = port,
+                token = token,
+                hostKey = hostKey,
+                hostName = hostName,
+                adbPort = adbPort,
+                captureMode = captureMode,
+                onNeedMediaProjection = { reqMode ->
+                    if (!isFinishing && !isDestroyed) {
+                        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+                        if (mpm != null) {
+                            xrViewMediaProjLauncher.launch(buildXrViewProjectionIntent(mpm, reqMode))
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private fun onXrViewButtonClicked() {
+        val s = AppI18n.s(this)
+        val curKey = currentHostKey()
+        if (XrViewShareController.isActiveForOtherHost(curKey)) {
+            val otherName = XrViewShareController.currentHostName.ifEmpty { "PC" }
+            val curName = currentHost?.name ?: curKey
+            MaterialAlertDialogBuilder(this)
+                .setTitle(AppI18n.fmt(s.xrViewSwitchHostTitleFmt, otherName))
+                .setItems(
+                    arrayOf(
+                        AppI18n.fmt(s.xrViewSwitchToThisPcFmt, curName),
+                        s.xrViewStopBtn
+                    )
+                ) { _, idx ->
+                    when (idx) {
+                        0 -> startXrViewForCurrentHost()
+                        1 -> XrViewShareController.stop(this)
+                    }
+                }
+                .setNegativeButton(s.cancelBtn, null)
+                .show()
+            return
+        }
+        if (XrViewShareController.isRunning || XrViewShareController.isConnecting) {
+            XrViewShareController.stop(this)
+            return
+        }
+        if (!XrViewShareController.hasChosenCaptureMode(this)) {
+            val ip = currentHost?.ip ?: lastConnectedIp
+            val token = currentToken()
+            if (ip.isEmpty() || token.isNullOrEmpty() || !isCurrentHostConnected) {
+                Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+                return
+            }
+            showXrViewModePickerDialog(startAfterPick = true)
+            return
+        }
+        startXrViewForCurrentHost()
     }
 
     private fun maybeAutoRestorePcKbForHost(
@@ -3688,6 +4060,20 @@ class LauncherActivity : AppCompatActivity() {
         return AudioBridge.getVolumePercent(hostKey)
     }
 
+    private fun currentHostMicGainPercent(hostKey: String = currentHostKey()): Int {
+        if (hostKey.isNotEmpty() && loadedHostMicGains.add(hostKey)) {
+            val prefKey = "audio_mic_gain_pct_$hostKey"
+            if (prefs.contains(prefKey)) {
+                AudioBridge.setMicGainPercent(
+                    prefs.getInt(prefKey, AudioBridge.getMicGainPercent("")),
+                    hostKey,
+                    notify = false
+                )
+            }
+        }
+        return AudioBridge.getMicGainPercent(hostKey)
+    }
+
     private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
         val hKey = currentHostKey()
         prefs.edit().apply {
@@ -3795,8 +4181,8 @@ class LauncherActivity : AppCompatActivity() {
                     updateDisplayControlUi(st)
                 }
                 syncSettingsCoordinatorSnapshot()
-                if (!isHostUpdatePolling && activeHost.version.isNotEmpty()) {
-                    hostUpdateStatus = activeHost.updateStatus
+                if (!isHostUpdatePolling && activeHost !== initialHost && activeHost.version.isNotEmpty()) {
+                    applyLiveHostUpdateStatus(activeHost.updateStatus, activeHost.hostId.ifEmpty { activeHost.ip })
                     updateHostUpdateBannerUi()
                 }
                 renderSources(activeHost.ip, res)
@@ -3878,6 +4264,7 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
 
+                val pingKey = currentHostKey()
                 val pingUpd = withContext(Dispatchers.IO) {
                     try {
                         Desk2XRProtocol.pingHost(ip, h?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token)
@@ -3885,11 +4272,11 @@ class LauncherActivity : AppCompatActivity() {
                         null
                     }
                 }
-                if (pingUpd != null && !isHostUpdatePolling &&
+                if (pingUpd != null && !isHostUpdatePolling && pingKey.isNotEmpty() && currentHostKey() == pingKey &&
                     (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable || hostUpdateStatus.state != "idle")
                 ) {
                     if (pingUpd != hostUpdateStatus) {
-                        hostUpdateStatus = pingUpd
+                        applyLiveHostUpdateStatus(pingUpd, pingKey)
                         updateHostUpdateBannerUi()
                     }
                 }

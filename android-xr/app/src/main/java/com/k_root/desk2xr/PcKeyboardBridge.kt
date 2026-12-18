@@ -40,6 +40,12 @@ object PcKeyboardBridge {
     const val CMD_RAW_MOUSE_DELTA = 11
     const val CMD_CLIPBOARD_CHANGED = 12
     const val CMD_SUMMON_LAUNCHER = 13
+    const val CMD_SET_SENSITIVITY = 14
+    const val CMD_OPEN_AURA_VOICE = 15
+    const val CMD_SET_WIN_H_HOOK = 16
+
+    private const val PREF_MOUSE_SPEED_PCT = "pc_kb_mouse_speed_pct"
+    private const val PREF_WHEEL_SPEED_PCT = "pc_kb_wheel_speed_pct"
 
     const val EDITOR_FLAG_ACTIVE = 0x0001
     const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
@@ -132,6 +138,10 @@ object PcKeyboardBridge {
     @Volatile
     private var appCtx: Context? = null
     @Volatile
+    private var cachedMouseSpeedPct: Int = 100
+    @Volatile
+    private var cachedWheelSpeedPct: Int = 100
+    @Volatile
     var currentHostId: String = ""
         private set
     @Volatile
@@ -161,7 +171,56 @@ object PcKeyboardBridge {
     }
 
     fun init(context: Context) {
-        appCtx = context.applicationContext
+        val ac = context.applicationContext
+        appCtx = ac
+        val sp = ac.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+        cachedMouseSpeedPct = sp.getInt(PREF_MOUSE_SPEED_PCT, 100).coerceIn(25, 300)
+        cachedWheelSpeedPct = sp.getInt(PREF_WHEEL_SPEED_PCT, 100).coerceIn(25, 250)
+    }
+
+    fun getMouseSpeedPct(context: Context? = null): Int {
+        val c = context?.applicationContext ?: appCtx
+        if (c != null) {
+            cachedMouseSpeedPct = c.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .getInt(PREF_MOUSE_SPEED_PCT, 100).coerceIn(25, 300)
+        }
+        return cachedMouseSpeedPct
+    }
+
+    fun getWheelSpeedPct(context: Context? = null): Int {
+        val c = context?.applicationContext ?: appCtx
+        if (c != null) {
+            cachedWheelSpeedPct = c.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .getInt(PREF_WHEEL_SPEED_PCT, 100).coerceIn(25, 250)
+        }
+        return cachedWheelSpeedPct
+    }
+
+    fun setSensitivityPrefs(context: Context, mousePct: Int, wheelPct: Int, persist: Boolean = true) {
+        val ac = context.applicationContext
+        appCtx = ac
+        val m = mousePct.coerceIn(25, 300)
+        val w = wheelPct.coerceIn(25, 250)
+        cachedMouseSpeedPct = m
+        cachedWheelSpeedPct = w
+        if (persist) {
+            ac.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putInt(PREF_MOUSE_SPEED_PCT, m)
+                .putInt(PREF_WHEEL_SPEED_PCT, w)
+                .apply()
+        }
+        if (isRunning) {
+            sendQueue.offer(buildSensitivityPacket(m, w))
+        }
+    }
+
+    private fun buildSensitivityPacket(mousePct: Int, wheelPct: Int): ByteArray {
+        val payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(mousePct.coerceIn(25, 300).toShort())
+            .putShort(wheelPct.coerceIn(25, 250).toShort())
+            .array()
+        return buildPacket(CMD_SET_SENSITIVITY, 0, payload)
     }
 
     private fun desk2xrImeComponent(context: Context): ComponentName =
@@ -383,6 +442,11 @@ object PcKeyboardBridge {
         sendQueue.offer(buildPacket(CMD_SET_PC_CLIPBOARD, 0, text.toByteArray(Charsets.UTF_8)))
     }
 
+    fun sendWinHInterceptState(enabled: Boolean) {
+        if (!isRunning) return
+        sendQueue.offer(buildPacket(CMD_SET_WIN_H_HOOK, if (enabled) 1 else 0, ByteArray(0)))
+    }
+
     fun isExternalEditorActiveNow(): Boolean =
         lastEditorActive && lastExternalWindowFocused
 
@@ -480,8 +544,10 @@ object PcKeyboardBridge {
 
                 val encTok = URLEncoder.encode(currentToken, "UTF-8")
                 val adbPortQuery = if (currentAdbPort > 0) "&adb_port=$currentAdbPort" else ""
+                val mPct = getMouseSpeedPct(appCtx)
+                val wPct = getWheelSpeedPct(appCtx)
                 val req = (
-                    "GET /kb_bridge?token=$encTok$adbPortQuery HTTP/1.1\r\n" +
+                    "GET /kb_bridge?token=$encTok$adbPortQuery&mouse_pct=$mPct&wheel_pct=$wPct HTTP/1.1\r\n" +
                         "Host: $currentIp:$currentPort\r\n\r\n"
                     ).toByteArray(Charsets.US_ASCII)
                 val out: OutputStream = s.getOutputStream()
@@ -509,6 +575,14 @@ object PcKeyboardBridge {
                 if (!hdrDone || !httpResp.contains("200 OK")) {
                     break
                 }
+                sendQueue.offer(buildSensitivityPacket(mPct, wPct))
+                sendQueue.offer(
+                    buildPacket(
+                        CMD_SET_WIN_H_HOOK,
+                        if (AuraVoiceTypingController.isInterceptWinHEnabled(appCtx)) 1 else 0,
+                        ByteArray(0),
+                    )
+                )
 
                 wrThread = Thread {
                     try {
@@ -659,6 +733,27 @@ object PcKeyboardBridge {
                                     ctx.startActivity(launchIntent)
                                 } catch (_: Exception) {
                                 }
+                            }
+                        }
+                        continue
+                    }
+
+                    if (cmd == CMD_OPEN_AURA_VOICE) {
+                        releaseAllForwardedRawKeys()
+                        val ctx = appCtx
+                        if (ctx != null) {
+                            val ipSnap = currentIp
+                            val portSnap = currentPort
+                            val tokSnap = currentToken
+                            val hkSnap = currentHostId
+                            mainHandler.post {
+                                AuraVoiceTypingController.launch(
+                                    context = ctx,
+                                    hostIp = ipSnap,
+                                    hostPort = portSnap,
+                                    hostToken = tokSnap,
+                                    hostKey = hkSnap,
+                                )
                             }
                         }
                         continue

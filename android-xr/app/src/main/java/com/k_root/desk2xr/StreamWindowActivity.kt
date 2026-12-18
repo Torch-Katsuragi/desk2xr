@@ -2,6 +2,7 @@ package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -66,6 +67,7 @@ import kotlin.math.sqrt
 class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     companion object {
+        private const val REQ_RECORD_AUDIO_VOICE_DECK = 1002
         private val rawKeyPacerHandler: Handler by lazy {
             val ht = android.os.HandlerThread("Desk2XR-RawKeyPacer", Process.THREAD_PRIORITY_URGENT_DISPLAY)
             ht.isDaemon = true
@@ -95,8 +97,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var deckWinBtn: TextView? = null
     private var deckRightClickBtn: TextView? = null
     private var deckAltTabBtn: TextView? = null
+    private var deckVoiceBtn: TextView? = null
     private var quickDeckEnabled = false
     private val deckPacketQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>()
+    private val controlPacketQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>()
     private val pendingGamepadBySlot = Array(4) { java.util.concurrent.atomic.AtomicReference<ByteArray?>(null) }
     @Volatile
     private var isHostProtoV2 = false
@@ -214,6 +218,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
     }
+    private val audioDeckListener: () -> Unit = {
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                updateQuickDeckButtonsUi()
+            }
+        }
+    }
     private val lastSlotScheduledUptimeMs = LongArray(512)
     private var minGlobalRawKeyUptimeMs = 0L
     @Volatile
@@ -313,6 +324,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         StreamWindowRegistry.addListener(multiPcBorderListener)
         StreamWindowRegistry.addDeckListener(deckStateListener)
+        AudioBridge.addListener(audioDeckListener)
         PcKeyboardBridge.addListener(kbBridgeCursorListener)
         ClipboardSyncCoordinator.init(this)
         PcKeyboardBridge.init(this)
@@ -570,6 +582,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         rawKeyPacerHandler.removeCallbacksAndMessages(this)
         onStateChanged = null
         MonitorSettingsCoordinator.clearIfMatches(srcId, hostKey)
+        AudioBridge.removeListener(audioDeckListener)
         PcKeyboardBridge.removeListener(kbBridgeCursorListener)
         StreamWindowRegistry.removeListener(multiPcBorderListener)
         StreamWindowRegistry.removeDeckListener(deckStateListener)
@@ -854,12 +867,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun dispatchV1FallbackDeckAction(actionId: Int) {
-        fun tapChord(modVk: Int, vk: Int, ext: Boolean = false) {
-            if (modVk != 0) sendVkEvent(modVk, true, false)
+        fun tapChord(modVk: Int, vk: Int, ext: Boolean = false, modExt: Boolean = false) {
+            if (modVk != 0) sendVkEvent(modVk, true, modExt)
             sendVkEvent(vk, true, ext)
             mainHandler.postDelayed({
                 sendVkEvent(vk, false, ext)
-                if (modVk != 0) sendVkEvent(modVk, false, false)
+                if (modVk != 0) sendVkEvent(modVk, false, modExt)
             }, 28L)
         }
         when (actionId) {
@@ -884,7 +897,74 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     sendVkEvent(0x5B, false, true)
                 }, 32L)
             }
-            Desk2XRProtocol.ACT_TASK_VIEW -> tapChord(0x5B, 0x09, true)
+            Desk2XRProtocol.ACT_TASK_VIEW -> tapChord(0x5B, 0x09, ext = true, modExt = true)
+            Desk2XRProtocol.ACT_VOICE_TYPING -> tapChord(0x5B, 0x48, ext = false, modExt = true)
+        }
+    }
+
+    fun enqueueWinHInterceptControl(enabled: Boolean) {
+        if (!isHostProtoV2 || stopFlag.get()) return
+        controlPacketQueue.offer(
+            Desk2XRProtocol.TYPE_CTRL_SET_WIN_H_HOOK to byteArrayOf(if (enabled) 1 else 0)
+        )
+        sendQueue.offer(ByteArray(0))
+    }
+
+    fun refreshQuickDeckVoiceState() {
+        updateQuickDeckButtonsUi()
+    }
+
+    private fun triggerVoiceTypingFromDeck() {
+        if (AuraVoiceTypingController.isInterceptWinHEnabled(this)) {
+            AuraVoiceTypingController.launch(
+                context = this,
+                hostIp = hostIp,
+                hostPort = hostPort,
+                hostToken = token,
+                hostKey = hostKeyForRegistry(),
+            )
+            return
+        }
+        val hk = hostKeyForRegistry()
+        if (AudioBridge.isMicOn(hk)) {
+            triggerDeckAction(Desk2XRProtocol.ACT_VOICE_TYPING)
+            return
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO_VOICE_DECK)
+            return
+        }
+        if (hostIp.isNotEmpty() && token.isNotEmpty()) {
+            AudioBridge.updateConfig(
+                hostIp,
+                hostPort,
+                token,
+                AudioBridge.isSpeakerOn(hk),
+                true,
+                AudioBridge.mutePcOn,
+                context = applicationContext,
+                hostId = hk,
+                hostName = hostName,
+            )
+            Toast.makeText(this, AppI18n.s(this).voiceTypingMicEnabledToast, Toast.LENGTH_SHORT).show()
+            updateQuickDeckButtonsUi()
+            mainHandler.postDelayed({
+                if (!stopFlag.get() && !isFinishing && !isDestroyed) {
+                    triggerDeckAction(Desk2XRProtocol.ACT_VOICE_TYPING)
+                }
+            }, 320L)
+        } else {
+            triggerDeckAction(Desk2XRProtocol.ACT_VOICE_TYPING)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO_VOICE_DECK &&
+            grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            triggerVoiceTypingFromDeck()
         }
     }
 
@@ -979,6 +1059,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         styleDeckPill(deckWinBtn, "Win", (st.latched and Desk2XRProtocol.MOD_WIN) != 0, (st.locked and Desk2XRProtocol.MOD_WIN) != 0)
         styleDeckPill(deckRightClickBtn, s.quickDeckRightClickBtn, rightClickArmed)
         styleDeckPill(deckAltTabBtn, "Alt+Tab", st.altTab)
+        val voiceActive = AuraVoiceTypingController.isInterceptWinHEnabled(this) ||
+            AudioBridge.isMicOn(hostKeyForRegistry())
+        styleDeckPill(deckVoiceBtn, s.quickDeckVoiceBtn, voiceActive)
     }
 
     fun applyNative1To1FromControl() {
@@ -1003,8 +1086,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             softKbRequested = true
             imeCatcher.requestFocus()
             mainHandler.postDelayed({
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    imeCatcher.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
+                }
                 val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_FORCED)
+                imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
             }, 120)
         }
     }
@@ -1404,6 +1490,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         deckAltTabBtn = makeDeckPill("Alt+Tab") {
             triggerDeckAction(Desk2XRProtocol.ACT_ALT_TAB_STEP)
         }
+        deckVoiceBtn = makeDeckPill(sUi.quickDeckVoiceBtn) {
+            triggerVoiceTypingFromDeck()
+        }
 
         val deckWidgets = listOf(
             deckCtrlBtn!!,
@@ -1420,6 +1509,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             makeDeckPill(sUi.quickDeckPasteBtn) { triggerDeckAction(Desk2XRProtocol.ACT_PASTE) },
             makeDeckPill(sUi.quickDeckUndoBtn) { triggerDeckAction(Desk2XRProtocol.ACT_UNDO) },
             makeDeckPill(sUi.quickDeckSnipBtn) { triggerDeckAction(Desk2XRProtocol.ACT_SNIP) },
+            deckVoiceBtn!!,
             makeDeckPill("⌨") { openSoftKeyboardFromControl() },
             makeDeckPill("✕") {
                 setQuickDeckEnabledFromControl(false)
@@ -1858,12 +1948,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!touchInputEnabled || isSettingsOverlayVisible()) return@setOnGenericMotionListener false
             val w = v.width.coerceAtLeast(1).toFloat()
             val h = v.height.coerceAtLeast(1).toFloat()
-            val nx = (ev.x / w).coerceIn(0f, 1f)
-            val ny = (ev.y / h).coerceIn(0f, 1f)
+            val rawHoverX = ev.x / w
+            val rawHoverY = ev.y / h
+            val hoverInBounds = rawHoverX in -0.002f..1.002f && rawHoverY in -0.002f..1.002f
+            val nx = rawHoverX.coerceIn(0f, 1f)
+            val ny = rawHoverY.coerceIn(0f, 1f)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
-                    refreshSurfacePointerIcon(ev)
+                    if (!hoverInBounds) {
+                        surfaceView.pointerIcon = null
+                        if (::rootFrame.isInitialized) {
+                            rootFrame.pointerIcon = null
+                        }
+                        return@setOnGenericMotionListener false
+                    }
                     val hwMouse = isHardwareMouseEvent(ev)
+                    refreshSurfacePointerIcon(ev)
                     if (hwMouse && !PcKeyboardBridge.isExternalEditorActiveNow() &&
                         (!isCrossStreamSelected || !isEffectiveWindowFocused)) {
                         markThisStreamInteracted()
@@ -1880,13 +1980,18 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 MotionEvent.ACTION_SCROLL -> {
                     val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                     val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    val wheelPct = PcKeyboardBridge.getWheelSpeedPct(this@StreamWindowActivity)
                     if (vScroll != 0f) {
-                        val delta = (vScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
-                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
+                        val delta = normalizeAndroidScrollAxis(vScroll, wheelPct)
+                        if (delta.toInt() != 0) {
+                            enqueueKdi(Desk2XRProtocol.CMD_MOUSE_WHEEL, delta, nx, ny)
+                        }
                     }
                     if (hScroll != 0f) {
-                        val delta = (hScroll * 120f).toInt().coerceIn(-3600, 3600).toShort()
-                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
+                        val delta = normalizeAndroidScrollAxis(hScroll, wheelPct)
+                        if (delta.toInt() != 0) {
+                            enqueueKdi(Desk2XRProtocol.CMD_MOUSE_HWHEEL, delta, nx, ny)
+                        }
                     }
                     true
                 }
@@ -1895,14 +2000,22 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     if (::rootFrame.isInitialized) {
                         rootFrame.pointerIcon = null
                     }
-                    if (!hasWindowFocus()) {
-                        pushWindowFocusState(forceUnfocused = true)
-                    }
                     false
                 }
                 else -> false
             }
         }
+    }
+
+    private fun normalizeAndroidScrollAxis(rawAxis: Float, wheelPct: Int): Short {
+        if (rawAxis == 0f || !rawAxis.isFinite()) return 0
+        val a = kotlin.math.abs(rawAxis)
+        val deAccel = if (a <= 1f) a else (1f + kotlin.math.ln(a) * 0.35f)
+        val baseDelta = 72f * (wheelPct.coerceIn(25, 200) / 100f)
+        val scaled = kotlin.math.sign(rawAxis) * deAccel * baseDelta
+        val rounded = kotlin.math.round(scaled).toInt()
+        val nonZero = if (rounded == 0) (if (rawAxis > 0f) 1 else -1) else rounded
+        return nonZero.coerceIn(-3600, 3600).toShort()
     }
 
     private fun hasExternalMouseDeviceCached(): Boolean {
@@ -2106,6 +2219,24 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val isDown = event.action == KeyEvent.ACTION_DOWN
             val isUp = event.action == KeyEvent.ACTION_UP
             if (isDown || isUp) {
+                if (AuraVoiceTypingController.isInterceptWinHEnabled(this)) {
+                    val deckMods = StreamWindowRegistry.getHostDeckState(hostKeyForRegistry()).latched
+                    val winDown = event.isMetaPressed || (deckMods and Desk2XRProtocol.MOD_WIN) != 0
+                    val ctrlShiftVoice = event.isCtrlPressed && event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed
+                    if (event.keyCode == KeyEvent.KEYCODE_H && (winDown || ctrlShiftVoice)) {
+                        if (isDown && event.repeatCount == 0) {
+                            StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                            AuraVoiceTypingController.launch(
+                                context = this,
+                                hostIp = hostIp,
+                                hostPort = hostPort,
+                                hostToken = token,
+                                hostKey = hostKeyForRegistry(),
+                            )
+                        }
+                        return true
+                    }
+                }
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_ZENKAKU_HANKAKU, KeyEvent.KEYCODE_NUMPAD_LEFT_PAREN -> {
                         pulseAndroidFallbackImeKey(0xF3, 0x29)
@@ -2305,6 +2436,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         val fbKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_FEEDBACK)
                         val deckKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_DECK)
                         val gamepadC2hKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_GAMEPAD)
+                        val controlC2hKey = v2ChanKeys?.getOrNull(Desk2XRProtocol.CHAN_CONTROL)
                         val gamepadH2cKey = v2H2cKeys?.getOrNull(Desk2XRProtocol.CHAN_GAMEPAD)
                         val lastH2cSeqByChan = LongArray(Desk2XRProtocol.CHAN_COUNT) { 0L }
                         val pendingUdpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
@@ -2464,6 +2596,25 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         }
                                     }
                                     if (flushedDeck) out.flush()
+                                    var flushedCtrl = false
+                                    while (true) {
+                                        val cItem = controlPacketQueue.poll() ?: break
+                                        if (controlC2hKey != null) {
+                                            val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_CONTROL]++
+                                            val pkt2 = Desk2XRProtocol.buildKde2Packet(
+                                                controlC2hKey,
+                                                Desk2XRProtocol.DIR_C2H,
+                                                Desk2XRProtocol.CHAN_CONTROL,
+                                                cItem.first,
+                                                0,
+                                                seq,
+                                                cItem.second,
+                                            )
+                                            out.write(pkt2)
+                                            flushedCtrl = true
+                                        }
+                                    }
+                                    if (flushedCtrl) out.flush()
                                     flushPendingGamepad()
                                     val first = sendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                                     flushPendingGamepad()
@@ -2530,6 +2681,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
                         enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
                         pushWindowFocusState()
+                        if (negotiatedProtoV2) {
+                            enqueueWinHInterceptControl(AuraVoiceTypingController.isInterceptWinHEnabled(this@StreamWindowActivity))
+                        }
 
                         android.util.Log.i("Desk2XR", "Stream HTTP 200 OK [$hostName $hostIp $srcType:$srcId codec=$reqCodec]")
                         var sessionDecoderReady = false
@@ -2588,6 +2742,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                             plain.size == 8
                                         ) {
                                             GamepadRouter.onHostFeedback(applicationContext, hostKeyForRegistry(), plain)
+                                        } else if (chan == Desk2XRProtocol.CHAN_CONTROL &&
+                                            msgType == Desk2XRProtocol.TYPE_CTRL_OPEN_AURA_VOICE
+                                        ) {
+                                            mainHandler.post {
+                                                if (!stopFlag.get() && !isFinishing && !isDestroyed) {
+                                                    AuraVoiceTypingController.launch(
+                                                        context = this@StreamWindowActivity,
+                                                        hostIp = hostIp,
+                                                        hostPort = hostPort,
+                                                        hostToken = token,
+                                                        hostKey = hostKeyForRegistry(),
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }

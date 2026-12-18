@@ -23,6 +23,7 @@
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
+#include "xr_view_win.hpp"
 #include "clipboard_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
@@ -64,6 +65,10 @@ public:
         m_displayMgr.set_on_system_shutdown_callback([this](bool queryPhase, bool confirmedEnd) {
             notify_system_session_ending(queryPhase, confirmedEnd);
         });
+        m_displayMgr.set_stream_health_callbacks(
+            [this]() { return probe_display_stream_health(); },
+            [this](const char* reason) { disconnect_xr_on_safety_fallback(reason); }
+        );
         HostUpdater::instance().set_setup_diag_provider([this](const std::string& reqVddMin) {
             return compute_setup_diagnostics_cached(reqVddMin);
         });
@@ -188,6 +193,8 @@ public:
 
     void stop() {
         m_stop.store(true);
+        PcKeyboardBridgeSession::shutdown_global_win_h_watcher();
+        m_xrViewCtrl.stop_all();
         m_gamepadCtrl.unplug_all();
         ClipboardWatcher::instance().stop();
         ScreenToolsManager::instance().stop();
@@ -362,6 +369,11 @@ private:
                                     plain.size() == sizeof(D2xFeedbackPayload)) {
                                     D2xFeedbackPayload fb{};
                                     std::memcpy(&fb, plain.data(), sizeof(fb));
+                                    if (fb.rx_frames_delta > 0) {
+                                        int64_t ackNowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                                        target->lastClientFrameAckMs.store(ackNowMs, std::memory_order_relaxed);
+                                    }
                                     if (target->abr) {
                                         target->abr->on_client_feedback(fb);
                                     }
@@ -484,6 +496,7 @@ private:
                             bool allowOut = !secNow && !target->isWindowStream.load(std::memory_order_relaxed);
                             TouchCursorVisibility::instance().on_explicit_mouse_input();
                             inject_mouse_for_rect(KDI_CMD_MOUSE_MOVE, 0, inNx, inNy, liveRect, allowOut);
+                            target->notify_capture_wake();
                         }
                     }
                 }
@@ -566,6 +579,7 @@ private:
         }
 
         if (method == "POST" && path == "/api/host/update/apply") {
+            ensure_physical_display_before_uac_if_needed("host_update_apply", false);
             bool started = HostUpdater::instance().start_apply_update_async();
             auto upd = HostUpdater::instance().snapshot();
             send_http_json(
@@ -580,6 +594,7 @@ private:
         if (method == "POST" && path == "/api/host/setup/action") {
             std::string action = extract_json_string(body, "action");
             if (action == "reinstall_setup") {
+                ensure_physical_display_before_uac_if_needed("reinstall_setup", false);
                 bool started = HostUpdater::instance().start_force_reinstall_latest_async();
                 auto upd = HostUpdater::instance().snapshot();
                 send_http_json(
@@ -612,6 +627,7 @@ private:
                 }
                 const char* mode = "release_page";
                 if (!ps1.empty()) {
+                    ensure_physical_display_before_uac_if_needed("install_vdd", false);
                     std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
                     ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
                     mode = "script";
@@ -647,6 +663,7 @@ private:
                 }
                 const char* mode = "release_page";
                 if (!ps1.empty()) {
+                    ensure_physical_display_before_uac_if_needed("install_vigem", false);
                     std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\"";
                     ShellExecuteW(nullptr, L"open", L"powershell.exe", args.c_str(), dirW.c_str(), SW_SHOWNORMAL);
                     mode = "script";
@@ -674,6 +691,9 @@ private:
                     send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"exe_path_unavailable\"}");
                     return true;
                 }
+                // Service repair is invoked specifically when SysBridge is broken/mismatched, meaning UAC cannot
+                // be streamed or clicked in XR. Always restore physical monitor visibility BEFORE popping UAC.
+                ensure_physical_display_before_uac_if_needed("repair_service", true);
                 size_t sl = curW.find_last_of(L"\\/");
                 std::wstring dirW = (sl != std::wstring::npos) ? curW.substr(0, sl) : L".";
                 SHELLEXECUTEINFOW sei{};
@@ -1037,6 +1057,8 @@ private:
         if (method == "POST" && path == "/api/session/disconnect") {
             clear_all_video_stream_focus();
             m_gamepadCtrl.unplug_all();
+            m_auraWinHVoiceEnabled.store(false, std::memory_order_relaxed);
+            PcKeyboardBridgeSession::set_global_win_h_intercept(false);
             PcKeyboardBridgeSession::request_stop_from_host();
             std::string err;
             m_displayMgr.disconnect_to_normal_physical(err);
@@ -1345,7 +1367,18 @@ private:
 
         if (method == "GET" && path == "/kb_bridge") {
             int adbPort = std::atoi(get_query_param(target, "adb_port").c_str());
-            handle_kb_bridge_session(s, clientIp, adbPort);
+            int mousePct = std::atoi(get_query_param(target, "mouse_pct").c_str());
+            int wheelPct = std::atoi(get_query_param(target, "wheel_pct").c_str());
+            handle_kb_bridge_session(
+                s, clientIp, adbPort,
+                mousePct > 0 ? mousePct : 100,
+                wheelPct > 0 ? wheelPct : 100
+            );
+            return;
+        }
+
+        if (method == "GET" && path == "/xr_view") {
+            handle_xr_view_session(s, target, clientIp);
             return;
         }
 
@@ -1544,7 +1577,9 @@ private:
         udpTarget->key = udpKey;
         udpTarget->abr = abr;
         udpTarget->isWindowStream.store(isWindow, std::memory_order_relaxed);
+        udpTarget->useProtoV2.store(useProtoV2, std::memory_order_relaxed);
         udpTarget->lastInputMs.store(now_steady_ms());
+        udpTarget->set_capture_wake_fn([&cap]() { cap.wake(); });
         if (encEnabled) {
             std::lock_guard<std::mutex> clk(udpTarget->udpCryptoMtx);
             if (udpTarget->udpCipher.init(aesKey)) {
@@ -1638,7 +1673,10 @@ private:
             bool registered = false;
             ~StreamSessionGuard() {
                 alive.store(false);
-                if (udpTarget) udpTarget->alive.store(false);
+                if (udpTarget) {
+                    udpTarget->alive.store(false);
+                    udpTarget->clear_capture_wake_fn();
+                }
                 bool anyVideoLeft = false;
                 if (registered) {
                     {
@@ -1668,6 +1706,7 @@ private:
                 if (!anyVideoLeft) {
                     deckCtrl.release_all();
                     gamepadCtrl.unplug_all();
+                    PcKeyboardBridgeSession::set_global_win_h_intercept(false);
                 }
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
@@ -1721,6 +1760,9 @@ private:
                                     plain.size() == sizeof(D2xFeedbackPayload)) {
                                     D2xFeedbackPayload fb{};
                                     std::memcpy(&fb, plain.data(), sizeof(fb));
+                                    if (fb.rx_frames_delta > 0) {
+                                        udpTarget->lastClientFrameAckMs.store(now_steady_ms(), std::memory_order_relaxed);
+                                    }
                                     abr->on_client_feedback(fb);
                                 } else if (k2h.chan == D2X_CHAN_DECK &&
                                            plain.size() == sizeof(D2xDeckPayload)) {
@@ -1739,6 +1781,19 @@ private:
                                     std::memcpy(&gp, plain.data(), sizeof(gp));
                                     m_lastGamepadStreamId.store(streamSessionId, std::memory_order_relaxed);
                                     m_gamepadCtrl.apply_snapshot(gp, std::chrono::steady_clock::now());
+                                } else if (k2h.chan == D2X_CHAN_CONTROL &&
+                                           k2h.type == D2X_TYPE_CTRL_SET_WIN_H_HOOK &&
+                                           !plain.empty()) {
+                                    bool en = (plain[0] != 0);
+                                    m_auraWinHVoiceEnabled.store(en, std::memory_order_relaxed);
+                                    m_lastControlStreamId.store(streamSessionId, std::memory_order_relaxed);
+                                    if (en) {
+                                        PcKeyboardBridgeSession::set_global_win_h_intercept(true, [this]() {
+                                            m_auraVoiceTriggerSeq.fetch_add(1, std::memory_order_acq_rel);
+                                        });
+                                    } else {
+                                        PcKeyboardBridgeSession::set_global_win_h_intercept(false);
+                                    }
                                 }
                             }
                         }
@@ -1823,6 +1878,7 @@ private:
                                         (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
                         TouchCursorVisibility::instance().on_explicit_mouse_input();
                         inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
+                        cap.wake();
                         if (pkt.cmd == KDI_CMD_MOUSE_UP) {
                             m_deckCtrl.on_user_input_completed();
                         }
@@ -1904,6 +1960,10 @@ private:
         });
 
         uint64_t lastSeq = 0;
+        uint64_t lastWakeSeq = cap.latest_wake_seq();
+        POINT lastEncCursorPt{ -999999, -999999 };
+        HCURSOR lastEncCursorH = nullptr;
+        bool lastEncCursorVis = false;
         bool encoderReady = true;
         int consecutiveEncFailures = 0;
         uint64_t framesSent = 0;
@@ -1965,12 +2025,40 @@ private:
 
         bool sentShutdownFlag = false;
         uint64_t h2cGamepadSeq = 1;
+        uint64_t h2cControlSeq = 1;
         uint64_t seenGamepadFbSeq = m_gamepadCtrl.current_feedback_seq();
+        uint64_t seenVoiceTrigSeq = m_auraVoiceTriggerSeq.load(std::memory_order_acquire);
+        if (m_auraWinHVoiceEnabled.load(std::memory_order_relaxed)) {
+            PcKeyboardBridgeSession::set_global_win_h_intercept(true, [this]() {
+                m_auraVoiceTriggerSeq.fetch_add(1, std::memory_order_acq_rel);
+            });
+        }
         while (sessionAlive.load() && !m_stop.load()) {
             const auto loopNowTp = std::chrono::steady_clock::now();
             m_deckCtrl.tick_watchdog(loopNowTp);
             m_gamepadCtrl.tick_watchdog(loopNowTp);
             if (useProtoV2 && tcpH2C.is_ready()) {
+                uint64_t curVoiceSeq = m_auraVoiceTriggerSeq.load(std::memory_order_acquire);
+                if (curVoiceSeq != seenVoiceTrigSeq) {
+                    seenVoiceTrigSeq = curVoiceSeq;
+                    uint64_t ctrlSid = m_lastControlStreamId.load(std::memory_order_relaxed);
+                    bool isVoiceCarrier = clientWindowFocused.load(std::memory_order_relaxed) ||
+                        (!m_anyVideoStreamFocused.load(std::memory_order_relaxed) &&
+                         (ctrlSid == streamSessionId || ctrlSid == 0));
+                    if (isVoiceCarrier) {
+                        if (auto* ctrlCh = tcpH2C.channel(D2X_CHAN_CONTROL)) {
+                            uint8_t one = 1u;
+                            std::vector<uint8_t> frame;
+                            if (ctrlCh->encrypt_kde2(D2X_TYPE_CTRL_OPEN_AURA_VOICE, 0, h2cControlSeq++,
+                                                     &one, 1u, frame)) {
+                                if (!send_all(s, frame.data(), frame.size())) {
+                                    sessionAlive.store(false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 uint64_t gpSid = m_lastGamepadStreamId.load(std::memory_order_relaxed);
                 bool isCarrier = (gpSid == streamSessionId) ||
                                  (gpSid == 0 && clientWindowFocused.load(std::memory_order_relaxed));
@@ -2093,6 +2181,9 @@ private:
                                 }
                                 framesSent++;
                                 lastEncode = secNow;
+                                int64_t secSentMs = now_steady_ms();
+                                udpTarget->lastVideoFrameSentMs.store(secSentMs, std::memory_order_relaxed);
+                                udpTarget->lastSecureFrameSentMs.store(secSentMs, std::memory_order_relaxed);
                             }
                             lastSecureShmSeq = shmSeq;
                         }
@@ -2267,6 +2358,7 @@ private:
                 break;
             }
             uint64_t curSeq = cap.latest_seq();
+            uint64_t curWakeSeq = cap.latest_wake_seq();
             auto now = std::chrono::steady_clock::now();
             if ((now - lastTierEval) >= std::chrono::milliseconds(250)) {
                 lastTierEval = now;
@@ -2329,13 +2421,49 @@ private:
                 curIsFg = isFg;
             }
 
+            CURSORINFO curCi{};
+            curCi.cbSize = sizeof(CURSORINFO);
+            DWORD curCFlags = GetCursorInfo(&curCi) ? curCi.flags : 0;
+            bool rawCurVis = (curCi.hCursor != nullptr) &&
+                             TouchCursorVisibility::instance().should_capture_cursor(curCFlags, curCi.ptScreenPos);
+            bool curInView = false;
+            if (rawCurVis) {
+                RECT viewRc = getLiveRect();
+                if (isWindow && IsWindow(targetHwnd)) {
+                    if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &viewRc, sizeof(viewRc)))) {
+                        GetWindowRect(targetHwnd, &viewRc);
+                    }
+                }
+                constexpr LONG kPad = 64;
+                curInView = (curCi.ptScreenPos.x >= viewRc.left - kPad &&
+                             curCi.ptScreenPos.x <= viewRc.right + kPad &&
+                             curCi.ptScreenPos.y >= viewRc.top - kPad &&
+                             curCi.ptScreenPos.y <= viewRc.bottom + kPad);
+            }
+            bool effCurVis = rawCurVis && curInView;
+            bool cursorChanged = (effCurVis != lastEncCursorVis) ||
+                                 (effCurVis && (curCi.ptScreenPos.x != lastEncCursorPt.x ||
+                                                curCi.ptScreenPos.y != lastEncCursorPt.y ||
+                                                curCi.hCursor != lastEncCursorH));
+
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq);
-            bool hasNewFrame = seqAdvanced && ((now - lastEncode) >= curMinInterval);
-            bool needStaticFrame = (!seqAdvanced && (now - lastEncode) >= curStaticInterval);
+            bool hasNewFrame = (seqAdvanced || cursorChanged) && ((now - lastEncode) >= curMinInterval);
+            bool needStaticFrame = (!seqAdvanced && !cursorChanged && (now - lastEncode) >= curStaticInterval);
 
             if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
-                cap.wait_for_frame(lastSeq, 16);
+                uint32_t waitMs = curIsFg ? 6u : 16u;
+                if (seqAdvanced || cursorChanged) {
+                    auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncode).count();
+                    auto targetUs = curMinInterval.count();
+                    if (targetUs > elapsedUs) {
+                        uint32_t remMs = static_cast<uint32_t>((targetUs - elapsedUs + 999) / 1000);
+                        waitMs = std::clamp<uint32_t>(remMs, 1u, 16u);
+                    } else {
+                        waitMs = 1u;
+                    }
+                }
+                cap.wait_for_frame_or_wake(lastSeq, curWakeSeq, waitMs);
                 continue;
             }
 
@@ -2350,6 +2478,12 @@ private:
             if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
+            }
+            lastWakeSeq = curWakeSeq;
+            lastEncCursorVis = effCurVis;
+            if (effCurVis) {
+                lastEncCursorPt = curCi.ptScreenPos;
+                lastEncCursorH = curCi.hCursor;
             }
             if (!isWindow && secTrans.has_pending_post_unlock_verify()) {
                 int retriesBefore = secTrans.postSecureVerifyRetriesLeft;
@@ -2440,6 +2574,7 @@ private:
                 framesSent++;
                 lastSeq = seq;
                 lastEncode = now;
+                udpTarget->lastVideoFrameSentMs.store(now_steady_ms(), std::memory_order_relaxed);
 
                 perfFrames++;
                 perfEncUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(tEnc1 - tEnc0).count());
@@ -2495,6 +2630,9 @@ private:
 
         std::atomic<bool> sessionAlive{ true };
         std::string audioKey = clientIp + "|audio";
+        auto endsWithAudio = [](const std::string& k) {
+            return k.size() >= 6 && k.compare(k.size() - 6, 6, "|audio") == 0;
+        };
         struct AudioSessionGuard {
             std::mutex& mtx;
             std::vector<ActiveStream>& list;
@@ -2520,7 +2658,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
-                if (existing.key == audioKey) {
+                if (existing.key == audioKey || endsWithAudio(existing.key)) {
                     existing.alive->store(false);
                     shutdown(existing.sock, SD_BOTH);
                 }
@@ -2529,13 +2667,20 @@ private:
             audioGuard.registered = true;
         }
 
-        DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d",
-                         clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
+        // Serialize Windows audio endpoint switching/restoration across rapid reconnects so the
+        // outgoing session's ~ScopedAudioEndpointSwitch::restore_all() finishes before the next opens.
+        {
+            std::unique_lock<std::mutex> audioExecLock(m_audioExecMutex);
+            if (sessionAlive.load() && !m_stop.load()) {
+                DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d",
+                                 clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
 
-        ScopedThreadQoS audioQos(THREAD_PRIORITY_HIGHEST);
-        AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
+                ScopedThreadQoS audioQos(THREAD_PRIORITY_HIGHEST);
+                AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
 
-        DESK2XR_LOG_INFO("[audio] Session ended (%s)", clientIp.c_str());
+                DESK2XR_LOG_INFO("[audio] Session ended (%s)", clientIp.c_str());
+            }
+        }
     }
 
     void refresh_any_video_stream_focused_locked() {
@@ -2569,7 +2714,8 @@ private:
         }
     }
 
-    void handle_kb_bridge_session(SOCKET s, const std::string& clientIp, int adbPort = 0) {
+    void handle_kb_bridge_session(SOCKET s, const std::string& clientIp, int adbPort = 0,
+                                  int mousePct = 100, int wheelPct = 100) {
         std::string resolvedLang = resolve_host_lang(ui_lang());
         std::string adbPath = m_usbBridge.status().adb_path;
         PcKeyboardBridgeSession::run(
@@ -2580,8 +2726,77 @@ private:
             [this]() { return is_any_video_stream_focused(); },
             adbPath,
             [this]() { clear_all_video_stream_focus(); },
-            adbPort
+            adbPort,
+            mousePct,
+            wheelPct
         );
+    }
+
+    void handle_xr_view_session(SOCKET s, const std::string& target, const std::string& clientIp) {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        std::string adbPath = m_usbBridge.status().adb_path;
+        m_xrViewCtrl.handle_http_session(s, target, clientIp, adbPath, m_stop);
+    }
+
+    DisplayStreamHealthSnapshot probe_display_stream_health() {
+        DisplayStreamHealthSnapshot snap{};
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+        snap.raw_secure_desktop = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
+                                  is_input_desktop_non_default();
+        snap.secure_control_operational = SysBridgeClient::instance().is_secure_desktop_control_allowed() &&
+                                          SysBridgeClient::instance().is_available();
+
+        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+        for (const auto& st : m_activeStreams) {
+            if (!st.isVideo || !st.alive || !st.alive->load(std::memory_order_relaxed) || !st.udpTarget) continue;
+            if (st.udpTarget->isWindowStream.load(std::memory_order_relaxed)) continue;
+            const int64_t lastSent = st.udpTarget->lastVideoFrameSentMs.load(std::memory_order_relaxed);
+            if (lastSent <= 0 || (nowMs - lastSent) > 2500) continue;
+            if (st.udpTarget->useProtoV2.load(std::memory_order_relaxed)) {
+                const int64_t lastAck = st.udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed);
+                if (lastAck <= 0 || (nowMs - lastAck) > 3000) continue;
+            }
+            snap.healthy_monitor_streams++;
+            const int64_t lastSecSent = st.udpTarget->lastSecureFrameSentMs.load(std::memory_order_relaxed);
+            if (lastSecSent > 0 && (nowMs - lastSecSent) <= 2500) {
+                snap.healthy_secure_monitor_streams++;
+            }
+        }
+        return snap;
+    }
+
+    void disconnect_xr_on_safety_fallback(const char* reason) {
+        PcKeyboardBridgeSession::request_stop_from_host();
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (auto& st : m_activeStreams) {
+                if (st.isVideo && st.alive) {
+                    st.alive->store(false);
+                    shutdown(st.sock, SD_BOTH);
+                }
+            }
+            refresh_any_video_stream_focused_locked();
+        }
+        PcKeyboardBridgeSession::notify_stream_focus_changed();
+        DESK2XR_LOG_INFO("[server] Disconnected active video streams & released input hooks on safety fallback (%s)",
+                         reason ? reason : "unknown");
+    }
+
+    void ensure_physical_display_before_uac_if_needed(const char* actionName, bool forceAlways) {
+        const bool hiddenPhys = m_displayMgr.is_ar_only_mode() || ScreenToolsManager::instance().is_blackout_enabled();
+        if (!hiddenPhys) return;
+        const bool secReady = !forceAlways &&
+                              SysBridgeClient::instance().is_secure_desktop_control_allowed() &&
+                              SysBridgeClient::instance().is_available();
+        if (!secReady) {
+            DESK2XR_LOG_WARN("[setup] Pre-emptively restoring physical display before UAC action '%s' (secure_xr_ready=%d)",
+                             actionName ? actionName : "", secReady ? 1 : 0);
+            std::string err;
+            m_displayMgr.disconnect_to_normal_physical(err);
+            disconnect_xr_on_safety_fallback(actionName);
+        }
     }
 
     struct UdpStreamTarget {
@@ -2592,6 +2807,10 @@ private:
         std::atomic<int64_t> lastInputMs{ 0 };
         std::atomic<bool> showingSecure{ false };
         std::atomic<bool> isWindowStream{ false };
+        std::atomic<bool> useProtoV2{ false };
+        std::atomic<int64_t> lastVideoFrameSentMs{ 0 };
+        std::atomic<int64_t> lastSecureFrameSentMs{ 0 };
+        std::atomic<int64_t> lastClientFrameAckMs{ 0 };
         bool encEnabled = false;
         std::mutex udpCryptoMtx;
         InputAesGcmCipher udpCipher;
@@ -2603,6 +2822,25 @@ private:
         RECT secureCapRect{};
         uint32_t secureStreamW = 0;
         uint32_t secureStreamH = 0;
+        std::mutex wakeMtx;
+        std::function<void()> wakeCaptureFn;
+
+        void set_capture_wake_fn(std::function<void()> fn) {
+            std::lock_guard<std::mutex> lk(wakeMtx);
+            wakeCaptureFn = std::move(fn);
+        }
+        void clear_capture_wake_fn() {
+            std::lock_guard<std::mutex> lk(wakeMtx);
+            wakeCaptureFn = nullptr;
+        }
+        void notify_capture_wake() {
+            std::function<void()> fn;
+            {
+                std::lock_guard<std::mutex> lk(wakeMtx);
+                fn = wakeCaptureFn;
+            }
+            if (fn) fn();
+        }
     };
 
     HostConfig m_cfg;
@@ -2621,6 +2859,7 @@ private:
         std::shared_ptr<UdpStreamTarget> udpTarget;
     };
     std::mutex m_sessionsMutex;
+    std::mutex m_audioExecMutex;
     std::vector<ActiveStream> m_activeStreams;
     std::atomic<bool> m_anyVideoStreamFocused{ false };
     uint16_t m_tcpPort;
@@ -2632,7 +2871,11 @@ private:
     TouchInjector m_touchInjector;
     DeckModifierController m_deckCtrl;
     GamepadController m_gamepadCtrl;
+    XrViewSessionController m_xrViewCtrl;
     std::atomic<uint64_t> m_lastGamepadStreamId{ 0 };
+    std::atomic<uint64_t> m_lastControlStreamId{ 0 };
+    std::atomic<uint64_t> m_auraVoiceTriggerSeq{ 0 };
+    std::atomic<bool> m_auraWinHVoiceEnabled{ false };
     std::atomic<uint64_t> m_nextStreamSessionId{ 1 };
     SOCKET m_listenSock = INVALID_SOCKET;
     SOCKET m_udpSock = INVALID_SOCKET;

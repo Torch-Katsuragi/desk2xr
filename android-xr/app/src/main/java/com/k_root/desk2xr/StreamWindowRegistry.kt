@@ -313,6 +313,20 @@ object StreamWindowRegistry {
         notifyListeners()
     }
 
+    fun broadcastWinHInterceptSetting(enabled: Boolean) {
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act)) {
+                act.enqueueWinHInterceptControl(enabled)
+                act.runOnUiThread {
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        act.refreshQuickDeckVoiceState()
+                    }
+                }
+            }
+        }
+    }
+
     fun activeHostEndpoints(): List<ClipboardSyncCoordinator.SyncHostEndpoint> {
         val byKey = LinkedHashMap<String, ClipboardSyncCoordinator.SyncHostEndpoint>()
         for (ref in active.values) {

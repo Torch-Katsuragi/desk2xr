@@ -499,6 +499,30 @@ class MonitorSettingsPageController(
                             bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
                         }
                     }
+                    if (PcKeyboardBridge.isRunning || XrDeveloperModeHelper.isDeveloperOptionsEnabled(activity)) {
+                        addSliderRow(
+                            title = s.pcKbMouseSpeedTitle,
+                            value = PcKeyboardBridge.getMouseSpeedPct(activity),
+                            minValue = 25,
+                            maxValue = 300,
+                            stepValue = 5,
+                            referenceValue = 100,
+                        ) { pct, persist ->
+                            val liveWheel = PcKeyboardBridge.getWheelSpeedPct(activity)
+                            PcKeyboardBridge.setSensitivityPrefs(activity, pct, liveWheel, persist = persist)
+                        }
+                        addSliderRow(
+                            title = s.pcKbWheelSpeedTitle,
+                            value = PcKeyboardBridge.getWheelSpeedPct(activity),
+                            minValue = 25,
+                            maxValue = 250,
+                            stepValue = 5,
+                            referenceValue = 100,
+                        ) { pct, persist ->
+                            val liveMouse = PcKeyboardBridge.getMouseSpeedPct(activity)
+                            PcKeyboardBridge.setSensitivityPrefs(activity, liveMouse, pct, persist = persist)
+                        }
+                    }
                 }
                 pane.addSection(s.monitorSecKeyboard) {
                     val quickDeckOn = MonitorControlPrefs.isQuickDeckEnabled(activity, "monitor", monitor.id, hostKey)

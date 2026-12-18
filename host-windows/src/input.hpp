@@ -70,9 +70,10 @@ inline bool normalize_ps2_scancode_extended(uint16_t vk, uint16_t rawScanCode, b
     return isExtended;
 }
 
-// In non-KEYEVENTF_SCANCODE (wVk) mode, Windows kbd tables define VK_RSHIFT with KBDEXT.
+// In non-KEYEVENTF_SCANCODE (wVk) mode, Windows kbd tables define VK_RSHIFT,
+// VK_LWIN, and VK_RWIN with KBDEXT.
 inline bool normalize_vk_mode_extended(uint16_t vk, bool isExtended) {
-    if (vk == VK_RSHIFT) return true;
+    if (vk == VK_RSHIFT || vk == VK_LWIN || vk == VK_RWIN) return true;
     if (vk == VK_LSHIFT || vk == VK_SHIFT) return false;
     return isExtended;
 }
@@ -156,6 +157,14 @@ public:
     bool is_held_id(uint32_t id) {
         std::lock_guard<std::mutex> lk(m_mtx);
         return std::any_of(m_held.begin(), m_held.end(), [id](const Entry& e) { return e.id == id; });
+    }
+
+    bool is_win_held() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::any_of(m_held.begin(), m_held.end(), [](const Entry& e) {
+            return e.vk == VK_LWIN || e.vk == VK_RWIN ||
+                   (e.useScanCode && e.extended && (e.scanCode == 0x5Bu || e.scanCode == 0x5Cu));
+        });
     }
 
     bool pop_key_id(uint32_t id, bool& outSentViaSys) {
@@ -290,8 +299,9 @@ public:
             case D2X_ACT_UNDO:       chordMods = D2X_MOD_CTRL; primVk = 'Z'; break;
             case D2X_ACT_REDO:       chordMods = D2X_MOD_CTRL; primVk = 'Y'; break;
             case D2X_ACT_SELECT_ALL: chordMods = D2X_MOD_CTRL; primVk = 'A'; break;
-            case D2X_ACT_SNIP:       chordMods = static_cast<uint8_t>(D2X_MOD_WIN | D2X_MOD_SHIFT); primVk = 'S'; break;
-            case D2X_ACT_TASK_VIEW:  chordMods = D2X_MOD_WIN; primVk = VK_TAB; break;
+            case D2X_ACT_SNIP:         chordMods = static_cast<uint8_t>(D2X_MOD_WIN | D2X_MOD_SHIFT); primVk = 'S'; break;
+            case D2X_ACT_TASK_VIEW:    chordMods = D2X_MOD_WIN; primVk = VK_TAB; break;
+            case D2X_ACT_VOICE_TYPING: chordMods = D2X_MOD_WIN; primVk = 'H'; break;
             default: return;
         }
 
@@ -357,7 +367,8 @@ private:
         inp.type = INPUT_KEYBOARD;
         inp.ki.wVk = vk;
         inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-        inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (vk == VK_RMENU ? KEYEVENTF_EXTENDEDKEY : 0);
+        const bool isExtVk = (vk == VK_RMENU || vk == VK_RCONTROL || vk == VK_LWIN || vk == VK_RWIN);
+        inp.ki.dwFlags = (isDown ? 0 : KEYEVENTF_KEYUP) | (isExtVk ? KEYEVENTF_EXTENDEDKEY : 0);
         send_inputs_smart(&inp, 1);
     }
 
@@ -415,8 +426,30 @@ inline void inject_key_event(uint16_t vk, bool isDown, bool isExtended, HeldKeys
     // Hardware ScanCode-first injection: lets the target OS keyboard layout driver
     // (JIS, US, Korean, European ISO/Dead-Keys/AltGr, etc.) process the physical key natively.
     // Exclude VK_PAUSE (0x13) and VK_NUMLOCK (0x90) which share PS/2 Set 1 scanCode 0x45.
+    // Also route Win (VK_LWIN/VK_RWIN) and Win-chorded keys through VK mode so Windows shell
+    // RegisterHotKey shortcuts (e.g. Win+H Voice Typing) fire reliably.
+    bool winChordActive = (vk == VK_LWIN || vk == VK_RWIN || tracker.is_win_held() ||
+                           (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0));
     bool useHardwareScan = (rawScanCode > 0 && rawScanCode <= 0xFF &&
-                            vk != VK_PAUSE && vk != VK_NUMLOCK);
+                            vk != VK_PAUSE && vk != VK_NUMLOCK &&
+                            !(winChordActive && vk >= 1 && vk <= 254));
+    if (useHardwareScan && !isDown && vk >= 1 && vk <= 254) {
+        bool hwExtCheck = normalize_ps2_scancode_extended(vk, rawScanCode, isExtended);
+        uint32_t scanIdCheck = HeldKeysTracker::make_id(vk, hwExtCheck, rawScanCode, true);
+        if (!tracker.is_held_id(scanIdCheck)) {
+            bool vkExtCheck = normalize_vk_mode_extended(vk, isExtended);
+            HWND fgCheck = GetForegroundWindow();
+            DWORD fgTidCheck = fgCheck ? GetWindowThreadProcessId(fgCheck, nullptr) : 0;
+            HKL fgHklCheck = GetKeyboardLayout(fgTidCheck);
+            WORD vkScanCheck = static_cast<WORD>(
+                fgHklCheck ? MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, fgHklCheck)
+                           : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
+            );
+            if (tracker.is_held_id(HeldKeysTracker::make_id(vk, vkExtCheck, vkScanCheck, false))) {
+                useHardwareScan = false;
+            }
+        }
+    }
     bool isJisToggle = is_jis_toggle_tap_vk(vk);
     if (useHardwareScan) {
         bool hwExtended = normalize_ps2_scancode_extended(vk, rawScanCode, isExtended);
@@ -536,6 +569,32 @@ inline bool test_jis_shift_and_toggle_guard_self_test() {
     bool shiftSys = false;
     uint32_t shiftId = HeldKeysTracker::make_id(VK_LSHIFT, false, 0x2A, true);
     if (!trk.pop_key_id(shiftId, shiftSys) || !shiftSys || trk.held_count() != 0) return false;
+
+    // 5. Win (VK_LWIN / VK_RWIN) extended-key normalization, is_win_held, and D2X_ACT_VOICE_TYPING chord
+    if (!normalize_vk_mode_extended(VK_LWIN, false) || !normalize_vk_mode_extended(VK_RWIN, false)) return false;
+    trk.set_key(VK_LWIN, true, true, 0x5B, false, false, false);
+    if (!trk.is_win_held()) return false;
+    bool dummySys = false;
+    trk.pop_key_id(HeldKeysTracker::make_id(VK_LWIN, true, 0x5B, false), dummySys);
+    if (trk.is_win_held()) return false;
+    trk.set_key(0, true, true, 0x5B, true, false, false);
+    if (!trk.is_win_held()) return false;
+    trk.pop_key_id(HeldKeysTracker::make_id(0, true, 0x5B, true), dummySys);
+    if (trk.is_win_held()) return false;
+
+    std::vector<std::pair<uint16_t, bool>> emitted;
+    DeckModifierController deck([&](uint16_t vk, bool down) {
+        emitted.emplace_back(vk, down);
+    });
+    deck.execute_action(D2X_ACT_VOICE_TYPING, 0, 0, std::chrono::steady_clock::now());
+    if (emitted.size() != 4 ||
+        emitted[0] != std::make_pair<uint16_t, bool>(VK_LWIN, true) ||
+        emitted[1] != std::make_pair<uint16_t, bool>('H', true) ||
+        emitted[2] != std::make_pair<uint16_t, bool>('H', false) ||
+        emitted[3] != std::make_pair<uint16_t, bool>(VK_LWIN, false) ||
+        deck.held_mask() != 0) {
+        return false;
+    }
     return true;
 }
 
@@ -876,11 +935,17 @@ public:
                     inject_batch_locked(-1, 0);
                 }
             }
-            TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
+            bool useStartForVis = (m_slots[idx].mouseFallback && m_slots[idx].gesture != FallbackGesture::LeftDrag);
+            int effPx = useStartForVis ? m_slots[idx].startPx : px;
+            int effPy = useStartForVis ? m_slots[idx].startPy : py;
+            TouchCursorVisibility::instance().on_touch_event(effPx, effPy, total_active_slots_locked());
         } else if (cmd == KDI_CMD_TOUCH_UP) {
             int idx = find_slot_locked(sessionId, clientSlot);
             if (idx < 0) return;
             bool movedBeforeUp = (px != m_slots[idx].px || py != m_slots[idx].py);
+            bool useStartForVis = (m_slots[idx].mouseFallback && m_slots[idx].gesture != FallbackGesture::LeftDrag);
+            int effPx = useStartForVis ? m_slots[idx].startPx : px;
+            int effPy = useStartForVis ? m_slots[idx].startPy : py;
             m_slots[idx].px = px;
             m_slots[idx].py = py;
             m_slots[idx].normX = normX;
@@ -894,7 +959,7 @@ public:
                 DestroySyntheticPointerDevice(m_device);
                 m_device = nullptr;
             }
-            TouchCursorVisibility::instance().on_touch_event(px, py, total_active_slots_locked());
+            TouchCursorVisibility::instance().on_touch_event(effPx, effPy, total_active_slots_locked());
         }
     }
 

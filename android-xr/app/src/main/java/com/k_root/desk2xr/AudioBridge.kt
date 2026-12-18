@@ -11,6 +11,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -27,6 +28,9 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 object AudioBridge {
     private const val TAG = "Desk2XRAudio"
@@ -38,6 +42,7 @@ object AudioBridge {
 
     private val sessions = ConcurrentHashMap<String, HostAudioSession>()
     private val volumeByHost = ConcurrentHashMap<String, Int>()
+    private val micGainByHost = ConcurrentHashMap<String, Int>()
     private val primaryMonitorByHost = ConcurrentHashMap<String, String>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -55,6 +60,16 @@ object AudioBridge {
     @Volatile
     var defaultVolumePercent: Int = 100
         private set
+
+    @Volatile
+    var defaultMicGainPercent: Int = 100
+        private set
+
+    @Volatile
+    private var liveMicMeterLevel: Float = 0f
+
+    @Volatile
+    private var liveMicMeterAtUptimeMs: Long = 0L
 
     @Volatile
     var mutePcOn: Boolean = true
@@ -144,6 +159,51 @@ object AudioBridge {
         if (notify) {
             notifyListeners()
         }
+    }
+
+    fun getMicGainPercent(hostKey: String = ""): Int {
+        if (hostKey.isNotEmpty()) {
+            micGainByHost[hostKey]?.let { return it }
+        }
+        return defaultMicGainPercent
+    }
+
+    fun setMicGainPercent(pct: Int, hostKey: String = "", notify: Boolean = true) {
+        val clamped = pct.coerceIn(0, 200)
+        if (hostKey.isNotEmpty()) {
+            micGainByHost[hostKey] = clamped
+            lastSelectedHostId = hostKey
+        } else {
+            defaultMicGainPercent = clamped
+        }
+        if (notify) {
+            notifyListeners()
+        }
+    }
+
+    fun getSpeakerMeterLevel(hostKey: String): Float {
+        if (hostKey.isEmpty()) return 0f
+        val s = sessions[hostKey] ?: return 0f
+        if (!s.speakerOn) return 0f
+        val ageMs = SystemClock.uptimeMillis() - s.lastSpkMeterUptimeMs
+        if (ageMs > 240L) return 0f
+        return s.liveSpkMeterLevel.coerceIn(0f, 1f)
+    }
+
+    fun getMicMeterLevel(hostKey: String): Float {
+        if (hostKey.isEmpty()) return 0f
+        val s = sessions[hostKey] ?: return 0f
+        if (!s.micOn || activeMicHostKey != hostKey) return 0f
+        val ageMs = SystemClock.uptimeMillis() - liveMicMeterAtUptimeMs
+        if (ageMs > 240L) return 0f
+        return liveMicMeterLevel.coerceIn(0f, 1f)
+    }
+
+    private fun computePerceptualMeterLevel(rmsNorm: Float, peakNorm: Float): Float {
+        val env = maxOf(rmsNorm * 2.1f, peakNorm * 0.82f)
+        if (env <= 0.0028f) return 0f
+        val db = 20.0f * log10(env.coerceIn(0.0001f, 1.5f))
+        return ((db + 48.0f) / 46.0f).coerceIn(0f, 1f)
     }
 
     fun setMutePcPref(mute: Boolean) {
@@ -290,6 +350,74 @@ object AudioBridge {
     }
 
     @SuppressLint("MissingPermission")
+    private fun openBestMicAudioRecord(): Pair<AudioRecord, Int>? {
+        val framesPerChunk = SAMPLE_RATE / 50
+        val minMonoBytes = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(framesPerChunk * 2 * 4)
+
+        val quadMask = 0x0F // XREAL AURA USB quad mic (AUDIO_CHANNEL_INDEX_MASK_4 = 0x8000000F)
+        val quadSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (src in quadSources) {
+            var candidate: AudioRecord? = null
+            try {
+                val fmt = AudioFormat.Builder()
+                    .setSampleRate(SAMPLE_RATE)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelIndexMask(quadMask)
+                    .build()
+                candidate = AudioRecord.Builder()
+                    .setAudioSource(src)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(minMonoBytes * 4)
+                    .build()
+                if (candidate.state == AudioRecord.STATE_INITIALIZED && candidate.channelCount == 4) {
+                    Log.i(TAG, "Opened 4ch quad mic AudioRecord (source=$src)")
+                    return candidate to 4
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                candidate?.release()
+            } catch (_: Throwable) {
+            }
+        }
+
+        val monoSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
+        )
+        for (src in monoSources) {
+            var candidate: AudioRecord? = null
+            try {
+                candidate = AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minMonoBytes
+                )
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "Opened 1ch mic AudioRecord (source=$src)")
+                    return candidate to 1
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                candidate?.release()
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    @SuppressLint("MissingPermission")
     private fun syncSharedMicCapture() {
         synchronized(micLifecycleLock) {
             val targetSession = activeMicHostKey.takeIf { it.isNotEmpty() }
@@ -326,51 +454,117 @@ object AudioBridge {
             sharedMicThread = thread(name = "Desk2XR-Mic-Shared", isDaemon = true) {
                 var rec: AudioRecord? = null
                 try {
-                    val minBuf = AudioRecord.getMinBufferSize(
-                        SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT
-                    ).coerceAtLeast(MIC_CHUNK_BYTES * 4)
-                    rec = AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        SAMPLE_RATE,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf
-                    )
-                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                        rec.release()
-                        rec = AudioRecord(
-                            MediaRecorder.AudioSource.MIC,
-                            SAMPLE_RATE,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            minBuf
-                        )
-                    }
-                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    val opened = openBestMicAudioRecord()
+                    if (opened == null) {
                         Log.w(TAG, "Shared AudioRecord init failed")
                         return@thread
                     }
+                    rec = opened.first
+                    val chCount = opened.second.coerceAtLeast(1)
+                    val framesPerChunk = MIC_CHUNK_BYTES / 2
+                    val totalShorts = framesPerChunk * chCount
+                    val rawSamples = ShortArray(totalShorts)
+                    val monoWork = FloatArray(framesPerChunk)
+                    val chSmoothEnergy = FloatArray(chCount)
+                    var activeCh = 0
+                    var curGain = 1.0f
+
                     rec.startRecording()
-                    Log.i(TAG, "Shared AudioRecord started")
+                    Log.i(TAG, "Shared AudioRecord started (ch=$chCount)")
                     val frame = ByteArray(8 + MIC_CHUNK_BYTES)
                     val hdrBuf = ByteBuffer.wrap(frame, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
                     while (!stopFlag.get()) {
                         var off = 0
-                        while (off < MIC_CHUNK_BYTES && !stopFlag.get()) {
-                            val r = rec.read(frame, 8 + off, MIC_CHUNK_BYTES - off)
+                        while (off < totalShorts && !stopFlag.get()) {
+                            val r = rec.read(rawSamples, off, totalShorts - off, AudioRecord.READ_BLOCKING)
                             if (r <= 0) break
                             off += r
                         }
-                        if (off <= 0 || stopFlag.get()) continue
+                        if (off < chCount || stopFlag.get()) continue
+                        val gotFrames = off / chCount
+
+                        val prevCh = activeCh
+                        if (chCount > 1) {
+                            val sumSq = FloatArray(chCount)
+                            for (f in 0 until gotFrames) {
+                                val base = f * chCount
+                                for (c in 0 until chCount) {
+                                    val v = rawSamples[base + c].toFloat()
+                                    sumSq[c] += v * v
+                                }
+                            }
+                            var bestCh = prevCh
+                            for (c in 0 until chCount) {
+                                val meanSq = sumSq[c] / gotFrames.toFloat()
+                                chSmoothEnergy[c] = chSmoothEnergy[c] * 0.82f + meanSq * 0.18f
+                                if (chSmoothEnergy[c] > chSmoothEnergy[bestCh]) {
+                                    bestCh = c
+                                }
+                            }
+                            if (bestCh != prevCh &&
+                                chSmoothEnergy[bestCh] > chSmoothEnergy[prevCh] * 1.35f + 25.0f
+                            ) {
+                                activeCh = bestCh
+                            }
+                        }
+
+                        var monoSumSq = 0.0f
+                        var peak = 0.0f
+                        val crossfade = (chCount > 1 && activeCh != prevCh && gotFrames > 1)
+                        for (f in 0 until gotFrames) {
+                            val base = f * chCount
+                            val s = if (crossfade) {
+                                val t = f.toFloat() / (gotFrames - 1).toFloat()
+                                rawSamples[base + prevCh].toFloat() * (1.0f - t) +
+                                    rawSamples[base + activeCh].toFloat() * t
+                            } else {
+                                rawSamples[base + activeCh].toFloat()
+                            }
+                            monoWork[f] = s
+                            monoSumSq += s * s
+                            val asVal = abs(s)
+                            if (asVal > peak) peak = asVal
+                        }
+
+                        val rms = sqrt(monoSumSq / gotFrames.toFloat())
+                        val speechGain = (11000.0f / peak.coerceAtLeast(3200.0f)).coerceIn(1.0f, 3.4f)
+                        val targetGain = when {
+                            rms <= 28.0f -> 1.0f
+                            rms < 90.0f -> 1.0f + (speechGain - 1.0f) * ((rms - 28.0f) / 62.0f)
+                            else -> speechGain
+                        }
+
+                        val dstKey = activeMicHostKey
+                        val userMicGain = userVolumeToLinearGain(getMicGainPercent(dstKey))
+                        var outSumSq = 0.0f
+                        var outPeak = 0.0f
+                        for (f in 0 until gotFrames) {
+                            curGain += (targetGain - curGain) * 0.008f
+                            var v = monoWork[f] * curGain * userMicGain
+                            val av = abs(v)
+                            if (av > 24000.0f) {
+                                val sgn = if (v >= 0.0f) 1.0f else -1.0f
+                                v = sgn * (24000.0f + 8767.0f * tanh((av - 24000.0f) / 8767.0f))
+                            }
+                            val pcm = v.toInt().coerceIn(-32768, 32767)
+                            val pNorm = abs(pcm.toFloat()) / 32768.0f
+                            outSumSq += pNorm * pNorm
+                            if (pNorm > outPeak) outPeak = pNorm
+                            val bOff = 8 + f * 2
+                            frame[bOff] = (pcm and 0xFF).toByte()
+                            frame[bOff + 1] = ((pcm ushr 8) and 0xFF).toByte()
+                        }
+                        val outRms = sqrt(outSumSq / gotFrames.toFloat())
+                        liveMicMeterLevel = computePerceptualMeterLevel(outRms, outPeak)
+                        liveMicMeterAtUptimeMs = SystemClock.uptimeMillis()
+
+                        val payloadBytes = gotFrames * 2
                         hdrBuf.putInt(0, KDA1_MAGIC)
                         hdrBuf.putShort(4, TYPE_MIC.toShort())
-                        hdrBuf.putShort(6, off.toShort())
-                        val dstKey = activeMicHostKey
+                        hdrBuf.putShort(6, payloadBytes.toShort())
                         val dst = if (dstKey.isNotEmpty()) sessions[dstKey] else null
                         if (dst != null && dst.micOn) {
-                            dst.sendMicFrame(frame, 8 + off)
+                            dst.sendMicFrame(frame, 8 + payloadBytes)
                         }
                     }
                 } catch (t: Throwable) {
@@ -386,6 +580,7 @@ object AudioBridge {
                         rec?.release()
                     } catch (_: Throwable) {
                     }
+                    liveMicMeterLevel = 0f
                     Log.i(TAG, "Shared AudioRecord released")
                 }
             }
@@ -416,6 +611,12 @@ object AudioBridge {
 
         @Volatile
         private var boundTrackCtxRef: WeakReference<Context>? = null
+
+        @Volatile
+        var liveSpkMeterLevel: Float = 0f
+
+        @Volatile
+        var lastSpkMeterUptimeMs: Long = 0L
 
         private val dspState = HostAudioDspState()
 
@@ -621,7 +822,9 @@ object AudioBridge {
                                 track = createAudioTrack()
                             }
                             val vol = getVolumePercent(hostKey)
-                            processStereoLoudnessAndLimit(payloadBuf, plen, vol, autoNormalizeOn, dspState)
+                            val spkLvl = processStereoLoudnessAndLimit(payloadBuf, plen, vol, autoNormalizeOn, dspState)
+                            liveSpkMeterLevel = spkLvl
+                            lastSpkMeterUptimeMs = SystemClock.uptimeMillis()
                             track?.write(payloadBuf, 0, plen)
                         }
                     }
@@ -630,6 +833,7 @@ object AudioBridge {
                         Log.w(TAG, "Audio loop error for $hostKey: ${t.message}")
                     }
                 } finally {
+                    liveSpkMeterLevel = 0f
                     synchronized(writeLock) {
                         activeOut = null
                     }
@@ -725,18 +929,29 @@ object AudioBridge {
         volPct: Int,
         autoNorm: Boolean,
         st: HostAudioDspState
-    ) {
+    ): Float {
         val frames = byteLen / 4
-        if (frames <= 0) return
+        if (frames <= 0) return 0f
         if (volPct <= 0) {
             java.util.Arrays.fill(buf, 0, byteLen, 0.toByte())
             st.prevBlockGain = 0f
-            return
+            return 0f
         }
         if (!autoNorm && volPct == 100) {
             st.prevBlockGain = 1.0f
             st.limEnv = 1.0f
-            return
+            var sumSq = 0.0f
+            var peak = 0f
+            for (f in 0 until frames) {
+                val idx = f * 4
+                val lNorm = abs(((buf[idx + 1].toInt() shl 8) or (buf[idx].toInt() and 0xFF)).toFloat()) / 32768f
+                val rNorm = abs(((buf[idx + 3].toInt() shl 8) or (buf[idx + 2].toInt() and 0xFF)).toFloat()) / 32768f
+                sumSq += lNorm * lNorm + rNorm * rNorm
+                val m = maxOf(lNorm, rNorm)
+                if (m > peak) peak = m
+            }
+            val rms = sqrt(sumSq / (frames * 2.0f))
+            return computePerceptualMeterLevel(rms, peak)
         }
 
         // Pass 1: Measure active stereo RMS & block peak
@@ -787,6 +1002,8 @@ object AudioBridge {
 
         // Pass 2: Interpolated gain + stereo-linked instant-attack / smooth-release peak limiter
         var limEnv = st.limEnv
+        var outSumSq = 0.0f
+        var outPeak = 0f
         for (f in 0 until frames) {
             val idx = f * 4
             val g = startGain + gainStep * f
@@ -803,11 +1020,18 @@ object AudioBridge {
             }
             val lOut = (lScaled * limEnv).toInt().coerceIn(-32768, 32767)
             val rOut = (rScaled * limEnv).toInt().coerceIn(-32768, 32767)
+            val lOutNorm = abs(lOut.toFloat()) / 32768f
+            val rOutNorm = abs(rOut.toFloat()) / 32768f
+            outSumSq += lOutNorm * lOutNorm + rOutNorm * rOutNorm
+            val pOut = maxOf(lOutNorm, rOutNorm)
+            if (pOut > outPeak) outPeak = pOut
             buf[idx] = (lOut and 0xFF).toByte()
             buf[idx + 1] = ((lOut ushr 8) and 0xFF).toByte()
             buf[idx + 2] = (rOut and 0xFF).toByte()
             buf[idx + 3] = ((rOut ushr 8) and 0xFF).toByte()
         }
         st.limEnv = limEnv
+        val outRms = sqrt(outSumSq / (frames * 2.0f))
+        return computePerceptualMeterLevel(outRms, outPeak)
     }
 }

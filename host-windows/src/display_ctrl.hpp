@@ -35,6 +35,113 @@
 
 namespace desk2xr {
 
+struct DisplayStreamHealthSnapshot {
+    size_t healthy_monitor_streams = 0;
+    size_t healthy_secure_monitor_streams = 0;
+    bool raw_secure_desktop = false;
+    bool secure_control_operational = false;
+};
+
+struct DisplayVisibilitySafetyEvaluator {
+    static constexpr int64_t kInitialConnectGraceMs       = 18000;
+    static constexpr int64_t kTopologyTransitionGraceMs   = 12000;
+    static constexpr int64_t kStreamLossTimeoutMs         = 12000;
+    static constexpr int64_t kUncontrollableSecureGraceMs = 1200;
+    static constexpr int64_t kStalledSecureStreamGraceMs  = 3500;
+
+    bool activeGuard = false;
+    bool hadHealthyStream = false;
+    int64_t guardEnteredMs = 0;
+    int64_t graceUntilMs = 0;
+    int64_t lastHealthyMs = 0;
+    int64_t secureUnhandledSinceMs = 0;
+
+    void reset() {
+        activeGuard = false;
+        hadHealthyStream = false;
+        guardEnteredMs = 0;
+        graceUntilMs = 0;
+        lastHealthyMs = 0;
+        secureUnhandledSinceMs = 0;
+    }
+
+    void sync_grace_until(int64_t untilMs) {
+        if (untilMs > graceUntilMs) {
+            graceUntilMs = untilMs;
+        }
+    }
+
+    void notify_transition_grace(int64_t nowMs, int64_t durationMs = kTopologyTransitionGraceMs) {
+        sync_grace_until(nowMs + durationMs);
+    }
+
+    const char* evaluate(bool hiddenPhysicalMode, const DisplayStreamHealthSnapshot& snap, int64_t nowMs) {
+        if (!hiddenPhysicalMode) {
+            reset();
+            return nullptr;
+        }
+        if (!activeGuard) {
+            activeGuard = true;
+            hadHealthyStream = false;
+            guardEnteredMs = nowMs;
+            graceUntilMs = std::max(graceUntilMs, nowMs + kInitialConnectGraceMs);
+            lastHealthyMs = nowMs;
+            secureUnhandledSinceMs = 0;
+        }
+
+        // 1. Secure Desktop (UAC / Winlogon / Lock screen) takes top priority so the user is never
+        //    trapped on an unseen/unclickable UAC prompt while physical monitors are detached or blacked out.
+        if (snap.raw_secure_desktop) {
+            bool secureDisplayed = snap.secure_control_operational && (snap.healthy_secure_monitor_streams > 0);
+            if (secureDisplayed) {
+                secureUnhandledSinceMs = 0;
+                hadHealthyStream = true;
+                lastHealthyMs = nowMs;
+                return nullptr;
+            }
+            if (secureUnhandledSinceMs == 0) {
+                secureUnhandledSinceMs = nowMs;
+            }
+            const int64_t limitMs = snap.secure_control_operational
+                ? kStalledSecureStreamGraceMs
+                : kUncontrollableSecureGraceMs;
+            if ((nowMs - secureUnhandledSinceMs) >= limitMs) {
+                reset();
+                return snap.secure_control_operational
+                    ? "secure_desktop_stream_stalled"
+                    : "secure_desktop_uncontrollable_in_xr";
+            }
+            return nullptr;
+        }
+        secureUnhandledSinceMs = 0;
+
+        // 2. Normal desktop monitor delivery + client decode acknowledgement check
+        if (snap.healthy_monitor_streams > 0) {
+            hadHealthyStream = true;
+            lastHealthyMs = nowMs;
+            return nullptr;
+        }
+
+        if (nowMs < graceUntilMs) {
+            return nullptr;
+        }
+
+        if (!hadHealthyStream) {
+            if ((nowMs - guardEnteredMs) >= kInitialConnectGraceMs) {
+                reset();
+                return "initial_monitor_stream_timeout";
+            }
+            return nullptr;
+        }
+
+        if ((nowMs - lastHealthyMs) >= kStreamLossTimeoutMs) {
+            reset();
+            return "monitor_stream_lost_or_stalled";
+        }
+        return nullptr;
+    }
+};
+
 class DisplayTopologyManager {
 public:
     struct SavedPhysMonitor {
@@ -918,6 +1025,22 @@ public:
     void set_on_system_shutdown_callback(std::function<void(bool queryPhase, bool confirmedEnd)> cb) {
         std::lock_guard<std::mutex> lk(m_shutdownCbMtx);
         m_onShutdownCb = std::move(cb);
+    }
+
+    void set_stream_health_callbacks(
+        std::function<DisplayStreamHealthSnapshot()> probeFn,
+        std::function<void(const char* reason)> onFallbackFn
+    ) {
+        std::lock_guard<std::mutex> lk(m_healthCbMtx);
+        m_healthProbeFn = std::move(probeFn);
+        m_onSafetyFallbackFn = std::move(onFallbackFn);
+    }
+
+    void notify_display_transition_grace(int64_t durationMs = DisplayVisibilitySafetyEvaluator::kTopologyTransitionGraceMs) {
+        int64_t untilMs = steady_now_ms() + durationMs;
+        int64_t prev = m_transitionGraceUntilMs.load(std::memory_order_relaxed);
+        while (untilMs > prev &&
+               !m_transitionGraceUntilMs.compare_exchange_weak(prev, untilMs, std::memory_order_relaxed)) {}
     }
 
     bool disconnect_to_normal_physical(std::string& errOut) {
@@ -2267,22 +2390,70 @@ private:
         while (!m_stop.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             if (m_stop.load()) break;
-            if (!m_arOnlyMode.load()) {
+
+            const bool arOnlyNow = m_arOnlyMode.load();
+            const bool blackoutNow = ScreenToolsManager::instance().is_blackout_enabled();
+            if (!m_shuttingDown.load()) {
+                std::function<DisplayStreamHealthSnapshot()> probeFn;
+                std::function<void(const char*)> fallbackFn;
+                {
+                    std::lock_guard<std::mutex> hlk(m_healthCbMtx);
+                    probeFn = m_healthProbeFn;
+                    fallbackFn = m_onSafetyFallbackFn;
+                }
+                if (probeFn) {
+                    bool guardApplicable = blackoutNow;
+                    if (arOnlyNow && !guardApplicable) {
+                        int avP = 0, acP = 0, avV = 0, acV = 0;
+                        if (query_ccd_counts(avP, acP, avV, acV)) {
+                            guardApplicable = (avP > 0);
+                        } else {
+                            guardApplicable = (m_lastObservedAvailPhys > 0);
+                        }
+                    }
+                    if (guardApplicable) {
+                        DisplayStreamHealthSnapshot snap = probeFn();
+                        m_safetyEval.sync_grace_until(m_transitionGraceUntilMs.load(std::memory_order_relaxed));
+                        const char* fbReason = m_safetyEval.evaluate(true, snap, steady_now_ms());
+                        if (fbReason != nullptr) {
+                            DESK2XR_LOG_WARN("[display] Safety failsafe triggered (%s) -> disconnecting XR display lock and restoring physical display(s)",
+                                             fbReason);
+                            std::string fbErr;
+                            disconnect_to_normal_physical(fbErr);
+                            if (fallbackFn) {
+                                fallbackFn(fbReason);
+                            }
+                            continue;
+                        }
+                    } else {
+                        m_safetyEval.reset();
+                    }
+                }
+            }
+
+            if (!arOnlyNow) {
                 if ((++idleTick % 4) != 0) continue;
                 if (ScreenToolsManager::instance().is_blackout_enabled()) {
-                    bool hasActive = (m_activeStreamsFn && m_activeStreamsFn() > 0);
-                    if (hasActive) {
-                        touch_activity();
-                    } else {
-                        auto nowBlk = std::chrono::steady_clock::now();
-                        std::chrono::steady_clock::time_point lastActBlk;
-                        {
-                            std::lock_guard<std::mutex> actLk(m_activityMutex);
-                            lastActBlk = m_lastClientActivity;
-                        }
-                        if ((nowBlk - lastActBlk) > std::chrono::seconds(15)) {
-                            DESK2XR_LOG_INFO("[blackout] Idle timeout (15s without active stream) -> restored physical display visibility");
-                            ScreenToolsManager::instance().clear_blackout();
+                    bool hasProbe = false;
+                    {
+                        std::lock_guard<std::mutex> hlk(m_healthCbMtx);
+                        hasProbe = static_cast<bool>(m_healthProbeFn);
+                    }
+                    if (!hasProbe) {
+                        bool hasActive = (m_activeStreamsFn && m_activeStreamsFn() > 0);
+                        if (hasActive) {
+                            touch_activity();
+                        } else {
+                            auto nowBlk = std::chrono::steady_clock::now();
+                            std::chrono::steady_clock::time_point lastActBlk;
+                            {
+                                std::lock_guard<std::mutex> actLk(m_activityMutex);
+                                lastActBlk = m_lastClientActivity;
+                            }
+                            if ((nowBlk - lastActBlk) > std::chrono::seconds(15)) {
+                                DESK2XR_LOG_INFO("[blackout] Idle timeout (15s without active stream) -> restored physical display visibility");
+                                ScreenToolsManager::instance().clear_blackout();
+                            }
                         }
                     }
                 }
@@ -2329,21 +2500,30 @@ private:
                 continue;
             }
 
-            bool hasActiveStreams = (m_activeStreamsFn && m_activeStreamsFn() > 0);
-            if (hasActiveStreams) {
-                touch_activity();
-            } else {
-                auto now = std::chrono::steady_clock::now();
-                std::chrono::steady_clock::time_point lastAct;
+            {
+                bool hasProbe = false;
                 {
-                    std::lock_guard<std::mutex> lock(m_activityMutex);
-                    lastAct = m_lastClientActivity;
+                    std::lock_guard<std::mutex> hlk(m_healthCbMtx);
+                    hasProbe = static_cast<bool>(m_healthProbeFn);
                 }
-                if ((now - lastAct) > std::chrono::seconds(60)) {
-                    DESK2XR_LOG_INFO("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays");
-                    std::string err;
-                    set_ar_only_mode(false, 0, err);
-                    continue;
+                if (!hasProbe) {
+                    bool hasActiveStreams = (m_activeStreamsFn && m_activeStreamsFn() > 0);
+                    if (hasActiveStreams) {
+                        touch_activity();
+                    } else {
+                        auto now = std::chrono::steady_clock::now();
+                        std::chrono::steady_clock::time_point lastAct;
+                        {
+                            std::lock_guard<std::mutex> lock(m_activityMutex);
+                            lastAct = m_lastClientActivity;
+                        }
+                        if ((now - lastAct) > std::chrono::seconds(60)) {
+                            DESK2XR_LOG_INFO("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays");
+                            std::string err;
+                            set_ar_only_mode(false, 0, err);
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -2460,7 +2640,16 @@ private:
         m_hotkeyTid.store(0);
     }
 
-    void bump_topology_epoch() { m_topologyEpoch.fetch_add(1); }
+    static int64_t steady_now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+    }
+
+    void bump_topology_epoch() {
+        m_topologyEpoch.fetch_add(1);
+        notify_display_transition_grace();
+    }
 
     bool apply_solved_layout_locked(const std::vector<SolvedMonitorRect>& solved, std::string& errOut) {
         if (solved.size() <= 1) return true;
@@ -2615,6 +2804,11 @@ private:
     std::function<size_t()> m_activeStreamsFn;
     std::mutex m_shutdownCbMtx;
     std::function<void(bool, bool)> m_onShutdownCb;
+    std::mutex m_healthCbMtx;
+    std::function<DisplayStreamHealthSnapshot()> m_healthProbeFn;
+    std::function<void(const char*)> m_onSafetyFallbackFn;
+    DisplayVisibilitySafetyEvaluator m_safetyEval;
+    std::atomic<int64_t> m_transitionGraceUntilMs{ 0 };
 
     std::mutex m_mutex;
     std::mutex m_activityMutex;

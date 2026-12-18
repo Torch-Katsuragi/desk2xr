@@ -35,6 +35,8 @@ inline constexpr uint16_t D2X_TYPE_DECK_STATE          = 1u;
 inline constexpr uint16_t D2X_TYPE_DECK_ACTION         = 2u;
 inline constexpr uint16_t D2X_TYPE_GAMEPAD_STATE       = 1u;
 inline constexpr uint16_t D2X_TYPE_GAMEPAD_FEEDBACK    = 2u;
+inline constexpr uint16_t D2X_TYPE_CTRL_SET_WIN_H_HOOK = 1u;
+inline constexpr uint16_t D2X_TYPE_CTRL_OPEN_AURA_VOICE = 2u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_OK            = 0u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_VIGEM_MISSING = 1u;
 inline constexpr uint8_t  D2X_MOD_CTRL  = 0x01u;
@@ -55,6 +57,7 @@ inline constexpr uint8_t  D2X_ACT_SNIP         = 11u;
 inline constexpr uint8_t  D2X_ACT_TASK_VIEW    = 12u;
 inline constexpr uint8_t  D2X_ACT_ENTER        = 13u;
 inline constexpr uint8_t  D2X_ACT_BACKSPACE    = 14u;
+inline constexpr uint8_t  D2X_ACT_VOICE_TYPING = 15u;
 inline constexpr size_t   D2X_V2_MAX_PAYLOAD = 256u;
 
 #pragma pack(push, 1)

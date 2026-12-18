@@ -252,12 +252,15 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
     }
 
     if (registerFirewallWithUac) {
+        std::wstring dstAdb = instDir + L"\\adb\\adb.exe";
         std::wstring fwArgs = L"/c netsh advfirewall firewall delete rule name=\"Desk2XR Host TCP\" >nul 2>&1 & "
                               L"netsh advfirewall firewall delete rule name=\"Desk2XR Host UDP\" >nul 2>&1 & "
                               L"netsh advfirewall firewall delete rule name=\"Desk2XR Host App\" >nul 2>&1 & "
+                              L"netsh advfirewall firewall delete rule name=\"Desk2XR Host ADB\" >nul 2>&1 & "
                               L"netsh advfirewall firewall add rule name=\"Desk2XR Host TCP\" dir=in action=allow protocol=TCP localport=49152 & "
                               L"netsh advfirewall firewall add rule name=\"Desk2XR Host UDP\" dir=in action=allow protocol=UDP localport=49153 & "
-                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host App\" dir=in action=allow program=\"" + dstExe + L"\"";
+                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host App\" dir=in action=allow program=\"" + dstExe + L"\" & "
+                              L"netsh advfirewall firewall add rule name=\"Desk2XR Host ADB\" dir=in action=allow program=\"" + dstAdb + L"\"";
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;

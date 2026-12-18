@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.3.15"
+  #define MyAppVersion "0.3.16"
 #endif
 
 [Setup]
@@ -88,11 +88,11 @@ Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; DestName: "desk2xr-host.e
 #else
 Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif
-Source: "..\build\adb\adb.exe"; DestDir: "{app}\adb"; Flags: ignoreversion
-Source: "..\build\adb\AdbWinApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion
-Source: "..\build\adb\AdbWinUsbApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion
+Source: "..\build\adb\adb.exe"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
+Source: "..\build\adb\AdbWinApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
+Source: "..\build\adb\AdbWinUsbApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
 #if FileExists("..\build\adb\NOTICE.txt")
-Source: "..\build\adb\NOTICE.txt"; DestDir: "{app}\adb"; Flags: ignoreversion
+Source: "..\build\adb\NOTICE.txt"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
 #endif
 Source: "..\..\scripts\Update-VirtualDisplayDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\Install-ViGEmBusDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -110,9 +110,11 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host App"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host ADB"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host TCP"" dir=in action=allow protocol=TCP localport=49152"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host UDP"" dir=in action=allow protocol=UDP localport=49153"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host App"" dir=in action=allow program=""{app}\desk2xr-host.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host ADB"" dir=in action=allow program=""{app}\adb\adb.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "Setting up Virtual Display Driver (MttVDD)..."
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-ViGEmBusDriver.ps1"""; Tasks: installvigem; StatusMsg: "Setting up ViGEmBus Gamepad Driver..."
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
@@ -128,14 +130,45 @@ Filename: "{app}\desk2xr-host.exe"; Parameters: "--restore-displays"; Flags: run
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwTcp"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwUdp"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host App"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwApp"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host ADB"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwAdb"
 
 [Code]
+var
+  gUpdateBundledAdb: Boolean;
+
+function InitializeSetup(): Boolean;
+begin
+  gUpdateBundledAdb := True;
+  Result := True;
+end;
+
+function ShouldInstallBundledAdb(): Boolean;
+begin
+  Result := gUpdateBundledAdb;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  InstAdbPath: String;
 begin
-  if FileExists(ExpandConstant('{app}\adb\adb.exe')) then
-    Exec(ExpandConstant('{app}\adb\adb.exe'), 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  gUpdateBundledAdb := True;
+  InstAdbPath := ExpandConstant('{app}\adb\adb.exe');
+  if FileExists(InstAdbPath) and
+     FileExists(ExpandConstant('{app}\adb\AdbWinApi.dll')) and
+     FileExists(ExpandConstant('{app}\adb\AdbWinUsbApi.dll')) then
+  begin
+    try
+      ExtractTemporaryFile('adb.exe');
+      if SameText(GetSHA256OfFile(InstAdbPath), GetSHA256OfFile(ExpandConstant('{tmp}\adb.exe'))) then
+        gUpdateBundledAdb := False;
+    except
+      gUpdateBundledAdb := True;
+    end;
+  end;
+
+  if gUpdateBundledAdb and FileExists(InstAdbPath) then
+    Exec(InstAdbPath, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('sc.exe', 'stop Desk2XRHostService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM desk2xr-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM Desk2XRHost.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

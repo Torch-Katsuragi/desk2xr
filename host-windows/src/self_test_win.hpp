@@ -33,6 +33,7 @@
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
+#include "xr_view_win.hpp"
 #include "usb_bridge.hpp"
 #include "qos_win.hpp"
 #include "updater_win.hpp"
@@ -376,7 +377,22 @@ inline int run_self_test() {
         std::fprintf(stderr, "FAIL [kb_bridge]: KDK1/UHID/mouse-projection self-test failed\n");
         return 9;
     }
-    std::printf("PASS [kb_bridge]: KDK1 & UHID HID mapping verified\n");
+    {
+        int voiceCbHits = 0;
+        PcKeyboardBridgeSession::set_global_win_h_intercept(true, [&]() { ++voiceCbHits; });
+        if (!PcKeyboardBridgeSession::is_global_win_h_intercept_enabled()) {
+            PcKeyboardBridgeSession::shutdown_global_win_h_watcher();
+            std::fprintf(stderr, "FAIL [kb_bridge]: global Win+H intercept did not enable\n");
+            return 9;
+        }
+        PcKeyboardBridgeSession::dispatch_global_win_h_triggered();
+        PcKeyboardBridgeSession::set_global_win_h_intercept(false);
+        if (voiceCbHits != 1 || PcKeyboardBridgeSession::is_global_win_h_intercept_enabled()) {
+            std::fprintf(stderr, "FAIL [kb_bridge]: global Win+H intercept callback/teardown failed\n");
+            return 9;
+        }
+    }
+    std::printf("PASS [kb_bridge]: KDK1, UHID HID mapping, and global Win+H intercept verified\n");
 
     if (!UhidAdbBridge::run_self_tests()) {
         std::fprintf(stderr, "FAIL [adb]: ADB discovery / XR serial filter / pair validation self-test failed\n");
@@ -899,6 +915,241 @@ inline int run_self_test() {
             return 41;
         }
         std::printf("PASS [TailscaleABR]: CGNAT detection, tier escalation, BDP gating, full 50Mbps AIMD recovery, and static-desktop guard verified\n");
+    }
+
+    // XrView reverse streaming components self-test
+    {
+        const std::string sfSample =
+            "Display 4630946706660803329 (HWC display 0): port=0 pnpId=QCM displayName=\"\"\n"
+            "Display 4626964206039778834 (HWC display 1): port=1 pnpId=MRG displayName=\"HDMI画面\"\n";
+        if (parse_xr_surfaceflinger_display_id(sfSample) != "4626964206039778834" ||
+            parse_xr_surfaceflinger_display_id("Display 123456 (HWC display 0): port=0\n") != "123456" ||
+            !parse_xr_surfaceflinger_display_id("no displays\n").empty()) {
+            std::fprintf(stderr, "FAIL [XrView]: SurfaceFlinger display ID parser failed\n");
+            return 42;
+        }
+        if (!is_valid_xr_view_nonce("0123456789abcdef0123456789abcdef") ||
+            is_valid_xr_view_nonce("0123456789ABCDEF0123456789abcdef") ||
+            is_valid_xr_view_nonce("short")) {
+            std::fprintf(stderr, "FAIL [XrView]: nonce validator failed\n");
+            return 43;
+        }
+
+        // Encode synthetic BGRA frame via H.264 VideoEncoderMF -> split Annex-B -> decode via XrViewH264Decoder
+        VideoEncoderMF testEnc;
+        const uint32_t vw = 640u, vh = 400u;
+        if (!testEnc.init(d3d.device.get(), d3d.context.get(), vw, vh, 60u, 4000000u,
+                          VideoCodecPref::H264,
+                          d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr)) {
+            std::fprintf(stderr, "FAIL [XrView]: H.264 VideoEncoderMF init failed\n");
+            return 44;
+        }
+        D3D11_TEXTURE2D_DESC vtd{};
+        vtd.Width = vw;
+        vtd.Height = vh;
+        vtd.MipLevels = 1;
+        vtd.ArraySize = 1;
+        vtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        vtd.SampleDesc.Count = 1;
+        vtd.Usage = D3D11_USAGE_DEFAULT;
+        vtd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        std::vector<uint32_t> srcBgra(vw * vh, 0xFF000000u);
+        for (uint32_t y = 80; y < 320; ++y) {
+            for (uint32_t x = 160; x < 480; ++x) {
+                srcBgra[y * vw + x] = 0xFF28A0E8u;
+            }
+        }
+        D3D11_SUBRESOURCE_DATA vsub{ srcBgra.data(), vw * 4u, 0u };
+        winrt::com_ptr<ID3D11Texture2D> vtex;
+        if (FAILED(d3d.device->CreateTexture2D(&vtd, &vsub, vtex.put()))) {
+            std::fprintf(stderr, "FAIL [XrView]: CreateTexture2D failed\n");
+            return 45;
+        }
+
+        std::vector<uint8_t> encodedStream;
+        for (int f = 0; f < 20; ++f) {
+            if (f == 0) testEnc.force_keyframe();
+            EncodedFrame ef;
+            if (testEnc.encode_bgra(vtex.get(), vw, vh, static_cast<uint64_t>(f) * 16667ULL, ef) && !ef.data.empty()) {
+                encodedStream.insert(encodedStream.end(), ef.data.begin(), ef.data.end());
+            }
+            if (encodedStream.size() > 256 && f >= 2) break;
+        }
+        if (encodedStream.empty()) {
+            std::fprintf(stderr, "FAIL [XrView]: H.264 encoder produced 0 bytes\n");
+            return 46;
+        }
+
+        XrViewAnnexBSplitter splitter;
+        XrViewH264Decoder decoder;
+        if (!decoder.init(vw, vh)) {
+            std::fprintf(stderr, "FAIL [XrView]: H.264 MFT decoder init failed\n");
+            return 47;
+        }
+        bool decodedOk = false;
+        uint32_t decW = 0, decH = 0;
+        std::vector<uint8_t> decBgra;
+        auto onAu = [&](const uint8_t* au, size_t auLen) {
+            decoder.decode_access_unit(au, auLen, 16667ULL, [&](std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+                if (!bgra.empty() && w == vw && h == vh) {
+                    decodedOk = true;
+                    decW = w;
+                    decH = h;
+                    decBgra = bgra;
+                }
+            });
+        };
+        // Feed fragmented 137-byte slices and simulate a TCP stall + flush_idle mid-IDR!
+        size_t splitAt = std::min<size_t>(encodedStream.size() / 2u, 300u);
+        for (size_t off = 0; off < splitAt; off += 137u) {
+            size_t chunk = std::min<size_t>(137u, splitAt - off);
+            splitter.push_bytes(encodedStream.data() + off, chunk, onAu);
+        }
+        // Premature mid-IDR idle flush MUST NOT discard the incomplete tail in m_buf
+        splitter.flush_idle(onAu, true);
+        for (size_t off = splitAt; off < encodedStream.size(); off += 137u) {
+            size_t chunk = std::min<size_t>(137u, encodedStream.size() - off);
+            splitter.push_bytes(encodedStream.data() + off, chunk, onAu);
+        }
+        // Trailing AUD forces start-code completion of the final frame after mid-IDR stall
+        static constexpr uint8_t kAudTail[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
+        splitter.push_bytes(kAudTail, sizeof(kAudTail), onAu);
+        splitter.flush_idle(onAu, true);
+        if (!decodedOk) {
+            decoder.flush_decoder([&](std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+                if (!bgra.empty() && w == vw && h == vh) {
+                    decodedOk = true;
+                    decW = w;
+                    decH = h;
+                    decBgra = bgra;
+                }
+            });
+        }
+        if (!decodedOk || decBgra.size() < static_cast<size_t>(vw) * vh * 4u) {
+            std::fprintf(stderr, "FAIL [XrView]: H.264 roundtrip decode failed\n");
+            return 48;
+        }
+        const size_t centerOff = (static_cast<size_t>(200) * decW + 320u) * 4u;
+        // Source color is 0xFF28A0E8 (B=232, G=160, R=40) on black 0xFF000000 background.
+        if (decBgra[centerOff] < 180u || decBgra[centerOff + 1u] < 120u || decBgra[centerOff + 2u] > 90u ||
+            decBgra[0] > 32u || decBgra[1] > 32u || decBgra[2] > 32u) {
+            std::fprintf(stderr, "FAIL [XrView]: decoded pixel mismatch center=(B=%u G=%u R=%u) corner=(B=%u G=%u R=%u)\n",
+                         decBgra[centerOff], decBgra[centerOff + 1u], decBgra[centerOff + 2u],
+                         decBgra[0], decBgra[1], decBgra[2]);
+            return 49;
+        }
+
+        // Preview window title formatting & hidden XrViewWindow creation verification
+        const std::wstring tSingle = format_xr_view_window_title("single_app", 1920u, 1200u, 60u);
+        const std::wstring tMr = format_xr_view_window_title("full_mr_adb", 1920u, 1200u, 59u);
+        if (tSingle.find(L"Desk2XR - AURA Home Space") != 0 ||
+            tSingle.find(L"Single App") == std::wstring::npos ||
+            tSingle.find(L"1920\u00D71200") == std::wstring::npos ||
+            tMr.find(L"3D MR") == std::wstring::npos ||
+            tMr.find(L"59 fps") == std::wstring::npos) {
+            std::fprintf(stderr, "FAIL [XrView]: format_xr_view_window_title mismatch\n");
+            return 52;
+        }
+
+        XrViewWindow testWin;
+        if (!testWin.start([]() {}, false, "single_app")) {
+            std::fprintf(stderr, "FAIL [XrView]: XrViewWindow hidden creation failed\n");
+            return 50;
+        }
+        const DWORD aff = testWin.current_affinity();
+        const bool initTopmost = testWin.is_always_on_top();
+        const bool initFull = testWin.is_fullscreen();
+        testWin.present_frame(decBgra, decW, decH);
+        testWin.stop();
+        if (aff != XrViewWindow::kWdaNone || initTopmost || initFull) {
+            std::fprintf(stderr, "FAIL [XrView]: unexpected window state (aff=0x%lX top=%d full=%d)\n",
+                         static_cast<unsigned long>(aff), initTopmost ? 1 : 0, initFull ? 1 : 0);
+            return 51;
+        }
+
+        std::printf("PASS [XrView]: display parser, nonce check, fragmented Annex-B + MF H.264 decode (%ux%u), and preview window verified\n",
+                    decW, decH);
+    }
+
+    // Display visibility safety failsafe state machine verification
+    {
+        DisplayVisibilitySafetyEvaluator ev;
+        DisplayStreamHealthSnapshot idleSnap{};
+        // 1. Initial AR-Only connect grace (18s): must not trip at 17.9s, must trip at 18.0s if no stream ever displayed
+        if (ev.evaluate(true, idleSnap, 1000) != nullptr ||
+            ev.evaluate(true, idleSnap, 18900) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: premature trip during initial grace\n");
+            return 53;
+        }
+        const char* rInit = ev.evaluate(true, idleSnap, 19000);
+        if (!rInit || std::strcmp(rInit, "initial_monitor_stream_timeout") != 0) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: expected initial_monitor_stream_timeout\n");
+            return 54;
+        }
+
+        // 2. Healthy monitor stream keeps AR-Only alive; topology transition grace suppresses temporary 0-stream rebind;
+        //    subsequent unexpected 12s stream stall/loss triggers fallback.
+        ev.reset();
+        DisplayStreamHealthSnapshot okSnap{};
+        okSnap.healthy_monitor_streams = 1;
+        if (ev.evaluate(true, okSnap, 1000) != nullptr ||
+            ev.evaluate(true, okSnap, 40000) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: false trip while healthy monitor stream active\n");
+            return 55;
+        }
+        ev.notify_transition_grace(40000, 12000); // grace until 52000
+        if (ev.evaluate(true, idleSnap, 51500) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: tripped inside topology transition grace\n");
+            return 56;
+        }
+        const char* rLost = ev.evaluate(true, idleSnap, 52500);
+        if (!rLost || std::strcmp(rLost, "monitor_stream_lost_or_stalled") != 0) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: expected monitor_stream_lost_or_stalled\n");
+            return 57;
+        }
+
+        // 3. Uncontrollable UAC / Secure Desktop rescues user in 1.2s even inside initial connect grace
+        ev.reset();
+        ev.evaluate(true, okSnap, 1000);
+        DisplayStreamHealthSnapshot secBroken{};
+        secBroken.raw_secure_desktop = true;
+        secBroken.secure_control_operational = false;
+        if (ev.evaluate(true, secBroken, 2000) != nullptr ||
+            ev.evaluate(true, secBroken, 3100) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: premature secure desktop trip (<1.2s)\n");
+            return 58;
+        }
+        const char* rSecUnctrl = ev.evaluate(true, secBroken, 3200);
+        if (!rSecUnctrl || std::strcmp(rSecUnctrl, "secure_desktop_uncontrollable_in_xr") != 0) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: expected secure_desktop_uncontrollable_in_xr\n");
+            return 59;
+        }
+
+        // 4. Operational SysBridge streaming non-black UAC stays alive; stalled SysBridge rescues in 3.5s
+        ev.reset();
+        DisplayStreamHealthSnapshot secHealthy{};
+        secHealthy.healthy_monitor_streams = 1;
+        secHealthy.healthy_secure_monitor_streams = 1;
+        secHealthy.raw_secure_desktop = true;
+        secHealthy.secure_control_operational = true;
+        if (ev.evaluate(true, secHealthy, 1000) != nullptr ||
+            ev.evaluate(true, secHealthy, 20000) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: false trip on healthy XR secure desktop\n");
+            return 60;
+        }
+        DisplayStreamHealthSnapshot secStalled = secHealthy;
+        secStalled.healthy_secure_monitor_streams = 0;
+        if (ev.evaluate(true, secStalled, 21000) != nullptr ||
+            ev.evaluate(true, secStalled, 24400) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: premature trip on stalled secure stream (<3.5s)\n");
+            return 61;
+        }
+        const char* rSecStall = ev.evaluate(true, secStalled, 24500);
+        if (!rSecStall || std::strcmp(rSecStall, "secure_desktop_stream_stalled") != 0) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: expected secure_desktop_stream_stalled\n");
+            return 62;
+        }
+        std::printf("PASS [DisplaySafetyWatchdog]: client-ack monitor liveness, transition grace, and UAC physical rescue verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

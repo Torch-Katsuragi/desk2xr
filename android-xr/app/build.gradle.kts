@@ -13,8 +13,8 @@ android {
         applicationId = "com.k_root.desk2xr"
         minSdk = 30
         targetSdk = 36
-        versionCode = 30
-        versionName = "0.3.15"
+        versionCode = 31
+        versionName = "0.3.16"
     }
 
     val keystorePropsFile = rootProject.file("keystore.properties")

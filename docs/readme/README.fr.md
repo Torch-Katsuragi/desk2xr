@@ -65,6 +65,7 @@ La bêta fermée Google Play (`Alpha`) est **en libre-service immédiat** — au
 - **Relais de manette Bluetooth (Gamepad Passthrough)** : Transférez les manettes Bluetooth appairées à votre appareil XR comme une manette Xbox 360 native sous Windows via ViGEmBus (avec installation du pilote en un tap, retour de vibration et mise au neutre de sécurité sous 200 ms en cas de déconnexion)
 - **Support UAC et bureau sécurisé** : Le service optionnel `Desk2XRHostService` permet d'afficher et de contrôler les demandes d'élévation administrateur Windows
 - **Audio bidirectionnel sans pilote tiers** : Audio du PC diffusé via Windows 11 Process Loopback sans pilote audio virtuel (limiteur doux et coupure auto du son PC) + micro XR vers le PC
+- **Aperçu inversé `AURA View -> PC` (contrôlé depuis le casque)** : Choisissez entre le **mode application unique sans caméra (fond noir pur `#000000`)** et le **mode MR espace 3D complet avec caméra frontale** (via Cast OS standard ou ADB en un clic) pour diffuser en `1920x1200` vers une fenêtre Windows dédiée ; désactivé par défaut, activable uniquement depuis la barre latérale XR (appui long ou Paramètres pour changer de mode) et prêt pour l'enregistrement OBS ou le partage d'écran
 - **Mise à jour distante de l'hôte en un tap & 35 langues** : Détectez les mises à jour Windows Host depuis l'accueil XR avec vérification SHA-256 et reconnexion automatique ; interface Android à deux panneaux en 35 langues et formulaire de retour intégré
 
 ## Exemple de configuration : KVM spatial multi-PC

@@ -514,8 +514,14 @@ private:
                     self->refresh_blackout_ui();
                 }
                 return 0;
+            case WM_SETTINGCHANGE:
+                if (self->m_blackoutEnabled.load()) {
+                    BlackoutCursorManager::instance().reassert_blanked_if_active(true);
+                }
+                return 0;
             case WM_DISPLAYCHANGE:
                 if (self->m_blackoutEnabled.load()) {
+                    BlackoutCursorManager::instance().reassert_blanked_if_active(true);
                     self->refresh_blackout_ui();
                 }
                 return 0;
@@ -728,7 +734,12 @@ private:
     void refresh_blackout_ui() {
         if (!m_blackoutEnabled.load()) return;
         bool sec = is_secure_desktop_for_blackout();
+        bool exitedSec = (m_wasSecureDesktop && !sec);
+        m_wasSecureDesktop = sec;
         BlackoutCursorManager::instance().set_blanked(!sec);
+        if (!sec) {
+            BlackoutCursorManager::instance().reassert_blanked_if_active(exitedSec);
+        }
 
         if (sec) {
             for (const auto& b : m_blackoutHwnds) {
@@ -801,6 +812,7 @@ private:
 
     std::atomic<bool> m_blackoutEnabled{ false };
     bool m_usingUiAccessHelper = false;
+    bool m_wasSecureDesktop = false;
     HANDLE m_helperReadyEv = nullptr;
     HANDLE m_helperStopEv = nullptr;
     HANDLE m_helperExitedEv = nullptr;

@@ -302,6 +302,26 @@ public:
         });
     }
 
+    bool wait_for_frame_or_wake(uint64_t lastSeq, uint64_t lastWakeSeq, uint32_t timeoutMs) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+            return m_seq != lastSeq || m_wakeSeq != lastWakeSeq || m_stopped || m_closed;
+        });
+    }
+
+    void wake() {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_wakeSeq++;
+        }
+        m_cv.notify_all();
+    }
+
+    uint64_t latest_wake_seq() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_wakeSeq;
+    }
+
     // Copies the latest captured GPU texture into dstTex (recreating dstTex if size differs).
     bool copy_latest_frame(ID3D11Device* device, ID3D11DeviceContext* ctx,
                            winrt::com_ptr<ID3D11Texture2D>& dstTex,
@@ -340,7 +360,10 @@ public:
         outH = m_height;
         outSeq = m_seq;
 
-        if (BlackoutCursorManager::instance().is_cursor_blanked()) {
+        // Always composite the live OS cursor on the GPU at full stream frame rate (72/60 fps) instead of
+        // relying on WGC's baked-in cursor, because IddCx virtual displays (MttVDD) throttle cursor-only
+        // WGC FrameArrived callbacks to ~18-24 fps when underlying desktop pixels are static.
+        {
             CURSORINFO ci{};
             ci.cbSize = sizeof(CURSORINFO);
             DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
@@ -364,10 +387,13 @@ public:
                     if (BlackoutCursorManager::instance().resolve_cursor_sprite(ci.hCursor, effHmon, spr)) {
                         int cx = MulDiv(ci.ptScreenPos.x - capRc.left, static_cast<int>(outW), rw) - spr.hotX;
                         int cy = MulDiv(ci.ptScreenPos.y - capRc.top, static_cast<int>(outH), rh) - spr.hotY;
-                        m_cursorComp.composite(
-                            device, ctx, dstTex.get(), outW, outH, cx, cy,
-                            ci.hCursor, BlackoutCursorManager::instance().blank_epoch(), spr
-                        );
+                        if (cx + spr.w > 0 && cy + spr.h > 0 &&
+                            cx < static_cast<int>(outW) && cy < static_cast<int>(outH)) {
+                            m_cursorComp.composite(
+                                device, ctx, dstTex.get(), outW, outH, cx, cy,
+                                ci.hCursor, BlackoutCursorManager::instance().blank_epoch(), spr
+                            );
+                        }
                     }
                 }
             }
@@ -421,9 +447,8 @@ private:
             );
             m_token = m_framePool.FrameArrived({ this, &WgcCapture::on_frame_arrived });
             m_session = m_framePool.CreateCaptureSession(m_item);
-            bool initialCursor = !BlackoutCursorManager::instance().is_cursor_blanked();
-            m_cursorCaptureEnabled = initialCursor;
-            try { m_session.IsCursorCaptureEnabled(initialCursor); } catch (...) {}
+            m_cursorCaptureEnabled = false;
+            try { m_session.IsCursorCaptureEnabled(false); } catch (...) {}
             try { m_session.IsBorderRequired(false); } catch (...) {}
             m_session.StartCapture();
             return true;
@@ -449,19 +474,8 @@ private:
             uint32_t cw = static_cast<uint32_t>(contentSize.Width);
             uint32_t ch = static_cast<uint32_t>(contentSize.Height);
 
-            CURSORINFO ci{};
-            ci.cbSize = sizeof(CURSORINFO);
-            DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
-            bool wantCursor = TouchCursorVisibility::instance().should_capture_cursor(cFlags, ci.ptScreenPos);
-            bool wgcWantCursor = !BlackoutCursorManager::instance().is_cursor_blanked() && wantCursor;
-
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stopped) return;
-
-            if (m_session && wgcWantCursor != m_cursorCaptureEnabled) {
-                m_cursorCaptureEnabled = wgcWantCursor;
-                try { m_session.IsCursorCaptureEnabled(wgcWantCursor); } catch (...) {}
-            }
 
             if (!m_latestTex || m_width != cw || m_height != ch) {
                 D3D11_TEXTURE2D_DESC desc{};
@@ -522,7 +536,8 @@ private:
     uint32_t m_dstW = 0;
     uint32_t m_dstH = 0;
     uint64_t m_seq = 0;
-    bool m_cursorCaptureEnabled = true;
+    uint64_t m_wakeSeq = 0;
+    bool m_cursorCaptureEnabled = false;
     bool m_stopped = false;
     bool m_closed = false;
 };

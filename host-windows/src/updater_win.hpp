@@ -32,8 +32,8 @@
 
 namespace desk2xr {
 
-inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.15";
-inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.15";
+inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.16";
+inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.16";
 inline constexpr const char* DESK2XR_RECOMMENDED_VDD_VERSION = "26.12.3";
 
 inline constexpr const char* DESK2XR_RELEASES_API_URL =
@@ -834,7 +834,7 @@ public:
         }
         std::atomic<bool> done{ false };
         std::thread([this, &done]() {
-            perform_check_once();
+            perform_check_once(false);
             done.store(true);
         }).detach();
 
@@ -846,28 +846,70 @@ public:
     }
 
     bool start_apply_update_async() {
-        std::lock_guard<std::mutex> lk(m_mu);
-        if (m_snap.phase == HostUpdatePhase::Downloading ||
-            m_snap.phase == HostUpdatePhase::Verifying ||
-            m_snap.phase == HostUpdatePhase::Installing) {
-            return true;
+        HostUpdateSnapshot jobSnap;
+        bool needsFreshFetch = false;
+        {
+            std::lock_guard<std::mutex> lk(m_mu);
+            if (m_snap.phase == HostUpdatePhase::Downloading ||
+                m_snap.phase == HostUpdatePhase::Verifying ||
+                m_snap.phase == HostUpdatePhase::Installing) {
+                return true;
+            }
+            if (m_snap.manual_update_required) {
+                m_snap.last_error = "manual_update_required";
+                return false;
+            }
+            if (m_applyThread.joinable()) {
+                m_applyThread.join();
+            }
+            needsFreshFetch = (!m_snap.update_available || m_snap.download_url.empty() ||
+                               m_snap.phase == HostUpdatePhase::Checking ||
+                               m_snap.phase == HostUpdatePhase::Error);
+            m_snap.phase = HostUpdatePhase::Downloading;
+            m_snap.progress_pct = 0;
+            m_snap.last_error.clear();
+            jobSnap = m_snap;
         }
-        if (m_snap.manual_update_required) {
-            m_snap.last_error = "manual_update_required";
-            return false;
-        }
-        if (!m_snap.update_available || m_snap.download_url.empty()) {
-            return false;
-        }
-        if (m_applyThread.joinable()) {
-            m_applyThread.join();
-        }
-        m_snap.phase = HostUpdatePhase::Downloading;
-        m_snap.progress_pct = 0;
-        m_snap.last_error.clear();
-        HostUpdateSnapshot jobSnap = m_snap;
         notify_gui();
-        m_applyThread = std::thread([this, jobSnap]() {
+        m_applyThread = std::thread([this, jobSnap, needsFreshFetch]() mutable {
+            if (needsFreshFetch) {
+                std::string relBody, relErr;
+                if (!winhttp_fetch(utf8_to_wide(DESK2XR_RELEASES_API_URL), true, &relBody, nullptr, 0, relErr, nullptr, nullptr)) {
+                    std::lock_guard<std::mutex> lk(m_mu);
+                    m_snap.phase = HostUpdatePhase::Error;
+                    m_snap.last_error = relErr.empty() ? "release_check_failed" : relErr;
+                    notify_gui();
+                    return;
+                }
+                HostUpdateSnapshot parsed;
+                if (!parse_github_release_json(relBody, DESK2XR_HOST_VERSION, parsed)) {
+                    std::lock_guard<std::mutex> lk(m_mu);
+                    m_snap.phase = HostUpdatePhase::Error;
+                    m_snap.last_error = parsed.last_error.empty() ? "release_parse_failed" : parsed.last_error;
+                    notify_gui();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m_mu);
+                    m_snap = parsed;
+                    if (parsed.manual_update_required) {
+                        m_snap.last_error = "manual_update_required";
+                        notify_gui();
+                        return;
+                    }
+                    if (!parsed.update_available || parsed.download_url.empty()) {
+                        m_snap.phase = HostUpdatePhase::Idle;
+                        m_snap.update_available = false;
+                        notify_gui();
+                        return;
+                    }
+                    m_snap.phase = HostUpdatePhase::Downloading;
+                    m_snap.progress_pct = 0;
+                    m_snap.last_error.clear();
+                    jobSnap = m_snap;
+                }
+                notify_gui();
+            }
             run_download_and_install(jobSnap);
         });
         return true;
@@ -940,14 +982,15 @@ private:
             m_bgCv.wait_for(lk, std::chrono::seconds(3), [this]() { return !m_running.load(); });
         }
         while (m_running.load()) {
-            perform_check_once();
+            perform_check_once(true);
             std::unique_lock<std::mutex> lk(m_bgMu);
             m_bgCv.wait_for(lk, std::chrono::hours(6), [this]() { return !m_running.load(); });
         }
     }
 
-    void perform_check_once() {
+    void perform_check_once(bool isBackground = false) {
         if (m_checkInFlight.exchange(true)) return;
+        HostUpdateSnapshot prevSnap;
         {
             std::lock_guard<std::mutex> lk(m_mu);
             if (m_snap.phase == HostUpdatePhase::Downloading ||
@@ -956,10 +999,15 @@ private:
                 m_checkInFlight.store(false);
                 return;
             }
-            m_snap.phase = HostUpdatePhase::Checking;
-            m_snap.last_error.clear();
+            prevSnap = m_snap;
+            if (!isBackground) {
+                m_snap.phase = HostUpdatePhase::Checking;
+                m_snap.last_error.clear();
+            }
         }
-        notify_gui();
+        if (!isBackground) {
+            notify_gui();
+        }
 
         std::string body, err;
         bool fetched = winhttp_fetch(
@@ -982,10 +1030,16 @@ private:
                     HostUpdateSnapshot parsed;
                     if (parse_github_release_json(body, DESK2XR_HOST_VERSION, parsed)) {
                         m_snap = parsed;
+                    } else if (isBackground) {
+                        DESK2XR_LOG_WARN("[updater] Background release parse failed: %s", parsed.last_error.c_str());
+                        m_snap = prevSnap;
                     } else {
                         m_snap.phase = HostUpdatePhase::Error;
                         m_snap.last_error = parsed.last_error;
                     }
+                } else if (isBackground) {
+                    DESK2XR_LOG_WARN("[updater] Background release check failed: %s", err.c_str());
+                    m_snap = prevSnap;
                 } else {
                     m_snap.phase = HostUpdatePhase::Error;
                     m_snap.last_error = err;
@@ -1158,15 +1212,41 @@ private:
         if (!job.expected_sha256.empty()) {
             std::string actualHex = sha256_file_hex(partPath);
             if (actualHex.empty() || actualHex != job.expected_sha256) {
-                DeleteFileW(partPath.c_str());
-                {
-                    std::lock_guard<std::mutex> lk(m_mu);
-                    m_snap.phase = HostUpdatePhase::Error;
-                    m_snap.last_error = "sha256_mismatch";
+                bool recoveredDigest = false;
+                std::string freshBody, freshErr;
+                if (winhttp_fetch(utf8_to_wide(DESK2XR_RELEASES_API_URL), true, &freshBody, nullptr, 0, freshErr, nullptr, nullptr)) {
+                    HostUpdateSnapshot freshSnap;
+                    if (parse_github_release_json(freshBody, DESK2XR_HOST_VERSION, freshSnap) &&
+                        !freshSnap.download_url.empty() && !freshSnap.expected_sha256.empty()) {
+                        if (!actualHex.empty() && actualHex == freshSnap.expected_sha256) {
+                            DESK2XR_LOG_INFO("[updater] SHA-256 matched refreshed release digest");
+                            job.expected_sha256 = freshSnap.expected_sha256;
+                            recoveredDigest = true;
+                        } else if (freshSnap.expected_sha256 != job.expected_sha256) {
+                            std::string retryErr;
+                            if (winhttp_fetch(utf8_to_wide(freshSnap.download_url), false, nullptr, &partPath,
+                                              freshSnap.expected_size, retryErr, nullptr, nullptr)) {
+                                std::string retryHex = sha256_file_hex(partPath);
+                                if (!retryHex.empty() && retryHex == freshSnap.expected_sha256) {
+                                    DESK2XR_LOG_INFO("[updater] SHA-256 matched re-downloaded release asset");
+                                    job = freshSnap;
+                                    recoveredDigest = true;
+                                }
+                            }
+                        }
+                    }
                 }
-                notify_gui();
-                CoUninitialize();
-                return;
+                if (!recoveredDigest) {
+                    DeleteFileW(partPath.c_str());
+                    {
+                        std::lock_guard<std::mutex> lk(m_mu);
+                        m_snap.phase = HostUpdatePhase::Error;
+                        m_snap.last_error = "sha256_mismatch";
+                    }
+                    notify_gui();
+                    CoUninitialize();
+                    return;
+                }
             }
         }
 
@@ -1203,20 +1283,30 @@ private:
 
         if (!ShellExecuteExW(&sei)) {
             DWORD err = GetLastError();
-            clear_preserve_topology_flag();
-            {
-                std::lock_guard<std::mutex> lk(m_mu);
-                if (err == ERROR_CANCELLED) {
-                    m_snap.phase = HostUpdatePhase::Available;
-                    m_snap.last_error = "uac_cancelled";
+            if (err == ERROR_ELEVATION_REQUIRED) {
+                sei.lpVerb = L"runas";
+                if (ShellExecuteExW(&sei)) {
+                    err = 0;
                 } else {
-                    m_snap.phase = HostUpdatePhase::Error;
-                    m_snap.last_error = "launch_installer_failed_" + std::to_string(err);
+                    err = GetLastError();
                 }
             }
-            notify_gui();
-            CoUninitialize();
-            return;
+            if (err != 0) {
+                clear_preserve_topology_flag();
+                {
+                    std::lock_guard<std::mutex> lk(m_mu);
+                    if (err == ERROR_CANCELLED) {
+                        m_snap.phase = HostUpdatePhase::Available;
+                        m_snap.last_error = "uac_cancelled";
+                    } else {
+                        m_snap.phase = HostUpdatePhase::Error;
+                        m_snap.last_error = "launch_installer_failed_" + std::to_string(err);
+                    }
+                }
+                notify_gui();
+                CoUninitialize();
+                return;
+            }
         }
 
         DWORD setupPid = 0;

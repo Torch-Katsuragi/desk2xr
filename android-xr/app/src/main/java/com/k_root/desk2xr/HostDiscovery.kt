@@ -770,12 +770,22 @@ object HostDiscovery {
                     val bestVia = if (preferNewIp) h.via else prev.via
                     val bestUsb = prev.isUsbWired || h.isUsbWired
                     val mergedAddrs = (listOf(bestIp) + prev.addresses + h.addresses).distinct()
+                    val bestVer = if (h.version.isNotEmpty()) h.version else prev.version
+                    val bestUpd = if (h.version.isNotEmpty() || h.updateStatus.updateAvailable) {
+                        h.updateStatus
+                    } else {
+                        prev.updateStatus
+                    }
+                    val bestCodec = h.recommendedCodec ?: prev.recommendedCodec
                     prev.copy(
                         ip = bestIp,
                         name = if (h.name.isNotEmpty() && !h.name.startsWith("192.") && !h.name.startsWith("100.") && h.name != "127.0.0.1") h.name else prev.name,
                         addresses = mergedAddrs,
                         via = bestVia,
                         isUsbWired = bestUsb,
+                        version = bestVer,
+                        updateStatus = bestUpd,
+                        recommendedCodec = bestCodec,
                     )
                 }
             }

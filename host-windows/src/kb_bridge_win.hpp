@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +52,9 @@ constexpr uint16_t KDK_CMD_RAW_KEY           = 10;
 constexpr uint16_t KDK_CMD_RAW_MOUSE_DELTA   = 11;
 constexpr uint16_t KDK_CMD_CLIPBOARD_CHANGED = 12;
 constexpr uint16_t KDK_CMD_SUMMON_LAUNCHER   = 13;
+constexpr uint16_t KDK_CMD_SET_SENSITIVITY   = 14;
+constexpr uint16_t KDK_CMD_OPEN_AURA_VOICE   = 15;
+constexpr uint16_t KDK_CMD_SET_WIN_H_HOOK    = 16;
 
 constexpr uint16_t KDK_EDITOR_FLAG_ACTIVE          = 0x0001u;
 constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002u;
@@ -113,6 +117,62 @@ inline bool parse_kdk_header(const uint8_t* bytes, size_t len, KdkHeader& outHdr
     return true;
 }
 
+// Scales raw Win32 mouse sensor counts linearly with sub-pixel remainder accumulation.
+// Note: WM_INPUT reads raw unscaled hardware counts (bypassing Windows SPI_GETMOUSESPEED), and Android's
+// CursorInputMapper applies its own native 1.0x->3.0x VelocityControl ballistics across AURA's spatial viewport.
+// A pure 1.5x linear baseline at 100% gives comfortable XR multi-window reach without double-acceleration distortion,
+// while the AURA Mouse Speed slider (50%-250%) scales linearly (e.g. ~67% = raw 1.0x AURA USB mouse, 100% = 1.5x).
+inline void scale_uhid_mouse_delta(
+    int rawDx,
+    int rawDy,
+    double dtMs,
+    int mousePct,
+    double& remX,
+    double& remY,
+    int& outDx,
+    int& outDy
+) {
+    (void)dtMs;
+    if (rawDx == 0 && rawDy == 0) {
+        outDx = 0;
+        outDy = 0;
+        return;
+    }
+    int clampedPct = std::clamp(mousePct, 25, 400);
+    double baseGain = 1.5 * (static_cast<double>(clampedPct) / 100.0);
+    remX += static_cast<double>(rawDx) * baseGain;
+    remY += static_cast<double>(rawDy) * baseGain;
+    outDx = static_cast<int>(std::trunc(remX));
+    outDy = static_cast<int>(std::trunc(remY));
+    remX -= static_cast<double>(outDx);
+    remY -= static_cast<double>(outDy);
+}
+
+// Preserves crisp 1-click notches while damping consecutive wheel bursts before Android's velocity gain.
+inline int accumulate_uhid_wheel_steps(
+    int rawWheelDelta,
+    int64_t nowMs,
+    int wheelPct,
+    double& accum,
+    int64_t& lastInputMs
+) {
+    if (rawWheelDelta == 0) return 0;
+    int clampedPct = std::clamp(wheelPct, 25, 300);
+    if ((rawWheelDelta > 0 && accum < 0.0) ||
+        (rawWheelDelta < 0 && accum > 0.0) ||
+        (lastInputMs > 0 && (nowMs - lastInputMs) > 280)) {
+        accum = 0.0;
+    }
+    bool freshClick = (lastInputMs <= 0 || (nowMs - lastInputMs) > 180);
+    lastInputMs = nowMs;
+    double userScale = static_cast<double>(clampedPct) / 100.0;
+    double factor = userScale * (freshClick ? 1.0 : 0.55);
+    accum += static_cast<double>(rawWheelDelta) * factor;
+    int steps = static_cast<int>(std::trunc(accum / 120.0));
+    accum -= static_cast<double>(steps) * 120.0;
+    return steps;
+}
+
 inline bool test_kdk_protocol_roundtrip() {
     const std::string sample = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9EIME\xF0\x9F\x8E\xAE";
     auto pkt = serialize_kdk_packet(KDK_CMD_COMMIT_TEXT, KDK_ACT_PASTE | KDK_MOD_CTRL, sample);
@@ -148,7 +208,68 @@ inline bool test_kdk_protocol_roundtrip() {
     auto sumPkt = serialize_kdk_packet(KDK_CMD_SUMMON_LAUNCHER, 0, "");
     KdkHeader sumHdr{};
     if (!parse_kdk_header(sumPkt.data(), sumPkt.size(), sumHdr)) return false;
-    return sumHdr.cmd == KDK_CMD_SUMMON_LAUNCHER && sumHdr.payloadLen == 0;
+    if (sumHdr.cmd != KDK_CMD_SUMMON_LAUNCHER || sumHdr.payloadLen != 0) return false;
+
+    const std::string sensPayload("\x96\x00\x4B\x00", 4); // mouse=150, wheel=75 LE
+    auto sensPkt = serialize_kdk_packet(KDK_CMD_SET_SENSITIVITY, 0, sensPayload);
+    KdkHeader sensHdr{};
+    if (!parse_kdk_header(sensPkt.data(), sensPkt.size(), sensHdr)) return false;
+    if (sensHdr.cmd != KDK_CMD_SET_SENSITIVITY || sensHdr.payloadLen != 4) return false;
+
+    auto voicePkt = serialize_kdk_packet(KDK_CMD_OPEN_AURA_VOICE, 0, "");
+    KdkHeader voiceHdr{};
+    if (!parse_kdk_header(voicePkt.data(), voicePkt.size(), voiceHdr)) return false;
+    if (voiceHdr.cmd != KDK_CMD_OPEN_AURA_VOICE || voiceHdr.payloadLen != 0) return false;
+
+    auto whPkt = serialize_kdk_packet(KDK_CMD_SET_WIN_H_HOOK, 1, "");
+    KdkHeader whHdr{};
+    if (!parse_kdk_header(whPkt.data(), whPkt.size(), whHdr)) return false;
+    if (whHdr.cmd != KDK_CMD_SET_WIN_H_HOOK || whHdr.arg1 != 1) return false;
+
+    double remX = 0.0, remY = 0.0;
+    int outDx = 0, outDy = 0;
+    int sum100 = 0;
+    for (int i = 0; i < 2; ++i) {
+        scale_uhid_mouse_delta(1, 0, 8.0, 100, remX, remY, outDx, outDy);
+        sum100 += outDx;
+    }
+    if (sum100 != 3 || outDy != 0) return false; // 2 * 1.5 = 3.0 -> 1 + 2 = 3 counts preserved via sub-pixel remainder
+    remX = 0.0; remY = 0.0;
+    scale_uhid_mouse_delta(1, 0, 8.0, 25, remX, remY, outDx, outDy);
+    if (outDx != 0) return false;
+    scale_uhid_mouse_delta(2, 0, 8.0, 25, remX, remY, outDx, outDy);
+    if (outDx != 1) return false; // 3 * (1.5 * 0.25) = 1.125 -> 1
+
+    double wAccum = 0.0;
+    int64_t lastWMs = 0;
+    if (accumulate_uhid_wheel_steps(120, 1000, 100, wAccum, lastWMs) != 1) return false;
+    if (accumulate_uhid_wheel_steps(120, 1020, 100, wAccum, lastWMs) != 0) return false;
+    if (accumulate_uhid_wheel_steps(120, 1040, 100, wAccum, lastWMs) != 1) return false;
+    if (accumulate_uhid_wheel_steps(-120, 1060, 100, wAccum, lastWMs) != 0 || wAccum >= 0.0) return false;
+
+    // Extreme sensitivity values must clamp cleanly without overflow
+    remX = 0.0; remY = 0.0;
+    scale_uhid_mouse_delta(3, 0, 8.0, 5, remX, remY, outDx, outDy);
+    if (outDx != 1 || outDy != 0) return false;
+    remX = 0.0; remY = 0.0;
+    scale_uhid_mouse_delta(1, 0, 8.0, 999, remX, remY, outDx, outDy);
+    if (outDx != 6 || outDy != 0) return false; // clamps to 400%: 1 * 1.5 * 4.0 = 6.0 -> 6
+    wAccum = 0.0; lastWMs = 0;
+    if (accumulate_uhid_wheel_steps(120, 2000, 5, wAccum, lastWMs) != 0) return false;
+    if (accumulate_uhid_wheel_steps(120, 2500, 999, wAccum, lastWMs) != 3) return false;
+
+    // UHID wheel 45ms single-tick pacer & immediate sign-reversal reset
+    int pW = 0, pHw = 0, outW = 0, outHw = 0;
+    uint64_t lastTick = 0;
+    queue_uhid_wheel_delta(pW, 8); // clamps to +5
+    if (pW != 5) return false;
+    if (!step_uhid_wheel_pacer(pW, pHw, 1000u, lastTick, outW, outHw, 45u) || outW != 1 || pW != 4) return false;
+    if (step_uhid_wheel_pacer(pW, pHw, 1020u, lastTick, outW, outHw, 45u) || outW != 0 || pW != 4) return false;
+    if (!step_uhid_wheel_pacer(pW, pHw, 1045u, lastTick, outW, outHw, 45u) || outW != 1 || pW != 3) return false;
+    queue_uhid_wheel_delta(pW, -2); // cancels +3 backlog immediately and switches to -2
+    if (pW != -2) return false;
+    if (!step_uhid_wheel_pacer(pW, pHw, 1090u, lastTick, outW, outHw, 45u) || outW != -1 || pW != -1) return false;
+    return true;
 }
 
 class PcKeyboardBridgeSession {
@@ -217,6 +338,39 @@ public:
         }
     }
 
+    static void set_global_win_h_intercept(bool enabled, std::function<void()> onTriggered = nullptr) {
+        global_win_h_enabled().store(enabled, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(global_win_h_mtx());
+            if (onTriggered) {
+                global_win_h_cb() = std::move(onTriggered);
+            } else if (!enabled) {
+                global_win_h_cb() = nullptr;
+            }
+        }
+        sync_standalone_win_h_watcher(enabled && !is_session_active());
+    }
+
+    static void shutdown_global_win_h_watcher() {
+        global_win_h_enabled().store(false, std::memory_order_release);
+        sync_standalone_win_h_watcher(false);
+    }
+
+    static bool is_global_win_h_intercept_enabled() {
+        return global_win_h_enabled().load(std::memory_order_acquire);
+    }
+
+    static void dispatch_global_win_h_triggered() {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(global_win_h_mtx());
+            cb = global_win_h_cb();
+        }
+        if (cb) {
+            cb();
+        }
+    }
+
     static void notify_local_clipboard_changed() {
         std::lock_guard<std::mutex> lk(active_mutex());
         HWND hw = active_hwnd();
@@ -233,7 +387,9 @@ public:
         std::function<bool()> isStreamFocusedFn = nullptr,
         const std::string& adbPath = "",
         std::function<void()> onExternalXrFocusFn = nullptr,
-        int clientAdbPort = 0
+        int clientAdbPort = 0,
+        int initialMousePct = 100,
+        int initialWheelPct = 100
     ) {
         std::atomic<bool> sessionAlive{ true };
         {
@@ -246,6 +402,8 @@ public:
             }
             active_alive_ptr() = &sessionAlive;
         }
+        // Unhook standalone WH_KEYBOARD_LL while SessionCtx owns its own low-level keyboard hook.
+        sync_standalone_win_h_watcher(false);
 
         int noDelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
@@ -264,7 +422,11 @@ public:
 
         DESK2XR_LOG_INFO("[kb_bridge] Session started (%s)", clientIp.c_str());
 
-        SessionCtx ctx(s, clientIp, uiLang, sessionAlive, serverStop, std::move(isStreamFocusedFn), adbPath, std::move(onExternalXrFocusFn), clientAdbPort);
+        SessionCtx ctx(
+            s, clientIp, uiLang, sessionAlive, serverStop,
+            std::move(isStreamFocusedFn), adbPath, std::move(onExternalXrFocusFn),
+            clientAdbPort, initialMousePct, initialWheelPct
+        );
         ctx.run_loop();
 
         clear_active_if(&sessionAlive);
@@ -287,6 +449,126 @@ private:
     static std::atomic<bool>& active_uhid_flag() {
         static std::atomic<bool> f{ false };
         return f;
+    }
+    static std::atomic<bool>& global_win_h_enabled() {
+        static std::atomic<bool> en{ false };
+        return en;
+    }
+    static std::mutex& global_win_h_mtx() {
+        static std::mutex m;
+        return m;
+    }
+    static std::function<void()>& global_win_h_cb() {
+        static std::function<void()> fn;
+        return fn;
+    }
+    struct StandaloneWinHWatcher {
+        std::mutex mtx;
+        std::thread th;
+        DWORD tid = 0;
+        std::atomic<bool> running{ false };
+        std::atomic<uint8_t> winMask{ 0 };
+        std::atomic<int64_t> suppressUntilMs{ 0 };
+
+        static StandaloneWinHWatcher& inst() {
+            static StandaloneWinHWatcher w;
+            return w;
+        }
+
+        static LRESULT CALLBACK LowLevelProc(int nCode, WPARAM wp, LPARAM lp) {
+            auto& w = inst();
+            if (nCode == HC_ACTION && w.running.load(std::memory_order_relaxed) &&
+                is_global_win_h_intercept_enabled() &&
+                !is_session_active()) {
+                const KBDLLHOOKSTRUCT* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+                if ((kb->flags & LLKHF_INJECTED) == 0) {
+                    bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+                    bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+                    if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) {
+                        uint8_t bit = (kb->vkCode == VK_LWIN) ? 0x01u : 0x02u;
+                        uint8_t cur = w.winMask.load(std::memory_order_relaxed);
+                        w.winMask.store(isDown ? static_cast<uint8_t>(cur | bit) : static_cast<uint8_t>(cur & ~bit),
+                                        std::memory_order_relaxed);
+                    }
+                    int64_t nowMs = SessionCtx::now_ms();
+                    if (isDown && kb->vkCode == 'H') {
+                        bool win = (w.winMask.load(std::memory_order_relaxed) != 0) ||
+                                   ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                                   ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+                        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                        bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                        bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                        if (win && !ctrl && !alt && !shift) {
+                            w.suppressUntilMs.store(nowMs + 3000, std::memory_order_relaxed);
+                            dispatch_global_win_h_triggered();
+                            return 1;
+                        }
+                    }
+                    int64_t supUntil = w.suppressUntilMs.load(std::memory_order_relaxed);
+                    if (isUp && supUntil > 0 && nowMs <= supUntil) {
+                        if (kb->vkCode == 'H') {
+                            return 1;
+                        }
+                        if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) {
+                            w.suppressUntilMs.store(0, std::memory_order_relaxed);
+                            INPUT dummy[2]{};
+                            dummy[0].type = INPUT_KEYBOARD;
+                            dummy[0].ki.wVk = 0xFF;
+                            dummy[0].ki.dwFlags = KEYEVENTF_KEYUP;
+                            dummy[1].type = INPUT_KEYBOARD;
+                            dummy[1].ki.wVk = static_cast<WORD>(kb->vkCode);
+                            dummy[1].ki.wScan = static_cast<WORD>(MapVirtualKeyW(kb->vkCode, MAPVK_VK_TO_VSC));
+                            dummy[1].ki.dwFlags = KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY;
+                            SendInput(2, dummy, sizeof(INPUT));
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(nullptr, nCode, wp, lp);
+        }
+    };
+    static void sync_standalone_win_h_watcher(bool wantRunning) {
+        auto& w = StandaloneWinHWatcher::inst();
+        std::lock_guard<std::mutex> lk(w.mtx);
+        if (wantRunning) {
+            if (w.running.load()) return;
+            w.running.store(true);
+            w.winMask.store(0);
+            w.suppressUntilMs.store(0);
+            std::mutex readyMtx;
+            std::condition_variable readyCv;
+            bool ready = false;
+            w.th = std::thread([&]() {
+                MSG peekMsg{};
+                PeekMessageW(&peekMsg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+                HHOOK hk = SetWindowsHookExW(WH_KEYBOARD_LL, StandaloneWinHWatcher::LowLevelProc,
+                                             GetModuleHandleW(nullptr), 0);
+                {
+                    std::lock_guard<std::mutex> rlk(readyMtx);
+                    w.tid = GetCurrentThreadId();
+                    ready = true;
+                }
+                readyCv.notify_all();
+                MSG msg{};
+                while (w.running.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (hk) UnhookWindowsHookEx(hk);
+            });
+            std::unique_lock<std::mutex> rlk(readyMtx);
+            readyCv.wait(rlk, [&]() { return ready; });
+        } else {
+            if (!w.running.exchange(false)) return;
+            if (w.tid != 0) {
+                PostThreadMessageW(w.tid, WM_QUIT, 0, 0);
+            }
+            if (w.th.joinable()) {
+                w.th.join();
+            }
+            w.tid = 0;
+        }
     }
     static std::atomic<HWND>& host_gui_hwnd() {
         static std::atomic<HWND> hw{ nullptr };
@@ -317,6 +599,24 @@ private:
         if (cleared && guiHw && msg != 0 && IsWindow(guiHw)) {
             PostMessageW(guiHw, msg, 0, 0);
         }
+        if (cleared && is_global_win_h_intercept_enabled() && !is_session_active()) {
+            sync_standalone_win_h_watcher(true);
+        }
+    }
+
+    static bool is_current_input_desktop_non_default() {
+        HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!hDesk) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        wchar_t name[64]{};
+        DWORD needed = 0;
+        bool nonDefault = false;
+        if (GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name), &needed)) {
+            nonDefault = (_wcsicmp(name, L"Default") != 0);
+        }
+        CloseDesktop(hDesk);
+        return nonDefault;
     }
 
     struct SessionCtx {
@@ -334,6 +634,8 @@ private:
         std::atomic<bool> xrEditorActive{ false };
         std::atomic<bool> xrRemoteStreamFocused{ false };
         std::atomic<uint8_t> hookModMask{ 0 };
+        bool wasSecureDesktop = false;
+        int64_t suppressWinUpUntilMs = 0;
         HWND hwnd = nullptr;
         HWND prevFg = nullptr;
         HWND prevNonSelfFg = nullptr;
@@ -344,8 +646,15 @@ private:
         bool hadCompStr = false;
         wchar_t pendingHighSurrogate = 0;
         uint8_t mouseButtonsMask = 0;
-        int wheelAccum = 0;
-        int hwheelAccum = 0;
+        std::atomic<int> mouseSpeedPct{ 100 };
+        std::atomic<int> wheelSpeedPct{ 100 };
+        double mouseRemX = 0.0;
+        double mouseRemY = 0.0;
+        int64_t lastMouseMoveMs = 0;
+        double wheelAccumF = 0.0;
+        double hwheelAccumF = 0.0;
+        int64_t lastWheelMs = 0;
+        int64_t lastHwheelMs = 0;
         int dragDeltaDx = 0;
         int dragDeltaDy = 0;
         int64_t lastDragDeltaMs = 0;
@@ -360,6 +669,7 @@ private:
         static constexpr UINT WM_EDITOR_CHANGED  = WM_BRIDGE_EDITOR_CHANGED;
         static constexpr UINT WM_SEND_RAW_KEY    = WM_APP + 4;
         static constexpr UINT WM_SUMMON_LAUNCHER = WM_APP + 5;
+        static constexpr UINT WM_OPEN_AURA_VOICE = WM_APP + 7;
         static constexpr WPARAM RAW_KEY_DOWN_FLAG = 0x10000u;
         static constexpr WPARAM RAW_KEY_EXT_FLAG  = 0x20000u;
         static constexpr WPARAM RAW_KEY_TAP_FLAG  = 0x40000u;
@@ -374,10 +684,14 @@ private:
             std::function<bool()> focusFn,
             const std::string& adb,
             std::function<void()> extFocusFn = nullptr,
-            int adbPort = 0
+            int adbPort = 0,
+            int initialMousePct = 100,
+            int initialWheelPct = 100
         ) : sock(s), clientIp(ip), lang(l), alive(a), serverStop(ss),
             isStreamFocusedFn(std::move(focusFn)), adbPath(adb),
-            onExternalXrFocusFn(std::move(extFocusFn)), clientAdbPort(adbPort) {}
+            onExternalXrFocusFn(std::move(extFocusFn)), clientAdbPort(adbPort),
+            mouseSpeedPct(std::clamp(initialMousePct, 25, 400)),
+            wheelSpeedPct(std::clamp(initialWheelPct, 25, 300)) {}
 
         static int64_t now_ms() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -497,6 +811,8 @@ private:
                     else if (kb->vkCode == VK_LMENU) bit = 0x10;
                     else if (kb->vkCode == VK_RMENU) bit = 0x20;
                     else if (kb->vkCode == VK_MENU) bit = 0x30;
+                    else if (kb->vkCode == VK_LWIN) bit = 0x40;
+                    else if (kb->vkCode == VK_RWIN) bit = 0x80;
                     if (bit != 0) {
                         uint8_t cur = ctx->hookModMask.load(std::memory_order_relaxed);
                         uint8_t next = isDown ? static_cast<uint8_t>(cur | bit) : static_cast<uint8_t>(cur & ~bit);
@@ -508,6 +824,9 @@ private:
                     bool ctrl = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) || ((mods & 0x0Cu) != 0);
                     bool alt = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) || ((mods & 0x30u) != 0);
                     bool shift = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) || ((mods & 0x03u) != 0);
+                    bool win = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                               ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0) ||
+                               ((mods & 0xC0u) != 0);
                     if (kb->vkCode == 'K' && ctrl && alt) {
                         if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_HOST_STOP, 0, 0);
                         return 1;
@@ -516,10 +835,38 @@ private:
                         if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_SUMMON_LAUNCHER, 0, 0);
                         return 1;
                     }
+                    if (kb->vkCode == 'H' && win && !ctrl && !alt && !shift &&
+                        is_global_win_h_intercept_enabled()) {
+                        ctx->suppressWinUpUntilMs = now_ms() + 3000;
+                        if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_OPEN_AURA_VOICE, 0, 0);
+                        return 1;
+                    }
+                }
+                if (isUp && kb->vkCode == 'H' && ctx->suppressWinUpUntilMs > 0 &&
+                    now_ms() <= ctx->suppressWinUpUntilMs) {
+                    return 1;
+                }
+                if (isUp && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) &&
+                    ctx->suppressWinUpUntilMs > 0 && now_ms() <= ctx->suppressWinUpUntilMs) {
+                    ctx->suppressWinUpUntilMs = 0;
+                    // Inject harmless dummy VK up before releasing Win so Windows Start Menu does not pop open.
+                    INPUT dummy[2]{};
+                    dummy[0].type = INPUT_KEYBOARD;
+                    dummy[0].ki.wVk = 0xFF;
+                    dummy[0].ki.dwFlags = KEYEVENTF_KEYUP;
+                    dummy[1].type = INPUT_KEYBOARD;
+                    dummy[1].ki.wVk = static_cast<WORD>(kb->vkCode);
+                    dummy[1].ki.wScan = static_cast<WORD>(MapVirtualKeyW(kb->vkCode, MAPVK_VK_TO_VSC));
+                    dummy[1].ki.dwFlags = KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY;
+                    SendInput(2, dummy, sizeof(INPUT));
+                    return 1;
                 }
 
                 bool streamFocused = (ctx->isStreamFocusedFn && ctx->isStreamFocusedFn());
                 if (streamFocused) {
+                    if (ctx->hwnd && GetForegroundWindow() == ctx->hwnd) {
+                        PostMessageW(ctx->hwnd, WM_EDITOR_CHANGED, 0, 0);
+                    }
                     return CallNextHookEx(nullptr, nCode, wp, lp);
                 }
 
@@ -704,21 +1051,42 @@ private:
                         self->mouseButtonsMask = mask;
                         self->uhid.set_mouse_buttons(mask);
                     }
+                    int64_t curMs = now_ms();
                     int dx = 0, dy = 0;
-                    if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
-                        dx = static_cast<int>(rm.lLastX);
-                        dy = static_cast<int>(rm.lLastY);
+                    if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (rm.lLastX != 0 || rm.lLastY != 0)) {
+                        double dtMs = (self->lastMouseMoveMs > 0)
+                            ? static_cast<double>(curMs - self->lastMouseMoveMs)
+                            : 8.0;
+                        self->lastMouseMoveMs = curMs;
+                        scale_uhid_mouse_delta(
+                            static_cast<int>(rm.lLastX),
+                            static_cast<int>(rm.lLastY),
+                            dtMs,
+                            self->mouseSpeedPct.load(std::memory_order_relaxed),
+                            self->mouseRemX,
+                            self->mouseRemY,
+                            dx,
+                            dy
+                        );
                     }
                     int wSteps = 0, hwSteps = 0;
                     if (bf & RI_MOUSE_WHEEL) {
-                        self->wheelAccum += static_cast<SHORT>(rm.usButtonData);
-                        wSteps = self->wheelAccum / 120;
-                        self->wheelAccum %= 120;
+                        wSteps = accumulate_uhid_wheel_steps(
+                            static_cast<SHORT>(rm.usButtonData),
+                            curMs,
+                            self->wheelSpeedPct.load(std::memory_order_relaxed),
+                            self->wheelAccumF,
+                            self->lastWheelMs
+                        );
                     }
                     if (bf & RI_MOUSE_HWHEEL) {
-                        self->hwheelAccum += static_cast<SHORT>(rm.usButtonData);
-                        hwSteps = self->hwheelAccum / 120;
-                        self->hwheelAccum %= 120;
+                        hwSteps = accumulate_uhid_wheel_steps(
+                            static_cast<SHORT>(rm.usButtonData),
+                            curMs,
+                            self->wheelSpeedPct.load(std::memory_order_relaxed),
+                            self->hwheelAccumF,
+                            self->lastHwheelMs
+                        );
                     }
                     if (dx != 0 || dy != 0 || wSteps != 0 || hwSteps != 0) {
                         self->uhid.push_mouse_delta(dx, dy, wSteps, hwSteps);
@@ -778,6 +1146,13 @@ private:
                     return 0;
                 }
 
+                case WM_OPEN_AURA_VOICE: {
+                    self->uhid.release_keyboard();
+                    self->send_packet(KDK_CMD_OPEN_AURA_VOICE);
+                    dispatch_global_win_h_triggered();
+                    return 0;
+                }
+
                 case WM_RECLAIM_FOCUS:
                     self->claim_foreground_focus();
                     if (uint16_t act = map_nav_vk(wp)) {
@@ -830,6 +1205,12 @@ private:
 
                 case WM_KEYDOWN:
                 case WM_SYSKEYDOWN: {
+                    if (self->isStreamFocusedFn && self->isStreamFocusedFn()) {
+                        if (self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
+                            SetForegroundWindow(self->prevNonSelfFg);
+                        }
+                        return 0;
+                    }
                     if (wp == VK_PROCESSKEY || self->isImeComposing) {
                         return DefWindowProcW(hw, msg, wp, lp);
                     }
@@ -861,6 +1242,12 @@ private:
                 }
 
                 case WM_CHAR: {
+                    if (self->isStreamFocusedFn && self->isStreamFocusedFn()) {
+                        if (self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
+                            SetForegroundWindow(self->prevNonSelfFg);
+                        }
+                        return 0;
+                    }
                     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
                     if (ctrl && !alt) return 0;
@@ -887,7 +1274,7 @@ private:
                     if (wp == TIMER_ID) {
                         static thread_local int tick = 0;
                         tick++;
-                        if (tick % 2 == 0) {
+                        if (tick % 10 == 0) {
                             self->send_packet(KDK_CMD_HEARTBEAT);
                         }
                         HWND curFg = GetForegroundWindow();
@@ -899,6 +1286,24 @@ private:
                             if (curFg == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
                                 SetForegroundWindow(self->prevNonSelfFg);
                             }
+                        }
+                        // Release stuck UHID mouse buttons & modifiers ONLY across actual UAC / Winlogon
+                        // desktop transitions (Default <-> Secure Desktop). Never poll GetAsyncKeyState(VK_*BUTTON)
+                        // on the Default desktop because LowLevelMouseProc swallows clicks (return 1), which leaves
+                        // win32k's async button state bit at 0 during normal drags!
+                        bool nowSec = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
+                                      is_current_input_desktop_non_default();
+                        if (nowSec != self->wasSecureDesktop) {
+                            self->wasSecureDesktop = nowSec;
+                            self->hookModMask.store(0, std::memory_order_relaxed);
+                            self->dragDeltaDx = 0;
+                            self->dragDeltaDy = 0;
+                            self->mouseRemX = 0.0;
+                            self->mouseRemY = 0.0;
+                            self->wheelAccumF = 0.0;
+                            self->hwheelAccumF = 0.0;
+                            self->mouseButtonsMask = 0;
+                            self->uhid.release_all_inputs();
                         }
                         int64_t age = now_ms() - self->lastClientActivityMs.load();
                         if (!self->alive.load() || self->serverStop.load() || age > 6000) {
@@ -964,6 +1369,14 @@ private:
                         if ((ed != prev || remoteStream != prevRemote || externalWin) && hwnd) {
                             PostMessageW(hwnd, WM_EDITOR_CHANGED, ed ? 1 : 0, 0);
                         }
+                    } else if (hdr.cmd == KDK_CMD_SET_SENSITIVITY && payload.size() >= 4) {
+                        const uint8_t* p = reinterpret_cast<const uint8_t*>(payload.data());
+                        int mPct = static_cast<int>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+                        int wPct = static_cast<int>(static_cast<uint16_t>(p[2]) | (static_cast<uint16_t>(p[3]) << 8));
+                        mouseSpeedPct.store(std::clamp(mPct, 25, 400), std::memory_order_relaxed);
+                        wheelSpeedPct.store(std::clamp(wPct, 25, 300), std::memory_order_relaxed);
+                    } else if (hdr.cmd == KDK_CMD_SET_WIN_H_HOOK) {
+                        set_global_win_h_intercept(hdr.arg1 != 0);
                     }
                 }
                 if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1024,7 +1437,9 @@ private:
                     rawMouseRegistered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
                     mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, hInst, 0);
                 }
-                SetTimer(hwnd, TIMER_ID, 500, nullptr);
+                wasSecureDesktop = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
+                                   is_current_input_desktop_non_default();
+                SetTimer(hwnd, TIMER_ID, 100, nullptr);
 
                 MSG msg{};
                 while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

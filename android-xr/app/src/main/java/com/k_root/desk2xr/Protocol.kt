@@ -169,6 +169,8 @@ object Desk2XRProtocol {
     const val TYPE_FEEDBACK_METRICS = 1
     const val TYPE_GAMEPAD_STATE = 1
     const val TYPE_GAMEPAD_FEEDBACK = 2
+    const val TYPE_CTRL_SET_WIN_H_HOOK = 1
+    const val TYPE_CTRL_OPEN_AURA_VOICE = 2
     const val GAMEPAD_STATUS_OK = 0
     const val GAMEPAD_STATUS_VIGEM_MISSING = 1
     const val XUSB_DPAD_UP = 0x0001
@@ -211,6 +213,7 @@ object Desk2XRProtocol {
     const val ACT_TASK_VIEW = 12
     const val ACT_ENTER = 13
     const val ACT_BACKSPACE = 14
+    const val ACT_VOICE_TYPING = 15
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2

@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 
 namespace desk2xr {
 
@@ -85,6 +86,27 @@ private:
     bool m_hasPrev = false;
 };
 
+struct ScopedTimerResolution {
+    explicit ScopedTimerResolution(UINT periodMs = 1u) : m_period(periodMs) {
+        m_active = (timeBeginPeriod(m_period) == TIMERR_NOERROR);
+    }
+
+    ~ScopedTimerResolution() {
+        if (m_active) {
+            timeEndPeriod(m_period);
+        }
+    }
+
+    bool is_active() const { return m_active; }
+
+    ScopedTimerResolution(const ScopedTimerResolution&) = delete;
+    ScopedTimerResolution& operator=(const ScopedTimerResolution&) = delete;
+
+private:
+    UINT m_period = 1u;
+    bool m_active = false;
+};
+
 inline bool test_qos_helpers() {
     DWORD cls = GetPriorityClass(GetCurrentProcess());
     if ((cls & (ABOVE_NORMAL_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS)) == 0) {
@@ -95,6 +117,7 @@ inline bool test_qos_helpers() {
     bool raisedOk = false;
     {
         ScopedThreadQoS scoped(THREAD_PRIORITY_ABOVE_NORMAL);
+        ScopedTimerResolution timerRes(1u);
         int cur = GetThreadPriority(GetCurrentThread());
         raisedOk = (cur == THREAD_PRIORITY_ABOVE_NORMAL || cur >= THREAD_PRIORITY_ABOVE_NORMAL);
     }

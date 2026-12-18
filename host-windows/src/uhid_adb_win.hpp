@@ -35,6 +35,35 @@
 
 namespace desk2xr {
 
+inline void queue_uhid_wheel_delta(int& pending, int delta) {
+    if (delta == 0) return;
+    if ((delta > 0 && pending < 0) || (delta < 0 && pending > 0)) {
+        pending = 0;
+    }
+    pending = std::clamp(pending + delta, -5, 5);
+}
+
+inline bool step_uhid_wheel_pacer(
+    int& pendingWheel,
+    int& pendingHwheel,
+    uint64_t nowTickMs,
+    uint64_t& lastSendTickMs,
+    int& outW,
+    int& outHw,
+    uint64_t intervalMs = 45u
+) {
+    outW = 0;
+    outHw = 0;
+    if (pendingWheel == 0 && pendingHwheel == 0) return false;
+    if (lastSendTickMs != 0 && (nowTickMs - lastSendTickMs) < intervalMs) return false;
+    outW = (pendingWheel > 0) ? 1 : ((pendingWheel < 0) ? -1 : 0);
+    outHw = (pendingHwheel > 0) ? 1 : ((pendingHwheel < 0) ? -1 : 0);
+    pendingWheel -= outW;
+    pendingHwheel -= outHw;
+    lastSendTickMs = nowTickMs;
+    return true;
+}
+
 inline uint8_t vk_to_hid_modifier(uint32_t vk) {
     switch (vk) {
         case VK_LCONTROL: return 0x01;
@@ -190,12 +219,18 @@ public:
     void push_mouse_delta(int dx, int dy, int wheelSteps, int hwheelSteps) {
         if (!m_running.load()) return;
         std::lock_guard<std::mutex> lk(m_mtx);
-        m_pendingDx = std::clamp(m_pendingDx + dx, -32767, 32767);
-        m_pendingDy = std::clamp(m_pendingDy + dy, -32767, 32767);
-        m_pendingWheel = std::clamp(m_pendingWheel + wheelSteps, -127, 127);
-        m_pendingHwheel = std::clamp(m_pendingHwheel + hwheelSteps, -127, 127);
-        if (dx != 0 || dy != 0 || wheelSteps != 0 || hwheelSteps != 0) {
+        bool pointerOrBtn = false;
+        if (dx != 0 || dy != 0) {
+            m_pendingDx = std::clamp(m_pendingDx + dx, -32767, 32767);
+            m_pendingDy = std::clamp(m_pendingDy + dy, -32767, 32767);
+            pointerOrBtn = true;
+        }
+        queue_uhid_wheel_delta(m_pendingWheel, wheelSteps);
+        queue_uhid_wheel_delta(m_pendingHwheel, hwheelSteps);
+        if (pointerOrBtn) {
             m_mouseDirty = true;
+        }
+        if (pointerOrBtn || wheelSteps != 0 || hwheelSteps != 0) {
             m_cv.notify_one();
         }
     }
@@ -691,22 +726,22 @@ private:
         return usbSerial;
     }
 
-    std::string resolve_adb_serial() {
-        if (!m_clientIp.empty() && m_clientIp != "127.0.0.1" &&
-            m_clientAdbPort >= 1024 && m_clientAdbPort <= 65535 && !m_adbPath.empty()) {
+    static std::string resolve_adb_serial_for(const std::string& clientIp, const std::string& adbPath, int clientAdbPort) {
+        if (!clientIp.empty() && clientIp != "127.0.0.1" &&
+            clientAdbPort >= 1024 && clientAdbPort <= 65535 && !adbPath.empty()) {
             std::string connOut;
-            run_adb_cli(m_adbPath, "connect " + m_clientIp + ":" + std::to_string(m_clientAdbPort), connOut, 2500);
+            run_adb_cli(adbPath, "connect " + clientIp + ":" + std::to_string(clientAdbPort), connOut, 2500);
         }
-        std::string devs = query_devices_list(m_adbPath);
-        std::string serial = pick_best_serial(devs, m_clientIp);
+        std::string devs = query_devices_list(adbPath);
+        std::string serial = pick_best_serial(devs, clientIp);
         if (!serial.empty()) return serial;
 
-        if (!m_adbPath.empty() && is_valid_ipv4_non_loopback(m_clientIp)) {
+        if (!adbPath.empty() && is_valid_ipv4_non_loopback(clientIp)) {
             std::string mdnsOut;
-            if (run_adb_cli(m_adbPath, "mdns services", mdnsOut, 1500) == 0) {
+            if (run_adb_cli(adbPath, "mdns services", mdnsOut, 1500) == 0) {
                 std::istringstream iss(mdnsOut);
                 std::string line;
-                const std::string ipPrefix = m_clientIp + ":";
+                const std::string ipPrefix = clientIp + ":";
                 while (std::getline(iss, line)) {
                     if (line.find("_adb-tls-connect._tcp") == std::string::npos) continue;
                     std::istringstream ls(line);
@@ -714,17 +749,48 @@ private:
                     ls >> svc >> typ >> addr;
                     if (addr.rfind(ipPrefix, 0) == 0) {
                         std::string connOut;
-                        run_adb_cli(m_adbPath, "connect " + addr, connOut, 2500);
+                        run_adb_cli(adbPath, "connect " + addr, connOut, 2500);
                     }
                 }
-                devs = query_devices_list(m_adbPath);
-                serial = pick_best_serial(devs, m_clientIp);
+                devs = query_devices_list(adbPath);
+                serial = pick_best_serial(devs, clientIp);
             }
         }
         return serial;
     }
 
+    std::string resolve_adb_serial() {
+        return resolve_adb_serial_for(m_clientIp, m_adbPath, m_clientAdbPort);
+    }
+
 public:
+    static std::string resolve_xr_serial_for_client(const std::string& clientIp, const std::string& adbPathHint, int clientAdbPort = 0) {
+        std::string adbPath = adbPathHint.empty() ? find_adb_exe() : adbPathHint;
+        return resolve_adb_serial_for(clientIp, adbPath, clientAdbPort);
+    }
+
+    static bool run_xr_shell_text(const std::string& serial, const std::string& shellCmd, std::string& outText, int timeoutMs = 2500) {
+        return exec_adb_shell_5037(serial, shellCmd, outText, timeoutMs);
+    }
+
+    // Opens a raw binary ADB `exec:` stream (no PTY CRLF translation) over 127.0.0.1:5037.
+    static SOCKET open_xr_exec_stream(const std::string& serial, const std::string& execCmd, int timeoutMs = 3000) {
+        if (serial.empty() || execCmd.empty()) return INVALID_SOCKET;
+        bool connRefused = false;
+        SOCKET s = connect_5037(timeoutMs, connRefused);
+        if (s == INVALID_SOCKET) return INVALID_SOCKET;
+        std::string dummy;
+        if (!send_adb_cmd(s, "host:transport:" + serial) ||
+            !read_adb_status(s, dummy, false) ||
+            !send_adb_cmd(s, "exec:" + execCmd) ||
+            !read_adb_status(s, dummy, false)) {
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        DWORD zeroTv = 0u;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zeroTv), sizeof(zeroTv));
+        return s;
+    }
     static bool pair_wireless_adb(
         const std::string& adbPathHint,
         const std::string& clientIp,
@@ -939,8 +1005,24 @@ private:
         m_kbQueue.push_back({ mods, keys });
     }
 
+    static uint64_t qpc_now_us() {
+        LARGE_INTEGER c{}, f{};
+        if (QueryPerformanceCounter(&c) && QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+            return static_cast<uint64_t>((static_cast<uint64_t>(c.QuadPart) * 1000000ULL) /
+                                         static_cast<uint64_t>(f.QuadPart));
+        }
+        return GetTickCount64() * 1000ULL;
+    }
+
     void worker_loop() {
         ScopedThreadQoS workerQos(THREAD_PRIORITY_HIGHEST);
+        ScopedTimerResolution timerRes(1u);
+        static constexpr uint64_t kWheelPaceIntervalMs = 45u;
+        static constexpr uint64_t kKbPaceIntervalMs = 6u;
+        static constexpr uint64_t kMouseCoalesceUs = 4000u; // 250 Hz (3.5x 72Hz XR refresh; avoids Java Hid GC jitter)
+        uint64_t lastWheelSendTickMs = 0;
+        uint64_t lastKbSendTickMs = 0;
+        uint64_t lastMouseSendUs = 0;
         while (m_running.load()) {
             int dx = 0, dy = 0, w = 0, hw = 0;
             uint8_t btns = 0;
@@ -948,37 +1030,83 @@ private:
             uint8_t mods = 0;
             std::array<uint8_t, 6> keys{};
             bool sendKb = false;
-            bool moreKb = false;
 
             {
                 std::unique_lock<std::mutex> lk(m_mtx);
-                m_cv.wait_for(lk, std::chrono::milliseconds(5), [this]() {
-                    return !m_running.load() || !m_kbQueue.empty() ||
-                           (m_mouseDirty && m_mouseButtons != m_lastSentMouseButtons);
-                });
+                auto isReady = [&]() -> bool {
+                    if (!m_running.load()) return true;
+                    uint64_t tMs = GetTickCount64();
+                    uint64_t tUs = qpc_now_us();
+                    if (m_mouseDirty) {
+                        if (m_mouseButtons != m_lastSentMouseButtons) return true;
+                        if (lastMouseSendUs == 0 || (tUs - lastMouseSendUs) >= kMouseCoalesceUs) return true;
+                    }
+                    if ((m_pendingWheel != 0 || m_pendingHwheel != 0) &&
+                        (lastWheelSendTickMs == 0 || (tMs - lastWheelSendTickMs) >= kWheelPaceIntervalMs)) {
+                        return true;
+                    }
+                    if (!m_kbQueue.empty() &&
+                        (lastKbSendTickMs == 0 || (tMs - lastKbSendTickMs) >= kKbPaceIntervalMs)) {
+                        return true;
+                    }
+                    return false;
+                };
+
+                if (!isReady()) {
+                    uint64_t nowTickWait = GetTickCount64();
+                    uint64_t waitMs = 50u;
+                    if (m_mouseDirty) {
+                        waitMs = 1u;
+                    }
+                    if (!m_kbQueue.empty()) {
+                        uint64_t elapsed = (nowTickWait >= lastKbSendTickMs) ? (nowTickWait - lastKbSendTickMs) : 0u;
+                        uint64_t rem = (elapsed < kKbPaceIntervalMs) ? (kKbPaceIntervalMs - elapsed) : 1u;
+                        waitMs = std::min<uint64_t>(waitMs, std::max<uint64_t>(1u, rem));
+                    }
+                    if (m_pendingWheel != 0 || m_pendingHwheel != 0) {
+                        uint64_t elapsed = (nowTickWait >= lastWheelSendTickMs) ? (nowTickWait - lastWheelSendTickMs) : 0u;
+                        uint64_t rem = (elapsed < kWheelPaceIntervalMs) ? (kWheelPaceIntervalMs - elapsed) : 1u;
+                        waitMs = std::min<uint64_t>(waitMs, std::max<uint64_t>(1u, rem));
+                    }
+                    m_cv.wait_for(lk, std::chrono::milliseconds(waitMs), isReady);
+                }
                 if (!m_running.load()) break;
 
-                if (m_mouseDirty) {
-                    dx = m_pendingDx;
-                    dy = m_pendingDy;
-                    w = m_pendingWheel;
-                    hw = m_pendingHwheel;
-                    btns = m_mouseButtons;
-                    m_pendingDx = 0;
-                    m_pendingDy = 0;
-                    m_pendingWheel = 0;
-                    m_pendingHwheel = 0;
-                    m_lastSentMouseButtons = btns;
-                    m_mouseDirty = false;
+                uint64_t nowTick = GetTickCount64();
+                uint64_t nowUs = qpc_now_us();
+                bool mouseDue = m_mouseDirty &&
+                    ((m_mouseButtons != m_lastSentMouseButtons) ||
+                     lastMouseSendUs == 0 ||
+                     (nowUs - lastMouseSendUs) >= kMouseCoalesceUs);
+                bool wheelDue = ((m_pendingWheel != 0 || m_pendingHwheel != 0) &&
+                                 (lastWheelSendTickMs == 0 || (nowTick - lastWheelSendTickMs) >= kWheelPaceIntervalMs));
+                if (mouseDue || wheelDue) {
+                    if (m_mouseDirty) {
+                        dx = m_pendingDx;
+                        dy = m_pendingDy;
+                        btns = m_mouseButtons;
+                        m_pendingDx = 0;
+                        m_pendingDy = 0;
+                        m_lastSentMouseButtons = btns;
+                        m_mouseDirty = false;
+                        lastMouseSendUs = nowUs;
+                    } else {
+                        btns = m_mouseButtons;
+                    }
+                    if (wheelDue) {
+                        step_uhid_wheel_pacer(m_pendingWheel, m_pendingHwheel, nowTick, lastWheelSendTickMs, w, hw,
+                                              kWheelPaceIntervalMs);
+                    }
                     sendMouse = true;
                 }
-                if (!m_kbQueue.empty()) {
+                if (!m_kbQueue.empty() &&
+                    (lastKbSendTickMs == 0 || (nowTick - lastKbSendTickMs) >= kKbPaceIntervalMs)) {
                     const KbReportState& front = m_kbQueue.front();
                     mods = front.mods;
                     keys = front.keys;
                     m_kbQueue.pop_front();
+                    lastKbSendTickMs = nowTick;
                     sendKb = true;
-                    moreKb = !m_kbQueue.empty();
                 }
             }
 
@@ -1016,9 +1144,6 @@ private:
                 } else {
                     break;
                 }
-            }
-            if (moreKb && m_running.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
         }
     }

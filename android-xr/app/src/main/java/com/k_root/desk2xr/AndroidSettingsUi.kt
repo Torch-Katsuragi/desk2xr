@@ -1467,5 +1467,105 @@ class SettingsTwoPaneView(
             container.addView(row)
             return valueView
         }
+
+        fun addSliderRow(
+            title: String,
+            summary: String? = null,
+            value: Int,
+            minValue: Int,
+            maxValue: Int,
+            stepValue: Int = 5,
+            referenceValue: Int? = 100,
+            enabled: Boolean = true,
+            wheelCommitDelayMs: Long = 0L,
+            meterLevelProvider: (() -> Float)? = null,
+            formatValue: (Int) -> String = { "${it}%" },
+            onValueChanged: (newValue: Int, persist: Boolean) -> Unit,
+        ) {
+            val row = baseRow(enabled = enabled, onClick = null)
+            row.addView(buildTextCol(title, summary, if (enabled) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED))
+
+            val valBadge = TextView(context).apply {
+                text = formatValue(value.coerceIn(minValue, maxValue))
+                textSize = 13.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor(if (enabled) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.TEXT_DISABLED))
+                gravity = Gravity.END
+                isSingleLine = true
+                minWidth = dp(58)
+                setPadding(dp(4), dp(4), dp(10), dp(4))
+            }
+
+            var pendingWheelCommit: Runnable? = null
+            val slider = ValueSliderBarView(
+                context = context,
+                minVal = minValue,
+                maxVal = maxValue,
+                stepVal = stepValue,
+                refVal = referenceValue,
+            ).apply {
+                this.isEnabled = enabled
+                this.highlighted = enabled
+                this.consumeOwnWheel = false
+                this.value = value
+                this.meterLevelProvider = meterLevelProvider
+                layoutParams = LinearLayout.LayoutParams(dp(196), dp(32))
+            }
+
+            slider.onValueChanged = { nv, persist ->
+                valBadge.text = formatValue(nv)
+                pendingWheelCommit?.let { slider.removeCallbacks(it) }
+                pendingWheelCommit = null
+                onValueChanged(nv, persist)
+            }
+
+            valBadge.setOnClickListener {
+                val ref = referenceValue ?: return@setOnClickListener
+                if (enabled && ref in minValue..maxValue) {
+                    pendingWheelCommit?.let { slider.removeCallbacks(it) }
+                    pendingWheelCommit = null
+                    slider.value = ref
+                    valBadge.text = formatValue(ref)
+                    onValueChanged(ref, true)
+                }
+            }
+
+            row.setOnGenericMotionListener { _, ev ->
+                if (!enabled || ev.actionMasked != MotionEvent.ACTION_SCROLL) return@setOnGenericMotionListener false
+                val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val rawDelta = if (vScroll != 0f) vScroll else hScroll
+                if (rawDelta == 0f || !rawDelta.isFinite()) return@setOnGenericMotionListener false
+
+                val dir = if (rawDelta > 0f) 1 else -1
+                val step = stepValue.coerceAtLeast(1)
+                val aligned = ((slider.value.toFloat() / step.toFloat()).roundToInt() * step)
+                var nextV = (aligned + dir * step).coerceIn(minValue, maxValue)
+                if (nextV == slider.value && ((dir > 0 && slider.value < maxValue) || (dir < 0 && slider.value > minValue))) {
+                    nextV = (slider.value + dir * step).coerceIn(minValue, maxValue)
+                }
+                if (nextV != slider.value) {
+                    slider.value = nextV
+                    valBadge.text = formatValue(nextV)
+                    pendingWheelCommit?.let { slider.removeCallbacks(it) }
+                    if (wheelCommitDelayMs > 0L) {
+                        onValueChanged(nextV, false)
+                        val commitRun = Runnable {
+                            pendingWheelCommit = null
+                            onValueChanged(slider.value, true)
+                        }
+                        pendingWheelCommit = commitRun
+                        slider.postDelayed(commitRun, wheelCommitDelayMs)
+                    } else {
+                        onValueChanged(nextV, true)
+                    }
+                }
+                true
+            }
+
+            row.addView(valBadge)
+            row.addView(slider)
+            container.addView(row)
+        }
     }
 }

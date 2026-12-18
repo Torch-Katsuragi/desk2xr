@@ -65,6 +65,7 @@ La beta cerrada en Google Play (`Alpha`) es **de acceso inmediato y autoservicio
 - **Pasarela de mando Bluetooth (Gamepad Passthrough)**: Reenvía mandos Bluetooth emparejados a tu dispositivo XR como un mando Xbox 360 nativo en Windows mediante ViGEmBus (instalación del controlador en un toque, vibración y retorno seguro a neutro en 200 ms al desconectar)
 - **Soporte UAC y escritorio seguro**: El servicio opcional `Desk2XRHostService` permite ver e interactuar con avisos de administrador en Windows
 - **Audio bidireccional sin controladores extra**: Audio del PC en XR mediante Windows 11 Process Loopback sin instalar drivers virtuales (con limitador de ganancia y silencio automático en PC) y envío del micrófono XR al PC
+- **Vista inversa `AURA View -> PC` exclusiva del visor**: Elige entre el **modo de aplicación única sin cámara (fondo negro puro `#000000`)** y el **modo MR de espacio 3D completo con cámara frontal** (mediante Cast estándar del sistema o ADB en un toque) para transmitir en `1920x1200` a una ventana dedicada en Windows; desactivada por defecto, controlada solo desde la barra lateral XR (pulsación larga o Ajustes para cambiar modo) y lista para grabar en OBS o compartir pantalla
 - **Actualización remota del Host en un toque y 35 idiomas**: Detecta nuevas versiones del host desde el inicio XR, verifica SHA-256, instala y reconecta con un toque; ajustes de dos paneles en 35 idiomas con formulario de comentarios integrado
 
 ## Ejemplo de configuración: KVM espacial multi-PC
