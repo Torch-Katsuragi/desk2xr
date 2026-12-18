@@ -3,8 +3,8 @@
 101 ICON "desk2xr.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,3,14,0
- PRODUCTVERSION 0,3,14,0
+ FILEVERSION 0,3,15,0
+ PRODUCTVERSION 0,3,15,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -21,12 +21,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Torch-Katsuragi\0"
             VALUE "FileDescription", "Desk2XR Host - Android XR Multi-Monitor Streaming Server\0"
-            VALUE "FileVersion", "0.3.14.0\0"
+            VALUE "FileVersion", "0.3.15.0\0"
             VALUE "InternalName", "desk2xr-host.exe\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Desk2XR Contributors (GPL-3.0-or-later)\0"
             VALUE "OriginalFilename", "desk2xr-host.exe\0"
             VALUE "ProductName", "Desk2XR Host\0"
-            VALUE "ProductVersion", "0.3.14\0"
+            VALUE "ProductVersion", "0.3.15\0"
         END
     END
     BLOCK "VarFileInfo"
