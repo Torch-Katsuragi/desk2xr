@@ -258,6 +258,37 @@ struct PipeWireCaptureStream {
         return rc >= 0;
     }
 
+    // Renegotiate a fixed size on a live virtual stream (Mutter resizes the virtual monitor in place)
+    bool renegotiate(int w, int h, int hz) {
+        if (!loop || !stream) return false;
+        reqWidth = w;
+        reqHeight = h;
+        reqHz = hz;
+        uint8_t buf[1024];
+        struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        struct spa_rectangle rect = SPA_RECTANGLE(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        struct spa_fraction defFps = SPA_FRACTION(static_cast<uint32_t>(std::clamp(hz, 15, 120)), 1);
+        struct spa_fraction minFps = SPA_FRACTION(0, 1);
+        struct spa_fraction maxFps = SPA_FRACTION(120, 1);
+        const struct spa_pod* params[1];
+        params[0] = static_cast<const struct spa_pod*>(
+            spa_pod_builder_add_object(
+                &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+                SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+                    5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
+                    SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+                SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&rect),
+                SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&defFps, &minFps, &maxFps)
+            )
+        );
+        pw_thread_loop_lock(loop);
+        int rc = pw_stream_update_params(stream, params, 1);
+        pw_thread_loop_unlock(loop);
+        return rc >= 0;
+    }
+
     void stop() {
         if (loop) {
             pw_thread_loop_lock(loop);

@@ -14,15 +14,15 @@
 namespace d2x {
 
 struct LinuxMonitorInfo {
-    std::string id;          // e.g. "display_0" or "vdisplay_100"
-    std::string connector;   // e.g. "Virtual-1" or "Meta-100"
+    std::string id;          // e.g. "display_0" or "vdisplay_1"
+    std::string connector;   // e.g. "Virtual-1" or "Meta-0"
     std::string name;
     std::string device;
-    std::string mappingId;
+    std::string streamPath;
     int x = 0;
     int y = 0;
-    int width = 1920;        // logical UI width
-    int height = 1080;       // logical UI height
+    int width = 1920;        // physical pixel width (matches host-windows sourcesJson)
+    int height = 1080;       // physical pixel height
     int pixelWidth = 1920;
     int pixelHeight = 1080;
     int refreshHz = 60;
@@ -35,7 +35,7 @@ struct RawFrame {
     int width = 0;
     int height = 0;
     int stride = 0;
-    bool isRgbOrder = false; // false = BGRx/BGRA, true = RGBx/RGBA
+    bool isRgbOrder = false;
     uint64_t timestampUs = 0;
     std::vector<uint8_t> pixels;
 };
@@ -62,13 +62,11 @@ public:
     std::string sourcesJson();
     std::string stateJson();
 
-    // Capture subscription (returns subscription ID > 0)
     uint64_t subscribeMonitorFrames(const std::string& monitorId, FrameCallback cb, int* outW = nullptr, int* outH = nullptr);
     void unsubscribeMonitorFrames(const std::string& monitorId, uint64_t subId);
 
     std::vector<uint8_t> captureThumbnailJpeg(const std::string& monitorId, int maxW);
 
-    // Virtual Display (VDD) operations
     std::pair<std::string, std::string> addVirtualMonitor(int width, int height, int hz);
     bool removeVirtualMonitor(const std::string& id);
     void setVirtualCount(int count, int width, int height, int hz);
@@ -88,8 +86,8 @@ public:
     std::pair<bool, std::string> setBlackout(bool enabled);
     std::pair<bool, std::string> setArOnlyMode(bool arOnly, int virtualCount, int width, int height, int hz, int dpi);
     void restoreOnExit();
+    void handleSessionClosed();
 
-    // Input injection via org.gnome.Mutter.RemoteDesktop.Session
     void injectMouseMove(const std::string& monitorId, float normX, float normY);
     void injectMouseButton(const std::string& monitorId, int16_t button, bool isDown, float normX, float normY);
     void injectWheel(const std::string& monitorId, int32_t delta, bool horizontal, float normX, float normY);
@@ -104,8 +102,15 @@ public:
 private:
     MutterDisplayManager() = default;
     void ensureEnvVars();
+    bool initLocked();
+    std::vector<std::string> listMetaConnectorsLocked();
+    bool applyMutterLayoutLocked(bool forcePhysicalPrimary = false);
+    uint32_t currentSerialLocked();
+    void waitForSerialAdvanceLocked(uint32_t oldSerial, int timeoutMs = 1500);
+    void waitForConnectorGoneLocked(const std::string& conn, int timeoutMs = 2000);
+    void stopVirtualStreamLocked(const std::shared_ptr<PipeWireCaptureStream>& pw, const std::string& metaConn);
     std::shared_ptr<PipeWireCaptureStream> ensureMonitorStreamLocked(const LinuxMonitorInfo& mon);
-    std::shared_ptr<PipeWireCaptureStream> createVirtualStreamLocked(uint32_t serial, const std::string& name, int width, int height, int hz);
+    std::shared_ptr<PipeWireCaptureStream> createVirtualStreamLocked(const std::string& name, int width, int height, int hz, std::string* outMetaConn);
 
     std::atomic<bool> initialized_{false};
     mutable std::mutex mu_;
@@ -114,28 +119,36 @@ private:
     std::string scSessionPath_;
     std::string rdSessionId_;
 
-    uint32_t nextVirtualSerial_ = 100;
     bool arOnlyMode_ = false;
     bool blackoutEnabled_ = false;
     int virtualCountBeforeAr_ = 0;
 
     struct VirtualDisplaySlot {
-        std::string id;
-        std::string name;
-        uint32_t serial = 0;
+        std::string id;            // "vdisplay_1" .. "vdisplay_4"
+        std::string name;          // "Desk2XR Virtual 1"
+        std::string metaConnector; // "Meta-0", "Meta-1", ...
+        int slotIndex = 1;
         int width = 1920;
         int height = 1080;
         int hz = 60;
         int dpiPercent = 100;
         int x = 0;
         int y = 0;
+        bool hasCustomPos = false;
         std::shared_ptr<PipeWireCaptureStream> stream;
     };
     std::vector<VirtualDisplaySlot> virtualSlots_;
     std::unordered_map<std::string, std::shared_ptr<PipeWireCaptureStream>> physStreams_;
 
-    // Held input state for safe releaseAllInputs()
     std::mutex inputMu_;
+    struct InputTargetCache {
+        std::string streamPath;
+        int width = 0;
+        int height = 0;
+        uint64_t tsUs = 0;
+    };
+    std::unordered_map<std::string, InputTargetCache> inputCache_;
+    void invalidateInputCache();
     bool leftDown_ = false;
     bool rightDown_ = false;
     bool middleDown_ = false;
