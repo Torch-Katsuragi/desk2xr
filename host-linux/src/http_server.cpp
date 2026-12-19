@@ -392,7 +392,7 @@ bool Desk2XRHttpServer::start(uint16_t preferredPort) {
     const std::vector<uint16_t> candidates = {preferredPort, 49154, 49155, 49156, 49157, 49158, 49159, 49160};
     int boundFd = -1;
     for (uint16_t port : candidates) {
-        int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
         if (fd < 0) continue;
         int yes = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
@@ -495,7 +495,7 @@ void Desk2XRHttpServer::acceptLoop() {
     while (running_.load()) {
         struct sockaddr_in caddr{};
         socklen_t clen = sizeof(caddr);
-        int cfd = ::accept(listenFd_, reinterpret_cast<struct sockaddr*>(&caddr), &clen);
+        int cfd = ::accept4(listenFd_, reinterpret_cast<struct sockaddr*>(&caddr), &clen, SOCK_CLOEXEC);
         if (cfd < 0) {
             if (!running_.load()) break;
             continue;

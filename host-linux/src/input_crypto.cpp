@@ -151,7 +151,7 @@ std::optional<std::vector<uint8_t>> InputAesGcmCipher::encryptKde1(uint64_t seq,
     appendLE32(out, WireMagic::KDE1);
     appendLE64(out, seq);
     out.resize(40, 0);
-    uint8_t iv[12] = {'T', 'C', 'P', 1};
+    uint8_t iv[12] = {'T', 'C', 'P', '1'};
     for (int i = 0; i < 8; ++i) iv[4 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
     if (!aes256GcmSeal(key_, iv, out.data(), 12, plain12, 12, out.data() + 12, out.data() + 24)) return std::nullopt;
     return out;
@@ -163,7 +163,7 @@ std::optional<std::array<uint8_t, 12>> InputAesGcmCipher::decryptKde1(const uint
     if (seq == 0) return std::nullopt;
     std::lock_guard<std::mutex> lk(mu_);
     if (seq <= lastTcpSeq_) return std::nullopt;
-    uint8_t iv[12] = {'T', 'C', 'P', 1};
+    uint8_t iv[12] = {'T', 'C', 'P', '1'};
     for (int i = 0; i < 8; ++i) iv[4 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
     std::array<uint8_t, 12> plain{};
     if (!aes256GcmOpen(key_, iv, pkt40, 12, pkt40 + 12, 12, pkt40 + 24, plain.data())) return std::nullopt;
@@ -179,7 +179,7 @@ std::optional<std::vector<uint8_t>> InputAesGcmCipher::encryptKue1(uint64_t sess
     appendLE64(out, sessionKey);
     appendLE32(out, seq);
     out.resize(44, 0);
-    uint8_t iv[12] = {'U', 'D', 'P', 1};
+    uint8_t iv[12] = {'U', 'D', 'P', '1'};
     uint32_t low = static_cast<uint32_t>(sessionKey & 0xFFFFFFFFULL);
     for (int i = 0; i < 4; ++i) iv[4 + i] = static_cast<uint8_t>((low >> (i * 8)) & 0xFF);
     for (int i = 0; i < 4; ++i) iv[8 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
@@ -194,7 +194,7 @@ std::optional<InputAesGcmCipher::Kue1Result> InputAesGcmCipher::decryptKue1(cons
     if (sk == 0 || seq == 0) return std::nullopt;
     std::lock_guard<std::mutex> lk(mu_);
     if (lastUdpSeq_ != 0 && static_cast<int32_t>(seq - lastUdpSeq_) <= 0) return std::nullopt;
-    uint8_t iv[12] = {'U', 'D', 'P', 1};
+    uint8_t iv[12] = {'U', 'D', 'P', '1'};
     uint32_t low = static_cast<uint32_t>(sk & 0xFFFFFFFFULL);
     for (int i = 0; i < 4; ++i) iv[4 + i] = static_cast<uint8_t>((low >> (i * 8)) & 0xFF);
     for (int i = 0; i < 4; ++i) iv[8 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);

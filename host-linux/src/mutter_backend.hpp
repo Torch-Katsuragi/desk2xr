@@ -96,6 +96,14 @@ public:
     std::pair<bool, std::string> setArOnlyMode(bool arOnly, int virtualCount, int width, int height, int hz, int dpi);
     void restoreOnExit();
     void handleSessionClosed();
+    void handleScreenCastStreamClosed(const std::string& streamPath);
+    void handlePointerMotionAsyncError(
+        const std::string& monitorId,
+        const std::string& streamPath,
+        double scale,
+        bool usedLogical,
+        const std::string& errMsg
+    );
 
     bool probePointerMotionSync(const std::string& monitorId, float normX, float normY, std::string* errOut = nullptr);
     void injectMouseMove(const std::string& monitorId, float normX, float normY);
@@ -123,6 +131,8 @@ private:
     void waitForSerialAdvanceLocked(uint32_t oldSerial, int timeoutMs = 1500);
     void waitForConnectorGoneLocked(const std::string& conn, int timeoutMs = 2000);
     void stopVirtualStreamLocked(const std::shared_ptr<PipeWireCaptureStream>& pw, const std::string& metaConn);
+    bool isStreamObjectAliveLocked(const std::string& streamPath) const;
+    void refreshPhysicalStreamsLocked();
     std::shared_ptr<PipeWireCaptureStream> ensureMonitorStreamLocked(const LinuxMonitorInfo& mon);
     std::shared_ptr<PipeWireCaptureStream> createVirtualStreamLocked(const std::string& name, int width, int height, int hz, std::string* outMetaConn);
     void releaseDeckLatchedIfAny();
@@ -142,6 +152,7 @@ private:
 
     std::atomic<bool> initialized_{false};
     std::atomic<bool> clipboardEnabled_{false};
+    std::atomic<uint64_t> lastStreamRecoverUs_{0};
     mutable std::mutex clipMu_;
     bool sessionIsOwner_ = false;
     std::vector<std::string> remoteClipMimes_;

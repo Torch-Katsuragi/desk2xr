@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -93,9 +94,25 @@ struct PipeWireCaptureStream {
     RawFrame latestFrame;
     uint64_t nextSubId = 1;
     std::unordered_map<uint64_t, FrameCallback> subscribers;
+    std::atomic<bool> streamDead{false};
+    std::atomic<bool> sawStreaming{false};
+    std::atomic<uint64_t> frameCount{0};
+
+    bool isDead() const { return streamDead.load(std::memory_order_acquire); }
+    void markDead() { streamDead.store(true, std::memory_order_release); }
 
     ~PipeWireCaptureStream() {
         stop();
+    }
+
+    static void onStateChanged(void* userdata, enum pw_stream_state, enum pw_stream_state state, const char*) {
+        auto* self = static_cast<PipeWireCaptureStream*>(userdata);
+        if (state == PW_STREAM_STATE_STREAMING) {
+            self->sawStreaming.store(true, std::memory_order_release);
+        } else if (state == PW_STREAM_STATE_ERROR ||
+                   (self->sawStreaming.load(std::memory_order_acquire) && state == PW_STREAM_STATE_UNCONNECTED)) {
+            self->streamDead.store(true, std::memory_order_release);
+        }
     }
 
     static void onParamChanged(void* userdata, uint32_t id, const struct spa_pod* param) {
@@ -170,6 +187,7 @@ struct PipeWireCaptureStream {
                         self->latestFrame = frame;
                         for (const auto& kv : self->subscribers) cbs.push_back(kv.second);
                     }
+                    self->frameCount.fetch_add(1, std::memory_order_relaxed);
                     self->frameCv.notify_all();
                     for (const auto& cb : cbs) cb(frame);
                 }
@@ -201,6 +219,7 @@ struct PipeWireCaptureStream {
 
         static const struct pw_stream_events events = {
             .version = PW_VERSION_STREAM_EVENTS,
+            .state_changed = &PipeWireCaptureStream::onStateChanged,
             .param_changed = &PipeWireCaptureStream::onParamChanged,
             .process = &PipeWireCaptureStream::onProcess,
         };

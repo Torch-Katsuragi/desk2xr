@@ -86,16 +86,13 @@ void DiscoveryService::start() {
     if (running_.load()) return;
     startAvahi();
 
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         HostLogger::shared().err("[udp] socket() failed");
         return;
     }
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-#ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
-#endif
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
 
     struct sockaddr_in addr{};

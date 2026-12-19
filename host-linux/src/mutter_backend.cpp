@@ -43,6 +43,36 @@ void onRemoteDesktopClosed(
     MutterDisplayManager::shared().handleSessionClosed();
 }
 
+void onScreenCastStreamClosed(
+    GDBusConnection*, const gchar*, const gchar* objectPath,
+    const gchar*, const gchar*, GVariant*, gpointer
+) {
+    MutterDisplayManager::shared().handleScreenCastStreamClosed(objectPath ? objectPath : "");
+}
+
+struct PointerAsyncCtx {
+    std::string monitorId;
+    std::string streamPath;
+    double scale = 1.0;
+    bool usedLogical = false;
+};
+
+void onPointerMotionDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    auto* ctx = static_cast<PointerAsyncCtx*>(userData);
+    GError* err = nullptr;
+    GVariant* r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (r) {
+        g_variant_unref(r);
+    } else if (err) {
+        MutterDisplayManager::shared().handlePointerMotionAsyncError(
+            ctx->monitorId, ctx->streamPath, ctx->scale, ctx->usedLogical,
+            err->message ? err->message : ""
+        );
+        g_error_free(err);
+    }
+    delete ctx;
+}
+
 void onSelectionOwnerChanged(
     GDBusConnection*, const gchar*, const gchar*,
     const gchar*, const gchar*, GVariant* parameters, gpointer
@@ -645,6 +675,10 @@ bool MutterDisplayManager::initLocked() {
             nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, &onPipeWireStreamAdded, nullptr, nullptr
         );
         g_dbus_connection_signal_subscribe(
+            conn, nullptr, "org.gnome.Mutter.ScreenCast.Stream", "Closed",
+            nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, &onScreenCastStreamClosed, nullptr, nullptr
+        );
+        g_dbus_connection_signal_subscribe(
             conn, nullptr, "org.gnome.Mutter.RemoteDesktop.Session", "Closed",
             nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, &onRemoteDesktopClosed, nullptr, nullptr
         );
@@ -942,6 +976,7 @@ bool MutterDisplayManager::applyMutterLayoutLocked(bool forcePhysicalPrimary) {
     g_variant_unref(applyRes);
     waitForSerialAdvanceLocked(serial);
     invalidateInputCache();
+    refreshPhysicalStreamsLocked();
     return true;
 }
 
@@ -995,6 +1030,128 @@ void MutterDisplayManager::stopVirtualStreamLocked(const std::shared_ptr<PipeWir
 void MutterDisplayManager::invalidateInputCache() {
     std::lock_guard<std::mutex> ilk(inputMu_);
     inputCache_.clear();
+}
+
+bool MutterDisplayManager::isStreamObjectAliveLocked(const std::string& streamPath) const {
+    if (!dbusConn_ || streamPath.empty()) return false;
+    auto* conn = static_cast<GDBusConnection*>(dbusConn_);
+    GError* err = nullptr;
+    GVariant* r = g_dbus_connection_call_sync(
+        conn, "org.gnome.Mutter.ScreenCast", streamPath.c_str(),
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.gnome.Mutter.ScreenCast.Stream", "Parameters"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 400, nullptr, &err
+    );
+    if (r) {
+        g_variant_unref(r);
+        return true;
+    }
+    if (err) g_error_free(err);
+    return false;
+}
+
+void MutterDisplayManager::refreshPhysicalStreamsLocked() {
+    if (!initialized_.load() || !dbusConn_) return;
+    if (arOnlyMode_) {
+        for (auto it = physStreams_.begin(); it != physStreams_.end(); ) {
+            bool drop = !it->second;
+            if (!drop && it->second->isDead()) {
+                std::lock_guard<std::mutex> flk(it->second->frameMu);
+                drop = it->second->subscribers.empty();
+            }
+            if (drop) {
+                if (it->second) it->second->stop();
+                it = physStreams_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return;
+    }
+
+    std::vector<DcMonitorState> dcMons;
+    fetchDisplayConfigState(static_cast<GDBusConnection*>(dbusConn_), nullptr, dcMons);
+    std::unordered_map<std::string, DcMonitorState> physByConn;
+    for (const auto& m : dcMons) {
+        if (m.connector.rfind("Meta-", 0) != 0) physByConn[m.connector] = m;
+    }
+
+    std::vector<std::string> deadConns;
+    for (const auto& kv : physStreams_) {
+        if (!kv.second || kv.second->isDead() || !isStreamObjectAliveLocked(kv.second->streamObjPath)) {
+            deadConns.push_back(kv.first);
+        }
+    }
+    for (const auto& connName : deadConns) {
+        auto it = physStreams_.find(connName);
+        if (it == physStreams_.end()) continue;
+        bool hasSubs = false;
+        if (it->second) {
+            std::lock_guard<std::mutex> flk(it->second->frameMu);
+            hasSubs = !it->second->subscribers.empty();
+        }
+        if (!hasSubs) {
+            if (it->second) it->second->stop();
+            physStreams_.erase(it);
+            HostLogger::shared().info("[mutter] Evicted dead physical stream for " + connName + " (no subscribers)");
+            continue;
+        }
+        auto mit = physByConn.find(connName);
+        if (mit != physByConn.end()) {
+            LinuxMonitorInfo info;
+            info.connector = mit->second.connector;
+            info.pixelWidth = mit->second.width;
+            info.pixelHeight = mit->second.height;
+            info.refreshHz = mit->second.hz;
+            info.isVirtual = false;
+            HostLogger::shared().info("[mutter] Rebuilding dead physical stream for " + connName + " with active subscribers");
+            ensureMonitorStreamLocked(info);
+        }
+    }
+}
+
+void MutterDisplayManager::handleScreenCastStreamClosed(const std::string& streamPath) {
+    if (streamPath.empty()) return;
+    invalidateInputCache();
+    HostLogger::shared().warn("[mutter] ScreenCast stream closed: " + streamPath);
+    std::thread([streamPath]() {
+        usleep(80000);
+        auto& dm = MutterDisplayManager::shared();
+        std::lock_guard<std::mutex> lk(dm.mu_);
+        for (auto& kv : dm.physStreams_) {
+            if (kv.second && kv.second->streamObjPath == streamPath) {
+                kv.second->markDead();
+            }
+        }
+        dm.refreshPhysicalStreamsLocked();
+    }).detach();
+}
+
+void MutterDisplayManager::handlePointerMotionAsyncError(
+    const std::string& monitorId,
+    const std::string& streamPath,
+    double scale,
+    bool usedLogical,
+    const std::string& errMsg
+) {
+    if (scale > 1.01 && !usedLogical && errMsg.find("Invalid position") != std::string::npos) {
+        std::lock_guard<std::mutex> ilk(inputMu_);
+        if (auto it = inputCache_.find(monitorId); it != inputCache_.end()) {
+            it->second.useLogicalCoords = true;
+            it->second.calibrated = true;
+        }
+        return;
+    }
+    if (errMsg.find("Unknown stream") != std::string::npos ||
+        errMsg.find("UnknownMethod") != std::string::npos ||
+        errMsg.find("does not exist") != std::string::npos) {
+        uint64_t now = monotonicUs();
+        uint64_t prev = lastStreamRecoverUs_.load();
+        if (now - prev >= 250000ULL && lastStreamRecoverUs_.compare_exchange_strong(prev, now)) {
+            HostLogger::shared().warn("[input] Pointer target stream stale (" + streamPath + "): " + errMsg + " -> recovering");
+            handleScreenCastStreamClosed(streamPath);
+        }
+    }
 }
 
 std::vector<LinuxMonitorInfo> MutterDisplayManager::enumerateMonitors() {
@@ -1144,7 +1301,22 @@ std::shared_ptr<PipeWireCaptureStream> MutterDisplayManager::ensureMonitorStream
         for (auto& slot : virtualSlots_) if (slot.id == mon.id) return slot.stream;
         return nullptr;
     }
-    if (auto it = physStreams_.find(mon.connector); it != physStreams_.end() && it->second) return it->second;
+    std::unordered_map<uint64_t, FrameCallback> oldSubs;
+    uint64_t oldNextSubId = 1;
+    if (auto it = physStreams_.find(mon.connector); it != physStreams_.end() && it->second) {
+        if (!it->second->isDead() && isStreamObjectAliveLocked(it->second->streamObjPath)) {
+            return it->second;
+        }
+        {
+            std::lock_guard<std::mutex> flk(it->second->frameMu);
+            oldSubs = it->second->subscribers;
+            oldNextSubId = it->second->nextSubId;
+        }
+        it->second->stop();
+        physStreams_.erase(it);
+        invalidateInputCache();
+        HostLogger::shared().info("[mutter] Replacing dead PipeWire capture stream for " + mon.connector);
+    }
     if (!dbusConn_ || scSessionPath_.empty()) return nullptr;
     auto* conn = static_cast<GDBusConnection*>(dbusConn_);
 
@@ -1199,12 +1371,27 @@ std::shared_ptr<PipeWireCaptureStream> MutterDisplayManager::ensureMonitorStream
     pw->isVirtual = false;
 
     if (!pw->start()) return nullptr;
+    if (!oldSubs.empty()) {
+        std::lock_guard<std::mutex> flk(pw->frameMu);
+        pw->subscribers = oldSubs;
+        pw->nextSubId = std::max(pw->nextSubId, oldNextSubId);
+    }
     {
         std::unique_lock<std::mutex> flk(pw->frameMu);
         pw->frameCv.wait_for(flk, std::chrono::milliseconds(600), [&]() { return !pw->latestFrame.pixels.empty(); });
     }
     physStreams_[mon.connector] = pw;
     HostLogger::shared().info("[mutter] Started PipeWire capture for " + mon.connector + " node=" + std::to_string(nodeId) + " stream=" + stPath);
+    if (!oldSubs.empty()) {
+        RawFrame snap;
+        {
+            std::lock_guard<std::mutex> flk(pw->frameMu);
+            snap = pw->latestFrame;
+        }
+        if (!snap.pixels.empty()) {
+            for (const auto& kv : oldSubs) if (kv.second) kv.second(snap);
+        }
+    }
     return pw;
 }
 
@@ -1558,6 +1745,7 @@ bool MutterDisplayManager::setDpi(const std::string& id, int dpi) {
     g_variant_unref(res);
     waitForSerialAdvanceLocked(serial);
     invalidateInputCache();
+    refreshPhysicalStreamsLocked();
     return true;
 }
 
@@ -1852,7 +2040,13 @@ void MutterDisplayManager::injectMouseMove(const std::string& monitorId, float n
     }
     if (!conn) return;
     auto [x, y] = mapNormToStreamCoords(tgt, normX, normY);
-    callRdVoid(conn, rdPath, "NotifyPointerMotionAbsolute", g_variant_new("(sdd)", tgt.streamPath.c_str(), x, y));
+    auto* ctx = new PointerAsyncCtx{monitorId, tgt.streamPath, tgt.scale, tgt.useLogicalCoords};
+    g_dbus_connection_call(
+        conn, "org.gnome.Mutter.RemoteDesktop", rdPath.c_str(),
+        "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerMotionAbsolute",
+        g_variant_new("(sdd)", tgt.streamPath.c_str(), x, y),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &onPointerMotionDone, ctx
+    );
 }
 
 void MutterDisplayManager::injectMouseButton(const std::string& monitorId, int16_t button, bool isDown, float normX, float normY) {
