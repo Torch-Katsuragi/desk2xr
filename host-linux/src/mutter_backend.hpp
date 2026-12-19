@@ -54,9 +54,16 @@ public:
 
     bool isAvailable() const { return initialized_.load(); }
     bool isVddAvailable() const { return initialized_.load(); }
+    bool hasNativeClipboard() const { return initialized_.load() && clipboardEnabled_.load(); }
     bool isArOnlyMode() const;
     bool isBlackoutEnabled() const;
     bool isScreenLocked() const;
+
+    std::vector<std::string> currentMutterMimeTypes() const;
+    std::optional<std::vector<uint8_t>> readMutterClipboard(const std::string& mime, size_t maxBytes = 24ULL * 1024 * 1024);
+    bool setMutterClipboard(const std::vector<std::string>& mimes, std::vector<uint8_t> data);
+    void handleSelectionTransfer(const std::string& mime, uint32_t serial);
+    void updateRemoteClipboardMimes(const std::vector<std::string>& mimes, bool isOwner = false);
 
     std::vector<LinuxMonitorInfo> enumerateMonitors();
     std::optional<LinuxMonitorInfo> resolveDisplay(const std::string& id);
@@ -134,6 +141,12 @@ private:
     std::pair<double, double> mapNormToStreamCoords(const InputTargetCache& tgt, float normX, float normY);
 
     std::atomic<bool> initialized_{false};
+    std::atomic<bool> clipboardEnabled_{false};
+    mutable std::mutex clipMu_;
+    bool sessionIsOwner_ = false;
+    std::vector<std::string> remoteClipMimes_;
+    std::vector<std::string> ownedClipMimes_;
+    std::vector<uint8_t> ownedClipBytes_;
     mutable std::mutex mu_;
     void* dbusConn_ = nullptr; // GDBusConnection*
     std::string rdSessionPath_;

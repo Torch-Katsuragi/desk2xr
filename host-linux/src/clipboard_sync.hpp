@@ -44,6 +44,7 @@ public:
     void setHasActiveClientsCallback(std::function<bool()> fn);
     void setOnChangedCallback(std::function<void(const std::string& kind, const std::string& hash)> fn);
     void notifySelectionChanged();
+    void onMutterSelectionChanged(const std::vector<std::string>& mimes);
 
     struct Payload {
         std::string mime;

@@ -282,7 +282,9 @@ VideoStreamPipeline::VideoStreamPipeline(
       useHevc_(useHevc),
       maxEdge_(maxEdge),
       onFrame_(std::move(onFrame)),
-      onError_(std::move(onError)) {}
+      onError_(std::move(onError)) {
+    lastUserInputUs_.store(monotonicUs());
+}
 
 VideoStreamPipeline::~VideoStreamPipeline() { stop(); }
 
@@ -293,6 +295,30 @@ void VideoStreamPipeline::forceKeyframe() {
 
 void VideoStreamPipeline::updateBitrate(int bps) {
     targetBitrate_.store(std::clamp(bps, 1500000, 120000000));
+}
+
+void VideoStreamPipeline::setWindowFocused(bool focused) {
+    const uint64_t nowUs = monotonicUs();
+    isFocused_.store(focused);
+    if (focused) {
+        unfocusedSinceUs_.store(0);
+        lastUserInputUs_.store(nowUs);
+        if (bgThrottled_.exchange(false)) {
+            needKeyframe_.store(true);
+            frameCv_.notify_one();
+        }
+    } else {
+        uint64_t expected = 0;
+        unfocusedSinceUs_.compare_exchange_strong(expected, nowUs);
+    }
+}
+
+void VideoStreamPipeline::noteUserInput() {
+    lastUserInputUs_.store(monotonicUs());
+    if (bgThrottled_.exchange(false)) {
+        needKeyframe_.store(true);
+        frameCv_.notify_one();
+    }
 }
 
 static std::pair<int, int> computeScaledDims(int w, int h, int maxEdge) {
@@ -382,14 +408,25 @@ void VideoStreamPipeline::workerLoop() {
         if (!gotFrame || workFrame.pixels.empty()) continue;
 
         uint64_t nowUs = monotonicUs();
-        if (!needKeyframe_.load() && lastEncodeUs != 0 && (nowUs - lastEncodeUs) < (minIntervalUs * 8 / 10)) {
+        const uint64_t ufSince = unfocusedSinceUs_.load();
+        const uint64_t lastIn = lastUserInputUs_.load();
+        const bool wantBg = !isFocused_.load() && ufSince > 0 &&
+                            (nowUs >= ufSince) && ((nowUs - ufSince) >= 1500000ULL) &&
+                            (nowUs >= lastIn) && ((nowUs - lastIn) >= 3000000ULL);
+        const bool prevBg = bgThrottled_.exchange(wantBg);
+        if (prevBg && !wantBg) {
+            needKeyframe_.store(true);
+        }
+        const uint64_t effMinInterval = wantBg ? std::max<uint64_t>(minIntervalUs, 48000ULL) : (minIntervalUs * 8 / 10);
+        if (!needKeyframe_.load() && lastEncodeUs != 0 && (nowUs - lastEncodeUs) < effMinInterval) {
             continue;
         }
         lastEncodeUs = nowUs;
 
+        const int effBitrate = wantBg ? std::min(targetBitrate_.load(), 8000000) : targetBitrate_.load();
         auto [ew, eh] = computeScaledDims(workFrame.width, workFrame.height, maxEdge_);
         if (!enc.ctx || ew != curEncW || eh != curEncH) {
-            if (!enc.open(useHevc_, ew, eh, targetFps_, targetBitrate_.load())) {
+            if (!enc.open(useHevc_, ew, eh, targetFps_, effBitrate)) {
                 if (onError_) onError_("FFmpeg video encoder open failed");
                 break;
             }
@@ -401,7 +438,7 @@ void VideoStreamPipeline::workerLoop() {
 
         bool forceKey = needKeyframe_.exchange(false);
         std::vector<EncodedVideoFrame> packets;
-        if (enc.encodeRaw(workFrame, forceKey, targetBitrate_.load(), packets, useHevc_, nowUs - startUs)) {
+        if (enc.encodeRaw(workFrame, forceKey, effBitrate, packets, useHevc_, nowUs - startUs)) {
             for (const auto& p : packets) {
                 if (!running_.load()) break;
                 if (onFrame_) onFrame_(p);

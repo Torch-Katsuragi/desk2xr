@@ -311,13 +311,52 @@ std::vector<std::filesystem::path> parseFileUriList(const std::string& text) {
 }
 
 std::vector<uint8_t> readClipTypes(int* rcOut) {
+    if (MutterDisplayManager::shared().hasNativeClipboard()) {
+        auto mimes = MutterDisplayManager::shared().currentMutterMimeTypes();
+        std::string joined;
+        for (const auto& m : mimes) {
+            if (!joined.empty()) joined.push_back('\n');
+            joined += m;
+        }
+        if (rcOut) *rcOut = 0;
+        return std::vector<uint8_t>(joined.begin(), joined.end());
+    }
     if (isWaylandSession()) {
-        return execReadBytes({"wl-paste", "--list-types"}, rcOut, 65536);
+        if (rcOut) *rcOut = -1;
+        return {};
     }
     return execReadBytes({"xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"}, rcOut, 65536);
 }
 
 std::vector<uint8_t> readClipType(const std::string& mime, bool noNewline, int* rcOut) {
+    if (MutterDisplayManager::shared().hasNativeClipboard()) {
+        std::string chosen = mime;
+        if (chosen.empty()) {
+            auto mimes = MutterDisplayManager::shared().currentMutterMimeTypes();
+            static const char* kTextPrefs[] = {
+                "text/plain;charset=utf-8",
+                "text/plain; charset=utf-8",
+                "text/plain",
+                "UTF8_STRING",
+                "STRING",
+                "TEXT"
+            };
+            for (const char* pref : kTextPrefs) {
+                if (std::find(mimes.begin(), mimes.end(), pref) != mimes.end()) {
+                    chosen = pref;
+                    break;
+                }
+            }
+            if (chosen.empty()) chosen = "text/plain;charset=utf-8";
+        }
+        auto res = MutterDisplayManager::shared().readMutterClipboard(chosen);
+        if (res) {
+            if (rcOut) *rcOut = 0;
+            return std::move(*res);
+        }
+        if (rcOut) *rcOut = -1;
+        return {};
+    }
     if (isWaylandSession()) {
         if (mime.empty()) {
             return noNewline ? execReadBytes({"wl-paste", "--no-newline"}, rcOut)
@@ -333,6 +372,16 @@ std::vector<uint8_t> readClipType(const std::string& mime, bool noNewline, int* 
 }
 
 bool writeClipType(const std::string& mime, const uint8_t* data, size_t len) {
+    if (MutterDisplayManager::shared().hasNativeClipboard()) {
+        std::vector<std::string> mimes;
+        if (mime.rfind("text/plain", 0) == 0) {
+            mimes = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"};
+        } else {
+            mimes = {mime};
+        }
+        std::vector<uint8_t> buf(data, data + len);
+        return MutterDisplayManager::shared().setMutterClipboard(mimes, std::move(buf));
+    }
     if (isWaylandSession()) {
         return execWriteBytes({"wl-copy", "--type", mime}, data, len);
     }
@@ -362,6 +411,11 @@ void ClipboardSyncManager::notifySelectionChanged() {
         dirty_ = true;
     }
     wakeCv_.notify_one();
+}
+
+void ClipboardSyncManager::onMutterSelectionChanged(const std::vector<std::string>& mimes) {
+    if (mimes.empty()) return;
+    notifySelectionChanged();
 }
 
 std::string ClipboardSyncManager::shortSha256(const std::string& prefix, const uint8_t* data, size_t len) {
@@ -443,27 +497,32 @@ void ClipboardSyncManager::checkClipboardOnce() {
 
 void ClipboardSyncManager::pollLoop() {
     while (running_.load()) {
-        bool hasClients = false;
         bool shouldCheck = false;
+        const bool nativeOrWayland = MutterDisplayManager::shared().hasNativeClipboard() || isWaylandSession();
         {
             std::unique_lock<std::mutex> lk(mu_);
-            hasClients = hasActiveClients_ && hasActiveClients_();
-            if (hasClients) {
-                // Active session fallback poll (2s) in case Mutter signal isn't fired
-                wakeCv_.wait_for(lk, std::chrono::milliseconds(2000), [this]() {
-                    return !running_.load() || dirty_;
-                });
-            } else {
-                // Idle mode: zero forks / zero CPU until Mutter SelectionOwnerChanged wakes us
+            if (nativeOrWayland) {
+                // Windowless event-driven wait on Wayland/Mutter: never spawn wl-paste on a timer
                 wakeCv_.wait_for(lk, std::chrono::seconds(30), [this]() {
                     return !running_.load() || dirty_;
                 });
+            } else {
+                const bool hasClients = hasActiveClients_ && hasActiveClients_();
+                if (hasClients) {
+                    wakeCv_.wait_for(lk, std::chrono::milliseconds(2000), [this]() {
+                        return !running_.load() || dirty_;
+                    });
+                } else {
+                    wakeCv_.wait_for(lk, std::chrono::seconds(30), [this]() {
+                        return !running_.load() || dirty_;
+                    });
+                }
             }
             if (!running_.load()) break;
             if (dirty_) {
                 dirty_ = false;
                 shouldCheck = true;
-            } else if (hasActiveClients_ && hasActiveClients_()) {
+            } else if (!nativeOrWayland && hasActiveClients_ && hasActiveClients_()) {
                 shouldCheck = true;
             }
         }

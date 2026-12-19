@@ -1338,6 +1338,7 @@ void Desk2XRHttpServer::handleStreamSession(
         }
     };
     auto handleDeck = [&](const D2xDeckPayload& dp, uint16_t type) {
+        pipeline.noteUserInput();
         if (type == ProtoV2::TYPE_DECK_STATE) {
             MutterDisplayManager::shared().applyDeckState(dp.latchedMods, dp.lockedMods);
         } else if (type == ProtoV2::TYPE_DECK_ACTION) {
@@ -1345,6 +1346,7 @@ void Desk2XRHttpServer::handleStreamSession(
         }
     };
     auto handleGamepad = [&](const D2xGamepadPayload& gp) {
+        pipeline.noteUserInput();
         LinuxGamepadController::shared().applySnapshot(gp);
     };
 
@@ -1353,6 +1355,12 @@ void Desk2XRHttpServer::handleStreamSession(
     udpTarget->v1Cipher = udpV1;
     udpTarget->v2Ciphers = udpV2;
     udpTarget->onInputPacket = [&, sid](const KdiPacket& pkt) {
+        const uint16_t baseCmd = pkt.cmd & 0x00FF;
+        if (baseCmd == KdiCmd::WINDOW_FOCUS) {
+            pipeline.setWindowFocused(pkt.buttonOrDelta != 0);
+        } else if (baseCmd != KdiCmd::REQUEST_IDR) {
+            pipeline.noteUserInput();
+        }
         dispatchKdiInput(sid, monitorId, pkt, [&]() { pipeline.forceKeyframe(); });
     };
     udpTarget->onFeedback = handleFeedback;
@@ -1420,6 +1428,12 @@ void Desk2XRHttpServer::handleStreamSession(
             uint8_t pkt16[16];
             if (!recvExactBytes(fd, pkt16, 16)) break;
             if (auto pkt = KdiPacket::decode(pkt16, 16)) {
+                const uint16_t baseCmd = pkt->cmd & 0x00FF;
+                if (baseCmd == KdiCmd::WINDOW_FOCUS) {
+                    pipeline.setWindowFocused(pkt->buttonOrDelta != 0);
+                } else if (baseCmd != KdiCmd::REQUEST_IDR) {
+                    pipeline.noteUserInput();
+                }
                 dispatchKdiInput(sid, monitorId, *pkt, [&]() { pipeline.forceKeyframe(); });
             }
         }

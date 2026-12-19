@@ -4,6 +4,7 @@
 #include "pw_stream_helper.hpp"
 #include "watchdog.hpp"
 #include <gio/gio.h>
+#include <gio/gunixfdlist.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -44,9 +45,56 @@ void onRemoteDesktopClosed(
 
 void onSelectionOwnerChanged(
     GDBusConnection*, const gchar*, const gchar*,
-    const gchar*, const gchar*, GVariant*, gpointer
+    const gchar*, const gchar*, GVariant* parameters, gpointer
 ) {
-    ClipboardSyncManager::shared().notifySelectionChanged();
+    bool isOwner = false;
+    std::vector<std::string> mimes;
+    if (parameters && g_variant_n_children(parameters) >= 1) {
+        GVariant* dict = g_variant_get_child_value(parameters, 0);
+        if (dict) {
+            GVariant* ownVar = g_variant_lookup_value(dict, "session-is-owner", G_VARIANT_TYPE_BOOLEAN);
+            if (ownVar) {
+                isOwner = (g_variant_get_boolean(ownVar) != FALSE);
+                g_variant_unref(ownVar);
+            }
+            GVariant* mv = g_variant_lookup_value(dict, "mime-types", nullptr);
+            if (mv) {
+                GVariant* arr = nullptr;
+                if (g_variant_is_of_type(mv, G_VARIANT_TYPE("(as)"))) {
+                    arr = g_variant_get_child_value(mv, 0);
+                } else if (g_variant_is_of_type(mv, G_VARIANT_TYPE("as"))) {
+                    arr = g_variant_ref(mv);
+                }
+                if (arr) {
+                    GVariantIter iter;
+                    const gchar* s = nullptr;
+                    g_variant_iter_init(&iter, arr);
+                    while (g_variant_iter_next(&iter, "&s", &s)) {
+                        if (s && *s) mimes.emplace_back(s);
+                    }
+                    g_variant_unref(arr);
+                }
+                g_variant_unref(mv);
+            }
+            g_variant_unref(dict);
+        }
+    }
+    if (isOwner) {
+        return;
+    }
+    MutterDisplayManager::shared().updateRemoteClipboardMimes(mimes, false);
+    ClipboardSyncManager::shared().onMutterSelectionChanged(mimes);
+}
+
+void onSelectionTransfer(
+    GDBusConnection*, const gchar*, const gchar*,
+    const gchar*, const gchar*, GVariant* parameters, gpointer
+) {
+    if (!parameters) return;
+    const gchar* mime = nullptr;
+    guint32 serial = 0;
+    g_variant_get(parameters, "(&su)", &mime, &serial);
+    MutterDisplayManager::shared().handleSelectionTransfer(mime ? mime : "", serial);
 }
 
 struct DcMonitorState {
@@ -352,7 +400,197 @@ void MutterDisplayManager::handleSessionClosed() {
     rdSessionId_.clear();
     arOnlyMode_ = false;
     WatchdogClient::shared().setArOnly(false);
+    clipboardEnabled_.store(false);
     initialized_.store(false);
+}
+
+void MutterDisplayManager::updateRemoteClipboardMimes(const std::vector<std::string>& mimes, bool isOwner) {
+    std::lock_guard<std::mutex> lk(clipMu_);
+    sessionIsOwner_ = isOwner;
+    if (!isOwner) {
+        remoteClipMimes_ = mimes;
+    }
+}
+
+std::vector<std::string> MutterDisplayManager::currentMutterMimeTypes() const {
+    std::lock_guard<std::mutex> lk(clipMu_);
+    return sessionIsOwner_ ? ownedClipMimes_ : remoteClipMimes_;
+}
+
+std::optional<std::vector<uint8_t>> MutterDisplayManager::readMutterClipboard(const std::string& mime, size_t maxBytes) {
+    if (mime.empty()) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lk(clipMu_);
+        if (sessionIsOwner_) {
+            if (ownedClipBytes_.size() > maxBytes) return std::nullopt;
+            return ownedClipBytes_;
+        }
+    }
+
+    GDBusConnection* conn = nullptr;
+    std::string rdPath;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!initialized_.load() || !clipboardEnabled_.load()) return std::nullopt;
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+        rdPath = rdSessionPath_;
+    }
+    if (!conn || rdPath.empty()) return std::nullopt;
+
+    GUnixFDList* fdList = nullptr;
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_with_unix_fd_list_sync(
+        conn, "org.gnome.Mutter.RemoteDesktop", rdPath.c_str(),
+        "org.gnome.Mutter.RemoteDesktop.Session", "SelectionRead",
+        g_variant_new("(s)", mime.c_str()),
+        G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 2000,
+        nullptr, &fdList, nullptr, &err
+    );
+    if (!res) {
+        if (err) g_error_free(err);
+        if (fdList) g_object_unref(fdList);
+        return std::nullopt;
+    }
+    gint32 fdIdx = -1;
+    g_variant_get(res, "(h)", &fdIdx);
+    g_variant_unref(res);
+    if (!fdList || fdIdx < 0) {
+        if (fdList) g_object_unref(fdList);
+        return std::nullopt;
+    }
+    int fd = g_unix_fd_list_get(fdList, fdIdx, &err);
+    g_object_unref(fdList);
+    if (fd < 0) {
+        if (err) g_error_free(err);
+        return std::nullopt;
+    }
+
+    std::vector<uint8_t> out;
+    uint8_t buf[8192];
+    while (out.size() < maxBytes) {
+        ssize_t n = ::read(fd, buf, std::min(sizeof(buf), maxBytes - out.size()));
+        if (n > 0) {
+            out.insert(out.end(), buf, buf + n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(fd);
+    return out;
+}
+
+bool MutterDisplayManager::setMutterClipboard(const std::vector<std::string>& mimes, std::vector<uint8_t> data) {
+    if (mimes.empty()) return false;
+    GDBusConnection* conn = nullptr;
+    std::string rdPath;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!initialized_.load() || !clipboardEnabled_.load()) return false;
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+        rdPath = rdSessionPath_;
+    }
+    if (!conn || rdPath.empty()) return false;
+
+    {
+        std::lock_guard<std::mutex> clk(clipMu_);
+        ownedClipMimes_ = mimes;
+        ownedClipBytes_ = std::move(data);
+        sessionIsOwner_ = true;
+    }
+
+    std::vector<const gchar*> strv;
+    strv.reserve(mimes.size() + 1);
+    for (const auto& m : mimes) strv.push_back(m.c_str());
+    strv.push_back(nullptr);
+
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "mime-types", g_variant_new_strv(strv.data(), -1));
+
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_sync(
+        conn, "org.gnome.Mutter.RemoteDesktop", rdPath.c_str(),
+        "org.gnome.Mutter.RemoteDesktop.Session", "SetSelection",
+        g_variant_new("(a{sv})", &opts),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &err
+    );
+    if (!res) {
+        HostLogger::shared().warn(std::string("[clip] Mutter SetSelection failed: ") + (err ? err->message : "unknown"));
+        if (err) g_error_free(err);
+        std::lock_guard<std::mutex> clk(clipMu_);
+        sessionIsOwner_ = false;
+        return false;
+    }
+    g_variant_unref(res);
+    return true;
+}
+
+void MutterDisplayManager::handleSelectionTransfer(const std::string&, uint32_t serial) {
+    std::vector<uint8_t> bytes;
+    {
+        std::lock_guard<std::mutex> clk(clipMu_);
+        bytes = ownedClipBytes_;
+    }
+    GDBusConnection* conn = nullptr;
+    std::string rdPath;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!initialized_.load() || !clipboardEnabled_.load()) return;
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+        rdPath = rdSessionPath_;
+    }
+    if (!conn || rdPath.empty()) return;
+
+    g_object_ref(conn);
+    std::thread([conn, rdPath, serial, bytes = std::move(bytes)]() {
+        bool ok = false;
+        GUnixFDList* fdList = nullptr;
+        GError* err = nullptr;
+        GVariant* res = g_dbus_connection_call_with_unix_fd_list_sync(
+            conn, "org.gnome.Mutter.RemoteDesktop", rdPath.c_str(),
+            "org.gnome.Mutter.RemoteDesktop.Session", "SelectionWrite",
+            g_variant_new("(u)", serial),
+            G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 2000,
+            nullptr, &fdList, nullptr, &err
+        );
+        if (res) {
+            gint32 fdIdx = -1;
+            g_variant_get(res, "(h)", &fdIdx);
+            g_variant_unref(res);
+            if (fdList && fdIdx >= 0) {
+                int fd = g_unix_fd_list_get(fdList, fdIdx, &err);
+                if (fd >= 0) {
+                    size_t written = 0;
+                    ok = true;
+                    while (written < bytes.size()) {
+                        ssize_t n = ::write(fd, bytes.data() + written, bytes.size() - written);
+                        if (n > 0) {
+                            written += static_cast<size_t>(n);
+                        } else if (n < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ::close(fd);
+                }
+            }
+        }
+        if (err) g_error_free(err);
+        if (fdList) g_object_unref(fdList);
+
+        GVariant* doneRes = g_dbus_connection_call_sync(
+            conn, "org.gnome.Mutter.RemoteDesktop", rdPath.c_str(),
+            "org.gnome.Mutter.RemoteDesktop.Session", "SelectionWriteDone",
+            g_variant_new("(ub)", serial, ok ? TRUE : FALSE),
+            nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr
+        );
+        if (doneRes) g_variant_unref(doneRes);
+        g_object_unref(conn);
+    }).detach();
 }
 
 bool MutterDisplayManager::isScreenLocked() const {
@@ -414,6 +652,10 @@ bool MutterDisplayManager::initLocked() {
             conn, nullptr, "org.gnome.Mutter.RemoteDesktop.Session", "SelectionOwnerChanged",
             nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, &onSelectionOwnerChanged, nullptr, nullptr
         );
+        g_dbus_connection_signal_subscribe(
+            conn, nullptr, "org.gnome.Mutter.RemoteDesktop.Session", "SelectionTransfer",
+            nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, &onSelectionTransfer, nullptr, nullptr
+        );
         gSignalsSubscribed = true;
     }
 
@@ -470,7 +712,7 @@ bool MutterDisplayManager::initLocked() {
     }
     g_variant_unref(sidRes);
 
-    // Enable clipboard signals for event-driven zero-idle-CPU clipboard sync (best-effort)
+    // Enable clipboard signals for windowless native Mutter clipboard sync (zero wl-paste/wl-copy popups)
     GVariantBuilder clipOpts;
     g_variant_builder_init(&clipOpts, G_VARIANT_TYPE("a{sv}"));
     GVariant* clipRes = g_dbus_connection_call_sync(
@@ -478,7 +720,9 @@ bool MutterDisplayManager::initLocked() {
         "org.gnome.Mutter.RemoteDesktop.Session", "EnableClipboard",
         g_variant_new("(a{sv})", &clipOpts), nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr
     );
+    bool clipOk = (clipRes != nullptr);
     if (clipRes) g_variant_unref(clipRes);
+    clipboardEnabled_.store(clipOk);
 
     GVariantBuilder scOpts;
     g_variant_builder_init(&scOpts, G_VARIANT_TYPE("a{sv}"));
@@ -537,6 +781,7 @@ void MutterDisplayManager::shutdown() {
     }
     rdSessionPath_.clear();
     scSessionPath_.clear();
+    clipboardEnabled_.store(false);
     initialized_.store(false);
 }
 
@@ -1796,6 +2041,20 @@ void MutterDisplayManager::cancelTouchSession(uint64_t sessionId) {
 }
 
 void MutterDisplayManager::injectKeyVk(uint16_t winVk, bool isDown, uint16_t rawScanCode) {
+    if (winVk == 0xF3 || winVk == 0xF4 || winVk == 0x19 || (rawScanCode == 0x29 && winVk >= 0xF0)) {
+        if (!isDown) return;
+        GDBusConnection* conn = nullptr;
+        std::string rdPath;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            conn = static_cast<GDBusConnection*>(dbusConn_);
+            rdPath = rdSessionPath_;
+        }
+        callRdVoid(conn, rdPath, "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<uint32_t>(KEY_ZENKAKUHANKAKU), TRUE));
+        callRdVoid(conn, rdPath, "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<uint32_t>(KEY_ZENKAKUHANKAKU), FALSE));
+        releaseDeckLatchedIfAny();
+        return;
+    }
     int evKey = mapWindowsVkToEvdev(winVk, rawScanCode);
     if (evKey < 0) return;
     {

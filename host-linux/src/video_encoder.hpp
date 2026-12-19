@@ -40,6 +40,8 @@ public:
     void stop();
     void forceKeyframe();
     void updateBitrate(int bps);
+    void setWindowFocused(bool focused);
+    void noteUserInput();
 
     static bool selfTestEncode(bool hevc, std::string* encoderNameOut = nullptr);
     static const char* recommendedCodec();
@@ -50,6 +52,10 @@ private:
     std::string monitorId_;
     int targetFps_;
     std::atomic<int> targetBitrate_;
+    std::atomic<bool> isFocused_{true};
+    std::atomic<uint64_t> unfocusedSinceUs_{0};
+    std::atomic<uint64_t> lastUserInputUs_{0};
+    std::atomic<bool> bgThrottled_{false};
     bool useHevc_;
     int maxEdge_;
     OnFrameFn onFrame_;
