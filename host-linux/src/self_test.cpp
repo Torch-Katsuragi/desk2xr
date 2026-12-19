@@ -1,13 +1,18 @@
 #include "self_test.hpp"
 #include "clipboard_sync.hpp"
 #include "config.hpp"
+#include "gamepad_uinput.hpp"
 #include "input_crypto.hpp"
 #include "kb_bridge.hpp"
 #include "mutter_backend.hpp"
+#include "updater.hpp"
 #include "video_encoder.hpp"
+#include "vk_keymap.hpp"
 #include "wire_protocol.hpp"
 #include <linux/input-event-codes.h>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 
 namespace d2x {
@@ -15,26 +20,70 @@ namespace d2x {
 int runSelfTest() {
     std::printf("[self-test] Desk2XR Linux Host v%s\n", DESK2XR_HOST_VERSION);
 
-    // 1. Wire sizes
+    // 1. Wire sizes (v1 + v2 + deck + gamepad)
     KdvHeader h1{KdvFlag::KEYFRAME | KdvFlag::HEVC, 1920, 1080, 123456, 4096};
     auto e1 = h1.encode();
     auto e2 = encodeKdv2Header(KdvFlag::KEYFRAME, 1920, 1080, 1, 1, 1, 100, 200, 4096);
-    if (e1.size() != 24 || e2.size() != 36) {
+    if (e1.size() != 24 || e2.size() != 36 || KdiPacket::BYTE_SIZE != 16 || KuiPacket::BYTE_SIZE != 32) {
         std::fprintf(stderr, "FAIL [wire]: header size mismatch (%zu / %zu)\n", e1.size(), e2.size());
         return 1;
     }
-    std::printf("PASS [wire] KDV1=24B KDV2=36B KDI1=16B KUI1=32B\n");
-
-    // 2. VK -> evdev mapping
-    if (MutterDisplayManager::mapWindowsVkToEvdev(0x41) != KEY_A ||
-        MutterDisplayManager::mapWindowsVkToEvdev(0x0D) != KEY_ENTER ||
-        MutterDisplayManager::mapWindowsVkToEvdev(0x5B) != KEY_LEFTMETA) {
-        std::fprintf(stderr, "FAIL [input]: Windows VK -> Linux evdev mapping failed\n");
+    D2xGamepadPayload gp{};
+    gp.slot = 1;
+    gp.active = 1;
+    gp.buttons = 0x1005;
+    gp.leftTrigger = 128;
+    gp.rightTrigger = 255;
+    gp.thumbLx = -12345;
+    gp.thumbLy = 23456;
+    auto gpEnc = gp.encode();
+    auto gpDec = D2xGamepadPayload::parse(gpEnc.data(), gpEnc.size());
+    if (!gpDec || gpDec->slot != 1 || gpDec->active != 1 || gpDec->buttons != 0x1005 ||
+        gpDec->leftTrigger != 128 || gpDec->rightTrigger != 255 ||
+        gpDec->thumbLx != -12345 || gpDec->thumbLy != 23456) {
+        std::fprintf(stderr, "FAIL [wire]: D2xGamepadPayload roundtrip failed\n");
         return 1;
     }
-    std::printf("PASS [input] Windows VK -> Linux evdev keycode mapping\n");
+    auto fbBytes = D2xGamepadFeedbackPayload{1, 0, 200, 50, 1}.encode();
+    if (fbBytes.size() != 8 || fbBytes[2] != 200 || fbBytes[3] != 50) {
+        std::fprintf(stderr, "FAIL [wire]: D2xGamepadFeedbackPayload encode failed\n");
+        return 1;
+    }
+    std::printf("PASS [wire] KDV1=24B KDV2=36B KDI1=16B KUI1=32B Gamepad=16B/8B\n");
 
-    // 3. Proto v1 & v2 AES-256-GCM + ReplayWindow1024
+    // 2. VK / Numpad / JIS -> evdev mapping + reverse HID map
+    if (MutterDisplayManager::mapWindowsVkToEvdev(0x41) != KEY_A ||
+        MutterDisplayManager::mapWindowsVkToEvdev(0x0D) != KEY_ENTER ||
+        MutterDisplayManager::mapWindowsVkToEvdev(0x5B) != KEY_LEFTMETA ||
+        MutterDisplayManager::mapWindowsVkToEvdev(0x60) != KEY_KP0 ||
+        MutterDisplayManager::mapWindowsVkToEvdev(0xE2) != KEY_RO ||
+        MutterDisplayManager::mapWindowsVkToEvdev(0xDC, 0x7D) != KEY_YEN ||
+        mapLinuxKeyToHidUsage(KEY_A) != 0x04 ||
+        mapLinuxKeyToHidModifier(KEY_LEFTCTRL) != 0x01) {
+        std::fprintf(stderr, "FAIL [input]: Windows VK / Numpad / JIS -> Linux evdev/HID mapping failed\n");
+        return 1;
+    }
+    std::printf("PASS [input] Windows VK / Numpad / JIS -> evdev + HID keymap\n");
+
+    // 3. HiDPI midpoint tie-break (150% among [1.0, 2.0, 3.0] -> 2.0x)
+    double pickedScale = MutterDisplayManager::pickBestSupportedScale(150, {1.0, 2.0, 3.0});
+    if (std::fabs(pickedScale - 2.0) > 1e-6) {
+        std::fprintf(stderr, "FAIL [dpi]: pickBestSupportedScale(150, {1,2,3}) returned %.2f (expected 2.0)\n", pickedScale);
+        return 1;
+    }
+    std::printf("PASS [dpi] pickBestSupportedScale(150, {1,2,3}) -> %.1fx\n", pickedScale);
+
+    // 4. Semver comparison for GitHub updater
+    if (!HostUpdater::isNewerSemver("v0.3.20", "0.3.19") ||
+        !HostUpdater::isNewerSemver("1.0.0", "0.99.99") ||
+        HostUpdater::isNewerSemver("0.3.19", "0.3.19") ||
+        HostUpdater::isNewerSemver("0.3.18", "0.3.19")) {
+        std::fprintf(stderr, "FAIL [updater]: semver comparison failed\n");
+        return 1;
+    }
+    std::printf("PASS [updater] semver comparison\n");
+
+    // 5. Proto v1 & v2 AES-256-GCM + ReplayWindow1024
     const std::string tok = "0123456789abcdef0123456789abcdef";
     const std::string nonce = generateNonceHex();
     auto c1Enc = InputAesGcmCipher::create(tok, nonce);
@@ -78,7 +127,7 @@ int runSelfTest() {
     }
     std::printf("PASS [crypto] Proto v1/v2 AES-256-GCM (KDE1/KUE1/KDE2/KUE2 + replay guard)\n");
 
-    // 4. KDK1 & D2XF file bundle security + roundtrip
+    // 6. KDK1 & D2XF file bundle security + roundtrip
     auto kdkPkt = KdkWire::encodePacket(KdkWire::CMD_COMMIT_TEXT, 0, {'h', 'i'});
     auto kdkHdr = KdkWire::parseHeader(kdkPkt.data(), kdkPkt.size());
     if (!kdkHdr || kdkHdr->cmd != KdkWire::CMD_COMMIT_TEXT || kdkHdr->payloadLen != 2) {
@@ -109,7 +158,14 @@ int runSelfTest() {
     std::filesystem::remove_all(staged->front().parent_path(), ec);
     std::printf("PASS [d2xf & kdk1] D2XF bundle roundtrip + traversal block + KDK1 wire\n");
 
-    // 5. FFmpeg H.264 & HEVC low-latency Annex-B encoders
+    // 7. uinput availability (informational in headless CI)
+    if (LinuxGamepadController::testUinputAvailable()) {
+        std::printf("PASS [gamepad] /dev/uinput writable\n");
+    } else {
+        std::printf("SKIP [gamepad] /dev/uinput not writable by current user (install udev rule / join input group)\n");
+    }
+
+    // 8. FFmpeg H.264 & HEVC low-latency Annex-B encoders
     std::string h264Name, hevcName;
     if (!VideoStreamPipeline::selfTestEncode(false, &h264Name)) {
         std::fprintf(stderr, "FAIL [encoder]: H.264 encode failed\n");
@@ -121,7 +177,7 @@ int runSelfTest() {
     }
     std::printf("PASS [encoder] H.264 (%s) & HEVC (%s) low-latency Annex-B encode\n", h264Name.c_str(), hevcName.c_str());
 
-    // 6. GNOME Mutter DisplayConfig + PipeWire live capture + Virtual Display (if desktop session available)
+    // 9. GNOME Mutter DisplayConfig + PipeWire live capture + Virtual Display + HiDPI pointer calibration
     if (MutterDisplayManager::shared().init()) {
         auto mons = MutterDisplayManager::shared().enumerateMonitors();
         if (mons.empty()) {
@@ -136,21 +192,23 @@ int runSelfTest() {
         std::printf("PASS [display] Mutter primary capture + JPEG thumbnail (%zu bytes on %s %dx%d)\n",
                     jpg.size(), mons.front().connector.c_str(), mons.front().width, mons.front().height);
 
-        auto [vid, verr] = MutterDisplayManager::shared().addVirtualMonitor(1920, 1080, 60);
+        auto [vid, verr] = MutterDisplayManager::shared().addVirtualMonitor(2560, 1600, 60, 150);
         if (vid.empty()) {
             std::fprintf(stderr, "FAIL [vdd]: Mutter RecordVirtual failed (%s)\n", verr.c_str());
             return 1;
         }
         auto vjpg = MutterDisplayManager::shared().captureThumbnailJpeg(vid, 320);
+        std::string ptrErr;
+        bool ptrOk = MutterDisplayManager::shared().probePointerMotionSync(vid, 0.95f, 0.95f, &ptrErr);
         auto adapt = MutterDisplayManager::shared().adaptAspect(vid, 2333, 2074); // ~21:9
         bool removed = MutterDisplayManager::shared().removeVirtualMonitor(vid);
         MutterDisplayManager::shared().shutdown();
-        if (vjpg.size() < 100 || !adapt.ok || !removed) {
-            std::fprintf(stderr, "FAIL [vdd]: virtual display capture/adapt/remove failed (jpg=%zu adapt=%d rm=%d)\n",
-                         vjpg.size(), adapt.ok ? 1 : 0, removed ? 1 : 0);
+        if (vjpg.size() < 100 || !ptrOk || !adapt.ok || !removed) {
+            std::fprintf(stderr, "FAIL [vdd]: virtual display capture/ptr/adapt/remove failed (jpg=%zu ptr=%d(%s) adapt=%d rm=%d)\n",
+                         vjpg.size(), ptrOk ? 1 : 0, ptrErr.c_str(), adapt.ok ? 1 : 0, removed ? 1 : 0);
             return 1;
         }
-        std::printf("PASS [vdd] Mutter virtual display create/capture/adapt(%dx%d)/destroy (%s)\n",
+        std::printf("PASS [vdd] Mutter virtual display 2560x1600@dpi150 capture/ptr(0.95,0.95)/adapt(%dx%d)/destroy (%s)\n",
                     adapt.w, adapt.h, vid.c_str());
     } else {
         std::printf("SKIP [display] No active GNOME Mutter session (headless CI environment)\n");

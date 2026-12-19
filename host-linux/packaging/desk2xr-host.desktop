@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Desk2XR Host
+Comment=Pair and stream Ubuntu desktops to Android XR glasses
+Exec=/usr/bin/desk2xr-host --show-ui
+Icon=desk2xr-host
+Terminal=false
+Categories=Utility;Network;RemoteAccess;
+StartupNotify=true

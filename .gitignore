@@ -37,6 +37,7 @@ Thumbs.db
 __pycache__/
 *.pyc
 
-# macOS host build output
+# macOS & Linux host build output
 host-macos/build/
 host-linux/build/
+host-linux/dist/

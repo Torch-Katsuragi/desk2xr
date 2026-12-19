@@ -1,6 +1,8 @@
 #pragma once
 #include "discovery.hpp"
+#include "kb_bridge.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -27,6 +29,14 @@ private:
     void usbBridgeLoop();
     void handleClient(int fd, std::string clientIp);
     void handleAudioSession(int fd, const std::string& target, const std::string& clientIp);
+    void handleInputSession(
+        int fd,
+        const std::string& target,
+        const std::string& clientIp,
+        const std::string& authToken,
+        bool reqAesGcm,
+        bool reqProtoV2
+    );
     void handleStreamSession(
         int fd,
         const std::string& target,
@@ -36,6 +46,8 @@ private:
         bool reqProtoV2
     );
     void stopAllStreams();
+    void broadcastClipboardChanged(const std::string& kind, const std::string& hash);
+    bool shouldLog401(const std::string& clientIp, const std::string& path);
 
     uint16_t tcpPort_ = 49152;
     uint16_t udpPort_ = 49153;
@@ -48,6 +60,10 @@ private:
     std::mutex sessionsMu_;
     uint64_t nextSessionId_ = 1;
     std::unordered_map<uint64_t, std::function<void()>> activeStops_;
+    std::unordered_map<uint64_t, std::shared_ptr<KbBridgeSession>> activeKbSessions_;
+
+    std::mutex warnMu_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> last401Log_;
 };
 
 std::string makePairingQrUrl(uint16_t port);

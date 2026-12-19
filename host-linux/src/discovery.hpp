@@ -14,11 +14,13 @@ namespace d2x {
 class UdpSessionTarget {
 public:
     uint64_t key = 0;
+    std::string authToken;
     std::shared_ptr<InputAesGcmCipher> v1Cipher;
     std::shared_ptr<V2SessionCiphers> v2Ciphers;
     std::function<void(const KdiPacket&)> onInputPacket;
     std::function<void(const D2xFeedbackPayload&)> onFeedback;
-    std::function<void(uint8_t)> onDeckAction;
+    std::function<void(const D2xDeckPayload&, uint16_t)> onDeck;
+    std::function<void(const D2xGamepadPayload&)> onGamepad;
     std::function<void()> onForceKeyframe;
 
     explicit UdpSessionTarget(uint64_t k) : key(k) {}
@@ -27,7 +29,8 @@ public:
     bool isAlive() const { return alive_.load(); }
 
     void handleUnencryptedMouseMove(uint32_t seq, float normX, float normY);
-    void handlePlainKdi12(const uint8_t plain12[12]);
+    void handleUnencryptedMouseRel(uint32_t seq, int16_t param, float dx, float dy);
+    void handlePlainKdi12(const uint8_t plain12[12], bool fromUdp = false);
 
 private:
     std::atomic<bool> alive_{true};
@@ -45,6 +48,7 @@ public:
 
     void registerUdpTarget(const std::shared_ptr<UdpSessionTarget>& target);
     void unregisterUdpTarget(uint64_t key);
+    std::shared_ptr<UdpSessionTarget> findUdpTarget(uint64_t key);
 
 private:
     void startAvahi();

@@ -19,7 +19,7 @@
 
 # Desk2XR (Русский)
 
-Система потоковой передачи нескольких мониторов и отдельных окон Windows PC с низкой задержкой в **Home Space** для устройств Android XR (например, XREAL AURA).
+Система потоковой передачи нескольких мониторов и отдельных окон Windows, macOS и Ubuntu Linux PC с низкой задержкой в **Home Space** для устройств Android XR (например, XREAL AURA).
 
 В отличие от приложений, запирающих пользователя в изолированном Full Space, Desk2XR позволяет размещать физические и виртуальные мониторы Windows, а также отдельные окна программ рядом с YouTube XR, браузерами и любыми другими приложениями Android XR.
 
@@ -29,7 +29,7 @@
 <p align="center">
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. Вступить в Google-группу тестеров</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Установить из Google Play</a></strong> &middot;
-  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Скачать Windows-хост (.exe)</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Скачать хост (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
   <a href="https://torch-katsuragi.github.io/desk2xr/beta/">Гайд (35 языков)</a>
 </p>
 
@@ -49,8 +49,10 @@
    - Сначала вступите в [**Google-группу тестеров**](https://groups.google.com/g/desk2xr-testers) под тем же Google-аккаунтом, который используется на гарнитуре.
    - Затем откройте [**страницу участия Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (или прямую [ссылку в Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) после входа) и установите приложение из Play Store (также доступна [инструкция на 35 языках](https://torch-katsuragi.github.io/desk2xr/beta/)).
    - *(Пожалуйста, по возможности используйте Google Play выше, чтобы ваша установка зачлась в цель 12 тестеров × 14 дней! Для устройств без Play Store файл `Desk2XR-AndroidXR-v*.apk` доступен в [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
-2. **Установите Windows-хост на ПК Windows 10 / 11**:
-   - Скачайте и запустите [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (мастер настроит автозапуск, брандмауэр, опциональную службу UAC, MttVDD и встроенное обновление в 1 клик; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
+2. **Установите хост на ПК (Windows 10 / 11, macOS или Ubuntu 24.04+ Linux)**:
+   - **Windows**: Скачайте и запустите [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (мастер настроит автозапуск, брандмауэр, опциональную службу UAC, MttVDD и встроенное обновление в 1 клик; также доступен портативный архив `Desk2XRHost-Windows-x64.zip`).
+   - **macOS**: Скачайте [**`Desk2XRHost-macOS-*.dmg`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) и перетащите **Desk2XR Host** в «Программы» (Applications).
+   - **Ubuntu / Linux**: Скачайте [**`Desk2XRHost-Linux-x64.deb`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (или `arm64.deb`, Ubuntu 24.04+ GNOME Wayland + PipeWire) и установите командой `sudo dpkg -i Desk2XRHost-Linux-*.deb && sudo apt-get install -f` (также доступен `.tar.gz`).
 3. **Отсканируйте QR-код и откройте мониторы**:
    - Запустите **Desk2XR Host** на ПК (на экране появится QR-код), нажмите **QR Pair** в XR-приложении и наведите камеру, затем нажмите на миниатюру любого монитора для открытия в Home Space.
 
@@ -79,6 +81,8 @@
 ## Требования
 
 - **Windows PC (Хост)**: Windows 10 / 11 (x64 / ARM64). Рекомендуется NVIDIA GPU (NVENC AV1 / 10-bit HEVC), поддерживается аппаратное кодирование Media Foundation для Intel/AMD/Qualcomm. Опциональные [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) и [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) для геймпадов.
+- **macOS (Хост)**: macOS с поддержкой ScreenCaptureKit и VideoToolbox (`Desk2XRHost-macOS-*.dmg`).
+- **Ubuntu / Linux (Хост)**: Ubuntu 24.04 LTS+ с GNOME 46+ Wayland и PipeWire (x64 / ARM64). Виртуальные мониторы Mutter, H.264/HEVC (опционально VAAPI/NVENC), виртуальный микрофон, геймпад `/dev/uinput` и мост клавиатуры `evdev`/ADB (`Desk2XRHost-Linux-*.deb` / `.tar.gz`).
 - **Android XR (Клиент)**: Android 11 (API 30)+ / устройство Android XR (например, XREAL AURA).
 
 ## Сборка из исходников
@@ -95,7 +99,14 @@ gradle assembleDebug
 # 3. Упаковка релиза в dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
 
-# 4. Проверка отсутствия приватных данных
+# 4. Сборка, самопроверка и упаковка Linux-хоста (Ubuntu 24.04+)
+./host-linux/package.sh
+
+# 5. Сборка macOS-хоста и DMG (macOS)
+cd host-macos
+./build_dmg.sh
+
+# 6. Проверка отсутствия приватных данных
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 ```
 

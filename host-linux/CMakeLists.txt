@@ -15,17 +15,24 @@ pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 glib-2.0 gobject-2.0 gio-
 pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
 pkg_check_modules(PULSE QUIET IMPORTED_TARGET libpulse-simple libpulse)
 pkg_check_modules(QRENCODE QUIET IMPORTED_TARGET libqrencode)
+pkg_check_modules(LIBVA QUIET IMPORTED_TARGET libva libva-drm)
+pkg_check_modules(LIBDRM QUIET IMPORTED_TARGET libdrm)
 
 add_executable(desk2xr-host
     src/main.cpp
     src/config.cpp
+    src/watchdog.cpp
     src/input_crypto.cpp
     src/discovery.cpp
     src/mutter_backend.cpp
     src/video_encoder.cpp
     src/audio_pipeline.cpp
     src/clipboard_sync.cpp
+    src/gamepad_uinput.cpp
+    src/uhid_adb.cpp
     src/kb_bridge.cpp
+    src/updater.cpp
+    src/gui_linux.cpp
     src/http_server.cpp
     src/self_test.cpp
 )
@@ -51,4 +58,9 @@ endif()
 if(QRENCODE_FOUND)
     target_compile_definitions(desk2xr-host PRIVATE HAVE_QRENCODE=1)
     target_link_libraries(desk2xr-host PRIVATE PkgConfig::QRENCODE)
+endif()
+
+if(LIBVA_FOUND AND LIBDRM_FOUND)
+    target_compile_definitions(desk2xr-host PRIVATE HAVE_VAAPI=1)
+    target_link_libraries(desk2xr-host PRIVATE PkgConfig::LIBVA PkgConfig::LIBDRM)
 endif()

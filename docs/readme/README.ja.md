@@ -16,14 +16,14 @@
 
 # Desk2XR (日本語)
 
-Android XR（XREAL AURA 等）の **Home Space** 上に、Windows PC の物理ディスプレイ・仮想ディスプレイおよび個別アプリウィンドウを独立した空間ウィンドウとして並べて表示する低遅延マルチモニター配信システム。
+Android XR（XREAL AURA 等）の **Home Space** 上に、Windows・macOS・Ubuntu Linux PC の物理ディスプレイ・仮想ディスプレイおよび個別アプリウィンドウを独立した空間ウィンドウとして並べて表示する低遅延マルチモニター配信システム。
 
 Full Space に閉じこもらず、YouTube XR やブラウザなど他の Android XR アプリと同居しながらマルチモニター作業・PC ゲームプレイが行えます。
 
 <p align="center">
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. テスター用 Google グループに参加</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Google Play からインストール</a></strong> &middot;
-  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Windows ホスト (.exe) を取得</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. ホストを取得 (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
   <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35言語ガイド</a>
 </p>
 
@@ -49,8 +49,10 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
    - まず、ヘッドセット側と同じ Google アカウントで [**テスター用 Google グループ**](https://groups.google.com/g/desk2xr-testers) に参加します。
    - 続いて [**Google Play オプトインページ**](https://play.google.com/apps/testing/com.k_root.desk2xr)（参加後は [Play ストア直リンク](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) も利用可）を開き、テストに参加して Play ストアからインストールします（詳しくは [35言語対応ベータ案内](https://torch-katsuragi.github.io/desk2xr/beta/)）。
    - *（Google Play 一般公開の「12人×14日」条件達成のため、可能な限り上の Google Play 経由でご参加いただけると大変助かります！Play 非搭載環境向けに [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) で `Desk2XR-AndroidXR-v*.apk` も配布しています。）*
-2. **Windows 10 / 11 PC にホストを導入**:
-   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（x64 / ARM64 両対応）をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・任意のゲームパッド用 ViGEmBus・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` / `arm64.zip` もあります）。
+2. **PC にホストを導入（Windows 10 / 11・macOS・Ubuntu 24.04+ Linux）**:
+   - **Windows**: [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) から [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（x64 / ARM64 両対応）をダウンロードして実行します（自動起動・ファイアウォール・任意の UAC 用システムサービス・仮想画面 MttVDD・任意のゲームパッド用 ViGEmBus・ホスト自己アップデートを一括設定可能。ポータブル版 `Desk2XRHost-Windows-x64.zip` / `arm64.zip` もあります）。
+   - **macOS**: [**`Desk2XRHost-macOS-*.dmg`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) をダウンロードし、**Desk2XR Host** を Applications へドラッグします。
+   - **Ubuntu / Linux**: [**`Desk2XRHost-Linux-x64.deb`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（または `arm64.deb`、Ubuntu 24.04+ GNOME Wayland + PipeWire）をダウンロードし、`sudo dpkg -i Desk2XRHost-Linux-*.deb && sudo apt-get install -f` でインストールします（ポータブル `.tar.gz` もあります）。
 3. **QR を読み取ってモニターを開く**:
    - PC で **Desk2XR Host** を起動し、XR アプリ側の **QRペアリング** で PC 画面の QR コードを読み取れば設定完了です。モニターのサムネイル（または **全モニターを展開**）をタップすると Home Space に PC 画面が開きます。
 
@@ -79,6 +81,8 @@ Desk2XR を使うと、手元のメイン PC（**PC 1**）にだけ繋いだ 1 �
 ## 動作要件
 
 - **Windows PC (ホスト)**: Windows 10 / 11 (x64 / ARM64)。NVIDIA GPU（NVENC AV1 / 10-bit HEVC 推奨）または Intel / AMD / Qualcomm 等の Media Foundation 対応 GPU。仮想モニター用の [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) およびゲームパッド用の [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)（任意・ワンタップ導入可）。
+- **macOS (ホスト)**: ScreenCaptureKit および VideoToolbox 対応の macOS（`Desk2XRHost-macOS-*.dmg`）。
+- **Ubuntu / Linux (ホスト)**: Ubuntu 24.04 LTS 以降、GNOME 46+ Wayland & PipeWire（x64 / ARM64）。Mutter 仮想ディスプレイ、H.264/HEVC（任意の VAAPI/NVENC）、仮想マイク、`/dev/uinput` ゲームパッド、`evdev`/ADB キーボードブリッジに対応（`Desk2XRHost-Linux-*.deb` / `.tar.gz`）。
 - **Android XR (クライアント)**: Android 11 (API 30) 以上、XREAL AURA 等の Android XR デバイス。
 
 ## ソースからのビルド
@@ -95,7 +99,14 @@ gradle assembleDebug
 # 3. リリース用 ZIP / APK の梱包 (dist/)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
 
-# 4. 公開前プライバシーチェック
+# 4. Linux ホストのビルド・セルフテスト・パッケージ作成 (Ubuntu 24.04+)
+./host-linux/package.sh
+
+# 5. macOS ホスト & DMG のビルド (macOS)
+cd host-macos
+./build_dmg.sh
+
+# 6. 公開前プライバシーチェック
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 ```
 

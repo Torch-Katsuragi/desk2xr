@@ -19,7 +19,7 @@
 
 # Desk2XR (Français)
 
-Un système de streaming multi-écran et multi-fenêtre à faible latence pour PC Windows sur Android XR (tel que XREAL AURA) fonctionnant directement dans le **Home Space**.
+Un système de streaming multi-écran et multi-fenêtre à faible latence pour PC Windows, macOS et Ubuntu Linux sur Android XR (tel que XREAL AURA) fonctionnant directement dans le **Home Space**.
 
 Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans physiques Windows, écrans virtuels et fenêtres d'applications côte à côte avec YouTube XR, le navigateur et toute autre application Android XR.
 
@@ -29,7 +29,7 @@ Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans ph
 <p align="center">
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. Rejoindre le groupe Google testeurs</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Installer via Google Play</a></strong> &middot;
-  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Télécharger l'hôte Windows (.exe)</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Télécharger l'hôte (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
   <a href="https://torch-katsuragi.github.io/desk2xr/beta/">Guide bêta (35 langues)</a>
 </p>
 
@@ -49,8 +49,10 @@ La bêta fermée Google Play (`Alpha`) est **en libre-service immédiat** — au
    - Rejoignez d'abord le [**groupe Google des testeurs**](https://groups.google.com/g/desk2xr-testers) avec le même compte Google que sur votre casque.
    - Ouvrez ensuite la [**page d'inscription Google Play**](https://play.google.com/apps/testing/com.k_root.desk2xr) (ou le [lien direct Play Store](https://play.google.com/store/apps/details?id=com.k_root.desk2xr) après inscription) pour devenir testeur et installer Desk2XR depuis le Play Store (voir aussi le [guide en 35 langues](https://torch-katsuragi.github.io/desk2xr/beta/)).
    - *(Privilégiez Google Play ci-dessus si possible afin que votre test compte pour le seuil de 12 testeurs × 14 jours ! Pour les appareils sans Play Store, `Desk2XR-AndroidXR-v*.apk` reste disponible dans [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest).)*
-2. **Installer l'hôte Windows sur PC Windows 10 / 11** :
-   - Téléchargez et exécutez [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configure démarrage automatique, pare-feu, service UAC optionnel, MttVDD et mise à jour intégrée ; archive portable `Desk2XRHost-Windows-x64.zip` aussi disponible).
+2. **Installer l'hôte sur votre PC (Windows 10 / 11, macOS ou Ubuntu 24.04+ Linux)** :
+   - **Windows** : Téléchargez et exécutez [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (configure démarrage automatique, pare-feu, service UAC optionnel, MttVDD et mise à jour intégrée ; archive portable `Desk2XRHost-Windows-x64.zip` aussi disponible).
+   - **macOS** : Téléchargez [**`Desk2XRHost-macOS-*.dmg`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) et glissez **Desk2XR Host** dans Applications.
+   - **Ubuntu / Linux** : Téléchargez [**`Desk2XRHost-Linux-x64.deb`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) (ou `arm64.deb`, Ubuntu 24.04+ GNOME Wayland + PipeWire) et installez avec `sudo dpkg -i Desk2XRHost-Linux-*.deb && sudo apt-get install -f` (archive portable `.tar.gz` aussi disponible).
 3. **Scanner le QR & ouvrir vos écrans** :
    - Lancez **Desk2XR Host** sur le PC (affiche un QR code), appuyez sur **QR Pair** dans l'app XR pour le scanner, puis touchez une vignette d'écran pour l'ouvrir dans le Home Space.
 
@@ -79,6 +81,8 @@ Avec Desk2XR, un seul clavier et une seule souris connectés uniquement à **PC 
 ## Prérequis
 
 - **PC Windows (Hôte)** : Windows 10 / 11 (x64 / ARM64). GPU NVIDIA recommandé (NVENC AV1 / HEVC 10 bits), compatible Media Foundation Intel / AMD / Qualcomm. Pilotes optionnels [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) et [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) pour le relais manette.
+- **macOS (Hôte)** : macOS avec ScreenCaptureKit & VideoToolbox (`Desk2XRHost-macOS-*.dmg`).
+- **Ubuntu / Linux (Hôte)** : Ubuntu 24.04 LTS+ avec GNOME 46+ Wayland & PipeWire (x64 / ARM64). Écrans virtuels Mutter, H.264/HEVC (VAAPI/NVENC optionnel), micro virtuel, manette `/dev/uinput` et pont clavier `evdev`/ADB (`Desk2XRHost-Linux-*.deb` / `.tar.gz`).
 - **Android XR (Client)** : Android 11 (API 30)+ / appareil Android XR (ex. XREAL AURA).
 
 ## Compiler depuis les sources
@@ -95,7 +99,14 @@ gradle assembleDebug
 # 3. Empaqueter la release dans dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
 
-# 4. Vérification de confidentialité
+# 4. Compiler, tester et empaqueter l'hôte Linux (Ubuntu 24.04+)
+./host-linux/package.sh
+
+# 5. Compiler l'hôte macOS & DMG (macOS)
+cd host-macos
+./build_dmg.sh
+
+# 6. Vérification de confidentialité
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 ```
 

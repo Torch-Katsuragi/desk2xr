@@ -37,6 +37,20 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `host-windows/src/usb_bridge.hpp`, `discovery.hpp` — `adb reverse` USB bridge & mDNS/LAN discovery
 - `host-windows/installer/desk2xr-host.iss` — Inno Setup 6 wizard (24 languages)
 
+### macOS Host (`host-macos/`)
+- `host-macos/src/main.swift`, `HttpServer.swift`, `ConfigStore.swift` — Menu bar / daemon host, HTTP/REST & binary streaming server, `HostConfig` persistence
+- `host-macos/src/CapturePipeline.swift`, `VideoEncoder.swift`, `AudioPipeline.swift` — ScreenCaptureKit capture, VideoToolbox H.264/HEVC encoding, audio forwarding
+- `host-macos/src/InputInjector.swift`, `KbBridge.swift`, `UsbBridge.swift`, `Discovery.swift`, `Updater.swift` — Input injection, spatial keyboard bridge, `adb reverse`, mDNS discovery, update checks
+- `host-macos/build_dmg.sh` — Builds `Desk2XRHost.app` and `Desk2XRHost-macOS-*.dmg`
+
+### Linux Host (`host-linux/`)
+- `host-linux/src/main.cpp`, `self_test.cpp`, `watchdog.cpp`, `gui_linux.cpp` — Entry point (`--show-ui`, `--install`, `--uninstall`, `--watchdog`, `--self-test`), crash recovery watchdog, GTK4 pairing UI
+- `host-linux/src/mutter_backend.cpp` — GNOME Mutter `ScreenCast` (`RecordVirtual`), `DisplayConfig` (`layout-mode` 1/2, HiDPI scaling), `RemoteDesktop` input/touch/clipboard, blackout overlay
+- `host-linux/src/video_encoder.cpp`, `audio_pipeline.cpp`, `clipboard_sync.cpp` — FFmpeg H.264/HEVC (optional VAAPI/NVENC), pre-mute null-sink audio redirect & XR virtual mic, event-driven clipboard sync
+- `host-linux/src/http_server.cpp`, `discovery.cpp`, `input_crypto.cpp`, `wire_protocol.hpp`, `vk_keymap.hpp` — Proto v1/v2 AES-256-GCM server, dedicated `/input` TCP lane, ABR jitter guard, VK/Numpad/JIS keymap
+- `host-linux/src/gamepad_uinput.cpp`, `kb_bridge.cpp`, `uhid_adb.cpp`, `updater.cpp` — `/dev/uinput` Xbox 360 gamepad + rumble, `evdev` + ADB `shell hid -` spatial KVM, GitHub Releases updater
+- `host-linux/packaging/`, `host-linux/package.sh` — systemd user unit (`%t`), udev rules, desktop entry/icon, `.deb` and `.tar.gz` packaging
+
 ### Android XR Client (`android-xr/`)
 - `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt`, `LauncherUiComponents.kt`, `LauncherDialogs.kt` — Control hub, host tab UI components, picker/pairing/preset dialogs, QR pairing, settings host
 - `android-xr/app/src/main/java/com/k_root/desk2xr/StreamWindowActivity.kt`, `StreamWindowService.kt`, `StreamWindowOverlays.kt`, `StreamInputMapper.kt` — Per-monitor spatial window, HEVC `MediaCodec` playback, border/placement overlays, hover stabilizer & VK key mapper
@@ -49,7 +63,7 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `README.md` & `docs/readme/README.*.md` — Keep top install quick-links and 3-step onboarding aligned when editing `README.md`
 - `scripts/Test-PrivacyCheck.ps1` — Mandatory PII/path/commit/binary check
 - `scripts/Package-Release.ps1`, `scripts/Update-VirtualDisplayDriver.ps1` — Release packaging & MttVDD setup helpers
-- `.github/workflows/ci.yml` — CI builds Windows Host + Inno installer + Android XR Debug APK
+- `.github/workflows/ci.yml` — CI builds Windows Host + Inno installer, Android XR Debug APK, macOS `.dmg`, and Linux `.deb`/`.tar.gz`
 
 ## 3. Build & Verification Commands
 
@@ -64,7 +78,11 @@ Run relevant checks before submitting a PR:
 if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk" }
 gradle -p android-xr assembleDebug
 
-# 3. Mandatory privacy & PII check (scans tracked files, commit authors, and history)
+# 3. Linux Host build + self-test + package (on Ubuntu 24.04+)
+./host-linux/package.sh
+./host-linux/build/desk2xr-host --self-test
+
+# 4. Mandatory privacy & PII check (scans tracked files, commit authors, and history)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1 -IncludeHistory
 ```
 

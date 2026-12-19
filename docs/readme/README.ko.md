@@ -19,7 +19,7 @@
 
 # Desk2XR (한국어)
 
-Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니터, 가상 디스플레이 및 개별 앱 창을 독립된 공간 창으로 나란히 띄워 조작할 수 있는 저지연 멀티 모니터 스트리밍 시스템입니다.
+Android XR(XREAL AURA 등)의 **Home Space**에서 Windows, macOS, Ubuntu Linux PC의 물리 모니터, 가상 디스플레이 및 개별 앱 창을 독립된 공간 창으로 나란히 띄워 조작할 수 있는 저지연 멀티 모니터 스트리밍 시스템입니다.
 
 독립된 Full Space에 갇히지 않고 YouTube XR, 브라우저 등 다른 Android XR 앱과 함께 멀티 모니터 작업과 PC 게임을 즐길 수 있습니다.
 
@@ -29,7 +29,7 @@ Android XR(XREAL AURA 등)의 **Home Space**에서 Windows PC의 물리 모니�
 <p align="center">
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. 테스터 Google 그룹 가입</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Google Play에서 설치</a></strong> &middot;
-  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Windows 호스트 (.exe) 받기</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. 호스트 받기 (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
   <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35개 언어 베타 가이드</a>
 </p>
 
@@ -49,8 +49,10 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
    - 먼저 헤드셋과 동일한 Google 계정으로 [**테스터 Google 그룹**](https://groups.google.com/g/desk2xr-testers)에 가입합니다.
    - 다음으로 [**Google Play 옵트인 페이지**](https://play.google.com/apps/testing/com.k_root.desk2xr)(가입 후 [Play 스토어 바로가기](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)도 이용 가능)를 열어 테스터로 참여하고 Google Play에서 설치합니다([35개 언어 베타 가이드](https://torch-katsuragi.github.io/desk2xr/beta/) 참조).
    - *(정식 출시를 위한 '테스터 12명 × 14일' 조건 달성을 위해 가급적 위 Google Play 경로로 참여해 주세요! Play 스토어가 없는 기기용으로 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 `Desk2XR-AndroidXR-v*.apk`도 제공합니다.)*
-2. **Windows 10 / 11 PC에 호스트 설치**:
-   - [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드해 실행합니다(자동 실행, 방화벽, 선택적 UAC 시스템 서비스, MttVDD 가상 모니터, 원탭 호스트 자동 업데이트 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
+2. **PC에 호스트 설치 (Windows 10 / 11, macOS, Ubuntu 24.04+ Linux)**:
+   - **Windows**: [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)에서 [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드해 실행합니다(자동 실행, 방화벽, 선택적 UAC 시스템 서비스, MttVDD 가상 모니터, 원탭 호스트 자동 업데이트 지원. 무설치 `Desk2XRHost-Windows-x64.zip`도 제공).
+   - **macOS**: [**`Desk2XRHost-macOS-*.dmg`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)를 다운로드하여 **Desk2XR Host**를 Applications로 드래그합니다.
+   - **Ubuntu / Linux**: [**`Desk2XRHost-Linux-x64.deb`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)(또는 `arm64.deb`, Ubuntu 24.04+ GNOME Wayland + PipeWire)를 다운로드하여 `sudo dpkg -i Desk2XRHost-Linux-*.deb && sudo apt-get install -f`로 설치합니다(포터블 `.tar.gz`도 제공).
 3. **QR 스캔 및 모니터 열기**:
    - PC에서 **Desk2XR Host**를 실행한 뒤 XR 앱에서 **QR 페어링**을 눌러 PC 화면의 QR 코드를 비추세요. 모니터 썸네일(또는 **전체 모니터 열기**)을 탭하면 Home Space에 PC 화면이 열립니다.
 
@@ -79,6 +81,8 @@ Desk2XR을 사용하면 **PC 1**에만 연결된 물리 키보드와 마우스 1
 ## 시스템 요구 사항
 
 - **Windows PC (호스트)**: Windows 10 / 11 (x64 / ARM64). NVIDIA GPU(NVENC AV1 / 10-bit HEVC 권장) 또는 Intel/AMD/Qualcomm Media Foundation 지원 GPU. 가상 모니터용 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest) 및 게임패드용 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest) 선택 설치 지원.
+- **macOS (호스트)**: ScreenCaptureKit 및 VideoToolbox 지원 macOS (`Desk2XRHost-macOS-*.dmg`).
+- **Ubuntu / Linux (호스트)**: Ubuntu 24.04 LTS+, GNOME 46+ Wayland & PipeWire (x64 / ARM64). Mutter 가상 디스플레이, H.264/HEVC(선택적 VAAPI/NVENC), 가상 마이크, `/dev/uinput` 게임패드, `evdev`/ADB 키보드 브리지 지원 (`Desk2XRHost-Linux-*.deb` / `.tar.gz`).
 - **Android XR (클라이언트)**: Android 11 (API 30) 이상 / Android XR 기기(예: XREAL AURA).
 
 ## 소스에서 빌드
@@ -95,7 +99,14 @@ gradle assembleDebug
 # 3. 릴리스 ZIP / APK 패키징 (dist/)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
 
-# 4. 개인정보 점검 실행
+# 4. Linux 호스트 빌드, 자가 테스트 및 패키징 (Ubuntu 24.04+)
+./host-linux/package.sh
+
+# 5. macOS 호스트 및 DMG 빌드 (macOS)
+cd host-macos
+./build_dmg.sh
+
+# 6. 개인정보 점검 실행
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 ```
 

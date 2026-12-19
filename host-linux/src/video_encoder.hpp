@@ -41,7 +41,6 @@ public:
     void forceKeyframe();
     void updateBitrate(int bps);
 
-    // Direct single-frame encode helper for --self-test
     static bool selfTestEncode(bool hevc, std::string* encoderNameOut = nullptr);
     static const char* recommendedCodec();
 

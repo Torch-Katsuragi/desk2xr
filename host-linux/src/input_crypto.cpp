@@ -22,12 +22,8 @@ static bool aes256GcmSeal(
     bool ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
               EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), iv) == 1;
-    if (ok && aadLen > 0) {
-        ok = EVP_EncryptUpdate(ctx, nullptr, &len, aad, static_cast<int>(aadLen)) == 1;
-    }
-    if (ok && plainLen > 0) {
-        ok = EVP_EncryptUpdate(ctx, ctOut, &len, plain, static_cast<int>(plainLen)) == 1;
-    }
+    if (ok && aadLen > 0) ok = EVP_EncryptUpdate(ctx, nullptr, &len, aad, static_cast<int>(aadLen)) == 1;
+    if (ok && plainLen > 0) ok = EVP_EncryptUpdate(ctx, ctOut, &len, plain, static_cast<int>(plainLen)) == 1;
     int finalLen = 0;
     if (ok) ok = EVP_EncryptFinal_ex(ctx, ctOut + len, &finalLen) == 1;
     if (ok) ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tagOut) == 1;
@@ -49,12 +45,8 @@ static bool aes256GcmOpen(
     bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
               EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), iv) == 1;
-    if (ok && aadLen > 0) {
-        ok = EVP_DecryptUpdate(ctx, nullptr, &len, aad, static_cast<int>(aadLen)) == 1;
-    }
-    if (ok && ctLen > 0) {
-        ok = EVP_DecryptUpdate(ctx, plainOut, &len, ct, static_cast<int>(ctLen)) == 1;
-    }
+    if (ok && aadLen > 0) ok = EVP_DecryptUpdate(ctx, nullptr, &len, aad, static_cast<int>(aadLen)) == 1;
+    if (ok && ctLen > 0) ok = EVP_DecryptUpdate(ctx, plainOut, &len, ct, static_cast<int>(ctLen)) == 1;
     if (ok) {
         uint8_t tagCopy[16];
         std::memcpy(tagCopy, tag, 16);
@@ -66,9 +58,7 @@ static bool aes256GcmOpen(
     return ok;
 }
 
-std::string generateNonceHex() {
-    return ConfigStore::randomHex(16);
-}
+std::string generateNonceHex() { return ConfigStore::randomHex(16); }
 
 std::optional<Aes256Key> deriveInputAes256Key(const std::string& authToken, const std::string& nonceHex) {
     if (authToken.empty() || nonceHex.empty()) return std::nullopt;
@@ -110,9 +100,7 @@ bool ReplayWindow1024::canAccept(uint64_t seq) const {
     if (maxSeq_ == 0 || seq > maxSeq_) return true;
     uint64_t diff = maxSeq_ - seq;
     if (diff >= 1024) return false;
-    size_t word = static_cast<size_t>(diff / 64);
-    uint64_t bit = diff % 64;
-    return ((bits_[word] >> bit) & 1ULL) == 0;
+    return ((bits_[diff / 64] >> (diff % 64)) & 1ULL) == 0;
 }
 
 bool ReplayWindow1024::markAccepted(uint64_t seq) {
@@ -146,20 +134,8 @@ bool ReplayWindow1024::markAccepted(uint64_t seq) {
         return true;
     }
     uint64_t diff = maxSeq_ - seq;
-    bits_[static_cast<size_t>(diff / 64)] |= (1ULL << (diff % 64));
+    bits_[diff / 64] |= (1ULL << (diff % 64));
     return true;
-}
-
-static void makeTcpIv1(uint64_t seq, uint8_t iv[12]) {
-    iv[0] = 'T'; iv[1] = 'C'; iv[2] = 'P'; iv[3] = '1';
-    for (int i = 0; i < 8; ++i) iv[4 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
-}
-
-static void makeUdpIv1(uint64_t sessionKey, uint32_t seq, uint8_t iv[12]) {
-    iv[0] = 'U'; iv[1] = 'D'; iv[2] = 'P'; iv[3] = '1';
-    uint32_t low = static_cast<uint32_t>(sessionKey & 0xFFFFFFFFULL);
-    for (int i = 0; i < 4; ++i) iv[4 + i] = static_cast<uint8_t>((low >> (i * 8)) & 0xFF);
-    for (int i = 0; i < 4; ++i) iv[8 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
 }
 
 std::unique_ptr<InputAesGcmCipher> InputAesGcmCipher::create(const std::string& authToken, const std::string& nonceHex) {
@@ -174,70 +150,64 @@ std::optional<std::vector<uint8_t>> InputAesGcmCipher::encryptKde1(uint64_t seq,
     out.reserve(40);
     appendLE32(out, WireMagic::KDE1);
     appendLE64(out, seq);
-    out.resize(40);
-    uint8_t iv[12];
-    makeTcpIv1(seq, iv);
-    if (!aes256GcmSeal(key_, iv, out.data(), 12, plain12, 12, out.data() + 12, out.data() + 24)) {
-        return std::nullopt;
-    }
+    out.resize(40, 0);
+    uint8_t iv[12] = {'T', 'C', 'P', 1};
+    for (int i = 0; i < 8; ++i) iv[4 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
+    if (!aes256GcmSeal(key_, iv, out.data(), 12, plain12, 12, out.data() + 12, out.data() + 24)) return std::nullopt;
     return out;
 }
 
 std::optional<std::array<uint8_t, 12>> InputAesGcmCipher::decryptKde1(const uint8_t* pkt40, size_t len) {
-    if (len != 40) return std::nullopt;
-    uint32_t magic = readLE32(pkt40);
+    if (len != 40 || readLE32(pkt40) != WireMagic::KDE1) return std::nullopt;
     uint64_t seq = readLE64(pkt40 + 4);
-    if (magic != WireMagic::KDE1 || seq == 0) return std::nullopt;
+    if (seq == 0) return std::nullopt;
     std::lock_guard<std::mutex> lk(mu_);
     if (seq <= lastTcpSeq_) return std::nullopt;
-    uint8_t iv[12];
-    makeTcpIv1(seq, iv);
+    uint8_t iv[12] = {'T', 'C', 'P', 1};
+    for (int i = 0; i < 8; ++i) iv[4 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
     std::array<uint8_t, 12> plain{};
-    if (!aes256GcmOpen(key_, iv, pkt40, 12, pkt40 + 12, 12, pkt40 + 24, plain.data())) {
-        return std::nullopt;
-    }
+    if (!aes256GcmOpen(key_, iv, pkt40, 12, pkt40 + 12, 12, pkt40 + 24, plain.data())) return std::nullopt;
     lastTcpSeq_ = seq;
     return plain;
 }
 
 std::optional<std::vector<uint8_t>> InputAesGcmCipher::encryptKue1(uint64_t sessionKey, uint32_t seq, const uint8_t plain12[12]) {
-    if (seq == 0) return std::nullopt;
+    if (sessionKey == 0 || seq == 0) return std::nullopt;
     std::vector<uint8_t> out;
     out.reserve(44);
     appendLE32(out, WireMagic::KUE1);
     appendLE64(out, sessionKey);
     appendLE32(out, seq);
-    out.resize(44);
-    uint8_t iv[12];
-    makeUdpIv1(sessionKey, seq, iv);
-    if (!aes256GcmSeal(key_, iv, out.data(), 16, plain12, 12, out.data() + 16, out.data() + 28)) {
-        return std::nullopt;
-    }
+    out.resize(44, 0);
+    uint8_t iv[12] = {'U', 'D', 'P', 1};
+    uint32_t low = static_cast<uint32_t>(sessionKey & 0xFFFFFFFFULL);
+    for (int i = 0; i < 4; ++i) iv[4 + i] = static_cast<uint8_t>((low >> (i * 8)) & 0xFF);
+    for (int i = 0; i < 4; ++i) iv[8 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
+    if (!aes256GcmSeal(key_, iv, out.data(), 16, plain12, 12, out.data() + 16, out.data() + 28)) return std::nullopt;
     return out;
 }
 
 std::optional<InputAesGcmCipher::Kue1Result> InputAesGcmCipher::decryptKue1(const uint8_t* pkt44, size_t len) {
-    if (len != 44) return std::nullopt;
-    uint32_t magic = readLE32(pkt44);
-    uint64_t sessionKey = readLE64(pkt44 + 4);
+    if (len != 44 || readLE32(pkt44) != WireMagic::KUE1) return std::nullopt;
+    uint64_t sk = readLE64(pkt44 + 4);
     uint32_t seq = readLE32(pkt44 + 12);
-    if (magic != WireMagic::KUE1 || seq == 0) return std::nullopt;
+    if (sk == 0 || seq == 0) return std::nullopt;
     std::lock_guard<std::mutex> lk(mu_);
-    if (seq <= lastUdpSeq_) return std::nullopt;
-    uint8_t iv[12];
-    makeUdpIv1(sessionKey, seq, iv);
+    if (lastUdpSeq_ != 0 && static_cast<int32_t>(seq - lastUdpSeq_) <= 0) return std::nullopt;
+    uint8_t iv[12] = {'U', 'D', 'P', 1};
+    uint32_t low = static_cast<uint32_t>(sk & 0xFFFFFFFFULL);
+    for (int i = 0; i < 4; ++i) iv[4 + i] = static_cast<uint8_t>((low >> (i * 8)) & 0xFF);
+    for (int i = 0; i < 4; ++i) iv[8 + i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFF);
     std::array<uint8_t, 12> plain{};
-    if (!aes256GcmOpen(key_, iv, pkt44, 16, pkt44 + 16, 12, pkt44 + 28, plain.data())) {
-        return std::nullopt;
-    }
+    if (!aes256GcmOpen(key_, iv, pkt44, 16, pkt44 + 16, 12, pkt44 + 28, plain.data())) return std::nullopt;
     lastUdpSeq_ = seq;
-    return Kue1Result{sessionKey, plain};
+    return Kue1Result{sk, plain};
 }
 
 std::optional<Kde2Header> Kde2Header::parse(const uint8_t* data, size_t len) {
-    if (len < 20) return std::nullopt;
+    if (len < 20 || readLE32(data) != WireMagic::KDE2) return std::nullopt;
     Kde2Header h;
-    h.magic = readLE32(data);
+    h.magic = WireMagic::KDE2;
     h.ver = data[4];
     h.chan = data[5];
     h.type = readLE16(data + 6);
@@ -261,9 +231,9 @@ std::vector<uint8_t> Kde2Header::encode() const {
 }
 
 std::optional<Kue2Header> Kue2Header::parse(const uint8_t* data, size_t len) {
-    if (len < 24) return std::nullopt;
+    if (len < 24 || readLE32(data) != WireMagic::KUE2) return std::nullopt;
     Kue2Header h;
-    h.magic = readLE32(data);
+    h.magic = WireMagic::KUE2;
     h.sessionKey = readLE64(data + 4);
     h.ver = data[12];
     h.chan = data[13];
@@ -312,9 +282,7 @@ std::optional<std::vector<uint8_t>> V2ChannelCipher::decryptKde2(const Kde2Heade
     uint8_t iv[12] = {'K', '2', dir_, chan_};
     for (int i = 0; i < 8; ++i) iv[4 + i] = static_cast<uint8_t>((hdr.seq >> (i * 8)) & 0xFF);
     std::vector<uint8_t> plain(ctLen);
-    if (!aes256GcmOpen(key_, iv, hdrRaw20, 20, ct, ctLen, tag16, plain.data())) {
-        return std::nullopt;
-    }
+    if (!aes256GcmOpen(key_, iv, hdrRaw20, 20, ct, ctLen, tag16, plain.data())) return std::nullopt;
     lastTcpSeq_ = hdr.seq;
     return plain;
 }
@@ -347,9 +315,7 @@ std::optional<std::vector<uint8_t>> V2ChannelCipher::decryptKue2(const Kue2Heade
     for (int i = 0; i < 4; ++i) iv[4 + i] = static_cast<uint8_t>((low >> (i * 8)) & 0xFF);
     for (int i = 0; i < 4; ++i) iv[8 + i] = static_cast<uint8_t>((hdr.seq >> (i * 8)) & 0xFF);
     std::vector<uint8_t> plain(ctLen);
-    if (!aes256GcmOpen(key_, iv, hdrRaw24, 24, ct, ctLen, tag16, plain.data())) {
-        return std::nullopt;
-    }
+    if (!aes256GcmOpen(key_, iv, hdrRaw24, 24, ct, ctLen, tag16, plain.data())) return std::nullopt;
     udpReplay_.markAccepted(hdr.seq);
     return plain;
 }
@@ -392,8 +358,11 @@ StreamAbrController::StreamAbrController(int initialBps, bool isUsb, bool isTail
 
 std::optional<int> StreamAbrController::onFeedback(const D2xFeedbackPayload& fb) {
     std::lock_guard<std::mutex> lk(mu_);
-    bool congested = (fb.owdSlopeUsPerS > 4000) || (fb.decodeQueueDepth >= 4);
-    if (congested) {
+    // Guard against Wi-Fi background scan jitter on low-traffic / empty-pipe intervals
+    bool hasLoad = (fb.rxBytesDelta >= 16384u) && (fb.rxFramesDelta >= 4u);
+    bool queueBacklog = (fb.decodeQueueDepth >= 4u);
+    bool slopeCongested = hasLoad && (fb.owdSlopeUsPerS > 4000) && (fb.decodeQueueDepth >= 2u || fb.rxBytesDelta >= 65536u);
+    if (queueBacklog || slopeCongested) {
         stableTicks_ = 0;
         int next = std::max(minBps_, static_cast<int>(currentBps_ * 0.80));
         if (std::abs(next - currentBps_) >= 300000) {

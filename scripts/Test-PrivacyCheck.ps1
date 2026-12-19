@@ -77,6 +77,7 @@ $dynTerms = @($dynTerms | Select-Object -Unique)
 $genericPatterns = @(
     @{ Name = "WindowsUserPath"; Pattern = 'C:\\Users\\[A-Za-z0-9_.-]{2,}' },
     @{ Name = "MacUserPath"; Pattern = '/Users/[A-Za-z0-9_.-]{2,}' },
+    @{ Name = "LinuxUserPath"; Pattern = '/home/[A-Za-z0-9_.-]{2,}' },
     @{ Name = "JpPhone"; Pattern = '\b0[5789]0-\d{4}-\d{4}\b' },
     @{ Name = "JpPostal"; Pattern = '〒\s*\d{3}-\d{4}' },
     @{ Name = "PrivateKey"; Pattern = '-----BEGIN [A-Z ]*PRIVATE KEY-----' },
@@ -90,7 +91,7 @@ foreach ($rel in $tracked) {
     $full = Join-Path $RepoRoot $rel
     if (-not (Test-Path $full -PathType Leaf)) { continue }
     $ext = [IO.Path]::GetExtension($rel).ToLowerInvariant()
-    if ($ext -in @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.exe', '.dll', '.lib', '.jar', '.zip', '.apk', '.aab')) { continue }
+    if ($ext -in @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.exe', '.dll', '.lib', '.jar', '.zip', '.apk', '.aab', '.deb', '.dmg', '.gz', '.tgz')) { continue }
 
     $lines = Get-Content $full -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not $lines) { continue }

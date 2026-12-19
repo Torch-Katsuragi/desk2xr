@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <sys/types.h>
 #include <unordered_map>
 #include <vector>
 
@@ -21,7 +22,7 @@ struct LinuxMonitorInfo {
     std::string streamPath;
     int x = 0;
     int y = 0;
-    int width = 1920;        // physical pixel width (matches host-windows sourcesJson)
+    int width = 1920;        // physical pixel width
     int height = 1080;       // physical pixel height
     int pixelWidth = 1920;
     int pixelHeight = 1080;
@@ -55,21 +56,22 @@ public:
     bool isVddAvailable() const { return initialized_.load(); }
     bool isArOnlyMode() const;
     bool isBlackoutEnabled() const;
+    bool isScreenLocked() const;
 
     std::vector<LinuxMonitorInfo> enumerateMonitors();
     std::optional<LinuxMonitorInfo> resolveDisplay(const std::string& id);
 
     std::string sourcesJson();
-    std::string stateJson();
+    std::string stateJson(const std::string& extraId = "");
 
     uint64_t subscribeMonitorFrames(const std::string& monitorId, FrameCallback cb, int* outW = nullptr, int* outH = nullptr);
     void unsubscribeMonitorFrames(const std::string& monitorId, uint64_t subId);
 
     std::vector<uint8_t> captureThumbnailJpeg(const std::string& monitorId, int maxW);
 
-    std::pair<std::string, std::string> addVirtualMonitor(int width, int height, int hz);
+    std::pair<std::string, std::string> addVirtualMonitor(int width, int height, int hz, int dpi = 0);
     bool removeVirtualMonitor(const std::string& id);
-    void setVirtualCount(int count, int width, int height, int hz);
+    void setVirtualCount(int count, int width, int height, int hz, int dpi = 0);
     bool updateVirtualResolution(const std::string& id, int width, int height, int hz);
     bool setDpi(const std::string& id, int dpi);
 
@@ -88,16 +90,21 @@ public:
     void restoreOnExit();
     void handleSessionClosed();
 
+    bool probePointerMotionSync(const std::string& monitorId, float normX, float normY, std::string* errOut = nullptr);
     void injectMouseMove(const std::string& monitorId, float normX, float normY);
     void injectMouseButton(const std::string& monitorId, int16_t button, bool isDown, float normX, float normY);
+    void injectMouseRelative(int16_t btnAndWheel, float dxF, float dyF);
     void injectWheel(const std::string& monitorId, int32_t delta, bool horizontal, float normX, float normY);
-    void injectTouch(const std::string& monitorId, uint16_t cmd, float normX, float normY);
-    void injectKeyVk(uint16_t winVk, bool isDown);
+    void injectTouch(uint64_t sessionId, const std::string& monitorId, uint16_t cmd, int16_t rawParam, float normX, float normY);
+    void cancelTouchSession(uint64_t sessionId);
+    void injectKeyVk(uint16_t winVk, bool isDown, uint16_t rawScanCode = 0);
     void injectUnicodeUnit(uint16_t utf16Unit);
+    void applyDeckState(uint8_t latchedMods, uint8_t lockedMods);
     void executeDeckAction(uint8_t actionId);
     void releaseAllInputs();
 
-    static int mapWindowsVkToEvdev(uint16_t vk);
+    static int mapWindowsVkToEvdev(uint16_t vk, uint16_t rawScanCode = 0);
+    static double pickBestSupportedScale(int dpiPercent, const std::vector<double>& supported);
 
 private:
     MutterDisplayManager() = default;
@@ -111,6 +118,20 @@ private:
     void stopVirtualStreamLocked(const std::shared_ptr<PipeWireCaptureStream>& pw, const std::string& metaConn);
     std::shared_ptr<PipeWireCaptureStream> ensureMonitorStreamLocked(const LinuxMonitorInfo& mon);
     std::shared_ptr<PipeWireCaptureStream> createVirtualStreamLocked(const std::string& name, int width, int height, int hz, std::string* outMetaConn);
+    void releaseDeckLatchedIfAny();
+    void stopBlackoutOverlayLocked();
+
+    struct InputTargetCache {
+        std::string streamPath;
+        int width = 0;
+        int height = 0;
+        double scale = 1.0;
+        bool useLogicalCoords = false;
+        bool calibrated = false;
+        uint64_t tsUs = 0;
+    };
+    InputTargetCache getOrRefreshInputTarget(const std::string& monitorId);
+    std::pair<double, double> mapNormToStreamCoords(const InputTargetCache& tgt, float normX, float normY);
 
     std::atomic<bool> initialized_{false};
     mutable std::mutex mu_;
@@ -118,9 +139,13 @@ private:
     std::string rdSessionPath_;
     std::string scSessionPath_;
     std::string rdSessionId_;
+    bool supportsTouch_ = false;
+    uint32_t layoutMode_ = 2;
 
     bool arOnlyMode_ = false;
     bool blackoutEnabled_ = false;
+    int savedBrightness_ = -1;
+    std::vector<pid_t> blackoutPids_;
     int virtualCountBeforeAr_ = 0;
 
     struct VirtualDisplaySlot {
@@ -138,22 +163,22 @@ private:
         std::shared_ptr<PipeWireCaptureStream> stream;
     };
     std::vector<VirtualDisplaySlot> virtualSlots_;
+    std::vector<std::string> physOrder_;
     std::unordered_map<std::string, std::shared_ptr<PipeWireCaptureStream>> physStreams_;
 
     std::mutex inputMu_;
-    struct InputTargetCache {
-        std::string streamPath;
-        int width = 0;
-        int height = 0;
-        uint64_t tsUs = 0;
-    };
     std::unordered_map<std::string, InputTargetCache> inputCache_;
     void invalidateInputCache();
     bool leftDown_ = false;
     bool rightDown_ = false;
     bool middleDown_ = false;
-    bool touchActive_ = false;
+    uint8_t relBtnMask_ = 0;
+    bool touchFallbackActive_ = false;
+    std::unordered_map<uint64_t, uint32_t> activeTouchSlots_; // (sessionId << 8 | clientSlot) -> mutterSlot
+    uint32_t nextTouchSlot_ = 0;
     std::vector<int> heldKeycodes_;
+    uint8_t deckLatchedMods_ = 0;
+    uint8_t deckLockedMods_ = 0;
 };
 
 } // namespace d2x

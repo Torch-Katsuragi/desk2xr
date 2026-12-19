@@ -2,25 +2,33 @@
 #include "audio_pipeline.hpp"
 #include "clipboard_sync.hpp"
 #include "config.hpp"
+#include "gamepad_uinput.hpp"
 #include "input_crypto.hpp"
 #include "kb_bridge.hpp"
 #include "mutter_backend.hpp"
+#include "uhid_adb.hpp"
+#include "updater.hpp"
 #include "video_encoder.hpp"
+#include "watchdog.hpp"
 #ifdef HAVE_QRENCODE
 #include <qrencode.h>
 #endif
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/rand.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cctype>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace d2x {
 
@@ -165,18 +173,66 @@ std::string hostArchStr() {
 #endif
 }
 
-std::string updaterIdleFields() {
-    std::string ver = DESK2XR_HOST_VERSION;
-    return "\"update_available\":false,\"manual_update_required\":false,"
-           "\"latest_version\":\"" + jsonEscape(ver) + "\","
-           "\"state\":\"idle\",\"progress\":0,\"error\":\"\"";
+bool spawnDetached(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+    pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        int devNull = ::open("/dev/null", O_RDWR);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDIN_FILENO);
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            if (devNull > 2) ::close(devNull);
+        }
+        ::execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    return true;
 }
 
-void dispatchKdiInput(const std::string& monitorId, const KdiPacket& pkt, const std::function<void()>& onRequestIdr) {
+void runAdbReverseForSerial(const std::string& serial, uint16_t tcpPort) {
+    pid_t pid = ::fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int devNull = ::open("/dev/null", O_RDWR);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDIN_FILENO);
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            if (devNull > 2) ::close(devNull);
+        }
+        std::string remote = "tcp:" + std::to_string(DESK2XR_DEFAULT_TCP_PORT);
+        std::string local = "tcp:" + std::to_string(tcpPort);
+        const char* argv[] = {"adb", "-s", serial.c_str(), "reverse", remote.c_str(), local.c_str(), nullptr};
+        ::execvp("adb", const_cast<char* const*>(argv));
+        _exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+}
+
+void dispatchKdiInput(
+    uint64_t sessionId,
+    const std::string& monitorId,
+    const KdiPacket& pkt,
+    const std::function<void()>& onRequestIdr
+) {
     auto& dm = MutterDisplayManager::shared();
-    switch (pkt.cmd & 0x00FF) {
+    const uint16_t baseCmd = pkt.cmd & 0x00FF;
+    switch (baseCmd) {
         case KdiCmd::REQUEST_IDR:
             if (onRequestIdr) onRequestIdr();
+            break;
+        case KdiCmd::WINDOW_FOCUS:
+            if (pkt.buttonOrDelta == 0) {
+                dm.cancelTouchSession(sessionId);
+                dm.releaseAllInputs();
+            }
             break;
         case KdiCmd::MOUSE_MOVE:
             dm.injectMouseMove(monitorId, pkt.normX, pkt.normY);
@@ -186,6 +242,9 @@ void dispatchKdiInput(const std::string& monitorId, const KdiPacket& pkt, const 
             break;
         case KdiCmd::MOUSE_UP:
             dm.injectMouseButton(monitorId, pkt.buttonOrDelta, false, pkt.normX, pkt.normY);
+            break;
+        case KdiCmd::MOUSE_REL:
+            dm.injectMouseRelative(pkt.buttonOrDelta, pkt.normX, pkt.normY);
             break;
         case KdiCmd::MOUSE_WHEEL:
             dm.injectWheel(monitorId, pkt.buttonOrDelta, false, pkt.normX, pkt.normY);
@@ -197,13 +256,16 @@ void dispatchKdiInput(const std::string& monitorId, const KdiPacket& pkt, const 
         case KdiCmd::TOUCH_MOVE:
         case KdiCmd::TOUCH_UP:
         case KdiCmd::TOUCH_CANCEL:
-            dm.injectTouch(monitorId, pkt.cmd & 0x00FF, pkt.normX, pkt.normY);
+            dm.injectTouch(sessionId, monitorId, pkt.cmd, pkt.buttonOrDelta, pkt.normX, pkt.normY);
             break;
         case KdiCmd::KEY_EVENT: {
             uint16_t raw = static_cast<uint16_t>(pkt.buttonOrDelta);
-            uint16_t vk = raw & 0xFF;
-            bool isDown = (raw & 0x0100) != 0;
-            dm.injectKeyVk(vk, isDown);
+            uint16_t vk = raw & 0xFFu;
+            bool isDown = (raw & 0x0100u) != 0;
+            uint16_t rawScan = (pkt.normX > 0.5f && pkt.normX < 256.0f)
+                ? static_cast<uint16_t>(pkt.normX + 0.5f)
+                : 0u;
+            dm.injectKeyVk(vk, isDown, rawScan);
             break;
         }
         case KdiCmd::UNICODE_CHAR:
@@ -211,6 +273,30 @@ void dispatchKdiInput(const std::string& monitorId, const KdiPacket& pkt, const 
             break;
         default:
             break;
+    }
+}
+
+void processV2Plain(
+    uint8_t chan,
+    uint16_t type,
+    const std::vector<uint8_t>& plain,
+    const std::shared_ptr<UdpSessionTarget>& target
+) {
+    if (!target) return;
+    if (chan == ProtoV2::CHAN_INPUT && plain.size() == 12) {
+        target->handlePlainKdi12(plain.data(), false);
+    } else if (chan == ProtoV2::CHAN_FEEDBACK && type == ProtoV2::TYPE_FEEDBACK_METRICS) {
+        if (auto fb = D2xFeedbackPayload::parse(plain.data(), plain.size())) {
+            if (target->onFeedback) target->onFeedback(*fb);
+        }
+    } else if (chan == ProtoV2::CHAN_DECK && plain.size() == 8) {
+        if (auto dp = D2xDeckPayload::parse(plain.data(), plain.size())) {
+            if (target->onDeck) target->onDeck(*dp, type);
+        }
+    } else if (chan == ProtoV2::CHAN_GAMEPAD && type == ProtoV2::TYPE_GAMEPAD_STATE && plain.size() == 16) {
+        if (auto gp = D2xGamepadPayload::parse(plain.data(), plain.size())) {
+            if (target->onGamepad) target->onGamepad(*gp);
+        }
     }
 }
 
@@ -252,11 +338,10 @@ void printAnsiQrToTerminal(const std::string& text) {
         for (int x = -quiet; x < w + quiet; ++x) {
             bool top = isDark(x, y);
             bool bot = isDark(x, y + 1);
-            // White quiet background + dark modules for high-contrast scanning on dark terminals
-            if (!top && !bot) std::fputs("\xE2\x96\x88", stdout);      // Full white block
-            else if (!top && bot) std::fputs("\xE2\x96\x80", stdout);  // Upper half white
-            else if (top && !bot) std::fputs("\xE2\x96\x84", stdout);  // Lower half white
-            else std::fputs(" ", stdout);                              // Both dark
+            if (!top && !bot) std::fputs("\xE2\x96\x88", stdout);
+            else if (!top && bot) std::fputs("\xE2\x96\x80", stdout);
+            else if (top && !bot) std::fputs("\xE2\x96\x84", stdout);
+            else std::fputs(" ", stdout);
         }
         std::fputs("\n", stdout);
     }
@@ -273,6 +358,31 @@ Desk2XRHttpServer::~Desk2XRHttpServer() {
 size_t Desk2XRHttpServer::activeSessionCount() {
     std::lock_guard<std::mutex> lk(sessionsMu_);
     return activeStops_.size();
+}
+
+bool Desk2XRHttpServer::shouldLog401(const std::string& clientIp, const std::string& path) {
+    const std::string key = clientIp + "|" + path;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(warnMu_);
+    auto it = last401Log_.find(key);
+    if (it != last401Log_.end() && (now - it->second) < std::chrono::seconds(5)) {
+        return false;
+    }
+    if (last401Log_.size() > 256) last401Log_.clear();
+    last401Log_[key] = now;
+    return true;
+}
+
+void Desk2XRHttpServer::broadcastClipboardChanged(const std::string& kind, const std::string& hash) {
+    std::vector<std::shared_ptr<KbBridgeSession>> sessions;
+    {
+        std::lock_guard<std::mutex> lk(sessionsMu_);
+        sessions.reserve(activeKbSessions_.size());
+        for (auto& kv : activeKbSessions_) sessions.push_back(kv.second);
+    }
+    for (auto& kb : sessions) {
+        kb->notifyClipboardChanged(kind, hash);
+    }
 }
 
 bool Desk2XRHttpServer::start(uint16_t preferredPort) {
@@ -308,7 +418,15 @@ bool Desk2XRHttpServer::start(uint16_t preferredPort) {
 
     discovery_ = std::make_unique<DiscoveryService>(tcpPort_, udpPort_);
     discovery_->start();
-    ClipboardSyncManager::shared().start();
+
+    auto& clip = ClipboardSyncManager::shared();
+    clip.setHasActiveClientsCallback([this]() { return activeSessionCount() > 0; });
+    clip.setOnChangedCallback([this](const std::string& kind, const std::string& hash) {
+        broadcastClipboardChanged(kind, hash);
+    });
+    clip.start();
+
+    HostUpdater::shared().checkAsync();
 
     auto snap = ConfigStore::shared().snapshot();
     auto addrs = getLocalIPv4Addresses();
@@ -339,6 +457,7 @@ void Desk2XRHttpServer::stop() {
     }
     ClipboardSyncManager::shared().stop();
     stopAllStreams();
+    LinuxGamepadController::shared().unplugAll();
     MutterDisplayManager::shared().restoreOnExit();
 
     if (was) {
@@ -353,6 +472,7 @@ void Desk2XRHttpServer::stopAllStreams() {
         std::lock_guard<std::mutex> lk(sessionsMu_);
         for (auto& kv : activeStops_) stops.push_back(kv.second);
         activeStops_.clear();
+        activeKbSessions_.clear();
     }
     for (auto& fn : stops) fn();
 }
@@ -364,35 +484,10 @@ void Desk2XRHttpServer::usbBridgeLoop() {
         }
         if (!running_.load()) break;
 
-        // Probe USB-connected Android XR devices (exclude mDNS wireless _adb-tls- / ._tcp)
-        FILE* pipe = ::popen("adb devices 2>/dev/null", "r");
-        if (!pipe) continue;
-        char lineBuf[256];
-        while (std::fgets(lineBuf, sizeof(lineBuf), pipe)) {
-            std::string line = trimWs(lineBuf);
-            if (line.empty() || line.rfind("List of devices", 0) == 0) continue;
-            size_t tab = line.find('\t');
-            if (tab == std::string::npos) continue;
-            std::string serial = line.substr(0, tab);
-            std::string state = trimWs(line.substr(tab + 1));
-            if (state != "device") continue;
-            if (serial.find(':') != std::string::npos || serial.find("_adb-tls-") != std::string::npos || serial.find("._tcp") != std::string::npos) {
-                continue;
-            }
-            bool safeSerial = std::all_of(serial.begin(), serial.end(), [](unsigned char c) {
-                return std::isalnum(c) || c == '-' || c == '_';
-            });
-            if (!safeSerial) continue;
-
-            std::string checkCmd = "adb -s " + serial + " shell 'test -f /system_ext/framework/com.android.extensions.xr.jar || [ \"$(getprop ro.product.brand)\" = \"androidxr\" ]' >/dev/null 2>&1";
-            int rc1 = std::system(checkCmd.c_str());
-            if (rc1 == 0) {
-                std::string revCmd = "adb -s " + serial + " reverse tcp:49152 tcp:" + std::to_string(tcpPort_) + " >/dev/null 2>&1";
-                int rc2 = std::system(revCmd.c_str());
-                (void)rc2;
-            }
+        auto serials = listConnectedXrSerials(true);
+        for (const auto& serial : serials) {
+            runAdbReverseForSerial(serial, tcpPort_);
         }
-        ::pclose(pipe);
     }
 }
 
@@ -462,14 +557,16 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     if (method == "GET" && path == "/api/info") {
         auto cfg = ConfigStore::shared().snapshot().config;
         auto addrs = getLocalIPv4Addresses();
+        auto upd = HostUpdater::shared().snapshot();
         std::string json = "{\"id\":\"" + jsonEscape(cfg.host_id) + "\","
                            "\"name\":\"" + jsonEscape(cfg.server_name) + "\","
                            "\"version\":\"" + std::string(DESK2XR_HOST_VERSION) + "\"," +
-                           updaterIdleFields() + ","
+                           upd.toJsonFields() + ","
                            "\"host_arch\":\"" + hostArchStr() + "\","
                            "\"port\":" + std::to_string(tcpPort_) + ","
                            "\"recommended_codec\":\"" + std::string(VideoStreamPipeline::recommendedCodec()) + "\","
                            "\"usb_wired\":" + std::string(clientIp == "127.0.0.1" ? "true" : "false") + ","
+                           "\"vdd_available\":" + std::string(MutterDisplayManager::shared().isVddAvailable() ? "true" : "false") + ","
                            "\"addresses\":" + ipv4ListToJson(addrs) + ","
                            "\"requires_pair\":true}";
         sendHttpJson(fd, 200, "OK", json);
@@ -477,6 +574,11 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     }
 
     if (method == "POST" && path == "/api/pair") {
+        if (MutterDisplayManager::shared().isScreenLocked()) {
+            HostLogger::shared().warn("[pair] from=" + clientIp + " -> REJECTED host_locked");
+            sendHttpJson(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"host_locked\"}");
+            return;
+        }
         auto bodyVec = readRemainingBody(fd, initialBody, std::min<size_t>(contentLen, 4096));
         std::string bodyStr(bodyVec.begin(), bodyVec.end());
         std::string pin = jsonGetString(bodyStr, "pin");
@@ -508,7 +610,9 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     // Strict pre-auth guard before reading body
     std::string token = extractToken(headers, target);
     if (!ConfigStore::shared().isAuthorized(token)) {
-        HostLogger::shared().warn("[http] 401 " + method + " " + path + " from=" + clientIp);
+        if (shouldLog401(clientIp, path)) {
+            HostLogger::shared().warn("[http] 401 " + method + " " + path + " from=" + clientIp);
+        }
         sendHttpJson(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
         return;
     }
@@ -521,9 +625,10 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     if (method == "GET" && path == "/api/ping") {
         auto clip = ClipboardSyncManager::shared().snapshot();
         auto& dm = MutterDisplayManager::shared();
+        auto upd = HostUpdater::shared().snapshot();
         std::string json = std::string("{\"ok\":true,\"ar_only_mode\":") + (dm.isArOnlyMode() ? "true" : "false") +
                            ",\"physical_blackout\":" + (dm.isBlackoutEnabled() ? "true" : "false") + "," +
-                           updaterIdleFields() + ","
+                           upd.toJsonFields() + ","
                            "\"clip_seq\":" + std::to_string(clip.seq) + ","
                            "\"clip_kind\":\"" + jsonEscape(clip.kind) + "\","
                            "\"clip_hash\":\"" + jsonEscape(clip.hash) + "\","
@@ -534,13 +639,37 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     }
 
     if (method == "POST" && path == "/api/host/update/check") {
-        sendHttpJson(fd, 200, "OK", std::string("{\"ok\":true,") + updaterIdleFields() + "}");
+        auto upd = HostUpdater::shared().checkBlocking(5);
+        sendHttpJson(fd, 200, "OK", std::string("{\"ok\":true,") + upd.toJsonFields() + "}");
+        return;
+    }
+
+    if (method == "POST" && path == "/api/host/update/apply") {
+        auto upd = HostUpdater::shared().snapshot();
+        std::string json = "{\"ok\":false,\"error\":\"manual_update_required\","
+                           "\"manual_update_required\":true,"
+                           "\"release_url\":\"" + jsonEscape(upd.releaseUrl) + "\"," +
+                           upd.toJsonFields() + "}";
+        sendHttpJson(fd, 200, "OK", json);
+        return;
+    }
+
+    if (method == "POST" && path == "/api/host/setup/action") {
+        std::string action = jsonGetString(bodyStr, "action");
+        if (action == "open_release_page") {
+            auto upd = HostUpdater::shared().snapshot();
+            spawnDetached({"xdg-open", upd.releaseUrl});
+            sendHttpJson(fd, 200, "OK", "{\"ok\":true,\"action\":\"open_release_page\"}");
+            return;
+        }
+        sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_action\"}");
         return;
     }
 
     if (method == "GET" && path == "/api/host/logs") {
         int lines = std::atoi(queryParam(target, "lines").c_str());
         if (lines <= 0) lines = 200;
+        lines = std::clamp(lines, 10, 1000);
         auto snap = ConfigStore::shared().snapshot();
         std::vector<std::string> secrets = snap.config.paired_tokens;
         secrets.push_back(snap.config.pairing_pin);
@@ -550,6 +679,26 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
                           std::to_string(txt.size()) + "\r\nConnection: close\r\n\r\n";
         sendAllStr(fd, hdr);
         sendAllStr(fd, txt);
+        return;
+    }
+
+    if (method == "POST" && path == "/api/adb/pair") {
+        int pairPort = jsonGetInt(bodyStr, "pair_port", 0);
+        int connectPort = jsonGetInt(bodyStr, "connect_port", 0);
+        std::string code = jsonGetString(bodyStr, "code");
+        auto outcome = pairWirelessAdb(clientIp, pairPort, code, connectPort);
+        if (outcome.ok) {
+            HostLogger::shared().info("[adb] Paired wireless debugging with " + clientIp + ":" + std::to_string(pairPort) +
+                                      " (connected=" + std::to_string(outcome.connected ? 1 : 0) + ")");
+            std::string json = "{\"ok\":true,\"connected\":" + std::string(outcome.connected ? "true" : "false") +
+                               ",\"detail\":\"" + jsonEscape(outcome.detail) + "\"}";
+            sendHttpJson(fd, 200, "OK", json);
+        } else {
+            HostLogger::shared().warn("[adb] Wireless debugging pair failed for " + clientIp + ":" +
+                                      std::to_string(pairPort) + " -> " + outcome.detail);
+            std::string json = "{\"ok\":false,\"error\":\"pair_failed\",\"detail\":\"" + jsonEscape(outcome.detail) + "\"}";
+            sendHttpJson(fd, 400, "Bad Request", json);
+        }
         return;
     }
 
@@ -603,9 +752,10 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     if (method == "POST" && path == "/api/display/add_virtual") {
         int w = jsonGetInt(bodyStr, "width", 1920);
         int h = jsonGetInt(bodyStr, "height", 1080);
-        int hz = jsonGetInt(bodyStr, "refresh_hz", 60);
-        auto [addedId, err] = MutterDisplayManager::shared().addVirtualMonitor(w, h, hz);
-        if (!addedId.empty()) sendHttpJson(fd, 200, "OK", "{\"ok\":true,\"id\":\"" + jsonEscape(addedId) + "\"}");
+        int hz = jsonGetInt(bodyStr, "hz", jsonGetInt(bodyStr, "refresh_hz", 60));
+        int dpi = jsonGetInt(bodyStr, "dpi", 0);
+        auto [addedId, err] = MutterDisplayManager::shared().addVirtualMonitor(w, h, hz, dpi);
+        if (!addedId.empty()) sendHttpJson(fd, 200, "OK", MutterDisplayManager::shared().stateJson(addedId));
         else sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + jsonEscape(err) + "\"}");
         return;
     }
@@ -613,7 +763,8 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     if (method == "POST" && path == "/api/display/remove_virtual") {
         std::string id = jsonGetString(bodyStr, "id", "");
         bool ok = MutterDisplayManager::shared().removeVirtualMonitor(id);
-        sendHttpJson(fd, ok ? 200 : 400, ok ? "OK" : "Bad Request", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+        if (ok) sendHttpJson(fd, 200, "OK", MutterDisplayManager::shared().stateJson());
+        else sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"remove_virtual_failed\"}");
         return;
     }
 
@@ -621,8 +772,9 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
         int cnt = jsonGetInt(bodyStr, "count", 0);
         int w = jsonGetInt(bodyStr, "width", 1920);
         int h = jsonGetInt(bodyStr, "height", 1080);
-        int hz = jsonGetInt(bodyStr, "refresh_hz", 60);
-        MutterDisplayManager::shared().setVirtualCount(cnt, w, h, hz);
+        int hz = jsonGetInt(bodyStr, "hz", jsonGetInt(bodyStr, "refresh_hz", 60));
+        int dpi = jsonGetInt(bodyStr, "dpi", 0);
+        MutterDisplayManager::shared().setVirtualCount(cnt, w, h, hz, dpi);
         sendHttpJson(fd, 200, "OK", MutterDisplayManager::shared().stateJson());
         return;
     }
@@ -676,7 +828,7 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     }
 
     if (method == "POST" && path == "/api/display/fit_window") {
-        sendHttpJson(fd, 200, "OK", "{\"ok\":true,\"moved\":0,\"resized\":0}");
+        sendHttpJson(fd, 200, "OK", "{\"ok\":true,\"fitted_count\":0,\"titles\":[]}");
         return;
     }
 
@@ -738,29 +890,46 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
 
     if (method == "POST" && path == "/api/session/disconnect") {
         stopAllStreams();
+        LinuxGamepadController::shared().unplugAll();
         MutterDisplayManager::shared().restoreOnExit();
-        sendHttpJson(fd, 200, "OK", "{\"ok\":true}");
+        MutterDisplayManager::shared().setVirtualCount(0, 1920, 1080, 60, 0);
+        sendHttpJson(fd, 200, "OK", MutterDisplayManager::shared().stateJson());
         return;
     }
 
     if (method == "GET" && path == "/kb_bridge") {
-        auto kb = std::make_shared<KbBridgeSession>(fd, clientIp);
+        int adbPort = std::atoi(queryParam(target, "adb_port").c_str());
+        int mousePct = std::atoi(queryParam(target, "mouse_pct").c_str());
+        int wheelPct = std::atoi(queryParam(target, "wheel_pct").c_str());
+        if (mousePct <= 0) mousePct = 100;
+        if (wheelPct <= 0) wheelPct = 100;
+        auto kb = std::make_shared<KbBridgeSession>(fd, clientIp, adbPort, mousePct, wheelPct);
         uint64_t sid = 0;
         {
             std::lock_guard<std::mutex> lk(sessionsMu_);
             sid = nextSessionId_++;
             activeStops_[sid] = [kb]() { kb->stop(); };
+            activeKbSessions_[sid] = kb;
         }
         kb->run();
         {
             std::lock_guard<std::mutex> lk(sessionsMu_);
             activeStops_.erase(sid);
+            activeKbSessions_.erase(sid);
         }
         return;
     }
 
     if (method == "GET" && path == "/audio") {
         handleAudioSession(fd, target, clientIp);
+        return;
+    }
+
+    if (method == "GET" && path == "/input") {
+        std::string encHdr = headers.count("x-desk2xr-input-enc") ? toLower(headers["x-desk2xr-input-enc"]) : "";
+        bool reqAes = encHdr.find("aes256gcm") != std::string::npos;
+        int protoVer = headers.count("x-desk2xr-proto") ? std::atoi(headers["x-desk2xr-proto"].c_str()) : 1;
+        handleInputSession(fd, target, clientIp, token, reqAes, protoVer >= 2);
         return;
     }
 
@@ -777,12 +946,15 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
 
 void Desk2XRHttpServer::handleAudioSession(int fd, const std::string& target, const std::string& clientIp) {
     bool enableSpk = (queryParam(target, "spk") != "0");
+    bool enableMic = (queryParam(target, "mic") == "1");
     bool mutePc = (queryParam(target, "mute_pc") != "0");
 
     if (!sendAllStr(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-audio\r\nCache-Control: no-cache\r\n\r\n")) {
         return;
     }
-    HostLogger::shared().info("[audio] START (" + clientIp + ") spk=" + std::to_string(enableSpk ? 1 : 0));
+    HostLogger::shared().info("[audio] START (" + clientIp + ") spk=" + std::to_string(enableSpk ? 1 : 0) +
+                              " mic=" + std::to_string(enableMic ? 1 : 0) +
+                              " mute_pc=" + std::to_string(mutePc ? 1 : 0));
 
     std::mutex sendMu;
     std::atomic<bool> alive{true};
@@ -794,22 +966,35 @@ void Desk2XRHttpServer::handleAudioSession(int fd, const std::string& target, co
         }
     };
 
-    SystemMuteGuard muteGuard;
-    if (enableSpk && mutePc) muteGuard.muteIfNeeded();
+    SystemAudioRedirectGuard redirectGuard;
+    std::string monitorSource;
+    if (enableSpk) {
+        monitorSource = redirectGuard.acquire(mutePc);
+    }
 
     auto sendPcm = [&](const uint8_t* pcm, size_t len) {
         if (!alive.load() || len == 0) return;
-        auto hdr = encodeKda1Header(1, static_cast<uint16_t>(std::min<size_t>(len, 65535)));
+        size_t chunkLen = std::min<size_t>(len, 65535);
+        auto hdr = encodeKda1Header(AudioType::SPEAKER, static_cast<uint16_t>(chunkLen));
         std::lock_guard<std::mutex> lk(sendMu);
-        bool ok = sendAllBytes(fd, hdr.data(), hdr.size()) && sendAllBytes(fd, pcm, len);
+        bool ok = sendAllBytes(fd, hdr.data(), hdr.size()) && sendAllBytes(fd, pcm, chunkLen);
         if (ok) lastSentUs.store(monotonicUs());
         else markDead();
     };
 
     std::unique_ptr<AudioStreamPipeline> pipe;
-    if (enableSpk) {
-        pipe = std::make_unique<AudioStreamPipeline>(sendPcm, [&](const std::string&) { markDead(); });
+    if (enableSpk && !monitorSource.empty()) {
+        pipe = std::make_unique<AudioStreamPipeline>(monitorSource, sendPcm, [&](const std::string&) { markDead(); });
         pipe->start();
+    }
+
+    std::unique_ptr<VirtualMicPipeline> micPipe;
+    if (enableMic) {
+        micPipe = std::make_unique<VirtualMicPipeline>();
+        if (!micPipe->start()) {
+            HostLogger::shared().warn("[audio] Virtual mic requested but failed to start");
+            micPipe.reset();
+        }
     }
 
     uint64_t sid = 0;
@@ -826,29 +1011,176 @@ void Desk2XRHttpServer::handleAudioSession(int fd, const std::string& target, co
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (!alive.load()) break;
-            if (monotonicUs() - lastSentUs.load() >= 450000ULL) {
+            if (enableSpk && monotonicUs() - lastSentUs.load() >= 450000ULL) {
                 sendPcm(silence.data(), silence.size());
             }
         }
     });
 
-    uint8_t drain[2048];
+    std::vector<uint8_t> micBuf;
     while (alive.load()) {
-        ssize_t n = ::recv(fd, drain, sizeof(drain), 0);
-        if (n <= 0) {
+        uint8_t hdr[8];
+        if (!recvExactBytes(fd, hdr, 8)) {
             markDead();
             break;
+        }
+        uint32_t magic = readLE32(hdr);
+        if (magic != WireMagic::KDA1) {
+            markDead();
+            break;
+        }
+        uint16_t type = readLE16(hdr + 4);
+        uint16_t payloadLen = readLE16(hdr + 6);
+        if (payloadLen > 0) {
+            micBuf.resize(payloadLen);
+            if (!recvExactBytes(fd, micBuf.data(), payloadLen)) {
+                markDead();
+                break;
+            }
+            if (type == AudioType::MIC && micPipe) {
+                micPipe->writePcm(micBuf.data(), micBuf.size());
+            }
         }
     }
 
     if (keepalive.joinable()) keepalive.join();
     if (pipe) pipe->stop();
-    muteGuard.restore();
+    if (micPipe) micPipe->stop();
+    redirectGuard.restore();
     {
         std::lock_guard<std::mutex> lk(sessionsMu_);
         activeStops_.erase(sid);
     }
     HostLogger::shared().info("[audio] END (" + clientIp + ")");
+}
+
+void Desk2XRHttpServer::handleInputSession(
+    int fd,
+    const std::string& target,
+    const std::string& clientIp,
+    const std::string& authToken,
+    bool reqAesGcm,
+    bool reqProtoV2
+) {
+    std::string keyHex = queryParam(target, "key");
+    if (keyHex.empty() || keyHex.size() > 16) {
+        sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_key\"}");
+        return;
+    }
+    uint64_t sessKey = 0;
+    try {
+        sessKey = std::stoull(keyHex, nullptr, 16);
+    } catch (...) {
+        sessKey = 0;
+    }
+    if (sessKey == 0 || !discovery_) {
+        sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_key\"}");
+        return;
+    }
+
+    auto streamTarget = discovery_->findUdpTarget(sessKey);
+    if (!streamTarget || !streamTarget->isAlive() ||
+        (!streamTarget->authToken.empty() && !ConfigStore::constantTimeEquals(streamTarget->authToken, authToken))) {
+        sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"stream_not_found\"}");
+        return;
+    }
+
+    bool encEnabled = false;
+    bool useProtoV2 = false;
+    std::string encNonceHex;
+    std::shared_ptr<InputAesGcmCipher> auxV1;
+    std::shared_ptr<V2SessionCiphers> auxV2;
+
+    if (reqAesGcm && !authToken.empty()) {
+        std::string nonce = generateNonceHex();
+        auto v1 = InputAesGcmCipher::create(authToken, nonce);
+        if (v1) {
+            encEnabled = true;
+            encNonceHex = nonce;
+            auxV1 = std::move(v1);
+            if (reqProtoV2) {
+                auto v2 = V2SessionCiphers::create(authToken, nonce, ProtoV2::DIR_C2H);
+                if (v2) {
+                    useProtoV2 = true;
+                    auxV2 = std::move(v2);
+                }
+            }
+        }
+    }
+
+    const bool streamEnc = (streamTarget->v1Cipher != nullptr);
+    if (streamEnc && !encEnabled) {
+        sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"encryption_required\"}");
+        return;
+    }
+
+    int sndBuf = 32768;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+
+    std::string okHdr = "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/x-desk2xr-input\r\n"
+                        "Cache-Control: no-cache\r\n";
+    if (encEnabled) okHdr += "X-Desk2XR-Input-Nonce: " + encNonceHex + "\r\n";
+    if (useProtoV2) okHdr += "X-Desk2XR-Proto: 2\r\n";
+    okHdr += "\r\n";
+    if (!sendAllStr(fd, okHdr)) return;
+
+    std::atomic<bool> alive{true};
+    auto markDead = [&]() {
+        if (alive.exchange(false)) ::shutdown(fd, SHUT_RDWR);
+    };
+    uint64_t sid = 0;
+    {
+        std::lock_guard<std::mutex> lk(sessionsMu_);
+        sid = nextSessionId_++;
+        activeStops_[sid] = markDead;
+    }
+
+    HostLogger::shared().info("[input] ATTACH key=" + keyHex + " (" + clientIp + ") proto=" + (useProtoV2 ? "v2" : "v1"));
+
+    while (alive.load() && streamTarget->isAlive()) {
+        if (encEnabled) {
+            uint8_t magicBuf[4];
+            if (!recvExactBytes(fd, magicBuf, 4)) break;
+            uint32_t magic = readLE32(magicBuf);
+
+            if (magic == WireMagic::KDE2 && useProtoV2) {
+                uint8_t hdrRaw[20];
+                std::memcpy(hdrRaw, magicBuf, 4);
+                if (!recvExactBytes(fd, hdrRaw + 4, 16)) break;
+                auto k2h = Kde2Header::parse(hdrRaw, 20);
+                if (!k2h || k2h->ver != ProtoV2::VER2 || k2h->payloadLen > ProtoV2::MAX_PAYLOAD) break;
+                std::vector<uint8_t> ctAndTag(static_cast<size_t>(k2h->payloadLen) + 16);
+                if (!recvExactBytes(fd, ctAndTag.data(), ctAndTag.size())) break;
+                if (auto* ch = auxV2 ? auxV2->channel(k2h->chan) : nullptr) {
+                    if (auto plain = ch->decryptKde2(*k2h, hdrRaw, ctAndTag.data(), k2h->payloadLen, ctAndTag.data() + k2h->payloadLen)) {
+                        processV2Plain(k2h->chan, k2h->type, *plain, streamTarget);
+                    }
+                }
+            } else if (magic == WireMagic::KDE1 && auxV1) {
+                uint8_t pkt40[40];
+                std::memcpy(pkt40, magicBuf, 4);
+                if (!recvExactBytes(fd, pkt40 + 4, 36)) break;
+                if (auto plain12 = auxV1->decryptKde1(pkt40, 40)) {
+                    streamTarget->handlePlainKdi12(plain12->data(), false);
+                }
+            } else {
+                break;
+            }
+        } else {
+            uint8_t pkt16[16];
+            if (!recvExactBytes(fd, pkt16, 16)) break;
+            if (auto pkt = KdiPacket::decode(pkt16, 16)) {
+                if (streamTarget->onInputPacket) streamTarget->onInputPacket(*pkt);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(sessionsMu_);
+        activeStops_.erase(sid);
+    }
+    HostLogger::shared().info("[input] DETACH key=" + keyHex + " (" + clientIp + ")");
 }
 
 void Desk2XRHttpServer::handleStreamSession(
@@ -879,7 +1211,7 @@ void Desk2XRHttpServer::handleStreamSession(
     bool useProtoV2 = false;
     std::string encNonceHex;
     std::shared_ptr<InputAesGcmCipher> tcpV1, udpV1;
-    std::shared_ptr<V2SessionCiphers> tcpV2, udpV2;
+    std::shared_ptr<V2SessionCiphers> tcpV2, udpV2, tcpH2C;
 
     if (reqAesGcm && !authToken.empty()) {
         std::string nonce = generateNonceHex();
@@ -893,10 +1225,12 @@ void Desk2XRHttpServer::handleStreamSession(
             if (reqProtoV2) {
                 auto tv2 = V2SessionCiphers::create(authToken, nonce, ProtoV2::DIR_C2H);
                 auto uv2 = V2SessionCiphers::create(authToken, nonce, ProtoV2::DIR_C2H);
-                if (tv2 && uv2) {
+                auto h2c = V2SessionCiphers::create(authToken, nonce, ProtoV2::DIR_H2C);
+                if (tv2 && uv2 && h2c) {
                     useProtoV2 = true;
                     tcpV2 = std::move(tv2);
                     udpV2 = std::move(uv2);
+                    tcpH2C = std::move(h2c);
                 }
             }
         }
@@ -970,6 +1304,7 @@ void Desk2XRHttpServer::handleStreamSession(
     std::string okHdr = "HTTP/1.1 200 OK\r\n"
                         "Content-Type: application/x-desk2xr-h264\r\n"
                         "Cache-Control: no-cache\r\n"
+                        "X-Desk2XR-Tcp-Input: 1\r\n"
                         "X-Desk2XR-Udp-Input: " + std::to_string(udpPort_) + "," + keyHex + "\r\n";
     if (encEnabled) okHdr += "X-Desk2XR-Input-Nonce: " + encNonceHex + "\r\n";
     if (useProtoV2) okHdr += "X-Desk2XR-Proto: 2\r\n";
@@ -986,6 +1321,13 @@ void Desk2XRHttpServer::handleStreamSession(
         return;
     }
 
+    uint64_t sid = 0;
+    {
+        std::lock_guard<std::mutex> lk(sessionsMu_);
+        sid = nextSessionId_++;
+        activeStops_[sid] = markDead;
+    }
+
     HostLogger::shared().info("[stream] START target=" + monitorId + " (" + clientIp + ") proto=" +
                               (useProtoV2 ? "v2" : "v1") + " enc=" + (encEnabled ? "aes256gcm" : "plain") +
                               " codec=" + (useHevc ? "HEVC" : "H264") + " " + std::to_string(encW) + "x" + std::to_string(encH));
@@ -995,28 +1337,55 @@ void Desk2XRHttpServer::handleStreamSession(
             pipeline.updateBitrate(*nextBps);
         }
     };
-    auto handleDeck = [&](uint8_t actId) {
-        MutterDisplayManager::shared().executeDeckAction(actId);
+    auto handleDeck = [&](const D2xDeckPayload& dp, uint16_t type) {
+        if (type == ProtoV2::TYPE_DECK_STATE) {
+            MutterDisplayManager::shared().applyDeckState(dp.latchedMods, dp.lockedMods);
+        } else if (type == ProtoV2::TYPE_DECK_ACTION) {
+            MutterDisplayManager::shared().executeDeckAction(dp.actionId);
+        }
+    };
+    auto handleGamepad = [&](const D2xGamepadPayload& gp) {
+        LinuxGamepadController::shared().applySnapshot(gp);
     };
 
     auto udpTarget = std::make_shared<UdpSessionTarget>(udpKey);
+    udpTarget->authToken = authToken;
     udpTarget->v1Cipher = udpV1;
     udpTarget->v2Ciphers = udpV2;
-    udpTarget->onInputPacket = [&](const KdiPacket& pkt) {
-        dispatchKdiInput(monitorId, pkt, [&]() { pipeline.forceKeyframe(); });
+    udpTarget->onInputPacket = [&, sid](const KdiPacket& pkt) {
+        dispatchKdiInput(sid, monitorId, pkt, [&]() { pipeline.forceKeyframe(); });
     };
     udpTarget->onFeedback = handleFeedback;
-    udpTarget->onDeckAction = handleDeck;
+    udpTarget->onDeck = handleDeck;
+    udpTarget->onGamepad = handleGamepad;
     udpTarget->onForceKeyframe = [&]() { pipeline.forceKeyframe(); };
 
     if (discovery_) discovery_->registerUdpTarget(udpTarget);
 
-    uint64_t sid = 0;
-    {
-        std::lock_guard<std::mutex> lk(sessionsMu_);
-        sid = nextSessionId_++;
-        activeStops_[sid] = markDead;
-    }
+    // Background thread for gamepad watchdog + DIR_H2C rumble/status feedback on /stream
+    std::thread h2cThread([&]() {
+        uint64_t h2cGpSeq = 1;
+        uint64_t seenGpFbSeq = LinuxGamepadController::shared().currentFeedbackSeq();
+        while (sessionAlive.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            if (!sessionAlive.load()) break;
+            LinuxGamepadController::shared().tickWatchdog();
+            if (useProtoV2 && tcpH2C) {
+                D2xGamepadFeedbackPayload gpFb;
+                while (LinuxGamepadController::shared().pollFeedback(seenGpFbSeq, gpFb)) {
+                    if (auto* gpCh = tcpH2C->channel(ProtoV2::CHAN_GAMEPAD)) {
+                        if (auto pkt = gpCh->encryptKde2(ProtoV2::TYPE_GAMEPAD_FEEDBACK, 0, h2cGpSeq++, gpFb.encode())) {
+                            std::lock_guard<std::mutex> lk(sendMu);
+                            if (!sendAllBytes(fd, pkt->data(), pkt->size())) {
+                                markDead();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 
     while (sessionAlive.load()) {
         if (encEnabled) {
@@ -1034,13 +1403,7 @@ void Desk2XRHttpServer::handleStreamSession(
                 if (!recvExactBytes(fd, ctAndTag.data(), ctAndTag.size())) break;
                 if (auto* ch = tcpV2 ? tcpV2->channel(k2h->chan) : nullptr) {
                     if (auto plain = ch->decryptKde2(*k2h, hdrRaw, ctAndTag.data(), k2h->payloadLen, ctAndTag.data() + k2h->payloadLen)) {
-                        if (k2h->chan == ProtoV2::CHAN_INPUT && plain->size() == 12) {
-                            udpTarget->handlePlainKdi12(plain->data());
-                        } else if (k2h->chan == ProtoV2::CHAN_FEEDBACK && k2h->type == ProtoV2::TYPE_FEEDBACK_METRICS) {
-                            if (auto fb = D2xFeedbackPayload::parse(plain->data(), plain->size())) handleFeedback(*fb);
-                        } else if (k2h->chan == ProtoV2::CHAN_DECK && plain->size() == 8 && k2h->type == ProtoV2::TYPE_DECK_ACTION) {
-                            handleDeck((*plain)[2]);
-                        }
+                        processV2Plain(k2h->chan, k2h->type, *plain, udpTarget);
                     }
                 }
             } else if (magic == WireMagic::KDE1 && tcpV1) {
@@ -1048,7 +1411,7 @@ void Desk2XRHttpServer::handleStreamSession(
                 std::memcpy(pkt40, magicBuf, 4);
                 if (!recvExactBytes(fd, pkt40 + 4, 36)) break;
                 if (auto plain12 = tcpV1->decryptKde1(pkt40, 40)) {
-                    udpTarget->handlePlainKdi12(plain12->data());
+                    udpTarget->handlePlainKdi12(plain12->data(), false);
                 }
             } else {
                 break;
@@ -1057,13 +1420,16 @@ void Desk2XRHttpServer::handleStreamSession(
             uint8_t pkt16[16];
             if (!recvExactBytes(fd, pkt16, 16)) break;
             if (auto pkt = KdiPacket::decode(pkt16, 16)) {
-                dispatchKdiInput(monitorId, *pkt, [&]() { pipeline.forceKeyframe(); });
+                dispatchKdiInput(sid, monitorId, *pkt, [&]() { pipeline.forceKeyframe(); });
             }
         }
     }
 
     markDead();
+    udpTarget->markDead();
+    if (h2cThread.joinable()) h2cThread.join();
     pipeline.stop();
+    MutterDisplayManager::shared().cancelTouchSession(sid);
     MutterDisplayManager::shared().releaseAllInputs();
     if (discovery_) discovery_->unregisterUdpTarget(udpKey);
     {

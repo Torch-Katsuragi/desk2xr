@@ -1,8 +1,9 @@
 #pragma once
-#include "wire_protocol.hpp"
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -13,7 +14,7 @@ namespace d2x {
 
 struct ClipboardSnapshot {
     uint64_t seq = 0;
-    std::string kind; // "", "text", "image", "files"
+    std::string kind; // "text", "image", "files"
     std::string hash;
     uint64_t filesBytes = 0;
     int filesCount = 0;
@@ -40,6 +41,10 @@ public:
     void stop();
     ClipboardSnapshot snapshot();
 
+    void setHasActiveClientsCallback(std::function<bool()> fn);
+    void setOnChangedCallback(std::function<void(const std::string& kind, const std::string& hash)> fn);
+    void notifySelectionChanged();
+
     struct Payload {
         std::string mime;
         std::vector<uint8_t> bytes;
@@ -58,15 +63,20 @@ public:
 private:
     ClipboardSyncManager() = default;
     void pollLoop();
+    void checkClipboardOnce();
     static std::string shortSha256(const std::string& prefix, const uint8_t* data, size_t len);
 
     std::mutex mu_;
+    std::condition_variable wakeCv_;
+    bool dirty_ = false;
     uint64_t seq_ = 0;
     std::string kind_;
     std::string hash_;
     uint64_t filesBytes_ = 0;
     int filesCount_ = 0;
     uint64_t suppressUntilUs_ = 0;
+    std::function<bool()> hasActiveClients_;
+    std::function<void(const std::string&, const std::string&)> onChanged_;
     std::atomic<bool> running_{false};
     std::thread thread_;
 };

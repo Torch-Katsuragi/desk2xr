@@ -30,6 +30,7 @@ namespace KdvFlag {
     constexpr uint16_t HOST_SHUTDOWN           = 16;
     constexpr uint16_t HOST_SHUTDOWN_CANCELLED = 32;
     constexpr uint16_t AV1                     = 256;
+    constexpr uint16_t CURSOR_LOCKED           = 512;
 }
 
 namespace KdiCmd {
@@ -46,7 +47,19 @@ namespace KdiCmd {
     constexpr uint16_t TOUCH_MOVE    = 11;
     constexpr uint16_t TOUCH_UP      = 12;
     constexpr uint16_t TOUCH_CANCEL  = 13;
+    constexpr uint16_t MOUSE_REL     = 14;
     constexpr uint16_t TOUCH_FLUSH   = 0x0100;
+}
+
+namespace RelMouse {
+    constexpr uint16_t BTN_MASK     = 0x001F;
+    constexpr uint16_t HAS_BTN_MASK = 0x0020;
+    constexpr uint16_t HWHEEL_FLAG  = 0x0040;
+}
+
+namespace AudioType {
+    constexpr uint16_t SPEAKER = 1; // Host -> XR: 48kHz stereo S16LE
+    constexpr uint16_t MIC     = 2; // XR -> Host: 48kHz mono S16LE
 }
 
 namespace ProtoV2 {
@@ -61,10 +74,22 @@ namespace ProtoV2 {
     constexpr uint8_t CHAN_CONTROL  = 4;
     constexpr int     CHAN_COUNT    = 5;
 
-    constexpr uint16_t TYPE_FEEDBACK_METRICS = 1;
-    constexpr uint16_t TYPE_DECK_STATE       = 1;
-    constexpr uint16_t TYPE_DECK_ACTION      = 2;
-    constexpr size_t   MAX_PAYLOAD           = 256;
+    constexpr uint16_t TYPE_FEEDBACK_METRICS    = 1;
+    constexpr uint16_t TYPE_DECK_STATE          = 1;
+    constexpr uint16_t TYPE_DECK_ACTION         = 2;
+    constexpr uint16_t TYPE_GAMEPAD_STATE       = 1;
+    constexpr uint16_t TYPE_GAMEPAD_FEEDBACK    = 2;
+    constexpr uint16_t TYPE_CTRL_SET_WIN_H_HOOK = 1;
+    constexpr uint16_t TYPE_CTRL_OPEN_AURA_VOICE = 2;
+    constexpr size_t   MAX_PAYLOAD              = 256;
+
+    constexpr uint8_t GAMEPAD_STATUS_OK     = 0;
+    constexpr uint8_t GAMEPAD_STATUS_MISSING = 1;
+
+    constexpr uint8_t MOD_CTRL  = 0x01;
+    constexpr uint8_t MOD_SHIFT = 0x02;
+    constexpr uint8_t MOD_ALT   = 0x04;
+    constexpr uint8_t MOD_WIN   = 0x08;
 
     constexpr uint8_t ACT_ESC          = 1;
     constexpr uint8_t ACT_TAB          = 2;
@@ -80,6 +105,7 @@ namespace ProtoV2 {
     constexpr uint8_t ACT_TASK_VIEW    = 12;
     constexpr uint8_t ACT_ENTER        = 13;
     constexpr uint8_t ACT_BACKSPACE    = 14;
+    constexpr uint8_t ACT_VOICE_TYPING = 15;
 }
 
 inline void appendLE16(std::vector<uint8_t>& out, uint16_t v) {
@@ -212,6 +238,85 @@ struct KuiPacket {
         kui.seq = readLE32(data + 12);
         kui.kdi = *inner;
         return kui;
+    }
+};
+
+struct D2xDeckPayload {
+    uint8_t  latchedMods = 0;
+    uint8_t  lockedMods = 0;
+    uint8_t  actionId = 0;
+    uint8_t  reserved = 0;
+    int16_t  param1 = 0;
+    uint16_t flags = 0;
+
+    static std::optional<D2xDeckPayload> parse(const uint8_t* data, size_t len) {
+        if (len != 8) return std::nullopt;
+        D2xDeckPayload p;
+        p.latchedMods = data[0];
+        p.lockedMods = data[1];
+        p.actionId = data[2];
+        p.reserved = data[3];
+        p.param1 = readLE16S(data + 4);
+        p.flags = readLE16(data + 6);
+        return p;
+    }
+};
+
+struct D2xGamepadPayload {
+    uint8_t  slot = 0;
+    uint8_t  active = 0;
+    uint16_t buttons = 0;
+    uint8_t  leftTrigger = 0;
+    uint8_t  rightTrigger = 0;
+    int16_t  thumbLx = 0;
+    int16_t  thumbLy = 0;
+    int16_t  thumbRx = 0;
+    int16_t  thumbRy = 0;
+    uint16_t reserved = 0;
+
+    static std::optional<D2xGamepadPayload> parse(const uint8_t* data, size_t len) {
+        if (len != 16) return std::nullopt;
+        D2xGamepadPayload p;
+        p.slot = data[0];
+        p.active = data[1];
+        p.buttons = readLE16(data + 2);
+        p.leftTrigger = data[4];
+        p.rightTrigger = data[5];
+        p.thumbLx = readLE16S(data + 6);
+        p.thumbLy = readLE16S(data + 8);
+        p.thumbRx = readLE16S(data + 10);
+        p.thumbRy = readLE16S(data + 12);
+        p.reserved = readLE16(data + 14);
+        return p;
+    }
+
+    std::vector<uint8_t> encode() const {
+        std::vector<uint8_t> out;
+        out.reserve(16);
+        out.push_back(slot);
+        out.push_back(active);
+        appendLE16(out, buttons);
+        out.push_back(leftTrigger);
+        out.push_back(rightTrigger);
+        appendLE16(out, static_cast<uint16_t>(thumbLx));
+        appendLE16(out, static_cast<uint16_t>(thumbLy));
+        appendLE16(out, static_cast<uint16_t>(thumbRx));
+        appendLE16(out, static_cast<uint16_t>(thumbRy));
+        appendLE16(out, reserved);
+        return out;
+    }
+};
+
+struct D2xGamepadFeedbackPayload {
+    uint8_t slot = 0;
+    uint8_t status = 0;
+    uint8_t largeMotor = 0;
+    uint8_t smallMotor = 0;
+    uint8_t ledNumber = 0;
+    uint8_t reserved[3] = {0, 0, 0};
+
+    std::vector<uint8_t> encode() const {
+        return {slot, status, largeMotor, smallMotor, ledNumber, 0, 0, 0};
     }
 };
 

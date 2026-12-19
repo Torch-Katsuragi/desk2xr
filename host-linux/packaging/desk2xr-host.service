@@ -1,0 +1,16 @@
+[Unit]
+Description=Desk2XR Linux Host (GNOME Wayland / PipeWire)
+After=graphical-session.target pipewire.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/desk2xr-host --no-qr
+Restart=on-failure
+RestartSec=2
+Environment=XDG_RUNTIME_DIR=%t
+Environment=PIPEWIRE_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+
+[Install]
+WantedBy=graphical-session.target default.target

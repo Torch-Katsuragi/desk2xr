@@ -1,33 +1,72 @@
-# Desk2XR Linux Host (Ubuntu 24.04+)
+# Desk2XR Linux Host (`host-linux`)
 
-Native C++20 Linux host for Desk2XR, supporting GNOME Wayland (`org.gnome.Mutter.ScreenCast` + `org.gnome.Mutter.RemoteDesktop` + `PipeWire`) with zero kernel drivers and zero root privileges.
+Native C++20 host daemon for Ubuntu 24.04+ running GNOME Wayland and PipeWire.
 
 ## Features
 
-- Low-latency H.264 / HEVC Annex-B streaming (`NVENC` hardware acceleration with automatic `libx264` / `libx265` zero-latency slice-threaded fallback)
-- Driverless virtual monitors (up to 4 simultaneous virtual displays via Mutter `RecordVirtual`, supporting dynamic aspect ratio adaptation and AR-Only mode)
-- Proto v2 AES-256-GCM encrypted TCP/UDP input (`KDE2` / `KUE2` + `ReplayWindow1024`), adaptive bitrate feedback, and spatial deck shortcuts
-- System audio loopback (`PipeWire` / `PulseAudio` monitor source + optional host speaker mute guard)
-- Bidirectional clipboard sync (`UTF-8 text`, `PNG image`, and `D2XF v1` multi-file/folder bundles via `wl-clipboard`)
-- Avahi mDNS (`_desk2xr._tcp`), UDP multicast discovery (`239.255.75.68:49153`), USB ADB reverse bridge, and terminal ANSI QR pairing banner
+- Physical and virtual displays via GNOME Mutter `ScreenCast` (`RecordVirtual`) and `DisplayConfig` (`layout-mode` 1 & 2, HiDPI scaling including 150% -> 2.0x tie-break, AR-Only mode, 2D layout, and aspect adaptation).
+- Low-latency H.264 / HEVC video encoding via FFmpeg (`libx264` / `libx265`, with optional VAAPI hardware encoding when `/dev/dri/renderD128` is available and NVENC support).
+- Protocol v1 and v2 over AES-256-GCM with ReplayWindow1024, UDP input fast lane, dedicated TCP `/input` lane, ABR congestion control with empty-pipe jitter guard, and `WINDOW_FOCUS` handling.
+- Full input injection via Mutter `RemoteDesktop` with HiDPI logical/physical coordinate auto-calibration, relative mouse (`MOUSE_REL`), true multi-touch (`NotifyTouchDown/Motion/Up`), and expanded Windows VK / Numpad / JIS evdev mapping.
+- Event-driven clipboard sync via Mutter `EnableClipboard` / `SelectionOwnerChanged` (zero idle CPU, text, PNG, and D2XF file bundles) with `wl-clipboard` and `xclip` fallback.
+- System audio redirect via pre-mute null sink (`desk2xr_audio_capture`) so PipeWire captures full-volume audio while local speakers remain muted, plus XR virtual microphone (`desk2xr_virtual_mic`).
+- Virtual Xbox 360 gamepad via `/dev/uinput` (4 slots, 200ms neutral watchdog, `FF_RUMBLE` feedback).
+- Spatial keyboard/mouse bridge (`/kb_bridge`) using `evdev` and Android ADB `shell hid -` plus `POST /api/adb/pair`.
+- Physical screen blackout (D-Bus `Brightness` with GTK4 black overlay fallback) and out-of-process crash-recovery watchdog (`--watchdog`).
+- Desktop companion QR pairing window (`--show-ui`, GTK4 dark UI), `--install` / `--uninstall` systemd user autostart helpers, and GitHub Releases update checker.
 
-## Build (Ubuntu 24.04 LTS)
+## Requirements
+
+- Ubuntu 24.04 LTS (or compatible GNOME 46+ Wayland + PipeWire desktop)
+- Optional packages for full functionality: `wl-clipboard`, `avahi-utils`, `adb` (`android-tools-adb`), `python3-gi`, `gir1.2-gtk-4.0`
+
+## Install (`.deb`)
+
+```bash
+sudo dpkg -i Desk2XRHost-Linux-x64.deb   # or Desk2XRHost-Linux-arm64.deb
+sudo apt-get install -f                  # install any missing runtime dependencies
+systemctl --user daemon-reload
+systemctl --user enable --now desk2xr-host.service
+```
+
+To open the pairing QR UI from the terminal or application menu:
+
+```bash
+desk2xr-host --show-ui
+```
+
+To print the pairing PIN and terminal QR code without the GUI:
+
+```bash
+desk2xr-host --show-qr
+```
+
+## Build from Source
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y \
-  build-essential cmake ninja-build pkg-config \
-  libssl-dev libjpeg-dev libqrencode-dev \
-  libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev \
-  libavcodec-dev libavutil-dev libswscale-dev libx264-dev libx265-dev \
-  libpulse-dev wl-clipboard avahi-utils android-tools-adb
+sudo apt-get install -y build-essential cmake pkg-config \
+  libpipewire-0.3-dev libglib2.0-dev libpulse-dev libssl-dev \
+  libavcodec-dev libavutil-dev libswscale-dev libjpeg-dev \
+  libqrencode-dev libva-dev libdrm-dev
 
-./build.sh
-./build/desk2xr-host --self-test
+./host-linux/package.sh
 ```
 
-## Run
+Packages are written to `host-linux/dist/`:
+- `Desk2XRHost-Linux-<arch>.deb`
+- `Desk2XRHost-Linux-<arch>.tar.gz`
+
+To run unit/encoder/display self-tests directly:
 
 ```bash
-./build/desk2xr-host
+./host-linux/build/desk2xr-host --self-test
+```
+
+## Permissions Note
+
+The `.deb` installs `/usr/lib/udev/rules.d/60-desk2xr.rules` to allow local desktop users (`uaccess` / `input` group) access to `/dev/uinput` (virtual gamepad) and `/dev/uhid`. For reading physical keyboards/mice in `/kb_bridge`, add your user to the `input` group and re-login if needed:
+
+```bash
+sudo usermod -aG input "$USER"
 ```

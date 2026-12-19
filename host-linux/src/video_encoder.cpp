@@ -2,22 +2,38 @@
 #include "config.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 }
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <vector>
 
 namespace d2x {
 
 namespace {
+
+std::string findVaapiRenderNode() {
+    for (int i = 128; i < 136; ++i) {
+        std::string path = "/dev/dri/renderD" + std::to_string(i);
+        if (::access(path.c_str(), R_OK | W_OK) == 0) return path;
+    }
+    return "";
+}
+
 struct FfmpegEncoderState {
     const AVCodec* codec = nullptr;
     AVCodecContext* ctx = nullptr;
+    AVBufferRef* hwDeviceCtx = nullptr;
+    AVFrame* hwFrame = nullptr;
+    bool isVaapi = false;
     SwsContext* sws = nullptr;
-    AVFrame* yuvFrame = nullptr;
+    AVFrame* swFrame = nullptr;
     AVPacket* pkt = nullptr;
     int srcW = 0;
     int srcH = 0;
@@ -26,16 +42,86 @@ struct FfmpegEncoderState {
     int dstH = 0;
     int64_t frameIdx = 0;
 
-    ~FfmpegEncoderState() {
-        reset();
-    }
+    ~FfmpegEncoderState() { reset(); }
 
     void reset() {
         if (sws) { sws_freeContext(sws); sws = nullptr; }
         if (pkt) { av_packet_free(&pkt); pkt = nullptr; }
-        if (yuvFrame) { av_frame_free(&yuvFrame); yuvFrame = nullptr; }
+        if (swFrame) { av_frame_free(&swFrame); swFrame = nullptr; }
+        if (hwFrame) { av_frame_free(&hwFrame); hwFrame = nullptr; }
         if (ctx) { avcodec_free_context(&ctx); ctx = nullptr; }
+        if (hwDeviceCtx) { av_buffer_unref(&hwDeviceCtx); hwDeviceCtx = nullptr; }
         codec = nullptr;
+        isVaapi = false;
+        srcW = srcH = 0;
+    }
+
+    bool openVaapi(const AVCodec* c, int w, int h, int fps, int bitrate) {
+        std::string node = findVaapiRenderNode();
+        if (node.empty()) return false;
+
+        AVBufferRef* dev = nullptr;
+        if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, node.c_str(), nullptr, 0) < 0 || !dev) {
+            return false;
+        }
+        AVBufferRef* framesRef = av_hwframe_ctx_alloc(dev);
+        if (!framesRef) {
+            av_buffer_unref(&dev);
+            return false;
+        }
+        auto* fc = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
+        fc->format = AV_PIX_FMT_VAAPI;
+        fc->sw_format = AV_PIX_FMT_NV12;
+        fc->width = w;
+        fc->height = h;
+        fc->initial_pool_size = 8;
+        if (av_hwframe_ctx_init(framesRef) < 0) {
+            av_buffer_unref(&framesRef);
+            av_buffer_unref(&dev);
+            return false;
+        }
+
+        AVCodecContext* cctx = avcodec_alloc_context3(c);
+        if (!cctx) {
+            av_buffer_unref(&framesRef);
+            av_buffer_unref(&dev);
+            return false;
+        }
+        cctx->width = w;
+        cctx->height = h;
+        cctx->time_base = AVRational{1, std::max(15, fps)};
+        cctx->framerate = AVRational{std::max(15, fps), 1};
+        cctx->pix_fmt = AV_PIX_FMT_VAAPI;
+        cctx->gop_size = std::max(15, fps) * 2;
+        cctx->max_b_frames = 0;
+        cctx->bit_rate = bitrate;
+        cctx->rc_max_rate = bitrate;
+        cctx->rc_buffer_size = std::max(500000, bitrate / 2);
+        cctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        cctx->hw_frames_ctx = av_buffer_ref(framesRef);
+        av_opt_set(cctx->priv_data, "rc_mode", "CBR", 0);
+        av_opt_set_int(cctx->priv_data, "idr_interval", cctx->gop_size, 0);
+        av_opt_set_int(cctx->priv_data, "low_power", 1, 0);
+        av_opt_set_int(cctx->priv_data, "async_depth", 1, 0);
+
+        int rc = avcodec_open2(cctx, c, nullptr);
+        if (rc < 0) {
+            // Retry without low_power in case driver rejects it
+            av_opt_set_int(cctx->priv_data, "low_power", 0, 0);
+            rc = avcodec_open2(cctx, c, nullptr);
+        }
+        av_buffer_unref(&framesRef);
+        if (rc < 0) {
+            avcodec_free_context(&cctx);
+            av_buffer_unref(&dev);
+            return false;
+        }
+
+        codec = c;
+        ctx = cctx;
+        hwDeviceCtx = dev;
+        isVaapi = true;
+        return true;
     }
 
     bool open(bool useHevc, int dstWidth, int dstHeight, int fps, int bitrate) {
@@ -46,14 +132,20 @@ struct FfmpegEncoderState {
 
         std::vector<const char*> candidates;
         if (useHevc) {
-            candidates = {"hevc_nvenc", "libx265"};
+            candidates = {"hevc_nvenc", "hevc_vaapi", "libx265"};
         } else {
-            candidates = {"h264_nvenc", "libx264"};
+            candidates = {"h264_nvenc", "h264_vaapi", "libx264"};
         }
 
         for (const char* name : candidates) {
             const AVCodec* c = avcodec_find_encoder_by_name(name);
             if (!c) continue;
+            std::string cname(name);
+            if (cname.find("_vaapi") != std::string::npos) {
+                if (openVaapi(c, dstW, dstH, fps, bitrate)) break;
+                continue;
+            }
+
             AVCodecContext* cctx = avcodec_alloc_context3(c);
             if (!cctx) continue;
 
@@ -70,7 +162,6 @@ struct FfmpegEncoderState {
             cctx->thread_count = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 2, 4);
             cctx->thread_type = FF_THREAD_SLICE;
 
-            std::string cname(name);
             if (cname == "libx264") {
                 av_opt_set(cctx->priv_data, "preset", "ultrafast", 0);
                 av_opt_set(cctx->priv_data, "tune", "zerolatency", 0);
@@ -82,9 +173,10 @@ struct FfmpegEncoderState {
                 std::string params = "frame-threads=1:bframes=0:repeat-headers=1:scenecut=0:rc-lookahead=0:log-level=error:keyint=" + std::to_string(cctx->gop_size);
                 av_opt_set(cctx->priv_data, "x265-params", params.c_str(), 0);
             } else if (cname.find("nvenc") != std::string::npos) {
-                av_opt_set(cctx->priv_data, "preset", "p2", 0);
+                av_opt_set(cctx->priv_data, "preset", "p1", 0);
                 av_opt_set(cctx->priv_data, "tune", "ull", 0);
                 av_opt_set(cctx->priv_data, "zerolatency", "1", 0);
+                av_opt_set(cctx->priv_data, "delay", "0", 0);
             }
 
             if (avcodec_open2(cctx, c, nullptr) >= 0) {
@@ -97,13 +189,20 @@ struct FfmpegEncoderState {
 
         if (!ctx) return false;
 
-        yuvFrame = av_frame_alloc();
-        yuvFrame->format = AV_PIX_FMT_YUV420P;
-        yuvFrame->width = dstW;
-        yuvFrame->height = dstH;
-        if (av_frame_get_buffer(yuvFrame, 32) < 0) {
+        swFrame = av_frame_alloc();
+        swFrame->format = isVaapi ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        swFrame->width = dstW;
+        swFrame->height = dstH;
+        if (av_frame_get_buffer(swFrame, 32) < 0) {
             reset();
             return false;
+        }
+        if (isVaapi) {
+            hwFrame = av_frame_alloc();
+            if (!hwFrame || av_hwframe_get_buffer(ctx->hw_frames_ctx, hwFrame, 0) < 0) {
+                reset();
+                return false;
+            }
         }
         pkt = av_packet_alloc();
         frameIdx = 0;
@@ -111,7 +210,7 @@ struct FfmpegEncoderState {
     }
 
     bool encodeRaw(const RawFrame& raw, bool forceIdr, int curBitrate, std::vector<EncodedVideoFrame>& outFrames, bool isHevc, uint64_t ptsUs) {
-        if (!ctx || !yuvFrame || !pkt || raw.width <= 0 || raw.height <= 0 || raw.pixels.empty()) return false;
+        if (!ctx || !swFrame || !pkt || raw.width <= 0 || raw.height <= 0 || raw.pixels.empty()) return false;
 
         if (ctx->bit_rate != curBitrate) {
             ctx->bit_rate = curBitrate;
@@ -119,11 +218,12 @@ struct FfmpegEncoderState {
         }
 
         AVPixelFormat inFmt = raw.isRgbOrder ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA;
+        AVPixelFormat outSwFmt = isVaapi ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
         if (!sws || srcW != raw.width || srcH != raw.height || srcRgb != raw.isRgbOrder) {
             if (sws) sws_freeContext(sws);
             sws = sws_getContext(
                 raw.width, raw.height, inFmt,
-                dstW, dstH, AV_PIX_FMT_YUV420P,
+                dstW, dstH, outSwFmt,
                 SWS_FAST_BILINEAR, nullptr, nullptr, nullptr
             );
             if (!sws) return false;
@@ -132,20 +232,23 @@ struct FfmpegEncoderState {
             srcRgb = raw.isRgbOrder;
         }
 
-        if (av_frame_make_writable(yuvFrame) < 0) return false;
+        if (av_frame_make_writable(swFrame) < 0) return false;
         const uint8_t* srcSlice[1] = { raw.pixels.data() };
         int srcStride[1] = { raw.stride };
-        sws_scale(sws, srcSlice, srcStride, 0, raw.height, yuvFrame->data, yuvFrame->linesize);
+        sws_scale(sws, srcSlice, srcStride, 0, raw.height, swFrame->data, swFrame->linesize);
 
-        yuvFrame->pts = frameIdx++;
-        yuvFrame->pict_type = forceIdr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-        if (forceIdr) {
-            yuvFrame->flags |= AV_FRAME_FLAG_KEY;
-        } else {
-            yuvFrame->flags &= ~AV_FRAME_FLAG_KEY;
+        AVFrame* sendFrame = swFrame;
+        if (isVaapi) {
+            if (!hwFrame || av_hwframe_transfer_data(hwFrame, swFrame, 0) < 0) return false;
+            sendFrame = hwFrame;
         }
 
-        if (avcodec_send_frame(ctx, yuvFrame) < 0) return false;
+        sendFrame->pts = frameIdx++;
+        sendFrame->pict_type = forceIdr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        if (forceIdr) sendFrame->flags |= AV_FRAME_FLAG_KEY;
+        else sendFrame->flags &= ~AV_FRAME_FLAG_KEY;
+
+        if (avcodec_send_frame(ctx, sendFrame) < 0) return false;
 
         while (avcodec_receive_packet(ctx, pkt) == 0) {
             bool isKey = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
@@ -181,9 +284,7 @@ VideoStreamPipeline::VideoStreamPipeline(
       onFrame_(std::move(onFrame)),
       onError_(std::move(onError)) {}
 
-VideoStreamPipeline::~VideoStreamPipeline() {
-    stop();
-}
+VideoStreamPipeline::~VideoStreamPipeline() { stop(); }
 
 void VideoStreamPipeline::forceKeyframe() {
     needKeyframe_.store(true);
@@ -274,7 +375,6 @@ void VideoStreamPipeline::workerLoop() {
                 lastFrame = workFrame;
                 gotFrame = true;
             } else if (!lastFrame.pixels.empty()) {
-                // Static-screen keepalive P-frame (or IDR if requested)
                 workFrame = lastFrame;
                 gotFrame = true;
             }
@@ -342,6 +442,12 @@ const char* VideoStreamPipeline::recommendedCodec() {
                 bool ok = (avcodec_open2(ctx, c, nullptr) >= 0);
                 avcodec_free_context(&ctx);
                 if (ok) return "hevc";
+            }
+        }
+        if (const AVCodec* c = avcodec_find_encoder_by_name("hevc_vaapi")) {
+            FfmpegEncoderState st;
+            if (st.openVaapi(c, 640, 360, 60, 4000000)) {
+                return "hevc";
             }
         }
         return "h264";

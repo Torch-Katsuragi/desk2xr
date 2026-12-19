@@ -1,7 +1,9 @@
 #include "config.hpp"
+#include "gui_linux.hpp"
 #include "http_server.hpp"
 #include "mutter_backend.hpp"
 #include "self_test.hpp"
+#include "watchdog.hpp"
 #include <atomic>
 #include <csignal>
 #include <cstdio>
@@ -26,7 +28,17 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--self-test") {
+        if (arg == "--watchdog" && i + 2 < argc) {
+            int readFd = std::atoi(argv[i + 1]);
+            std::string statePath = argv[i + 2];
+            return d2x::WatchdogClient::runWatchdogProcess(readFd, statePath);
+        } else if (arg == "--show-ui") {
+            return d2x::runLinuxCompanionUi(port);
+        } else if (arg == "--install") {
+            return d2x::installUserAutostart();
+        } else if (arg == "--uninstall") {
+            return d2x::uninstallUserAutostart();
+        } else if (arg == "--self-test") {
             return d2x::runSelfTest();
         } else if (arg == "--no-qr" || arg == "--minimized") {
             showQr = false;
@@ -45,6 +57,9 @@ int main(int argc, char** argv) {
                         "  --name <name>     Override server display name\n"
                         "  --pin <6-digits>  Override 6-digit pairing PIN\n"
                         "  --no-qr           Suppress terminal ANSI QR banner\n"
+                        "  --show-ui         Open GTK4 desktop QR pairing window\n"
+                        "  --install         Enable user systemd autostart\n"
+                        "  --uninstall       Disable user systemd autostart\n"
                         "  --self-test       Run automated self-tests and exit\n",
                         d2x::DESK2XR_HOST_VERSION);
             return 0;
@@ -58,8 +73,11 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
+    d2x::WatchdogClient::shared().start();
+
     d2x::Desk2XRHttpServer server;
     if (!server.start(port)) {
+        d2x::WatchdogClient::shared().stopClean();
         return 1;
     }
 
@@ -86,5 +104,6 @@ int main(int argc, char** argv) {
     d2x::HostLogger::shared().info("[main] Shutting down Desk2XR Linux Host...");
     server.stop();
     d2x::MutterDisplayManager::shared().shutdown();
+    d2x::WatchdogClient::shared().stopClean();
     return 0;
 }

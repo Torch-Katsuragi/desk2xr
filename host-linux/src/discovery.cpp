@@ -27,9 +27,30 @@ void UdpSessionTarget::handleUnencryptedMouseMove(uint32_t seq, float normX, flo
     if (onInputPacket) onInputPacket(pkt);
 }
 
-void UdpSessionTarget::handlePlainKdi12(const uint8_t plain12[12]) {
+void UdpSessionTarget::handleUnencryptedMouseRel(uint32_t seq, int16_t param, float dx, float dy) {
+    if (!isAlive()) return;
+    {
+        std::lock_guard<std::mutex> lk(seqMu_);
+        if (lastSeq_ != 0 && static_cast<int32_t>(seq - lastSeq_) <= 0) return;
+        lastSeq_ = seq;
+    }
+    KdiPacket pkt;
+    pkt.cmd = KdiCmd::MOUSE_REL;
+    // Strip button-state bits on unreliable UDP so reordered packets never overwrite TCP button state
+    pkt.buttonOrDelta = static_cast<int16_t>(
+        static_cast<uint16_t>(param) & ~static_cast<uint16_t>(RelMouse::HAS_BTN_MASK | RelMouse::BTN_MASK));
+    pkt.normX = dx;
+    pkt.normY = dy;
+    if (onInputPacket) onInputPacket(pkt);
+}
+
+void UdpSessionTarget::handlePlainKdi12(const uint8_t plain12[12], bool fromUdp) {
     if (!isAlive()) return;
     KdiPacket pkt = KdiPacket::decodePlain12(plain12);
+    if (fromUdp && pkt.cmd == KdiCmd::MOUSE_REL) {
+        pkt.buttonOrDelta = static_cast<int16_t>(
+            static_cast<uint16_t>(pkt.buttonOrDelta) & ~static_cast<uint16_t>(RelMouse::HAS_BTN_MASK | RelMouse::BTN_MASK));
+    }
     if (pkt.cmd == KdiCmd::REQUEST_IDR) {
         if (onForceKeyframe) onForceKeyframe();
     } else if (onInputPacket) {
@@ -40,9 +61,7 @@ void UdpSessionTarget::handlePlainKdi12(const uint8_t plain12[12]) {
 DiscoveryService::DiscoveryService(uint16_t tcpPort, uint16_t udpPort)
     : tcpPort_(tcpPort), udpPort_(udpPort) {}
 
-DiscoveryService::~DiscoveryService() {
-    stop();
-}
+DiscoveryService::~DiscoveryService() { stop(); }
 
 void DiscoveryService::registerUdpTarget(const std::shared_ptr<UdpSessionTarget>& target) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -51,11 +70,16 @@ void DiscoveryService::registerUdpTarget(const std::shared_ptr<UdpSessionTarget>
 
 void DiscoveryService::unregisterUdpTarget(uint64_t key) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = targets_.find(key);
-    if (it != targets_.end()) {
+    if (auto it = targets_.find(key); it != targets_.end()) {
         it->second->markDead();
         targets_.erase(it);
     }
+}
+
+std::shared_ptr<UdpSessionTarget> DiscoveryService::findUdpTarget(uint64_t key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = targets_.find(key); it != targets_.end() && it->second->isAlive()) return it->second;
+    return nullptr;
 }
 
 void DiscoveryService::start() {
@@ -85,12 +109,9 @@ void DiscoveryService::start() {
         return;
     }
 
-    struct timeval tv{};
-    tv.tv_sec = 1;
-    tv.tv_usec = 0;
+    struct timeval tv{1, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    // Join multicast 239.255.75.68 on INADDR_ANY and each local IPv4
     struct ip_mreq mreq{};
     inet_pton(AF_INET, "239.255.75.68", &mreq.imr_multiaddr);
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
@@ -121,9 +142,7 @@ void DiscoveryService::stop() {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
-    if (was && udpThread_.joinable()) {
-        udpThread_.join();
-    }
+    if (was && udpThread_.joinable()) udpThread_.join();
     stopAvahi();
 }
 
@@ -176,17 +195,11 @@ void DiscoveryService::udpLoop() {
         if (n >= 4) {
             uint32_t magic = readLE32(buf);
 
-            // KUE2 (Proto v2 encrypted UDP: 24B hdr + payload + 16B tag)
             if (magic == WireMagic::KUE2 && n >= 40) {
                 auto u2h = Kue2Header::parse(buf, static_cast<size_t>(n));
                 if (u2h && static_cast<size_t>(n) == static_cast<size_t>(24 + u2h->payloadLen + 16)) {
-                    std::shared_ptr<UdpSessionTarget> target;
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        auto it = targets_.find(u2h->sessionKey);
-                        if (it != targets_.end()) target = it->second;
-                    }
-                    if (target && target->isAlive() && target->v2Ciphers) {
+                    auto target = findUdpTarget(u2h->sessionKey);
+                    if (target && target->v2Ciphers) {
                         if (auto* ch = target->v2Ciphers->channel(u2h->chan)) {
                             auto plain = ch->decryptKue2(*u2h, buf, buf + 24, u2h->payloadLen, buf + 24 + u2h->payloadLen);
                             if (plain) {
@@ -195,14 +208,20 @@ void DiscoveryService::udpLoop() {
                                     if (cmd == 0) {
                                         ::sendto(udpFd_, "KUI1OK", 6, 0, reinterpret_cast<struct sockaddr*>(&from), fromLen);
                                     } else {
-                                        target->handlePlainKdi12(plain->data());
+                                        target->handlePlainKdi12(plain->data(), true);
                                     }
                                 } else if (u2h->chan == ProtoV2::CHAN_FEEDBACK && u2h->type == ProtoV2::TYPE_FEEDBACK_METRICS) {
                                     if (auto fb = D2xFeedbackPayload::parse(plain->data(), plain->size()); fb && target->onFeedback) {
                                         target->onFeedback(*fb);
                                     }
-                                } else if (u2h->chan == ProtoV2::CHAN_DECK && plain->size() == 8 && u2h->type == ProtoV2::TYPE_DECK_ACTION) {
-                                    if (target->onDeckAction) target->onDeckAction((*plain)[2]);
+                                } else if (u2h->chan == ProtoV2::CHAN_DECK) {
+                                    if (auto dk = D2xDeckPayload::parse(plain->data(), plain->size()); dk && target->onDeck) {
+                                        target->onDeck(*dk, u2h->type);
+                                    }
+                                } else if (u2h->chan == ProtoV2::CHAN_GAMEPAD && u2h->type == ProtoV2::TYPE_GAMEPAD_STATE) {
+                                    if (auto gp = D2xGamepadPayload::parse(plain->data(), plain->size()); gp && target->onGamepad) {
+                                        target->onGamepad(*gp);
+                                    }
                                 }
                             }
                         }
@@ -211,22 +230,16 @@ void DiscoveryService::udpLoop() {
                 continue;
             }
 
-            // KUE1 (Proto v1 encrypted UDP: 44B)
             if (magic == WireMagic::KUE1 && n == 44) {
                 uint64_t sk = readLE64(buf + 4);
-                std::shared_ptr<UdpSessionTarget> target;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    auto it = targets_.find(sk);
-                    if (it != targets_.end()) target = it->second;
-                }
-                if (target && target->isAlive() && target->v1Cipher) {
+                auto target = findUdpTarget(sk);
+                if (target && target->v1Cipher) {
                     if (auto res = target->v1Cipher->decryptKue1(buf, 44)) {
                         uint16_t cmd = readLE16(res->plain12.data());
                         if (cmd == 0) {
                             ::sendto(udpFd_, "KUI1OK", 6, 0, reinterpret_cast<struct sockaddr*>(&from), fromLen);
                         } else {
-                            target->handlePlainKdi12(res->plain12.data());
+                            target->handlePlainKdi12(res->plain12.data(), true);
                         }
                     }
                 }
@@ -234,20 +247,16 @@ void DiscoveryService::udpLoop() {
             }
         }
 
-        // KUI1 (plaintext UDP: 32B)
         if (n == static_cast<ssize_t>(KuiPacket::BYTE_SIZE)) {
             if (auto kui = KuiPacket::decode(buf, KuiPacket::BYTE_SIZE)) {
-                std::shared_ptr<UdpSessionTarget> target;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    auto it = targets_.find(kui->sessionKey);
-                    if (it != targets_.end()) target = it->second;
-                }
+                auto target = findUdpTarget(kui->sessionKey);
                 if (target && !target->v1Cipher) {
                     if (kui->kdi.cmd == 0) {
                         ::sendto(udpFd_, "KUI1OK", 6, 0, reinterpret_cast<struct sockaddr*>(&from), fromLen);
                     } else if (kui->kdi.cmd == KdiCmd::MOUSE_MOVE) {
                         target->handleUnencryptedMouseMove(kui->seq, kui->kdi.normX, kui->kdi.normY);
+                    } else if (kui->kdi.cmd == KdiCmd::MOUSE_REL) {
+                        target->handleUnencryptedMouseRel(kui->seq, kui->kdi.buttonOrDelta, kui->kdi.normX, kui->kdi.normY);
                     }
                 }
                 continue;

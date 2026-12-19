@@ -3,6 +3,7 @@
 #include "mutter_backend.hpp"
 #include <openssl/evp.h>
 #include <openssl/sha.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
@@ -75,9 +76,7 @@ std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::
                 if (!fn.empty() && fn[0] != '.') children.push_back(de.path());
             }
             std::sort(children.begin(), children.end());
-            for (const auto& c : children) {
-                self(self, c, rel + "/" + c.filename().string(), depth + 1);
-            }
+            for (const auto& c : children) self(self, c, rel + "/" + c.filename().string(), depth + 1);
         } else if (std::filesystem::is_regular_file(st)) {
             uint64_t sz = std::filesystem::file_size(p, ec);
             if (ec || totalData + sz > MAX_TOTAL_BYTES) return;
@@ -185,33 +184,102 @@ std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* 
 } // namespace D2xfWire
 
 namespace {
-std::vector<uint8_t> readCmdBytes(const char* cmd, int* exitCodeOut = nullptr) {
-    FILE* pipe = ::popen(cmd, "r");
-    if (!pipe) {
+
+bool isWaylandSession() {
+    const char* wl = std::getenv("WAYLAND_DISPLAY");
+    return wl && *wl;
+}
+
+// Direct fork/execvp without /bin/sh overhead
+std::vector<uint8_t> execReadBytes(const std::vector<std::string>& args, int* exitCodeOut = nullptr, size_t maxBytes = 24ULL * 1024 * 1024) {
+    if (args.empty()) {
         if (exitCodeOut) *exitCodeOut = -1;
         return {};
     }
-    std::vector<uint8_t> out;
-    uint8_t buf[4096];
-    while (size_t n = std::fread(buf, 1, sizeof(buf), pipe)) {
-        out.insert(out.end(), buf, buf + n);
+    int pipefd[2]{-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+        if (exitCodeOut) *exitCodeOut = -1;
+        return {};
     }
-    int status = ::pclose(pipe);
-    if (exitCodeOut) *exitCodeOut = status;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    ::close(pipefd[1]);
+    std::vector<uint8_t> out;
+    if (pid > 0) {
+        uint8_t buf[8192];
+        while (out.size() < maxBytes) {
+            ssize_t n = ::read(pipefd[0], buf, std::min(sizeof(buf), maxBytes - out.size()));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            out.insert(out.end(), buf, buf + n);
+        }
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (exitCodeOut) *exitCodeOut = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    } else if (exitCodeOut) {
+        *exitCodeOut = -1;
+    }
+    ::close(pipefd[0]);
     return out;
 }
 
-bool writeCmdBytes(const char* cmd, const uint8_t* data, size_t len) {
-    FILE* pipe = ::popen(cmd, "w");
-    if (!pipe) return false;
+bool execWriteBytes(const std::vector<std::string>& args, const uint8_t* data, size_t len) {
+    if (args.empty()) return false;
+    int pipefd[2]{-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) return false;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(pipefd[1]);
+        dup2(pipefd[0], STDIN_FILENO);
+        int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            // Note: wl-copy forks a background owner; redirecting stdout/stderr prevents hanging
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    ::close(pipefd[0]);
+    if (pid < 0) {
+        ::close(pipefd[1]);
+        return false;
+    }
     size_t written = 0;
     while (written < len) {
-        size_t n = std::fwrite(data + written, 1, len - written, pipe);
-        if (n == 0) break;
-        written += n;
+        ssize_t n = ::write(pipefd[1], data + written, len - written);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        written += static_cast<size_t>(n);
     }
-    int rc = ::pclose(pipe);
-    return (written == len) && (rc == 0);
+    ::close(pipefd[1]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return (written == len) && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 std::string urlDecodePath(const std::string& s) {
@@ -241,11 +309,59 @@ std::vector<std::filesystem::path> parseFileUriList(const std::string& text) {
     }
     return out;
 }
+
+std::vector<uint8_t> readClipTypes(int* rcOut) {
+    if (isWaylandSession()) {
+        return execReadBytes({"wl-paste", "--list-types"}, rcOut, 65536);
+    }
+    return execReadBytes({"xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"}, rcOut, 65536);
+}
+
+std::vector<uint8_t> readClipType(const std::string& mime, bool noNewline, int* rcOut) {
+    if (isWaylandSession()) {
+        if (mime.empty()) {
+            return noNewline ? execReadBytes({"wl-paste", "--no-newline"}, rcOut)
+                             : execReadBytes({"wl-paste"}, rcOut);
+        }
+        return noNewline ? execReadBytes({"wl-paste", "--no-newline", "--type", mime}, rcOut)
+                         : execReadBytes({"wl-paste", "--type", mime}, rcOut);
+    }
+    if (mime.empty()) {
+        return execReadBytes({"xclip", "-selection", "clipboard", "-o"}, rcOut);
+    }
+    return execReadBytes({"xclip", "-selection", "clipboard", "-t", mime, "-o"}, rcOut);
+}
+
+bool writeClipType(const std::string& mime, const uint8_t* data, size_t len) {
+    if (isWaylandSession()) {
+        return execWriteBytes({"wl-copy", "--type", mime}, data, len);
+    }
+    return execWriteBytes({"xclip", "-selection", "clipboard", "-t", mime, "-i"}, data, len);
+}
+
 } // namespace
 
 ClipboardSyncManager& ClipboardSyncManager::shared() {
     static ClipboardSyncManager inst;
     return inst;
+}
+
+void ClipboardSyncManager::setHasActiveClientsCallback(std::function<bool()> fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    hasActiveClients_ = std::move(fn);
+}
+
+void ClipboardSyncManager::setOnChangedCallback(std::function<void(const std::string&, const std::string&)> fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    onChanged_ = std::move(fn);
+}
+
+void ClipboardSyncManager::notifySelectionChanged() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        dirty_ = true;
+    }
+    wakeCv_.notify_one();
 }
 
 std::string ClipboardSyncManager::shortSha256(const std::string& prefix, const uint8_t* data, size_t len) {
@@ -275,6 +391,7 @@ void ClipboardSyncManager::start() {
 
 void ClipboardSyncManager::stop() {
     if (!running_.exchange(false)) return;
+    wakeCv_.notify_all();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -283,48 +400,86 @@ ClipboardSnapshot ClipboardSyncManager::snapshot() {
     return ClipboardSnapshot{seq_, kind_, hash_, filesBytes_, filesCount_};
 }
 
+void ClipboardSyncManager::checkClipboardOnce() {
+    uint64_t nowUs = monotonicUs();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (nowUs < suppressUntilUs_) return;
+    }
+
+    std::string notifyKind, notifyHash;
+    std::function<void(const std::string&, const std::string&)> cb;
+
+    if (auto fb = readCurrentFilesBundle()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fb->second != hash_) {
+            seq_ += 1;
+            kind_ = "files";
+            hash_ = fb->second;
+            filesBytes_ = fb->first.size();
+            filesCount_ = 1;
+            notifyKind = kind_;
+            notifyHash = hash_;
+            cb = onChanged_;
+        }
+    } else if (auto p = readCurrentPayload(); p && !p->bytes.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (p->hash != hash_) {
+            seq_ += 1;
+            kind_ = p->kind;
+            hash_ = p->hash;
+            filesBytes_ = 0;
+            filesCount_ = 0;
+            notifyKind = kind_;
+            notifyHash = hash_;
+            cb = onChanged_;
+        }
+    }
+
+    if (cb && !notifyHash.empty()) {
+        cb(notifyKind, notifyHash);
+    }
+}
+
 void ClipboardSyncManager::pollLoop() {
     while (running_.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(450));
-        if (!running_.load()) break;
-
-        uint64_t nowUs = monotonicUs();
+        bool hasClients = false;
+        bool shouldCheck = false;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (nowUs < suppressUntilUs_) continue;
-        }
-
-        if (auto fb = readCurrentFilesBundle()) {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (fb->second != hash_) {
-                seq_ += 1;
-                kind_ = "files";
-                hash_ = fb->second;
-                filesBytes_ = fb->first.size();
-                filesCount_ = 1;
+            std::unique_lock<std::mutex> lk(mu_);
+            hasClients = hasActiveClients_ && hasActiveClients_();
+            if (hasClients) {
+                // Active session fallback poll (2s) in case Mutter signal isn't fired
+                wakeCv_.wait_for(lk, std::chrono::milliseconds(2000), [this]() {
+                    return !running_.load() || dirty_;
+                });
+            } else {
+                // Idle mode: zero forks / zero CPU until Mutter SelectionOwnerChanged wakes us
+                wakeCv_.wait_for(lk, std::chrono::seconds(30), [this]() {
+                    return !running_.load() || dirty_;
+                });
             }
-            continue;
-        }
-
-        if (auto p = readCurrentPayload(); p && !p->bytes.empty()) {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (p->hash != hash_) {
-                seq_ += 1;
-                kind_ = p->kind;
-                hash_ = p->hash;
-                filesBytes_ = 0;
-                filesCount_ = 0;
+            if (!running_.load()) break;
+            if (dirty_) {
+                dirty_ = false;
+                shouldCheck = true;
+            } else if (hasActiveClients_ && hasActiveClients_()) {
+                shouldCheck = true;
             }
+        }
+        if (shouldCheck) {
+            checkClipboardOnce();
         }
     }
 }
 
 std::optional<std::pair<std::vector<uint8_t>, std::string>> ClipboardSyncManager::readCurrentFilesBundle() {
     int rc = 0;
-    auto typesRaw = readCmdBytes("wl-paste --list-types 2>/dev/null", &rc);
+    auto typesRaw = readClipTypes(&rc);
+    if (rc != 0 || typesRaw.empty()) return std::nullopt;
     std::string types(typesRaw.begin(), typesRaw.end());
     if (types.find("text/uri-list") == std::string::npos) return std::nullopt;
-    auto urisRaw = readCmdBytes("wl-paste --no-newline --type text/uri-list 2>/dev/null", &rc);
+    auto urisRaw = readClipType("text/uri-list", true, &rc);
     if (rc != 0 || urisRaw.empty()) return std::nullopt;
     auto paths = parseFileUriList(std::string(urisRaw.begin(), urisRaw.end()));
     if (paths.empty()) return std::nullopt;
@@ -340,8 +495,7 @@ bool ClipboardSyncManager::writeFilesBundle(const uint8_t* data, size_t len, boo
     for (const auto& p : *staged) {
         uriList += "file://" + p.string() + "\r\n";
     }
-    bool ok = writeCmdBytes("wl-copy --type text/uri-list 2>/dev/null",
-                            reinterpret_cast<const uint8_t*>(uriList.data()), uriList.size());
+    bool ok = writeClipType("text/uri-list", reinterpret_cast<const uint8_t*>(uriList.data()), uriList.size());
     if (ok) {
         std::lock_guard<std::mutex> lk(mu_);
         suppressUntilUs_ = monotonicUs() + 1500000ULL;
@@ -358,22 +512,21 @@ bool ClipboardSyncManager::writeFilesBundle(const uint8_t* data, size_t len, boo
 
 std::optional<ClipboardSyncManager::Payload> ClipboardSyncManager::readCurrentPayload() {
     int rc = 0;
-    auto typesRaw = readCmdBytes("wl-paste --list-types 2>/dev/null", &rc);
+    auto typesRaw = readClipTypes(&rc);
+    if (rc != 0 || typesRaw.empty()) return std::nullopt;
     std::string types(typesRaw.begin(), typesRaw.end());
-    if (rc == 0 && !types.empty()) {
-        if (types.find("image/png") != std::string::npos) {
-            auto png = readCmdBytes("wl-paste --type image/png 2>/dev/null", &rc);
-            if (rc == 0 && !png.empty()) {
-                std::string h = shortSha256("I:", png.data(), png.size());
-                return Payload{"image/png", std::move(png), h, "image"};
-            }
+    if (types.find("image/png") != std::string::npos) {
+        auto png = readClipType("image/png", false, &rc);
+        if (rc == 0 && !png.empty()) {
+            std::string h = shortSha256("I:", png.data(), png.size());
+            return Payload{"image/png", std::move(png), h, "image"};
         }
-        if (types.find("text/plain") != std::string::npos || types.find("UTF8_STRING") != std::string::npos) {
-            auto txt = readCmdBytes("wl-paste --no-newline 2>/dev/null", &rc);
-            if (rc == 0 && !txt.empty()) {
-                std::string h = shortSha256("T:", txt.data(), txt.size());
-                return Payload{"text/plain; charset=utf-8", std::move(txt), h, "text"};
-            }
+    }
+    if (types.find("text/plain") != std::string::npos || types.find("UTF8_STRING") != std::string::npos) {
+        auto txt = readClipType("", true, &rc);
+        if (rc == 0 && !txt.empty()) {
+            std::string h = shortSha256("T:", txt.data(), txt.size());
+            return Payload{"text/plain; charset=utf-8", std::move(txt), h, "text"};
         }
     }
     return std::nullopt;
@@ -381,14 +534,13 @@ std::optional<ClipboardSyncManager::Payload> ClipboardSyncManager::readCurrentPa
 
 std::string ClipboardSyncManager::readUtf8Text() {
     int rc = 0;
-    auto txt = readCmdBytes("wl-paste --no-newline 2>/dev/null", &rc);
+    auto txt = readClipType("", true, &rc);
     if (rc != 0 || txt.empty()) return "";
     return std::string(txt.begin(), txt.end());
 }
 
 bool ClipboardSyncManager::writeUtf8Text(const std::string& text, bool doPaste) {
-    bool ok = writeCmdBytes("wl-copy --type 'text/plain;charset=utf-8' 2>/dev/null",
-                            reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    bool ok = writeClipType("text/plain;charset=utf-8", reinterpret_cast<const uint8_t*>(text.data()), text.size());
     if (ok) {
         std::lock_guard<std::mutex> lk(mu_);
         suppressUntilUs_ = monotonicUs() + 1500000ULL;
@@ -406,7 +558,7 @@ bool ClipboardSyncManager::writeUtf8Text(const std::string& text, bool doPaste) 
 
 bool ClipboardSyncManager::writePng(const std::vector<uint8_t>& pngData, bool doPaste) {
     if (pngData.size() < 8) return false;
-    bool ok = writeCmdBytes("wl-copy --type image/png 2>/dev/null", pngData.data(), pngData.size());
+    bool ok = writeClipType("image/png", pngData.data(), pngData.size());
     if (ok) {
         std::lock_guard<std::mutex> lk(mu_);
         suppressUntilUs_ = monotonicUs() + 1500000ULL;

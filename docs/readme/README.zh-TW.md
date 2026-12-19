@@ -19,7 +19,7 @@
 
 # Desk2XR (繁體中文)
 
-專為 Android XR（如 XREAL AURA）**Home Space** 設計的低延遲多螢幕與多視窗 Windows PC 串流系統。
+專為 Android XR（如 XREAL AURA）**Home Space** 設計的低延遲多螢幕與多視窗 Windows、macOS 與 Ubuntu Linux PC 串流系統。
 
 不必受限於封閉的 Full Space 環境，Desk2XR 讓您將 Windows 實體螢幕、虛擬顯示器與單一應用程式視窗，與 YouTube XR、瀏覽器和其他 Android XR App 並排顯示。
 
@@ -29,7 +29,7 @@
 <p align="center">
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. 加入測試者 Google 群組</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. 前往 Google Play 安裝</a></strong> &middot;
-  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. 下載 Windows 主機 (.exe)</a></strong> &middot;
+  <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. 下載主機端 (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
   <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35 種語言測試指南</a>
 </p>
 
@@ -49,8 +49,10 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
    - 先以頭戴裝置所登入的相同 Google 帳號加入[**測試者 Google 群組**](https://groups.google.com/g/desk2xr-testers)。
    - 接著開啟 [**Google Play 加入測試頁面**](https://play.google.com/apps/testing/com.k_root.desk2xr)（加入後亦可直接使用 [Play 商店直連](https://play.google.com/store/apps/details?id=com.k_root.desk2xr)）成為測試人員並直接自 Play 商店安裝（詳見 [35 種語言說明](https://torch-katsuragi.github.io/desk2xr/beta/)）。
    - *（為協助達成正式發布所需的「12 名測試者 × 14 天」門檻，請盡可能優先透過上方 Google Play 參加！無 Play 商店的裝置仍可於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載 `Desk2XR-AndroidXR-v*.apk`。）*
-2. **於 Windows 10 / 11 PC 安裝主機端**：
-   - 於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載並執行 [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（精靈可設定開機啟動、防火牆、選用 UAC 系統服務、MttVDD 虛擬螢幕與一鍵自我更新；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
+2. **於 PC 安裝主機端（Windows 10 / 11、macOS 或 Ubuntu 24.04+ Linux）**：
+   - **Windows**：於 [Releases](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 下載並執行 [**`Desk2XR-Host-Setup-v*.exe`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（精靈可設定開機啟動、防火牆、選用 UAC 系統服務、MttVDD 虛擬螢幕與一鍵自我更新；亦提供免安裝 `Desk2XRHost-Windows-x64.zip`）。
+   - **macOS**：下載 [**`Desk2XRHost-macOS-*.dmg`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest) 並將 **Desk2XR Host** 拖移至 Applications。
+   - **Ubuntu / Linux**：下載 [**`Desk2XRHost-Linux-x64.deb`**](https://github.com/Torch-Katsuragi/desk2xr/releases/latest)（或 `arm64.deb`，Ubuntu 24.04+ GNOME Wayland + PipeWire），執行 `sudo dpkg -i Desk2XRHost-Linux-*.deb && sudo apt-get install -f` 安裝（亦提供可攜式 `.tar.gz`）。
 3. **掃碼並展開顯示器**：
    - 在電腦啟動 **Desk2XR Host**（畫面將顯示配對用 QR Code），於 XR App 中點擊 **QR 配對** 掃描即完成連線，點擊任一螢幕縮圖（或 **開啟全部顯示器**）即可在 Home Space 展開桌面。
 
@@ -79,6 +81,8 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 ## 系統需求
 
 - **Windows PC（主機端）**：Windows 10 / 11 (x64 / ARM64)。建議使用 NVIDIA GPU（NVENC AV1 / 10-bit HEVC），並相容 Intel / AMD / Qualcomm Media Foundation。虛擬顯示器可安裝 [Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)，手把透傳可安裝 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)。
+- **macOS（主機端）**：支援 ScreenCaptureKit 與 VideoToolbox 的 macOS（`Desk2XRHost-macOS-*.dmg`）。
+- **Ubuntu / Linux（主機端）**：Ubuntu 24.04 LTS+、GNOME 46+ Wayland 與 PipeWire（x64 / ARM64），支援 Mutter 虛擬螢幕、H.264/HEVC（選用 VAAPI/NVENC）、虛擬麥克風、`/dev/uinput` 手把及 `evdev`/ADB 鍵鼠橋接（`Desk2XRHost-Linux-*.deb` / `.tar.gz`）。
 - **Android XR（用戶端）**：Android 11 (API 30)+ / Android XR 裝置（例如 XREAL AURA）。
 
 ## 從原始碼建置
@@ -95,7 +99,14 @@ gradle assembleDebug
 # 3. 打包發布檔案至 dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
 
-# 4. 執行隱私權檢查
+# 4. 建置、自我檢測並打包 Linux 主機端 (Ubuntu 24.04+)
+./host-linux/package.sh
+
+# 5. 建置 macOS 主機端與 DMG (macOS)
+cd host-macos
+./build_dmg.sh
+
+# 6. 執行隱私權檢查
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 ```
 
