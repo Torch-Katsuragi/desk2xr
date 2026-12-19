@@ -39,3 +39,4 @@ __pycache__/
 
 # macOS host build output
 host-macos/build/
+host-linux/build/

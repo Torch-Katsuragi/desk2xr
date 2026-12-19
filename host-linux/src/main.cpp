@@ -1,0 +1,90 @@
+#include "config.hpp"
+#include "http_server.hpp"
+#include "mutter_backend.hpp"
+#include "self_test.hpp"
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+
+namespace {
+std::atomic<bool> gQuit{false};
+
+void onSignal(int) {
+    gQuit.store(true);
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    uint16_t port = d2x::DESK2XR_DEFAULT_TCP_PORT;
+    bool showQr = true;
+    std::string nameOverride;
+    std::string pinOverride;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--self-test") {
+            return d2x::runSelfTest();
+        } else if (arg == "--no-qr" || arg == "--minimized") {
+            showQr = false;
+        } else if (arg == "--show-qr") {
+            showQr = true;
+        } else if (arg == "--port" && i + 1 < argc) {
+            port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (arg == "--name" && i + 1 < argc) {
+            nameOverride = argv[++i];
+        } else if (arg == "--pin" && i + 1 < argc) {
+            pinOverride = argv[++i];
+        } else if (arg == "--help" || arg == "-h") {
+            std::printf("Desk2XR Linux Host v%s\n"
+                        "Usage: desk2xr-host [options]\n"
+                        "  --port <port>     Preferred TCP port (default 49152)\n"
+                        "  --name <name>     Override server display name\n"
+                        "  --pin <6-digits>  Override 6-digit pairing PIN\n"
+                        "  --no-qr           Suppress terminal ANSI QR banner\n"
+                        "  --self-test       Run automated self-tests and exit\n",
+                        d2x::DESK2XR_HOST_VERSION);
+            return 0;
+        }
+    }
+
+    if (!nameOverride.empty() || !pinOverride.empty()) {
+        d2x::ConfigStore::shared().setOverrides(nameOverride, pinOverride);
+    }
+
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+
+    d2x::Desk2XRHttpServer server;
+    if (!server.start(port)) {
+        return 1;
+    }
+
+    auto snap = d2x::ConfigStore::shared().snapshot();
+    std::string qrUrl = d2x::makePairingQrUrl(server.tcpPort());
+    auto ips = d2x::getLocalIPv4Addresses();
+    std::string primaryIp = ips.empty() ? "127.0.0.1" : ips.front();
+
+    std::printf("\n============================================================\n");
+    std::printf("  Desk2XR Linux Host v%s\n", d2x::DESK2XR_HOST_VERSION);
+    std::printf("  Host Name : %s\n", snap.config.server_name.c_str());
+    std::printf("  Address   : %s:%u\n", primaryIp.c_str(), server.tcpPort());
+    std::printf("  Pair PIN  : %s\n", snap.config.pairing_pin.c_str());
+    std::printf("  QR URI    : %s\n", qrUrl.c_str());
+    std::printf("============================================================\n");
+    if (showQr) {
+        d2x::printAnsiQrToTerminal(qrUrl);
+    }
+
+    while (!gQuit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    d2x::HostLogger::shared().info("[main] Shutting down Desk2XR Linux Host...");
+    server.stop();
+    d2x::MutterDisplayManager::shared().shutdown();
+    return 0;
+}

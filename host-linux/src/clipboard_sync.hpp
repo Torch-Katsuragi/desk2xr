@@ -1,0 +1,74 @@
+#pragma once
+#include "wire_protocol.hpp"
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace d2x {
+
+struct ClipboardSnapshot {
+    uint64_t seq = 0;
+    std::string kind; // "", "text", "image", "files"
+    std::string hash;
+    uint64_t filesBytes = 0;
+    int filesCount = 0;
+};
+
+struct D2xfBundleResult {
+    std::vector<uint8_t> data;
+    uint64_t totalBytes = 0;
+    int count = 0;
+    std::string hash;
+};
+
+namespace D2xfWire {
+    bool isSafeRelPath(const std::string& rel);
+    std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::path>& rootPaths);
+    std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* data, size_t len);
+}
+
+class ClipboardSyncManager {
+public:
+    static ClipboardSyncManager& shared();
+
+    void start();
+    void stop();
+    ClipboardSnapshot snapshot();
+
+    struct Payload {
+        std::string mime;
+        std::vector<uint8_t> bytes;
+        std::string hash;
+        std::string kind;
+    };
+
+    std::optional<Payload> readCurrentPayload();
+    std::string readUtf8Text();
+    bool writeUtf8Text(const std::string& text, bool doPaste);
+    bool writePng(const std::vector<uint8_t>& pngData, bool doPaste);
+
+    std::optional<std::pair<std::vector<uint8_t>, std::string>> readCurrentFilesBundle();
+    bool writeFilesBundle(const uint8_t* data, size_t len, bool doPaste);
+
+private:
+    ClipboardSyncManager() = default;
+    void pollLoop();
+    static std::string shortSha256(const std::string& prefix, const uint8_t* data, size_t len);
+
+    std::mutex mu_;
+    uint64_t seq_ = 0;
+    std::string kind_;
+    std::string hash_;
+    uint64_t filesBytes_ = 0;
+    int filesCount_ = 0;
+    uint64_t suppressUntilUs_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+};
+
+} // namespace d2x
