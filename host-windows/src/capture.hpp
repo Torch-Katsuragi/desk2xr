@@ -322,40 +322,53 @@ public:
         return m_wakeSeq;
     }
 
-    // Copies the latest captured GPU texture into dstTex (recreating dstTex if size differs).
+    // Copies the latest captured GPU texture into dstTex (recreating dstTex if size differs),
+    // or directly into directDstTex when provided and dimensions/format match 1:1 BGRA8.
     bool copy_latest_frame(ID3D11Device* device, ID3D11DeviceContext* ctx,
                            winrt::com_ptr<ID3D11Texture2D>& dstTex,
-                           uint32_t& outW, uint32_t& outH, uint64_t& outSeq) {
+                           uint32_t& outW, uint32_t& outH, uint64_t& outSeq,
+                           ID3D11Texture2D* directDstTex = nullptr,
+                           uint32_t directW = 0, uint32_t directH = 0,
+                           bool* outUsedDirect = nullptr) {
+        if (outUsedDirect) *outUsedDirect = false;
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_latestTex || m_width == 0 || m_height == 0) return false;
 
         D3D11_TEXTURE2D_DESC latestDesc{};
         m_latestTex->GetDesc(&latestDesc);
-        constexpr UINT kReqBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        bool needAlloc = true;
-        if (dstTex) {
-            D3D11_TEXTURE2D_DESC dstDesc{};
-            dstTex->GetDesc(&dstDesc);
-            if (dstDesc.Width == m_width && dstDesc.Height == m_height &&
-                dstDesc.Format == latestDesc.Format &&
-                (dstDesc.BindFlags & kReqBind) == kReqBind) {
-                needAlloc = false;
+        ID3D11Texture2D* targetTex = nullptr;
+        if (directDstTex && m_width == directW && m_height == directH &&
+            latestDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            targetTex = directDstTex;
+            if (outUsedDirect) *outUsedDirect = true;
+        } else {
+            constexpr UINT kReqBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            bool needAlloc = true;
+            if (dstTex) {
+                D3D11_TEXTURE2D_DESC dstDesc{};
+                dstTex->GetDesc(&dstDesc);
+                if (dstDesc.Width == m_width && dstDesc.Height == m_height &&
+                    dstDesc.Format == latestDesc.Format &&
+                    (dstDesc.BindFlags & kReqBind) == kReqBind) {
+                    needAlloc = false;
+                    m_dstW = m_width;
+                    m_dstH = m_height;
+                }
+            }
+            if (needAlloc) {
+                D3D11_TEXTURE2D_DESC desc = latestDesc;
+                desc.BindFlags = kReqBind;
+                desc.MiscFlags = 0;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.CPUAccessFlags = 0;
+                dstTex = nullptr;
+                if (FAILED(device->CreateTexture2D(&desc, nullptr, dstTex.put()))) return false;
                 m_dstW = m_width;
                 m_dstH = m_height;
             }
+            targetTex = dstTex.get();
         }
-        if (needAlloc) {
-            D3D11_TEXTURE2D_DESC desc = latestDesc;
-            desc.BindFlags = kReqBind;
-            desc.MiscFlags = 0;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.CPUAccessFlags = 0;
-            dstTex = nullptr;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, dstTex.put()))) return false;
-            m_dstW = m_width;
-            m_dstH = m_height;
-        }
-        ctx->CopyResource(dstTex.get(), m_latestTex.get());
+        ctx->CopyResource(targetTex, m_latestTex.get());
         outW = m_width;
         outH = m_height;
         outSeq = m_seq;
@@ -390,7 +403,7 @@ public:
                         if (cx + spr.w > 0 && cy + spr.h > 0 &&
                             cx < static_cast<int>(outW) && cy < static_cast<int>(outH)) {
                             m_cursorComp.composite(
-                                device, ctx, dstTex.get(), outW, outH, cx, cy,
+                                device, ctx, targetTex, outW, outH, cx, cy,
                                 ci.hCursor, BlackoutCursorManager::instance().blank_epoch(), spr
                             );
                         }
@@ -450,6 +463,10 @@ private:
             m_cursorCaptureEnabled = false;
             try { m_session.IsCursorCaptureEnabled(false); } catch (...) {}
             try { m_session.IsBorderRequired(false); } catch (...) {}
+            // Windows 11 24H2+ defaults MinUpdateInterval to ~16.67ms (60Hz), which skips every
+            // odd VSync on 72Hz virtual displays and halves capture to 36.0 fps. Request 1ms
+            // (10,000 100ns ticks) when supported so WGC delivers every native VSync frame.
+            try { m_session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{ 10000 }); } catch (...) {}
             m_session.StartCapture();
             return true;
         } catch (...) {

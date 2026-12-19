@@ -704,7 +704,7 @@ object AudioBridge {
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(SAMPLE_RATE / 10 * 4)
+            ).coerceAtLeast(SAMPLE_RATE / 40 * 4)
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -813,6 +813,35 @@ object AudioBridge {
                             readFully(inStream, payloadBuf, plen)
                         }
                         if (type == TYPE_SPEAKER && speakerOn && plen >= 4) {
+                            var activePlen = plen
+                            // Drop stale buffered PCM frames at whole KDA1 boundaries if a Wi-Fi stall built >90ms backlog
+                            val maxBacklogBytes = (SAMPLE_RATE * 4 * 90) / 1000
+                            val targetBacklogBytes = (SAMPLE_RATE * 4 * 25) / 1000
+                            if (inStream.available() > maxBacklogBytes) {
+                                var tempSkipBuf: ByteArray? = null
+                                while (inStream.available() > targetBacklogBytes &&
+                                    running.get() && !reconnectRequested.get()
+                                ) {
+                                    readFully(inStream, hdrBytes, 8)
+                                    if (hdrBuf.getInt(0) != KDA1_MAGIC) {
+                                        throw IllegalStateException("Invalid KDA magic during catchup")
+                                    }
+                                    val nextType = hdrBuf.getShort(4).toInt() and 0xFFFF
+                                    val nextLen = hdrBuf.getShort(6).toInt() and 0xFFFF
+                                    if (nextType == TYPE_SPEAKER && nextLen >= 4) {
+                                        if (nextLen > payloadBuf.size) {
+                                            payloadBuf = ByteArray(nextLen)
+                                        }
+                                        readFully(inStream, payloadBuf, nextLen)
+                                        activePlen = nextLen
+                                    } else if (nextLen > 0) {
+                                        if (tempSkipBuf == null || tempSkipBuf.size < nextLen) {
+                                            tempSkipBuf = ByteArray(nextLen)
+                                        }
+                                        readFully(inStream, tempSkipBuf, nextLen)
+                                    }
+                                }
+                            }
                             if (track == null || rebindTrackFlag.getAndSet(false)) {
                                 try {
                                     track?.stop()
@@ -822,10 +851,10 @@ object AudioBridge {
                                 track = createAudioTrack()
                             }
                             val vol = getVolumePercent(hostKey)
-                            val spkLvl = processStereoLoudnessAndLimit(payloadBuf, plen, vol, autoNormalizeOn, dspState)
+                            val spkLvl = processStereoLoudnessAndLimit(payloadBuf, activePlen, vol, autoNormalizeOn, dspState)
                             liveSpkMeterLevel = spkLvl
                             lastSpkMeterUptimeMs = SystemClock.uptimeMillis()
-                            track?.write(payloadBuf, 0, plen)
+                            track?.write(payloadBuf, 0, activePlen)
                         }
                     }
                 } catch (t: Throwable) {

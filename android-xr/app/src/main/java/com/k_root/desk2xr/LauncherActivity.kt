@@ -101,7 +101,6 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var xrViewBtn: Button
     private lateinit var spkBtn: AudioIconButtonView
     private lateinit var micBtn: AudioIconButtonView
-    private lateinit var otherAudioHostLabel: TextView
     private lateinit var pcKbDivider: View
     private lateinit var pcKbBtn: Button
     private lateinit var quickAdjustHud: QuickAdjustHudOverlay
@@ -128,7 +127,7 @@ class LauncherActivity : AppCompatActivity() {
     private var lastGithubReleaseCheckMs: Long = 0L
 
     private var selectedBitrateMbps = 50
-    private var selectedFps = 60
+    private var selectedFps = 72
     private var selectedCodec = "hevc10"
     private var lastMonitors: List<MonitorItem> = emptyList()
     private var lastSources: SourcesResult? = null
@@ -863,20 +862,6 @@ class LauncherActivity : AppCompatActivity() {
         audioIconRow.addView(spacer(8))
         audioIconRow.addView(micBtn)
 
-        otherAudioHostLabel = TextView(this).apply {
-            textSize = 11f
-            setTextColor(Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(5)
-            }
-        }
-
         sidebarCol.addView(modeBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(addVirtMonBtn)
@@ -893,7 +878,6 @@ class LauncherActivity : AppCompatActivity() {
         sidebarCol.addView(pcKbBtn)
         sidebarCol.addView(sidebarDivider())
         sidebarCol.addView(audioIconRow)
-        sidebarCol.addView(otherAudioHostLabel)
         sidebarCol.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
         })
@@ -3479,15 +3463,6 @@ class LauncherActivity : AppCompatActivity() {
         micBtn.iconActive = micOnHere
         micBtn.activeOnOtherHost = !micOnHere && micElsewhere
         micBtn.contentDescription = if (micOnHere) s.micQuickOn else s.micQuickOff
-
-        if (::otherAudioHostLabel.isInitialized) {
-            if (anyOtherActive) {
-                otherAudioHostLabel.text = "↳ " + otherHosts.joinToString(", ")
-                otherAudioHostLabel.visibility = View.VISIBLE
-            } else {
-                otherAudioHostLabel.visibility = View.GONE
-            }
-        }
     }
 
     private fun onSpkButtonClicked() {

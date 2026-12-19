@@ -25,6 +25,8 @@ struct MacMonitorInfo {
     var y: Int
     var width: Int
     var height: Int
+    var logicalWidth: Int
+    var logicalHeight: Int
     var pixelWidth: Int
     var pixelHeight: Int
     var refreshHz: Int
@@ -37,6 +39,7 @@ final class DisplayManager: @unchecked Sendable {
     static let shared = DisplayManager()
     private let lock = NSLock()
     private var virtualDisplays: [D2XVirtualDisplay] = []
+    private var displayChangeListeners: [UUID: (CGDirectDisplayID) -> Void] = [:]
     private var nextVirtualSerial: UInt32 = 100
     private var arOnlyMode: Bool = false
     private var blackoutEnabled: Bool = false
@@ -50,9 +53,44 @@ final class DisplayManager: @unchecked Sendable {
         D2XVirtualDisplay.isAvailable()
     }
 
+    func addDisplayChangeListener(_ fn: @escaping (CGDirectDisplayID) -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        displayChangeListeners[id] = fn
+        lock.unlock()
+        return id
+    }
+
+    func removeDisplayChangeListener(_ id: UUID) {
+        lock.lock()
+        displayChangeListeners.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private func notifyDisplayChanged(_ displayID: CGDirectDisplayID) {
+        lock.lock()
+        let listeners = Array(displayChangeListeners.values)
+        lock.unlock()
+        for fn in listeners {
+            fn(displayID)
+        }
+    }
+
+    func virtualTargetResolution(displayID: CGDirectDisplayID) -> (width: Int, height: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let vd = virtualDisplays.first(where: { $0.displayID == displayID }) else {
+            return nil
+        }
+        return (Int(vd.width), Int(vd.height))
+    }
+
     func enumerateMonitors() -> [MacMonitorInfo] {
         lock.lock()
-        let virtualIDs = Set(virtualDisplays.map { $0.displayID })
+        var virtualById: [CGDirectDisplayID: (w: Int, h: Int, dpi: Int)] = [:]
+        for vd in virtualDisplays {
+            virtualById[vd.displayID] = (Int(vd.width), Int(vd.height), Int(vd.dpiPercent))
+        }
         lock.unlock()
 
         var count: UInt32 = 0
@@ -82,9 +120,12 @@ final class DisplayManager: @unchecked Sendable {
             let rawHz = mode?.refreshRate ?? 60.0
             let hz = rawHz > 1.0 ? Int(rawHz.rounded()) : 60
             let scale = ptW > 0 ? Double(pxW) / Double(ptW) : 1.0
-            let dpiPct = max(100, Int((scale * 100.0).rounded()))
             let isMain = CGDisplayIsMain(did) != 0
-            let isVirt = virtualIDs.contains(did)
+            let vInfo = virtualById[did]
+            let isVirt = (vInfo != nil)
+            let repW = vInfo?.w ?? pxW
+            let repH = vInfo?.h ?? pxH
+            let dpiPct = vInfo?.dpi ?? max(100, Int((scale * 100.0).rounded()))
             let scrName = screensById[did]?.localizedName ?? (isVirt ? "Desk2XR Virtual \(idx + 1)" : "Display \(idx + 1)")
             monitors.append(MacMonitorInfo(
                 id: "display_\(did)",
@@ -93,8 +134,10 @@ final class DisplayManager: @unchecked Sendable {
                 device: "CGDisplay-\(did)",
                 x: Int(bounds.origin.x.rounded()),
                 y: Int(bounds.origin.y.rounded()),
-                width: ptW,
-                height: ptH,
+                width: repW,
+                height: repH,
+                logicalWidth: ptW,
+                logicalHeight: ptH,
                 pixelWidth: pxW,
                 pixelHeight: pxH,
                 refreshHz: hz,
@@ -250,25 +293,33 @@ final class DisplayManager: @unchecked Sendable {
                "\"virtual_count\":\(virt),\"physical_active_count\":\(physReported)}"
     }
 
-    func addVirtualMonitor(width: Int, height: Int, hz: Int) -> (id: String?, error: String?) {
+    func addVirtualMonitor(width: Int, height: Int, hz: Int, dpi: Int = 0) -> (id: String?, error: String?) {
         guard isVddAvailable else { return (nil, "vdd_unavailable") }
         lock.lock()
         defer { lock.unlock() }
         if virtualDisplays.count >= 4 {
             return (nil, "max_virtual_monitors_reached")
         }
-        let w = UInt32(max(640, min(4096, width > 0 ? width : 1920)))
-        let h = UInt32(max(480, min(2560, height > 0 ? height : 1080)))
-        let rate = Double(hz > 0 ? hz : 60)
-        let serial = nextVirtualSerial
-        nextVirtualSerial += 1
+        let w = UInt32(max(640, min(4096, ((width > 0 ? width : 2560) + 1) & ~1)))
+        let h = UInt32(max(480, min(2560, ((height > 0 ? height : 1600) + 1) & ~1)))
+        let rate = Double(hz > 0 ? hz : 72)
+        let effDpi = UInt32(dpi > 0 ? max(100, min(250, dpi)) : 150)
         let name = "Desk2XR Virtual \(virtualDisplays.count + 1)"
 
-        guard let vd = D2XVirtualDisplay(name: name, width: w, height: h, refreshRate: rate, hiDPI: false, serialNo: serial) else {
+        var created: D2XVirtualDisplay? = nil
+        for _ in 0..<8 {
+            let serial = nextVirtualSerial
+            nextVirtualSerial += 1
+            if let candidate = D2XVirtualDisplay(name: name, width: w, height: h, refreshRate: rate, dpiPercent: effDpi, serialNo: serial) {
+                created = candidate
+                break
+            }
+        }
+        guard let vd = created else {
             return (nil, "virtual_display_create_failed")
         }
         virtualDisplays.append(vd)
-        HostLogger.shared.info("[display] Added virtual display id=display_\(vd.displayID) \(w)x\(h)@\(Int(rate))Hz")
+        HostLogger.shared.info("[display] Added virtual display id=display_\(vd.displayID) \(w)x\(h)@\(Int(rate))Hz dpi=\(vd.dpiPercent)% (pt=\(vd.logicalWidth)x\(vd.logicalHeight))")
         return ("display_\(vd.displayID)", nil)
     }
 
@@ -292,14 +343,14 @@ final class DisplayManager: @unchecked Sendable {
         return false
     }
 
-    func setVirtualCount(_ count: Int, width: Int, height: Int, hz: Int) {
+    func setVirtualCount(_ count: Int, width: Int, height: Int, hz: Int, dpi: Int = 0) {
         let target = max(0, min(4, count))
         while true {
             lock.lock()
             let cur = virtualDisplays.count
             lock.unlock()
             if cur < target {
-                let res = addVirtualMonitor(width: width, height: height, hz: hz)
+                let res = addVirtualMonitor(width: width, height: height, hz: hz, dpi: dpi)
                 if res.id == nil { break }
             } else if cur > target {
                 if !removeVirtualMonitor(id: nil) { break }
@@ -309,32 +360,76 @@ final class DisplayManager: @unchecked Sendable {
         }
     }
 
-    func updateVirtualResolution(id: String, width: Int, height: Int, hz: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) else {
-            return false
+    private func retileArOnlyOriginsIfActive() {
+        guard isArOnlyMode else { return }
+        let monsNow = enumerateMonitors()
+        let virts = monsNow.filter { $0.isVirtual }
+        let phys = monsNow.filter { !$0.isVirtual }
+        guard !virts.isEmpty else { return }
+        var cfg: CGDisplayConfigRef?
+        if CGBeginDisplayConfiguration(&cfg) == .success, let cfgRef = cfg {
+            var xOff: Int32 = 0
+            for v in virts {
+                CGConfigureDisplayOrigin(cfgRef, v.displayID, xOff, 0)
+                xOff += Int32(v.logicalWidth)
+            }
+            var pxOff: Int32 = xOff
+            for p in phys {
+                CGConfigureDisplayOrigin(cfgRef, p.displayID, pxOff, 0)
+                pxOff += Int32(p.logicalWidth)
+            }
+            _ = CGCompleteDisplayConfiguration(cfgRef, .forSession)
         }
-        let w = UInt32(max(640, min(4096, width & ~1)))
-        let h = UInt32(max(480, min(2560, height & ~1)))
-        let rate = Double(hz > 0 ? hz : Int(vd.refreshRate))
-        return vd.updateModeWidth(w, height: h, refreshRate: rate, hiDPI: vd.hiDPI)
+    }
+
+    func updateVirtualResolution(id: String, width: Int, height: Int, hz: Int, dpi: Int = 0) -> Bool {
+        var changedDid: CGDirectDisplayID = 0
+        var ok = false
+        lock.lock()
+        if let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) {
+            let w = UInt32(max(640, min(4096, (width + 1) & ~1)))
+            let h = UInt32(max(480, min(2560, (height + 1) & ~1)))
+            let rate = Double(hz > 0 ? hz : Int(vd.refreshRate))
+            let effDpi = dpi > 0 ? UInt32(max(100, min(250, dpi))) : vd.dpiPercent
+            ok = vd.updateModeWidth(w, height: h, refreshRate: rate, dpiPercent: effDpi)
+            if ok {
+                changedDid = vd.displayID
+                HostLogger.shared.info("[display] Updated virtual display id=display_\(vd.displayID) \(w)x\(h)@\(Int(rate))Hz dpi=\(vd.dpiPercent)% (pt=\(vd.logicalWidth)x\(vd.logicalHeight))")
+            }
+        }
+        lock.unlock()
+        if ok && changedDid != 0 {
+            retileArOnlyOriginsIfActive()
+            notifyDisplayChanged(changedDid)
+        }
+        return ok
     }
 
     func setDpi(id: String, dpi: Int) -> Bool {
+        var changedDid: CGDirectDisplayID = 0
+        var ok = false
         lock.lock()
-        defer { lock.unlock() }
-        guard let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) else {
-            return false
+        if let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) {
+            let effDpi = UInt32(max(100, min(250, dpi)))
+            ok = vd.updateModeWidth(vd.width, height: vd.height, refreshRate: vd.refreshRate, dpiPercent: effDpi)
+            if ok {
+                changedDid = vd.displayID
+                HostLogger.shared.info("[display] Set virtual display DPI id=display_\(vd.displayID) \(vd.width)x\(vd.height) dpi=\(vd.dpiPercent)% (pt=\(vd.logicalWidth)x\(vd.logicalHeight))")
+            }
         }
-        let wantHiDpi = (dpi >= 150)
-        return vd.updateModeWidth(vd.width, height: vd.height, refreshRate: vd.refreshRate, hiDPI: wantHiDpi)
+        lock.unlock()
+        if ok && changedDid != 0 {
+            retileArOnlyOriginsIfActive()
+            notifyDisplayChanged(changedDid)
+        }
+        return ok
     }
 
     func adaptAspect(id: String, ratioMilli: Int, areaKpix: Int) -> (ok: Bool, w: Int, h: Int, hz: Int, changed: Bool) {
+        var changedDid: CGDirectDisplayID = 0
         lock.lock()
-        defer { lock.unlock() }
         guard let vd = virtualDisplays.first(where: { "display_\($0.displayID)" == id || String($0.displayID) == id }) else {
+            lock.unlock()
             return (false, 0, 0, 60, false)
         }
         let ratio = max(0.35, min(3.65, Double(ratioMilli) / 1000.0))
@@ -357,11 +452,18 @@ final class DisplayManager: @unchecked Sendable {
         let curH = Int(vd.height)
         let hz = Int(vd.refreshRate.rounded())
         if abs(targetW - curW) <= 16 && abs(targetH - curH) <= 16 {
+            lock.unlock()
             return (true, curW, curH, hz, false)
         }
-        let ok = vd.updateModeWidth(UInt32(targetW), height: UInt32(targetH), refreshRate: vd.refreshRate, hiDPI: vd.hiDPI)
+        let ok = vd.updateModeWidth(UInt32(targetW), height: UInt32(targetH), refreshRate: vd.refreshRate, dpiPercent: vd.dpiPercent)
         if ok {
-            HostLogger.shared.info("[display] adaptAspect \(id) -> \(targetW)x\(targetH)@\(hz)Hz")
+            changedDid = vd.displayID
+            HostLogger.shared.info("[display] adaptAspect \(id) -> \(targetW)x\(targetH)@\(hz)Hz dpi=\(vd.dpiPercent)%")
+        }
+        lock.unlock()
+        if ok && changedDid != 0 {
+            retileArOnlyOriginsIfActive()
+            notifyDisplayChanged(changedDid)
         }
         return (ok, targetW, targetH, hz, ok)
     }
@@ -419,11 +521,19 @@ final class DisplayManager: @unchecked Sendable {
             lock.unlock()
 
             let wantCount = max(1, min(4, virtualCount > 0 ? virtualCount : 1))
-            let reqW = width > 0 ? width : 1920
-            let reqH = height > 0 ? height : 1080
-            let reqHz = hz > 0 ? hz : 60
-            setVirtualCount(wantCount, width: reqW, height: reqH, hz: reqHz)
-            if dpi > 0 {
+            let reqW = width > 0 ? width : 2560
+            let reqH = height > 0 ? height : 1600
+            let reqHz = hz > 0 ? hz : 72
+            let reqDpi = dpi > 0 ? dpi : 150
+            setVirtualCount(wantCount, width: reqW, height: reqH, hz: reqHz, dpi: reqDpi)
+            if width > 0 && height > 0 {
+                lock.lock()
+                let vids = virtualDisplays.map { "display_\($0.displayID)" }
+                lock.unlock()
+                for vid in vids {
+                    _ = updateVirtualResolution(id: vid, width: reqW, height: reqH, hz: reqHz, dpi: reqDpi)
+                }
+            } else if dpi > 0 {
                 lock.lock()
                 let vids = virtualDisplays.map { "display_\($0.displayID)" }
                 lock.unlock()
@@ -441,13 +551,13 @@ final class DisplayManager: @unchecked Sendable {
                     var xOff: Int32 = 0
                     for v in virts {
                         CGConfigureDisplayOrigin(cfgRef, v.displayID, xOff, 0)
-                        xOff += Int32(v.width)
+                        xOff += Int32(v.logicalWidth)
                     }
                     // Place physical monitors to the RIGHT (never below) so macOS keeps the bottom Dock on the primary virtual display
                     var pxOff: Int32 = xOff
                     for p in phys {
                         CGConfigureDisplayOrigin(cfgRef, p.displayID, pxOff, 0)
-                        pxOff += Int32(p.width)
+                        pxOff += Int32(p.logicalWidth)
                     }
                     _ = CGCompleteDisplayConfiguration(cfgRef, .forSession)
                 }
@@ -483,10 +593,10 @@ final class DisplayManager: @unchecked Sendable {
                 var cfg: CGDisplayConfigRef?
                 if CGBeginDisplayConfiguration(&cfg) == .success, let cfgRef = cfg {
                     CGConfigureDisplayOrigin(cfgRef, mainPhys.displayID, 0, 0)
-                    var xOff: Int32 = Int32(mainPhys.width)
+                    var xOff: Int32 = Int32(mainPhys.logicalWidth)
                     for m in monsNow where m.displayID != mainPhys.displayID {
                         CGConfigureDisplayOrigin(cfgRef, m.displayID, xOff, 0)
-                        xOff += Int32(m.width)
+                        xOff += Int32(m.logicalWidth)
                     }
                     _ = CGCompleteDisplayConfiguration(cfgRef, .forSession)
                 }

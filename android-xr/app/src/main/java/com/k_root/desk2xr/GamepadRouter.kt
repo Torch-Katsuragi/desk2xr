@@ -46,7 +46,7 @@ object GamepadRouter {
 
     private const val MAX_SLOTS = 4
     private const val DEADZONE = 0.08f
-    private const val AXIS_INTERVAL_MS = 8L   // ~125 Hz
+    private const val AXIS_INTERVAL_MS = 4L   // ~250 Hz
     private const val HEARTBEAT_MS = 40L      // keep 200ms host watchdog alive while held
 
     private val lock = Any()
@@ -422,7 +422,13 @@ object GamepadRouter {
             rx = st.rx,
             ry = st.ry,
         )
-        target.enqueueGamepadSnapshot(slot, pkt)
+        if (Looper.myLooper() == workerThread.looper) {
+            target.enqueueGamepadSnapshot(slot, pkt)
+        } else {
+            workerHandler.post {
+                target.enqueueGamepadSnapshot(slot, pkt)
+            }
+        }
     }
 
     private fun ensureHeartbeatLocked() {

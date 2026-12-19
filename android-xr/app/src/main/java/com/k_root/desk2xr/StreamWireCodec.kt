@@ -324,6 +324,40 @@ object StreamWireCodec {
         return ((pkt[4].toInt() and 0xFF) or ((pkt[5].toInt() and 0xFF) shl 8)).toShort()
     }
 
+    fun peekKdiBtnOrDelta(pkt: ByteArray): Int {
+        if (pkt.size < 8) return 0
+        return (pkt[6].toInt() and 0xFF) or ((pkt[7].toInt() and 0xFF) shl 8)
+    }
+
+    fun packRelativeMouseParam(
+        btnMask: Int,
+        hasBtnMask: Boolean,
+        wheelSteps: Int = 0,
+        isHorizontalWheel: Boolean = false,
+    ): Short {
+        var low = if (hasBtnMask) {
+            Desk2XRProtocol.REL_MOUSE_HAS_BTN_MASK or (btnMask and Desk2XRProtocol.REL_MOUSE_BTN_MASK)
+        } else {
+            0
+        }
+        if (isHorizontalWheel && wheelSteps != 0) {
+            low = low or Desk2XRProtocol.REL_MOUSE_HWHEEL_FLAG
+        }
+        val clampedSteps = wheelSteps.coerceIn(-120, 120)
+        val high = (clampedSteps and 0xFF) shl 8
+        return (low or high).toShort()
+    }
+
+    fun addKdiFloatsInPlace(dstPkt: ByteArray, addPkt: ByteArray) {
+        if (dstPkt.size < 16 || addPkt.size < 16) return
+        val bbDst = ByteBuffer.wrap(dstPkt).order(ByteOrder.LITTLE_ENDIAN)
+        val bbAdd = ByteBuffer.wrap(addPkt).order(ByteOrder.LITTLE_ENDIAN)
+        val nx = (bbDst.getFloat(8) + bbAdd.getFloat(8)).coerceIn(-16384f, 16384f)
+        val ny = (bbDst.getFloat(12) + bbAdd.getFloat(12)).coerceIn(-16384f, 16384f)
+        bbDst.putFloat(8, nx)
+        bbDst.putFloat(12, ny)
+    }
+
     fun readExact(input: BufferedInputStream, dst: ByteArray, len: Int = dst.size): Boolean {
         var off = 0
         while (off < len) {

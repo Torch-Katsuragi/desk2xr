@@ -11,7 +11,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) CGDirectDisplayID displayID;
 @property (nonatomic, readonly) uint32_t width;
 @property (nonatomic, readonly) uint32_t height;
+@property (nonatomic, readonly) uint32_t logicalWidth;
+@property (nonatomic, readonly) uint32_t logicalHeight;
 @property (nonatomic, readonly) double refreshRate;
+@property (nonatomic, readonly) uint32_t dpiPercent;
 @property (nonatomic, readonly) BOOL hiDPI;
 
 + (BOOL)isAvailable;
@@ -20,13 +23,13 @@ NS_ASSUME_NONNULL_BEGIN
                                 width:(uint32_t)width
                                height:(uint32_t)height
                           refreshRate:(double)refreshRate
-                                hiDPI:(BOOL)hiDPI
+                           dpiPercent:(uint32_t)dpiPercent
                              serialNo:(uint32_t)serialNo;
 
 - (BOOL)updateModeWidth:(uint32_t)width
                  height:(uint32_t)height
             refreshRate:(double)refreshRate
-                  hiDPI:(BOOL)hiDPI;
+             dpiPercent:(uint32_t)dpiPercent;
 
 - (void)invalidate;
 

@@ -91,7 +91,12 @@ constexpr uint16_t KDI_CMD_TOUCH_DOWN   = 10;
 constexpr uint16_t KDI_CMD_TOUCH_MOVE   = 11;
 constexpr uint16_t KDI_CMD_TOUCH_UP     = 12;
 constexpr uint16_t KDI_CMD_TOUCH_CANCEL = 13;
+constexpr uint16_t KDI_CMD_MOUSE_REL    = 14;
 constexpr uint16_t KDI_TOUCH_FLAG_FLUSH = 0x0100u;
+
+constexpr uint16_t KDI_REL_MOUSE_BTN_MASK     = 0x001Fu;
+constexpr uint16_t KDI_REL_MOUSE_HAS_BTN_MASK = 0x0020u;
+constexpr uint16_t KDI_REL_MOUSE_HWHEEL_FLAG  = 0x0040u;
 
 class HeldKeysTracker {
 public:
@@ -205,7 +210,7 @@ public:
             toRelease.swap(m_held);
         }
         bool useSys = SysBridgeClient::instance().is_secure_desktop_active() ||
-                      is_hwnd_elevated(GetForegroundWindow());
+                      is_hwnd_elevated_cached(GetForegroundWindow());
         for (const auto& e : toRelease) {
             INPUT inp = make_keyup_input(e);
             if (!(e.sentViaSys || useSys) || !SysBridgeClient::instance().send_inputs(&inp, 1)) {
@@ -224,7 +229,7 @@ inline void send_inputs_smart(const INPUT* inps, UINT count, bool forceSys = fal
     if (!inps || count == 0) return;
     if (forceSys ||
         SysBridgeClient::instance().is_secure_desktop_active() ||
-        is_hwnd_elevated(GetForegroundWindow())) {
+        is_hwnd_elevated_cached(GetForegroundWindow())) {
         if (SysBridgeClient::instance().send_inputs(inps, count)) {
             if (outUsedSys) *outUsedSys = true;
             return;
@@ -748,6 +753,184 @@ inline void inject_mouse_for_rect(
     }
     SendInput(1, &inp, sizeof(INPUT));
 }
+
+inline void inject_mouse_button_up_in_place(int16_t btnOrDelta) {
+    INPUT inp{};
+    inp.type = INPUT_MOUSE;
+    if (btnOrDelta == 2) inp.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+    else if (btnOrDelta == 3) inp.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+    else inp.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+
+    if (SysBridgeClient::instance().is_fg_or_secure_elevated()) {
+        if (SysBridgeClient::instance().send_inputs(&inp, 1)) return;
+    }
+    SendInput(1, &inp, sizeof(INPUT));
+}
+
+inline bool evaluate_stream_cursor_locked(
+    bool streamFocused,
+    bool showingSecureDesktop,
+    bool touchSuppressing,
+    bool gotCursorInfo,
+    DWORD cursorFlags,
+    bool hasCursorHandle,
+    bool foregroundMatchesTarget,
+    bool winKeyHeld
+) {
+    if (!streamFocused || showingSecureDesktop || touchSuppressing ||
+        !gotCursorInfo || !foregroundMatchesTarget || winKeyHeld) {
+        return false;
+    }
+    if ((cursorFlags & CURSOR_SUPPRESSED) != 0) {
+        return false;
+    }
+    return ((cursorFlags & CURSOR_SHOWING) == 0) || !hasCursorHandle;
+}
+
+inline bool is_foreground_on_stream_target(bool isWindow, HMONITOR targetHmon, HWND targetHwnd) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg)) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid == 0 || fgPid == GetCurrentProcessId()) return false;
+    wchar_t cls[64]{};
+    if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) > 0) {
+        if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(cls, L"Progman") == 0 ||
+            _wcsicmp(cls, L"WorkerW") == 0) {
+            return false;
+        }
+    }
+    if (isWindow) {
+        if (!targetHwnd || !IsWindow(targetHwnd)) return false;
+        HWND fgRoot = GetAncestor(fg, GA_ROOT);
+        return (fg == targetHwnd || fgRoot == targetHwnd);
+    }
+    if (!targetHmon) return false;
+    return MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == targetHmon;
+}
+
+inline int16_t pack_relative_mouse_param(
+    uint8_t btnMask,
+    bool hasBtnMask,
+    int wheelSteps = 0,
+    bool isHorizontalWheel = false
+) {
+    uint16_t low = hasBtnMask
+        ? static_cast<uint16_t>(KDI_REL_MOUSE_HAS_BTN_MASK | (btnMask & KDI_REL_MOUSE_BTN_MASK))
+        : 0u;
+    if (isHorizontalWheel && wheelSteps != 0) {
+        low |= KDI_REL_MOUSE_HWHEEL_FLAG;
+    }
+    int clampedSteps = std::clamp(wheelSteps, -120, 120);
+    uint16_t high = static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(clampedSteps))) << 8;
+    return static_cast<int16_t>(low | high);
+}
+
+inline UINT build_relative_mouse_inputs(
+    int16_t btnAndWheel,
+    float dxF,
+    float dyF,
+    uint8_t& ioHeldBtnMask,
+    INPUT (&outInputs)[8]
+) {
+    if (!std::isfinite(dxF) || !std::isfinite(dyF)) return 0;
+    LONG dx = static_cast<LONG>(std::clamp<long>(std::lround(static_cast<double>(dxF)), -16384L, 16384L));
+    LONG dy = static_cast<LONG>(std::clamp<long>(std::lround(static_cast<double>(dyF)), -16384L, 16384L));
+    uint16_t raw = static_cast<uint16_t>(btnAndWheel);
+    UINT count = 0;
+
+    if (dx != 0 || dy != 0) {
+        INPUT& m = outInputs[count++];
+        m = {};
+        m.type = INPUT_MOUSE;
+        m.mi.dx = dx;
+        m.mi.dy = dy;
+        m.mi.dwFlags = MOUSEEVENTF_MOVE;
+    }
+
+    if ((raw & KDI_REL_MOUSE_HAS_BTN_MASK) != 0) {
+        uint8_t nextMask = static_cast<uint8_t>(raw & KDI_REL_MOUSE_BTN_MASK);
+        uint8_t diff = static_cast<uint8_t>(ioHeldBtnMask ^ nextMask);
+        struct BtnSpec {
+            uint8_t bit;
+            DWORD downFlag;
+            DWORD upFlag;
+            DWORD mouseData;
+        };
+        static constexpr BtnSpec kSpecs[5] = {
+            { 0x01u, MOUSEEVENTF_LEFTDOWN,   MOUSEEVENTF_LEFTUP,   0 },
+            { 0x02u, MOUSEEVENTF_RIGHTDOWN,  MOUSEEVENTF_RIGHTUP,  0 },
+            { 0x04u, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0 },
+            { 0x08u, MOUSEEVENTF_XDOWN,      MOUSEEVENTF_XUP,      XBUTTON1 },
+            { 0x10u, MOUSEEVENTF_XDOWN,      MOUSEEVENTF_XUP,      XBUTTON2 },
+        };
+        for (const auto& s : kSpecs) {
+            if ((diff & s.bit) == 0 || count >= 7) continue;
+            bool nowDown = (nextMask & s.bit) != 0;
+            INPUT& b = outInputs[count++];
+            b = {};
+            b.type = INPUT_MOUSE;
+            b.mi.dwFlags = nowDown ? s.downFlag : s.upFlag;
+            b.mi.mouseData = s.mouseData;
+        }
+        ioHeldBtnMask = nextMask;
+    }
+
+    int8_t wheelSteps = static_cast<int8_t>((raw >> 8) & 0xFFu);
+    if (wheelSteps != 0 && count < 8) {
+        bool isHWheel = (raw & KDI_REL_MOUSE_HWHEEL_FLAG) != 0;
+        INPUT& w = outInputs[count++];
+        w = {};
+        w.type = INPUT_MOUSE;
+        w.mi.dwFlags = isHWheel ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+        w.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(wheelSteps) * WHEEL_DELTA);
+    }
+    return count;
+}
+
+class RelativeMouseTracker {
+public:
+    void inject(int16_t btnAndWheel, float dxF, float dyF) {
+        INPUT inps[8]{};
+        UINT count = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            count = build_relative_mouse_inputs(btnAndWheel, dxF, dyF, m_heldMask, inps);
+        }
+        if (count == 0) return;
+        if (SysBridgeClient::instance().is_fg_or_secure_elevated()) {
+            if (SysBridgeClient::instance().send_inputs(inps, count)) return;
+        }
+        SendInput(count, inps, sizeof(INPUT));
+    }
+
+    void release_all() {
+        INPUT inps[8]{};
+        UINT count = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (m_heldMask == 0) return;
+            count = build_relative_mouse_inputs(
+                pack_relative_mouse_param(0, true), 0.0f, 0.0f, m_heldMask, inps);
+        }
+        if (count == 0) return;
+        if (SysBridgeClient::instance().is_fg_or_secure_elevated()) {
+            if (SysBridgeClient::instance().send_inputs(inps, count)) return;
+        }
+        SendInput(count, inps, sizeof(INPUT));
+    }
+
+    uint8_t held_mask() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_heldMask;
+    }
+
+private:
+    mutable std::mutex m_mtx;
+    uint8_t m_heldMask = 0;
+};
 
 class TouchInjector {
 public:

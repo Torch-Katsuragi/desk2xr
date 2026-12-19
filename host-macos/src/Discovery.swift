@@ -10,6 +10,7 @@ final class UdpSessionTarget: @unchecked Sendable {
     let onFeedback: ((D2xFeedbackPayload) -> Void)?
     let onDeckAction: ((UInt8) -> Void)?
     let onForceKeyframe: (() -> Void)?
+    let boundsProvider: (() -> CGRect)?
 
     private let lock = NSLock()
     private var bounds: CGRect
@@ -24,7 +25,8 @@ final class UdpSessionTarget: @unchecked Sendable {
         v2Ciphers: V2SessionCiphers? = nil,
         onFeedback: ((D2xFeedbackPayload) -> Void)? = nil,
         onDeckAction: ((UInt8) -> Void)? = nil,
-        onForceKeyframe: (() -> Void)? = nil
+        onForceKeyframe: (() -> Void)? = nil,
+        boundsProvider: (() -> CGRect)? = nil
     ) {
         self.key = key
         self.bounds = bounds
@@ -34,6 +36,7 @@ final class UdpSessionTarget: @unchecked Sendable {
         self.onFeedback = onFeedback
         self.onDeckAction = onDeckAction
         self.onForceKeyframe = onForceKeyframe
+        self.boundsProvider = boundsProvider
     }
 
     func updateBounds(_ r: CGRect) {
@@ -55,6 +58,15 @@ final class UdpSessionTarget: @unchecked Sendable {
     }
 
     func currentBounds() -> CGRect {
+        if let provider = boundsProvider {
+            let live = provider()
+            if live.width > 0 && live.height > 0 {
+                lock.lock()
+                bounds = live
+                lock.unlock()
+                return live
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
         return bounds
@@ -71,8 +83,15 @@ final class UdpSessionTarget: @unchecked Sendable {
             return
         }
         lastSeq = seq
-        let b = bounds
+        let fallbackBounds = bounds
         lock.unlock()
+        let b: CGRect
+        if let provider = boundsProvider {
+            let live = provider()
+            b = (live.width > 0 && live.height > 0) ? live : fallbackBounds
+        } else {
+            b = fallbackBounds
+        }
         input.injectMouseMove(normX: normX, normY: normY, bounds: b)
     }
 

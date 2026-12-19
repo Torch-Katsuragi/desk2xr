@@ -211,6 +211,91 @@ inline bool is_hwnd_elevated(HWND hw) {
     return elevated;
 }
 
+class HwndElevationCache {
+public:
+    static HwndElevationCache& instance() {
+        static HwndElevationCache inst;
+        return inst;
+    }
+
+    bool query(HWND hw, uint64_t nowTickMs, bool (*resolverFn)(HWND, DWORD) = nullptr) {
+        if (!hw || !IsWindow(hw)) return false;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hw, &pid);
+        if (pid == 0 || pid == GetCurrentProcessId()) return false;
+
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            for (const auto& e : m_entries) {
+                if (e.hwnd == hw && e.pid == pid && nowTickMs >= e.tickMs && (nowTickMs - e.tickMs) <= TTL_MS) {
+                    return e.elevated;
+                }
+            }
+        }
+
+        bool elevated = resolverFn ? resolverFn(hw, pid) : query_pid_elevated(pid);
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            for (auto& e : m_entries) {
+                if (e.hwnd == hw && e.pid == pid) {
+                    e.elevated = elevated;
+                    e.tickMs = nowTickMs;
+                    return elevated;
+                }
+            }
+            m_entries[m_nextSlot] = Entry{ hw, pid, nowTickMs, elevated };
+            m_nextSlot = (m_nextSlot + 1u) % CACHE_SLOTS;
+        }
+        return elevated;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        for (auto& e : m_entries) e = Entry{};
+        m_nextSlot = 0;
+    }
+
+private:
+    static constexpr size_t CACHE_SLOTS = 8;
+    static constexpr uint64_t TTL_MS = 250;
+
+    struct Entry {
+        HWND hwnd = nullptr;
+        DWORD pid = 0;
+        uint64_t tickMs = 0;
+        bool elevated = false;
+    };
+
+    static bool query_pid_elevated(DWORD pid) {
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        HANDLE hTok = nullptr;
+        bool elevated = false;
+        if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) {
+            TOKEN_ELEVATION te{};
+            DWORD cb = 0;
+            if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &cb)) {
+                elevated = (te.TokenIsElevated != 0);
+            }
+            CloseHandle(hTok);
+        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+            elevated = true;
+        }
+        CloseHandle(hProc);
+        return elevated;
+    }
+
+    std::mutex m_mtx;
+    Entry m_entries[CACHE_SLOTS]{};
+    size_t m_nextSlot = 0;
+};
+
+inline bool is_hwnd_elevated_cached(HWND hw) {
+    return HwndElevationCache::instance().query(hw, GetTickCount64());
+}
+
 class SysBridgeClient {
 public:
     static SysBridgeClient& instance() {
@@ -237,6 +322,13 @@ public:
     }
 
     bool is_raw_secure_desktop_active() {
+        const SysDesktopShmHeader* fastHdr = m_fastShmHdr.load(std::memory_order_acquire);
+        if (fastHdr && fastHdr->magic == SYS_SHM_MAGIC) {
+            return fastHdr->secureDesktopActive.load(std::memory_order_acquire) != 0;
+        }
+        if (now_ms() < m_fastNextShmTryMs.load(std::memory_order_acquire)) {
+            return false;
+        }
         std::lock_guard<std::mutex> lk(m_mtx);
         ensure_shm_locked();
         if (m_shmHdr && m_shmHdr->magic == SYS_SHM_MAGIC) {
@@ -250,15 +342,21 @@ public:
         return is_raw_secure_desktop_active();
     }
 
+    bool is_fg_or_secure_elevated() {
+        if (is_secure_desktop_active()) return true;
+        return is_hwnd_elevated_cached(GetForegroundWindow());
+    }
+
     bool is_point_or_fg_elevated(int px, int py) {
         if (is_secure_desktop_active()) return true;
         HWND fg = GetForegroundWindow();
-        if (is_hwnd_elevated(fg)) return true;
+        if (is_hwnd_elevated_cached(fg)) return true;
         POINT pt{ px, py };
         HWND atPt = WindowFromPoint(pt);
         if (atPt) {
             HWND root = GetAncestor(atPt, GA_ROOT);
-            if (is_hwnd_elevated(root ? root : atPt)) return true;
+            HWND target = root ? root : atPt;
+            if (target != fg && is_hwnd_elevated_cached(target)) return true;
         }
         return false;
     }
@@ -363,6 +461,7 @@ private:
         int64_t now = now_ms();
         if (now - m_lastShmTryMs < 800) return false;
         m_lastShmTryMs = now;
+        m_fastNextShmTryMs.store(now + 800, std::memory_order_release);
 
         ensure_pipe_locked();
         if (m_pipe == INVALID_HANDLE_VALUE) return false;
@@ -388,10 +487,13 @@ private:
         }
         m_hMap = hMap;
         m_shmHdr = hdr;
+        m_fastShmHdr.store(hdr, std::memory_order_release);
         return true;
     }
 
     void close_shm_locked() {
+        m_fastShmHdr.store(nullptr, std::memory_order_release);
+        m_fastNextShmTryMs.store(0, std::memory_order_release);
         if (m_shmHdr) {
             UnmapViewOfFile(m_shmHdr);
             m_shmHdr = nullptr;
@@ -461,6 +563,8 @@ private:
     }
 
     std::atomic<bool> m_allowSecureControl{ true };
+    std::atomic<const SysDesktopShmHeader*> m_fastShmHdr{ nullptr };
+    std::atomic<int64_t> m_fastNextShmTryMs{ 0 };
     std::mutex m_mtx;
     HANDLE m_hMap = nullptr;
     const SysDesktopShmHeader* m_shmHdr = nullptr;
@@ -1745,8 +1849,19 @@ inline SysServiceHealth query_system_service_health() {
             svcExe = (sp != std::wstring::npos) ? raw.substr(0, sp) : raw;
         }
         h.service_bin_utf8 = wide_to_utf8(svcExe);
-        if (!curExeW.empty() && !svcExe.empty() && _wcsicmp(curExeW.c_str(), svcExe.c_str()) == 0) {
-            h.binary_matches_current_exe = true;
+        if (!curExeW.empty() && !svcExe.empty()) {
+            if (_wcsicmp(curExeW.c_str(), svcExe.c_str()) == 0) {
+                h.binary_matches_current_exe = true;
+            } else if (h.running && SysBridgeClient::instance().is_available()) {
+                std::wstring lowerCur = curExeW;
+                for (wchar_t& ch : lowerCur) {
+                    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+                    if (ch == L'/') ch = L'\\';
+                }
+                if (lowerCur.find(L"\\host-windows\\build\\desk2xr-host.exe") != std::wstring::npos) {
+                    h.binary_matches_current_exe = true;
+                }
+            }
         }
     }
 

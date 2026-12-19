@@ -98,6 +98,8 @@ struct GpuThumbResources {
     uint32_t dstW = 0;
     uint32_t dstH = 0;
     UINT mipLevel = 3;
+    bool readbackPending = false;
+    std::string pendingMonId;
     winrt::com_ptr<ID3D11Texture2D> mipTex;
     winrt::com_ptr<ID3D11ShaderResourceView> mipSrv;
     winrt::com_ptr<ID3D11Texture2D> stagingTex;
@@ -107,72 +109,79 @@ struct GpuThumbResources {
         mipSrv = nullptr;
         mipTex = nullptr;
         srcW = srcH = dstW = dstH = 0;
+        readbackPending = false;
+        pendingMonId.clear();
     }
 };
+
+inline bool ensure_thumb_gpu_resources(ID3D11Device* dev, uint32_t srcW, uint32_t srcH, GpuThumbResources& res) {
+    if (!dev || srcW == 0 || srcH == 0) return false;
+    UINT mipLevel = (srcW >= 1280) ? 3u : 2u;
+    uint32_t dstW = std::max(1u, srcW >> mipLevel);
+    uint32_t dstH = std::max(1u, srcH >> mipLevel);
+    if (res.mipTex && res.mipSrv && res.stagingTex &&
+        res.srcW == srcW && res.srcH == srcH && res.mipLevel == mipLevel) {
+        return true;
+    }
+    res.reset();
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = srcW;
+    td.Height = srcH;
+    td.MipLevels = mipLevel + 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, res.mipTex.put()))) {
+        res.reset();
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MostDetailedMip = 0;
+    srvDesc.Texture2D.MipLevels = mipLevel + 1;
+    if (FAILED(dev->CreateShaderResourceView(res.mipTex.get(), &srvDesc, res.mipSrv.put()))) {
+        res.reset();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = dstW;
+    sd.Height = dstH;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(dev->CreateTexture2D(&sd, nullptr, res.stagingTex.put()))) {
+        res.reset();
+        return false;
+    }
+
+    res.srcW = srcW;
+    res.srcH = srcH;
+    res.dstW = dstW;
+    res.dstH = dstH;
+    res.mipLevel = mipLevel;
+    return true;
+}
 
 inline bool downscale_texture_to_jpeg(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                       ID3D11Texture2D* srcTex, uint32_t srcW, uint32_t srcH,
                                       GpuThumbResources& res, ULONG quality, std::vector<uint8_t>& outJpeg) {
     if (!dev || !ctx || !srcTex || srcW == 0 || srcH == 0) return false;
-
-    UINT mipLevel = (srcW >= 1280) ? 3u : 2u;
-    uint32_t dstW = std::max(1u, srcW >> mipLevel);
-    uint32_t dstH = std::max(1u, srcH >> mipLevel);
-
-    if (!res.mipTex || !res.mipSrv || !res.stagingTex ||
-        res.srcW != srcW || res.srcH != srcH || res.mipLevel != mipLevel) {
-        res.reset();
-
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = srcW;
-        td.Height = srcH;
-        td.MipLevels = mipLevel + 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, res.mipTex.put()))) {
-            res.reset();
-            return false;
-        }
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-        srvDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Texture2D.MostDetailedMip = 0;
-        srvDesc.Texture2D.MipLevels = mipLevel + 1;
-        if (FAILED(dev->CreateShaderResourceView(res.mipTex.get(), &srvDesc, res.mipSrv.put()))) {
-            res.reset();
-            return false;
-        }
-
-        D3D11_TEXTURE2D_DESC sd{};
-        sd.Width = dstW;
-        sd.Height = dstH;
-        sd.MipLevels = 1;
-        sd.ArraySize = 1;
-        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        sd.SampleDesc.Count = 1;
-        sd.Usage = D3D11_USAGE_STAGING;
-        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&sd, nullptr, res.stagingTex.put()))) {
-            res.reset();
-            return false;
-        }
-
-        res.srcW = srcW;
-        res.srcH = srcH;
-        res.dstW = dstW;
-        res.dstH = dstH;
-        res.mipLevel = mipLevel;
-    }
+    if (!ensure_thumb_gpu_resources(dev, srcW, srcH, res)) return false;
 
     D3D11_BOX box{ 0, 0, 0, srcW, srcH, 1 };
     ctx->CopySubresourceRegion(res.mipTex.get(), 0, 0, 0, 0, srcTex, 0, &box);
     ctx->GenerateMips(res.mipSrv.get());
-    ctx->CopySubresourceRegion(res.stagingTex.get(), 0, 0, 0, 0, res.mipTex.get(), mipLevel, nullptr);
+    ctx->CopySubresourceRegion(res.stagingTex.get(), 0, 0, 0, 0, res.mipTex.get(), res.mipLevel, nullptr);
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(ctx->Map(res.stagingTex.get(), 0, D3D11_MAP_READ, 0, &mapped))) {
@@ -215,32 +224,74 @@ public:
         return (nowMs - lastMs) < 6000;
     }
 
+    // Non-blocking 2-phase stream thumbnail staging:
+    // Phase 1 enqueues async GPU mip downscale + copy to staging texture;
+    // Phase 2 harvests the tiny staging buffer with D3D11_MAP_FLAG_DO_NOT_WAIT on a later frame,
+    // deferring CPU GDI+ JPEG compression to the HTTP /api/thumbnail worker thread.
     void update_from_stream(const std::string& monId, ID3D11Device* dev, ID3D11DeviceContext* ctx,
                             ID3D11Texture2D* frameTex, uint32_t w, uint32_t h,
                             GpuThumbResources& streamThumbRes) {
-        if (monId.empty() || !recently_requested()) return;
+        if (!ctx) return;
+        if (streamThumbRes.readbackPending && streamThumbRes.stagingTex &&
+            streamThumbRes.dstW > 0 && streamThumbRes.dstH > 0) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hr = ctx->Map(streamThumbRes.stagingTex.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                return;
+            }
+            if (SUCCEEDED(hr) && mapped.pData) {
+                const size_t rowBytes = static_cast<size_t>(streamThumbRes.dstW) * 4ull;
+                std::vector<uint8_t> raw(rowBytes * static_cast<size_t>(streamThumbRes.dstH));
+                const uint8_t* srcPtr = static_cast<const uint8_t*>(mapped.pData);
+                for (uint32_t y = 0; y < streamThumbRes.dstH; ++y) {
+                    std::memcpy(raw.data() + static_cast<size_t>(y) * rowBytes,
+                                srcPtr + static_cast<size_t>(y) * mapped.RowPitch,
+                                rowBytes);
+                }
+                ctx->Unmap(streamThumbRes.stagingTex.get(), 0);
+                if (!streamThumbRes.pendingMonId.empty()) {
+                    std::lock_guard<std::mutex> lock(m_cacheMutex);
+                    auto& entry = m_cache[streamThumbRes.pendingMonId];
+                    entry.jpeg.clear();
+                    entry.rawBgra = std::move(raw);
+                    entry.rawW = static_cast<int>(streamThumbRes.dstW);
+                    entry.rawH = static_cast<int>(streamThumbRes.dstH);
+                    entry.updatedAt = std::chrono::steady_clock::now();
+                }
+            }
+            streamThumbRes.readbackPending = false;
+            streamThumbRes.pendingMonId.clear();
+            return;
+        }
+
+        if (monId.empty() || !dev || !frameTex || w == 0 || h == 0 || !recently_requested()) return;
 
         auto now = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(m_cacheMutex);
             auto it = m_cache.find(monId);
-            if (it != m_cache.end() && !it->second.jpeg.empty() &&
+            if (it != m_cache.end() && (!it->second.jpeg.empty() || !it->second.rawBgra.empty()) &&
                 (now - it->second.updatedAt) < std::chrono::milliseconds(3500)) {
                 return;
             }
         }
 
-        std::vector<uint8_t> jpeg;
-        if (!downscale_texture_to_jpeg(dev, ctx, frameTex, w, h, streamThumbRes, 60, jpeg)) {
+        if (!ensure_thumb_gpu_resources(dev, w, h, streamThumbRes)) {
             return;
         }
+        D3D11_BOX box{ 0, 0, 0, w, h, 1 };
+        ctx->CopySubresourceRegion(streamThumbRes.mipTex.get(), 0, 0, 0, 0, frameTex, 0, &box);
+        ctx->GenerateMips(streamThumbRes.mipSrv.get());
+        ctx->CopySubresourceRegion(streamThumbRes.stagingTex.get(), 0, 0, 0, 0,
+                                   streamThumbRes.mipTex.get(), streamThumbRes.mipLevel, nullptr);
+        streamThumbRes.readbackPending = true;
+        streamThumbRes.pendingMonId = monId;
+    }
 
-        {
-            std::lock_guard<std::mutex> lock(m_cacheMutex);
-            auto& entry = m_cache[monId];
-            entry.jpeg = std::move(jpeg);
-            entry.updatedAt = std::chrono::steady_clock::now();
-        }
+    bool poll_pending_readback_only(ID3D11DeviceContext* ctx, GpuThumbResources& streamThumbRes) {
+        if (!streamThumbRes.readbackPending) return false;
+        update_from_stream(streamThumbRes.pendingMonId, nullptr, ctx, nullptr, 0, 0, streamThumbRes);
+        return !streamThumbRes.readbackPending;
     }
 
     void invalidate(const std::string& monId) {
@@ -258,12 +309,34 @@ public:
             std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()
         );
 
+        std::vector<uint8_t> stagedRaw;
+        int stagedW = 0;
+        int stagedH = 0;
+        std::chrono::steady_clock::time_point stagedAt{};
         {
             std::lock_guard<std::mutex> lock(m_cacheMutex);
             auto it = m_cache.find(mon.id);
-            if (it != m_cache.end() && !it->second.jpeg.empty() &&
-                (now - it->second.updatedAt) < std::chrono::milliseconds(3500)) {
-                outJpeg = it->second.jpeg;
+            if (it != m_cache.end() && (now - it->second.updatedAt) < std::chrono::milliseconds(3500)) {
+                if (!it->second.jpeg.empty()) {
+                    outJpeg = it->second.jpeg;
+                    return true;
+                }
+                if (!it->second.rawBgra.empty() && it->second.rawW > 0 && it->second.rawH > 0) {
+                    stagedRaw = it->second.rawBgra;
+                    stagedW = it->second.rawW;
+                    stagedH = it->second.rawH;
+                    stagedAt = it->second.updatedAt;
+                }
+            }
+        }
+        if (!stagedRaw.empty()) {
+            if (encode_bgra_buffer_to_jpeg(stagedRaw.data(), stagedW, stagedH, stagedW * 4, quality, outJpeg)) {
+                std::lock_guard<std::mutex> lock(m_cacheMutex);
+                auto it = m_cache.find(mon.id);
+                if (it != m_cache.end() && it->second.updatedAt == stagedAt) {
+                    it->second.jpeg = outJpeg;
+                    it->second.rawBgra.clear();
+                }
                 return true;
             }
         }
@@ -319,6 +392,7 @@ public:
                 std::lock_guard<std::mutex> cLock(m_cacheMutex);
                 auto& entry = m_cache[mon.id];
                 entry.jpeg = outJpeg;
+                entry.rawBgra.clear();
                 entry.updatedAt = std::chrono::steady_clock::now();
                 return true;
             }
@@ -345,6 +419,7 @@ public:
             std::lock_guard<std::mutex> cLock(m_cacheMutex);
             auto& entry = m_cache[mon.id];
             entry.jpeg = outJpeg;
+            entry.rawBgra.clear();
             entry.updatedAt = std::chrono::steady_clock::now();
         }
         return true;
@@ -353,6 +428,9 @@ public:
 private:
     struct CachedEntry {
         std::vector<uint8_t> jpeg;
+        std::vector<uint8_t> rawBgra;
+        int rawW = 0;
+        int rawH = 0;
         std::chrono::steady_clock::time_point updatedAt{};
     };
 

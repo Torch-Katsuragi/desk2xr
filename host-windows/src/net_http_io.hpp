@@ -235,6 +235,50 @@ inline bool send_all(SOCKET s, const void* data, size_t len) {
     return true;
 }
 
+inline bool send_two_buffers(SOCKET s, const void* buf0, size_t len0, const void* buf1, size_t len1) {
+    if (len1 == 0 || !buf1) {
+        return send_all(s, buf0, len0);
+    }
+    if (len0 == 0 || !buf0) {
+        return send_all(s, buf1, len1);
+    }
+    const char* p0 = static_cast<const char*>(buf0);
+    const char* p1 = static_cast<const char*>(buf1);
+    size_t rem0 = len0;
+    size_t rem1 = len1;
+    while (rem0 > 0 || rem1 > 0) {
+        WSABUF bufs[2]{};
+        DWORD bufCount = 0;
+        if (rem0 > 0) {
+            bufs[bufCount].buf = const_cast<char*>(p0);
+            bufs[bufCount].len = static_cast<ULONG>(std::min<size_t>(rem0, 64u * 1024u * 1024u));
+            ++bufCount;
+        }
+        if (rem1 > 0) {
+            bufs[bufCount].buf = const_cast<char*>(p1);
+            bufs[bufCount].len = static_cast<ULONG>(std::min<size_t>(rem1, 64u * 1024u * 1024u));
+            ++bufCount;
+        }
+        DWORD bytesSent = 0;
+        if (WSASend(s, bufs, bufCount, &bytesSent, 0, nullptr, nullptr) == SOCKET_ERROR || bytesSent == 0) {
+            return false;
+        }
+        size_t adv = static_cast<size_t>(bytesSent);
+        if (rem0 > 0) {
+            size_t take0 = std::min(rem0, adv);
+            p0 += take0;
+            rem0 -= take0;
+            adv -= take0;
+        }
+        if (adv > 0 && rem1 > 0) {
+            size_t take1 = std::min(rem1, adv);
+            p1 += take1;
+            rem1 -= take1;
+        }
+    }
+    return true;
+}
+
 inline bool recv_exact(SOCKET s, void* dst, size_t len) {
     char* p = static_cast<char*>(dst);
     size_t got = 0;

@@ -23,7 +23,7 @@ object MonitorSettingsCoordinator {
         val hostName: String = "",
         val arOnlyMode: Boolean = false,
         val virtualCount: Int = 0,
-        val selectedFps: Int = 60,
+        val selectedFps: Int = 72,
         val selectedBitrateMbps: Int = 50,
         val selectedCodec: String = "hevc10",
         val monitors: List<MonitorItem> = emptyList(),

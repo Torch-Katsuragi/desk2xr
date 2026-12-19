@@ -107,6 +107,41 @@ private:
     bool m_active = false;
 };
 
+struct ScopedMmcssThreadQoS {
+    explicit ScopedMmcssThreadQoS(const wchar_t* taskName = L"Games") {
+        using AvSetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+        using AvRevertFn = BOOL(WINAPI*)(HANDLE);
+        static HMODULE avrtMod = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static AvSetFn pSet = avrtMod
+            ? reinterpret_cast<AvSetFn>(GetProcAddress(avrtMod, "AvSetMmThreadCharacteristicsW"))
+            : nullptr;
+        static AvRevertFn pRevert = avrtMod
+            ? reinterpret_cast<AvRevertFn>(GetProcAddress(avrtMod, "AvRevertMmThreadCharacteristics"))
+            : nullptr;
+        m_revertFn = pRevert;
+        if (pSet && taskName) {
+            DWORD taskIdx = 0;
+            m_handle = pSet(taskName, &taskIdx);
+        }
+    }
+
+    ~ScopedMmcssThreadQoS() {
+        if (m_handle && m_revertFn) {
+            m_revertFn(m_handle);
+        }
+    }
+
+    bool is_active() const { return m_handle != nullptr; }
+
+    ScopedMmcssThreadQoS(const ScopedMmcssThreadQoS&) = delete;
+    ScopedMmcssThreadQoS& operator=(const ScopedMmcssThreadQoS&) = delete;
+
+private:
+    using AvRevertFn = BOOL(WINAPI*)(HANDLE);
+    HANDLE m_handle = nullptr;
+    AvRevertFn m_revertFn = nullptr;
+};
+
 inline bool test_qos_helpers() {
     DWORD cls = GetPriorityClass(GetCurrentProcess());
     if ((cls & (ABOVE_NORMAL_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS)) == 0) {

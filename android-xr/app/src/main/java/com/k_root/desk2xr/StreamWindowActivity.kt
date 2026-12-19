@@ -177,6 +177,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private set
 
     @Volatile
+    var isHostCursorLocked: Boolean = false
+        private set
+
+    @Volatile
+    private var fastUdpGamepadSender: ((ByteArray) -> Boolean)? = null
+
+    @Volatile
     var isActivityStarted: Boolean = false
         private set
 
@@ -246,8 +253,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastUnclampedMotionMs = 0L
     private var cachedHasExternalMouse = false
     private var lastExtMouseCheckMs = 0L
+    private var cachedHasDirectPhysMouse = false
+    private var lastDirectPhysMouseCheckMs = 0L
+    private var isLocalPointerCaptured = false
+    private var localCapturedBtnMask = 0
+    private var localCapturedFracX = 0f
+    private var localCapturedFracY = 0f
+    private var localCapturedWheelAccumV = 0f
+    private var localCapturedWheelAccumH = 0f
     private val kbBridgeCursorListener: () -> Unit = {
-        mainHandler.post { refreshSurfacePointerIcon() }
+        mainHandler.post {
+            refreshSurfacePointerIcon()
+            syncLocalPointerCaptureState()
+        }
     }
 
     @Volatile
@@ -274,7 +292,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var srcId = "0"
     private var srcLabel = "Desk2XR"
     private var isPrimaryMonitorHint = false
-    private var reqFps = 60
+    private var reqFps = 72
     private var reqBitrate = 50_000_000
     @Volatile
     private var reqCodec = "h264"
@@ -297,7 +315,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         srcId = intent.getStringExtra("id") ?: "0"
         srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
         isPrimaryMonitorHint = intent.getBooleanExtra("is_primary", false)
-        reqFps = intent.getIntExtra("fps", 60)
+        reqFps = intent.getIntExtra("fps", 72)
         reqBitrate = intent.getIntExtra("bitrate", 50_000_000)
         reqCodec = intent.getStringExtra("codec") ?: "h264"
         initSrcW = intent.getIntExtra("srcWidth", 1920)
@@ -577,6 +595,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false
+        isHostCursorLocked = false
+        fastUdpGamepadSender = null
+        syncLocalPointerCaptureState()
         PcKeyboardBridge.refreshRemoteStreamFocusState()
         mainHandler.removeCallbacks(aspectAdaptRunnable)
         rawKeyPacerHandler.removeCallbacksAndMessages(this)
@@ -749,8 +770,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 isCrossStreamSelected = false
             }
             isEffectiveWindowFocused = enabled && !isFinishing && !isDestroyed && (hasWindowFocus() || isCrossStreamSelected) && !isSettingsOverlayVisible()
+            enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (isEffectiveWindowFocused) 1 else 0, 0f, 0f)
             PcKeyboardBridge.refreshRemoteStreamFocusState()
             refreshSurfacePointerIcon()
+            syncLocalPointerCaptureState()
             notifyStateChanged()
         }
     }
@@ -862,7 +885,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     fun enqueueGamepadSnapshot(slot: Int, payload16: ByteArray) {
         if (!isHostProtoV2 || stopFlag.get()) return
-        pendingGamepadBySlot[slot and 3].set(payload16)
+        val idx = slot and 3
+        val fastSender = fastUdpGamepadSender
+        if (fastSender != null && Looper.myLooper() != Looper.getMainLooper()) {
+            pendingGamepadBySlot[idx].set(null)
+            if (fastSender.invoke(payload16)) {
+                return
+            }
+        }
+        pendingGamepadBySlot[idx].set(payload16)
         sendQueue.offer(ByteArray(0))
     }
 
@@ -1108,6 +1139,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         isEffectiveWindowFocused = effectiveFocus && touchInputEnabled
         enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (isEffectiveWindowFocused) 1 else 0, 0f, 0f)
         PcKeyboardBridge.refreshRemoteStreamFocusState()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            syncLocalPointerCaptureState()
+        } else {
+            mainHandler.post { syncLocalPointerCaptureState() }
+        }
     }
 
     private fun markThisStreamInteracted() {
@@ -1155,6 +1191,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun shouldHideXrCursor(ev: MotionEvent? = null): Boolean {
         if (!touchInputEnabled || isSettingsOverlayVisible() || !hasRenderedFirstFrame.get()) return false
+        if (isHostCursorLocked && isEffectiveWindowFocused) return true
         if (!preferTouchMode) return true
         if (ev != null) return isHardwareMouseEvent(ev)
         return PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive && !PcKeyboardBridge.clipboardOnly
@@ -1197,6 +1234,21 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 return super.onResolvePointerIcon(event, pointerIndex)
             }
+
+            override fun onPointerCaptureChange(hasCapture: Boolean) {
+                super.onPointerCaptureChange(hasCapture)
+                isLocalPointerCaptured = hasCapture
+                if (!hasCapture) {
+                    localCapturedFracX = 0f
+                    localCapturedFracY = 0f
+                    localCapturedWheelAccumV = 0f
+                    localCapturedWheelAccumH = 0f
+                    if (localCapturedBtnMask != 0) {
+                        localCapturedBtnMask = 0
+                        handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+                    }
+                }
+            }
         }.apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1211,6 +1263,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             holder.addCallback(this@StreamWindowActivity)
         }
         attachVideoInputListeners(surfaceView)
+        attachCapturedPointerListener(surfaceView)
         rootFrame.addView(surfaceView)
 
         val waitBanner = TextView(this).apply {
@@ -1669,9 +1722,34 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         rootFrame.foreground?.invalidateSelf()
     }
 
+    private fun applyTargetSurfaceFrameRate(surf: Surface?) {
+        if (surf == null || !surf.isValid) return
+        val targetHz = reqFps.coerceIn(30, 120).toFloat()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                surf.setFrameRate(
+                    targetHz,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                )
+            } catch (_: Throwable) {
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surf.setFrameRate(
+                    targetHz,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         currentSurface = holder.surface
+        applyTargetSurfaceFrameRate(holder.surface)
         surfaceReady = true
+        syncLocalPointerCaptureState()
         if (netThread == null && !stopFlag.get()) {
             startStreamLoop()
         }
@@ -1679,11 +1757,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         currentSurface = holder.surface
+        applyTargetSurfaceFrameRate(holder.surface)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady = false
         currentSurface = null
+        syncLocalPointerCaptureState()
         releaseCodec()
     }
 
@@ -1747,11 +1827,6 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     surfaceView.requestFocus()
                 }
                 markThisStreamInteracted()
-                mainHandler.postDelayed({
-                    if (!isSettingsOverlayVisible() && !isFinishing && !isDestroyed) {
-                        pushWindowFocusState()
-                    }
-                }, 120L)
                 currentGestureIsTouch = preferTouchMode && !rightClickArmed && !hwMouse
                 val rawNx = (ev.getX(0) / w).coerceIn(0f, 1f)
                 val rawNy = (ev.getY(0) / h).coerceIn(0f, 1f)
@@ -2018,6 +2093,156 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return nonZero.coerceIn(-3600, 3600).toShort()
     }
 
+    private fun hasDirectLocalPhysicalMouseCached(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastDirectPhysMouseCheckMs < 1000L) {
+            return cachedHasDirectPhysMouse
+        }
+        lastDirectPhysMouseCheckMs = now
+        var found = false
+        for (id in InputDevice.getDeviceIds()) {
+            if (id <= 0) continue
+            val d = InputDevice.getDevice(id) ?: continue
+            if (d.isVirtual) continue
+            if ((d.vendorId == 6353 && d.productId == 20479) ||
+                d.name.contains("Desk2XR Spatial Mouse", ignoreCase = true)
+            ) {
+                continue
+            }
+            val hasMouse = d.supportsSource(InputDevice.SOURCE_MOUSE) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && d.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE))
+            val hasTouch = d.supportsSource(InputDevice.SOURCE_TOUCHPAD) ||
+                d.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)
+            if (hasMouse && !hasTouch) {
+                found = true
+                break
+            }
+        }
+        cachedHasDirectPhysMouse = found
+        return found
+    }
+
+    fun syncLocalPointerCaptureState() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !::surfaceView.isInitialized) return
+        val kbBridgeOwnsMouse = PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive && !PcKeyboardBridge.clipboardOnly
+        val wantCapture = !stopFlag.get() && !isFinishing && !isDestroyed &&
+            surfaceReady && isHostCursorLocked && isEffectiveWindowFocused &&
+            touchInputEnabled && !isSettingsOverlayVisible() &&
+            !kbBridgeOwnsMouse && hasDirectLocalPhysicalMouseCached()
+        if (wantCapture && !isLocalPointerCaptured) {
+            cancelCrossMonitorMouseDrag()
+            isLocalPointerCaptured = true
+            localCapturedBtnMask = 0
+            localCapturedFracX = 0f
+            localCapturedFracY = 0f
+            localCapturedWheelAccumV = 0f
+            localCapturedWheelAccumH = 0f
+            try {
+                if (!surfaceView.isFocused) {
+                    surfaceView.requestFocus()
+                }
+                surfaceView.requestPointerCapture()
+            } catch (_: Throwable) {
+                isLocalPointerCaptured = false
+            }
+        } else if (!wantCapture && isLocalPointerCaptured) {
+            isLocalPointerCaptured = false
+            localCapturedFracX = 0f
+            localCapturedFracY = 0f
+            localCapturedWheelAccumV = 0f
+            localCapturedWheelAccumH = 0f
+            try {
+                surfaceView.releasePointerCapture()
+            } catch (_: Throwable) {
+            }
+            if (localCapturedBtnMask != 0) {
+                localCapturedBtnMask = 0
+                handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+            }
+        }
+    }
+
+    private fun attachCapturedPointerListener(targetView: View) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        targetView.setOnCapturedPointerListener { _, ev ->
+            if (!touchInputEnabled || isSettingsOverlayVisible() || stopFlag.get() || isFinishing || isDestroyed) {
+                return@setOnCapturedPointerListener false
+            }
+            val bs = ev.buttonState
+            var btnMask = 0
+            if ((bs and MotionEvent.BUTTON_PRIMARY) != 0) btnMask = btnMask or 0x01
+            if ((bs and MotionEvent.BUTTON_SECONDARY) != 0) btnMask = btnMask or 0x02
+            if ((bs and MotionEvent.BUTTON_TERTIARY) != 0) btnMask = btnMask or 0x04
+            if ((bs and MotionEvent.BUTTON_BACK) != 0) btnMask = btnMask or 0x08
+            if ((bs and MotionEvent.BUTTON_FORWARD) != 0) btnMask = btnMask or 0x10
+
+            var dx = 0
+            var dy = 0
+            var wSteps = 0
+            var hwSteps = 0
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_SCROLL -> {
+                    localCapturedWheelAccumV += ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    localCapturedWheelAccumH += ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    val sv = localCapturedWheelAccumV.toInt()
+                    val sh = localCapturedWheelAccumH.toInt()
+                    if (sv != 0) {
+                        localCapturedWheelAccumV -= sv.toFloat()
+                        wSteps = sv.coerceIn(-64, 64)
+                    }
+                    if (sh != 0) {
+                        localCapturedWheelAccumH -= sh.toFloat()
+                        hwSteps = sh.coerceIn(-64, 64)
+                    }
+                }
+                else -> {
+                    val rx = ev.x
+                    val ry = ev.y
+                    if (rx.isFinite()) localCapturedFracX += rx
+                    if (ry.isFinite()) localCapturedFracY += ry
+                    dx = localCapturedFracX.toInt()
+                    dy = localCapturedFracY.toInt()
+                    if (dx != 0) localCapturedFracX -= dx.toFloat()
+                    if (dy != 0) localCapturedFracY -= dy.toFloat()
+                }
+            }
+            val btnChanged = btnMask != localCapturedBtnMask
+            localCapturedBtnMask = btnMask
+            if (btnChanged || dx != 0 || dy != 0 || wSteps != 0 || hwSteps != 0) {
+                handleForwardedRemoteRelativeMouse(btnMask, true, dx, dy, wSteps, hwSteps)
+            }
+            true
+        }
+    }
+
+    fun handleForwardedRemoteRelativeMouse(
+        btnMask: Int,
+        hasBtnMask: Boolean,
+        dx: Int,
+        dy: Int,
+        wheelSteps: Int,
+        hwheelSteps: Int,
+    ) {
+        if (stopFlag.get()) return
+        val isPureRelease = hasBtnMask && (btnMask and Desk2XRProtocol.REL_MOUSE_BTN_MASK) == 0 &&
+            dx == 0 && dy == 0 && wheelSteps == 0 && hwheelSteps == 0
+        if (!isPureRelease && (!isHostCursorLocked || !touchInputEnabled || isSettingsOverlayVisible() || isFinishing || isDestroyed)) {
+            return
+        }
+        val cleanMask = btnMask and Desk2XRProtocol.REL_MOUSE_BTN_MASK
+        if (wheelSteps != 0 && hwheelSteps != 0) {
+            val p1 = Desk2XRProtocol.packRelativeMouseParam(cleanMask, hasBtnMask, wheelSteps, false)
+            enqueueKdi(Desk2XRProtocol.CMD_MOUSE_REL, p1, dx.toFloat(), dy.toFloat())
+            val p2 = Desk2XRProtocol.packRelativeMouseParam(cleanMask, hasBtnMask, hwheelSteps, true)
+            enqueueKdi(Desk2XRProtocol.CMD_MOUSE_REL, p2, 0f, 0f)
+            return
+        }
+        val useHWheel = hwheelSteps != 0
+        val wVal = if (useHWheel) hwheelSteps else wheelSteps
+        val packed = Desk2XRProtocol.packRelativeMouseParam(cleanMask, hasBtnMask, wVal, useHWheel)
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_REL, packed, dx.toFloat(), dy.toFloat())
+    }
+
     private fun hasExternalMouseDeviceCached(): Boolean {
         if (PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive && !PcKeyboardBridge.clipboardOnly) {
             return true
@@ -2108,6 +2333,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun releaseLocalWindowHeldInputs(cancelTouchAndMouse: Boolean) {
+        if (localCapturedBtnMask != 0) {
+            localCapturedBtnMask = 0
+            localCapturedFracX = 0f
+            localCapturedFracY = 0f
+            localCapturedWheelAccumV = 0f
+            localCapturedWheelAccumH = 0f
+            handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+        }
         if (heldDispatchKeys.isNotEmpty()) {
             val snapshot = ArrayList(heldDispatchKeys.values)
             heldDispatchKeys.clear()
@@ -2157,6 +2390,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (normVk !in 1..254 && scanCode !in 1..255) return
         val normExt = isExt && scanCode != 0x2A && scanCode != 0x36 &&
             normVk != 0xA0 && normVk != 0xA1 && normVk != 0x10
+        val isJisToggle = normVk == 0x15 || normVk == 0x16 || normVk == 0x19 || normVk == 0x1A ||
+            normVk in 0xF0..0xF6 || scanCode == 0x29 || scanCode == 0x3A || scanCode == 0x70
+        if (!isJisToggle) {
+            if (!stopFlag.get() && !isFinishing && !isDestroyed) {
+                sendVkEvent(normVk, isDown, normExt, scanCode)
+            }
+            return
+        }
         val slot = if (scanCode in 1..255) {
             scanCode + (if (normExt) 256 else 0)
         } else {
@@ -2406,6 +2647,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         wasRestoredFromKill = false
                         needKeyframe = true
 
+                        val tcpInputSupported = Regex("(?im)^X-Desk2XR-Tcp-Input:\\s*1\\b").containsMatchIn(httpResp)
                         val udpMatch = Regex("(?im)^X-Desk2XR-Udp-Input:\\s*(\\d+),([0-9a-fA-F]{1,16})").find(httpResp)
                         val udpInputPort = udpMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
                         val udpInputKey = try {
@@ -2442,6 +2684,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         val pendingUdpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
                         val pendingTcpFeedback = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
                         val v2UdpSeqByChan = IntArray(Desk2XRProtocol.CHAN_COUNT) { 1 }
+                        val v2UdpGamepadSeq = AtomicInteger(1)
                         val v2TcpSeqByChan = LongArray(Desk2XRProtocol.CHAN_COUNT) { 1L }
                         val udpTargetAddr = if (!isUsbNow && udpInputPort > 0 && udpInputKey != 0L) {
                             try { InetAddress.getByName(hostIp) } catch (_: Exception) { null }
@@ -2496,21 +2739,169 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             if (udpTargetAddr != null && udpInputPort > 0 && udpInputKey != 0L) {
                                 try { udpSock = DatagramSocket() } catch (_: Exception) {}
                             }
+                            if (udpSock != null && udpTargetAddr != null && gamepadC2hKey != null) {
+                                val fastSock = udpSock
+                                fastUdpGamepadSender = fast@{ gpPayload ->
+                                    if (!udpVerified.get() || stopFlag.get() || !connAlive.get()) return@fast false
+                                    try {
+                                        val seq = v2UdpGamepadSeq.getAndIncrement()
+                                        val pkt2 = Desk2XRProtocol.buildKue2Packet(
+                                            gamepadC2hKey,
+                                            udpInputKey,
+                                            Desk2XRProtocol.DIR_C2H,
+                                            Desk2XRProtocol.CHAN_GAMEPAD,
+                                            Desk2XRProtocol.TYPE_GAMEPAD_STATE,
+                                            0,
+                                            seq,
+                                            gpPayload,
+                                        )
+                                        fastSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, udpInputPort))
+                                        true
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                }
+                            }
+                            var auxInputSock: Socket? = null
+                            var c2hOut: OutputStream = out
+                            var c2hAesKey = inputAesKey
+                            var c2hFbKey = fbKey
+                            var c2hDeckKey = deckKey
+                            var c2hGamepadKey = gamepadC2hKey
+                            var c2hControlKey = controlC2hKey
+                            if (isUsbNow && tcpInputSupported && udpInputKey != 0L) {
+                                try {
+                                    val aux = Socket()
+                                    try { aux.sendBufferSize = 32768 } catch (_: Exception) {}
+                                    aux.connect(InetSocketAddress(hostIp, hostPort), 800)
+                                    aux.tcpNoDelay = true
+                                    aux.soTimeout = 2000
+                                    val keyHex = java.lang.Long.toUnsignedString(udpInputKey, 16).padStart(16, '0')
+                                    val auxReq = (
+                                        "GET /input?key=$keyHex&token=$encTok HTTP/1.1\r\n" +
+                                            "Host: $hostIp:$hostPort\r\n" +
+                                            "X-Desk2XR-Input-Enc: aes256gcm\r\n" +
+                                            "X-Desk2XR-Proto: 2\r\n\r\n"
+                                        ).toByteArray(Charsets.US_ASCII)
+                                    val auxOs = aux.getOutputStream()
+                                    auxOs.write(auxReq)
+                                    auxOs.flush()
+                                    val auxIn = aux.getInputStream()
+                                    val auxHdrBuf = ByteArray(1024)
+                                    var auxHdrLen = 0
+                                    var auxDone = false
+                                    while (!auxDone && auxHdrLen < auxHdrBuf.size) {
+                                        val b = auxIn.read()
+                                        if (b < 0) break
+                                        auxHdrBuf[auxHdrLen++] = b.toByte()
+                                        if (auxHdrLen >= 4 &&
+                                            auxHdrBuf[auxHdrLen - 4] == '\r'.code.toByte() &&
+                                            auxHdrBuf[auxHdrLen - 3] == '\n'.code.toByte() &&
+                                            auxHdrBuf[auxHdrLen - 2] == '\r'.code.toByte() &&
+                                            auxHdrBuf[auxHdrLen - 1] == '\n'.code.toByte()
+                                        ) {
+                                            auxDone = true
+                                        }
+                                    }
+                                    val auxResp = String(auxHdrBuf, 0, auxHdrLen, Charsets.US_ASCII)
+                                    val auxNonce = Regex("(?im)^X-Desk2XR-Input-Nonce:\\s*([0-9a-fA-F]{32})")
+                                        .find(auxResp)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+                                    val auxProto2 = auxNonce.length == 32 &&
+                                        Regex("(?im)^X-Desk2XR-Proto:\\s*2\\b").containsMatchIn(auxResp)
+                                    val canAttachAux = auxDone && auxResp.contains("200 OK") &&
+                                        ((inputAesKey == null && auxNonce.isEmpty()) ||
+                                            (inputAesKey != null && auxNonce.length == 32 && (!negotiatedProtoV2 || auxProto2)))
+                                    if (canAttachAux) {
+                                        aux.soTimeout = 0
+                                        auxInputSock = aux
+                                        c2hOut = auxOs
+                                        if (auxNonce.length == 32) {
+                                            c2hAesKey = Desk2XRProtocol.deriveInputAesKey(token, auxNonce)
+                                            if (auxProto2) {
+                                                val auxV2Keys = Desk2XRProtocol.deriveV2SessionChannelKeys(
+                                                    token,
+                                                    auxNonce,
+                                                    Desk2XRProtocol.DIR_C2H,
+                                                )
+                                                c2hFbKey = auxV2Keys.getOrNull(Desk2XRProtocol.CHAN_FEEDBACK)
+                                                c2hDeckKey = auxV2Keys.getOrNull(Desk2XRProtocol.CHAN_DECK)
+                                                c2hGamepadKey = auxV2Keys.getOrNull(Desk2XRProtocol.CHAN_GAMEPAD)
+                                                c2hControlKey = auxV2Keys.getOrNull(Desk2XRProtocol.CHAN_CONTROL)
+                                            }
+                                        }
+                                        android.util.Log.i("Desk2XR", "Dedicated USB TCP input lane attached [$hostIp:$hostPort]")
+                                    } else {
+                                        try { aux.close() } catch (_: Exception) {}
+                                    }
+                                } catch (_: Exception) {
+                                }
+                            }
                             var udpPlainSeq = 0
                             var tcpCryptoSeq = 1L
+                            var lastReliableRelBtnMask = 0
                             val rawBatch = ArrayList<ByteArray>(128)
-                            val pktSize = if (inputAesKey != null) 40 else 16
-                            val tcpBatchBuf = ByteArray(128 * pktSize)
+                            var pktSize = if (c2hAesKey != null) 40 else 16
+                            val tcpBatchBuf = ByteArray(128 * 40)
                             val tcpEncTmp = ByteArray(40)
+                            val udpRelScratch = ByteArray(16)
                             val kuiBuf = ByteArray(if (inputAesKey != null) 44 else 32)
+                            fun writeC2h(buf: ByteArray, off: Int = 0, len: Int = buf.size, flushNow: Boolean = false) {
+                                try {
+                                    c2hOut.write(buf, off, len)
+                                    if (flushNow) c2hOut.flush()
+                                } catch (ioe: Exception) {
+                                    val failedAux = auxInputSock
+                                    if (failedAux != null && c2hOut !== out) {
+                                        android.util.Log.w("Desk2XR", "Dedicated USB input lane failed (${ioe.message}); falling back to primary stream socket")
+                                        auxInputSock = null
+                                        try { failedAux.close() } catch (_: Exception) {}
+                                        c2hOut = out
+                                        c2hAesKey = inputAesKey
+                                        c2hFbKey = fbKey
+                                        c2hDeckKey = deckKey
+                                        c2hGamepadKey = gamepadC2hKey
+                                        c2hControlKey = controlC2hKey
+                                        pktSize = if (c2hAesKey != null) 40 else 16
+                                        tcpCryptoSeq = 1L
+                                        v2TcpSeqByChan.fill(1L)
+                                        if (isEffectiveWindowFocused) {
+                                            enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, 1, 0f, 0f)
+                                        }
+                                        return
+                                    }
+                                    throw ioe
+                                }
+                            }
+                            fun flushC2h() {
+                                try {
+                                    c2hOut.flush()
+                                } catch (ioe: Exception) {
+                                    val failedAux = auxInputSock
+                                    if (failedAux != null && c2hOut !== out) {
+                                        auxInputSock = null
+                                        try { failedAux.close() } catch (_: Exception) {}
+                                        c2hOut = out
+                                        c2hAesKey = inputAesKey
+                                        c2hFbKey = fbKey
+                                        c2hDeckKey = deckKey
+                                        c2hGamepadKey = gamepadC2hKey
+                                        c2hControlKey = controlC2hKey
+                                        pktSize = if (c2hAesKey != null) 40 else 16
+                                        tcpCryptoSeq = 1L
+                                        v2TcpSeqByChan.fill(1L)
+                                        return
+                                    }
+                                    throw ioe
+                                }
+                            }
                             fun flushPendingGamepad() {
-                                if (gamepadC2hKey == null) return
+                                val gpTcpKey = c2hGamepadKey ?: return
                                 var flushedTcp = false
                                 for (gpSlot in 0 until 4) {
                                     val gpPayload = pendingGamepadBySlot[gpSlot].getAndSet(null) ?: continue
-                                    if (udpVerified.get() && udpSock != null && udpTargetAddr != null) {
+                                    if (gamepadC2hKey != null && udpVerified.get() && udpSock != null && udpTargetAddr != null) {
                                         try {
-                                            val seq = v2UdpSeqByChan[Desk2XRProtocol.CHAN_GAMEPAD]++
+                                            val seq = v2UdpGamepadSeq.getAndIncrement()
                                             val pkt2 = Desk2XRProtocol.buildKue2Packet(
                                                 gamepadC2hKey,
                                                 udpInputKey,
@@ -2528,7 +2919,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     }
                                     val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_GAMEPAD]++
                                     val pkt2 = Desk2XRProtocol.buildKde2Packet(
-                                        gamepadC2hKey,
+                                        gpTcpKey,
                                         Desk2XRProtocol.DIR_C2H,
                                         Desk2XRProtocol.CHAN_GAMEPAD,
                                         Desk2XRProtocol.TYPE_GAMEPAD_STATE,
@@ -2536,10 +2927,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         seq,
                                         gpPayload,
                                     )
-                                    out.write(pkt2)
+                                    writeC2h(pkt2)
                                     flushedTcp = true
                                 }
-                                if (flushedTcp) out.flush()
+                                if (flushedTcp) flushC2h()
                             }
                             try {
                                 while (!stopFlag.get() && connAlive.get() && !s.isClosed) {
@@ -2563,10 +2954,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         }
                                     }
                                     val fbTcp = pendingTcpFeedback.getAndSet(null)
-                                    if (fbTcp != null && fbKey != null) {
+                                    val curFbKey = c2hFbKey
+                                    if (fbTcp != null && curFbKey != null) {
                                         val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_FEEDBACK]++
                                         val pkt2 = Desk2XRProtocol.buildKde2Packet(
-                                            fbKey,
+                                            curFbKey,
                                             Desk2XRProtocol.DIR_C2H,
                                             Desk2XRProtocol.CHAN_FEEDBACK,
                                             Desk2XRProtocol.TYPE_FEEDBACK_METRICS,
@@ -2574,16 +2966,16 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                             seq,
                                             fbTcp,
                                         )
-                                        out.write(pkt2)
-                                        out.flush()
+                                        writeC2h(pkt2, flushNow = true)
                                     }
                                     var flushedDeck = false
                                     while (true) {
                                         val item = deckPacketQueue.poll() ?: break
-                                        if (deckKey != null) {
+                                        val curDeckKey = c2hDeckKey
+                                        if (curDeckKey != null) {
                                             val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_DECK]++
                                             val pkt2 = Desk2XRProtocol.buildKde2Packet(
-                                                deckKey,
+                                                curDeckKey,
                                                 Desk2XRProtocol.DIR_C2H,
                                                 Desk2XRProtocol.CHAN_DECK,
                                                 item.first,
@@ -2591,18 +2983,19 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                                 seq,
                                                 item.second,
                                             )
-                                            out.write(pkt2)
+                                            writeC2h(pkt2)
                                             flushedDeck = true
                                         }
                                     }
-                                    if (flushedDeck) out.flush()
+                                    if (flushedDeck) flushC2h()
                                     var flushedCtrl = false
                                     while (true) {
                                         val cItem = controlPacketQueue.poll() ?: break
-                                        if (controlC2hKey != null) {
+                                        val curCtrlKey = c2hControlKey
+                                        if (curCtrlKey != null) {
                                             val seq = v2TcpSeqByChan[Desk2XRProtocol.CHAN_CONTROL]++
                                             val pkt2 = Desk2XRProtocol.buildKde2Packet(
-                                                controlC2hKey,
+                                                curCtrlKey,
                                                 Desk2XRProtocol.DIR_C2H,
                                                 Desk2XRProtocol.CHAN_CONTROL,
                                                 cItem.first,
@@ -2610,11 +3003,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                                 seq,
                                                 cItem.second,
                                             )
-                                            out.write(pkt2)
+                                            writeC2h(pkt2)
                                             flushedCtrl = true
                                         }
                                     }
-                                    if (flushedCtrl) out.flush()
+                                    if (flushedCtrl) flushC2h()
                                     flushPendingGamepad()
                                     val first = sendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                                     flushPendingGamepad()
@@ -2636,19 +3029,52 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         ) {
                                             continue
                                         }
-                                        if (cmd == Desk2XRProtocol.CMD_MOUSE_MOVE && udpVerified.get() && udpSock != null && udpTargetAddr != null) {
+                                        if (cmd == Desk2XRProtocol.CMD_MOUSE_REL &&
+                                            i + 1 < count &&
+                                            Desk2XRProtocol.peekKdiCmd(rawBatch[i + 1]) == Desk2XRProtocol.CMD_MOUSE_REL
+                                        ) {
+                                            val b0 = Desk2XRProtocol.peekKdiBtnOrDelta(pkt)
+                                            val b1 = Desk2XRProtocol.peekKdiBtnOrDelta(rawBatch[i + 1])
+                                            if (b0 == b1 && (b0 ushr 8) == 0) {
+                                                StreamWireCodec.addKdiFloatsInPlace(rawBatch[i + 1], pkt)
+                                                continue
+                                            }
+                                        }
+                                        var allowUdpKdi = (cmd == Desk2XRProtocol.CMD_MOUSE_MOVE)
+                                        if (cmd == Desk2XRProtocol.CMD_MOUSE_REL) {
+                                            val bd = Desk2XRProtocol.peekKdiBtnOrDelta(pkt)
+                                            val hasBtn = (bd and Desk2XRProtocol.REL_MOUSE_HAS_BTN_MASK) != 0
+                                            val btnMask = bd and Desk2XRProtocol.REL_MOUSE_BTN_MASK
+                                            val hasWheel = (bd ushr 8) != 0
+                                            val btnChanged = hasBtn && (btnMask != lastReliableRelBtnMask)
+                                            if (btnChanged) {
+                                                lastReliableRelBtnMask = btnMask
+                                            }
+                                            allowUdpKdi = !btnChanged && !hasWheel
+                                        }
+                                        if (allowUdpKdi && udpVerified.get() && udpSock != null && udpTargetAddr != null) {
                                             try {
+                                                val udpPkt = if (cmd == Desk2XRProtocol.CMD_MOUSE_REL) {
+                                                    System.arraycopy(pkt, 0, udpRelScratch, 0, 16)
+                                                    val cleanBd = Desk2XRProtocol.peekKdiBtnOrDelta(udpRelScratch) and
+                                                        (Desk2XRProtocol.REL_MOUSE_HAS_BTN_MASK or Desk2XRProtocol.REL_MOUSE_BTN_MASK).inv()
+                                                    udpRelScratch[6] = (cleanBd and 0xFF).toByte()
+                                                    udpRelScratch[7] = ((cleanBd ushr 8) and 0xFF).toByte()
+                                                    udpRelScratch
+                                                } else {
+                                                    pkt
+                                                }
                                                 val udpBytes = if (inputAesKey != null) {
                                                     Desk2XRProtocol.buildKuePacket(
                                                         inputAesKey,
                                                         udpInputKey,
                                                         udpCryptoSeq.getAndIncrement(),
-                                                        pkt,
+                                                        udpPkt,
                                                         kuiBuf,
                                                     )
                                                 } else {
                                                     udpPlainSeq++
-                                                    Desk2XRProtocol.buildKuiPacket(udpInputKey, udpPlainSeq, pkt, kuiBuf)
+                                                    Desk2XRProtocol.buildKuiPacket(udpInputKey, udpPlainSeq, udpPkt, kuiBuf)
                                                 }
                                                 udpSock.send(DatagramPacket(udpBytes, udpBytes.size, udpTargetAddr, udpInputPort))
                                                 continue
@@ -2656,11 +3082,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                             }
                                         }
                                         if (tcpLen + pktSize > tcpBatchBuf.size) {
-                                            out.write(tcpBatchBuf, 0, tcpLen)
+                                            writeC2h(tcpBatchBuf, 0, tcpLen)
                                             tcpLen = 0
                                         }
-                                        if (inputAesKey != null) {
-                                            Desk2XRProtocol.buildKdePacket(inputAesKey, tcpCryptoSeq++, pkt, tcpEncTmp)
+                                        val curAes = c2hAesKey
+                                        if (curAes != null) {
+                                            Desk2XRProtocol.buildKdePacket(curAes, tcpCryptoSeq++, pkt, tcpEncTmp)
                                             System.arraycopy(tcpEncTmp, 0, tcpBatchBuf, tcpLen, 40)
                                         } else {
                                             System.arraycopy(pkt, 0, tcpBatchBuf, tcpLen, 16)
@@ -2668,13 +3095,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         tcpLen += pktSize
                                     }
                                     if (tcpLen > 0) {
-                                        out.write(tcpBatchBuf, 0, tcpLen)
-                                        out.flush()
+                                        writeC2h(tcpBatchBuf, 0, tcpLen, flushNow = true)
                                     }
                                 }
                             } catch (_: Exception) {
                             } finally {
+                                fastUdpGamepadSender = null
+                                try { auxInputSock?.close() } catch (_: Exception) {}
                                 try { udpSock?.close() } catch (_: Exception) {}
+                                if (!stopFlag.get() && connAlive.get() && !s.isClosed) {
+                                    try { s.close() } catch (_: Exception) {}
+                                }
                             }
                         }.apply { isDaemon = true; start() }
                         sendThread = localSendThread
@@ -2817,6 +3248,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                             sessionPackets++
 
+                            val cursorLockedNow = (flags and Desk2XRProtocol.FLAG_CURSOR_LOCKED) != 0
+                            if (cursorLockedNow != isHostCursorLocked) {
+                                isHostCursorLocked = cursorLockedNow
+                                PcKeyboardBridge.refreshRemoteStreamFocusState()
+                                mainHandler.post {
+                                    refreshSurfacePointerIcon()
+                                    syncLocalPointerCaptureState()
+                                }
+                            }
                             val isKey = (flags and Desk2XRProtocol.FLAG_KEYFRAME) != 0
                             val resChanged = (flags and Desk2XRProtocol.FLAG_RES_CHANGED) != 0
                             val isHevc = (flags and Desk2XRProtocol.FLAG_HEVC) != 0
@@ -2919,6 +3359,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         pendingUdpFeedback.set(fbBytes)
                                     } else {
                                         pendingTcpFeedback.set(fbBytes)
+                                    }
+                                    if (sendQueue.isEmpty()) {
+                                        sendQueue.offer(ByteArray(0))
                                     }
                                     fbAccumBytes = 0
                                     fbAccumFrames = 0
@@ -3026,6 +3469,15 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 } finally {
                     connAlive.set(false)
+                    fastUdpGamepadSender = null
+                    if (isHostCursorLocked) {
+                        isHostCursorLocked = false
+                        PcKeyboardBridge.refreshRemoteStreamFocusState()
+                        mainHandler.post {
+                            refreshSurfacePointerIcon()
+                            syncLocalPointerCaptureState()
+                        }
+                    }
                     try { sock?.close() } catch (_: Exception) {}
                     if (streamSocket === sock) {
                         streamSocket = null
@@ -3466,6 +3918,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun applyLowLatencyFormat(fmt: MediaFormat, decoderName: String) {
         fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, reqFps.coerceIn(30, 120))
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
         fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
         fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -3658,6 +4111,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun onCodecConfigured(w: Int, h: Int) {
         mainHandler.post {
+            applyTargetSurfaceFrameRate(currentSurface)
             surfaceView.holder.setFixedSize(w, h)
             updateSurfaceAspectRatio()
             if (pendingQualitySwitchToast) {

@@ -145,26 +145,34 @@ inline int run_self_test() {
 
         int keyCount = 0;
         int totalFrames = 0;
+        int directFrames = 0;
         double totalMs = 0.0;
         for (int i = 0; i < 20; ++i) {
-            cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), tex, w, h, seq);
+            ID3D11Texture2D* directTex = (i % 2 == 0) ? enc.direct_bgra_input_texture(w, h) : nullptr;
+            bool usedDirect = false;
+            cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), tex, w, h, seq,
+                                  directTex, w, h, &usedDirect);
             auto t0 = std::chrono::steady_clock::now();
             EncodedFrame ef;
-            if (enc.encode_bgra(tex.get(), w, h, static_cast<uint64_t>(i) * 16666ULL, ef)) {
+            bool okEnc = usedDirect
+                ? enc.encode_precopied_input(static_cast<uint64_t>(i) * 16666ULL, ef)
+                : enc.encode_bgra(tex.get(), w, h, static_cast<uint64_t>(i) * 16666ULL, ef);
+            if (okEnc) {
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 totalMs += ms;
                 totalFrames++;
+                if (usedDirect) directFrames++;
                 if (ef.is_keyframe) keyCount++;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
 
-        std::printf("PASS [%s]: %ux%u -> enc %ux%u | codec=%s | encoder=%s | hw=%s | frames=%d/20 | keyframes=%d | avg=%.2f ms/frame\n",
+        std::printf("PASS [%s]: %ux%u -> enc %ux%u | codec=%s | encoder=%s | hw=%s | frames=%d/20 (direct=%d) | keyframes=%d | avg=%.2f ms/frame\n",
                     label, w, h, enc.enc_width(), enc.enc_height(),
                     enc.is_av1() ? "AV1" : (enc.is_10bit() ? "HEVC10" : (enc.is_hevc() ? "HEVC" : "H264")),
                     enc.encoder_name().c_str(),
                     enc.is_hardware() ? "true" : "false",
-                    totalFrames, keyCount, totalFrames > 0 ? totalMs / totalFrames : 0.0);
+                    totalFrames, directFrames, keyCount, totalFrames > 0 ? totalMs / totalFrames : 0.0);
         return totalFrames >= 10 && keyCount >= 1;
     };
 
@@ -914,7 +922,28 @@ inline int run_self_test() {
                          staticLanAbr.current_bitrate());
             return 41;
         }
-        std::printf("PASS [TailscaleABR]: CGNAT detection, tier escalation, BDP gating, full 50Mbps AIMD recovery, and static-desktop guard verified\n");
+
+        // Empty-pipe Wi-Fi radio scan jitter (rtt=31ms, inFlight=0..1.2KB, decode_queue_depth=1) must NOT collapse LAN 50Mbps
+        StreamAbrController jitterLanAbr(false, 50000000u, 50000000u, StreamAbrController::TIER_LAN, false);
+        SocketTcpSnapshot baseLanTcp{ true, 3100u, 2800u, 0u, 10u };
+        jitterLanAbr.evaluate_bitrate(simNow, baseLanTcp, 0.06, true, 50000000u, outBr);
+        D2xFeedbackPayload jitterFb{};
+        jitterFb.interval_ms = 120u;
+        jitterFb.rx_bytes_delta = 120000u;
+        jitterFb.owd_slope_us_per_s = 45000;
+        jitterFb.decode_queue_depth = 1u;
+        for (int i = 0; i < 4; ++i) {
+            simNow += std::chrono::milliseconds(550);
+            SocketTcpSnapshot wifiScanTcp{ true, 31647u, 2800u, 1200u, 10u };
+            jitterLanAbr.on_client_feedback(jitterFb, simNow);
+            jitterLanAbr.evaluate_bitrate(simNow, wifiScanTcp, 0.07, true, 50000000u, outBr);
+        }
+        if (jitterLanAbr.current_bitrate() != 50000000u) {
+            std::fprintf(stderr, "FAIL [TailscaleABR]: empty-pipe Wi-Fi jitter falsely cut LAN bitrate to %u bps\n",
+                         jitterLanAbr.current_bitrate());
+            return 41;
+        }
+        std::printf("PASS [TailscaleABR]: CGNAT detection, tier escalation, BDP gating, full 50Mbps AIMD recovery, static-desktop & Wi-Fi jitter guards verified\n");
     }
 
     // XrView reverse streaming components self-test
@@ -1206,6 +1235,180 @@ inline int run_self_test() {
         }
 
         std::printf("PASS [CrashRecoveryFailSafe]: non-inheritable SDDL restore lock, system-agent hook, and crash-guard handshake verified\n");
+    }
+
+    // Zero-toggle FPS relative mouse, KVM raw 1:1 sensor scaling, HWND elevation cache, MMCSS, and WSASend scatter-gather self-tests
+    {
+        // 1. evaluate_stream_cursor_locked truth table
+        if (!evaluate_stream_cursor_locked(true, false, false, true, 0, true, true, false) ||
+            !evaluate_stream_cursor_locked(true, false, false, true, CURSOR_SHOWING, false, true, false) ||
+            evaluate_stream_cursor_locked(true, false, false, true, CURSOR_SHOWING, true, true, false) ||
+            evaluate_stream_cursor_locked(false, false, false, true, 0, true, true, false) ||
+            evaluate_stream_cursor_locked(true, true, false, true, 0, true, true, false) ||
+            evaluate_stream_cursor_locked(true, false, true, true, 0, true, true, false) ||
+            evaluate_stream_cursor_locked(true, false, false, false, 0, false, true, false) ||
+            evaluate_stream_cursor_locked(true, false, false, true, CURSOR_SUPPRESSED, true, true, false) ||
+            evaluate_stream_cursor_locked(true, false, false, true, 0, true, false, false) ||
+            evaluate_stream_cursor_locked(true, false, false, true, 0, true, true, true)) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: evaluate_stream_cursor_locked truth table mismatch\n");
+            return 69;
+        }
+
+        // 2. build_relative_mouse_inputs (no MOUSEEVENTF_ABSOLUTE, 5-button transitions, wheel/hwheel)
+        uint8_t heldMask = 0;
+        INPUT inps[8]{};
+        UINT n = build_relative_mouse_inputs(
+            pack_relative_mouse_param(0x1B, true, -2, false), // L + R + X1 + X2 + wheel -2
+            -37.0f, 19.0f, heldMask, inps);
+        if (n != 6 || heldMask != 0x1Bu ||
+            (inps[0].mi.dwFlags & MOUSEEVENTF_ABSOLUTE) != 0 ||
+            inps[0].mi.dwFlags != MOUSEEVENTF_MOVE ||
+            inps[0].mi.dx != -37 || inps[0].mi.dy != 19 ||
+            inps[1].mi.dwFlags != MOUSEEVENTF_LEFTDOWN ||
+            inps[2].mi.dwFlags != MOUSEEVENTF_RIGHTDOWN ||
+            inps[3].mi.dwFlags != MOUSEEVENTF_XDOWN || inps[3].mi.mouseData != XBUTTON1 ||
+            inps[4].mi.dwFlags != MOUSEEVENTF_XDOWN || inps[4].mi.mouseData != XBUTTON2 ||
+            inps[5].mi.dwFlags != MOUSEEVENTF_WHEEL ||
+            static_cast<int32_t>(inps[5].mi.mouseData) != -2 * WHEEL_DELTA) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: build_relative_mouse_inputs press/move/wheel mismatch (n=%u)\n", n);
+            return 70;
+        }
+        // Motion-only packet without HAS_BTN_MASK must preserve heldMask untouched
+        UINT nMoveOnly = build_relative_mouse_inputs(pack_relative_mouse_param(0, false, 0, false), 12.0f, -5.0f, heldMask, inps);
+        if (nMoveOnly != 1 || heldMask != 0x1Bu || inps[0].mi.dx != 12 || inps[0].mi.dy != -5) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: motion-only packet corrupted heldMask\n");
+            return 71;
+        }
+        // Release all buttons + horizontal wheel +1
+        UINT nRel = build_relative_mouse_inputs(pack_relative_mouse_param(0, true, 1, true), 0.0f, 0.0f, heldMask, inps);
+        if (nRel != 5 || heldMask != 0 ||
+            inps[0].mi.dwFlags != MOUSEEVENTF_LEFTUP ||
+            inps[1].mi.dwFlags != MOUSEEVENTF_RIGHTUP ||
+            inps[2].mi.dwFlags != MOUSEEVENTF_XUP || inps[2].mi.mouseData != XBUTTON1 ||
+            inps[3].mi.dwFlags != MOUSEEVENTF_XUP || inps[3].mi.mouseData != XBUTTON2 ||
+            inps[4].mi.dwFlags != MOUSEEVENTF_HWHEEL ||
+            static_cast<int32_t>(inps[4].mi.mouseData) != WHEEL_DELTA) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: button release / hwheel mismatch (n=%u mask=0x%X)\n", nRel, heldMask);
+            return 72;
+        }
+
+        // 3. KDK_CMD_REMOTE_MOUSE_REL roundtrip & 1:1 raw FPS sensor scaling (no 1.5x UHID boost)
+        double rRemX = 0.0, rRemY = 0.0;
+        int rDx = 0, rDy = 0;
+        scale_raw_fps_mouse_delta(23, -11, 100, rRemX, rRemY, rDx, rDy);
+        if (rDx != 23 || rDy != -11) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: 100%% raw FPS mouse delta not 1:1 (%d,%d)\n", rDx, rDy);
+            return 73;
+        }
+        scale_raw_fps_mouse_delta(1, 0, 50, rRemX, rRemY, rDx, rDy);
+        int rDx2 = 0, rDy2 = 0;
+        scale_raw_fps_mouse_delta(1, 0, 50, rRemX, rRemY, rDx2, rDy2);
+        if (rDx != 0 || rDx2 != 1) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: 50%% sub-pixel remainder mismatch (%d, %d)\n", rDx, rDx2);
+            return 74;
+        }
+        std::string relPayload = encode_kdk_remote_mouse_rel_payload(-345, 678, -2, 1);
+        auto relKdk = serialize_kdk_packet(
+            KDK_CMD_REMOTE_MOUSE_REL,
+            static_cast<uint16_t>(KDI_REL_MOUSE_HAS_BTN_MASK | 0x03u),
+            relPayload);
+        KdkHeader relHdr{};
+        int16_t decDx = 0, decDy = 0;
+        int8_t decW = 0, decHw = 0;
+        if (!parse_kdk_header(relKdk.data(), relKdk.size(), relHdr) ||
+            relHdr.cmd != KDK_CMD_REMOTE_MOUSE_REL ||
+            relHdr.arg1 != (KDI_REL_MOUSE_HAS_BTN_MASK | 0x03u) ||
+            !decode_kdk_remote_mouse_rel_payload(
+                std::string(reinterpret_cast<const char*>(relKdk.data() + sizeof(KdkHeader)), relHdr.payloadLen),
+                decDx, decDy, decW, decHw) ||
+            decDx != -345 || decDy != 678 || decW != -2 || decHw != 1) {
+            std::fprintf(stderr, "FAIL [FpsRelativeMouse]: KDK_CMD_REMOTE_MOUSE_REL roundtrip failed\n");
+            return 75;
+        }
+
+        // 4. HwndElevationCache TTL verification (using Desktop HWND which belongs to another process)
+        static int s_elevResolveCalls = 0;
+        s_elevResolveCalls = 0;
+        auto fakeResolver = [](HWND, DWORD) -> bool {
+            ++s_elevResolveCalls;
+            return true;
+        };
+        HWND deskHw = GetShellWindow();
+        if (!deskHw) deskHw = GetDesktopWindow();
+        if (deskHw && IsWindow(deskHw)) {
+            DWORD deskPid = 0;
+            GetWindowThreadProcessId(deskHw, &deskPid);
+            if (deskPid != 0 && deskPid != GetCurrentProcessId()) {
+                HwndElevationCache cache;
+                bool r1 = cache.query(deskHw, 1000, fakeResolver);
+                bool r2 = cache.query(deskHw, 1200, fakeResolver);
+                bool r3 = cache.query(deskHw, 1300, fakeResolver); // >250ms from 1000 -> refresh
+                if (!r1 || !r2 || !r3 || s_elevResolveCalls != 2) {
+                    std::fprintf(stderr, "FAIL [HwndElevationCache]: expected 2 resolver calls, got %d\n", s_elevResolveCalls);
+                    return 76;
+                }
+            }
+        }
+
+        // 5. MMCSS "Games" QoS & WSASend send_two_buffers loopback verification
+        {
+            ScopedMmcssThreadQoS mmcss(L"Games");
+            SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (ls == INVALID_SOCKET) {
+                std::fprintf(stderr, "FAIL [ScatterGatherSend]: socket creation failed\n");
+                return 77;
+            }
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bindAddr.sin_port = 0;
+            int addrLen = sizeof(bindAddr);
+            if (bind(ls, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR ||
+                listen(ls, 1) == SOCKET_ERROR ||
+                getsockname(ls, reinterpret_cast<sockaddr*>(&bindAddr), &addrLen) == SOCKET_ERROR) {
+                closesocket(ls);
+                std::fprintf(stderr, "FAIL [ScatterGatherSend]: loopback bind/listen failed\n");
+                return 77;
+            }
+            SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (cs == INVALID_SOCKET || connect(cs, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
+                if (cs != INVALID_SOCKET) closesocket(cs);
+                closesocket(ls);
+                std::fprintf(stderr, "FAIL [ScatterGatherSend]: loopback connect failed\n");
+                return 77;
+            }
+            SOCKET as = accept(ls, nullptr, nullptr);
+            closesocket(ls);
+            if (as == INVALID_SOCKET) {
+                closesocket(cs);
+                std::fprintf(stderr, "FAIL [ScatterGatherSend]: loopback accept failed\n");
+                return 77;
+            }
+            Kdv2Header testHdr{};
+            testHdr.magic = KDV2_MAGIC;
+            testHdr.flags = KDV_FLAG_CURSOR_LOCKED | 1u;
+            testHdr.width = 2560;
+            testHdr.height = 1440;
+            testHdr.payload_len = 1024;
+            std::vector<uint8_t> testPayload(1024, 0xA5u);
+            testPayload[0] = 0x3Cu;
+            testPayload[1023] = 0xC3u;
+            bool sentOk = send_two_buffers(cs, &testHdr, sizeof(testHdr), testPayload.data(), testPayload.size());
+            Kdv2Header rxHdr{};
+            std::vector<uint8_t> rxPayload(1024, 0u);
+            bool rxOk = sentOk &&
+                        recv_exact(as, &rxHdr, sizeof(rxHdr)) &&
+                        recv_exact(as, rxPayload.data(), rxPayload.size());
+            closesocket(cs);
+            closesocket(as);
+            if (!rxOk || rxHdr.magic != KDV2_MAGIC || rxHdr.flags != (KDV_FLAG_CURSOR_LOCKED | 1u) ||
+                rxPayload != testPayload) {
+                std::fprintf(stderr, "FAIL [ScatterGatherSend]: WSASend header+payload verification failed\n");
+                return 78;
+            }
+            std::printf("PASS [FpsLowLatencyPath]: auto-cursor-lock, KDI_CMD_MOUSE_REL, KDK 1:1 raw mickeys, HWND cache, MMCSS=%d, and WSASend verified\n",
+                        mmcss.is_active() ? 1 : 0);
+        }
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

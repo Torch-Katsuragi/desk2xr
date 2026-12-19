@@ -222,6 +222,7 @@ object Desk2XRProtocol {
     const val FLAG_HOST_SHUTDOWN = 16
     const val FLAG_HOST_SHUTDOWN_CANCELLED = 32
     const val FLAG_AV1 = 256
+    const val FLAG_CURSOR_LOCKED = 512
 
     const val CMD_REQUEST_IDR: Short = 1
     const val CMD_MOUSE_MOVE: Short = 2
@@ -236,7 +237,12 @@ object Desk2XRProtocol {
     const val CMD_TOUCH_MOVE: Short = 11
     const val CMD_TOUCH_UP: Short = 12
     const val CMD_TOUCH_CANCEL: Short = 13
+    const val CMD_MOUSE_REL: Short = 14
     const val TOUCH_FLAG_FLUSH: Int = 0x0100
+
+    const val REL_MOUSE_BTN_MASK: Int = 0x001F
+    const val REL_MOUSE_HAS_BTN_MASK: Int = 0x0020
+    const val REL_MOUSE_HWHEEL_FLAG: Int = 0x0040
 
     fun discoverHosts(timeoutMs: Int = 1500): List<DiscoveredHost> {
         val found = LinkedHashMap<String, DiscoveredHost>()
@@ -1332,6 +1338,15 @@ object Desk2XRProtocol {
     ): ByteArray? = StreamWireCodec.decryptKde2Packet(key, dir, expectedChan, hdrAfterMagic16, seq, ctAndTag)
 
     fun peekKdiCmd(pkt: ByteArray): Short = StreamWireCodec.peekKdiCmd(pkt)
+
+    fun peekKdiBtnOrDelta(pkt: ByteArray): Int = StreamWireCodec.peekKdiBtnOrDelta(pkt)
+
+    fun packRelativeMouseParam(
+        btnMask: Int,
+        hasBtnMask: Boolean,
+        wheelSteps: Int = 0,
+        isHorizontalWheel: Boolean = false,
+    ): Short = StreamWireCodec.packRelativeMouseParam(btnMask, hasBtnMask, wheelSteps, isHorizontalWheel)
 
     fun readExact(input: BufferedInputStream, dst: ByteArray, len: Int = dst.size): Boolean =
         StreamWireCodec.readExact(input, dst, len)

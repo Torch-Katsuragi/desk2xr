@@ -328,6 +328,17 @@ private:
         };
         join_multicast_interfaces();
 
+        std::vector<std::string> cachedDiscAddrs;
+        auto lastDiscAddrTp = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+        auto get_cached_disc_addrs = [&]() -> const std::vector<std::string>& {
+            auto nowTp = std::chrono::steady_clock::now();
+            if (cachedDiscAddrs.empty() || (nowTp - lastDiscAddrTp) >= std::chrono::milliseconds(3000)) {
+                cachedDiscAddrs = get_local_ipv4_addresses();
+                lastDiscAddrTp = nowTp;
+            }
+            return cachedDiscAddrs;
+        };
+
         char buf[512];
         while (!m_stop.load()) {
             sockaddr_in from{};
@@ -392,6 +403,12 @@ private:
                                            plain.size() == sizeof(D2xGamepadPayload)) {
                                     D2xGamepadPayload gp{};
                                     std::memcpy(&gp, plain.data(), sizeof(gp));
+                                    uint8_t gpSlot = gp.slot & 3u;
+                                    uint32_t prevGpSeq = target->lastGamepadUdpSeq[gpSlot].load(std::memory_order_relaxed);
+                                    if (prevGpSeq != 0 && static_cast<int32_t>(u2h.seq - prevGpSeq) <= 0) {
+                                        continue;
+                                    }
+                                    target->lastGamepadUdpSeq[gpSlot].store(u2h.seq, std::memory_order_relaxed);
                                     if (target->streamSessionId != 0) {
                                         m_lastGamepadStreamId.store(target->streamSessionId, std::memory_order_relaxed);
                                     }
@@ -420,7 +437,7 @@ private:
                     KuiPacket kui{};
                     std::memcpy(&kui, buf, sizeof(kui));
                     if (kui.magic != KUI1_MAGIC || kui.session_key == 0 || kui.kdi.magic != KDI1_MAGIC ||
-                        (kui.kdi.cmd != 0 && kui.kdi.cmd != KDI_CMD_MOUSE_MOVE)) {
+                        (kui.kdi.cmd != 0 && kui.kdi.cmd != KDI_CMD_MOUSE_MOVE && kui.kdi.cmd != KDI_CMD_MOUSE_REL)) {
                         continue;
                     }
                     sessKey = kui.session_key;
@@ -454,7 +471,7 @@ private:
                         }
                         kdi.magic = KDI1_MAGIC;
                         std::memcpy(&kdi.cmd, plain12, 12);
-                        if (kdi.cmd != 0 && kdi.cmd != KDI_CMD_MOUSE_MOVE) {
+                        if (kdi.cmd != 0 && kdi.cmd != KDI_CMD_MOUSE_MOVE && kdi.cmd != KDI_CMD_MOUSE_REL) {
                             continue;
                         }
                     } else if (isEncrypted) {
@@ -464,6 +481,27 @@ private:
                     if (kdi.cmd == 0) {
                         static const char kAck[] = "KUI1OK";
                         sendto(m_udpSock, kAck, 6, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+                    } else if (kdi.cmd == KDI_CMD_MOUSE_REL) {
+                        uint32_t prev = target->lastSeq.load(std::memory_order_relaxed);
+                        if (isEncrypted || prev == 0 || static_cast<int32_t>(pktSeq - prev) > 0) {
+                            target->lastSeq.store(pktSeq, std::memory_order_relaxed);
+                            bool secNow = target->showingSecure.load(std::memory_order_relaxed);
+                            if (secNow && !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
+                                continue;
+                            }
+                            int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()
+                            ).count();
+                            target->lastInputMs.store(nowMs, std::memory_order_relaxed);
+                            TouchCursorVisibility::instance().on_explicit_mouse_input();
+                            // Strip button-state bits on unreliable UDP so reordered UDP motion
+                            // packets can never overwrite ordered TCP button press/release state.
+                            int16_t motionOnlyParam = static_cast<int16_t>(
+                                static_cast<uint16_t>(kdi.button_or_delta) &
+                                ~static_cast<uint16_t>(KDI_REL_MOUSE_HAS_BTN_MASK | KDI_REL_MOUSE_BTN_MASK)
+                            );
+                            target->relMouse.inject(motionOnlyParam, kdi.norm_x, kdi.norm_y);
+                        }
                     } else {
                         uint32_t prev = target->lastSeq.load(std::memory_order_relaxed);
                         if (isEncrypted || prev == 0 || static_cast<int32_t>(pktSeq - prev) > 0) {
@@ -504,7 +542,7 @@ private:
             }
             buf[n] = '\0';
             if (std::string(buf).find("DESK2XR_DISCOVER") != std::string::npos) {
-                auto addrs = get_local_ipv4_addresses();
+                const auto& addrs = get_cached_disc_addrs();
                 std::ostringstream oss;
                 oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                     << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
@@ -1360,6 +1398,15 @@ private:
             return;
         }
 
+        if (method == "GET" && path == "/input") {
+            std::string encHdr = ascii_lower_copy(extract_header_value(headerBlock, "x-desk2xr-input-enc"));
+            bool reqAesGcm = (encHdr.find("aes256gcm") != std::string::npos);
+            std::string protoHdr = extract_header_value(headerBlock, "x-desk2xr-proto");
+            bool reqProtoV2 = (!protoHdr.empty() && std::atoi(protoHdr.c_str()) >= 2);
+            handle_input_session(s, target, clientIp, authToken, reqAesGcm, reqProtoV2);
+            return;
+        }
+
         if (method == "GET" && path == "/audio") {
             handle_audio_session(s, target, clientIp);
             return;
@@ -1409,6 +1456,7 @@ private:
         RECT targetRect{};
         std::string targetDeviceName;
         std::string targetLogicalId;
+        int targetRefreshHz = 60;
 
         if (!isWindow) {
             auto mons = enumerate_monitors();
@@ -1418,6 +1466,7 @@ private:
                     targetRect = m.rect;
                     targetDeviceName = m.device_name;
                     targetLogicalId = m.id;
+                    targetRefreshHz = m.refresh_hz;
                     break;
                 }
             }
@@ -1428,6 +1477,7 @@ private:
                     targetRect = mons[idx].rect;
                     targetDeviceName = mons[idx].device_name;
                     targetLogicalId = mons[idx].id;
+                    targetRefreshHz = mons[idx].refresh_hz;
                 }
             }
             if (!targetHmon) {
@@ -1554,6 +1604,7 @@ private:
         okHdrOss << "HTTP/1.1 200 OK\r\n"
                  << "Content-Type: application/x-desk2xr-h264\r\n"
                  << "Cache-Control: no-cache\r\n"
+                 << "X-Desk2XR-Tcp-Input: 1\r\n"
                  << "X-Desk2XR-Udp-Input: " << m_udpPort << ","
                  << std::hex << std::setw(16) << std::setfill('0') << udpKey << std::dec << "\r\n";
         if (encEnabled) {
@@ -1564,7 +1615,6 @@ private:
         }
         okHdrOss << "\r\n";
         std::string okHdrStr = okHdrOss.str();
-        if (!send_all(s, okHdrStr.data(), okHdrStr.size())) return;
 
         std::atomic<bool> sessionAlive{ true };
         std::atomic<bool> forceIdrFlag{ false };
@@ -1575,6 +1625,7 @@ private:
         };
         auto udpTarget = std::make_shared<UdpStreamTarget>();
         udpTarget->key = udpKey;
+        udpTarget->authToken = authToken;
         udpTarget->abr = abr;
         udpTarget->isWindowStream.store(isWindow, std::memory_order_relaxed);
         udpTarget->useProtoV2.store(useProtoV2, std::memory_order_relaxed);
@@ -1610,6 +1661,7 @@ private:
 
         std::string streamKey = clientIp + "|" + type + "|" + id;
         std::atomic<bool> clientWindowFocused{ false };
+        std::atomic<bool> streamCursorLocked{ false };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         std::atomic<int64_t> unfocusedSinceMs{ 0 };
         HeldKeysTracker heldKeys;
@@ -1661,6 +1713,7 @@ private:
             std::mutex& mtx;
             std::vector<ActiveStream>& list;
             std::atomic<bool>& anyFocusedFlag;
+            std::atomic<bool>& anyFocusedCursorLockedFlag;
             std::atomic<bool>& alive;
             SOCKET sock;
             HeldKeysTracker& keys;
@@ -1676,6 +1729,8 @@ private:
                 if (udpTarget) {
                     udpTarget->alive.store(false);
                     udpTarget->clear_capture_wake_fn();
+                    udpTarget->clear_input_dispatchers_and_close_aux();
+                    udpTarget->relMouse.release_all();
                 }
                 bool anyVideoLeft = false;
                 if (registered) {
@@ -1687,15 +1742,20 @@ private:
                             list.end()
                         );
                         bool any = false;
+                        bool anyLocked = false;
                         for (const auto& a : list) {
                             if (a.isVideo && a.alive && a.alive->load()) {
                                 anyVideoLeft = true;
                                 if (a.isFocused && a.isFocused->load()) {
                                     any = true;
+                                    if (a.isCursorLocked && a.isCursorLocked->load()) {
+                                        anyLocked = true;
+                                    }
                                 }
                             }
                         }
                         anyFocusedFlag.store(any, std::memory_order_relaxed);
+                        anyFocusedCursorLockedFlag.store(anyLocked, std::memory_order_relaxed);
                     }
                     PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
@@ -1711,7 +1771,7 @@ private:
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, udpTarget };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, m_anyFocusedVideoStreamCursorLocked, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, udpTarget };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1720,12 +1780,232 @@ private:
                     shutdown(existing.sock, SD_BOTH);
                 }
             }
-            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, udpTarget });
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, &streamCursorLocked, udpTarget });
             refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
         }
 
+        auto processStreamV2Message = [&](uint8_t chan, uint16_t msgType, const std::vector<uint8_t>& plain) {
+            if (chan == D2X_CHAN_FEEDBACK &&
+                msgType == D2X_TYPE_FEEDBACK_METRICS &&
+                plain.size() == sizeof(D2xFeedbackPayload)) {
+                D2xFeedbackPayload fb{};
+                std::memcpy(&fb, plain.data(), sizeof(fb));
+                if (fb.rx_frames_delta > 0) {
+                    udpTarget->lastClientFrameAckMs.store(now_steady_ms(), std::memory_order_relaxed);
+                }
+                abr->on_client_feedback(fb);
+            } else if (chan == D2X_CHAN_DECK &&
+                       plain.size() == sizeof(D2xDeckPayload)) {
+                D2xDeckPayload dk{};
+                std::memcpy(&dk, plain.data(), sizeof(dk));
+                auto nowTp = std::chrono::steady_clock::now();
+                if (msgType == D2X_TYPE_DECK_ACTION) {
+                    m_deckCtrl.execute_action(dk.action_id, dk.latched_mods, dk.locked_mods, nowTp);
+                } else {
+                    m_deckCtrl.apply_state(dk.latched_mods, dk.locked_mods, nowTp);
+                }
+            } else if (chan == D2X_CHAN_GAMEPAD &&
+                       msgType == D2X_TYPE_GAMEPAD_STATE &&
+                       plain.size() == sizeof(D2xGamepadPayload)) {
+                D2xGamepadPayload gp{};
+                std::memcpy(&gp, plain.data(), sizeof(gp));
+                m_lastGamepadStreamId.store(streamSessionId, std::memory_order_relaxed);
+                m_gamepadCtrl.apply_snapshot(gp, std::chrono::steady_clock::now());
+            } else if (chan == D2X_CHAN_CONTROL &&
+                       msgType == D2X_TYPE_CTRL_SET_WIN_H_HOOK &&
+                       !plain.empty()) {
+                bool en = (plain[0] != 0);
+                m_auraWinHVoiceEnabled.store(en, std::memory_order_relaxed);
+                m_lastControlStreamId.store(streamSessionId, std::memory_order_relaxed);
+                if (en) {
+                    PcKeyboardBridgeSession::set_global_win_h_intercept(true, [this]() {
+                        m_auraVoiceTriggerSeq.fetch_add(1, std::memory_order_acq_rel);
+                    });
+                } else {
+                    PcKeyboardBridgeSession::set_global_win_h_intercept(false);
+                }
+            }
+        };
+
+        auto processStreamKdiPacket = [&](const KdiPacket& pkt) {
+            if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
+                forceIdrFlag.store(true);
+            } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
+                bool focusedNow = (pkt.button_or_delta != 0);
+                bool lockCleared = false;
+                if (focusedNow) {
+                    unfocusedSinceMs.store(0, std::memory_order_relaxed);
+                } else {
+                    unfocusedSinceMs.store(now_steady_ms(), std::memory_order_relaxed);
+                    m_touchInjector.cancel_session(streamSessionId);
+                    udpTarget->relMouse.release_all();
+                    lockCleared = streamCursorLocked.exchange(false, std::memory_order_acq_rel);
+                }
+                bool prevFocused = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                    prevFocused = clientWindowFocused.exchange(focusedNow);
+                    if (focusedNow) {
+                        lastStreamInputMs.store(now_steady_ms());
+                        std::string prefix = clientIp + "|";
+                        for (auto& other : m_activeStreams) {
+                            if (other.isVideo && other.isFocused && other.alive != &sessionAlive &&
+                                other.key.rfind(prefix, 0) == 0) {
+                                other.isFocused->store(false);
+                                if (other.isCursorLocked) {
+                                    other.isCursorLocked->store(false, std::memory_order_relaxed);
+                                }
+                                if (other.udpTarget) {
+                                    other.udpTarget->relMouse.release_all();
+                                }
+                            }
+                        }
+                    }
+                    refresh_any_video_stream_focused_locked();
+                }
+                if (prevFocused != focusedNow || lockCleared) {
+                    PcKeyboardBridgeSession::notify_stream_focus_changed();
+                }
+            } else if (pkt.cmd == KDI_CMD_MOUSE_REL) {
+                lastStreamInputMs.store(now_steady_ms());
+                if (streamShowingSecure.load(std::memory_order_relaxed) &&
+                    !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
+                    return;
+                }
+                TouchCursorVisibility::instance().on_explicit_mouse_input();
+                int16_t relParam = pkt.button_or_delta;
+                if (!streamCursorLocked.load(std::memory_order_acquire)) {
+                    uint16_t rawRel = static_cast<uint16_t>(relParam);
+                    if ((rawRel & KDI_REL_MOUSE_HAS_BTN_MASK) != 0 &&
+                        (rawRel & KDI_REL_MOUSE_BTN_MASK) != 0) {
+                        relParam = static_cast<int16_t>(rawRel & ~static_cast<uint16_t>(KDI_REL_MOUSE_BTN_MASK));
+                    }
+                }
+                uint8_t prevHeld = udpTarget->relMouse.held_mask();
+                udpTarget->relMouse.inject(relParam, pkt.norm_x, pkt.norm_y);
+                if (prevHeld != 0 && udpTarget->relMouse.held_mask() == 0) {
+                    m_deckCtrl.on_user_input_completed();
+                }
+            } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
+                lastStreamInputMs.store(now_steady_ms());
+                if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
+                    if (pkt.cmd == KDI_CMD_MOUSE_UP &&
+                        streamCursorLocked.load(std::memory_order_acquire) &&
+                        !streamShowingSecure.load(std::memory_order_relaxed)) {
+                        TouchCursorVisibility::instance().on_explicit_mouse_input();
+                        inject_mouse_button_up_in_place(pkt.button_or_delta);
+                        m_deckCtrl.on_user_input_completed();
+                        return;
+                    }
+                    bool allowEnumFallback = (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL);
+                    float inNx = pkt.norm_x;
+                    float inNy = pkt.norm_y;
+                    RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
+                    if (streamShowingSecure.load()) {
+                        std::lock_guard<std::mutex> lk(secureGeomMtx);
+                        map_norm_through_letterbox_to_rect(
+                            pkt.norm_x, pkt.norm_y,
+                            static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
+                            secureViewport, secureCapRect, inNx, inNy
+                        );
+                        liveRect = secureCapRect;
+                    } else if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_MOUSE_DOWN) {
+                        if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                        if (GetForegroundWindow() != targetHwnd) {
+                            if (!SetForegroundWindow(targetHwnd) && is_hwnd_elevated_cached(targetHwnd)) {
+                                SysBridgeClient::instance().focus_window(targetHwnd);
+                            }
+                        }
+                    }
+                    bool allowOut = !isWindow && !streamShowingSecure.load(std::memory_order_relaxed) &&
+                                    (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
+                    TouchCursorVisibility::instance().on_explicit_mouse_input();
+                    inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
+                    cap.wake();
+                    if (pkt.cmd == KDI_CMD_MOUSE_UP) {
+                        m_deckCtrl.on_user_input_completed();
+                    }
+                } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
+                    if (streamShowingSecure.load()) {
+                        int slotIdx = static_cast<int>(pkt.button_or_delta & 0xFF);
+                        if (slotIdx == 0 && SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
+                            float inNx = pkt.norm_x;
+                            float inNy = pkt.norm_y;
+                            RECT capRectCopy{};
+                            {
+                                std::lock_guard<std::mutex> lk(secureGeomMtx);
+                                map_norm_through_letterbox_to_rect(
+                                    pkt.norm_x, pkt.norm_y,
+                                    static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
+                                    secureViewport, secureCapRect, inNx, inNy
+                                );
+                                capRectCopy = secureCapRect;
+                            }
+                            uint16_t mouseCmd = KDI_CMD_MOUSE_MOVE;
+                            int16_t btn = 0;
+                            if (pkt.cmd == KDI_CMD_TOUCH_DOWN) { mouseCmd = KDI_CMD_MOUSE_DOWN; btn = 1; }
+                            else if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) { mouseCmd = KDI_CMD_MOUSE_UP; btn = 1; }
+                            TouchCursorVisibility::instance().on_explicit_mouse_input();
+                            inject_mouse_for_rect(mouseCmd, btn, inNx, inNy, capRectCopy, false);
+                            if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
+                                m_deckCtrl.on_user_input_completed();
+                            }
+                        }
+                        return;
+                    }
+                    bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);
+                    float inNx = pkt.norm_x;
+                    float inNy = pkt.norm_y;
+                    RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
+                    if (streamShowingSecure.load()) {
+                        std::lock_guard<std::mutex> lk(secureGeomMtx);
+                        map_norm_through_letterbox_to_rect(
+                            pkt.norm_x, pkt.norm_y,
+                            static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
+                            secureViewport, secureCapRect, inNx, inNy
+                        );
+                        liveRect = secureCapRect;
+                    } else if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_TOUCH_DOWN) {
+                        if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
+                        if (GetForegroundWindow() != targetHwnd) {
+                            if (!SetForegroundWindow(targetHwnd) && is_hwnd_elevated_cached(targetHwnd)) {
+                                SysBridgeClient::instance().focus_window(targetHwnd);
+                            }
+                        }
+                    }
+                    m_touchInjector.handle_packet(streamSessionId, pkt.cmd, pkt.button_or_delta,
+                                                  inNx, inNy, liveRect, m_displayMgr.topology_epoch());
+                    if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
+                        m_deckCtrl.on_user_input_completed();
+                    }
+                } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
+                    uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
+                    uint16_t vk = raw & 0xFFu;
+                    bool isDown = (raw & 0x0100u) != 0;
+                    bool isExt = (raw & 0x0200u) != 0;
+                    uint16_t rawScan = (pkt.norm_x > 0.5f && pkt.norm_x < 256.0f)
+                        ? static_cast<uint16_t>(pkt.norm_x + 0.5f)
+                        : 0u;
+                    inject_key_event(vk, isDown, isExt, heldKeys, rawScan);
+                    bool isModVk = (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                                    vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                                    vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                                    vk == VK_LWIN || vk == VK_RWIN);
+                    if (!isDown && !isModVk) {
+                        m_deckCtrl.on_user_input_completed();
+                    }
+                } else if (pkt.cmd == KDI_CMD_UNICODE_CHAR) {
+                    inject_unicode_unit(static_cast<uint16_t>(pkt.button_or_delta));
+                    m_deckCtrl.on_user_input_completed();
+                }
+            }
+        };
+        udpTarget->set_input_dispatchers(processStreamKdiPacket, processStreamV2Message);
+        if (!send_all(s, okHdrStr.data(), okHdrStr.size())) return;
+
         ScopedThreadQoS streamQos(THREAD_PRIORITY_ABOVE_NORMAL);
+        ScopedMmcssThreadQoS streamMmcss(L"Games");
         sessionGuard.readerThread = std::thread([&]() {
             ScopedThreadQoS inputReaderQos(THREAD_PRIORITY_HIGHEST);
             KdiPacket pkt{};
@@ -1755,46 +2035,7 @@ private:
                         if (auto* ch = tcpV2.channel(k2h.chan)) {
                             std::vector<uint8_t> plain;
                             if (ch->decrypt_kde2(k2h, ctAndTag.data(), ctAndTag.data() + k2h.payload_len, plain)) {
-                                if (k2h.chan == D2X_CHAN_FEEDBACK &&
-                                    k2h.type == D2X_TYPE_FEEDBACK_METRICS &&
-                                    plain.size() == sizeof(D2xFeedbackPayload)) {
-                                    D2xFeedbackPayload fb{};
-                                    std::memcpy(&fb, plain.data(), sizeof(fb));
-                                    if (fb.rx_frames_delta > 0) {
-                                        udpTarget->lastClientFrameAckMs.store(now_steady_ms(), std::memory_order_relaxed);
-                                    }
-                                    abr->on_client_feedback(fb);
-                                } else if (k2h.chan == D2X_CHAN_DECK &&
-                                           plain.size() == sizeof(D2xDeckPayload)) {
-                                    D2xDeckPayload dk{};
-                                    std::memcpy(&dk, plain.data(), sizeof(dk));
-                                    auto nowTp = std::chrono::steady_clock::now();
-                                    if (k2h.type == D2X_TYPE_DECK_ACTION) {
-                                        m_deckCtrl.execute_action(dk.action_id, dk.latched_mods, dk.locked_mods, nowTp);
-                                    } else {
-                                        m_deckCtrl.apply_state(dk.latched_mods, dk.locked_mods, nowTp);
-                                    }
-                                } else if (k2h.chan == D2X_CHAN_GAMEPAD &&
-                                           k2h.type == D2X_TYPE_GAMEPAD_STATE &&
-                                           plain.size() == sizeof(D2xGamepadPayload)) {
-                                    D2xGamepadPayload gp{};
-                                    std::memcpy(&gp, plain.data(), sizeof(gp));
-                                    m_lastGamepadStreamId.store(streamSessionId, std::memory_order_relaxed);
-                                    m_gamepadCtrl.apply_snapshot(gp, std::chrono::steady_clock::now());
-                                } else if (k2h.chan == D2X_CHAN_CONTROL &&
-                                           k2h.type == D2X_TYPE_CTRL_SET_WIN_H_HOOK &&
-                                           !plain.empty()) {
-                                    bool en = (plain[0] != 0);
-                                    m_auraWinHVoiceEnabled.store(en, std::memory_order_relaxed);
-                                    m_lastControlStreamId.store(streamSessionId, std::memory_order_relaxed);
-                                    if (en) {
-                                        PcKeyboardBridgeSession::set_global_win_h_intercept(true, [this]() {
-                                            m_auraVoiceTriggerSeq.fetch_add(1, std::memory_order_acq_rel);
-                                        });
-                                    } else {
-                                        PcKeyboardBridgeSession::set_global_win_h_intercept(false);
-                                    }
-                                }
+                                udpTarget->dispatch_v2(k2h.chan, k2h.type, plain);
                             }
                         }
                         continue;
@@ -1822,140 +2063,7 @@ private:
                     }
                     if (pkt.magic != KDI1_MAGIC) continue;
                 }
-                if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
-                    forceIdrFlag.store(true);
-                } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
-                    bool focusedNow = (pkt.button_or_delta != 0);
-                    if (focusedNow) {
-                        unfocusedSinceMs.store(0, std::memory_order_relaxed);
-                    } else {
-                        unfocusedSinceMs.store(now_steady_ms(), std::memory_order_relaxed);
-                        m_touchInjector.cancel_session(streamSessionId);
-                    }
-                    bool prevFocused = false;
-                    {
-                        std::lock_guard<std::mutex> lock(m_sessionsMutex);
-                        prevFocused = clientWindowFocused.exchange(focusedNow);
-                        if (focusedNow) {
-                            lastStreamInputMs.store(now_steady_ms());
-                            std::string prefix = clientIp + "|";
-                            for (auto& other : m_activeStreams) {
-                                if (other.isVideo && other.isFocused && other.alive != &sessionAlive &&
-                                    other.key.rfind(prefix, 0) == 0) {
-                                    other.isFocused->store(false);
-                                }
-                            }
-                        }
-                        refresh_any_video_stream_focused_locked();
-                    }
-                    if (prevFocused != focusedNow) {
-                        PcKeyboardBridgeSession::notify_stream_focus_changed();
-                    }
-                } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
-                    lastStreamInputMs.store(now_steady_ms());
-                    if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
-                        bool allowEnumFallback = (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL);
-                        float inNx = pkt.norm_x;
-                        float inNy = pkt.norm_y;
-                        RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
-                        if (streamShowingSecure.load()) {
-                            std::lock_guard<std::mutex> lk(secureGeomMtx);
-                            map_norm_through_letterbox_to_rect(
-                                pkt.norm_x, pkt.norm_y,
-                                static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
-                                secureViewport, secureCapRect, inNx, inNy
-                            );
-                            liveRect = secureCapRect;
-                        } else if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_MOUSE_DOWN) {
-                            if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                            if (GetForegroundWindow() != targetHwnd) {
-                                if (!SetForegroundWindow(targetHwnd) && is_hwnd_elevated(targetHwnd)) {
-                                    SysBridgeClient::instance().focus_window(targetHwnd);
-                                }
-                            }
-                        }
-                        bool allowOut = !isWindow && !streamShowingSecure.load(std::memory_order_relaxed) &&
-                                        (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
-                        TouchCursorVisibility::instance().on_explicit_mouse_input();
-                        inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
-                        cap.wake();
-                        if (pkt.cmd == KDI_CMD_MOUSE_UP) {
-                            m_deckCtrl.on_user_input_completed();
-                        }
-                    } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
-                        if (streamShowingSecure.load()) {
-                            int slotIdx = static_cast<int>(pkt.button_or_delta & 0xFF);
-                            if (slotIdx == 0 && SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
-                                float inNx = pkt.norm_x;
-                                float inNy = pkt.norm_y;
-                                RECT capRectCopy{};
-                                {
-                                    std::lock_guard<std::mutex> lk(secureGeomMtx);
-                                    map_norm_through_letterbox_to_rect(
-                                        pkt.norm_x, pkt.norm_y,
-                                        static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
-                                        secureViewport, secureCapRect, inNx, inNy
-                                    );
-                                    capRectCopy = secureCapRect;
-                                }
-                                uint16_t mouseCmd = KDI_CMD_MOUSE_MOVE;
-                                int16_t btn = 0;
-                                if (pkt.cmd == KDI_CMD_TOUCH_DOWN) { mouseCmd = KDI_CMD_MOUSE_DOWN; btn = 1; }
-                                else if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) { mouseCmd = KDI_CMD_MOUSE_UP; btn = 1; }
-                                TouchCursorVisibility::instance().on_explicit_mouse_input();
-                                inject_mouse_for_rect(mouseCmd, btn, inNx, inNy, capRectCopy, false);
-                                if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
-                                    m_deckCtrl.on_user_input_completed();
-                                }
-                            }
-                            continue;
-                        }
-                        bool allowEnumFallback = (pkt.cmd == KDI_CMD_TOUCH_DOWN);
-                        float inNx = pkt.norm_x;
-                        float inNy = pkt.norm_y;
-                        RECT liveRect = resolveRealtimeTargetRect(allowEnumFallback);
-                        if (streamShowingSecure.load()) {
-                            std::lock_guard<std::mutex> lk(secureGeomMtx);
-                            map_norm_through_letterbox_to_rect(
-                                pkt.norm_x, pkt.norm_y,
-                                static_cast<int>(secureStreamW.load()), static_cast<int>(secureStreamH.load()),
-                                secureViewport, secureCapRect, inNx, inNy
-                            );
-                            liveRect = secureCapRect;
-                        } else if (isWindow && IsWindow(targetHwnd) && pkt.cmd == KDI_CMD_TOUCH_DOWN) {
-                            if (IsIconic(targetHwnd)) ShowWindow(targetHwnd, SW_RESTORE);
-                            if (GetForegroundWindow() != targetHwnd) {
-                                if (!SetForegroundWindow(targetHwnd) && is_hwnd_elevated(targetHwnd)) {
-                                    SysBridgeClient::instance().focus_window(targetHwnd);
-                                }
-                            }
-                        }
-                        m_touchInjector.handle_packet(streamSessionId, pkt.cmd, pkt.button_or_delta,
-                                                      inNx, inNy, liveRect, m_displayMgr.topology_epoch());
-                        if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
-                            m_deckCtrl.on_user_input_completed();
-                        }
-                    } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
-                        uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
-                        uint16_t vk = raw & 0xFFu;
-                        bool isDown = (raw & 0x0100u) != 0;
-                        bool isExt = (raw & 0x0200u) != 0;
-                        uint16_t rawScan = (pkt.norm_x > 0.5f && pkt.norm_x < 256.0f)
-                            ? static_cast<uint16_t>(pkt.norm_x + 0.5f)
-                            : 0u;
-                        inject_key_event(vk, isDown, isExt, heldKeys, rawScan);
-                        bool isModVk = (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
-                                        vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
-                                        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
-                                        vk == VK_LWIN || vk == VK_RWIN);
-                        if (!isDown && !isModVk) {
-                            m_deckCtrl.on_user_input_completed();
-                        }
-                    } else if (pkt.cmd == KDI_CMD_UNICODE_CHAR) {
-                        inject_unicode_unit(static_cast<uint16_t>(pkt.button_or_delta));
-                        m_deckCtrl.on_user_input_completed();
-                    }
-                }
+                udpTarget->dispatch_kdi(pkt);
             }
         });
 
@@ -1964,6 +2072,8 @@ private:
         POINT lastEncCursorPt{ -999999, -999999 };
         HCURSOR lastEncCursorH = nullptr;
         bool lastEncCursorVis = false;
+        bool lastEncCursorLocked = false;
+        SocketTcpSnapshot cachedPreTcp{};
         bool encoderReady = true;
         int consecutiveEncFailures = 0;
         uint64_t framesSent = 0;
@@ -2008,8 +2118,7 @@ private:
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - tStart).count());
                 hdr.payload_len = dataLen;
-                if (!send_all(s, &hdr, sizeof(hdr))) return false;
-                return (dataLen == 0) || send_all(s, data, dataLen);
+                return send_two_buffers(s, &hdr, sizeof(hdr), data, dataLen);
             }
             KdvHeader hdr{};
             hdr.magic = KDV1_MAGIC;
@@ -2019,8 +2128,7 @@ private:
             hdr.reserved = 0;
             hdr.pts_us = ptsUs;
             hdr.payload_len = dataLen;
-            if (!send_all(s, &hdr, sizeof(hdr))) return false;
-            return (dataLen == 0) || send_all(s, data, dataLen);
+            return send_two_buffers(s, &hdr, sizeof(hdr), data, dataLen);
         };
 
         bool sentShutdownFlag = false;
@@ -2125,6 +2233,15 @@ private:
                     wgcNeedsInitialBind = true;
                     forceIdrFlag.store(true);
                     lastSecureShmSeq = 0;
+                    if (streamCursorLocked.exchange(false, std::memory_order_acq_rel)) {
+                        udpTarget->relMouse.release_all();
+                        {
+                            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                            refresh_any_video_stream_focused_locked();
+                        }
+                        PcKeyboardBridgeSession::notify_stream_focus_changed();
+                    }
+                    lastEncCursorLocked = false;
                 }
                 bool canShowSecure = SysBridgeClient::instance().is_secure_desktop_control_allowed();
                 streamShowingSecure.store(canShowSecure);
@@ -2138,6 +2255,29 @@ private:
                     bool nonBlackSys = gotSys && detail::WinlogonCapturer::is_bgra_mostly_nonblack(
                         secureBgra.data(), static_cast<int>(curW), static_cast<int>(curH),
                         static_cast<size_t>(curW) * 4u);
+                    if (nonBlackSys) {
+                        bool needAllocSecCopy = !gpu.frameCopy;
+                        if (gpu.frameCopy) {
+                            D3D11_TEXTURE2D_DESC fd{};
+                            gpu.frameCopy->GetDesc(&fd);
+                            if (fd.Width != curW || fd.Height != curH) {
+                                needAllocSecCopy = true;
+                            }
+                        }
+                        if (needAllocSecCopy) {
+                            gpu.frameCopy = nullptr;
+                            D3D11_TEXTURE2D_DESC td{};
+                            td.Width = curW;
+                            td.Height = curH;
+                            td.MipLevels = 1;
+                            td.ArraySize = 1;
+                            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                            td.SampleDesc.Count = 1;
+                            td.Usage = D3D11_USAGE_DEFAULT;
+                            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                            gpu.d3d.device->CreateTexture2D(&td, nullptr, gpu.frameCopy.put());
+                        }
+                    }
                     if (nonBlackSys && gpu.frameCopy) {
                         {
                             std::lock_guard<std::mutex> lk(secureGeomMtx);
@@ -2270,6 +2410,7 @@ private:
                         HMONITOR newHmon = nullptr;
                         RECT foundRect{};
                         std::string newDev;
+                        int foundHz = targetRefreshHz;
                         auto mons = enumerate_monitors();
                         for (const auto& m : mons) {
                             bool match = !targetLogicalId.empty()
@@ -2279,6 +2420,7 @@ private:
                                 newHmon = m.hmon;
                                 foundRect = m.rect;
                                 newDev = m.device_name;
+                                foundHz = m.refresh_hz;
                                 break;
                             }
                         }
@@ -2312,6 +2454,7 @@ private:
                                 liveHmon.store(newHmon);
                                 setLiveRect(foundRect);
                                 targetDeviceName = newDev;
+                                targetRefreshHz = foundHz;
                                 seenEpoch = attemptEpoch;
                                 lastTopologyProbe = std::chrono::steady_clock::now();
                                 lastSeq = 0;
@@ -2423,8 +2566,48 @@ private:
 
             CURSORINFO curCi{};
             curCi.cbSize = sizeof(CURSORINFO);
-            DWORD curCFlags = GetCursorInfo(&curCi) ? curCi.flags : 0;
-            bool rawCurVis = (curCi.hCursor != nullptr) &&
+            BOOL gotCurInfo = GetCursorInfo(&curCi);
+            DWORD curCFlags = gotCurInfo ? curCi.flags : CURSOR_SHOWING;
+            bool touchSupNow = TouchCursorVisibility::instance().is_suppressed();
+            bool streamFocusedNow = clientWindowFocused.load(std::memory_order_relaxed);
+            bool showingSecureNow = streamShowingSecure.load(std::memory_order_relaxed);
+            bool cursorPotentiallyHiddenByApp =
+                streamFocusedNow && !showingSecureNow && !touchSupNow && gotCurInfo &&
+                ((curCFlags & CURSOR_SUPPRESSED) == 0) &&
+                (((curCFlags & CURSOR_SHOWING) == 0) || curCi.hCursor == nullptr);
+            bool fgMatchesTarget = false;
+            bool winHeldNow = false;
+            if (cursorPotentiallyHiddenByApp) {
+                winHeldNow = heldKeys.is_win_held() ||
+                             (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0);
+                if (!winHeldNow) {
+                    fgMatchesTarget = is_foreground_on_stream_target(
+                        isWindow, liveHmon.load(std::memory_order_relaxed), targetHwnd);
+                }
+            }
+            bool nowCursorLocked = evaluate_stream_cursor_locked(
+                streamFocusedNow,
+                showingSecureNow,
+                touchSupNow,
+                gotCurInfo != FALSE,
+                curCFlags,
+                curCi.hCursor != nullptr,
+                fgMatchesTarget,
+                winHeldNow
+            );
+            bool prevStreamCursorLocked = streamCursorLocked.exchange(nowCursorLocked, std::memory_order_acq_rel);
+            if (nowCursorLocked != prevStreamCursorLocked) {
+                if (!nowCursorLocked) {
+                    udpTarget->relMouse.release_all();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_sessionsMutex);
+                    refresh_any_video_stream_focused_locked();
+                }
+                PcKeyboardBridgeSession::notify_stream_focus_changed();
+            }
+
+            bool rawCurVis = (gotCurInfo != FALSE) && (curCi.hCursor != nullptr) &&
                              TouchCursorVisibility::instance().should_capture_cursor(curCFlags, curCi.ptScreenPos);
             bool curInView = false;
             if (rawCurVis) {
@@ -2445,11 +2628,17 @@ private:
                                  (effCurVis && (curCi.ptScreenPos.x != lastEncCursorPt.x ||
                                                 curCi.ptScreenPos.y != lastEncCursorPt.y ||
                                                 curCi.hCursor != lastEncCursorH));
+            bool cursorLockChanged = (nowCursorLocked != lastEncCursorLocked);
 
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq);
-            bool hasNewFrame = (seqAdvanced || cursorChanged) && ((now - lastEncode) >= curMinInterval);
-            bool needStaticFrame = (!seqAdvanced && !cursorChanged && (now - lastEncode) >= curStaticInterval);
+            bool vsyncNativeRate = curIsFg && !isWindow && targetRefreshHz > 0 &&
+                                   static_cast<uint32_t>(targetRefreshHz) <= fps;
+            bool hasNewFrame = (seqAdvanced && (vsyncNativeRate || (now - lastEncode) >= curMinInterval)) ||
+                               (cursorChanged && (now - lastEncode) >= curMinInterval) ||
+                               cursorLockChanged;
+            bool needStaticFrame = (!seqAdvanced && !cursorChanged && !cursorLockChanged &&
+                                    (now - lastEncode) >= curStaticInterval);
 
             if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
                 uint32_t waitMs = curIsFg ? 6u : 16u;
@@ -2467,15 +2656,25 @@ private:
                 continue;
             }
 
-            SocketTcpSnapshot preTcp = query_socket_tcp_info(s);
-            if (abr->should_gate_pre_encode(preTcp, needInitialBurst || forceIdrFlag.load())) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                continue;
+            if (!isWiredUsb) {
+                if ((framesSent & 3ULL) == 0 || !cachedPreTcp.valid) {
+                    cachedPreTcp = query_socket_tcp_info(s);
+                }
+                if (abr->should_gate_pre_encode(cachedPreTcp, needInitialBurst || forceIdrFlag.load())) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                    continue;
+                }
             }
 
+            const bool pendingUnlockVerify = (!isWindow && secTrans.has_pending_post_unlock_verify());
+            ID3D11Texture2D* directEncTex = (!pendingUnlockVerify && encoderReady)
+                ? enc.direct_bgra_input_texture(curW, curH)
+                : nullptr;
+            bool usedDirectEncTex = false;
             uint32_t w = 0, h = 0;
             uint64_t seq = 0;
-            if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq)) {
+            if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq,
+                                       directEncTex, curW, curH, &usedDirectEncTex)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
@@ -2485,7 +2684,7 @@ private:
                 lastEncCursorPt = curCi.ptScreenPos;
                 lastEncCursorH = curCi.hCursor;
             }
-            if (!isWindow && secTrans.has_pending_post_unlock_verify()) {
+            if (pendingUnlockVerify) {
                 int retriesBefore = secTrans.postSecureVerifyRetriesLeft;
                 auto vr = secTrans.verify_post_unlock_frame(now, seq, [&]() {
                     return gpu.nonBlackProbe.has_visible_content(
@@ -2507,14 +2706,20 @@ private:
                                      type.c_str(), id.c_str());
                 }
             }
-            if (!isWindow && !targetLogicalId.empty() && (now - lastThumbPush) >= std::chrono::milliseconds(1600)) {
-                lastThumbPush = now;
-                m_thumbMgr.update_from_stream(targetLogicalId, gpu.d3d.device.get(), gpu.d3d.context.get(),
-                                              gpu.frameCopy.get(), w, h, gpu.streamThumbRes);
+            if (!isWindow && !targetLogicalId.empty()) {
+                if (gpu.streamThumbRes.readbackPending) {
+                    m_thumbMgr.poll_pending_readback_only(gpu.d3d.context.get(), gpu.streamThumbRes);
+                } else if ((now - lastThumbPush) >= std::chrono::milliseconds(1600)) {
+                    lastThumbPush = now;
+                    ID3D11Texture2D* thumbSrcTex = usedDirectEncTex ? directEncTex : gpu.frameCopy.get();
+                    m_thumbMgr.update_from_stream(targetLogicalId, gpu.d3d.device.get(), gpu.d3d.context.get(),
+                                                  thumbSrcTex, w, h, gpu.streamThumbRes);
+                }
             }
 
             bool resChanged = false;
             if (!encoderReady || w != curW || h != curH) {
+                usedDirectEncTex = false;
                 effectiveBitrate = abr->current_bitrate();
                 if (!enc.init(gpu.d3d.device.get(), gpu.d3d.context.get(), w, h, fps, effectiveBitrate,
                               codecPref, gpu.d3d.hasAdapterLuid ? &gpu.d3d.adapterLuid : nullptr, maxEdge)) {
@@ -2552,7 +2757,10 @@ private:
 
             EncodedFrame ef;
             auto tEnc0 = std::chrono::steady_clock::now();
-            if (enc.encode_bgra(gpu.frameCopy.get(), w, h, ptsUs, ef)) {
+            bool encOk = usedDirectEncTex
+                ? enc.encode_precopied_input(ptsUs, ef)
+                : enc.encode_bgra(gpu.frameCopy.get(), w, h, ptsUs, ef);
+            if (encOk) {
                 consecutiveEncFailures = 0;
                 auto tEnc1 = std::chrono::steady_clock::now();
                 auto tSend0 = std::chrono::steady_clock::now();
@@ -2561,13 +2769,15 @@ private:
                     (resChanged ? 2 : 0) |
                     (ef.is_hevc ? 4 : 0) |
                     (ef.is_10bit ? 8 : 0) |
-                    (ef.is_av1 ? KDV_FLAG_AV1 : 0));
+                    (ef.is_av1 ? KDV_FLAG_AV1 : 0) |
+                    (nowCursorLocked ? KDV_FLAG_CURSOR_LOCKED : 0));
                 uint8_t cid = ef.is_av1 ? 3u : (ef.is_hevc ? (ef.is_10bit ? 2u : 1u) : 0u);
                 if (!sendVideoPacket(fl, ef.width, ef.height, ef.pts_us,
                                      ef.data.data(), static_cast<uint32_t>(ef.data.size()), cid)) {
                     sessionAlive.store(false);
                     break;
                 }
+                lastEncCursorLocked = nowCursorLocked;
                 auto tSend1 = std::chrono::steady_clock::now();
                 lastSendMsSample = std::chrono::duration_cast<std::chrono::microseconds>(tSend1 - tSend0).count() / 1000.0;
 
@@ -2683,19 +2893,156 @@ private:
         }
     }
 
+    void handle_input_session(SOCKET s, const std::string& target, const std::string& clientIp,
+                              const std::string& authToken = "", bool reqAesGcm = false, bool reqProtoV2 = false) {
+        std::string keyHex = get_query_param(target, "key");
+        if (keyHex.empty() || keyHex.size() > 16) {
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_key\"}");
+            return;
+        }
+        uint64_t sessKey = 0;
+        try {
+            sessKey = std::stoull(keyHex, nullptr, 16);
+        } catch (...) {
+            sessKey = 0;
+        }
+        if (sessKey == 0) {
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_key\"}");
+            return;
+        }
+
+        std::shared_ptr<UdpStreamTarget> streamTarget;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (const auto& st : m_activeStreams) {
+                if (st.isVideo && st.udpTarget && st.udpTarget->key == sessKey &&
+                    st.alive && st.alive->load(std::memory_order_relaxed)) {
+                    streamTarget = st.udpTarget;
+                    break;
+                }
+            }
+        }
+        if (!streamTarget || !streamTarget->alive.load(std::memory_order_relaxed) ||
+            (!streamTarget->authToken.empty() && !constant_time_equals(streamTarget->authToken, authToken))) {
+            send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"stream_not_found\"}");
+            return;
+        }
+
+        bool encEnabled = false;
+        bool useProtoV2 = false;
+        std::string encNonceHex;
+        std::array<uint8_t, 32> aesKey{};
+        InputAesGcmCipher auxCipher;
+        V2SessionCiphers auxV2;
+        if (reqAesGcm && !authToken.empty() && generate_random_nonce_hex(encNonceHex) &&
+            derive_input_aes256_key(authToken, encNonceHex, aesKey) && auxCipher.init(aesKey)) {
+            encEnabled = true;
+            if (reqProtoV2 && auxV2.init(authToken, encNonceHex, D2X_DIR_C2H)) {
+                useProtoV2 = true;
+            }
+        }
+        std::fill(aesKey.begin(), aesKey.end(), 0);
+        if (streamTarget->encEnabled && !encEnabled) {
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"encryption_required\"}");
+            return;
+        }
+
+        int sndBuf = 32768;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+
+        std::ostringstream okHdrOss;
+        okHdrOss << "HTTP/1.1 200 OK\r\n"
+                 << "Content-Type: application/x-desk2xr-input\r\n"
+                 << "Cache-Control: no-cache\r\n";
+        if (encEnabled) {
+            okHdrOss << "X-Desk2XR-Input-Nonce: " << encNonceHex << "\r\n";
+        }
+        if (useProtoV2) {
+            okHdrOss << "X-Desk2XR-Proto: 2\r\n";
+        }
+        okHdrOss << "\r\n";
+        std::string okHdrStr = okHdrOss.str();
+        if (!send_all(s, okHdrStr.data(), okHdrStr.size())) return;
+
+        streamTarget->attach_aux_input_socket(s);
+        struct AuxSockDetachGuard {
+            std::shared_ptr<UdpStreamTarget> t;
+            SOCKET sock;
+            ~AuxSockDetachGuard() {
+                if (t) t->detach_aux_input_socket(sock);
+            }
+        } auxGuard{ streamTarget, s };
+
+        DESK2XR_LOG_INFO("[input] Dedicated TCP input lane attached (%s)", clientIp.c_str());
+        ScopedThreadQoS inputQos(THREAD_PRIORITY_TIME_CRITICAL);
+
+        KdiPacket pkt{};
+        while (streamTarget->alive.load(std::memory_order_relaxed) && !m_stop.load()) {
+            if (encEnabled) {
+                uint32_t magic = 0;
+                if (!recv_exact(s, &magic, sizeof(magic))) break;
+                if (magic == KDE2_MAGIC && useProtoV2) {
+                    Kde2Header k2h{};
+                    k2h.magic = magic;
+                    if (!recv_exact(s, reinterpret_cast<uint8_t*>(&k2h) + sizeof(magic), sizeof(Kde2Header) - sizeof(magic))) {
+                        break;
+                    }
+                    if (k2h.ver != D2X_PROTO_VER_2 || k2h.payload_len > D2X_V2_MAX_PAYLOAD) {
+                        break;
+                    }
+                    std::vector<uint8_t> ctAndTag(static_cast<size_t>(k2h.payload_len) + 16u);
+                    if (!recv_exact(s, ctAndTag.data(), ctAndTag.size())) {
+                        break;
+                    }
+                    if (auto* ch = auxV2.channel(k2h.chan)) {
+                        std::vector<uint8_t> plain;
+                        if (ch->decrypt_kde2(k2h, ctAndTag.data(), ctAndTag.data() + k2h.payload_len, plain)) {
+                            streamTarget->dispatch_v2(k2h.chan, k2h.type, plain);
+                        }
+                    }
+                    continue;
+                }
+                if (magic != KDE1_MAGIC) break;
+                KdePacket encPkt{};
+                encPkt.magic = magic;
+                if (!recv_exact(s, reinterpret_cast<uint8_t*>(&encPkt) + sizeof(magic), sizeof(KdePacket) - sizeof(magic))) {
+                    break;
+                }
+                uint8_t plain12[12]{};
+                if (!auxCipher.decrypt_kde(encPkt, plain12)) {
+                    continue;
+                }
+                pkt.magic = KDI1_MAGIC;
+                std::memcpy(&pkt.cmd, plain12, 12);
+            } else {
+                if (!recv_exact(s, &pkt, sizeof(pkt))) break;
+                if (pkt.magic != KDI1_MAGIC) continue;
+            }
+            streamTarget->dispatch_kdi(pkt);
+        }
+    }
+
     void refresh_any_video_stream_focused_locked() {
         bool any = false;
+        bool anyLocked = false;
         for (const auto& st : m_activeStreams) {
             if (st.isVideo && st.alive && st.alive->load() && st.isFocused && st.isFocused->load()) {
                 any = true;
-                break;
+                if (st.isCursorLocked && st.isCursorLocked->load(std::memory_order_relaxed)) {
+                    anyLocked = true;
+                }
             }
         }
         m_anyVideoStreamFocused.store(any, std::memory_order_relaxed);
+        m_anyFocusedVideoStreamCursorLocked.store(anyLocked, std::memory_order_relaxed);
     }
 
     bool is_any_video_stream_focused() const {
         return m_anyVideoStreamFocused.load(std::memory_order_relaxed);
+    }
+
+    bool is_any_focused_video_stream_cursor_locked() const {
+        return m_anyFocusedVideoStreamCursorLocked.load(std::memory_order_relaxed);
     }
 
     void clear_all_video_stream_focus() {
@@ -2703,11 +3050,20 @@ private:
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& st : m_activeStreams) {
-                if (st.isVideo && st.isFocused && st.isFocused->exchange(false)) {
-                    anyCleared = true;
+                if (st.isVideo) {
+                    if (st.isFocused && st.isFocused->exchange(false)) {
+                        anyCleared = true;
+                    }
+                    if (st.isCursorLocked && st.isCursorLocked->exchange(false)) {
+                        anyCleared = true;
+                    }
+                    if (st.udpTarget) {
+                        st.udpTarget->relMouse.release_all();
+                    }
                 }
             }
             m_anyVideoStreamFocused.store(false, std::memory_order_relaxed);
+            m_anyFocusedVideoStreamCursorLocked.store(false, std::memory_order_relaxed);
         }
         if (anyCleared) {
             PcKeyboardBridgeSession::notify_stream_focus_changed();
@@ -2728,7 +3084,8 @@ private:
             [this]() { clear_all_video_stream_focus(); },
             adbPort,
             mousePct,
-            wheelPct
+            wheelPct,
+            [this]() { return is_any_focused_video_stream_cursor_locked(); }
         );
     }
 
@@ -2802,8 +3159,10 @@ private:
     struct UdpStreamTarget {
         uint64_t key = 0;
         uint64_t streamSessionId = 0;
+        std::string authToken;
         std::atomic<bool> alive{ true };
         std::atomic<uint32_t> lastSeq{ 0 };
+        std::array<std::atomic<uint32_t>, 4> lastGamepadUdpSeq{};
         std::atomic<int64_t> lastInputMs{ 0 };
         std::atomic<bool> showingSecure{ false };
         std::atomic<bool> isWindowStream{ false };
@@ -2815,6 +3174,7 @@ private:
         std::mutex udpCryptoMtx;
         InputAesGcmCipher udpCipher;
         V2SessionCiphers udpV2;
+        RelativeMouseTracker relMouse;
         std::shared_ptr<StreamAbrController> abr;
         std::mutex rectMtx;
         RECT liveRect{};
@@ -2824,6 +3184,10 @@ private:
         uint32_t secureStreamH = 0;
         std::mutex wakeMtx;
         std::function<void()> wakeCaptureFn;
+        std::mutex dispatchMtx;
+        std::function<void(const KdiPacket&)> kdiDispatchFn;
+        std::function<void(uint8_t, uint16_t, const std::vector<uint8_t>&)> v2DispatchFn;
+        SOCKET auxInputSock = INVALID_SOCKET;
 
         void set_capture_wake_fn(std::function<void()> fn) {
             std::lock_guard<std::mutex> lk(wakeMtx);
@@ -2841,6 +3205,48 @@ private:
             }
             if (fn) fn();
         }
+        void set_input_dispatchers(
+            std::function<void(const KdiPacket&)> kdiFn,
+            std::function<void(uint8_t, uint16_t, const std::vector<uint8_t>&)> v2Fn
+        ) {
+            std::lock_guard<std::mutex> lk(dispatchMtx);
+            kdiDispatchFn = std::move(kdiFn);
+            v2DispatchFn = std::move(v2Fn);
+        }
+        void dispatch_kdi(const KdiPacket& pkt) {
+            std::lock_guard<std::mutex> lk(dispatchMtx);
+            if (alive.load(std::memory_order_relaxed) && kdiDispatchFn) {
+                kdiDispatchFn(pkt);
+            }
+        }
+        void dispatch_v2(uint8_t chan, uint16_t msgType, const std::vector<uint8_t>& plain) {
+            std::lock_guard<std::mutex> lk(dispatchMtx);
+            if (alive.load(std::memory_order_relaxed) && v2DispatchFn) {
+                v2DispatchFn(chan, msgType, plain);
+            }
+        }
+        void attach_aux_input_socket(SOCKET s) {
+            std::lock_guard<std::mutex> lk(dispatchMtx);
+            if (auxInputSock != INVALID_SOCKET && auxInputSock != s) {
+                shutdown(auxInputSock, SD_BOTH);
+            }
+            auxInputSock = s;
+        }
+        void detach_aux_input_socket(SOCKET s) {
+            std::lock_guard<std::mutex> lk(dispatchMtx);
+            if (auxInputSock == s) {
+                auxInputSock = INVALID_SOCKET;
+            }
+        }
+        void clear_input_dispatchers_and_close_aux() {
+            std::lock_guard<std::mutex> lk(dispatchMtx);
+            kdiDispatchFn = nullptr;
+            v2DispatchFn = nullptr;
+            if (auxInputSock != INVALID_SOCKET) {
+                shutdown(auxInputSock, SD_BOTH);
+                auxInputSock = INVALID_SOCKET;
+            }
+        }
     };
 
     HostConfig m_cfg;
@@ -2856,12 +3262,14 @@ private:
         SOCKET sock;
         bool isVideo = false;
         std::atomic<bool>* isFocused = nullptr;
+        std::atomic<bool>* isCursorLocked = nullptr;
         std::shared_ptr<UdpStreamTarget> udpTarget;
     };
     std::mutex m_sessionsMutex;
     std::mutex m_audioExecMutex;
     std::vector<ActiveStream> m_activeStreams;
     std::atomic<bool> m_anyVideoStreamFocused{ false };
+    std::atomic<bool> m_anyFocusedVideoStreamCursorLocked{ false };
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;

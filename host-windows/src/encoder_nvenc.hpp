@@ -211,34 +211,53 @@ public:
         return m_fn.nvEncReconfigureEncoder(m_enc, &reconf) == NV_ENC_SUCCESS;
     }
 
+    ID3D11Texture2D* direct_bgra_input_texture(uint32_t expectedW, uint32_t expectedH) const {
+        if (!m_enc || !m_inputTex || !m_registeredRes || !m_bitstreamBuf) return nullptr;
+        if (m_use10BitSurface || m_useVp) return nullptr;
+        if (expectedW == 0 || expectedH == 0 || expectedW != m_encW || expectedH != m_encH) return nullptr;
+        if (expectedW != m_srcW || expectedH != m_srcH) return nullptr;
+        return m_inputTex.get();
+    }
+
+    bool encode_precopied_input(uint64_t ptsUs, EncodedFrame& outFrame) {
+        if (!m_enc || !m_inputTex || !m_registeredRes || !m_bitstreamBuf) return false;
+        return submit_registered_input(ptsUs, outFrame);
+    }
+
     bool encode_bgra(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH,
                      uint64_t ptsUs, EncodedFrame& outFrame) {
         if (!m_enc || !m_inputTex || !m_registeredRes || !m_bitstreamBuf || !bgraTex) return false;
         if (texW == 0 || texH == 0) return false;
 
-        ID3D11Texture2D* srcForInput = bgraTex;
-        uint32_t srcW = texW;
-        uint32_t srcH = texH;
-        if (m_ostProc.is_initialized() && (texW != m_encW || texH != m_encH)) {
-            if (ID3D11Texture2D* gpuOut = m_ostProc.render_to_rgb(bgraTex, texW, texH, m_encW, m_encH)) {
-                srcForInput = gpuOut;
-                srcW = m_encW;
-                srcH = m_encH;
+        if (bgraTex != m_inputTex.get()) {
+            ID3D11Texture2D* srcForInput = bgraTex;
+            uint32_t srcW = texW;
+            uint32_t srcH = texH;
+            if (m_ostProc.is_initialized() && (texW != m_encW || texH != m_encH)) {
+                if (ID3D11Texture2D* gpuOut = m_ostProc.render_to_rgb(bgraTex, texW, texH, m_encW, m_encH)) {
+                    srcForInput = gpuOut;
+                    srcW = m_encW;
+                    srcH = m_encH;
+                }
+            }
+
+            if (m_use10BitSurface || srcW != m_encW || srcH != m_encH) {
+                if (!convert_bgra_with_vp(srcForInput, srcW, srcH)) {
+                    return false;
+                }
+            } else {
+                uint32_t copyW = std::min(srcW, m_encW);
+                uint32_t copyH = std::min(srcH, m_encH);
+                if (copyW == 0 || copyH == 0) return false;
+                D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
+                m_context->CopySubresourceRegion(m_inputTex.get(), 0, 0, 0, 0, srcForInput, 0, &box);
             }
         }
+        return submit_registered_input(ptsUs, outFrame);
+    }
 
-        if (m_use10BitSurface || srcW != m_encW || srcH != m_encH) {
-            if (!convert_bgra_with_vp(srcForInput, srcW, srcH)) {
-                return false;
-            }
-        } else {
-            uint32_t copyW = std::min(srcW, m_encW);
-            uint32_t copyH = std::min(srcH, m_encH);
-            if (copyW == 0 || copyH == 0) return false;
-            D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
-            m_context->CopySubresourceRegion(m_inputTex.get(), 0, 0, 0, 0, srcForInput, 0, &box);
-        }
-
+private:
+    bool submit_registered_input(uint64_t ptsUs, EncodedFrame& outFrame) {
         NV_ENC_MAP_INPUT_RESOURCE mapRes{};
         mapRes.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         mapRes.registeredResource = m_registeredRes;
@@ -308,8 +327,6 @@ public:
         outFrame.is_av1 = m_isAv1;
         return !outFrame.data.empty();
     }
-
-private:
     bool open_nvenc_session() {
         if (!m_fn.nvEncOpenEncodeSessionEx || !m_device) return false;
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS sessionParams{};
@@ -421,7 +438,7 @@ private:
         cfg.rcParams.vbvBufferSize = vbv;
         cfg.rcParams.vbvInitialDelay = vbv;
         cfg.rcParams.zeroReorderDelay = 1;
-        cfg.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         cfg.rcParams.enableMinQP = 1;
         cfg.rcParams.minQP = isHevc ? NV_ENC_QP{ 19, 19, 19 } : NV_ENC_QP{ 18, 18, 18 };
         cfg.rcParams.enableAQ = 1;
@@ -435,14 +452,21 @@ private:
             return false;
         }
         GUID codecGuid = useAv1 ? NV_ENC_CODEC_AV1_GUID : (useHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID);
-        GUID presetGuid = NV_ENC_PRESET_P2_GUID;
+        GUID presetGuid = NV_ENC_PRESET_P1_GUID;
 
         NV_ENC_PRESET_CONFIG presetCfg{};
         presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
         presetCfg.presetCfg.version = NV_ENC_CONFIG_VER;
         if (m_fn.nvEncGetEncodePresetConfigEx(
                 m_enc, codecGuid, presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &presetCfg) != NV_ENC_SUCCESS) {
-            return false;
+            presetGuid = NV_ENC_PRESET_P2_GUID;
+            std::memset(&presetCfg, 0, sizeof(presetCfg));
+            presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
+            presetCfg.presetCfg.version = NV_ENC_CONFIG_VER;
+            if (m_fn.nvEncGetEncodePresetConfigEx(
+                    m_enc, codecGuid, presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &presetCfg) != NV_ENC_SUCCESS) {
+                return false;
+            }
         }
 
         m_encodeConfig = presetCfg.presetCfg;
@@ -648,6 +672,14 @@ public:
     void force_keyframe() {
         if (m_useNvenc) m_nvenc.force_keyframe();
         else m_mf.force_keyframe();
+    }
+
+    ID3D11Texture2D* direct_bgra_input_texture(uint32_t expectedW, uint32_t expectedH) const {
+        return m_useNvenc ? m_nvenc.direct_bgra_input_texture(expectedW, expectedH) : nullptr;
+    }
+
+    bool encode_precopied_input(uint64_t ptsUs, EncodedFrame& outFrame) {
+        return m_useNvenc ? m_nvenc.encode_precopied_input(ptsUs, outFrame) : false;
     }
 
     bool encode_bgra(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH,

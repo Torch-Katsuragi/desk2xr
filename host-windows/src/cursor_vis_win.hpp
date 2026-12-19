@@ -39,6 +39,10 @@ public:
         m_suppressed.store(false, std::memory_order_release);
     }
 
+    bool is_suppressed() const {
+        return m_suppressed.load(std::memory_order_acquire);
+    }
+
     bool should_capture_cursor(DWORD cursorFlags, POINT cursorPos, uint64_t nowTickMs = GetTickCount64()) {
         if ((cursorFlags & CURSOR_SHOWING) == 0) {
             return false;

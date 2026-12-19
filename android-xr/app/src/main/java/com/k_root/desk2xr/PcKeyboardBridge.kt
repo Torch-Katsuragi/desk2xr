@@ -43,6 +43,7 @@ object PcKeyboardBridge {
     const val CMD_SET_SENSITIVITY = 14
     const val CMD_OPEN_AURA_VOICE = 15
     const val CMD_SET_WIN_H_HOOK = 16
+    const val CMD_REMOTE_MOUSE_REL = 17
 
     private const val PREF_MOUSE_SPEED_PCT = "pc_kb_mouse_speed_pct"
     private const val PREF_WHEEL_SPEED_PCT = "pc_kb_wheel_speed_pct"
@@ -50,6 +51,7 @@ object PcKeyboardBridge {
     const val EDITOR_FLAG_ACTIVE = 0x0001
     const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
     const val EDITOR_FLAG_REMOTE_STREAM = 0x0004
+    const val EDITOR_FLAG_REMOTE_CURSOR_LOCKED = 0x0008
 
     const val MOD_SHIFT = 0x0100
     const val MOD_CTRL = 0x0200
@@ -99,6 +101,10 @@ object PcKeyboardBridge {
 
     @Volatile
     private var lastRemoteStreamFocused: Boolean = false
+    @Volatile
+    private var lastRemoteCursorLocked: Boolean = false
+    @Volatile
+    private var lastForwardedRelBtnMask: Int = 0
     @Volatile
     private var lastRemoteStreamRef: java.lang.ref.WeakReference<StreamWindowActivity>? = null
 
@@ -452,8 +458,17 @@ object PcKeyboardBridge {
     fun isExternalEditorActiveNow(): Boolean =
         lastEditorActive && lastExternalWindowFocused
 
+    private fun releaseForwardedRelMouseButtons(target: StreamWindowActivity?) {
+        if (lastForwardedRelBtnMask == 0) return
+        lastForwardedRelBtnMask = 0
+        if (target != null && !target.isFinishing && !target.isDestroyed) {
+            target.handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+        }
+    }
+
     fun refreshRemoteStreamFocusState() {
         val prevRemote = lastRemoteStreamFocused
+        val prevRemoteLocked = lastRemoteCursorLocked
         val prevTarget = lastRemoteStreamRef?.get()
         val curTarget = if (!isExternalEditorActiveNow()) {
             StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
@@ -461,12 +476,17 @@ object PcKeyboardBridge {
             null
         }
         val remoteFocused = curTarget != null
+        val remoteLocked = remoteFocused && (curTarget?.isHostCursorLocked == true)
         lastRemoteStreamFocused = remoteFocused
+        lastRemoteCursorLocked = remoteLocked
         lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
         if ((prevRemote && !remoteFocused) || (prevTarget != null && prevTarget !== curTarget)) {
             releaseAllForwardedRawKeys()
+            releaseForwardedRelMouseButtons(prevTarget)
+        } else if (prevRemoteLocked && !remoteLocked) {
+            releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
-        if (remoteFocused != prevRemote) {
+        if (remoteFocused != prevRemote || remoteLocked != prevRemoteLocked) {
             if (!isRunning) return
             sendEditorState(lastEditorActive, lastExternalWindowFocused)
         }
@@ -479,6 +499,7 @@ object PcKeyboardBridge {
             StreamWindowRegistry.clearInteractedStreamFocus()
         }
         val prevRemote = lastRemoteStreamFocused
+        val prevRemoteLocked = lastRemoteCursorLocked
         val prevTarget = lastRemoteStreamRef?.get()
         val curTarget = if (!(active && externalWindowFocused)) {
             StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
@@ -486,15 +507,21 @@ object PcKeyboardBridge {
             null
         }
         val remoteFocused = curTarget != null
+        val remoteLocked = remoteFocused && (curTarget?.isHostCursorLocked == true)
         lastRemoteStreamFocused = remoteFocused
+        lastRemoteCursorLocked = remoteLocked
         lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
         if ((prevRemote && !remoteFocused) || (prevTarget != null && prevTarget !== curTarget)) {
             releaseAllForwardedRawKeys()
+            releaseForwardedRelMouseButtons(prevTarget)
+        } else if (prevRemoteLocked && !remoteLocked) {
+            releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
         if (!isRunning) return
         val flags = (if (active) EDITOR_FLAG_ACTIVE else 0) or
             (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
-            (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0)
+            (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
+            (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0)
         sendQueue.offer(buildPacket(CMD_EDITOR_STATE, flags, ByteArray(0)))
     }
 
@@ -503,13 +530,16 @@ object PcKeyboardBridge {
         restoreKeyboard: Boolean,
         context: Context? = appCtx,
     ) {
+        val prevTarget = lastRemoteStreamRef?.get()
         stopFlag.set(true)
         isRunning = false
         mouseActive = false
         capsReceived = false
         lastRemoteStreamFocused = false
+        lastRemoteCursorLocked = false
         lastRemoteStreamRef = null
         releaseAllForwardedRawKeys()
+        releaseForwardedRelMouseButtons(prevTarget)
         currentHostId = ""
         currentHostName = ""
         currentAdbPort = 0
@@ -619,11 +649,16 @@ object PcKeyboardBridge {
                     } catch (_: Exception) {}
                 }.apply { isDaemon = true; start() }
 
-                val remoteFocused = StreamWindowRegistry.findFocusedRemoteStream(currentHostId) != null
+                val initRemoteTarget = StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                val remoteFocused = initRemoteTarget != null
+                val remoteLocked = remoteFocused && (initRemoteTarget?.isHostCursorLocked == true)
                 lastRemoteStreamFocused = remoteFocused
+                lastRemoteCursorLocked = remoteLocked
+                lastRemoteStreamRef = initRemoteTarget?.let { java.lang.ref.WeakReference(it) }
                 val initFlags = (if (lastEditorActive) EDITOR_FLAG_ACTIVE else 0) or
                     (if (lastExternalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
-                    (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0)
+                    (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
+                    (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0)
                 sendQueue.offer(buildPacket(CMD_EDITOR_STATE, initFlags, ByteArray(0)))
 
                 while (!stopFlag.get()) {
@@ -699,6 +734,48 @@ object PcKeyboardBridge {
                                 StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
                             }
                             target?.handleForwardedPcRawKey(vk, scanCode, false, isExt, bypassFocusGuard = true)
+                        }
+                        continue
+                    }
+
+                    if (cmd == CMD_REMOTE_MOUSE_REL) {
+                        if (payloadBytes.size >= 6) {
+                            val dbb = ByteBuffer.wrap(payloadBytes, 0, 6).order(ByteOrder.LITTLE_ENDIAN)
+                            val dx = dbb.short.toInt()
+                            val dy = dbb.short.toInt()
+                            val wSteps = dbb.get().toInt()
+                            val hwSteps = dbb.get().toInt()
+                            val hasBtn = (arg1 and Desk2XRProtocol.REL_MOUSE_HAS_BTN_MASK) != 0
+                            val btnMask = arg1 and Desk2XRProtocol.REL_MOUSE_BTN_MASK
+                            val isPureRelease = hasBtn && btnMask == 0 && dx == 0 && dy == 0 && wSteps == 0 && hwSteps == 0
+                            val cachedTarget = lastRemoteStreamRef?.get()
+                            if (isPureRelease) {
+                                lastForwardedRelBtnMask = 0
+                                if (cachedTarget != null && !cachedTarget.isFinishing && !cachedTarget.isDestroyed) {
+                                    cachedTarget.handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+                                } else {
+                                    StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                                        ?.handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+                                }
+                            } else {
+                                val target = if (cachedTarget != null && !cachedTarget.isFinishing && !cachedTarget.isDestroyed &&
+                                    cachedTarget.isEligibleForKeyboardInput() && cachedTarget.isHostCursorLocked
+                                ) {
+                                    cachedTarget
+                                } else {
+                                    StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                                        ?.takeIf { it.isHostCursorLocked }
+                                }
+                                if (target != null) {
+                                    if (hasBtn) {
+                                        lastForwardedRelBtnMask = btnMask
+                                    }
+                                    lastRemoteStreamRef = java.lang.ref.WeakReference(target)
+                                    target.handleForwardedRemoteRelativeMouse(btnMask, hasBtn, dx, dy, wSteps, hwSteps)
+                                } else if (lastForwardedRelBtnMask != 0) {
+                                    releaseForwardedRelMouseButtons(cachedTarget)
+                                }
+                            }
                         }
                         continue
                     }
@@ -781,6 +858,7 @@ object PcKeyboardBridge {
                 Log.w(TAG, "Bridge loop error: ${e.message}")
             } finally {
                 releaseAllForwardedRawKeys()
+                releaseForwardedRelMouseButtons(lastRemoteStreamRef?.get())
                 try { hbThread?.interrupt() } catch (_: Exception) {}
                 try { wrThread?.interrupt() } catch (_: Exception) {}
                 try { sock?.close() } catch (_: Exception) {}

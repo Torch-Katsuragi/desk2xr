@@ -164,13 +164,20 @@ public:
             m_firstEvalAt = now;
         }
         uint32_t minRtt = (tcp.valid && tcp.minRttUs > 0) ? tcp.minRttUs : m_minRttObservedUs;
+        // Require >=64KB actually queued in flight before treating an RTT spike as TCP bufferbloat;
+        // 20-35ms wireless radio/scan jitter with an empty TCP send pipe (inFlight ~ 0-2KB) is not congestion.
         bool tcpBloat = tcp.valid && minRtt > 0 &&
+                        tcp.bytesInFlight >= 65536u &&
                         tcp.rttUs > minRtt + std::max<uint32_t>(20000u, minRtt / 2u);
+        bool clientDecBacklog = (m_lastFb.client_flags & 2u) != 0 || m_lastFb.decode_queue_depth >= 4u;
+        bool owdOveruse = m_lastFb.owd_slope_us_per_s > 25000;
+        if (owdOveruse && !clientDecBacklog && m_tier == TIER_LAN &&
+            tcp.valid && tcp.bytesInFlight < 49152u && lastSendMs < 10.0) {
+            owdOveruse = (m_lastFb.owd_slope_us_per_s > 120000);
+        }
         bool fbOveruse = fbFresh &&
                          (now - m_firstEvalAt) >= std::chrono::milliseconds(450) &&
-                         (m_lastFb.owd_slope_us_per_s > 25000 ||
-                          (m_lastFb.client_flags & 2u) != 0 ||
-                          m_lastFb.decode_queue_depth >= 4u);
+                         (clientDecBacklog || owdOveruse);
         bool sendSlow = lastSendMs > 30.0;
 
         if (tcpBloat || fbOveruse || sendSlow) {
@@ -183,13 +190,16 @@ public:
                 }
                 uint32_t aimdCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 82ULL / 100ULL);
                 uint32_t targetCut = aimdCut;
-                const bool pipeSaturated = tcpBloat || sendSlow || (tcp.valid && tcp.bytesInFlight > 131072u);
+                const bool pipeSaturated = sendSlow || (tcp.valid && tcp.bytesInFlight > 131072u);
                 if (pipeSaturated && measuredBps > 1500000u) {
                     uint32_t rxCut = static_cast<uint32_t>(static_cast<uint64_t>(measuredBps) * 85ULL / 100ULL);
                     uint32_t minStepCut = static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 55ULL / 100ULL);
                     targetCut = std::min(aimdCut, std::max(rxCut, minStepCut));
                 }
-                m_estBitrate = std::clamp<uint32_t>(targetCut, 3000000u, tierCeiling);
+                uint32_t floorBps = (m_tier == TIER_LAN && isFg && !clientDecBacklog && !sendSlow)
+                    ? std::min<uint32_t>(12000000u, tierCeiling)
+                    : 3000000u;
+                m_estBitrate = std::clamp<uint32_t>(targetCut, floorBps, tierCeiling);
                 m_lastCutAt = now;
             }
         } else {

@@ -214,6 +214,19 @@ inline bool test_audio_loopback_init() {
     return SUCCEEDED(hrStart);
 }
 
+inline bool is_process_loopback_supported_cached() {
+    static std::atomic<int> s_state{ 0 }; // 0=unknown, 1=supported, -1=unsupported
+    int st = s_state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    winrt::com_ptr<IAudioClient> c;
+    winrt::com_ptr<IAudioCaptureClient> cap;
+    HANDLE ev = nullptr;
+    bool ok = try_open_process_loopback(c, cap, ev);
+    if (ev) CloseHandle(ev);
+    s_state.store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
 // Undocumented Windows IPolicyConfig interface for switching default audio endpoints
 struct DECLSPEC_UUID("f8679f50-850a-41cf-9c72-430f290290c8") IPolicyConfig : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
@@ -463,37 +476,32 @@ public:
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
             return;
         }
-        if (mutePc) {
-            std::wstring steamSpk = find_or_unhide_audio_endpoint_id(
-                en.get(), eRender, L"Steam Streaming Speakers", &m_unhiddenEndpointIds
-            );
-            if (!steamSpk.empty()) {
-                track_steam_rehide_id(steamSpk);
-                std::wstring curSpk = get_default_endpoint_id(en.get(), eRender);
-                if (curSpk == steamSpk || is_steam_virtual_endpoint_id(en.get(), curSpk)) {
-                    m_usedVirtualSpeaker = true;
-                    std::wstring phys = find_first_physical_endpoint_id(en.get(), eRender);
-                    if (!phys.empty()) {
-                        m_origRenderId = phys;
-                    }
-                    DESK2XR_LOG_INFO("[audio] Reusing active Steam Streaming Speakers (PC muted)");
-                } else if (!curSpk.empty()) {
-                    if (set_default_endpoint_all_roles(steamSpk)) {
-                        m_origRenderId = curSpk;
-                        m_usedVirtualSpeaker = true;
-                        DESK2XR_LOG_INFO("[audio] Switched default speaker to Steam Streaming Speakers (PC muted)");
-                    }
-                }
-            }
-        } else {
-            // If a prior abnormal exit left Steam Streaming Speakers as default while mutePc=false, recover physical output.
-            std::wstring curSpk = get_default_endpoint_id(en.get(), eRender);
-            if (is_steam_virtual_endpoint_id(en.get(), curSpk)) {
-                std::wstring phys = find_first_physical_endpoint_id(en.get(), eRender);
-                if (!phys.empty() && set_default_endpoint_all_roles(phys)) {
+        const bool canInPlaceMute = is_process_loopback_supported_cached();
+        std::wstring curSpk = get_default_endpoint_id(en.get(), eRender);
+        if (is_steam_virtual_endpoint_id(en.get(), curSpk)) {
+            std::wstring phys = find_first_physical_endpoint_id(en.get(), eRender);
+            if (!phys.empty() && (!mutePc || canInPlaceMute)) {
+                if (set_default_endpoint_all_roles(phys)) {
                     set_endpoint_visibility_policy(curSpk, false);
+                    curSpk = phys;
                     DESK2XR_LOG_INFO("[audio] Recovered leaked default virtual speaker back to physical speaker");
                 }
+            }
+        }
+        if (mutePc) {
+            // When Windows Process Loopback (pre-mute) is available and a physical render endpoint
+            // is active, mute the existing default endpoint in-place instead of switching the OS
+            // default audio device to Steam Streaming Speakers. This keeps legacy XAudio2 2.7 games
+            // (which lack dynamic endpoint-migration callbacks) from losing audio across speaker toggles.
+            if (canInPlaceMute && !curSpk.empty() && !is_steam_virtual_endpoint_id(en.get(), curSpk)) {
+                m_observedDefaultRenderId = curSpk;
+                if (set_endpoint_mute(en.get(), curSpk, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
+                    m_mutedRenderId = curSpk;
+                    m_didMuteEndpoint = true;
+                    DESK2XR_LOG_INFO("[audio] Muted physical PC speaker in-place (default endpoint preserved)");
+                }
+            } else {
+                activate_virtual_speaker_locked(en.get());
             }
         }
         if (enableMic) {
@@ -547,7 +555,8 @@ public:
                 DESK2XR_LOG_WARN("[audio] WARN: No virtual microphone driver (Steam Streaming Microphone / VB-Cable) available on this PC");
             }
         }
-        if (m_usedVirtualSpeaker || !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()) {
+        if (m_usedVirtualSpeaker || m_didMuteEndpoint ||
+            !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()) {
             persist_audio_reg_state_locked(true);
         }
     }
@@ -558,6 +567,25 @@ public:
 
     ~ScopedAudioEndpointSwitch() { restore_all(); }
 
+    void activate_virtual_speaker_fallback() {
+        std::lock_guard<std::mutex> lk(m_mu);
+        if (m_usedVirtualSpeaker) return;
+        winrt::com_ptr<IMMDeviceEnumerator> en;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
+            return;
+        }
+        if (m_didMuteEndpoint && !m_mutedRenderId.empty()) {
+            set_endpoint_mute(en.get(), m_mutedRenderId, FALSE, /*onlyIfCurrentlyUnmuted=*/false);
+            m_mutedRenderId.clear();
+            m_didMuteEndpoint = false;
+        }
+        activate_virtual_speaker_locked(en.get());
+        persist_audio_reg_state_locked(
+            m_usedVirtualSpeaker || m_didMuteEndpoint ||
+            !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()
+        );
+    }
+
     void enable_endpoint_mute_fallback() {
         std::lock_guard<std::mutex> lk(m_mu);
         if (m_usedVirtualSpeaker || m_didMuteEndpoint) return;
@@ -566,7 +594,15 @@ public:
             return;
         }
         std::wstring curId = get_default_endpoint_id(en.get(), eRender);
-        if (curId.empty()) return;
+        if (curId.empty()) {
+            activate_virtual_speaker_locked(en.get());
+            persist_audio_reg_state_locked(
+                m_usedVirtualSpeaker || m_didMuteEndpoint ||
+                !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()
+            );
+            return;
+        }
+        m_observedDefaultRenderId = curId;
         if (set_endpoint_mute(en.get(), curId, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
             m_mutedRenderId = curId;
             m_didMuteEndpoint = true;
@@ -577,14 +613,28 @@ public:
 
     void refresh_endpoint_mute_if_default_changed() {
         std::lock_guard<std::mutex> lk(m_mu);
-        if (m_usedVirtualSpeaker || !m_didMuteEndpoint) return;
+        if (m_usedVirtualSpeaker) return;
         winrt::com_ptr<IMMDeviceEnumerator> en;
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
             return;
         }
         std::wstring curId = get_default_endpoint_id(en.get(), eRender);
-        if (curId.empty() || curId == m_mutedRenderId) return;
-        if (!m_mutedRenderId.empty()) {
+        if (curId.empty()) {
+            m_observedDefaultRenderId.clear();
+            if (m_didMuteEndpoint && !m_mutedRenderId.empty()) {
+                m_mutedRenderId.clear();
+                m_didMuteEndpoint = false;
+            }
+            activate_virtual_speaker_locked(en.get());
+            persist_audio_reg_state_locked(
+                m_usedVirtualSpeaker || m_didMuteEndpoint ||
+                !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()
+            );
+            return;
+        }
+        if (curId == m_observedDefaultRenderId) return;
+        m_observedDefaultRenderId = curId;
+        if (m_didMuteEndpoint && !m_mutedRenderId.empty()) {
             set_endpoint_mute(en.get(), m_mutedRenderId, FALSE, /*onlyIfCurrentlyUnmuted=*/false);
             m_mutedRenderId.clear();
             m_didMuteEndpoint = false;
@@ -743,6 +793,30 @@ public:
     }
 
 private:
+    void activate_virtual_speaker_locked(IMMDeviceEnumerator* en) {
+        if (!en || m_usedVirtualSpeaker) return;
+        std::wstring steamSpk = find_or_unhide_audio_endpoint_id(
+            en, eRender, L"Steam Streaming Speakers", &m_unhiddenEndpointIds
+        );
+        if (steamSpk.empty()) return;
+        track_steam_rehide_id(steamSpk);
+        std::wstring curSpk = get_default_endpoint_id(en, eRender);
+        if (curSpk == steamSpk || is_steam_virtual_endpoint_id(en, curSpk)) {
+            m_usedVirtualSpeaker = true;
+            std::wstring phys = find_first_physical_endpoint_id(en, eRender);
+            if (!phys.empty()) {
+                m_origRenderId = phys;
+            }
+            DESK2XR_LOG_INFO("[audio] Reusing active Steam Streaming Speakers (PC muted)");
+        } else if (set_default_endpoint_all_roles(steamSpk)) {
+            if (!curSpk.empty()) {
+                m_origRenderId = curSpk;
+            }
+            m_usedVirtualSpeaker = true;
+            DESK2XR_LOG_INFO("[audio] Switched default speaker to Steam Streaming Speakers (headless/fallback)");
+        }
+    }
+
     void track_steam_rehide_id(const std::wstring& devId) {
         if (devId.empty()) return;
         if (std::find(m_unhiddenEndpointIds.begin(), m_unhiddenEndpointIds.end(), devId) == m_unhiddenEndpointIds.end()) {
@@ -807,6 +881,7 @@ private:
     std::wstring m_origRenderId;
     std::wstring m_origCaptureId;
     std::wstring m_mutedRenderId;
+    std::wstring m_observedDefaultRenderId;
     std::wstring m_micInjectRenderId;
     std::vector<std::wstring> m_unhiddenEndpointIds;
     bool m_usedVirtualSpeaker = false;
@@ -820,6 +895,47 @@ inline bool send_all_audio(SOCKET s, const void* data, size_t len) {
         int n = send(s, p + sent, static_cast<int>(len - sent), 0);
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline bool send_two_buffers_audio(SOCKET s, const void* hdr, size_t hdrLen, const void* payload, size_t payloadLen) {
+    if (payloadLen == 0 || !payload) {
+        return send_all_audio(s, hdr, hdrLen);
+    }
+    const char* p0 = static_cast<const char*>(hdr);
+    const char* p1 = static_cast<const char*>(payload);
+    size_t rem0 = hdrLen;
+    size_t rem1 = payloadLen;
+    while (rem0 > 0 || rem1 > 0) {
+        WSABUF bufs[2]{};
+        DWORD cnt = 0;
+        if (rem0 > 0) {
+            bufs[cnt].buf = const_cast<char*>(p0);
+            bufs[cnt].len = static_cast<ULONG>(rem0);
+            ++cnt;
+        }
+        if (rem1 > 0) {
+            bufs[cnt].buf = const_cast<char*>(p1);
+            bufs[cnt].len = static_cast<ULONG>(rem1);
+            ++cnt;
+        }
+        DWORD sent = 0;
+        if (WSASend(s, bufs, cnt, &sent, 0, nullptr, nullptr) == SOCKET_ERROR || sent == 0) {
+            return false;
+        }
+        size_t adv = static_cast<size_t>(sent);
+        if (rem0 > 0) {
+            size_t t0 = std::min(rem0, adv);
+            p0 += t0;
+            rem0 -= t0;
+            adv -= t0;
+        }
+        if (adv > 0 && rem1 > 0) {
+            size_t t1 = std::min(rem1, adv);
+            p1 += t1;
+            rem1 -= t1;
+        }
     }
     return true;
 }
@@ -935,16 +1051,20 @@ private:
         SOCKET s, std::vector<int16_t>& outPcm, std::atomic<bool>& sessionAlive,
         std::chrono::steady_clock::time_point& lastPacketSentTime
     ) {
-        while (outPcm.size() >= 960 * 2) {
-            const size_t chunkSamples = 960 * 2;
-            const uint16_t chunkBytes = static_cast<uint16_t>(chunkSamples * sizeof(int16_t));
+        constexpr size_t kChunkSamples = 480 * 2; // 10ms stereo @ 48kHz
+        size_t offset = 0;
+        while (outPcm.size() - offset >= kChunkSamples) {
+            const uint16_t chunkBytes = static_cast<uint16_t>(kChunkSamples * sizeof(int16_t));
             KdaHeader hdr{ KDA1_MAGIC, 1, chunkBytes };
-            if (!send_all_audio(s, &hdr, sizeof(hdr)) || !send_all_audio(s, outPcm.data(), chunkBytes)) {
+            if (!send_two_buffers_audio(s, &hdr, sizeof(hdr), outPcm.data() + offset, chunkBytes)) {
                 sessionAlive.store(false);
                 return false;
             }
             lastPacketSentTime = std::chrono::steady_clock::now();
-            outPcm.erase(outPcm.begin(), outPcm.begin() + chunkSamples);
+            offset += kChunkSamples;
+        }
+        if (offset > 0) {
+            outPcm.erase(outPcm.begin(), outPcm.begin() + static_cast<std::ptrdiff_t>(offset));
         }
         return true;
     }
@@ -975,6 +1095,9 @@ private:
             winrt::com_ptr<IAudioCaptureClient> procCap;
             HANDLE hSampleEv = nullptr;
             if (!try_open_process_loopback(procClient, procCap, hSampleEv)) {
+                if (mutePc) {
+                    epSwitch.activate_virtual_speaker_fallback();
+                }
                 break; // Fall back to endpoint loopback on older Windows builds
             }
             DESK2XR_LOG_INFO("[audio] Using Windows Process Loopback (pre-volume/pre-mute 48kHz stereo)");

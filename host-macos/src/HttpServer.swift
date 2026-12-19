@@ -329,10 +329,11 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
         if method == "POST" && path == "/api/display/add_virtual" {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
-            let w = (obj["width"] as? Int) ?? 1920
-            let h = (obj["height"] as? Int) ?? 1080
-            let hz = (obj["refresh_hz"] as? Int) ?? 60
-            let res = DisplayManager.shared.addVirtualMonitor(width: w, height: h, hz: hz)
+            let w = (obj["width"] as? Int) ?? 2560
+            let h = (obj["height"] as? Int) ?? 1600
+            let hz = (obj["hz"] as? Int) ?? (obj["refresh_hz"] as? Int) ?? 72
+            let dpi = (obj["dpi"] as? Int) ?? 150
+            let res = DisplayManager.shared.addVirtualMonitor(width: w, height: h, hz: hz, dpi: dpi)
             if let addedId = res.id {
                 sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":true,\"id\":\"\(jsonEscape(addedId))\"}")
             } else {
@@ -352,10 +353,11 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         if method == "POST" && path == "/api/display/virtual_count" {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let cnt = (obj["count"] as? Int) ?? 0
-            let w = (obj["width"] as? Int) ?? 1920
-            let h = (obj["height"] as? Int) ?? 1080
-            let hz = (obj["refresh_hz"] as? Int) ?? 60
-            DisplayManager.shared.setVirtualCount(cnt, width: w, height: h, hz: hz)
+            let w = (obj["width"] as? Int) ?? 2560
+            let h = (obj["height"] as? Int) ?? 1600
+            let hz = (obj["hz"] as? Int) ?? (obj["refresh_hz"] as? Int) ?? 72
+            let dpi = (obj["dpi"] as? Int) ?? 150
+            DisplayManager.shared.setVirtualCount(cnt, width: w, height: h, hz: hz, dpi: dpi)
             sendHttpJson(fd: fd, status: 200, reason: "OK", json: DisplayManager.shared.stateJson())
             return
         }
@@ -363,12 +365,11 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         if method == "POST" && path == "/api/display/resolution" {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let id = (obj["id"] as? String) ?? ""
-            let w = (obj["width"] as? Int) ?? 1920
-            let h = (obj["height"] as? Int) ?? 1080
-            let hz = (obj["hz"] as? Int) ?? (obj["refresh_hz"] as? Int) ?? 60
+            let w = (obj["width"] as? Int) ?? 2560
+            let h = (obj["height"] as? Int) ?? 1600
+            let hz = (obj["hz"] as? Int) ?? (obj["refresh_hz"] as? Int) ?? 72
             let dpi = (obj["dpi"] as? Int) ?? 0
-            let ok = DisplayManager.shared.updateVirtualResolution(id: id, width: w, height: h, hz: hz)
-            if ok && dpi > 0 { _ = DisplayManager.shared.setDpi(id: id, dpi: dpi) }
+            let ok = DisplayManager.shared.updateVirtualResolution(id: id, width: w, height: h, hz: hz, dpi: dpi)
             if ok {
                 sendHttpJson(fd: fd, status: 200, reason: "OK", json: DisplayManager.shared.stateJson())
             } else {
@@ -813,6 +814,10 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             DeckActionRunner.execute(actionId: actId)
         }
 
+        let liveBoundsFn: () -> CGRect = {
+            targetWindowId.flatMap { DisplayManager.shared.windowBounds(windowID: $0) } ?? CGDisplayBounds(targetDisplayId)
+        }
+
         let udpTarget = UdpSessionTarget(
             key: udpKey,
             bounds: initialBounds,
@@ -821,7 +826,8 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             v2Ciphers: udpV2Ciphers,
             onFeedback: handleFeedback,
             onDeckAction: handleDeck,
-            onForceKeyframe: { pipeline.forceKeyframe() }
+            onForceKeyframe: { pipeline.forceKeyframe() },
+            boundsProvider: liveBoundsFn
         )
 
         let startSem = DispatchSemaphore(value: 0)
@@ -945,7 +951,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                     }
                     let decoded = pktData.withUnsafeBytes { KdiPacket.decode(from: $0) }
                     if let pkt = decoded {
-                        inputInjector.handlePacket(pkt, displayBounds: curBounds) {
+                        inputInjector.handlePacket(pkt, displayBounds: udpTarget.currentBounds()) {
                             pipeline.forceKeyframe()
                         }
                     }
