@@ -1080,6 +1080,14 @@ private:
     }
 
     static void write_preserve_topology_flag() {
+        const uint64_t untilUnix = static_cast<uint64_t>(std::time(nullptr)) + 300ULL;
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, nullptr,
+                            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hk, L"SelfUpdatePreserveUntilUnix", 0, REG_QWORD,
+                           reinterpret_cast<const BYTE*>(&untilUnix), sizeof(untilUnix));
+            RegCloseKey(hk);
+        }
         std::wstring p = preserve_topology_flag_path_w();
         if (p.empty()) return;
         HANDLE hf = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1091,6 +1099,11 @@ private:
     }
 
     static void clear_preserve_topology_flag() {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+            RegDeleteValueW(hk, L"SelfUpdatePreserveUntilUnix");
+            RegCloseKey(hk);
+        }
         std::wstring p = preserve_topology_flag_path_w();
         if (!p.empty()) {
             DeleteFileW(p.c_str());
@@ -1110,12 +1123,18 @@ private:
     }
 
     static void spawn_relaunch_watchdog(DWORD setupPid, const std::wstring& targetExe) {
+        DWORD origHostPid = GetCurrentProcessId();
         std::wstring escaped = targetExe;
         std::wstring cmd =
             L"powershell.exe -NoProfile -WindowStyle Hidden -Command \""
             L"if (" + std::to_wstring(setupPid) + L" -gt 0) { Wait-Process -Id " + std::to_wstring(setupPid) + L" -ErrorAction SilentlyContinue }; "
             L"while (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'Desk2XR-Host-Setup*' }) { Start-Sleep -Milliseconds 300 }; "
             L"Start-Sleep -Milliseconds 800; "
+            L"if (Get-Process -Id " + std::to_wstring(origHostPid) + L" -ErrorAction SilentlyContinue) { "
+            L"  Remove-ItemProperty -Path 'HKCU:\\Software\\Desk2XR' -Name 'SelfUpdatePreserveUntilUnix' -ErrorAction SilentlyContinue; "
+            L"  Remove-Item -Path (Join-Path $env:LOCALAPPDATA 'Desk2XRHost\\self_update_preserve_topology.flag') -Force -ErrorAction SilentlyContinue; "
+            L"  exit 0 "
+            L"}; "
             L"$running = Get-CimInstance Win32_Process -Filter \\\"Name='desk2xr-host.exe'\\\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--minimized|--show-ui' }; "
             L"if (-not $running -and (Test-Path '" + escaped + L"')) { Start-Process -FilePath '" + escaped + L"' -ArgumentList '--minimized' }\"";
         STARTUPINFOW si{};
@@ -1271,7 +1290,7 @@ private:
         // Always perform an admin install so Desk2XRHostService is registered and binary-matched.
         bool userOnly = false;
         write_preserve_topology_flag();
-        std::wstring args = L"/SILENT /NORESTART";
+        std::wstring args = L"/SILENT /NORESTART /DESK2XR_SELF_UPDATE=1";
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;

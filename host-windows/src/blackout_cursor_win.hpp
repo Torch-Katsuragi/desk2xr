@@ -632,6 +632,13 @@ private:
     }
 
     void spawn_cursor_guard_locked() {
+        // Unified crash recovery is handled by Desk2XRHostService (--system-agent) or CrashGuardManager (--crash-guard)
+        // whenever the main host singleton is active. Only spawn standalone --cursor-guard if running outside the host.
+        HANDLE hSingleton = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\Desk2XRHostSingleton");
+        if (hSingleton) {
+            CloseHandle(hSingleton);
+            return;
+        }
         if (m_guardStopEv) {
             SetEvent(m_guardStopEv);
             CloseHandle(m_guardStopEv);
@@ -651,17 +658,21 @@ private:
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(
-                exePath,
-                cmd.data(),
-                nullptr,
-                nullptr,
-                FALSE,
+        BOOL ok = CreateProcessW(
+            exePath, cmd.data(), nullptr, nullptr, FALSE,
+            CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW | DETACHED_PROCESS,
+            nullptr, nullptr, &si, &pi
+        );
+        if (!ok) {
+            std::wstring cmd2 = L"\"" + std::wstring(exePath, n) + L"\" --cursor-guard " +
+                                std::to_wstring(pid) + L" " + std::to_wstring(std::max(0, m_savedMouseTrails));
+            ok = CreateProcessW(
+                exePath, cmd2.data(), nullptr, nullptr, FALSE,
                 CREATE_NO_WINDOW | DETACHED_PROCESS,
-                nullptr,
-                nullptr,
-                &si,
-                &pi)) {
+                nullptr, nullptr, &si, &pi
+            );
+        }
+        if (ok) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }

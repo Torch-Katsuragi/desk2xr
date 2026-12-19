@@ -1152,6 +1152,62 @@ inline int run_self_test() {
         std::printf("PASS [DisplaySafetyWatchdog]: client-ack monitor liveness, transition grace, and UAC physical rescue verified\n");
     }
 
+    // Out-of-process Crash Recovery & Display/Audio Fail-Safe invariants
+    {
+        // 1. ScopedDisplayRestoreLock creates a non-inheritable cross-IL mutex
+        {
+            ScopedDisplayRestoreLock lk(2000);
+            if (!lk.owned()) {
+                std::fprintf(stderr, "FAIL [CrashRecoveryFailSafe]: ScopedDisplayRestoreLock acquisition failed\n");
+                return 63;
+            }
+            HANDLE hOpen = OpenMutexW(SYNCHRONIZE, FALSE, DISPLAY_RESTORE_MUTEX_NAME);
+            if (!hOpen) {
+                std::fprintf(stderr, "FAIL [CrashRecoveryFailSafe]: OpenMutexW on DISPLAY_RESTORE_MUTEX_NAME failed\n");
+                return 64;
+            }
+            DWORD flags = 0;
+            bool gotInfo = (GetHandleInformation(hOpen, &flags) != FALSE);
+            CloseHandle(hOpen);
+            if (!gotInfo || (flags & HANDLE_FLAG_INHERIT) != 0) {
+                std::fprintf(stderr, "FAIL [CrashRecoveryFailSafe]: mutex handle must not be inheritable\n");
+                return 65;
+            }
+        }
+
+        // 2. System-agent orphan recovery hook registration
+        register_system_agent_orphan_recovery_hook();
+        if (g_systemAgentOrphanHook.load(std::memory_order_acquire) != &system_agent_orphan_recovery_hook) {
+            std::fprintf(stderr, "FAIL [CrashRecoveryFailSafe]: orphan recovery hook not registered\n");
+            return 66;
+        }
+
+        // 3. Clean-stop event handshake for portable --crash-guard
+        {
+            DWORD selfPid = GetCurrentProcessId();
+            ScopedSddlSecurity sec;
+            HANDLE hStop = CreateEventW(sec.valid ? &sec.sa : nullptr, TRUE, TRUE, CrashGuardManager::stop_event_name(selfPid).c_str());
+            HANDLE hReady = CreateEventW(sec.valid ? &sec.sa : nullptr, TRUE, FALSE, CrashGuardManager::ready_event_name(selfPid).c_str());
+            if (!hStop || !hReady) {
+                if (hStop) CloseHandle(hStop);
+                if (hReady) CloseHandle(hReady);
+                std::fprintf(stderr, "FAIL [CrashRecoveryFailSafe]: failed to create crash guard events\n");
+                return 67;
+            }
+            int grc = run_crash_guard(selfPid, "");
+            bool readySignaled = (WaitForSingleObject(hReady, 0) == WAIT_OBJECT_0);
+            CloseHandle(hReady);
+            CloseHandle(hStop);
+            if (grc != 0 || !readySignaled) {
+                std::fprintf(stderr, "FAIL [CrashRecoveryFailSafe]: run_crash_guard clean-stop handshake failed (rc=%d ready=%d)\n",
+                             grc, readySignaled ? 1 : 0);
+                return 68;
+            }
+        }
+
+        std::printf("PASS [CrashRecoveryFailSafe]: non-inheritable SDDL restore lock, system-agent hook, and crash-guard handshake verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

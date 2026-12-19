@@ -11,7 +11,12 @@
 #endif
 
 #include <windows.h>
+#include <wtsapi32.h>
+#include <userenv.h>
 #include <sddl.h>
+
+#pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "userenv.lib")
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dxgi1_5.h>
@@ -42,6 +47,11 @@ inline constexpr const wchar_t* SYS_PIPE_NAME       = L"\\\\.\\pipe\\Desk2XRSysB
 inline constexpr const wchar_t* SYS_SHM_LOCAL_NAME  = L"Local\\Desk2XRSysDesktopShm";
 inline constexpr const wchar_t* SYS_SHM_GLOBAL_NAME = L"Global\\Desk2XRSysDesktopShm";
 inline constexpr const wchar_t* SYS_STOP_EVENT_NAME = L"Global\\Desk2XRSysAgentStop";
+inline constexpr DWORD SERVICE_CONTROL_LAUNCH_USER_HOST_MINIMIZED = 128;
+inline constexpr DWORD SERVICE_CONTROL_LAUNCH_USER_HOST_SHOW_UI   = 129;
+
+using SystemAgentOrphanHookFn = void(*)(bool initialBoot, HANDLE agentStopEv);
+inline std::atomic<SystemAgentOrphanHookFn> g_systemAgentOrphanHook{ nullptr };
 
 inline constexpr uint32_t SYS_SHM_MAGIC   = 0x52583244u; // "D2XR"
 inline constexpr uint32_t SYS_INPUT_MAGIC = 0x504E4953u; // "SINP"
@@ -1366,12 +1376,60 @@ inline int run_system_agent() {
         hdr->frameSeq.store(0, std::memory_order_release);
     };
 
+    auto isUserHostAliveFast = []() -> bool {
+        HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\Desk2XRHostSingleton");
+        if (h) {
+            CloseHandle(h);
+            return true;
+        }
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    };
+
+    std::atomic<bool> orphanWorkerBusy{ false };
+    std::atomic<bool> orphanRecheckPending{ false };
+    std::thread orphanWorker;
+    auto triggerOrphanHookAsync = [&](bool initialBoot) {
+        SystemAgentOrphanHookFn fn = g_systemAgentOrphanHook.load(std::memory_order_acquire);
+        if (!fn) return;
+        bool expected = false;
+        if (!orphanWorkerBusy.compare_exchange_strong(expected, true)) {
+            if (!initialBoot) {
+                orphanRecheckPending.store(true, std::memory_order_release);
+            }
+            return;
+        }
+        if (orphanWorker.joinable()) orphanWorker.join();
+        orphanWorker = std::thread([fn, initialBoot, hStop, &orphanWorkerBusy, &orphanRecheckPending]() {
+            bool bootPhase = initialBoot;
+            do {
+                orphanRecheckPending.store(false, std::memory_order_release);
+                fn(bootPhase, hStop);
+                bootPhase = false;
+            } while (orphanRecheckPending.exchange(false, std::memory_order_acq_rel) &&
+                     (!hStop || WaitForSingleObject(hStop, 0) != WAIT_OBJECT_0));
+            orphanWorkerBusy.store(false, std::memory_order_release);
+        });
+    };
+
+    bool prevUserHostAlive = isUserHostAliveFast();
+    if (!prevUserHostAlive) {
+        // Boot-time rescue: if a prior BSOD/power loss left physical displays disabled in CCD DB, restore immediately.
+        triggerOrphanHookAsync(true);
+    }
+
     uint32_t tick = 1;
     while (running.load()) {
         if (hStop && WaitForSingleObject(hStop, 0) == WAIT_OBJECT_0) {
             break;
         }
         hdr->agentAliveTick.store(++tick, std::memory_order_release);
+
+        bool nowUserHostAlive = isUserHostAliveFast();
+        if (prevUserHostAlive && !nowUserHostAlive) {
+            DESK2XR_LOG_WARN("[sys_bridge] Detected Desk2XRHostSingleton disappearance -> scheduling orphan state check");
+            triggerOrphanHookAsync(false);
+        }
+        prevUserHostAlive = nowUserHostAlive;
 
         std::wstring activeDesk;
         bool isSecure = false;
@@ -1421,6 +1479,7 @@ inline int run_system_agent() {
 
     running.store(false);
     stopCapThread();
+    if (orphanWorker.joinable()) orphanWorker.join();
     inputDispatcher.stop();
     // Wake ConnectNamedPipe by briefly touching the pipe if waiting
     HANDLE hWake = CreateFileW(SYS_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -1438,7 +1497,9 @@ inline int run_system_service() {
     struct SvcCtx {
         SERVICE_STATUS_HANDLE ssh = nullptr;
         HANDLE stopEv = nullptr;
+        HANDLE wakeEv = nullptr;
         HANDLE globalAgentStop = nullptr;
+        std::atomic<int> pendingUserLaunchMode{ 0 }; // 1 = --minimized, 2 = --show-ui
     };
     static SvcCtx g_ctx;
 
@@ -1461,6 +1522,15 @@ inline int run_system_service() {
             if (g_ctx.stopEv) SetEvent(g_ctx.stopEv);
             return NO_ERROR;
         }
+        if (ctrl == SERVICE_CONTROL_LAUNCH_USER_HOST_MINIMIZED ||
+            ctrl == SERVICE_CONTROL_LAUNCH_USER_HOST_SHOW_UI) {
+            g_ctx.pendingUserLaunchMode.store(
+                (ctrl == SERVICE_CONTROL_LAUNCH_USER_HOST_SHOW_UI) ? 2 : 1,
+                std::memory_order_release
+            );
+            if (g_ctx.wakeEv) SetEvent(g_ctx.wakeEv);
+            return NO_ERROR;
+        }
         return ERROR_CALL_NOT_IMPLEMENTED;
     };
 
@@ -1470,6 +1540,7 @@ inline int run_system_service() {
         if (!g_ctx.ssh) return;
 
         g_ctx.stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_ctx.wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         g_ctx.globalAgentStop = CreateEventW(sec.valid ? &sec.sa : nullptr, TRUE, FALSE, SYS_STOP_EVENT_NAME);
         if (g_ctx.globalAgentStop) ResetEvent(g_ctx.globalAgentStop);
 
@@ -1500,8 +1571,67 @@ inline int run_system_service() {
             childSession = 0xFFFFFFFFu;
         };
 
-        while (WaitForSingleObject(g_ctx.stopEv, 800) == WAIT_TIMEOUT) {
+        auto launchUserHostInSession = [&](DWORD sid, int mode) {
+            if (sid == 0 || sid == 0xFFFFFFFFu || mode <= 0) return;
+
+            HANDLE hSelfTok = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok)) {
+                detail::enable_privilege_on_process_token(hSelfTok, L"SeTcbPrivilege");
+                detail::enable_privilege_on_process_token(hSelfTok, L"SeAssignPrimaryTokenPrivilege");
+                detail::enable_privilege_on_process_token(hSelfTok, L"SeIncreaseQuotaPrivilege");
+                CloseHandle(hSelfTok);
+            }
+
+            HANDLE hUserTok = nullptr;
+            if (!WTSQueryUserToken(sid, &hUserTok) || !hUserTok) {
+                DESK2XR_LOG_WARN("[service] WTSQueryUserToken failed for user host launch (session=%lu err=%lu)",
+                                 static_cast<unsigned long>(sid), GetLastError());
+                return;
+            }
+            HANDLE hPrimary = nullptr;
+            if (DuplicateTokenEx(hUserTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hPrimary) && hPrimary) {
+                void* envBlock = nullptr;
+                CreateEnvironmentBlock(&envBlock, hPrimary, FALSE);
+                std::wstring flag = (mode == 2) ? L" --show-ui" : L" --minimized";
+                std::wstring cmdLine = L"\"" + std::wstring(exePath) + L"\"" + flag;
+                std::wstring exeDir(exePath);
+                size_t slash = exeDir.find_last_of(L"\\/");
+                if (slash != std::wstring::npos) exeDir.resize(slash);
+
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                wchar_t desk[] = L"winsta0\\default";
+                si.lpDesktop = desk;
+                PROCESS_INFORMATION pi{};
+                DWORD flags = CREATE_UNICODE_ENVIRONMENT;
+                if (CreateProcessAsUserW(hPrimary, exePath, cmdLine.data(), nullptr, nullptr, FALSE,
+                                         flags, envBlock, exeDir.empty() ? nullptr : exeDir.c_str(), &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    DESK2XR_LOG_INFO("[service] Launched job-isolated user host in session %lu (pid=%lu mode=%d)",
+                                     static_cast<unsigned long>(sid),
+                                     static_cast<unsigned long>(pi.dwProcessId),
+                                     mode);
+                } else {
+                    DESK2XR_LOG_ERR("[service] CreateProcessAsUserW for user host failed (err=%lu)", GetLastError());
+                }
+                if (envBlock) DestroyEnvironmentBlock(envBlock);
+                CloseHandle(hPrimary);
+            }
+            CloseHandle(hUserTok);
+        };
+
+        HANDLE waitHandles[2] = { g_ctx.stopEv, g_ctx.wakeEv };
+        const DWORD waitCount = g_ctx.wakeEv ? 2u : 1u;
+        while (true) {
+            DWORD wr = WaitForMultipleObjects(waitCount, waitHandles, FALSE, 800);
+            if (wr == WAIT_OBJECT_0) break;
+
             DWORD sid = WTSGetActiveConsoleSessionId();
+            int launchMode = g_ctx.pendingUserLaunchMode.exchange(0, std::memory_order_acq_rel);
+            if (launchMode > 0 && sid != 0 && sid != 0xFFFFFFFFu) {
+                launchUserHostInSession(sid, launchMode);
+            }
             if (childProc && WaitForSingleObject(childProc, 0) == WAIT_OBJECT_0) {
                 CloseHandle(childProc);
                 childProc = nullptr;
@@ -1546,13 +1676,15 @@ inline int run_system_service() {
 
         stopChild();
         DESK2XR_LOG_INFO("[service] Desk2XRHostService stopped");
-        if (g_ctx.stopEv) CloseHandle(g_ctx.stopEv);
-        if (g_ctx.globalAgentStop) CloseHandle(g_ctx.globalAgentStop);
 
         SERVICE_STATUS ssDone{};
         ssDone.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
         ssDone.dwCurrentState = SERVICE_STOPPED;
         SetServiceStatus(g_ctx.ssh, &ssDone);
+
+        if (g_ctx.wakeEv) { CloseHandle(g_ctx.wakeEv); g_ctx.wakeEv = nullptr; }
+        if (g_ctx.stopEv) { CloseHandle(g_ctx.stopEv); g_ctx.stopEv = nullptr; }
+        if (g_ctx.globalAgentStop) { CloseHandle(g_ctx.globalAgentStop); g_ctx.globalAgentStop = nullptr; }
     };
 
     (void)reportStatus;
@@ -1669,6 +1801,57 @@ inline bool install_system_service() {
     CloseServiceHandle(hSvc);
     CloseServiceHandle(hScm);
     return ok;
+}
+
+inline bool stop_system_service_sync(DWORD maxWaitMs = 5000) {
+    HANDLE hStop = OpenEventW(EVENT_MODIFY_STATE, FALSE, SYS_STOP_EVENT_NAME);
+    if (hStop) {
+        SetEvent(hStop);
+        CloseHandle(hStop);
+    }
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hScm) return false;
+    SC_HANDLE hSvc = OpenServiceW(hScm, SYS_SVC_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (!hSvc) {
+        CloseServiceHandle(hScm);
+        return true;
+    }
+    SERVICE_STATUS st{};
+    ControlService(hSvc, SERVICE_CONTROL_STOP, &st);
+    const DWORD steps = std::max<DWORD>(1, maxWaitMs / 100);
+    bool stopped = false;
+    for (DWORD i = 0; i < steps; ++i) {
+        if (!QueryServiceStatus(hSvc, &st) || st.dwCurrentState == SERVICE_STOPPED) {
+            stopped = true;
+            break;
+        }
+        Sleep(100);
+    }
+    CloseServiceHandle(hSvc);
+    CloseServiceHandle(hScm);
+    return stopped;
+}
+
+inline bool request_service_launch_user_host(bool showUi) {
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hScm) return false;
+    SC_HANDLE hSvc = OpenServiceW(hScm, SYS_SVC_NAME, SERVICE_USER_DEFINED_CONTROL | SERVICE_QUERY_STATUS);
+    if (!hSvc) {
+        CloseServiceHandle(hScm);
+        return false;
+    }
+    SERVICE_STATUS st{};
+    for (int i = 0; i < 30; ++i) {
+        if (QueryServiceStatus(hSvc, &st) && st.dwCurrentState == SERVICE_RUNNING) {
+            break;
+        }
+        Sleep(100);
+    }
+    DWORD code = showUi ? SERVICE_CONTROL_LAUNCH_USER_HOST_SHOW_UI : SERVICE_CONTROL_LAUNCH_USER_HOST_MINIMIZED;
+    BOOL ok = ControlService(hSvc, code, &st);
+    CloseServiceHandle(hSvc);
+    CloseServiceHandle(hScm);
+    return ok != FALSE;
 }
 
 inline bool uninstall_system_service() {

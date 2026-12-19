@@ -119,7 +119,8 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-ViGEmBusDriver.ps1"""; Tasks: installvigem; StatusMsg: "Setting up ViGEmBus Gamepad Driver..."
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; Description: "{cm:LaunchProgram,Desk2XR Host}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-Filename: "{app}\desk2xr-host.exe"; Parameters: "--minimized"; Flags: nowait runasoriginaluser; Check: WizardSilent
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--launch-user-host --minimized"; Flags: runhidden waituntilterminated; Check: WizardSilent and IsAdminInstallMode
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--minimized"; Flags: nowait runasoriginaluser; Check: WizardSilent and (not IsAdminInstallMode)
 
 [UninstallRun]
 Filename: "{app}\adb\adb.exe"; Parameters: "kill-server"; Flags: runhidden waituntilterminated; RunOnceId: "KillDesk2XRAdb"
@@ -135,11 +136,24 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk
 [Code]
 var
   gUpdateBundledAdb: Boolean;
+  gInstallCompleted: Boolean;
 
 function InitializeSetup(): Boolean;
 begin
   gUpdateBundledAdb := True;
+  gInstallCompleted := False;
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssDone then
+    gInstallCompleted := True;
+end;
+
+function IsSelfUpdateTopologyPreserveActive(): Boolean;
+begin
+  Result := (ExpandConstant('{param:DESK2XR_SELF_UPDATE|0}') = '1');
 end;
 
 function ShouldInstallBundledAdb(): Boolean;
@@ -169,8 +183,34 @@ begin
 
   if gUpdateBundledAdb and FileExists(InstAdbPath) then
     Exec(InstAdbPath, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('sc.exe', 'stop Desk2XRHostService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if FileExists(ExpandConstant('{app}\desk2xr-host.exe')) then
+    Exec(ExpandConstant('{app}\desk2xr-host.exe'), '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Exec('sc.exe', 'stop Desk2XRHostService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM desk2xr-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM Desk2XRHost.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if (not IsSelfUpdateTopologyPreserveActive()) and FileExists(ExpandConstant('{app}\desk2xr-host.exe')) then
+  begin
+    if not ExecAsOriginalUser(ExpandConstant('{app}\desk2xr-host.exe'), '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Exec(ExpandConstant('{app}\desk2xr-host.exe'), '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
   Result := '';
+end;
+
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+  InstExe: String;
+begin
+  if not gInstallCompleted then
+  begin
+    InstExe := ExpandConstant('{app}\desk2xr-host.exe');
+    if FileExists(InstExe) then
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, 'Software\Desk2XR', 'SelfUpdatePreserveUntilUnix');
+      DeleteFile(ExpandConstant('{localappdata}\Desk2XRHost\self_update_preserve_topology.flag'));
+      if not ExecAsOriginalUser(InstExe, '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+        Exec(InstExe, '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
 end;

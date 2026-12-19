@@ -23,6 +23,7 @@
 #include "qr_encode.hpp"
 #include "gui_win.hpp"
 #include "sys_bridge_win.hpp"
+#include "crash_recovery_win.hpp"
 #include "qos_win.hpp"
 #include "logger_win.hpp"
 #include "self_test_win.hpp"
@@ -80,7 +81,34 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
 
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--system-agent") == 0 || std::strcmp(argv[i], "--service") == 0) {
+            RegDisablePredefinedCacheEx();
+            break;
+        }
+    }
+
+    for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
+        if (arg == "--crash-guard" && i + 1 < argc) {
+            DWORD hostPid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
+            std::string guardDir;
+            int wargc = 0;
+            LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+            if (wargv) {
+                for (int wi = 1; wi < wargc; ++wi) {
+                    if (std::wcscmp(wargv[wi], L"--crash-guard") == 0 && wi + 2 < wargc) {
+                        guardDir = desk2xr::wide_to_utf8(wargv[wi + 2]);
+                        break;
+                    }
+                }
+                LocalFree(wargv);
+            } else if (i + 1 < argc) {
+                guardDir = std::string(argv[++i]);
+            }
+            int crc = desk2xr::run_crash_guard(hostPid, guardDir);
+            timeEndPeriod(1);
+            return crc;
+        }
         if (arg == "--cursor-guard" && i + 1 < argc) {
             DWORD hostPid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
             int savedTrails = (i + 1 < argc) ? std::atoi(argv[++i]) : 0;
@@ -121,6 +149,8 @@ int main(int argc, char** argv) {
     bool systemAgentFlag = false;
     bool installServiceFlag = false;
     bool uninstallServiceFlag = false;
+    bool stopServiceFlag = false;
+    bool launchUserHostFlag = false;
     bool openLogFlag = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
@@ -147,6 +177,10 @@ int main(int argc, char** argv) {
             installServiceFlag = true;
         } else if (arg == "--uninstall-service") {
             uninstallServiceFlag = true;
+        } else if (arg == "--stop-service") {
+            stopServiceFlag = true;
+        } else if (arg == "--launch-user-host") {
+            launchUserHostFlag = true;
         } else if (arg == "--open-log") {
             openLogFlag = true;
         } else if (arg == "--pin" && i + 1 < argc) {
@@ -160,10 +194,22 @@ int main(int argc, char** argv) {
         rc = desk2xr::run_system_service();
     } else if (systemAgentFlag) {
         desk2xr::HostLogger::instance().init(desk2xr::get_programdata_desk2xr_dir(), L"desk2xr-sysbridge");
+        desk2xr::register_system_agent_orphan_recovery_hook();
         rc = desk2xr::run_system_agent();
     } else if (installServiceFlag) {
         bool ok = desk2xr::install_system_service();
+        if (ok && launchUserHostFlag) {
+            desk2xr::request_service_launch_user_host(showUiFlag);
+        }
         std::printf("Install service: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
+    } else if (launchUserHostFlag) {
+        bool ok = desk2xr::request_service_launch_user_host(showUiFlag);
+        std::printf("Launch user host: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
+    } else if (stopServiceFlag) {
+        bool ok = desk2xr::stop_system_service_sync(5000);
+        std::printf("Stop service: %s\n", ok ? "OK" : "FAILED");
         rc = ok ? 0 : 1;
     } else if (uninstallServiceFlag) {
         bool ok = desk2xr::uninstall_system_service();
@@ -179,12 +225,14 @@ int main(int argc, char** argv) {
         std::printf("Uninstall: OK\n");
         rc = 0;
     } else if (restoreDisplays) {
-        desk2xr::ensure_vdd_extra_resolutions_xml(true);
         std::string dataDir = get_writable_data_dir(get_exe_dir());
-        desk2xr::DisplayTopologyManager mgr(dataDir, nullptr);
-        std::string err;
-        bool ok = mgr.set_ar_only_mode(false, 0, err);
-        std::printf("Restore displays: %s (%s)\n", ok ? "OK" : "FAILED", err.c_str());
+        desk2xr::HostLogger::instance().init(dataDir);
+        bool ok = desk2xr::recover_orphaned_host_os_state(
+            dataDir,
+            /*fromSystemAgent=*/false,
+            /*ignoreRunningSingleton=*/true
+        );
+        std::printf("Restore displays: %s\n", ok ? "OK" : "FAILED");
         rc = ok ? 0 : 1;
     } else if (openLogFlag) {
         std::string dataDir = get_writable_data_dir(get_exe_dir());
@@ -208,12 +256,20 @@ int main(int argc, char** argv) {
             CloseHandle(singletonMutex);
             rc = 0;
         } else {
+            // Construct singletons BEFORE registering std::atexit so C++ LIFO destruction runs AFTER atexit.
+            (void)desk2xr::HostLogger::instance();
+            (void)desk2xr::BlackoutCursorManager::instance();
+            (void)desk2xr::CrashGuardManager::instance();
+
             desk2xr::BlackoutCursorManager::recover_stale_blank_on_boot();
             desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
+            desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
             std::atexit([]() {
+                desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
                 desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
                 desk2xr::BlackoutCursorManager::instance().set_blanked(false);
                 desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
+                desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
             });
             desk2xr::ensure_vdd_extra_resolutions_xml(true);
             std::string dataDir = get_writable_data_dir(get_exe_dir());
@@ -238,6 +294,7 @@ int main(int argc, char** argv) {
             }
             std::string cfgPath = dataDir + "\\host_config.json";
             desk2xr::HostConfig cfg = desk2xr::load_or_init_config(cfgPath, pinOverride);
+            desk2xr::CrashGuardManager::instance().start_if_service_absent(dataDir);
             bool startMin = minimizedFlag && !showUiFlag && !cfg.paired_tokens.empty();
             desk2xr::Desk2XRHostServer srv(cfg, dataDir, 49152, 49153);
             g_server = &srv;
@@ -249,6 +306,11 @@ int main(int argc, char** argv) {
                 rc = gui.run();
             }
             g_server = nullptr;
+            desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
+            desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
+            desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+            desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
+            desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
             if (singletonMutex) CloseHandle(singletonMutex);
         }
     }

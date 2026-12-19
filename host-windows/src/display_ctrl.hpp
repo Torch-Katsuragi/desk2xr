@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -34,6 +35,84 @@
 #include <vector>
 
 namespace desk2xr {
+
+inline constexpr const wchar_t* DISPLAY_RESTORE_MUTEX_NAME = L"Local\\Desk2XRDisplayRestoreMutex";
+
+class ScopedDisplayRestoreLock {
+public:
+    explicit ScopedDisplayRestoreLock(DWORD timeoutMs = 10000) {
+        ScopedSddlSecurity sec;
+        m_mtx = CreateMutexW(sec.valid ? &sec.sa : nullptr, FALSE, DISPLAY_RESTORE_MUTEX_NAME);
+        if (m_mtx) {
+            DWORD wr = WaitForSingleObject(m_mtx, timeoutMs);
+            m_owned = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+        }
+    }
+    ~ScopedDisplayRestoreLock() {
+        if (m_mtx) {
+            if (m_owned) ReleaseMutex(m_mtx);
+            CloseHandle(m_mtx);
+        }
+    }
+    ScopedDisplayRestoreLock(const ScopedDisplayRestoreLock&) = delete;
+    ScopedDisplayRestoreLock& operator=(const ScopedDisplayRestoreLock&) = delete;
+    bool owned() const { return m_owned; }
+private:
+    HANDLE m_mtx = nullptr;
+    bool m_owned = false;
+};
+
+inline void write_active_data_dir_reg(const std::string& dataDirUtf8) {
+    if (dataDirUtf8.empty()) return;
+    std::wstring w = utf8_to_wide(dataDirUtf8);
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        DWORD cb = static_cast<DWORD>((w.size() + 1) * sizeof(wchar_t));
+        RegSetValueExW(hk, L"ActiveDataDir", 0, REG_SZ, reinterpret_cast<const BYTE*>(w.c_str()), cb);
+        RegCloseKey(hk);
+    }
+}
+
+inline std::string read_active_data_dir_reg() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return {};
+    }
+    DWORD type = 0, cb = 0;
+    std::string out;
+    if (RegQueryValueExW(hk, L"ActiveDataDir", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS &&
+        type == REG_SZ && cb >= sizeof(wchar_t)) {
+        std::wstring buf(cb / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hk, L"ActiveDataDir", nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb) == ERROR_SUCCESS) {
+            while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+            out = wide_to_utf8(buf);
+        }
+    }
+    RegCloseKey(hk);
+    return out;
+}
+
+inline bool peek_self_update_preserve_reg() {
+    uint64_t untilUnix = 0;
+    DWORD sz = sizeof(untilUnix), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Desk2XR", L"SelfUpdatePreserveUntilUnix",
+                     RRF_RT_REG_QWORD, &type, &untilUnix, &sz) == ERROR_SUCCESS && untilUnix > 0) {
+        uint64_t now = static_cast<uint64_t>(std::time(nullptr));
+        return now <= untilUnix;
+    }
+    return false;
+}
+
+inline bool consume_self_update_preserve_reg() {
+    bool active = peek_self_update_preserve_reg();
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+        RegDeleteValueW(hk, L"SelfUpdatePreserveUntilUnix");
+        RegCloseKey(hk);
+    }
+    return active;
+}
 
 struct DisplayStreamHealthSnapshot {
     size_t healthy_monitor_streams = 0;
@@ -180,7 +259,8 @@ public:
     };
 
     DisplayTopologyManager(std::string exeDir, std::function<size_t()> activeStreamsFn)
-        : m_flagPath(exeDir + "\\ar_only_active.json"),
+        : m_dataDir(exeDir),
+          m_flagPath(exeDir + "\\ar_only_active.json"),
           m_preserveUpdateFlagPath(exeDir + "\\self_update_preserve_topology.flag"),
           m_activeStreamsFn(std::move(activeStreamsFn)),
           m_lastClientActivity(std::chrono::steady_clock::now()) {}
@@ -188,19 +268,22 @@ public:
     ~DisplayTopologyManager() { stop(); }
 
     void start() {
+        ScopedDisplayRestoreLock restoreGuard;
+        write_active_data_dir_reg(m_dataDir);
         m_stop.store(false);
         m_userRequestedVirtualCount = 0;
         m_preArVirtualCount = 0;
         m_headlessAutoVirt = false;
 
-        bool recentSelfUpdate = false;
+        bool recentSelfUpdate = consume_self_update_preserve_reg();
         {
-            std::ifstream pifs(m_preserveUpdateFlagPath, std::ios::binary);
+            std::wstring pFlagW = utf8_to_wide(m_preserveUpdateFlagPath);
+            std::ifstream pifs(std::filesystem::path(pFlagW), std::ios::binary);
             if (pifs.good()) {
                 long long ts = 0;
                 pifs >> ts;
                 pifs.close();
-                std::remove(m_preserveUpdateFlagPath.c_str());
+                DeleteFileW(pFlagW.c_str());
                 if (ts > 0 && std::abs(static_cast<long long>(std::time(nullptr)) - ts) <= 300) {
                     recentSelfUpdate = true;
                 }
@@ -209,7 +292,7 @@ public:
 
         bool preservedArOnly = false;
         m_shuttingDown.store(false);
-        std::ifstream ifs(m_flagPath, std::ios::binary);
+        std::ifstream ifs(std::filesystem::path(utf8_to_wide(m_flagPath)), std::ios::binary);
         if (ifs.good()) {
             ifs.close();
             if (recentSelfUpdate) {
@@ -1009,7 +1092,7 @@ public:
                 }
             }
             bump_topology_epoch();
-            DeleteFileA(m_flagPath.c_str());
+            DeleteFileW(utf8_to_wide(m_flagPath).c_str());
             m_savedPaths.clear();
             m_savedModes.clear();
             m_savedPhys.clear();
@@ -1020,6 +1103,45 @@ public:
             DESK2XR_LOG_INFO("[display] Exited AR-Only Mode (restored=%d)", restored ? 1 : 0);
             return restored;
         }
+    }
+
+    bool emergency_restore_from_disk(std::string& errOut) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_shuttingDown.store(true);
+        m_headlessAutoVirt = false;
+        m_preArVirtualCount = 0;
+        m_savedPaths.clear();
+        m_savedModes.clear();
+        m_savedPhys.clear();
+
+        bool hasFlagFile = false;
+        {
+            std::ifstream ifs(std::filesystem::path(utf8_to_wide(m_flagPath)), std::ios::binary);
+            hasFlagFile = ifs.good();
+        }
+        if (hasFlagFile) {
+            load_saved_state_from_disk();
+        }
+
+        int availPhys = 0, activePhys = 0, availVirt = 0, activeVirt = 0;
+        bool ccdOk = query_ccd_counts(availPhys, activePhys, availVirt, activeVirt);
+        bool needsRestore = hasFlagFile || (ccdOk && availPhys > 0 && (activePhys == 0 || activeVirt > 0));
+        if (!needsRestore) {
+            consume_self_update_preserve_reg();
+            DeleteFileW(utf8_to_wide(m_preserveUpdateFlagPath).c_str());
+            return true;
+        }
+
+        bool restored = restore_all_displays_locked(errOut, m_savedPhys.empty());
+        m_arOnlyMode.store(false);
+        if (restored) {
+            DeleteFileW(utf8_to_wide(m_flagPath).c_str());
+            DeleteFileW(utf8_to_wide(m_preserveUpdateFlagPath).c_str());
+            consume_self_update_preserve_reg();
+        }
+        DESK2XR_LOG_INFO("[display] Emergency display restore finished (restored=%d flag=%d availPhys=%d activePhys=%d err=%s)",
+                         restored ? 1 : 0, hasFlagFile ? 1 : 0, availPhys, activePhys, errOut.c_str());
+        return restored;
     }
 
     void set_on_system_shutdown_callback(std::function<void(bool queryPhase, bool confirmedEnd)> cb) {
@@ -1803,7 +1925,8 @@ private:
             }
         }
 
-        std::ofstream ofs(m_flagPath, std::ios::trunc | std::ios::binary);
+        write_active_data_dir_reg(m_dataDir);
+        std::ofstream ofs(std::filesystem::path(utf8_to_wide(m_flagPath)), std::ios::trunc | std::ios::binary);
         if (ofs) {
             ofs << "{\"ar_only\":true,\"prev_virtual_count\":" << m_preArVirtualCount << ",\"physical\":[";
             for (size_t i = 0; i < m_savedPhys.size(); ++i) {
@@ -1823,7 +1946,7 @@ private:
     }
 
     void load_saved_state_from_disk() {
-        std::ifstream ifs(m_flagPath, std::ios::binary);
+        std::ifstream ifs(std::filesystem::path(utf8_to_wide(m_flagPath)), std::ios::binary);
         if (!ifs) return;
         std::ostringstream ss;
         ss << ifs.rdbuf();
@@ -2799,6 +2922,7 @@ private:
         apply_solved_layout_locked(solved, err);
     }
 
+    std::string m_dataDir;
     std::string m_flagPath;
     std::string m_preserveUpdateFlagPath;
     std::function<size_t()> m_activeStreamsFn;

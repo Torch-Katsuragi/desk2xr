@@ -547,6 +547,9 @@ public:
                 DESK2XR_LOG_WARN("[audio] WARN: No virtual microphone driver (Steam Streaming Microphone / VB-Cable) available on this PC");
             }
         }
+        if (m_usedVirtualSpeaker || !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()) {
+            persist_audio_reg_state_locked(true);
+        }
     }
 
     std::wstring mic_inject_render_id() const {
@@ -567,6 +570,7 @@ public:
         if (set_endpoint_mute(en.get(), curId, TRUE, /*onlyIfCurrentlyUnmuted=*/true)) {
             m_mutedRenderId = curId;
             m_didMuteEndpoint = true;
+            persist_audio_reg_state_locked(true);
             DESK2XR_LOG_INFO("[audio] Muted physical PC speaker endpoint while streaming");
         }
     }
@@ -590,6 +594,10 @@ public:
             m_didMuteEndpoint = true;
             DESK2XR_LOG_INFO("[audio] Muted newly selected physical PC speaker endpoint");
         }
+        persist_audio_reg_state_locked(
+            m_usedVirtualSpeaker || m_didMuteEndpoint ||
+            !m_origRenderId.empty() || !m_origCaptureId.empty() || !m_unhiddenEndpointIds.empty()
+        );
     }
 
     void restore_all() {
@@ -635,6 +643,103 @@ public:
         }
         m_micInjectRenderId.clear();
         m_usedVirtualSpeaker = false;
+        persist_audio_reg_state_locked(false);
+    }
+
+    static void recover_stale_on_boot() {
+        auto readRegStr = [](HKEY hk, const wchar_t* name) -> std::wstring {
+            DWORD type = 0, cb = 0;
+            if (RegQueryValueExW(hk, name, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS ||
+                type != REG_SZ || cb < sizeof(wchar_t)) {
+                return {};
+            }
+            std::wstring buf(cb / sizeof(wchar_t), L'\0');
+            if (RegQueryValueExW(hk, name, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb) != ERROR_SUCCESS) {
+                return {};
+            }
+            while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+            return buf;
+        };
+
+        DWORD dirty = 0, sz = sizeof(dirty), type = 0;
+        bool hadDirty = (RegGetValueW(
+            HKEY_CURRENT_USER, L"Software\\Desk2XR", L"AudioDirty",
+            RRF_RT_REG_DWORD, &type, &dirty, &sz) == ERROR_SUCCESS && dirty != 0);
+
+        std::wstring mutedId, origRen, origCap, unhiddenRaw;
+        if (hadDirty) {
+            HKEY hk = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                mutedId = readRegStr(hk, L"AudioMutedRenderId");
+                origRen = readRegStr(hk, L"AudioOrigRenderId");
+                origCap = readRegStr(hk, L"AudioOrigCaptureId");
+                unhiddenRaw = readRegStr(hk, L"AudioUnhiddenIds");
+                RegCloseKey(hk);
+            }
+        }
+
+        winrt::com_ptr<IMMDeviceEnumerator> en;
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()));
+
+        if (hadDirty) {
+            DESK2XR_LOG_WARN("[audio] Stale AudioDirty detected -> restoring PC audio mute/default endpoints");
+            if (en && !mutedId.empty()) {
+                set_endpoint_mute(en.get(), mutedId, FALSE, /*onlyIfCurrentlyUnmuted=*/false);
+            }
+            if (!origRen.empty()) {
+                set_default_endpoint_all_roles(origRen);
+            }
+            if (!origCap.empty()) {
+                set_default_endpoint_all_roles(origCap);
+            }
+            if (!unhiddenRaw.empty()) {
+                size_t start = 0;
+                while (start < unhiddenRaw.size()) {
+                    size_t nl = unhiddenRaw.find(L'\n', start);
+                    std::wstring id = (nl == std::wstring::npos)
+                        ? unhiddenRaw.substr(start)
+                        : unhiddenRaw.substr(start, nl - start);
+                    if (!id.empty()) {
+                        set_endpoint_visibility_policy(id, false);
+                    }
+                    if (nl == std::wstring::npos) break;
+                    start = nl + 1;
+                }
+            }
+        }
+
+        if (en) {
+            std::wstring curSpk = get_default_endpoint_id(en.get(), eRender);
+            if (is_steam_virtual_endpoint_id(en.get(), curSpk)) {
+                std::wstring phys = find_first_physical_endpoint_id(en.get(), eRender);
+                if (!phys.empty() && set_default_endpoint_all_roles(phys)) {
+                    set_endpoint_visibility_policy(curSpk, false);
+                    DESK2XR_LOG_INFO("[audio] Recovered leaked default virtual speaker to physical speaker");
+                }
+            }
+            std::wstring curMic = get_default_endpoint_id(en.get(), eCapture);
+            if (is_steam_virtual_endpoint_id(en.get(), curMic)) {
+                std::wstring physMic = find_first_physical_endpoint_id(en.get(), eCapture);
+                if (!physMic.empty() && set_default_endpoint_all_roles(physMic)) {
+                    set_endpoint_visibility_policy(curMic, false);
+                    DESK2XR_LOG_INFO("[audio] Recovered leaked default virtual mic to physical mic");
+                }
+            }
+        }
+
+        if (hadDirty) {
+            HKEY hk = nullptr;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, nullptr,
+                                REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+                DWORD zero = 0;
+                RegSetValueExW(hk, L"AudioDirty", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                RegDeleteValueW(hk, L"AudioMutedRenderId");
+                RegDeleteValueW(hk, L"AudioOrigRenderId");
+                RegDeleteValueW(hk, L"AudioOrigCaptureId");
+                RegDeleteValueW(hk, L"AudioUnhiddenIds");
+                RegCloseKey(hk);
+            }
+        }
     }
 
 private:
@@ -659,6 +764,43 @@ private:
             }
         }
         return SUCCEEDED(epVol->SetMute(muteVal, nullptr));
+    }
+
+    void persist_audio_reg_state_locked(bool dirty) {
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Desk2XR", 0, nullptr,
+                            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+            return;
+        }
+        auto setStr = [&](const wchar_t* name, const std::wstring& val) {
+            if (val.empty()) {
+                RegDeleteValueW(hk, name);
+            } else {
+                DWORD cb = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+                RegSetValueExW(hk, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()), cb);
+            }
+        };
+        if (dirty) {
+            std::wstring joined;
+            for (size_t i = 0; i < m_unhiddenEndpointIds.size(); ++i) {
+                if (i > 0) joined.push_back(L'\n');
+                joined += m_unhiddenEndpointIds[i];
+            }
+            setStr(L"AudioMutedRenderId", m_didMuteEndpoint ? m_mutedRenderId : std::wstring());
+            setStr(L"AudioOrigRenderId", m_origRenderId);
+            setStr(L"AudioOrigCaptureId", m_origCaptureId);
+            setStr(L"AudioUnhiddenIds", joined);
+            DWORD one = 1;
+            RegSetValueExW(hk, L"AudioDirty", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+        } else {
+            DWORD zero = 0;
+            RegSetValueExW(hk, L"AudioDirty", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+            RegDeleteValueW(hk, L"AudioMutedRenderId");
+            RegDeleteValueW(hk, L"AudioOrigRenderId");
+            RegDeleteValueW(hk, L"AudioOrigCaptureId");
+            RegDeleteValueW(hk, L"AudioUnhiddenIds");
+        }
+        RegCloseKey(hk);
     }
 
     std::mutex m_mu;
