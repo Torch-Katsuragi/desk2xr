@@ -10,6 +10,8 @@ final class UdpSessionTarget: @unchecked Sendable {
     let onFeedback: ((D2xFeedbackPayload) -> Void)?
     let onDeckAction: ((UInt8) -> Void)?
     let onForceKeyframe: (() -> Void)?
+    let onWindowFocus: ((Bool) -> Void)?
+    let onUserInput: (() -> Void)?
     let boundsProvider: (() -> CGRect)?
 
     private let lock = NSLock()
@@ -26,6 +28,8 @@ final class UdpSessionTarget: @unchecked Sendable {
         onFeedback: ((D2xFeedbackPayload) -> Void)? = nil,
         onDeckAction: ((UInt8) -> Void)? = nil,
         onForceKeyframe: (() -> Void)? = nil,
+        onWindowFocus: ((Bool) -> Void)? = nil,
+        onUserInput: (() -> Void)? = nil,
         boundsProvider: (() -> CGRect)? = nil
     ) {
         self.key = key
@@ -36,6 +40,8 @@ final class UdpSessionTarget: @unchecked Sendable {
         self.onFeedback = onFeedback
         self.onDeckAction = onDeckAction
         self.onForceKeyframe = onForceKeyframe
+        self.onWindowFocus = onWindowFocus
+        self.onUserInput = onUserInput
         self.boundsProvider = boundsProvider
     }
 
@@ -92,6 +98,7 @@ final class UdpSessionTarget: @unchecked Sendable {
         } else {
             b = fallbackBounds
         }
+        onUserInput?()
         input.injectMouseMove(normX: normX, normY: normY, bounds: b)
     }
 
@@ -103,6 +110,13 @@ final class UdpSessionTarget: @unchecked Sendable {
             let nxBits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
             let nyBits = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
             return KdiPacket(magic: WireMagic.kdi1, cmd: cmd, buttonOrDelta: btn, normX: Float(bitPattern: nxBits), normY: Float(bitPattern: nyBits))
+        }
+        if pkt.cmd == KdiCmd.windowFocus {
+            onWindowFocus?(pkt.buttonOrDelta != 0)
+            return
+        }
+        if pkt.cmd != KdiCmd.requestIdr {
+            onUserInput?()
         }
         let b = currentBounds()
         if pkt.cmd == KdiCmd.mouseMove {

@@ -139,19 +139,23 @@ public:
         }
         m_tierAtomic.store(m_tier, std::memory_order_relaxed);
 
-        uint32_t tierCeiling = effectiveCap;
+        uint32_t fgCeiling = m_userCeiling;
         if (m_tier == TIER_WAN_RELAY) {
-            tierCeiling = std::min<uint32_t>(effectiveCap, 18000000u);
+            fgCeiling = std::min<uint32_t>(m_userCeiling, 18000000u);
         } else if (m_tier == TIER_TAILSCALE_DIRECT) {
-            tierCeiling = std::min<uint32_t>(effectiveCap, 45000000u);
+            fgCeiling = std::min<uint32_t>(m_userCeiling, 45000000u);
         }
+        uint32_t outputCap = std::min(fgCeiling, multiStreamCapBps);
 
         if (m_isUsb) {
-            outNewBitrate = effectiveCap;
-            m_estBitrate = effectiveCap;
+            outNewBitrate = outputCap;
+            if (m_estBitrate > fgCeiling) m_estBitrate = fgCeiling;
+            bool fgChanged = (isFg != m_lastIsFg);
+            m_lastIsFg = isFg;
             bool diffBig = std::abs(static_cast<int64_t>(outNewBitrate) - static_cast<int64_t>(m_currentBitrate)) >
                            static_cast<int64_t>(m_currentBitrate / 10);
-            if (!diffBig) return false;
+            if (!diffBig && !fgChanged) return false;
+            if (outNewBitrate == m_currentBitrate) return false;
             m_currentBitrate = outNewBitrate;
             m_bitrateAtomic.store(m_currentBitrate, std::memory_order_relaxed);
             m_lastReconfigAt = now;
@@ -197,35 +201,39 @@ public:
                     targetCut = std::min(aimdCut, std::max(rxCut, minStepCut));
                 }
                 uint32_t floorBps = (m_tier == TIER_LAN && isFg && !clientDecBacklog && !sendSlow)
-                    ? std::min<uint32_t>(12000000u, tierCeiling)
+                    ? std::min<uint32_t>(12000000u, fgCeiling)
                     : 3000000u;
-                m_estBitrate = std::clamp<uint32_t>(targetCut, floorBps, tierCeiling);
+                m_estBitrate = std::clamp<uint32_t>(targetCut, floorBps, fgCeiling);
                 m_lastCutAt = now;
             }
         } else {
-            if (m_estBitrate > tierCeiling) {
-                m_estBitrate = tierCeiling;
+            if (m_estBitrate > fgCeiling) {
+                m_estBitrate = fgCeiling;
             } else if ((now - m_lastOveruseAt) >= std::chrono::milliseconds(900) &&
                        isFg &&
                        (now - m_lastGrowAt) >= std::chrono::milliseconds(350)) {
                 m_estBitrate = std::min<uint32_t>(
-                    tierCeiling,
+                    fgCeiling,
                     static_cast<uint32_t>(static_cast<uint64_t>(m_estBitrate) * 110ULL / 100ULL + 750000ULL)
                 );
                 m_lastGrowAt = now;
             }
         }
 
-        if ((now - m_lastReconfigAt) < std::chrono::milliseconds(500)) {
+        uint32_t desiredBitrate = std::min(m_estBitrate, outputCap);
+        bool fgChanged = (isFg != m_lastIsFg);
+        m_lastIsFg = isFg;
+        if (!fgChanged && (now - m_lastReconfigAt) < std::chrono::milliseconds(500)) {
             return false;
         }
-        bool snapToCeiling = (m_estBitrate == tierCeiling && m_currentBitrate != tierCeiling);
-        bool snapToFloor = (m_estBitrate == 3000000u && m_currentBitrate != 3000000u);
-        bool bigChange = std::abs(static_cast<int64_t>(m_estBitrate) - static_cast<int64_t>(m_currentBitrate)) >=
+        bool snapToCeiling = (desiredBitrate == outputCap && m_currentBitrate != outputCap);
+        bool snapToFloor = (desiredBitrate == 3000000u && m_currentBitrate != 3000000u);
+        bool bigChange = std::abs(static_cast<int64_t>(desiredBitrate) - static_cast<int64_t>(m_currentBitrate)) >=
                          static_cast<int64_t>(std::max<uint32_t>(500000u, m_currentBitrate / 12u));
-        if (!bigChange && !snapToCeiling && !snapToFloor) return false;
+        if (!bigChange && !snapToCeiling && !snapToFloor && !fgChanged) return false;
+        if (desiredBitrate == m_currentBitrate) return false;
 
-        m_currentBitrate = m_estBitrate;
+        m_currentBitrate = desiredBitrate;
         m_bitrateAtomic.store(m_currentBitrate, std::memory_order_relaxed);
         m_lastReconfigAt = now;
         outNewBitrate = m_currentBitrate;
@@ -244,6 +252,7 @@ private:
     D2xFeedbackPayload m_lastFb{};
     bool m_hasFb = false;
     bool m_hasFirstEval = false;
+    bool m_lastIsFg = true;
     std::chrono::steady_clock::time_point m_firstEvalAt{};
     std::chrono::steady_clock::time_point m_lastFbAt{};
     std::chrono::steady_clock::time_point m_lastReconfigAt{};

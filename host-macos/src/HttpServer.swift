@@ -827,6 +827,8 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             onFeedback: handleFeedback,
             onDeckAction: handleDeck,
             onForceKeyframe: { pipeline.forceKeyframe() },
+            onWindowFocus: { focused in pipeline.setWindowFocused(focused) },
+            onUserInput: { pipeline.noteUserInput() },
             boundsProvider: liveBoundsFn
         )
 
@@ -951,6 +953,11 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                     }
                     let decoded = pktData.withUnsafeBytes { KdiPacket.decode(from: $0) }
                     if let pkt = decoded {
+                        if pkt.cmd == KdiCmd.windowFocus {
+                            pipeline.setWindowFocused(pkt.buttonOrDelta != 0)
+                        } else if pkt.cmd != KdiCmd.requestIdr {
+                            pipeline.noteUserInput()
+                        }
                         inputInjector.handlePacket(pkt, displayBounds: udpTarget.currentBounds()) {
                             pipeline.forceKeyframe()
                         }

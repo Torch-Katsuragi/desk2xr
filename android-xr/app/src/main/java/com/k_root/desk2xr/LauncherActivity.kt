@@ -141,6 +141,8 @@ class LauncherActivity : AppCompatActivity() {
     private val autoHostUpdateCheckMs = HashMap<String, Long>()
     private var isBusyTopology = false
     private var isAppWindowsExpanded = false
+    private var lastRenderedWindowsSig: String = ""
+    private var lastRenderedTabsSig: String = ""
     private var isActivityVisible = false
     private var isAppSettingsOpen = false
     private var liveStreamTelemetryView: TextView? = null
@@ -1025,6 +1027,9 @@ class LauncherActivity : AppCompatActivity() {
             appWindowsScroll.visibility = if (isAppWindowsExpanded) View.VISIBLE else View.GONE
             val cnt = lastSources?.windows?.size ?: 0
             appWindowsToggleBtn.text = AppI18n.fmt(st.appWindowsToggleFmt, cnt, if (isAppWindowsExpanded) "▴" else "▾")
+            if (isAppWindowsExpanded) {
+                lastSources?.let { renderSources(currentHost?.ip ?: lastConnectedIp, it) }
+            }
         }.apply {
             setBackgroundColor(Color.parseColor("#181A20"))
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -2090,10 +2095,45 @@ class LauncherActivity : AppCompatActivity() {
         }
         val orderedHosts = tabOrderKeys.mapNotNull { onlineMap[it] }
 
+        val tabModels = orderedHosts.map { disc ->
+            val key = disc.hostId
+            val paired = !HostStore.findToken(prefs, disc).isNullOrEmpty()
+            val isCur = (curKey == key && isCurrentHostConnected)
+            val openCnt = StreamWindowRegistry.openCountForHost(key)
+            val hasMediaOrInput = AudioBridge.isActiveForHost(key) ||
+                (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
+            val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
+            val labelText = buildString {
+                append(disc.name)
+                if (!paired) append(" [${s.tabUnpairedSuffix}]")
+                if (openCnt > 0) append(" ($openCnt)")
+                if (hasMediaOrInput) append(" •")
+            }
+            val iconColorHex = when {
+                isCur || openCnt > 0 || paired -> HostColorStore.colorHexForHost(this, key)
+                else -> "#94A3B8"
+            }
+            val transportKind = if (disc.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
+            Triple(disc, labelText, Triple(iconColorHex, transportKind, Pair(isCur, isSessionActivated)))
+        }
+
+        val tabsSig = buildString {
+            append(isInitialHostSearching).append('|').append(curKey).append('|').append(isCurrentHostConnected).append('|')
+            for ((disc, labelText, meta) in tabModels) {
+                val (iconColorHex, transportKind, flags) = meta
+                append(disc.hostId).append(':').append(labelText).append(':').append(iconColorHex)
+                    .append(':').append(transportKind.name).append(':').append(flags.first)
+                    .append(':').append(flags.second).append(';')
+            }
+        }
         hostTabsScroll.visibility = View.VISIBLE
+        if (tabsSig == lastRenderedTabsSig && hostTabsRow.childCount > 0) {
+            return
+        }
+        lastRenderedTabsSig = tabsSig
         hostTabsRow.removeAllViews()
 
-        if (orderedHosts.isEmpty()) {
+        if (tabModels.isEmpty()) {
             val emptyLabel = if (isInitialHostSearching) s.pcSearchingBtn else s.noOnlinePcTab
             hostTabsRow.addView(
                 createBrowserTabView(
@@ -2106,28 +2146,9 @@ class LauncherActivity : AppCompatActivity() {
                 ) {}
             )
         } else {
-            for (disc in orderedHosts) {
-                val key = disc.hostId
-                val paired = !HostStore.findToken(prefs, disc).isNullOrEmpty()
-                val isCur = (curKey == key && isCurrentHostConnected)
-                val openCnt = StreamWindowRegistry.openCountForHost(key)
-                val hasMediaOrInput = AudioBridge.isActiveForHost(key) ||
-                    (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
-                val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
-
-                val labelText = buildString {
-                    append(disc.name)
-                    if (!paired) append(" [${s.tabUnpairedSuffix}]")
-                    if (openCnt > 0) append(" ($openCnt)")
-                    if (hasMediaOrInput) append(" •")
-                }
-
-                val iconColorHex = when {
-                    isCur || openCnt > 0 || paired -> HostColorStore.colorHexForHost(this, key)
-                    else -> "#94A3B8"
-                }
-                val transportKind = if (disc.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
-
+            for ((disc, labelText, meta) in tabModels) {
+                val (iconColorHex, transportKind, flags) = meta
+                val (isCur, isSessionActivated) = flags
                 hostTabsRow.addView(
                     createBrowserTabView(
                         context = this,
@@ -2846,6 +2867,7 @@ class LauncherActivity : AppCompatActivity() {
             displayCanvas.clearThumbnails()
             displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
             sourcesContainer.removeAllViews()
+            lastRenderedWindowsSig = ""
             val s = AppI18n.s(this)
             appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, 0, if (isAppWindowsExpanded) "▴" else "▾")
             updateDisplayControlUi(
@@ -3070,6 +3092,7 @@ class LauncherActivity : AppCompatActivity() {
                     displayCanvas.clearThumbnails()
                     displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
                     sourcesContainer.removeAllViews()
+                    lastRenderedWindowsSig = ""
                     updateHostSelectorUi(connected = false)
                     refreshOnlineHostsQuietly(includeSubnetSweep = false)
                     showOnboardingCard(true)
@@ -4181,14 +4204,15 @@ class LauncherActivity : AppCompatActivity() {
                 delay(4000)
                 heartTick++
                 val curKey = currentHostKey()
+                val hasActiveStream = StreamWindowRegistry.activeHostKeys().isNotEmpty()
+                val shouldRefreshOnline = if (hasActiveStream) (heartTick % 9 == 0) else (heartTick % 3 == 0)
+                if (shouldRefreshOnline && isActivityVisible) {
+                    refreshOnlineHostsQuietly(
+                        includeSubnetSweep = false,
+                        unicastSavedOnly = hasActiveStream || isCurrentHostConnected
+                    )
+                }
                 if (heartTick % 3 == 0) {
-                    if (isActivityVisible) {
-                        val hasActiveStream = StreamWindowRegistry.activeHostKeys().isNotEmpty()
-                        refreshOnlineHostsQuietly(
-                            includeSubnetSweep = false,
-                            unicastSavedOnly = hasActiveStream || isCurrentHostConnected
-                        )
-                    }
                     val bgKeys = StreamWindowRegistry.activeHostKeys().filter { it.isNotEmpty() && it != curKey }
                     if (bgKeys.isNotEmpty()) {
                         val allSaved = HostStore.loadAll(prefs)
@@ -4970,6 +4994,26 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, res.windows.size, if (isAppWindowsExpanded) "▴" else "▾")
 
+        if (!isAppWindowsExpanded) {
+            if (sourcesContainer.childCount > 0) {
+                sourcesContainer.removeAllViews()
+                lastRenderedWindowsSig = ""
+            }
+            return
+        }
+        val winSig = buildString {
+            append(hostKey).append('|').append(ip).append('|')
+            for (w in res.windows) {
+                val uri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)
+                val isOpen = StreamWindowRegistry.isOpen(this@LauncherActivity, uri)
+                append(w.id).append(':').append(w.title).append(':').append(w.process)
+                    .append(':').append(if (isOpen) '1' else '0').append(';')
+            }
+        }
+        if (winSig == lastRenderedWindowsSig && sourcesContainer.childCount == res.windows.size) {
+            return
+        }
+        lastRenderedWindowsSig = winSig
         sourcesContainer.removeAllViews()
         for (w in res.windows) {
             val uri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)

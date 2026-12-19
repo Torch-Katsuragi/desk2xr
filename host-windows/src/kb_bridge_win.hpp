@@ -21,9 +21,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -351,6 +353,167 @@ inline bool test_kdk_protocol_roundtrip() {
     if (!step_uhid_wheel_pacer(pW, pHw, 1090u, lastTick, outW, outHw, 45u) || outW != -1 || pW != -1) return false;
     return true;
 }
+
+class AsyncKdkPacketSender {
+public:
+    AsyncKdkPacketSender() = default;
+    ~AsyncKdkPacketSender() {
+        stop();
+    }
+
+    AsyncKdkPacketSender(const AsyncKdkPacketSender&) = delete;
+    AsyncKdkPacketSender& operator=(const AsyncKdkPacketSender&) = delete;
+
+    void start(SOCKET sock, std::atomic<bool>& alive) {
+        stop();
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_sock = sock;
+            m_alivePtr = &alive;
+            m_queue.clear();
+            m_sendingNow = false;
+            m_running = true;
+        }
+        m_worker = std::thread([this]() { worker_loop(); });
+    }
+
+    bool enqueue(uint16_t cmd, uint16_t arg1 = 0, const std::string& payload = {}) {
+        const bool droppable = (cmd == KDK_CMD_HEARTBEAT || cmd == KDK_CMD_RAW_MOUSE_DELTA);
+        std::vector<uint8_t> pkt = serialize_kdk_packet(cmd, arg1, payload);
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (!m_running || (m_alivePtr && !m_alivePtr->load(std::memory_order_relaxed))) {
+                return false;
+            }
+            if (m_queue.size() >= 512) {
+                for (auto it = m_queue.begin(); it != m_queue.end(); ++it) {
+                    if (it->droppable) {
+                        m_queue.erase(it);
+                        break;
+                    }
+                }
+            }
+            if (m_queue.size() >= 2048) {
+                if (m_alivePtr) {
+                    m_alivePtr->store(false);
+                }
+                return false;
+            }
+            m_queue.push_back(Item{ std::move(pkt), droppable });
+        }
+        m_cv.notify_one();
+        return true;
+    }
+
+    void flush_short(DWORD maxWaitMs = 60) {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_drainedCv.wait_for(lk, std::chrono::milliseconds(maxWaitMs), [this]() {
+            return (!m_running && !m_sendingNow) || (m_queue.empty() && !m_sendingNow);
+        });
+    }
+
+    void stop() {
+        std::thread workerToJoin;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (!m_running && !m_worker.joinable()) {
+                m_queue.clear();
+                m_sock = INVALID_SOCKET;
+                m_alivePtr = nullptr;
+                return;
+            }
+            m_running = false;
+            workerToJoin = std::move(m_worker);
+        }
+        m_cv.notify_all();
+        if (workerToJoin.joinable()) {
+            workerToJoin.join();
+        }
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_queue.clear();
+        m_sendingNow = false;
+        m_sock = INVALID_SOCKET;
+        m_alivePtr = nullptr;
+        m_drainedCv.notify_all();
+    }
+
+private:
+    struct Item {
+        std::vector<uint8_t> bytes;
+        bool droppable = false;
+    };
+
+    void worker_loop() {
+        ScopedThreadQoS workerQos(THREAD_PRIORITY_HIGHEST);
+        std::vector<uint8_t> batch;
+        batch.reserve(16384);
+        while (true) {
+            SOCKET s = INVALID_SOCKET;
+            std::atomic<bool>* alivePtr = nullptr;
+            batch.clear();
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cv.wait(lk, [this]() { return !m_running || !m_queue.empty(); });
+                if (!m_running && m_queue.empty()) {
+                    m_drainedCv.notify_all();
+                    break;
+                }
+                while (!m_queue.empty()) {
+                    Item& front = m_queue.front();
+                    if (!batch.empty() && batch.size() + front.bytes.size() > 16384) {
+                        break;
+                    }
+                    batch.insert(batch.end(), front.bytes.begin(), front.bytes.end());
+                    m_queue.pop_front();
+                }
+                s = m_sock;
+                alivePtr = m_alivePtr;
+                m_sendingNow = true;
+            }
+            bool sendFailed = (s == INVALID_SOCKET);
+            size_t off = 0;
+            while (!sendFailed && off < batch.size()) {
+                int n = send(
+                    s,
+                    reinterpret_cast<const char*>(batch.data() + off),
+                    static_cast<int>(batch.size() - off),
+                    0
+                );
+                if (n <= 0) {
+                    sendFailed = true;
+                    break;
+                }
+                off += static_cast<size_t>(n);
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_sendingNow = false;
+                if (sendFailed) {
+                    if (alivePtr) {
+                        alivePtr->store(false);
+                    }
+                    m_queue.clear();
+                    m_running = false;
+                    m_drainedCv.notify_all();
+                    break;
+                }
+                if (m_queue.empty()) {
+                    m_drainedCv.notify_all();
+                }
+            }
+        }
+    }
+
+    SOCKET m_sock = INVALID_SOCKET;
+    std::atomic<bool>* m_alivePtr = nullptr;
+    bool m_running = false;
+    bool m_sendingNow = false;
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::condition_variable m_drainedCv;
+    std::deque<Item> m_queue;
+    std::thread m_worker;
+};
 
 class PcKeyboardBridgeSession {
 public:
@@ -712,7 +875,7 @@ private:
         std::string adbPath;
         std::function<void()> onExternalXrFocusFn;
         int clientAdbPort = 0;
-        std::mutex sendMtx;
+        AsyncKdkPacketSender asyncSender;
         std::atomic<int64_t> lastClientActivityMs{ now_ms() };
         std::atomic<bool> xrEditorActive{ false };
         std::atomic<bool> xrRemoteStreamFocused{ false };
@@ -881,19 +1044,7 @@ private:
         }
 
         bool send_packet(uint16_t cmd, uint16_t arg1 = 0, const std::string& payload = {}) {
-            auto pkt = serialize_kdk_packet(cmd, arg1, payload);
-            std::lock_guard<std::mutex> lk(sendMtx);
-            size_t off = 0;
-            while (off < pkt.size()) {
-                int n = send(sock, reinterpret_cast<const char*>(pkt.data() + off),
-                             static_cast<int>(pkt.size() - off), 0);
-                if (n <= 0) {
-                    alive.store(false);
-                    return false;
-                }
-                off += static_cast<size_t>(n);
-            }
-            return true;
+            return asyncSender.enqueue(cmd, arg1, payload);
         }
 
         void flush_drag_delta(uint8_t btnMask) {
@@ -1627,6 +1778,7 @@ private:
 
         void run_loop() {
             ScopedThreadQoS hookThreadQos(THREAD_PRIORITY_TIME_CRITICAL);
+            asyncSender.start(sock, alive);
             readerThread = std::thread([this]() {
                 uint8_t hdrBytes[sizeof(KdkHeader)]{};
                 std::string payload;
@@ -1780,7 +1932,9 @@ private:
                 DestroyWindow(hwnd);
             }
             hwnd = nullptr;
+            asyncSender.flush_short(60);
             shutdown(sock, SD_BOTH);
+            asyncSender.stop();
             if (readerThread.joinable()) {
                 readerThread.join();
             }

@@ -2517,6 +2517,8 @@ private:
                     }
                 }
                 bool isFg = true;
+                int64_t lastInp = std::max(lastStreamInputMs.load(), udpTarget->lastInputMs.load(std::memory_order_relaxed));
+                int64_t inputAgeMs = now_steady_ms() - lastInp;
                 if (videoStreams >= 2) {
                     POINT pt{};
                     RECT curLiveRect = getLiveRect();
@@ -2527,9 +2529,15 @@ private:
                     }
                     bool cursorHit = GetCursorPos(&pt) && PtInRect(&curLiveRect, pt) &&
                         (!isWindow || GetForegroundWindow() == targetHwnd);
-                    int64_t lastInp = std::max(lastStreamInputMs.load(), udpTarget->lastInputMs.load(std::memory_order_relaxed));
-                    int64_t inputAgeMs = now_steady_ms() - lastInp;
                     isFg = clientWindowFocused.load() || (inputAgeMs < 3000) || cursorHit || (fgStreams == 0);
+                } else {
+                    int64_t unfocusAt = unfocusedSinceMs.load(std::memory_order_relaxed);
+                    if (!clientWindowFocused.load(std::memory_order_relaxed) &&
+                        unfocusAt > 0 &&
+                        (now_steady_ms() - unfocusAt) >= 1500 &&
+                        inputAgeMs >= 3000) {
+                        isFg = false;
+                    }
                 }
                 if (isFg) {
                     curMinInterval = minInterval;
@@ -2539,7 +2547,8 @@ private:
                     curStaticInterval = std::chrono::milliseconds(50);
                 }
                 uint32_t pool = std::max<uint32_t>(bitrate, isWiredUsb ? 220000000u : 90000000u);
-                uint32_t multiStreamCap = (videoStreams <= 1) ? bitrate
+                uint32_t multiStreamCap = (videoStreams <= 1)
+                    ? (isFg ? bitrate : std::min<uint32_t>(bitrate, isWiredUsb ? 25000000u : 12000000u))
                     : std::clamp<uint32_t>(
                         static_cast<uint32_t>(static_cast<uint64_t>(pool) * (isFg ? 2ULL : 1ULL) /
                             std::max<size_t>(2, fgStreams * 2 + (videoStreams - fgStreams))),

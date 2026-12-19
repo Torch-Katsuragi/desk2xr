@@ -2393,7 +2393,21 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val isJisToggle = normVk == 0x15 || normVk == 0x16 || normVk == 0x19 || normVk == 0x1A ||
             normVk in 0xF0..0xF6 || scanCode == 0x29 || scanCode == 0x3A || scanCode == 0x70
         if (!isJisToggle) {
-            if (!stopFlag.get() && !isFinishing && !isDestroyed) {
+            val now = SystemClock.uptimeMillis()
+            val deferUntil: Long = synchronized(rawKeyPacerLock) {
+                if (now < minGlobalRawKeyUptimeMs) minGlobalRawKeyUptimeMs else 0L
+            }
+            if (deferUntil > 0L) {
+                rawKeyPacerHandler.postAtTime(
+                    Runnable {
+                        if (!stopFlag.get() && !isFinishing && !isDestroyed) {
+                            sendVkEvent(normVk, isDown, normExt, scanCode)
+                        }
+                    },
+                    this,
+                    deferUntil
+                )
+            } else if (!stopFlag.get() && !isFinishing && !isDestroyed) {
                 sendVkEvent(normVk, isDown, normExt, scanCode)
             }
             return

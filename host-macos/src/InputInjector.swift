@@ -9,6 +9,7 @@ final class InputInjector: @unchecked Sendable {
     private var middleDown = false
     private var touchActive = false
     private var modifierFlags: CGEventFlags = []
+    private var jisKanaToggleState = false
 
     func handlePacket(_ pkt: KdiPacket, displayBounds: CGRect, onRequestIdr: () -> Void) {
         switch pkt.cmd {
@@ -34,7 +35,10 @@ final class InputInjector: @unchecked Sendable {
             let raw = UInt16(bitPattern: pkt.buttonOrDelta)
             let vk = raw & 0xFF
             let isDown = (raw & 0x0100) != 0
-            injectKeyEvent(vk: vk, isDown: isDown)
+            let sc = (pkt.normX.isFinite && pkt.normX >= 1.0 && pkt.normX <= 255.0)
+                ? UInt16(pkt.normX.rounded())
+                : 0
+            injectKeyEvent(vk: vk, scanCode: sc, isDown: isDown)
         case KdiCmd.unicodeChar:
             let unit = UInt16(bitPattern: pkt.buttonOrDelta)
             injectUnicodeUnit(unit)
@@ -173,8 +177,26 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
-    private func injectKeyEvent(vk: UInt16, isDown: Bool) {
-        guard let keyCode = Self.mapWindowsVkToMacKeyCode(vk) else { return }
+    private func injectKeyEvent(vk: UInt16, scanCode: UInt16 = 0, isDown: Bool) {
+        if vk == 0xF3 || vk == 0xF4 || vk == 0x19 || (scanCode == 0x29 && vk >= 0xF0) {
+            guard isDown else { return }
+            lock.lock()
+            jisKanaToggleState.toggle()
+            let keyCode: CGKeyCode = jisKanaToggleState ? 0x68 : 0x66
+            let mods = modifierFlags
+            lock.unlock()
+            if let downEv = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
+                downEv.flags = mods
+                downEv.post(tap: .cghidEventTap)
+            }
+            if let upEv = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+                upEv.flags = mods
+                upEv.post(tap: .cghidEventTap)
+            }
+            return
+        }
+
+        guard let keyCode = Self.mapWindowsVkToMacKeyCode(vk, scanCode: scanCode) else { return }
 
         lock.lock()
         switch vk {
@@ -211,7 +233,7 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
-    static func mapWindowsVkToMacKeyCode(_ vk: UInt16) -> CGKeyCode? {
+    static func mapWindowsVkToMacKeyCode(_ vk: UInt16, scanCode: UInt16 = 0) -> CGKeyCode? {
         switch vk {
         case 0x08: return 0x33 // Backspace -> Delete
         case 0x09: return 0x30 // Tab
@@ -300,13 +322,39 @@ final class InputInjector: @unchecked Sendable {
         case 0xBF: return 0x2C // /
         case 0xC0: return 0x32 // `
         case 0xDB: return 0x21 // [
-        case 0xDC: return 0x2A // \
+        case 0xDC: return (scanCode == 0x7D) ? 0x5D : 0x2A // JIS Yen vs Backslash
         case 0xDD: return 0x1E // ]
         case 0xDE: return 0x27 // '
+        case 0xE2: return 0x5E // JIS Underscore (Ro)
 
-        // JIS Eisu / Kana
-        case 0x15, 0x16, 0xF2: return 0x68 // JIS Kana
-        case 0x1A, 0xF0: return 0x66       // JIS Eisu
+        // Numpad
+        case 0x60: return 0x52 // KP_0
+        case 0x61: return 0x53 // KP_1
+        case 0x62: return 0x54 // KP_2
+        case 0x63: return 0x55 // KP_3
+        case 0x64: return 0x56 // KP_4
+        case 0x65: return 0x57 // KP_5
+        case 0x66: return 0x58 // KP_6
+        case 0x67: return 0x59 // KP_7
+        case 0x68: return 0x5B // KP_8
+        case 0x69: return 0x5C // KP_9
+        case 0x6A: return 0x43 // KP_Multiply
+        case 0x6B: return 0x45 // KP_Add
+        case 0x6D: return 0x4E // KP_Subtract
+        case 0x6E: return 0x41 // KP_Decimal
+        case 0x6F: return 0x4B // KP_Divide
+        case 0x90: return 0x47 // NumLock -> Clear
+
+        // Extended / misc keys
+        case 0x2D: return 0x72 // Insert / Help
+        case 0x2C: return 0x69 // PrintScreen -> F13
+        case 0x91: return 0x6B // ScrollLock -> F14
+        case 0x13: return 0x71 // Pause -> F15
+        case 0x5D: return 0x6E // ContextMenu
+
+        // JIS Eisu / Kana / Henkan / Muhenkan
+        case 0x15, 0x16, 0x1C, 0xF2: return 0x68 // JIS Kana / Henkan
+        case 0x1A, 0x1D, 0xF0: return 0x66       // JIS Eisu / Muhenkan
         default: return nil
         }
     }

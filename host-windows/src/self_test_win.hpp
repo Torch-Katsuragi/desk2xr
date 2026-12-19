@@ -1411,6 +1411,101 @@ inline int run_self_test() {
         }
     }
 
+    // AsyncKdkPacketSender loopback non-blocking batch test + StreamAbrController instant FG recovery
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ls == INVALID_SOCKET) {
+            std::fprintf(stderr, "FAIL [AsyncKdkPacketSender]: socket creation failed\n");
+            return 79;
+        }
+        sockaddr_in bindAddr{};
+        bindAddr.sin_family = AF_INET;
+        bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bindAddr.sin_port = 0;
+        int addrLen = sizeof(bindAddr);
+        if (bind(ls, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR ||
+            listen(ls, 1) == SOCKET_ERROR ||
+            getsockname(ls, reinterpret_cast<sockaddr*>(&bindAddr), &addrLen) == SOCKET_ERROR) {
+            closesocket(ls);
+            std::fprintf(stderr, "FAIL [AsyncKdkPacketSender]: loopback bind/listen failed\n");
+            return 79;
+        }
+        SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (cs == INVALID_SOCKET || connect(cs, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
+            if (cs != INVALID_SOCKET) closesocket(cs);
+            closesocket(ls);
+            std::fprintf(stderr, "FAIL [AsyncKdkPacketSender]: loopback connect failed\n");
+            return 79;
+        }
+        SOCKET as = accept(ls, nullptr, nullptr);
+        closesocket(ls);
+        if (as == INVALID_SOCKET) {
+            closesocket(cs);
+            std::fprintf(stderr, "FAIL [AsyncKdkPacketSender]: loopback accept failed\n");
+            return 79;
+        }
+        std::atomic<bool> alive{ true };
+        AsyncKdkPacketSender sender;
+        sender.start(cs, alive);
+        const std::string p1 = "hello-async";
+        const std::string p2 = "second-packet";
+        bool okEnq = sender.enqueue(KDK_CMD_COMMIT_TEXT, 7, p1) &&
+                     sender.enqueue(KDK_CMD_RAW_KEY, 0x0141u, p2) &&
+                     sender.enqueue(KDK_CMD_HOST_STOPPED, 0, "");
+        sender.flush_short(500);
+        auto rxCheck = [&](uint16_t expCmd, uint16_t expArg, const std::string& expPayload) -> bool {
+            uint8_t hdrBuf[sizeof(KdkHeader)]{};
+            if (!recv_exact(as, hdrBuf, sizeof(hdrBuf))) return false;
+            KdkHeader h{};
+            if (!parse_kdk_header(hdrBuf, sizeof(hdrBuf), h)) return false;
+            if (h.cmd != expCmd || h.arg1 != expArg || h.payloadLen != expPayload.size()) return false;
+            if (!expPayload.empty()) {
+                std::string got(h.payloadLen, '\0');
+                if (!recv_exact(as, got.data(), got.size())) return false;
+                if (got != expPayload) return false;
+            }
+            return true;
+        };
+        bool rxOk = okEnq &&
+                    rxCheck(KDK_CMD_COMMIT_TEXT, 7, p1) &&
+                    rxCheck(KDK_CMD_RAW_KEY, 0x0141u, p2) &&
+                    rxCheck(KDK_CMD_HOST_STOPPED, 0, "");
+        shutdown(cs, SD_BOTH);
+        sender.stop();
+        closesocket(cs);
+        closesocket(as);
+        if (!rxOk || !alive.load()) {
+            std::fprintf(stderr, "FAIL [AsyncKdkPacketSender]: loopback ordered packet delivery failed\n");
+            return 80;
+        }
+        std::printf("PASS [AsyncKdkPacketSender]: non-blocking batched KDK loopback delivery verified\n");
+    }
+
+    {
+        StreamAbrController abr(false, 50000000u, 50000000u, StreamAbrController::TIER_LAN, false);
+        auto t0 = std::chrono::steady_clock::now();
+        SocketTcpSnapshot idleTcp{};
+        idleTcp.valid = true;
+        idleTcp.rttUs = 3000u;
+        idleTcp.minRttUs = 2500u;
+        idleTcp.bytesInFlight = 0u;
+        uint32_t outBr = 0;
+        bool bgChanged = abr.evaluate_bitrate(t0, idleTcp, 1.0, false, 12000000u, outBr);
+        if (!bgChanged || outBr != 12000000u) {
+            std::fprintf(stderr, "FAIL [AbrInstantRecovery]: expected BG throttle to 12000000, got changed=%d br=%u\n",
+                         bgChanged ? 1 : 0, outBr);
+            return 81;
+        }
+        // Refocus only 10ms later (well inside 500ms cooldown) must snap straight back to 50Mbps
+        bool fgChanged = abr.evaluate_bitrate(t0 + std::chrono::milliseconds(10), idleTcp, 1.0, true, 50000000u, outBr);
+        if (!fgChanged || outBr != 50000000u) {
+            std::fprintf(stderr, "FAIL [AbrInstantRecovery]: expected instant FG recovery to 50000000, got changed=%d br=%u\n",
+                         fgChanged ? 1 : 0, outBr);
+            return 82;
+        }
+        std::printf("PASS [AbrInstantRecovery]: FG 50Mbps -> BG 12Mbps -> instant FG 50Mbps recovery verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

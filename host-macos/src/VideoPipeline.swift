@@ -49,6 +49,10 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var reconfigInFlight: Bool = false
     private var reconfigPending: Bool = false
     private var currentBitrate: Int
+    private var isClientFocused: Bool = true
+    private var unfocusedSinceNs: UInt64 = 0
+    private var lastUserInputNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var appliedBgThrottle: Bool = false
     private let startTimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
 
     init(
@@ -297,18 +301,88 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
     }
 
+    func setWindowFocused(_ focused: Bool) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let targetBg: Bool? = withStateLock {
+            isClientFocused = focused
+            if focused {
+                unfocusedSinceNs = 0
+                lastUserInputNs = nowNs
+                if appliedBgThrottle {
+                    appliedBgThrottle = false
+                    needKeyframe = true
+                    return false
+                }
+            } else if unfocusedSinceNs == 0 {
+                unfocusedSinceNs = nowNs
+            }
+            return nil
+        }
+        if let bg = targetBg {
+            applyBitrateToSession(isBg: bg)
+        }
+    }
+
+    func noteUserInput() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let restoreFg: Bool = withStateLock {
+            lastUserInputNs = nowNs
+            if appliedBgThrottle {
+                appliedBgThrottle = false
+                needKeyframe = true
+                return true
+            }
+            return false
+        }
+        if restoreFg {
+            applyBitrateToSession(isBg: false)
+        }
+    }
+
+    private func evaluateBackgroundThrottle(nowNs: UInt64) -> Bool {
+        let transition: Bool? = withStateLock {
+            let elapsedUnfocus = (unfocusedSinceNs > 0 && nowNs >= unfocusedSinceNs) ? (nowNs - unfocusedSinceNs) : 0
+            let elapsedInput = (nowNs >= lastUserInputNs) ? (nowNs - lastUserInputNs) : 0
+            let wantBg = !isClientFocused && unfocusedSinceNs > 0 &&
+                elapsedUnfocus >= 1_500_000_000 && elapsedInput >= 3_000_000_000
+            if wantBg != appliedBgThrottle {
+                appliedBgThrottle = wantBg
+                if !wantBg {
+                    needKeyframe = true
+                }
+                return wantBg
+            }
+            return nil
+        }
+        if let bg = transition {
+            applyBitrateToSession(isBg: bg)
+        }
+        return withStateLock { appliedBgThrottle }
+    }
+
+    private func applyBitrateToSession(isBg: Bool) {
+        let snap = withStateLock { () -> (VTCompressionSession?, Int, Int) in
+            let effBr = isBg ? min(currentBitrate, 8_000_000) : currentBitrate
+            let effFps = isBg ? min(targetFps, 20) : targetFps
+            return (vtSession, effBr, effFps)
+        }
+        guard let s = snap.0 else { return }
+        let effBr = snap.1
+        let effFps = snap.2
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: effFps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: effBr))
+        let bytesPerSec = max(250_000, effBr / 8)
+        let limits: [NSNumber] = [NSNumber(value: bytesPerSec * (isBg ? 1 : 2)), NSNumber(value: 1)]
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+    }
+
     func updateBitrate(_ bps: Int) {
         let clamped = max(1_500_000, min(120_000_000, bps))
-        stateLock.lock()
-        currentBitrate = clamped
-        let session = vtSession
-        stateLock.unlock()
-        if let s = session {
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: clamped))
-            let bytesPerSec = max(250_000, clamped / 8)
-            let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1)]
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        let bg = withStateLock { () -> Bool in
+            currentBitrate = clamped
+            return appliedBgThrottle
         }
+        applyBitrateToSession(isBg: bg)
     }
 
     private func setStaticRefreshTimer(_ timer: DispatchSourceTimer) {
@@ -318,6 +392,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     private func checkDisplayGeometryAndKeepalive() {
+        _ = evaluateBackgroundThrottle(nowNs: DispatchTime.now().uptimeNanoseconds)
         if windowID == nil {
             let b = CGDisplayBounds(displayID)
             let vt = DisplayManager.shared.virtualTargetResolution(displayID: displayID)
@@ -454,6 +529,9 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let pbW = CVPixelBufferGetWidth(imageBuffer)
         let pbH = CVPixelBufferGetHeight(imageBuffer)
 
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let bgThrottled = evaluateBackgroundThrottle(nowNs: nowNs)
+
         stateLock.lock()
         if isStopped {
             stateLock.unlock()
@@ -464,7 +542,11 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
             return
         }
         lastPixelBuffer = imageBuffer
-        lastEncodeNs = DispatchTime.now().uptimeNanoseconds
+        if bgThrottled && !needKeyframe && (nowNs &- lastEncodeNs) < 48_000_000 {
+            stateLock.unlock()
+            return
+        }
+        lastEncodeNs = nowNs
         guard let session = vtSession else {
             stateLock.unlock()
             return
