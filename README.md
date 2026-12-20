@@ -28,7 +28,7 @@ Instead of locking you inside an isolated Full Space environment, Desk2XR lets y
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: multi-PC colored windows, cross-OS keyboard/mouse input, and zero-touch screenshot sync" width="100%">
+  <img src="docs/assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
 </p>
 <details>
 <summary>More Screenshots (One-Scan QR Pairing &amp; Spatial Monitor Layout)</summary>
