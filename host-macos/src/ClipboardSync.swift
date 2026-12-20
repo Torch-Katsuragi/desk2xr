@@ -32,6 +32,58 @@ enum D2xfWire {
         return UInt64(clamped * 10_000_000.0)
     }
 
+    struct CanonicalDigestItem {
+        let isDir: Bool
+        let relPath: String
+        let size: UInt64
+    }
+
+    struct StagedFilesResult {
+        let urls: [URL]
+        let hash: String
+        let totalBytes: UInt64
+        let count: Int
+    }
+
+    static func computeCanonicalFilesHash(_ items: [CanonicalDigestItem]) -> String {
+        let sorted = items.sorted { a, b in
+            a.relPath.utf8.lexicographicallyPrecedes(b.relPath.utf8)
+        }
+        var digestInput = Data()
+        for di in sorted {
+            digestInput.append(di.isDir ? UInt8(ascii: "D") : UInt8(ascii: "F"))
+            digestInput.append(Data(di.relPath.utf8))
+            digestInput.append(0)
+            var szLE = di.size.littleEndian
+            withUnsafeBytes(of: &szLE) { digestInput.append(contentsOf: $0) }
+        }
+        var hasher = SHA256()
+        hasher.update(data: Data("F:".utf8))
+        hasher.update(data: digestInput)
+        let digest = hasher.finalize()
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func pruneOldStageDirs(_ stageBase: URL, keepCount: Int = 5) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: stageBase,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var dirs: [(Date, URL)] = []
+        for u in urls {
+            guard let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
+                  vals.isDirectory == true else { continue }
+            dirs.append((vals.contentModificationDate ?? .distantPast, u))
+        }
+        guard dirs.count > keepCount else { return }
+        dirs.sort { $0.0 > $1.0 }
+        for (_, oldUrl) in dirs.dropFirst(keepCount) {
+            try? fm.removeItem(at: oldUrl)
+        }
+    }
+
     static func encodeBundle(from rootUrls: [URL]) -> (data: Data, totalBytes: UInt64, count: Int, hash: String)? {
         struct Entry {
             let relPath: String
@@ -43,7 +95,6 @@ enum D2xfWire {
         let fm = FileManager.default
         var entries: [Entry] = []
         var totalData: UInt64 = 0
-        var manifestSig = ""
 
         func walk(_ url: URL, rel: String, depth: Int) {
             if depth > 16 || entries.count >= maxEntries { return }
@@ -54,10 +105,10 @@ enum D2xfWire {
             let mtime = unixToFiletimeTicks(vals.contentModificationDate?.timeIntervalSince1970 ?? 0)
             if isDir {
                 entries.append(Entry(relPath: rel, isDir: true, url: url, size: 0, mtimeTicks: mtime))
-                manifestSig += "D:\(rel)|"
                 if let children = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                    for c in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                        walk(c, rel: "\(rel)/\(c.lastPathComponent)", depth: depth + 1)
+                    for c in children.sorted(by: { $0.lastPathComponent.precomposedStringWithCanonicalMapping < $1.lastPathComponent.precomposedStringWithCanonicalMapping }) {
+                        let childName = c.lastPathComponent.precomposedStringWithCanonicalMapping
+                        walk(c, rel: "\(rel)/\(childName)", depth: depth + 1)
                     }
                 }
             } else {
@@ -65,12 +116,12 @@ enum D2xfWire {
                 if totalData + sz > maxTotalBytes { return }
                 totalData += sz
                 entries.append(Entry(relPath: rel, isDir: false, url: url, size: sz, mtimeTicks: mtime))
-                manifestSig += "F:\(rel):\(sz):\(mtime)|"
             }
         }
 
         for r in rootUrls {
-            walk(r, rel: r.lastPathComponent, depth: 0)
+            let cleanName = r.lastPathComponent.precomposedStringWithCanonicalMapping
+            walk(r, rel: cleanName, depth: 0)
         }
         guard !entries.isEmpty else { return nil }
 
@@ -79,18 +130,30 @@ enum D2xfWire {
             var le = v.littleEndian
             withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
         }
+        var digestItems: [CanonicalDigestItem] = []
+        var actualEntries: [(Entry, Data)] = []
+        var actualTotalBytes: UInt64 = 0
+        for e in entries {
+            if e.isDir {
+                actualEntries.append((e, Data()))
+                digestItems.append(CanonicalDigestItem(isDir: true, relPath: e.relPath, size: 0))
+            } else {
+                guard let loaded = try? Data(contentsOf: e.url) else { continue }
+                let sz = UInt64(loaded.count)
+                actualEntries.append((e, loaded))
+                actualTotalBytes += sz
+                digestItems.append(CanonicalDigestItem(isDir: false, relPath: e.relPath, size: sz))
+            }
+        }
+        guard !actualEntries.isEmpty else { return nil }
+
         appendLE(magic)
         appendLE(version)
-        appendLE(UInt32(entries.count))
+        appendLE(UInt32(actualEntries.count))
         appendLE(UInt32(0))
 
-        for e in entries {
+        for (e, fileData) in actualEntries {
             let pathBytes = Data(e.relPath.utf8)
-            var fileData = Data()
-            if !e.isDir {
-                guard let loaded = try? Data(contentsOf: e.url) else { continue }
-                fileData = loaded
-            }
             out.append(e.isDir ? 1 : 0)
             out.append(0)
             appendLE(UInt16(pathBytes.count))
@@ -101,26 +164,28 @@ enum D2xfWire {
             appendLE(endMagic)
         }
 
-        var h2 = SHA256(); h2.update(data: Data("F:".utf8)); h2.update(data: Data(manifestSig.utf8)); let digest = h2.finalize()
-        let h = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return (out, totalData, entries.count, h)
+        let h = computeCanonicalFilesHash(digestItems)
+        return (out, actualTotalBytes, actualEntries.count, h)
     }
 
-    static func decodeAndStage(_ data: Data) -> [URL]? {
+    static func decodeAndStage(_ data: Data) -> StagedFilesResult? {
         guard data.count >= 16 else { return nil }
-        return data.withUnsafeBytes { raw -> [URL]? in
+        return data.withUnsafeBytes { raw -> StagedFilesResult? in
             let m = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
             let v = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
             let count = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)))
             guard m == magic, v == version, count > 0, count <= maxEntries else { return nil }
 
-            let stageRoot = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Caches/Desk2XRHost/clip-stage/\(UUID().uuidString)", isDirectory: true)
+            let stageBase = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Desk2XRHost/clip-stage", isDirectory: true)
+            let stageRoot = stageBase.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try? FileManager.default.createDirectory(at: stageRoot, withIntermediateDirectories: true)
 
             var offset = 16
             var topLevelNames: [String] = []
             var seenTop = Set<String>()
+            var digestItems: [CanonicalDigestItem] = []
+            var totalBytes: UInt64 = 0
 
             for _ in 0..<count {
                 guard offset + 20 <= data.count else { return nil }
@@ -132,7 +197,9 @@ enum D2xfWire {
 
                 let relData = data.subdata(in: offset..<(offset + pathLen))
                 offset += pathLen
-                guard let rel = String(data: relData, encoding: .utf8), isSafeRelPath(rel) else { return nil }
+                guard let rawRel = String(data: relData, encoding: .utf8) else { return nil }
+                let rel = rawRel.precomposedStringWithCanonicalMapping
+                guard isSafeRelPath(rel) else { return nil }
 
                 let payload = dataLen > 0 ? data.subdata(in: offset..<(offset + dataLen)) : Data()
                 offset += dataLen
@@ -144,22 +211,32 @@ enum D2xfWire {
                 let dest = stageRoot.appendingPathComponent(rel)
                 if typ == 1 {
                     try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+                    digestItems.append(CanonicalDigestItem(isDir: true, relPath: rel, size: 0))
                 } else {
                     try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try? payload.write(to: dest, options: .atomic)
+                    totalBytes += UInt64(dataLen)
+                    digestItems.append(CanonicalDigestItem(isDir: false, relPath: rel, size: UInt64(dataLen)))
                 }
                 if let top = rel.split(separator: "/").first.map(String.init), !seenTop.contains(top) {
                     seenTop.insert(top)
                     topLevelNames.append(top)
                 }
             }
-            return topLevelNames.map { stageRoot.appendingPathComponent($0) }
+            pruneOldStageDirs(stageBase, keepCount: 5)
+            return StagedFilesResult(
+                urls: topLevelNames.map { stageRoot.appendingPathComponent($0) },
+                hash: computeCanonicalFilesHash(digestItems),
+                totalBytes: totalBytes,
+                count: count
+            )
         }
     }
 }
 
 final class ClipboardSyncManager: @unchecked Sendable {
     static let shared = ClipboardSyncManager()
+    private static let originType = NSPasteboard.PasteboardType("com.desk2xr.clip-origin")
     private let lock = NSLock()
     private var seq: UInt64 = 0
     private var kind: String = ""
@@ -227,6 +304,14 @@ final class ClipboardSyncManager: @unchecked Sendable {
         }
         lock.unlock()
 
+        if let origin = NSPasteboard.general.string(forType: Self.originType), origin.hasPrefix("F:") {
+            let originHash = String(origin.dropFirst(2))
+            lock.lock()
+            let same = !originHash.isEmpty && originHash == hash
+            lock.unlock()
+            if same { return }
+        }
+
         let fileUrls = readFileUrls()
         if !fileUrls.isEmpty, let bundle = D2xfWire.encodeBundle(from: fileUrls) {
             lock.lock()
@@ -262,20 +347,21 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     func writeFilesBundle(_ data: Data, doPaste: Bool) -> Bool {
-        guard let urls = D2xfWire.decodeAndStage(data), !urls.isEmpty else { return false }
+        guard let staged = D2xfWire.decodeAndStage(data), !staged.urls.isEmpty else { return false }
         lock.lock()
         let pb = NSPasteboard.general
         pb.clearContents()
-        let ok = pb.writeObjects(urls as [NSURL])
+        let ok = pb.writeObjects(staged.urls as [NSURL])
         if ok {
+            pb.setString("F:\(staged.hash)", forType: Self.originType)
             let newCount = pb.changeCount
-            let h = shortSha256(prefix: "F:", data: data)
             ignoreChangeCount = newCount
             lastChangeCount = newCount
             suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
             kind = "files"
-            hash = h
-            filesCount = urls.count
+            hash = staged.hash
+            filesBytes = staged.totalBytes
+            filesCount = staged.count
         }
         lock.unlock()
         if ok && doPaste { sendCmdV() }
@@ -301,6 +387,7 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     func readUtf8Text() -> String {
+        if !readFileUrls().isEmpty { return "" }
         return NSPasteboard.general.string(forType: .string) ?? ""
     }
 

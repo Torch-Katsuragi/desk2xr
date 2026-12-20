@@ -368,6 +368,13 @@ std::string urlDecodePath(const std::string& s) {
     return out;
 }
 
+bool hasFileClipboardMime(const std::string& types) {
+    return types.find("x-special/gnome-copied-files") != std::string::npos ||
+           types.find("text/uri-list") != std::string::npos ||
+           types.find("application/vnd.portal.files") != std::string::npos ||
+           types.find("application/vnd.portal.filetransfer") != std::string::npos;
+}
+
 std::vector<std::filesystem::path> parseFileUriList(const std::string& text) {
     std::vector<std::filesystem::path> out;
     std::istringstream iss(text);
@@ -605,23 +612,33 @@ void ClipboardSyncManager::pollLoop() {
 }
 
 std::optional<D2xfBundleResult> ClipboardSyncManager::readCurrentFilesBundle() {
-    int rc = 0;
-    auto typesRaw = readClipTypes(&rc);
-    if (rc != 0 || typesRaw.empty()) return std::nullopt;
-    std::string types(typesRaw.begin(), typesRaw.end());
-    std::string chosenMime;
-    if (types.find("text/uri-list") != std::string::npos) {
-        chosenMime = "text/uri-list";
-    } else if (types.find("x-special/gnome-copied-files") != std::string::npos) {
-        chosenMime = "x-special/gnome-copied-files";
-    } else {
-        return std::nullopt;
+    for (int pass = 0; pass < 2; ++pass) {
+        int rc = 0;
+        auto typesRaw = readClipTypes(&rc);
+        if (rc != 0 || typesRaw.empty()) return std::nullopt;
+        std::string types(typesRaw.begin(), typesRaw.end());
+        if (!hasFileClipboardMime(types)) return std::nullopt;
+
+        std::vector<std::string> candidates;
+        if (types.find("x-special/gnome-copied-files") != std::string::npos) {
+            candidates.emplace_back("x-special/gnome-copied-files");
+        }
+        if (types.find("text/uri-list") != std::string::npos) {
+            candidates.emplace_back("text/uri-list");
+        }
+        for (const auto& chosenMime : candidates) {
+            auto urisRaw = readClipType(chosenMime, true, &rc);
+            if (rc != 0 || urisRaw.empty()) continue;
+            auto paths = parseFileUriList(std::string(urisRaw.begin(), urisRaw.end()));
+            if (!paths.empty()) {
+                return D2xfWire::encodeBundle(paths);
+            }
+        }
+        if (pass == 0) {
+            usleep(45000);
+        }
     }
-    auto urisRaw = readClipType(chosenMime, true, &rc);
-    if (rc != 0 || urisRaw.empty()) return std::nullopt;
-    auto paths = parseFileUriList(std::string(urisRaw.begin(), urisRaw.end()));
-    if (paths.empty()) return std::nullopt;
-    return D2xfWire::encodeBundle(paths);
+    return std::nullopt;
 }
 
 bool ClipboardSyncManager::writeFilesBundle(const uint8_t* data, size_t len, bool doPaste) {
@@ -630,26 +647,20 @@ bool ClipboardSyncManager::writeFilesBundle(const uint8_t* data, size_t len, boo
 
     std::string gnomePayload = "copy";
     std::string uriListPayload;
-    std::string plainPaths;
     for (size_t i = 0; i < staged->topPaths.size(); ++i) {
         const std::string absPath = staged->topPaths[i].string();
         const std::string fileUri = "file://" + D2xfWire::urlEncodePath(absPath);
         gnomePayload += "\n" + fileUri;
         uriListPayload += fileUri + "\r\n";
-        if (i > 0) plainPaths.push_back('\n');
-        plainPaths += absPath;
     }
 
     bool ok = false;
     if (MutterDisplayManager::shared().hasNativeClipboard()) {
         std::vector<uint8_t> gnomeBytes(gnomePayload.begin(), gnomePayload.end());
         std::vector<uint8_t> uriBytes(uriListPayload.begin(), uriListPayload.end());
-        std::vector<uint8_t> plainBytes(plainPaths.begin(), plainPaths.end());
         ok = MutterDisplayManager::shared().setMutterClipboardMulti({
             {"x-special/gnome-copied-files", std::move(gnomeBytes)},
             {"text/uri-list", std::move(uriBytes)},
-            {"text/plain;charset=utf-8", plainBytes},
-            {"UTF8_STRING", std::move(plainBytes)},
         });
     } else {
         ok = writeClipType("x-special/gnome-copied-files", reinterpret_cast<const uint8_t*>(gnomePayload.data()), gnomePayload.size());
@@ -674,6 +685,7 @@ std::optional<ClipboardSyncManager::Payload> ClipboardSyncManager::readCurrentPa
     auto typesRaw = readClipTypes(&rc);
     if (rc != 0 || typesRaw.empty()) return std::nullopt;
     std::string types(typesRaw.begin(), typesRaw.end());
+    if (hasFileClipboardMime(types)) return std::nullopt;
     if (types.find("image/png") != std::string::npos) {
         auto png = readClipType("image/png", false, &rc);
         if (rc == 0 && !png.empty()) {
@@ -693,6 +705,10 @@ std::optional<ClipboardSyncManager::Payload> ClipboardSyncManager::readCurrentPa
 
 std::string ClipboardSyncManager::readUtf8Text() {
     int rc = 0;
+    auto typesRaw = readClipTypes(&rc);
+    if (rc == 0 && !typesRaw.empty() && hasFileClipboardMime(std::string(typesRaw.begin(), typesRaw.end()))) {
+        return "";
+    }
     auto txt = readClipType("", true, &rc);
     if (rc != 0 || txt.empty()) return "";
     return std::string(txt.begin(), txt.end());

@@ -560,7 +560,7 @@ class MonitorSettingsPageController(
                 id = "tools",
                 icon = SettingsIcon.TOOLS,
                 title = s.monitorCatTools,
-                summary = s.clipboardBtn
+                summary = s.fitOverflowWindowsBtn
             ) { pane ->
                 pane.addSection(s.monitorSecUtilities) {
                     if (ip.isNotEmpty() && token.isNotEmpty()) {
@@ -581,27 +581,6 @@ class MonitorSettingsPageController(
                             Toast.makeText(activity, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                         } else {
                             streamAct.requestIdrFromControl()
-                        }
-                    }
-                }
-                pane.addSection(s.clipboardTitle) {
-                    val clipEnabled = ip.isNotEmpty() && token.isNotEmpty()
-                    addActionRow(
-                        title = s.clipAuraToPc,
-                        summary = s.monitorClipboardSummary,
-                        enabled = clipEnabled
-                    ) {
-                        if (clipEnabled) {
-                            pushClipboardToPc(ip, port, token)
-                        }
-                    }
-                    addActionRow(
-                        title = s.clipPcToAura,
-                        summary = s.monitorClipboardSummary,
-                        enabled = clipEnabled
-                    ) {
-                        if (clipEnabled) {
-                            fetchClipboardFromPc(ip, port, token)
                         }
                     }
                 }
@@ -728,14 +707,6 @@ class MonitorSettingsPageController(
                 }
             }
         }.start()
-    }
-
-    private fun pushClipboardToPc(ip: String, port: Int, token: String) {
-        ClipboardSyncCoordinator.manualPasteAuraToHost(activity, ip, port, token)
-    }
-
-    private fun fetchClipboardFromPc(ip: String, port: Int, token: String) {
-        ClipboardSyncCoordinator.manualFetchHostToAura(activity, ip, port, token)
     }
 
     private fun deleteVirtualMonitorFallback(

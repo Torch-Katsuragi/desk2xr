@@ -186,16 +186,27 @@ int runSelfTest() {
     if (MutterDisplayManager::shared().init()) {
         auto mons = MutterDisplayManager::shared().enumerateMonitors();
         if (mons.empty()) {
-            std::fprintf(stderr, "FAIL [display]: no active monitors enumerated in Mutter\n");
+            std::fprintf(stderr, "FAIL [display]: no monitors enumerated in Mutter\n");
             return 1;
         }
-        auto jpg = MutterDisplayManager::shared().captureThumbnailJpeg(mons.front().id, 320);
-        if (jpg.size() < 100 || jpg[0] != 0xFF || jpg[1] != 0xD8) {
-            std::fprintf(stderr, "FAIL [display]: PipeWire primary monitor capture/JPEG thumbnail failed (size=%zu)\n", jpg.size());
-            return 1;
+        const LinuxMonitorInfo* activeMon = nullptr;
+        for (const auto& m : mons) {
+            if (m.isActive) {
+                activeMon = &m;
+                break;
+            }
         }
-        std::printf("PASS [display] Mutter primary capture + JPEG thumbnail (%zu bytes on %s %dx%d)\n",
-                    jpg.size(), mons.front().connector.c_str(), mons.front().width, mons.front().height);
+        if (activeMon) {
+            auto jpg = MutterDisplayManager::shared().captureThumbnailJpeg(activeMon->id, 320);
+            if (jpg.size() < 100 || jpg[0] != 0xFF || jpg[1] != 0xD8) {
+                std::fprintf(stderr, "FAIL [display]: PipeWire primary monitor capture/JPEG thumbnail failed (size=%zu)\n", jpg.size());
+                return 1;
+            }
+            std::printf("PASS [display] Mutter primary capture + JPEG thumbnail (%zu bytes on %s %dx%d)\n",
+                        jpg.size(), activeMon->connector.c_str(), activeMon->width, activeMon->height);
+        } else {
+            std::printf("SKIP [display] No active physical monitor (host may be in AR-Only mode)\n");
+        }
 
         auto [vid, verr] = MutterDisplayManager::shared().addVirtualMonitor(2560, 1600, 60, 150);
         if (vid.empty()) {
