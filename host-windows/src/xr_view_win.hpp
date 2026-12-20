@@ -29,6 +29,7 @@
 #include "wire_packets.hpp"
 #include "net_http_io.hpp"
 #include "text_json_win.hpp"
+#include "i18n_win.hpp"
 #include "logger_win.hpp"
 
 #include <algorithm>
@@ -1170,6 +1171,272 @@ private:
     winrt::com_ptr<IMFSinkWriter> m_writer;
 };
 
+inline std::string normalize_xr_view_lang(const std::string& rawTag, const std::string& fallbackHostPref = "auto") {
+    std::string trimmed;
+    for (char ch : rawTag) {
+        if (!std::isspace(static_cast<unsigned char>(ch))) {
+            trimmed.push_back(ch == '_' ? '-' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+    }
+    if (trimmed.empty() || trimmed == "auto") {
+        return resolve_host_lang(fallbackHostPref);
+    }
+    if (trimmed.rfind("zh", 0) == 0) {
+        if (trimmed.find("hant") != std::string::npos ||
+            trimmed.find("-tw") != std::string::npos ||
+            trimmed.find("-hk") != std::string::npos ||
+            trimmed.find("-mo") != std::string::npos) {
+            return "zh-TW";
+        }
+        return "zh-CN";
+    }
+    std::string primary = trimmed;
+    const size_t dash = primary.find('-');
+    if (dash != std::string::npos) primary.resize(dash);
+    if (primary == "in" || primary == "id") return "id";
+    if (primary == "nb" || primary == "nn" || primary == "no") return "nb";
+    if (is_supported_host_lang(primary)) {
+        return primary;
+    }
+    return "en";
+}
+
+inline const wchar_t* pick_xr_view_gdi_font(const std::string& lang) {
+    if (lang == "ja") return L"Yu Gothic UI";
+    if (lang == "zh-CN") return L"Microsoft YaHei UI";
+    if (lang == "zh-TW") return L"Microsoft JhengHei UI";
+    if (lang == "ko") return L"Malgun Gothic";
+    if (lang == "th") return L"Leelawadee UI";
+    if (lang == "hi") return L"Nirmala UI";
+    return L"Segoe UI";
+}
+
+struct XrViewUiStrings {
+    const wchar_t* recStart;
+    const wchar_t* recStopFmt;
+    const wchar_t* openFolder;
+    const wchar_t* mixerOpen;
+    const wchar_t* mixerClosed;
+    const wchar_t* alwaysOnTop;
+    const wchar_t* hideCapture;
+    const wchar_t* fullscreen;
+    const wchar_t* savedPrefix;
+    const wchar_t* chAuraApp;
+    const wchar_t* chAuraMic;
+    const wchar_t* chPcSound;
+    const wchar_t* mutedBadge;
+    const wchar_t* vcamOn;
+    const wchar_t* vcamOff;
+    const wchar_t* bmicOn;
+    const wchar_t* bmicOff;
+    const wchar_t* pcMonitor;
+    const wchar_t* syncFmt;
+    const wchar_t* hidePreview;
+    const wchar_t* spoutActive;
+    const wchar_t* spoutStopped;
+    const wchar_t* spoutFailed;
+    const wchar_t* pcMonOn;
+    const wchar_t* pcMonOff;
+    const wchar_t* ctxStopRec;
+    const wchar_t* ctxStartRec;
+    const wchar_t* ctxOpenDir;
+    const wchar_t* ctxFullscreen;
+    const wchar_t* ctxTopmost;
+    const wchar_t* ctxExclCapture;
+    const wchar_t* ctxStopClose;
+    const wchar_t* waitingStream;
+};
+
+inline const XrViewUiStrings& get_xr_view_ui_strings(const std::string& lang) {
+    static const XrViewUiStrings kEn = {
+        L"Record (F9)", L"Stop %02u:%02u", L"Open Folder",
+        L"Audio Mixer \u25B4", L"Audio Mixer \u25BE",
+        L"Always on Top", L"Hide from Capture", L"Fullscreen (F11)",
+        L"Saved: ",
+        L"AURA App", L"AURA Mic", L"PC Sound", L"MUTE",
+        L"AURA Cam", L"Cam OFF", L"Broadcast Mic", L"Mic OFF",
+        L"PC Monitor", L"Sync %+dms", L"Hide Preview",
+        L"Spout2 active", L"Spout2 stopped", L"Spout2 failed",
+        L"PC Monitor ON", L"PC Monitor OFF",
+        L"Stop MP4 Recording (F9)", L"Start MP4 Recording (F9)",
+        L"Open Recordings Folder", L"Full Screen (Double-Click / F11)",
+        L"Always on Top", L"Hide from PC Screen Capture",
+        L"Stop AURA View && Close",
+        L"Waiting for AURA Home Space stream..."
+    };
+    static const XrViewUiStrings kJa = {
+        L"\u9332\u753B\u958B\u59CB (F9)", L"\u9332\u753B\u505C\u6B62 %02u:%02u", L"\u4FDD\u5B58\u5148\u3092\u958B\u304F",
+        L"\u97F3\u91CF\u30DF\u30AD\u30B5\u30FC \u25B4", L"\u97F3\u91CF\u30DF\u30AD\u30B5\u30FC \u25BE",
+        L"\u6700\u524D\u9762", L"\u30AD\u30E3\u30D7\u30C1\u30E3\u9664\u5916", L"\u5168\u753B\u9762 (F11)",
+        L"\u4FDD\u5B58\u5B8C\u4E86: ",
+        L"AURA \u30A2\u30D7\u30EA\u97F3", L"AURA \u30DE\u30A4\u30AF", L"PC \u30B5\u30A6\u30F3\u30C9", L"\u30DF\u30E5\u30FC\u30C8",
+        L"\u4EEE\u60F3\u30AB\u30E1\u30E9", L"\u30AB\u30E1\u30E9OFF", L"\u914D\u4FE1\u30DE\u30A4\u30AF", L"\u30DE\u30A4\u30AFOFF",
+        L"PC\u8A66\u8074", L"\u540C\u671F %+dms", L"\u30D7\u30EC\u30D3\u30E5\u30FC\u3092\u96A0\u3059",
+        L"Spout2 \u5171\u6709\u4E2D", L"Spout2 \u505C\u6B62", L"Spout2 \u958B\u59CB\u5931\u6557",
+        L"PC\u30B9\u30D4\u30FC\u30AB\u30FC\u518D\u751F ON", L"PC\u30B9\u30D4\u30FC\u30AB\u30FC\u518D\u751F OFF",
+        L"\u9332\u753B\u505C\u6B62 (F9)", L"\u9332\u753B\u958B\u59CB (F9)",
+        L"\u4FDD\u5B58\u5148\u3092\u958B\u304F", L"\u5168\u753B\u9762 (F11 / \u30C0\u30D6\u30EB\u30AF\u30EA\u30C3\u30AF)",
+        L"\u5E38\u306B\u6700\u524D\u9762", L"PC\u753B\u9762\u30AD\u30E3\u30D7\u30C1\u30E3\u304B\u3089\u9664\u5916",
+        L"AURA\u914D\u4FE1\u3092\u505C\u6B62\u3057\u3066\u9589\u3058\u308B",
+        L"AURA Home Space \u306E\u6620\u50CF\u3092\u5F85\u6A5F\u4E2D..."
+    };
+    static const XrViewUiStrings kZhCn = {
+        L"\u5F00\u59CB\u5F55\u5236 (F9)", L"\u505C\u6B62 %02u:%02u", L"\u6253\u5F00\u6587\u4EF6\u5939",
+        L"\u97F3\u91CF\u6DF7\u97F3\u5668 \u25B4", L"\u97F3\u91CF\u6DF7\u97F3\u5668 \u25BE",
+        L"\u7F6E\u9876", L"\u9690\u85CF\u4E8E\u6355\u83B7", L"\u5168\u5C4F (F11)",
+        L"\u5DF2\u4FDD\u5B58: ",
+        L"AURA \u5E94\u7528", L"AURA \u9EA6\u514B\u98CE", L"PC \u58F0\u97F3", L"\u9759\u97F3",
+        L"\u865A\u62DF\u6444\u50CF\u5934", L"\u6444\u50CF\u5934\u5173", L"\u4E3B\u64AD\u9EA6\u514B\u98CE", L"\u9EA6\u514B\u98CE\u5173",
+        L"PC \u76D1\u542C", L"\u540C\u6B65 %+dms", L"\u9690\u85CF\u9884\u89C8",
+        L"Spout2 \u5DF2\u542F\u7528", L"Spout2 \u5DF2\u505C\u6B62", L"Spout2 \u5931\u8D25",
+        L"PC \u76D1\u542C\u5DF2\u5F00\u542F", L"PC \u76D1\u542C\u5DF2\u5173\u95ED",
+        L"\u505C\u6B62 MP4 \u5F55\u5236 (F9)", L"\u5F00\u59CB MP4 \u5F55\u5236 (F9)",
+        L"\u6253\u5F00\u5F55\u5236\u6587\u4EF6\u5939", L"\u5168\u5C4F (\u53CC\u51FB / F11)",
+        L"\u59CB\u7EC8\u7F6E\u9876", L"\u4ECE PC \u5C4F\u5E55\u6355\u83B7\u4E2D\u9690\u85CF",
+        L"\u505C\u6B62 AURA \u4E32\u6D41\u5E76\u5173\u95ED",
+        L"\u6B63\u5728\u7B49\u5F85 AURA Home Space \u753B\u9762..."
+    };
+    static const XrViewUiStrings kZhTw = {
+        L"\u958B\u59CB\u9304\u88FD (F9)", L"\u505C\u6B62 %02u:%02u", L"\u958B\u555F\u8CC7\u6599\u593E",
+        L"\u97F3\u91CF\u6DF7\u97F3\u5668 \u25B4", L"\u97F3\u91CF\u6DF7\u97F3\u5668 \u25BE",
+        L"\u7F6E\u9802", L"\u5F9E\u64F7\u53D6\u96B1\u85CF", L"\u5168\u87A2\u5E55 (F11)",
+        L"\u5DF2\u5132\u5B58: ",
+        L"AURA \u61C9\u7528", L"AURA \u9EA5\u514B\u98A8", L"PC \u8072\u97F3", L"\u975C\u97F3",
+        L"\u865B\u64EC\u93E1\u982D", L"\u93E1\u982D\u95DC", L"\u76F4\u64AD\u9EA5\u514B\u98A8", L"\u9EA5\u514B\u98A8\u95DC",
+        L"PC \u76E3\u807D", L"\u540C\u6B65 %+dms", L"\u96B1\u85CF\u9810\u89BD",
+        L"Spout2 \u5DF2\u555F\u7528", L"Spout2 \u5DF2\u505C\u6B62", L"Spout2 \u5931\u6557",
+        L"PC \u76E3\u807D\u5DF2\u958B\u555F", L"PC \u76E3\u807D\u5DF2\u95DC\u9589",
+        L"\u505C\u6B62 MP4 \u9304\u88FD (F9)", L"\u958B\u59CB MP4 \u9304\u88FD (F9)",
+        L"\u958B\u555F\u9304\u88FD\u8CC7\u6599\u593E", L"\u5168\u87A2\u5E55 (\u96D9\u64CA / F11)",
+        L"\u59CB\u7D42\u7F6E\u9802", L"\u5F9E PC \u87A2\u5E55\u64F7\u53D6\u96B1\u85CF",
+        L"\u505C\u6B62 AURA \u4E32\u6D41\u4E26\u95DC\u9589",
+        L"\u6B63\u5728\u7B49\u5F85 AURA Home Space \u756B\u9762..."
+    };
+    static const XrViewUiStrings kKo = {
+        L"\uB179\uD654 (F9)", L"\uC911\uC9C0 %02u:%02u", L"\uD3F4\uB354 \uC5F4\uAE30",
+        L"\uC624\uB514\uC624 \uBBF9\uC11C \u25B4", L"\uC624\uB514\uC624 \uBBF9\uC11C \u25BE",
+        L"\uD56D\uC0C1 \uC704", L"\uCEA1\uCC98 \uC81C\uC678", L"\uC804\uCCB4 \uD654\uBA74 (F11)",
+        L"\uC800\uC7A5\uB428: ",
+        L"AURA \uC571", L"AURA \uB9C8\uC774\uD06C", L"PC \uC0AC\uC6B4\uB4DC", L"\uC74C\uC18C\uAC70",
+        L"\uAC00\uC0C1 \uCE74\uBA54\uB77C", L"\uCE74\uBA54\uB77C OFF", L"\uBC29\uC1A1 \uB9C8\uC774\uD06C", L"\uB9C8\uC774\uD06C OFF",
+        L"PC \uBAA8\uB2C8\uD130", L"\uB3D9\uAE30 %+dms", L"\uBBF8\uB9AC\uBCF4\uAE30 \uC228\uAE30",
+        L"Spout2 \uD65C\uC131", L"Spout2 \uC911\uC9C0", L"Spout2 \uC2E4\uD328",
+        L"PC \uBAA8\uB2C8\uD130 ON", L"PC \uBAA8\uB2C8\uD130 OFF",
+        L"MP4 \uB179\uD654 \uC911\uC9C0 (F9)", L"MP4 \uB179\uD654 \uC2DC\uC791 (F9)",
+        L"\uB179\uD654 \uD3F4\uB354 \uC5F4\uAE30", L"\uC804\uCCB4 \uD654\uBA74 (\uB354\uBE14\uD074\uB9AD / F11)",
+        L"\uD56D\uC0C1 \uC704\uC5D0 \uD45C\uC2DC", L"PC \uD654\uBA74 \uCEA1\uCC98\uC5D0\uC11C \uC81C\uC678",
+        L"AURA \uC2A4\uD2B8\uB9BC \uC911\uC9C0 \uBC0F \uB2EB\uAE30",
+        L"AURA Home Space \uC2A4\uD2B8\uB9BC \uB300\uAE30 \uC911..."
+    };
+    static const XrViewUiStrings kDe = {
+        L"Aufnehmen (F9)", L"Stopp %02u:%02u", L"Ordner",
+        L"Audiomixer \u25B4", L"Audiomixer \u25BE",
+        L"Immer oben", L"Aus Aufnahme ausbl.", L"Vollbild (F11)",
+        L"Gespeichert: ",
+        L"AURA-App", L"AURA-Mikro", L"PC-Audio", L"STUMM",
+        L"AURA Cam", L"Cam AUS", L"Broadcast-Mikro", L"Mikro AUS",
+        L"PC-Monitor", L"Sync %+dms", L"Vorschau ausbl.",
+        L"Spout2 aktiv", L"Spout2 gestoppt", L"Spout2 fehlgeschl.",
+        L"PC-Monitor AN", L"PC-Monitor AUS",
+        L"MP4-Aufnahme stoppen (F9)", L"MP4-Aufnahme starten (F9)",
+        L"Aufnahmeordner \u00F6ffnen", L"Vollbild (Doppelklick / F11)",
+        L"Immer im Vordergrund", L"Aus PC-Bildschirmaufnahme ausblenden",
+        L"AURA-Stream stoppen && schlie\u00DFen",
+        L"Warte auf AURA Home Space Stream..."
+    };
+    static const XrViewUiStrings kFr = {
+        L"Enregistrer (F9)", L"Arr\u00EAter %02u:%02u", L"Dossier",
+        L"Mixeur audio \u25B4", L"Mixeur audio \u25BE",
+        L"Toujours dessus", L"Masquer capture", L"Plein \u00E9cran (F11)",
+        L"Enregistr\u00E9: ",
+        L"App AURA", L"Micro AURA", L"Son PC", L"MUET",
+        L"Cam AURA", L"Cam OFF", L"Micro diffusion", L"Micro OFF",
+        L"\u00C9coute PC", L"Sync %+dms", L"Masquer aper\u00E7u",
+        L"Spout2 actif", L"Spout2 arr\u00EAt\u00E9", L"\u00C9chec Spout2",
+        L"\u00C9coute PC ON", L"\u00C9coute PC OFF",
+        L"Arr\u00EAter l'enregistrement MP4 (F9)", L"D\u00E9marrer l'enregistrement MP4 (F9)",
+        L"Ouvrir le dossier", L"Plein \u00E9cran (Double-clic / F11)",
+        L"Toujours au premier plan", L"Masquer de la capture PC",
+        L"Arr\u00EAter AURA && fermer",
+        L"En attente du flux AURA Home Space..."
+    };
+    static const XrViewUiStrings kEs = {
+        L"Grabar (F9)", L"Detener %02u:%02u", L"Carpeta",
+        L"Mezclador \u25B4", L"Mezclador \u25BE",
+        L"Siempre arriba", L"Ocultar captura", L"Pantalla compl. (F11)",
+        L"Guardado: ",
+        L"App AURA", L"Mic AURA", L"Audio PC", L"SILENCIO",
+        L"C\u00E1m. AURA", L"C\u00E1m. OFF", L"Mic emisi\u00F3n", L"Mic OFF",
+        L"Monitor PC", L"Sync %+dms", L"Ocultar vista",
+        L"Spout2 activo", L"Spout2 detenido", L"Error Spout2",
+        L"Monitor PC ON", L"Monitor PC OFF",
+        L"Detener grabaci\u00F3n MP4 (F9)", L"Iniciar grabaci\u00F3n MP4 (F9)",
+        L"Abrir carpeta", L"Pantalla completa (Doble clic / F11)",
+        L"Siempre visible", L"Ocultar de la captura de pantalla PC",
+        L"Detener AURA && cerrar",
+        L"Esperando flujo de AURA Home Space..."
+    };
+    static const XrViewUiStrings kIt = {
+        L"Registra (F9)", L"Ferma %02u:%02u", L"Cartella",
+        L"Mixer audio \u25B4", L"Mixer audio \u25BE",
+        L"Sempre in alto", L"Escludi cattura", L"Schermo intero (F11)",
+        L"Salvato: ",
+        L"App AURA", L"Mic AURA", L"Audio PC", L"MUTO",
+        L"Cam AURA", L"Cam OFF", L"Mic diretta", L"Mic OFF",
+        L"Monitor PC", L"Sync %+dms", L"Nascondi antepr.",
+        L"Spout2 attivo", L"Spout2 fermo", L"Errore Spout2",
+        L"Monitor PC ON", L"Monitor PC OFF",
+        L"Ferma registrazione MP4 (F9)", L"Avvia registrazione MP4 (F9)",
+        L"Apri cartella", L"Schermo intero (Doppio clic / F11)",
+        L"Sempre in primo piano", L"Nascondi dalla cattura schermo PC",
+        L"Ferma AURA && chiudi",
+        L"In attesa del flusso AURA Home Space..."
+    };
+    static const XrViewUiStrings kPt = {
+        L"Gravar (F9)", L"Parar %02u:%02u", L"Pasta",
+        L"Mixer \u00E1udio \u25B4", L"Mixer \u00E1udio \u25BE",
+        L"Sempre acima", L"Ocultar captura", L"Tela cheia (F11)",
+        L"Salvo: ",
+        L"App AURA", L"Mic AURA", L"Som PC", L"MUDO",
+        L"C\u00E2m. AURA", L"C\u00E2m. OFF", L"Mic live", L"Mic OFF",
+        L"Monitor PC", L"Sync %+dms", L"Ocultar pr\u00E9via",
+        L"Spout2 ativo", L"Spout2 parado", L"Falha Spout2",
+        L"Monitor PC ON", L"Monitor PC OFF",
+        L"Parar grava\u00E7\u00E3o MP4 (F9)", L"Iniciar grava\u00E7\u00E3o MP4 (F9)",
+        L"Abrir pasta", L"Tela cheia (Duplo clique / F11)",
+        L"Sempre no topo", L"Ocultar da captura de tela PC",
+        L"Parar AURA && fechar",
+        L"Aguardando transmiss\u00E3o AURA Home Space..."
+    };
+    static const XrViewUiStrings kRu = {
+        L"\u0417\u0430\u043F\u0438\u0441\u044C (F9)", L"\u0421\u0442\u043E\u043F %02u:%02u", L"\u041F\u0430\u043F\u043A\u0430",
+        L"\u041C\u0438\u043A\u0448\u0435\u0440 \u25B4", L"\u041C\u0438\u043A\u0448\u0435\u0440 \u25BE",
+        L"\u041F\u043E\u0432\u0435\u0440\u0445 \u043E\u043A\u043E\u043D", L"\u0421\u043A\u0440\u044B\u0442\u044C \u043E\u0442 \u0437\u0430\u0445\u0432.", L"\u041F\u043E\u043B\u043D\u044B\u0439 (F11)",
+        L"\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E: ",
+        L"AURA \u041F\u0440\u0438\u043B.", L"AURA \u041C\u0438\u043A.", L"\u0417\u0432\u0443\u043A \u041F\u041A", L"\u0411\u0415\u0417 \u0417\u0412.",
+        L"\u041A\u0430\u043C. AURA", L"\u041A\u0430\u043C. OFF", L"\u041C\u0438\u043A. \u044D\u0444\u0438\u0440", L"\u041C\u0438\u043A. OFF",
+        L"\u041C\u043E\u043D\u0438\u0442\u043E\u0440 \u041F\u041A", L"\u0421\u0438\u043D\u0445. %+dms", L"\u0421\u043A\u0440\u044B\u0442\u044C \u043E\u043A\u043D\u043E",
+        L"Spout2 \u0430\u043A\u0442\u0438\u0432\u0435\u043D", L"Spout2 \u043E\u0441\u0442.", L"\u041E\u0448\u0438\u0431\u043A\u0430 Spout2",
+        L"\u041C\u043E\u043D\u0438\u0442\u043E\u0440 \u041F\u041A ON", L"\u041C\u043E\u043D\u0438\u0442\u043E\u0440 \u041F\u041A OFF",
+        L"\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C MP4 (F9)", L"\u041D\u0430\u0447\u0430\u0442\u044C MP4 (F9)",
+        L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u043F\u0430\u043F\u043A\u0443", L"\u041F\u043E\u043B\u043D\u044B\u0439 \u044D\u043A\u0440\u0430\u043D (F11)",
+        L"\u041F\u043E\u0432\u0435\u0440\u0445 \u0432\u0441\u0435\u0445 \u043E\u043A\u043E\u043D", L"\u0421\u043A\u0440\u044B\u0442\u044C \u043E\u0442 \u0437\u0430\u0445\u0432\u0430\u0442\u0430 \u044D\u043A\u0440\u0430\u043D\u0430",
+        L"\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C AURA && \u0437\u0430\u043A\u0440\u044B\u0442\u044C",
+        L"\u041E\u0436\u0438\u0434\u0430\u043D\u0438\u0435 \u043F\u043E\u0442\u043E\u043A\u0430 AURA Home Space..."
+    };
+    if (lang == "ja") return kJa;
+    if (lang == "zh-CN") return kZhCn;
+    if (lang == "zh-TW") return kZhTw;
+    if (lang == "ko") return kKo;
+    if (lang == "de") return kDe;
+    if (lang == "fr") return kFr;
+    if (lang == "es") return kEs;
+    if (lang == "it") return kIt;
+    if (lang == "pt") return kPt;
+    if (lang == "ru") return kRu;
+    return kEn;
+}
+
 inline std::wstring format_xr_view_window_title(
     const std::string& capTag,
     uint32_t w,
@@ -1256,9 +1523,14 @@ public:
         bool initialFullscreen = false,
         std::function<void()> onToggleRecord = nullptr,
         std::function<RecordState()> queryRecordState = nullptr,
-        BroadcastCallbacks broadcastCbs = {}
+        BroadcastCallbacks broadcastCbs = {},
+        const std::string& initialUiLang = ""
     ) {
         stop();
+        {
+            std::lock_guard<std::mutex> lk(m_langMtx);
+            m_uiLang = normalize_xr_view_lang(initialUiLang, "auto");
+        }
         m_closedByUser.store(false);
         m_programmaticClose.store(false);
         m_paintQueued.store(false);
@@ -1403,6 +1675,32 @@ public:
         notify_record_state_changed();
     }
 
+    std::string ui_language() const {
+        std::lock_guard<std::mutex> lk(m_langMtx);
+        return m_uiLang;
+    }
+
+    void set_ui_language(const std::string& lang) {
+        const std::string norm = normalize_xr_view_lang(lang, "auto");
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(m_langMtx);
+            if (m_uiLang != norm) {
+                m_uiLang = norm;
+                changed = true;
+            }
+        }
+        if (!changed) return;
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            hwnd = m_hwnd;
+        }
+        if (hwnd && IsWindow(hwnd)) {
+            PostMessageW(hwnd, WM_APP_SET_LANG, 0, 0);
+        }
+    }
+
     void present_nv12_frame(Nv12Frame& frame) {
         const uint32_t w = frame.width;
         const uint32_t h = frame.height;
@@ -1488,6 +1786,7 @@ private:
     static constexpr UINT WM_APP_UPDATE_TITLE    = WM_APP + 11;
     static constexpr UINT WM_APP_SET_AFFINITY    = WM_APP + 12;
     static constexpr UINT WM_APP_SET_VISIBILITY  = WM_APP + 13;
+    static constexpr UINT WM_APP_SET_LANG        = WM_APP + 14;
     static constexpr UINT_PTR IDT_REC_TICK       = 41099;
     static constexpr UINT_PTR IDT_MIXER_TICK     = 41100;
     static constexpr UINT IDM_XRVIEW_FULLSCREEN   = 41001;
@@ -1528,10 +1827,6 @@ private:
         int sliderY = 0;
         int sliderH = 0;
     };
-
-    static bool is_japanese_ui() {
-        return (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE);
-    }
 
     static int scale_dpi(HWND hwnd, int px) {
         using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -1858,30 +2153,24 @@ private:
         POINT pt{};
         GetCursorPos(&pt);
         if (HMENU pop = CreatePopupMenu()) {
-            const bool ja = is_japanese_ui();
+            const std::string lang = ui_language();
+            const XrViewUiStrings& ui = get_xr_view_ui_strings(lang);
             const bool recActive = m_queryRecordState && m_queryRecordState().active;
             if (m_onToggleRecord) {
                 AppendMenuW(pop, MF_STRING | (recActive ? MF_CHECKED : 0),
                             IDM_XRVIEW_TOGGLE_REC,
-                            recActive
-                                ? (ja ? L"\u9332\u753B\u505C\u6B62 (F9)" : L"Stop MP4 Recording (F9)")
-                                : (ja ? L"\u9332\u753B\u958B\u59CB (F9)" : L"Start MP4 Recording (F9)"));
-                AppendMenuW(pop, MF_STRING, IDM_XRVIEW_OPEN_REC_DIR,
-                            ja ? L"\u4FDD\u5B58\u5148\u3092\u958B\u304F" : L"Open Recordings Folder");
+                            recActive ? ui.ctxStopRec : ui.ctxStartRec);
+                AppendMenuW(pop, MF_STRING, IDM_XRVIEW_OPEN_REC_DIR, ui.ctxOpenDir);
                 AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
             }
             AppendMenuW(pop, MF_STRING | (m_isFullscreen.load() ? MF_CHECKED : 0),
-                        IDM_XRVIEW_FULLSCREEN,
-                        ja ? L"\u5168\u753B\u9762 (F11 / \u30C0\u30D6\u30EB\u30AF\u30EA\u30C3\u30AF)" : L"Full Screen (Double-Click / F11)");
+                        IDM_XRVIEW_FULLSCREEN, ui.ctxFullscreen);
             AppendMenuW(pop, MF_STRING | (m_alwaysOnTop.load() ? MF_CHECKED : 0),
-                        IDM_XRVIEW_TOPMOST,
-                        ja ? L"\u5E38\u306B\u6700\u524D\u9762" : L"Always on Top");
+                        IDM_XRVIEW_TOPMOST, ui.ctxTopmost);
             AppendMenuW(pop, MF_STRING | (m_excludeCaptureRequested.load() ? MF_CHECKED : 0),
-                        IDM_XRVIEW_EXCL_CAPTURE,
-                        ja ? L"PC\u753B\u9762\u30AD\u30E3\u30D7\u30C1\u30E3\u304B\u3089\u9664\u5916" : L"Hide from PC Screen Capture");
+                        IDM_XRVIEW_EXCL_CAPTURE, ui.ctxExclCapture);
             AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(pop, MF_STRING, SC_CLOSE,
-                        ja ? L"AURA\u914D\u4FE1\u3092\u505C\u6B62\u3057\u3066\u9589\u3058\u308B" : L"Stop AURA View && Close");
+            AppendMenuW(pop, MF_STRING, SC_CLOSE, ui.ctxStopClose);
             SetForegroundWindow(hwnd);
             UINT cmd = TrackPopupMenu(pop, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
             DestroyMenu(pop);
@@ -2230,6 +2519,18 @@ private:
                     ShowWindow(hwnd, SW_HIDE);
                 }
                 return 0;
+            case WM_APP_SET_LANG: {
+                self->invalidate_toolbar(hwnd);
+                HWND vhwnd = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(self->m_initMtx);
+                    vhwnd = self->m_videoHwnd;
+                }
+                if (vhwnd && IsWindow(vhwnd) && self->m_paintNv12.data.empty()) {
+                    InvalidateRect(vhwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             case WM_APP_CLOSE_SELF:
                 self->save_normal_placement(hwnd);
                 DestroyWindow(hwnd);
@@ -2359,7 +2660,9 @@ private:
             return;
         }
 
-        const bool ja = is_japanese_ui();
+        const std::string lang = ui_language();
+        const XrViewUiStrings& ui = get_xr_view_ui_strings(lang);
+        const wchar_t* fontFace = pick_xr_view_gdi_font(lang);
         RecordState rs{};
         if (m_queryRecordState) rs = m_queryRecordState();
 
@@ -2367,7 +2670,7 @@ private:
         HFONT font = CreateFontW(-scale_dpi(hwnd, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                                 ja ? L"Yu Gothic UI" : L"Segoe UI");
+                                 fontFace);
         HFONT oldFont = hdc ? static_cast<HFONT>(SelectObject(hdc, font)) : nullptr;
 
         const int padX = scale_dpi(hwnd, 10);
@@ -2399,21 +2702,16 @@ private:
                 const uint32_t mm = rs.seconds / 60u;
                 const uint32_t ss = rs.seconds % 60u;
                 wchar_t buf[48]{};
-                if (ja) {
-                    std::swprintf(buf, 48, L"\u9332\u753B\u505C\u6B62 %02u:%02u", mm, ss);
-                } else {
-                    std::swprintf(buf, 48, L"Stop %02u:%02u", mm, ss);
-                }
+                std::swprintf(buf, 48, ui.recStopFmt, mm, ss);
                 recLabel = buf;
             } else {
-                recLabel = ja ? L"\u9332\u753B\u958B\u59CB (F9)" : L"Record (F9)";
+                recLabel = ui.recStart;
             }
             addBtn(IDM_XRVIEW_TOGGLE_REC, recLabel, rs.active, true, false, scale_dpi(hwnd, 14));
-            addBtn(IDM_XRVIEW_OPEN_REC_DIR, ja ? L"\u4FDD\u5B58\u5148\u3092\u958B\u304F" : L"Open Folder", false, false, false, 0);
+            addBtn(IDM_XRVIEW_OPEN_REC_DIR, ui.openFolder, false, false, false, 0);
             if (m_broadcastCbs.queryMixerState) {
                 addBtn(IDM_XRVIEW_BROADCAST,
-                       ja ? (m_mixerOpen ? L"\u97F3\u91CF\u30DF\u30AD\u30B5\u30FC \u25B4" : L"\u97F3\u91CF\u30DF\u30AD\u30B5\u30FC \u25BE")
-                          : (m_mixerOpen ? L"Audio Mixer \u25B4" : L"Audio Mixer \u25BE"),
+                       m_mixerOpen ? ui.mixerOpen : ui.mixerClosed,
                        m_mixerOpen, false, true, scale_dpi(hwnd, 14));
             }
 
@@ -2421,15 +2719,9 @@ private:
             curX += scale_dpi(hwnd, 11);
         }
 
-        addBtn(IDM_XRVIEW_TOPMOST,
-               ja ? L"\u6700\u524D\u9762" : L"Always on Top",
-               m_alwaysOnTop.load(), false, false, 0);
-        addBtn(IDM_XRVIEW_EXCL_CAPTURE,
-               ja ? L"\u30AD\u30E3\u30D7\u30C1\u30E3\u9664\u5916" : L"Hide from Capture",
-               m_excludeCaptureRequested.load(), false, false, 0);
-        addBtn(IDM_XRVIEW_FULLSCREEN,
-               ja ? L"\u5168\u753B\u9762 (F11)" : L"Fullscreen",
-               m_isFullscreen.load(), false, false, 0);
+        addBtn(IDM_XRVIEW_TOPMOST, ui.alwaysOnTop, m_alwaysOnTop.load(), false, false, 0);
+        addBtn(IDM_XRVIEW_EXCL_CAPTURE, ui.hideCapture, m_excludeCaptureRequested.load(), false, false, 0);
+        addBtn(IDM_XRVIEW_FULLSCREEN, ui.fullscreen, m_isFullscreen.load(), false, false, 0);
 
         if (hdc && oldFont) SelectObject(hdc, oldFont);
         if (font) DeleteObject(font);
@@ -2476,7 +2768,9 @@ private:
         for (auto& c : m_mixerCh) c = MixerChannelLayout{};
         if (mixH <= 0) return;
 
-        const bool ja = is_japanese_ui();
+        const std::string lang = ui_language();
+        const XrViewUiStrings& ui = get_xr_view_ui_strings(lang);
+        const wchar_t* fontFace = pick_xr_view_gdi_font(lang);
         RECT bgRc{ 0, y0, cw, y0 + mixH };
         HBRUSH bgBrush = CreateSolidBrush(RGB(15, 19, 27));
         FillRect(memDc, &bgRc, bgBrush);
@@ -2490,18 +2784,18 @@ private:
         HFONT rowFont = CreateFontW(-scale_dpi(hwnd, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                     CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                                    ja ? L"Yu Gothic UI" : L"Segoe UI");
+                                    fontFace);
         HFONT smallFont = CreateFontW(-scale_dpi(hwnd, 11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                       CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                                      ja ? L"Yu Gothic UI" : L"Segoe UI");
+                                      fontFace);
         HFONT oldFont = static_cast<HFONT>(SelectObject(memDc, rowFont));
         SetBkMode(memDc, TRANSPARENT);
 
         const wchar_t* chLabels[kAudioChannelCount] = {
-            ja ? L"AURA \u30A2\u30D7\u30EA\u97F3" : L"AURA App",
-            ja ? L"AURA \u30DE\u30A4\u30AF" : L"AURA Mic",
-            ja ? L"PC \u30B5\u30A6\u30F3\u30C9" : L"PC Sound",
+            ui.chAuraApp,
+            ui.chAuraMic,
+            ui.chPcSound,
         };
         const UINT muteIds[kAudioChannelCount] = { IDM_MIX_MUTE_0, IDM_MIX_MUTE_1, IDM_MIX_MUTE_2 };
 
@@ -2667,7 +2961,7 @@ private:
             std::wstring valTxt;
             COLORREF valCol;
             if (st.muted && m_draggingSliderCh != static_cast<int>(c)) {
-                valTxt = ja ? L"\u30DF\u30E5\u30FC\u30C8" : L"MUTE";
+                valTxt = ui.mutedBadge;
                 valCol = RGB(248, 113, 113);
             } else {
                 valTxt = std::to_wstring(st.volume_pct) + L"%";
@@ -2722,7 +3016,7 @@ private:
         };
 
         // Right-aligned Hide Preview pill
-        const std::wstring hideLbl = ja ? L"\u30D7\u30EC\u30D3\u30E5\u30FC\u3092\u96A0\u3059" : L"Hide Preview";
+        const std::wstring hideLbl = ui.hidePreview;
         const int hideW = measureSmallW(hideLbl) + scale_dpi(hwnd, 16);
         const int hideX = cw - padX - hideW;
         drawPillBtn(IDM_XRVIEW_HIDE_TRAY, hideX, hideW, hideLbl, false);
@@ -2744,16 +3038,9 @@ private:
         DeleteObject(sdp);
         curX += sDotSz + scale_dpi(hwnd, 5);
 
-        std::wstring outStatus;
-        if (ja) {
-            outStatus = std::wstring(snap.vcam_active ? L"\u4EEE\u60F3\u30AB\u30E1\u30E9" : L"\u30AB\u30E1\u30E9OFF")
-                      + L" \u00B7 "
-                      + (snap.broadcast_mic_ready ? L"\u914D\u4FE1\u30DE\u30A4\u30AF" : L"\u30DE\u30A4\u30AFOFF");
-        } else {
-            outStatus = std::wstring(snap.vcam_active ? L"AURA Cam" : L"Cam OFF")
-                      + L" \u00B7 "
-                      + (snap.broadcast_mic_ready ? L"Broadcast Mic" : L"Mic OFF");
-        }
+        std::wstring outStatus = std::wstring(snap.vcam_active ? ui.vcamOn : ui.vcamOff)
+                               + L" \u00B7 "
+                               + (snap.broadcast_mic_ready ? ui.bmicOn : ui.bmicOff);
         const int stW = measureSmallW(outStatus);
         SetTextColor(memDc, outOk ? RGB(148, 163, 184) : RGB(100, 116, 139));
         RECT stRc{ curX, pillY, curX + stW + 2, pillY + pillH };
@@ -2787,7 +3074,7 @@ private:
             drawPillBtn(IDM_MIX_SPOUT, curX, spoutW, spoutLbl, snap.spout_active);
             curX += spoutW + pillGap;
         }
-        const std::wstring pcMonLbl = ja ? L"PC\u8A66\u8074" : L"PC Monitor";
+        const std::wstring pcMonLbl = ui.pcMonitor;
         const int pcMonW = measureSmallW(pcMonLbl) + scale_dpi(hwnd, 14);
         if (curX + pcMonW < hideX - pillGap) {
             drawPillBtn(IDM_MIX_PCMON, curX, pcMonW, pcMonLbl, snap.pc_monitor_active);
@@ -2796,11 +3083,7 @@ private:
 
         const int stepW = scale_dpi(hwnd, 20);
         wchar_t offBuf[32]{};
-        if (ja) {
-            std::swprintf(offBuf, 32, L"\u540C\u671F %+dms", snap.audio.av_offset_ms);
-        } else {
-            std::swprintf(offBuf, 32, L"Sync %+dms", snap.audio.av_offset_ms);
-        }
+        std::swprintf(offBuf, 32, ui.syncFmt, snap.audio.av_offset_ms);
         const std::wstring offLbl(offBuf);
         const int offW = measureSmallW(offLbl) + scale_dpi(hwnd, 12);
         if (curX + stepW + offW + stepW + 4 < hideX - pillGap) {
@@ -2851,11 +3134,13 @@ private:
         FillRect(memDc, &lineRc, lineBrush);
         DeleteObject(lineBrush);
 
-        const bool ja = is_japanese_ui();
+        const std::string lang = ui_language();
+        const XrViewUiStrings& ui = get_xr_view_ui_strings(lang);
+        const wchar_t* fontFace = pick_xr_view_gdi_font(lang);
         HFONT btnFont = CreateFontW(-scale_dpi(hwnd, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                     CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                                    ja ? L"Yu Gothic UI" : L"Segoe UI");
+                                    fontFace);
         HFONT oldFont = static_cast<HFONT>(SelectObject(memDc, btnFont));
         SetBkMode(memDc, TRANSPARENT);
 
@@ -2976,7 +3261,7 @@ private:
                 statusCol = RGB(52, 211, 153);
             } else if (bannerActive) {
                 const std::wstring fname = extract_filename_w(m_savedBannerPathW);
-                statusTxt = (ja ? L"\u4FDD\u5B58\u5B8C\u4E86: " : L"Saved: ") + fname;
+                statusTxt = std::wstring(ui.savedPrefix) + fname;
                 statusCol = RGB(52, 211, 153);
             } else {
                 uint32_t w = 0, h = 0, fps = 0;
@@ -3364,9 +3649,17 @@ private:
             FillRect(hdc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(195, 200, 210));
+            const std::string lang = ui_language();
+            const XrViewUiStrings& ui = get_xr_view_ui_strings(lang);
+            HFONT waitFont = CreateFontW(-scale_dpi(hwnd, 15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                         CLEARTYPE_QUALITY, DEFAULT_PITCH, pick_xr_view_gdi_font(lang));
+            HFONT oldWaitFont = waitFont ? static_cast<HFONT>(SelectObject(hdc, waitFont)) : nullptr;
             RECT txtRc = rc;
-            DrawTextW(hdc, L"Waiting for AURA Home Space stream...", -1, &txtRc,
+            DrawTextW(hdc, ui.waitingStream, -1, &txtRc,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (oldWaitFont) SelectObject(hdc, oldWaitFont);
+            if (waitFont) DeleteObject(waitFont);
             EndPaint(hwnd, &ps);
             return;
         }
@@ -3421,6 +3714,8 @@ private:
     std::mutex m_bannerMtx;
     std::wstring m_customBannerW;
     std::chrono::steady_clock::time_point m_customBannerUntil{};
+    mutable std::mutex m_langMtx;
+    std::string m_uiLang = "en";
     bool m_showWindow = true;
     bool m_initialFullscreen = false;
     bool m_lastTitleHadRec = false;

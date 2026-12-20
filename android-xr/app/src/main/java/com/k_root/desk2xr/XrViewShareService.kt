@@ -57,6 +57,7 @@ class XrViewShareService : Service() {
         private const val KDV_FLAG_XRVIEW_EXCL_CAPTURE = 0x0040
         private const val KDV_FLAG_XRVIEW_EXCL_VALID = 0x0080
         private const val KDV_FLAG_XRVIEW_AUDIO_PCM = 0x0400
+        private const val KDV_FLAG_XRVIEW_LANG_UTF8 = 0x0800
         private const val AUDIO_SRC_PLAYBACK = 0x0001
         private const val AUDIO_SRC_MIC = 0x0002
 
@@ -352,6 +353,8 @@ class XrViewShareService : Service() {
             sock.soTimeout = 5000
             res.socket = sock
 
+            var lastSentLang = AppI18n.resolvedCode(this)
+            val encodedLang = java.net.URLEncoder.encode(lastSentLang, "UTF-8")
             val os = BufferedOutputStream(sock.getOutputStream(), 65536)
             val txLock = Any()
             val req = buildString {
@@ -361,10 +364,11 @@ class XrViewShareService : Service() {
                 append("&fps=").append(fps)
                 append("&bitrate=").append(bitrateBps)
                 append("&excl=").append(if (initialExclude) "1" else "0")
+                append("&lang=").append(encodedLang)
                 append(" HTTP/1.1\r\n")
                 append("Host: ").append(hostIp).append(":").append(hostPort).append("\r\n")
                 append("Authorization: Bearer ").append(token).append("\r\n")
-                append("X-Desk2XR-XrView-Client-Caps: audio1,stat1,idr1\r\n")
+                append("X-Desk2XR-XrView-Client-Caps: audio1,stat1,idr1,lang1\r\n")
                 append("Connection: keep-alive\r\n\r\n")
             }
             os.write(req.toByteArray(Charsets.UTF_8))
@@ -379,6 +383,7 @@ class XrViewShareService : Service() {
             }
             val hostCaps = respHeaders["x-desk2xr-xrview-caps"].orEmpty().lowercase()
             val hostHasAudio1 = hostCaps.contains("audio1")
+            val hostHasLang1 = hostCaps.contains("lang1")
 
             sock.soTimeout = 0
             res.readerThread = thread(start = true, name = "Desk2XR-XrView-Rx-$gen") {
@@ -465,9 +470,36 @@ class XrViewShareService : Service() {
             var lastTxMs = SystemClock.elapsedRealtime()
             var lastSentExcl = initialExclude
 
+            fun sendLangIfChanged() {
+                if (!hostHasLang1) return
+                val curLang = AppI18n.resolvedCode(this)
+                if (curLang.isNotEmpty() && curLang != lastSentLang) {
+                    val langBytes = curLang.toByteArray(Charsets.UTF_8)
+                    if (langBytes.size in 1..32) {
+                        synchronized(txLock) {
+                            hdrBuf.clear()
+                            hdrBuf.putInt(KDV1_MAGIC)
+                            hdrBuf.putShort(KDV_FLAG_XRVIEW_LANG_UTF8.toShort())
+                            hdrBuf.putShort(0)
+                            hdrBuf.putShort(0)
+                            hdrBuf.putShort(0)
+                            hdrBuf.putLong(0L)
+                            hdrBuf.putInt(langBytes.size)
+                            os.write(hdrBuf.array())
+                            os.write(langBytes)
+                            os.flush()
+                        }
+                        lastSentLang = curLang
+                        lastTxMs = SystemClock.elapsedRealtime()
+                    }
+                }
+            }
+
             while (!res.stopping.get() && XrViewShareController.isCurrentGeneration(gen)) {
+                sendLangIfChanged()
                 val idx = codec.dequeueOutputBuffer(bufInfo, 50_000L)
                 if (idx == MediaCodec.INFO_TRY_AGAIN_LATER || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    sendLangIfChanged()
                     val nowMs = SystemClock.elapsedRealtime()
                     val curExcl = XrViewShareController.liveExcludeFromPcCapture
                     val exclChanged = (curExcl != lastSentExcl)

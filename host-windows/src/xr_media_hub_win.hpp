@@ -80,6 +80,7 @@ public:
         m_mixer.set_channel_muted(kAudioChPcAudio, cfg.xr_mute_pc_audio);
         m_mixer.set_av_offset_ms(cfg.xr_av_offset_ms);
         m_mixerOpen.store(cfg.xr_mixer_open, std::memory_order_relaxed);
+        set_current_ui_lang(resolve_host_lang(cfg.ui_lang));
     }
 
     bool start_media_http_server(uint16_t preferredPort = 49164u, bool allowFallback = true) {
@@ -157,6 +158,16 @@ public:
     bool is_broadcast_mic_ready() const { return m_broadcastAudio.is_ready(); }
     bool is_spout_active() const { return m_spout.is_active(); }
     bool is_recording() const { return m_recorder && m_recorder->is_active(); }
+
+    std::string current_ui_lang() const {
+        std::lock_guard<std::mutex> lk(m_langMtx);
+        return m_streamUiLang;
+    }
+
+    void set_current_ui_lang(const std::string& lang) {
+        std::lock_guard<std::mutex> lk(m_langMtx);
+        m_streamUiLang = lang.empty() ? "en" : lang;
+    }
 
     void show_preview_window() {
         std::lock_guard<std::mutex> lk(m_previewMtx);
@@ -272,6 +283,12 @@ public:
         const std::string mode = ascii_lower_copy(get_query_param(target, "mode"));
         const std::string capTag = ascii_lower_copy(get_query_param(target, "cap"));
         const std::string winStyle = ascii_lower_copy(get_query_param(target, "win"));
+        const std::string reqLang = get_query_param(target, "lang");
+        const std::string hostUiPref = [this]() {
+            std::lock_guard<std::mutex> lk(m_cbMtx);
+            return m_cbs.getConfigSnapshot ? m_cbs.getConfigSnapshot().ui_lang : std::string("auto");
+        }();
+        const std::string initialUiLang = normalize_xr_view_lang(reqLang, hostUiPref);
         const std::string wStr = get_query_param(target, "w");
         const std::string hStr = get_query_param(target, "h");
         const int rawW = wStr.empty() ? 1920 : std::atoi(wStr.c_str());
@@ -295,9 +312,10 @@ public:
             return;
         }
         if (mode == "push") {
+            set_current_ui_lang(initialUiLang);
             run_push_mode(clientSock, clientIp, width, height, fps, bitrate, capTag,
                           initialExcl, initialTopmost, initialFullscreen,
-                          peerHasStat, peerHasIdr, serverStop);
+                          peerHasStat, peerHasIdr, initialUiLang, serverStop);
             return;
         }
         send_http_json(clientSock, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_mode\"}");
@@ -370,6 +388,7 @@ public:
             << "\"mute_aura_mic\":" << (m_mixer.channel_muted(kAudioChAuraMic) ? "true" : "false") << ","
             << "\"mute_pc_audio\":" << (m_mixer.channel_muted(kAudioChPcAudio) ? "true" : "false") << ","
             << "\"av_offset_ms\":" << m_mixer.av_offset_ms() << ","
+            << "\"ui_lang\":\"" << json_escape(current_ui_lang()) << "\","
             << "\"media_port\":" << m_mediaPort.load() << "}";
         return oss.str();
     }
@@ -668,7 +687,7 @@ private:
     }
 
     void show_output_popup_menu(HWND hwnd) {
-        const bool ja = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE);
+        const bool ja = (current_ui_lang() == "ja");
         HMENU pop = CreatePopupMenu();
         HMENU mixSub = CreatePopupMenu();
         if (!pop || !mixSub) {
@@ -803,6 +822,7 @@ private:
         bool initialFullscreen,
         bool peerHasStat,
         bool peerHasIdr,
+        const std::string& initialUiLang,
         std::atomic<bool>& serverStop
     ) {
         stop_all();
@@ -870,26 +890,24 @@ private:
             set_av_offset_ms(ms);
         };
         bcCbs.toggleSpout = [this]() {
-            const bool ja = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE);
+            const XrViewUiStrings& ui = get_xr_view_ui_strings(current_ui_lang());
             std::wstring msg;
             if (m_spout.is_active()) {
                 stop_spout();
-                msg = ja ? L"Spout2 \u505C\u6B62" : L"Spout2 stopped";
+                msg = ui.spoutStopped;
             } else if (start_spout()) {
-                msg = ja ? L"Spout2 \u5171\u6709\u4E2D" : L"Spout2 active";
+                msg = ui.spoutActive;
             } else {
-                msg = ja ? L"Spout2 \u958B\u59CB\u5931\u6557" : L"Spout2 failed";
+                msg = ui.spoutFailed;
             }
             std::lock_guard<std::mutex> lk(m_previewMtx);
             if (m_previewWin) m_previewWin->show_transient_banner(msg);
         };
         bcCbs.togglePcMonitor = [this]() {
-            const bool ja = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE);
+            const XrViewUiStrings& ui = get_xr_view_ui_strings(current_ui_lang());
             const bool next = !m_pcMonitor.is_enabled();
             m_pcMonitor.set_enabled(next);
-            std::wstring msg = next
-                ? (ja ? L"PC\u30B9\u30D4\u30FC\u30AB\u30FC\u518D\u751F ON" : L"PC Monitor ON")
-                : (ja ? L"PC\u30B9\u30D4\u30FC\u30AB\u30FC\u518D\u751F OFF" : L"PC Monitor OFF");
+            std::wstring msg = next ? ui.pcMonOn : ui.pcMonOff;
             std::lock_guard<std::mutex> lk(m_previewMtx);
             if (m_previewWin) m_previewWin->show_transient_banner(msg);
         };
@@ -919,7 +937,7 @@ private:
                 localStop.store(true);
                 shutdown(clientSock, SD_RECEIVE);
             }, true, capTag, initialExcl, initialTopmost, initialFullscreen,
-            onToggleRec, queryRec, bcCbs)) {
+            onToggleRec, queryRec, bcCbs, initialUiLang)) {
             stop_vcam_sink();
             stop_spout();
             XrAudioTapRegistry::set_legacy_mic_callback(nullptr);
@@ -944,7 +962,7 @@ private:
             "Content-Type: application/octet-stream\r\n"
             "Cache-Control: no-cache\r\n"
             "X-Desk2XR-XrView-Mode: push\r\n"
-            "X-Desk2XR-XrView-Caps: audio1,stat1,idr1\r\n\r\n";
+            "X-Desk2XR-XrView-Caps: audio1,stat1,idr1,lang1\r\n\r\n";
         if (!send_all(clientSock, okHdr.data(), okHdr.size())) {
             localStop.store(true);
             {
@@ -1104,6 +1122,20 @@ private:
             if (!recv_exact_stop_aware(clientSock, payload.data(), payload.size(), localStop, serverStop, lastRx, 4500)) break;
 
             const int64_t arrivalUs = steady_now_us();
+
+            if ((hdr.flags & KDV_FLAG_XRVIEW_LANG_UTF8) != 0u) {
+                if (!payload.empty() && payload.size() <= 32u) {
+                    std::string rawLang(reinterpret_cast<const char*>(payload.data()), payload.size());
+                    const std::string hostPref = [this]() {
+                        std::lock_guard<std::mutex> lk(m_cbMtx);
+                        return m_cbs.getConfigSnapshot ? m_cbs.getConfigSnapshot().ui_lang : std::string("auto");
+                    }();
+                    const std::string norm = normalize_xr_view_lang(rawLang, hostPref);
+                    set_current_ui_lang(norm);
+                    window.set_ui_language(norm);
+                }
+                continue;
+            }
 
             if ((hdr.flags & KDV_FLAG_XRVIEW_AUDIO_PCM) != 0u) {
                 const uint16_t ch = (hdr.height == 1u) ? 1u : 2u;
@@ -1468,6 +1500,8 @@ private:
 
     std::atomic<bool> m_statDirty{ false };
     std::string m_lastStatLine;
+    mutable std::mutex m_langMtx;
+    std::string m_streamUiLang = "en";
 
     std::mutex m_sessionExecMtx;
     std::mutex m_ctrlMtx;

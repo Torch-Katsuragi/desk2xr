@@ -64,5 +64,7 @@ inline constexpr uint16_t KDV_FLAG_XRVIEW_EXCL_VALID       = 0x0080u;
 //   reserved = source bitmask (0x0001 = AudioPlaybackCapture, 0x0002 = AURA Mic)
 //   pts_us   = CLOCK_MONOTONIC timestamp in microseconds (matches MediaCodec video pts_us)
 inline constexpr uint16_t KDV_FLAG_XRVIEW_AUDIO_PCM        = 0x0400u;
+// Control packet on /xr_view?mode=push: UTF-8 language code (e.g. "en", "ja", "zh-CN")
+inline constexpr uint16_t KDV_FLAG_XRVIEW_LANG_UTF8        = 0x0800u;
 
 } // namespace desk2xr

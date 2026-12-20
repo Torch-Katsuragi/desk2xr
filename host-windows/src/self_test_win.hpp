@@ -1113,11 +1113,27 @@ inline int run_self_test() {
             return 52;
         }
 
+        // Verify dynamic AURA-to-Host UI language normalization and localized strings
+        if (normalize_xr_view_lang("en-US", "ja") != "en" ||
+            normalize_xr_view_lang("ja-JP", "en") != "ja" ||
+            normalize_xr_view_lang("zh-Hant-TW", "en") != "zh-TW" ||
+            normalize_xr_view_lang("ko-KR", "ja") != "ko" ||
+            normalize_xr_view_lang("", "en") != "en" ||
+            std::wcscmp(get_xr_view_ui_strings("en").recStart, L"Record (F9)") != 0 ||
+            std::wcscmp(get_xr_view_ui_strings("ja").chAuraApp, L"AURA \u30A2\u30D7\u30EA\u97F3") != 0) {
+            std::fprintf(stderr, "FAIL [XrView]: language normalization or string table mismatch\n");
+            return 53;
+        }
+
         XrViewWindow testWin;
-        if (!testWin.start([]() {}, false, "", true, true, false)) {
+        if (!testWin.start([]() {}, false, "", true, true, false, nullptr, nullptr, {}, "en")) {
             std::fprintf(stderr, "FAIL [XrView]: XrViewWindow hidden creation failed\n");
             return 50;
         }
+        const bool langInitOk = (testWin.ui_language() == "en");
+        testWin.set_ui_language("ja-JP");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const bool langSwitchOk = (testWin.ui_language() == "ja");
         const bool hasChild = testWin.has_video_child();
         const DWORD affInit = testWin.current_affinity();
         const bool initTopmost = testWin.is_always_on_top();
@@ -1125,9 +1141,10 @@ inline int run_self_test() {
         testWin.set_exclude_from_capture(false);
         testWin.present_nv12_frame(decNv12);
         testWin.stop();
-        if (!hasChild || affInit == XrViewWindow::kWdaNone || !initTopmost || initFull) {
-            std::fprintf(stderr, "FAIL [XrView]: unexpected window state (child=%d aff=0x%lX top=%d full=%d)\n",
-                         hasChild ? 1 : 0, static_cast<unsigned long>(affInit), initTopmost ? 1 : 0, initFull ? 1 : 0);
+        if (!hasChild || affInit == XrViewWindow::kWdaNone || !initTopmost || initFull || !langInitOk || !langSwitchOk) {
+            std::fprintf(stderr, "FAIL [XrView]: unexpected window state (child=%d aff=0x%lX top=%d full=%d langInit=%d langSwitch=%d)\n",
+                         hasChild ? 1 : 0, static_cast<unsigned long>(affInit), initTopmost ? 1 : 0, initFull ? 1 : 0,
+                         langInitOk ? 1 : 0, langSwitchOk ? 1 : 0);
             return 51;
         }
 
@@ -1431,6 +1448,7 @@ inline int run_self_test() {
                 r403s.find("403 ") == std::string::npos ||
                 r200.find("200 OK") == std::string::npos ||
                 r200.find("\"vcam_active\":") == std::string::npos ||
+                r200.find("\"ui_lang\":") == std::string::npos ||
                 r200.find("\"media_port\":") == std::string::npos ||
                 rWav.find("200 OK") == std::string::npos ||
                 rWav.find("RIFF") == std::string::npos) {
