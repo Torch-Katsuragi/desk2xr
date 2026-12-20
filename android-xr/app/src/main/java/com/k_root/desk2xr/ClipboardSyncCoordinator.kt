@@ -161,6 +161,21 @@ object ClipboardSyncCoordinator {
     private var lastGlobalHash: String = ""
 
     @Volatile
+    private var lastObservedXrClipHash: String = ""
+
+    @Volatile
+    private var xrBaselineSeeded: Boolean = false
+
+    @Volatile
+    private var activeGlobalKind: String = ""
+
+    @Volatile
+    private var lastFilesSourceHost: SyncHostEndpoint? = null
+
+    @Volatile
+    private var lastFilesBytes: Long = 0L
+
+    @Volatile
     private var lastWrittenXrUriStr: String = ""
 
     @Volatile
@@ -175,9 +190,10 @@ object ClipboardSyncCoordinator {
 
         mainHandler.post {
             try {
+                checkLocalXrClipboardNow(app, fromListener = false)
                 val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.addPrimaryClipChangedListener {
-                    checkLocalXrClipboardNow(app)
+                    checkLocalXrClipboardNow(app, fromListener = true)
                 }
             } catch (_: Exception) {
             }
@@ -196,6 +212,29 @@ object ClipboardSyncCoordinator {
                                     handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false, filesBytes = st.clipFilesBytes)
                                 }
                             } catch (_: Exception) {
+                            }
+                        }
+                        var catchUpSrc: SyncHostEndpoint? = null
+                        var catchUpHash = ""
+                        synchronized(syncLock) {
+                            val src = lastFilesSourceHost
+                            if (activeGlobalKind == "files" && src != null && lastGlobalHash.isNotEmpty() &&
+                                lastFilesBytes in 1..AUTO_FILE_SYNC_MAX_BYTES
+                            ) {
+                                val hasMissing = endpoints.any { ep ->
+                                    ep.hostKey != src.hostKey &&
+                                        hostKnownHashes.containsKey(ep.hostKey) &&
+                                        hostKnownHashes[ep.hostKey] != lastGlobalHash
+                                }
+                                if (hasMissing) {
+                                    catchUpSrc = src
+                                    catchUpHash = lastGlobalHash
+                                }
+                            }
+                        }
+                        if (catchUpSrc != null && catchUpHash.isNotEmpty()) {
+                            fileRelayExecutor.execute {
+                                relayFilesBetweenHosts(app, catchUpSrc!!, catchUpHash)
                             }
                         }
                     }
@@ -350,6 +389,8 @@ object ClipboardSyncCoordinator {
             synchronized(syncLock) {
                 if (hash == lastGlobalHash) return
                 lastGlobalHash = hash
+                activeGlobalKind = "image"
+                lastFilesSourceHost = null
             }
             writePayloadToXrClipboard(context, "image/png", pngBytes)
             var targets = collectActiveEndpoints()
@@ -435,6 +476,35 @@ object ClipboardSyncCoordinator {
         return sb.toString()
     }
 
+    private fun computeCanonicalD2xfFilesHash(entries: List<Pair<String, Long>>): String {
+        val sorted = entries.sortedWith { a, b ->
+            val ba = a.first.toByteArray(Charsets.UTF_8)
+            val bb = b.first.toByteArray(Charsets.UTF_8)
+            val minLen = minOf(ba.size, bb.size)
+            var cmp = 0
+            for (i in 0 until minLen) {
+                val ua = ba[i].toInt() and 0xFF
+                val ub = bb[i].toInt() and 0xFF
+                if (ua != ub) {
+                    cmp = ua - ub
+                    break
+                }
+            }
+            if (cmp != 0) cmp else (ba.size - bb.size)
+        }
+        val bos = ByteArrayOutputStream()
+        val lenBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        for ((relPath, sz) in sorted) {
+            bos.write('F'.code)
+            bos.write(relPath.toByteArray(Charsets.UTF_8))
+            bos.write(0)
+            lenBuf.clear()
+            lenBuf.putLong(sz)
+            bos.write(lenBuf.array())
+        }
+        return sha256Hex16("F:", bos.toByteArray())
+    }
+
     fun markTextWrittenToXr(text: String) {
         if (text.isEmpty()) return
         val bytes = text.toByteArray(Charsets.UTF_8)
@@ -442,6 +512,10 @@ object ClipboardSyncCoordinator {
         val hash = sha256Hex16("T:", bytes)
         synchronized(syncLock) {
             lastGlobalHash = hash
+            lastObservedXrClipHash = hash
+            xrBaselineSeeded = true
+            activeGlobalKind = "text"
+            lastFilesSourceHost = null
         }
     }
 
@@ -481,9 +555,17 @@ object ClipboardSyncCoordinator {
         }
 
         if (kind == "files") {
-            val targets = collectActiveEndpoints().filter { it.hostKey != host.hostKey }
-            if (targets.isEmpty()) return
             if (filesBytes > AUTO_FILE_SYNC_MAX_BYTES) return
+            synchronized(syncLock) {
+                lastGlobalHash = hash
+                activeGlobalKind = "files"
+                lastFilesSourceHost = host
+                lastFilesBytes = filesBytes
+            }
+            val targets = collectActiveEndpoints().filter {
+                it.hostKey != host.hostKey && hostKnownHashes[it.hostKey] != hash
+            }
+            if (targets.isEmpty()) return
             val ctx = appCtx ?: return
             fileRelayExecutor.execute {
                 relayFilesBetweenHosts(ctx, host, hash)
@@ -508,6 +590,8 @@ object ClipboardSyncCoordinator {
                 return
             }
             lastGlobalHash = actualHash
+            activeGlobalKind = if (isImage) "image" else "text"
+            lastFilesSourceHost = null
             hostKnownHashes[host.hostKey] = actualHash
         }
 
@@ -528,14 +612,13 @@ object ClipboardSyncCoordinator {
         sourceHost: SyncHostEndpoint,
         expectedHash: String,
     ) {
-        val targets = collectActiveEndpoints().filter { it.hostKey != sourceHost.hostKey }
-        if (targets.isEmpty()) return
-        synchronized(syncLock) {
-            if (expectedHash == lastGlobalHash) return
+        val pendingTargets = collectActiveEndpoints().filter {
+            it.hostKey != sourceHost.hostKey && hostKnownHashes[it.hostKey] != expectedHash
         }
+        if (pendingTargets.isEmpty()) return
         val tmpFile = File(context.cacheDir, "clip_files_relay_${System.nanoTime()}.d2xf")
         try {
-            val hasWireless = sourceHost.ip != "127.0.0.1" || targets.any { it.ip != "127.0.0.1" }
+            val hasWireless = sourceHost.ip != "127.0.0.1" || pendingTargets.any { it.ip != "127.0.0.1" }
             val paceBps = if (hasWireless) WIRELESS_RELAY_PACE_BPS else 0L
             val actualHash = Desk2XRProtocol.downloadHostClipboardFilesToFile(
                 ip = sourceHost.ip,
@@ -549,14 +632,17 @@ object ClipboardSyncCoordinator {
             if (!tmpFile.exists() || tmpFile.length() <= 0L) return
             synchronized(syncLock) {
                 hostKnownHashes[sourceHost.hostKey] = actualHash
-                if (actualHash == lastGlobalHash) return
                 lastGlobalHash = actualHash
+                activeGlobalKind = "files"
+                lastFilesSourceHost = sourceHost
+                lastFilesBytes = tmpFile.length()
             }
-            val latestTargets = collectActiveEndpoints().filter { it.hostKey != sourceHost.hostKey }
+            val latestTargets = collectActiveEndpoints().filter {
+                it.hostKey != sourceHost.hostKey && hostKnownHashes[it.hostKey] != actualHash
+            }
             for (target in latestTargets) {
-                hostKnownHashes[target.hostKey] = actualHash
                 try {
-                    Desk2XRProtocol.uploadHostClipboardFilesFromFile(
+                    val ok = Desk2XRProtocol.uploadHostClipboardFilesFromFile(
                         ip = target.ip,
                         port = target.port,
                         token = target.token,
@@ -564,6 +650,9 @@ object ClipboardSyncCoordinator {
                         paste = false,
                         paceBytesPerSec = paceBps,
                     )
+                    if (ok) {
+                        hostKnownHashes[target.hostKey] = actualHash
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -614,6 +703,11 @@ object ClipboardSyncCoordinator {
 
     private fun writePayloadToXrClipboard(context: Context, mimeType: String, bytes: ByteArray): Boolean {
         val isImage = mimeType.startsWith("image/", ignoreCase = true)
+        val localHash = sha256Hex16(if (isImage) "I:" else "T:", bytes)
+        synchronized(syncLock) {
+            lastObservedXrClipHash = localHash
+            xrBaselineSeeded = true
+        }
         return if (isImage) {
             val dir = ClipboardImageProvider.sharedDir(context)
             val gen = fileGen.incrementAndGet()
@@ -652,7 +746,7 @@ object ClipboardSyncCoordinator {
         }
     }
 
-    fun checkLocalXrClipboardNow(context: Context) {
+    fun checkLocalXrClipboardNow(context: Context, fromListener: Boolean = false) {
         val ctx = context.applicationContext
         appCtx = ctx
         mainHandler.post {
@@ -675,8 +769,18 @@ object ClipboardSyncCoordinator {
                             val pngBytes = readImageUriAsPngBytes(ctx, uri) ?: return@execute
                             val hash = sha256Hex16("I:", pngBytes)
                             synchronized(syncLock) {
+                                if (!xrBaselineSeeded && !fromListener) {
+                                    xrBaselineSeeded = true
+                                    lastObservedXrClipHash = hash
+                                    return@execute
+                                }
+                                xrBaselineSeeded = true
+                                if (hash == lastObservedXrClipHash) return@execute
+                                lastObservedXrClipHash = hash
                                 if (hash == lastGlobalHash) return@execute
                                 lastGlobalHash = hash
+                                activeGlobalKind = "image"
+                                lastFilesSourceHost = null
                             }
                             fanOutToHosts("image/png", pngBytes, hash)
                         }
@@ -692,8 +796,18 @@ object ClipboardSyncCoordinator {
                 if (utf8.size > MAX_SYNC_BYTES) return@post
                 val hash = sha256Hex16("T:", utf8)
                 synchronized(syncLock) {
+                    if (!xrBaselineSeeded && !fromListener) {
+                        xrBaselineSeeded = true
+                        lastObservedXrClipHash = hash
+                        return@post
+                    }
+                    xrBaselineSeeded = true
+                    if (hash == lastObservedXrClipHash) return@post
+                    lastObservedXrClipHash = hash
                     if (hash == lastGlobalHash) return@post
                     lastGlobalHash = hash
+                    activeGlobalKind = "text"
+                    lastFilesSourceHost = null
                 }
                 ioExecutor.execute {
                     fanOutToHosts("text/plain; charset=utf-8", utf8, hash)
@@ -965,6 +1079,14 @@ object ClipboardSyncCoordinator {
                 return
             }
 
+            val bundleHash = computeCanonicalD2xfFilesHash(staged.map { it.relName to it.length })
+            synchronized(syncLock) {
+                lastGlobalHash = bundleHash
+                activeGlobalKind = "files"
+                lastFilesSourceHost = null
+                lastFilesBytes = totalBytes
+            }
+
             var anyOk = false
             for (t in targets) {
                 val pace = if (t.ip != "127.0.0.1") WIRELESS_RELAY_PACE_BPS else 0L
@@ -978,6 +1100,7 @@ object ClipboardSyncCoordinator {
                             paceBytesPerSec = pace,
                         )
                     ) {
+                        hostKnownHashes[t.hostKey] = bundleHash
                         anyOk = true
                     }
                 } catch (_: Exception) {
@@ -1014,6 +1137,8 @@ object ClipboardSyncCoordinator {
                     val hash = sha256Hex16("I:", pngBytes)
                     synchronized(syncLock) {
                         lastGlobalHash = hash
+                        activeGlobalKind = "image"
+                        lastFilesSourceHost = null
                     }
                     writePayloadToXrClipboard(ctx, "image/png", pngBytes)
                     var targets = collectActiveEndpoints()
@@ -1056,6 +1181,8 @@ object ClipboardSyncCoordinator {
                     val hash = sha256Hex16("T:", bytes)
                     synchronized(syncLock) {
                         lastGlobalHash = hash
+                        activeGlobalKind = "text"
+                        lastFilesSourceHost = null
                     }
                     writePayloadToXrClipboard(ctx, "text/plain; charset=utf-8", bytes)
                     var targets = collectActiveEndpoints()
