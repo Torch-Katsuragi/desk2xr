@@ -27,10 +27,18 @@ struct D2xfBundleResult {
     std::string hash;
 };
 
+struct StagedFilesResult {
+    std::vector<std::filesystem::path> topPaths;
+    std::string hash;
+    uint64_t totalBytes = 0;
+    int count = 0;
+};
+
 namespace D2xfWire {
     bool isSafeRelPath(const std::string& rel);
+    std::string urlEncodePath(const std::string& absPath);
     std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::path>& rootPaths);
-    std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* data, size_t len);
+    std::optional<StagedFilesResult> decodeAndStage(const uint8_t* data, size_t len);
 }
 
 class ClipboardSyncManager {
@@ -58,7 +66,7 @@ public:
     bool writeUtf8Text(const std::string& text, bool doPaste);
     bool writePng(const std::vector<uint8_t>& pngData, bool doPaste);
 
-    std::optional<std::pair<std::vector<uint8_t>, std::string>> readCurrentFilesBundle();
+    std::optional<D2xfBundleResult> readCurrentFilesBundle();
     bool writeFilesBundle(const uint8_t* data, size_t len, bool doPaste);
 
 private:

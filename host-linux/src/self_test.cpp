@@ -138,7 +138,11 @@ int runSelfTest() {
         std::fprintf(stderr, "FAIL [d2xf]: path traversal check failed\n");
         return 1;
     }
-    auto tmpFile = std::filesystem::temp_directory_path() / "d2x_selftest_sample.txt";
+    if (D2xfWire::urlEncodePath("/tmp/a b(2).png") != "/tmp/a%20b%282%29.png") {
+        std::fprintf(stderr, "FAIL [d2xf]: urlEncodePath failed\n");
+        return 1;
+    }
+    auto tmpFile = std::filesystem::temp_directory_path() / "d2x selftest (2).txt";
     {
         std::ofstream ofs(tmpFile);
         ofs << "Desk2XR Linux D2XF test";
@@ -150,13 +154,14 @@ int runSelfTest() {
         return 1;
     }
     auto staged = D2xfWire::decodeAndStage(bundle->data.data(), bundle->data.size());
-    if (!staged || staged->size() != 1 || !std::filesystem::exists(staged->front())) {
-        std::fprintf(stderr, "FAIL [d2xf]: bundle decode failed\n");
+    if (!staged || staged->topPaths.size() != 1 || !std::filesystem::exists(staged->topPaths.front()) ||
+        staged->hash != bundle->hash || staged->totalBytes != bundle->totalBytes) {
+        std::fprintf(stderr, "FAIL [d2xf]: bundle decode/hash parity failed\n");
         return 1;
     }
     std::error_code ec;
-    std::filesystem::remove_all(staged->front().parent_path(), ec);
-    std::printf("PASS [d2xf & kdk1] D2XF bundle roundtrip + traversal block + KDK1 wire\n");
+    std::filesystem::remove_all(staged->topPaths.front().parent_path(), ec);
+    std::printf("PASS [d2xf & kdk1] D2XF bundle roundtrip + canonical hash + URL encode + KDK1 wire\n");
 
     // 7. uinput availability (informational in headless CI)
     if (LinuxGamepadController::testUinputAvailable()) {

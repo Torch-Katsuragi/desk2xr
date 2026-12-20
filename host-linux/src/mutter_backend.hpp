@@ -62,6 +62,7 @@ public:
     std::vector<std::string> currentMutterMimeTypes() const;
     std::optional<std::vector<uint8_t>> readMutterClipboard(const std::string& mime, size_t maxBytes = 24ULL * 1024 * 1024);
     bool setMutterClipboard(const std::vector<std::string>& mimes, std::vector<uint8_t> data);
+    bool setMutterClipboardMulti(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries);
     void handleSelectionTransfer(const std::string& mime, uint32_t serial);
     void updateRemoteClipboardMimes(const std::vector<std::string>& mimes, bool isOwner = false);
 
@@ -158,7 +159,7 @@ private:
     bool sessionIsOwner_ = false;
     std::vector<std::string> remoteClipMimes_;
     std::vector<std::string> ownedClipMimes_;
-    std::vector<uint8_t> ownedClipBytes_;
+    std::unordered_map<std::string, std::vector<uint8_t>> ownedClipByMime_;
     mutable std::mutex mu_;
     void* dbusConn_ = nullptr; // GDBusConnection*
     std::string rdSessionPath_;

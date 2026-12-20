@@ -5,6 +5,7 @@
 #include "watchdog.hpp"
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -499,8 +500,12 @@ std::optional<std::vector<uint8_t>> MutterDisplayManager::readMutterClipboard(co
     {
         std::lock_guard<std::mutex> lk(clipMu_);
         if (sessionIsOwner_) {
-            if (ownedClipBytes_.size() > maxBytes) return std::nullopt;
-            return ownedClipBytes_;
+            auto it = ownedClipByMime_.find(mime);
+            if (it == ownedClipByMime_.end() && !ownedClipMimes_.empty()) {
+                it = ownedClipByMime_.find(ownedClipMimes_.front());
+            }
+            if (it == ownedClipByMime_.end() || it->second.size() > maxBytes) return std::nullopt;
+            return it->second;
         }
     }
 
@@ -548,8 +553,15 @@ std::optional<std::vector<uint8_t>> MutterDisplayManager::readMutterClipboard(co
         ssize_t n = ::read(fd, buf, std::min(sizeof(buf), maxBytes - out.size()));
         if (n > 0) {
             out.insert(out.end(), buf, buf + n);
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
             continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd{fd, POLLIN, 0};
+            int prc = ::poll(&pfd, 1, 2500);
+            if (prc < 0 && errno == EINTR) continue;
+            if (prc <= 0) break;
         } else {
             break;
         }
@@ -558,8 +570,8 @@ std::optional<std::vector<uint8_t>> MutterDisplayManager::readMutterClipboard(co
     return out;
 }
 
-bool MutterDisplayManager::setMutterClipboard(const std::vector<std::string>& mimes, std::vector<uint8_t> data) {
-    if (mimes.empty()) return false;
+bool MutterDisplayManager::setMutterClipboardMulti(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries) {
+    if (entries.empty()) return false;
     GDBusConnection* conn = nullptr;
     std::string rdPath;
     {
@@ -570,10 +582,21 @@ bool MutterDisplayManager::setMutterClipboard(const std::vector<std::string>& mi
     }
     if (!conn || rdPath.empty()) return false;
 
+    std::vector<std::string> mimes;
+    mimes.reserve(entries.size());
     {
         std::lock_guard<std::mutex> clk(clipMu_);
-        ownedClipMimes_ = mimes;
-        ownedClipBytes_ = std::move(data);
+        ownedClipMimes_.clear();
+        ownedClipByMime_.clear();
+        for (const auto& [m, bytes] : entries) {
+            if (m.empty()) continue;
+            if (ownedClipByMime_.find(m) == ownedClipByMime_.end()) {
+                ownedClipMimes_.push_back(m);
+            }
+            ownedClipByMime_[m] = bytes;
+        }
+        mimes = ownedClipMimes_;
+        if (mimes.empty()) return false;
         sessionIsOwner_ = true;
     }
 
@@ -604,11 +627,26 @@ bool MutterDisplayManager::setMutterClipboard(const std::vector<std::string>& mi
     return true;
 }
 
-void MutterDisplayManager::handleSelectionTransfer(const std::string&, uint32_t serial) {
+bool MutterDisplayManager::setMutterClipboard(const std::vector<std::string>& mimes, std::vector<uint8_t> data) {
+    if (mimes.empty()) return false;
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> entries;
+    entries.reserve(mimes.size());
+    for (size_t i = 0; i < mimes.size(); ++i) {
+        if (i + 1 == mimes.size()) entries.emplace_back(mimes[i], std::move(data));
+        else entries.emplace_back(mimes[i], data);
+    }
+    return setMutterClipboardMulti(entries);
+}
+
+void MutterDisplayManager::handleSelectionTransfer(const std::string& mime, uint32_t serial) {
     std::vector<uint8_t> bytes;
     {
         std::lock_guard<std::mutex> clk(clipMu_);
-        bytes = ownedClipBytes_;
+        auto it = ownedClipByMime_.find(mime);
+        if (it == ownedClipByMime_.end() && !ownedClipMimes_.empty()) {
+            it = ownedClipByMime_.find(ownedClipMimes_.front());
+        }
+        if (it != ownedClipByMime_.end()) bytes = it->second;
     }
     GDBusConnection* conn = nullptr;
     std::string rdPath;
@@ -647,6 +685,14 @@ void MutterDisplayManager::handleSelectionTransfer(const std::string&, uint32_t 
                             written += static_cast<size_t>(n);
                         } else if (n < 0 && errno == EINTR) {
                             continue;
+                        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            struct pollfd pfd{fd, POLLOUT, 0};
+                            int prc = ::poll(&pfd, 1, 2500);
+                            if (prc < 0 && errno == EINTR) continue;
+                            if (prc <= 0) {
+                                ok = false;
+                                break;
+                            }
                         } else {
                             ok = false;
                             break;

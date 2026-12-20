@@ -35,6 +35,78 @@ bool isSafeRelPath(const std::string& rel) {
     return true;
 }
 
+struct CanonicalDigestItem {
+    bool isDir = false;
+    std::string relPath;
+    uint64_t size = 0;
+};
+
+static std::string computeCanonicalFilesHash(std::vector<CanonicalDigestItem> items) {
+    std::sort(items.begin(), items.end(), [](const CanonicalDigestItem& a, const CanonicalDigestItem& b) {
+        return a.relPath < b.relPath;
+    });
+    std::vector<uint8_t> digestInput;
+    for (const auto& di : items) {
+        digestInput.push_back(static_cast<uint8_t>(di.isDir ? 'D' : 'F'));
+        digestInput.insert(digestInput.end(), di.relPath.begin(), di.relPath.end());
+        digestInput.push_back(0x00);
+        appendLE64(digestInput, di.size);
+    }
+    uint8_t digest[32]{};
+    unsigned int outLen = 0;
+    EVP_MD_CTX* md = EVP_MD_CTX_new();
+    if (md) {
+        EVP_DigestInit_ex(md, EVP_sha256(), nullptr);
+        EVP_DigestUpdate(md, "F:", 2);
+        if (!digestInput.empty()) EVP_DigestUpdate(md, digestInput.data(), digestInput.size());
+        EVP_DigestFinal_ex(md, digest, &outLen);
+        EVP_MD_CTX_free(md);
+    }
+    std::string h;
+    for (int i = 0; i < 8; ++i) {
+        char buf[3];
+        std::snprintf(buf, sizeof(buf), "%02x", digest[i]);
+        h += buf;
+    }
+    return h;
+}
+
+static void pruneOldStageDirs(const std::filesystem::path& stageBase, size_t keepCount = 5) {
+    std::error_code ec;
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> dirs;
+    for (const auto& de : std::filesystem::directory_iterator(stageBase, ec)) {
+        if (ec) break;
+        std::error_code sec;
+        if (!de.is_directory(sec) || sec) continue;
+        auto mtime = de.last_write_time(sec);
+        dirs.emplace_back(sec ? std::filesystem::file_time_type::min() : mtime, de.path());
+    }
+    if (dirs.size() <= keepCount) return;
+    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    for (size_t i = keepCount; i < dirs.size(); ++i) {
+        std::error_code rec;
+        std::filesystem::remove_all(dirs[i].second, rec);
+    }
+}
+
+std::string urlEncodePath(const std::string& absPath) {
+    std::string out;
+    out.reserve(absPath.size() + 16);
+    for (unsigned char c : absPath) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '~' || c == '/' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            char buf[4];
+            std::snprintf(buf, sizeof(buf), "%%%02X", c);
+            out += buf;
+        }
+    }
+    return out;
+}
+
 static uint64_t unixToFiletimeTicks(double unixSec) {
     double clamped = std::max(0.0, unixSec + 11644473600.0);
     return static_cast<uint64_t>(clamped * 10000000.0);
@@ -49,8 +121,8 @@ std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::
         uint64_t mtimeTicks = 0;
     };
     std::vector<Entry> entries;
+    std::vector<CanonicalDigestItem> digestItems;
     uint64_t totalData = 0;
-    std::string manifestSig;
 
     auto walk = [&](auto& self, const std::filesystem::path& p, const std::string& rel, int depth) -> void {
         if (depth > 16 || entries.size() >= MAX_ENTRIES) return;
@@ -69,7 +141,7 @@ std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::
 
         if (std::filesystem::is_directory(st)) {
             entries.push_back(Entry{rel, true, p, 0, ticks});
-            manifestSig += "D:" + rel + "|";
+            digestItems.push_back(CanonicalDigestItem{true, rel, 0});
             std::vector<std::filesystem::path> children;
             for (const auto& de : std::filesystem::directory_iterator(p, ec)) {
                 std::string fn = de.path().filename().string();
@@ -82,7 +154,7 @@ std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::
             if (ec || totalData + sz > MAX_TOTAL_BYTES) return;
             totalData += sz;
             entries.push_back(Entry{rel, false, p, sz, ticks});
-            manifestSig += "F:" + rel + ":" + std::to_string(sz) + ":" + std::to_string(ticks) + "|";
+            digestItems.push_back(CanonicalDigestItem{false, rel, sz});
         }
     };
 
@@ -116,19 +188,11 @@ std::optional<D2xfBundleResult> encodeBundle(const std::vector<std::filesystem::
         appendLE32(out, WireMagic::ENDF);
     }
 
-    uint8_t digest[32]{};
-    std::string fullSig = "F:" + manifestSig;
-    SHA256(reinterpret_cast<const uint8_t*>(fullSig.data()), fullSig.size(), digest);
-    std::string h;
-    for (int i = 0; i < 8; ++i) {
-        char buf[3];
-        std::snprintf(buf, sizeof(buf), "%02x", digest[i]);
-        h += buf;
-    }
+    std::string h = computeCanonicalFilesHash(std::move(digestItems));
     return D2xfBundleResult{std::move(out), totalData, static_cast<int>(entries.size()), h};
 }
 
-std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* data, size_t len) {
+std::optional<StagedFilesResult> decodeAndStage(const uint8_t* data, size_t len) {
     if (len < 16) return std::nullopt;
     uint32_t m = readLE32(data);
     uint32_t v = readLE32(data + 4);
@@ -137,12 +201,15 @@ std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* 
 
     const char* home = std::getenv("HOME");
     std::filesystem::path base = home ? std::filesystem::path(home) : std::filesystem::temp_directory_path();
-    std::filesystem::path stageRoot = base / ".cache/Desk2XRHost/clip-stage" / ConfigStore::randomHex(8);
+    std::filesystem::path stageBase = base / ".cache/Desk2XRHost/clip-stage";
+    std::filesystem::path stageRoot = stageBase / ConfigStore::randomHex(8);
     std::error_code ec;
     std::filesystem::create_directories(stageRoot, ec);
 
     size_t offset = 16;
     std::vector<std::string> topNames;
+    std::vector<CanonicalDigestItem> digestItems;
+    uint64_t totalBytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (offset + 20 > len) return std::nullopt;
         uint8_t typ = data[offset];
@@ -163,11 +230,14 @@ std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* 
         std::filesystem::path dest = stageRoot / rel;
         if (typ == 1) {
             std::filesystem::create_directories(dest, ec);
+            digestItems.push_back(CanonicalDigestItem{true, rel, dataLen});
         } else {
             std::filesystem::create_directories(dest.parent_path(), ec);
             std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
             if (!ofs) return std::nullopt;
             if (dataLen > 0) ofs.write(reinterpret_cast<const char*>(payload), static_cast<std::streamsize>(dataLen));
+            totalBytes += dataLen;
+            digestItems.push_back(CanonicalDigestItem{false, rel, dataLen});
         }
 
         std::string top = rel.substr(0, rel.find('/'));
@@ -176,9 +246,11 @@ std::optional<std::vector<std::filesystem::path>> decodeAndStage(const uint8_t* 
         }
     }
 
+    pruneOldStageDirs(stageBase, 5);
     std::vector<std::filesystem::path> out;
     for (const auto& t : topNames) out.push_back(stageRoot / t);
-    return out;
+    std::string hash = computeCanonicalFilesHash(std::move(digestItems));
+    return StagedFilesResult{std::move(out), std::move(hash), totalBytes, static_cast<int>(count)};
 }
 
 } // namespace D2xfWire
@@ -466,12 +538,12 @@ void ClipboardSyncManager::checkClipboardOnce() {
 
     if (auto fb = readCurrentFilesBundle()) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (fb->second != hash_) {
+        if (fb->hash != hash_) {
             seq_ += 1;
             kind_ = "files";
-            hash_ = fb->second;
-            filesBytes_ = fb->first.size();
-            filesCount_ = 1;
+            hash_ = fb->hash;
+            filesBytes_ = fb->totalBytes;
+            filesCount_ = fb->count;
             notifyKind = kind_;
             notifyHash = hash_;
             cb = onChanged_;
@@ -532,35 +604,63 @@ void ClipboardSyncManager::pollLoop() {
     }
 }
 
-std::optional<std::pair<std::vector<uint8_t>, std::string>> ClipboardSyncManager::readCurrentFilesBundle() {
+std::optional<D2xfBundleResult> ClipboardSyncManager::readCurrentFilesBundle() {
     int rc = 0;
     auto typesRaw = readClipTypes(&rc);
     if (rc != 0 || typesRaw.empty()) return std::nullopt;
     std::string types(typesRaw.begin(), typesRaw.end());
-    if (types.find("text/uri-list") == std::string::npos) return std::nullopt;
-    auto urisRaw = readClipType("text/uri-list", true, &rc);
+    std::string chosenMime;
+    if (types.find("text/uri-list") != std::string::npos) {
+        chosenMime = "text/uri-list";
+    } else if (types.find("x-special/gnome-copied-files") != std::string::npos) {
+        chosenMime = "x-special/gnome-copied-files";
+    } else {
+        return std::nullopt;
+    }
+    auto urisRaw = readClipType(chosenMime, true, &rc);
     if (rc != 0 || urisRaw.empty()) return std::nullopt;
     auto paths = parseFileUriList(std::string(urisRaw.begin(), urisRaw.end()));
     if (paths.empty()) return std::nullopt;
-    auto b = D2xfWire::encodeBundle(paths);
-    if (!b) return std::nullopt;
-    return std::make_pair(std::move(b->data), b->hash);
+    return D2xfWire::encodeBundle(paths);
 }
 
 bool ClipboardSyncManager::writeFilesBundle(const uint8_t* data, size_t len, bool doPaste) {
     auto staged = D2xfWire::decodeAndStage(data, len);
-    if (!staged || staged->empty()) return false;
-    std::string uriList;
-    for (const auto& p : *staged) {
-        uriList += "file://" + p.string() + "\r\n";
+    if (!staged || staged->topPaths.empty()) return false;
+
+    std::string gnomePayload = "copy";
+    std::string uriListPayload;
+    std::string plainPaths;
+    for (size_t i = 0; i < staged->topPaths.size(); ++i) {
+        const std::string absPath = staged->topPaths[i].string();
+        const std::string fileUri = "file://" + D2xfWire::urlEncodePath(absPath);
+        gnomePayload += "\n" + fileUri;
+        uriListPayload += fileUri + "\r\n";
+        if (i > 0) plainPaths.push_back('\n');
+        plainPaths += absPath;
     }
-    bool ok = writeClipType("text/uri-list", reinterpret_cast<const uint8_t*>(uriList.data()), uriList.size());
+
+    bool ok = false;
+    if (MutterDisplayManager::shared().hasNativeClipboard()) {
+        std::vector<uint8_t> gnomeBytes(gnomePayload.begin(), gnomePayload.end());
+        std::vector<uint8_t> uriBytes(uriListPayload.begin(), uriListPayload.end());
+        std::vector<uint8_t> plainBytes(plainPaths.begin(), plainPaths.end());
+        ok = MutterDisplayManager::shared().setMutterClipboardMulti({
+            {"x-special/gnome-copied-files", std::move(gnomeBytes)},
+            {"text/uri-list", std::move(uriBytes)},
+            {"text/plain;charset=utf-8", plainBytes},
+            {"UTF8_STRING", std::move(plainBytes)},
+        });
+    } else {
+        ok = writeClipType("x-special/gnome-copied-files", reinterpret_cast<const uint8_t*>(gnomePayload.data()), gnomePayload.size());
+    }
     if (ok) {
         std::lock_guard<std::mutex> lk(mu_);
         suppressUntilUs_ = monotonicUs() + 1500000ULL;
         kind_ = "files";
-        hash_ = shortSha256("F:", data, len);
-        filesCount_ = static_cast<int>(staged->size());
+        hash_ = staged->hash;
+        filesBytes_ = staged->totalBytes;
+        filesCount_ = staged->count;
     }
     if (ok && doPaste) {
         usleep(40000);

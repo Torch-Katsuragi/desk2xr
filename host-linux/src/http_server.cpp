@@ -835,11 +835,11 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     if (method == "GET" && path == "/api/clipboard/files") {
         if (auto fb = ClipboardSyncManager::shared().readCurrentFilesBundle()) {
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-files\r\n"
-                              "X-Desk2XR-Clip-Hash: " + fb->second + "\r\n"
-                              "Content-Length: " + std::to_string(fb->first.size()) + "\r\n"
+                              "X-Desk2XR-Clip-Hash: " + fb->hash + "\r\n"
+                              "Content-Length: " + std::to_string(fb->data.size()) + "\r\n"
                               "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
             sendAllStr(fd, hdr);
-            sendAllBytes(fd, fb->first.data(), fb->first.size());
+            sendAllBytes(fd, fb->data.data(), fb->data.size());
         } else {
             sendAllStr(fd, "HTTP/1.1 204 No Content\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
         }
