@@ -420,18 +420,65 @@ void MutterDisplayManager::ensureEnvVars() {
 
 void MutterDisplayManager::handleSessionClosed() {
     invalidateInputCache();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!initialized_.load()) return;
-    HostLogger::shared().warn("[mutter] Mutter RemoteDesktop session closed; resetting state for auto-reinit");
-    virtualSlots_.clear();
-    physStreams_.clear();
-    rdSessionPath_.clear();
-    scSessionPath_.clear();
-    rdSessionId_.clear();
-    arOnlyMode_ = false;
-    WatchdogClient::shared().setArOnly(false);
-    clipboardEnabled_.store(false);
-    initialized_.store(false);
+    bool wasArOnly = false;
+    std::vector<VirtualDisplaySlot> savedSlots;
+    bool shouldRecover = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!initialized_.load()) return;
+        HostLogger::shared().warn("[mutter] Mutter RemoteDesktop session closed; resetting state for auto-reinit");
+        wasArOnly = arOnlyMode_;
+        savedSlots = virtualSlots_;
+        shouldRecover = !shuttingDown_.load() && (!savedSlots.empty() || wasArOnly);
+        virtualSlots_.clear();
+        physStreams_.clear();
+        rdSessionPath_.clear();
+        scSessionPath_.clear();
+        rdSessionId_.clear();
+        arOnlyMode_ = false;
+        WatchdogClient::shared().setArOnly(false);
+        clipboardEnabled_.store(false);
+        initialized_.store(false);
+    }
+    if (!shouldRecover) return;
+
+    std::thread([this, wasArOnly, savedSlots = std::move(savedSlots)]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (shuttingDown_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (shuttingDown_.load()) return;
+            if (!initialized_.load() && !initLocked()) {
+                HostLogger::shared().warn("[mutter] Auto-reinit failed during virtual display recovery");
+                return;
+            }
+            if (!virtualSlots_.empty()) return;
+
+            arOnlyMode_ = wasArOnly;
+            WatchdogClient::shared().setArOnly(wasArOnly);
+            for (const auto& oldSlot : savedSlots) {
+                std::string newMeta;
+                auto newPw = createVirtualStreamLocked(oldSlot.name, oldSlot.width, oldSlot.height, oldSlot.hz, &newMeta);
+                if (!newPw) {
+                    HostLogger::shared().warn("[mutter] Failed to recreate virtual display " + oldSlot.id + " after session reset");
+                    continue;
+                }
+                if (oldSlot.stream) {
+                    std::lock_guard<std::mutex> flk(oldSlot.stream->frameMu);
+                    newPw->subscribers = oldSlot.stream->subscribers;
+                    newPw->nextSubId = oldSlot.stream->nextSubId;
+                }
+                VirtualDisplaySlot restored = oldSlot;
+                restored.metaConnector = newMeta;
+                restored.stream = newPw;
+                virtualSlots_.push_back(std::move(restored));
+                HostLogger::shared().info("[mutter] Restored virtual display " + oldSlot.id + " (" + newMeta + ") after session reset");
+            }
+            applyMutterLayoutLocked(false);
+            refreshPhysicalStreamsLocked();
+        }
+        invalidateInputCache();
+    }).detach();
 }
 
 void MutterDisplayManager::updateRemoteClipboardMimes(const std::vector<std::string>& mimes, bool isOwner) {
@@ -796,6 +843,7 @@ bool MutterDisplayManager::initLocked() {
 }
 
 void MutterDisplayManager::shutdown() {
+    shuttingDown_.store(true);
     restoreOnExit();
     std::lock_guard<std::mutex> lk(mu_);
     stopBlackoutOverlayLocked();
@@ -817,6 +865,7 @@ void MutterDisplayManager::shutdown() {
     scSessionPath_.clear();
     clipboardEnabled_.store(false);
     initialized_.store(false);
+    shuttingDown_.store(false);
 }
 
 bool MutterDisplayManager::isArOnlyMode() const {
@@ -1886,24 +1935,45 @@ std::pair<bool, std::string> MutterDisplayManager::setArOnlyMode(bool arOnly, in
         int reqH = height > 0 ? height : 1080;
         int reqHz = hz > 0 ? hz : 60;
         int want = std::clamp(virtualCount > 0 ? virtualCount : 1, 1, 4);
+        bool wasArOnly = false;
+        size_t prevSlotCount = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            wasArOnly = arOnlyMode_;
+            prevSlotCount = virtualSlots_.size();
             if (!arOnlyMode_) virtualCountBeforeAr_ = static_cast<int>(virtualSlots_.size());
+            arOnlyMode_ = true;
+            WatchdogClient::shared().setArOnly(true);
         }
         setVirtualCount(want, reqW, reqH, reqHz, dpi);
 
         std::vector<std::string> vids;
+        bool dpiChanged = false;
+        bool needsResize = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto& s : virtualSlots_) {
-                if (dpi >= 100) s.dpiPercent = std::clamp(dpi, 100, 300);
+                if (dpi >= 100) {
+                    int clampedDpi = std::clamp(dpi, 100, 300);
+                    if (s.dpiPercent != clampedDpi) {
+                        s.dpiPercent = clampedDpi;
+                        dpiChanged = true;
+                    }
+                }
                 vids.push_back(s.id);
             }
-            arOnlyMode_ = true;
-            WatchdogClient::shared().setArOnly(true);
-            applyMutterLayoutLocked(false);
+            if (!virtualSlots_.empty() && width > 0 && height > 0) {
+                int targetW = std::clamp(reqW & ~1, 640, 4096);
+                int targetH = std::clamp(reqH & ~1, 480, 2560);
+                if (virtualSlots_.front().width != targetW || virtualSlots_.front().height != targetH) {
+                    needsResize = true;
+                }
+            }
+            if (dpiChanged || (!wasArOnly && prevSlotCount >= static_cast<size_t>(want))) {
+                applyMutterLayoutLocked(false);
+            }
         }
-        if (width > 0 && height > 0 && !vids.empty()) {
+        if (needsResize && !vids.empty()) {
             updateVirtualResolution(vids.front(), reqW, reqH, reqHz);
         }
         HostLogger::shared().info("[display] Entered AR-Only mode (virtual_count=" + std::to_string(vids.size()) + ")");
@@ -2127,8 +2197,9 @@ void MutterDisplayManager::injectWheel(const std::string& monitorId, int32_t del
 }
 
 void MutterDisplayManager::injectTouch(uint64_t sessionId, const std::string& monitorId, uint16_t cmd, int16_t rawParam, float normX, float normY) {
+    const uint16_t baseCmd = cmd & 0x00FF;
     if (!supportsTouch_) {
-        if (cmd == KdiCmd::TOUCH_DOWN) {
+        if (baseCmd == KdiCmd::TOUCH_DOWN) {
             bool already = false;
             {
                 std::lock_guard<std::mutex> ilk(inputMu_);
@@ -2136,7 +2207,7 @@ void MutterDisplayManager::injectTouch(uint64_t sessionId, const std::string& mo
                 touchFallbackActive_ = true;
             }
             if (!already) injectMouseButton(monitorId, 1, true, normX, normY);
-        } else if (cmd == KdiCmd::TOUCH_MOVE) {
+        } else if (baseCmd == KdiCmd::TOUCH_MOVE) {
             injectMouseMove(monitorId, normX, normY);
         } else {
             bool was = false;
@@ -2150,7 +2221,7 @@ void MutterDisplayManager::injectTouch(uint64_t sessionId, const std::string& mo
         return;
     }
 
-    if (cmd == KdiCmd::TOUCH_CANCEL && rawParam < 0) {
+    if (baseCmd == KdiCmd::TOUCH_CANCEL && rawParam < 0) {
         cancelTouchSession(sessionId);
         return;
     }
@@ -2167,9 +2238,14 @@ void MutterDisplayManager::injectTouch(uint64_t sessionId, const std::string& mo
     }
     if (!conn || rdPath.empty()) return;
 
-    if (cmd == KdiCmd::TOUCH_DOWN) {
+    if (baseCmd == KdiCmd::TOUCH_DOWN) {
         auto tgt = getOrRefreshInputTarget(monitorId);
         if (tgt.streamPath.empty()) return;
+        if (!tgt.calibrated && tgt.scale > 1.01 && (normX > 0.5f || normY > 0.5f)) {
+            probePointerMotionSync(monitorId, normX, normY);
+            tgt = getOrRefreshInputTarget(monitorId);
+            if (tgt.streamPath.empty()) return;
+        }
         uint32_t mSlot = 0;
         {
             std::lock_guard<std::mutex> ilk(inputMu_);
@@ -2183,7 +2259,7 @@ void MutterDisplayManager::injectTouch(uint64_t sessionId, const std::string& mo
         }
         auto [x, y] = mapNormToStreamCoords(tgt, normX, normY);
         callRdVoid(conn, rdPath, "NotifyTouchDown", g_variant_new("(sudd)", tgt.streamPath.c_str(), mSlot, x, y));
-    } else if (cmd == KdiCmd::TOUCH_MOVE) {
+    } else if (baseCmd == KdiCmd::TOUCH_MOVE) {
         uint32_t mSlot = 0;
         {
             std::lock_guard<std::mutex> ilk(inputMu_);
@@ -2251,6 +2327,25 @@ void MutterDisplayManager::injectKeyVk(uint16_t winVk, bool isDown, uint16_t raw
     }
     int evKey = mapWindowsVkToEvdev(winVk, rawScanCode);
     if (evKey < 0) return;
+    std::vector<int> metasToRelease;
+    if (evKey == KEY_ESC && isDown) {
+        std::lock_guard<std::mutex> ilk(inputMu_);
+        for (int metaKey : {KEY_LEFTMETA, KEY_RIGHTMETA}) {
+            auto it = std::find(heldKeycodes_.begin(), heldKeycodes_.end(), metaKey);
+            if (it != heldKeycodes_.end()) {
+                metasToRelease.push_back(metaKey);
+                heldKeycodes_.erase(it);
+            }
+        }
+        if (((deckLatchedMods_ | deckLockedMods_) & ProtoV2::MOD_WIN) != 0) {
+            int k = deckModToEvdev(ProtoV2::MOD_WIN);
+            if (k > 0 && std::find(metasToRelease.begin(), metasToRelease.end(), k) == metasToRelease.end()) {
+                metasToRelease.push_back(k);
+            }
+            deckLatchedMods_ &= static_cast<uint8_t>(~ProtoV2::MOD_WIN);
+            deckLockedMods_ &= static_cast<uint8_t>(~ProtoV2::MOD_WIN);
+        }
+    }
     {
         std::lock_guard<std::mutex> ilk(inputMu_);
         auto it = std::find(heldKeycodes_.begin(), heldKeycodes_.end(), evKey);
@@ -2263,6 +2358,12 @@ void MutterDisplayManager::injectKeyVk(uint16_t winVk, bool isDown, uint16_t raw
         std::lock_guard<std::mutex> lk(mu_);
         conn = static_cast<GDBusConnection*>(dbusConn_);
         rdPath = rdSessionPath_;
+    }
+    if (!metasToRelease.empty()) {
+        for (int metaKey : metasToRelease) {
+            callRdVoid(conn, rdPath, "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<uint32_t>(metaKey), FALSE));
+        }
+        HostLogger::shared().info("[input] Released Super before Escape to prevent Mutter restore-shortcuts session termination");
     }
     callRdVoid(conn, rdPath, "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<uint32_t>(evKey), isDown ? TRUE : FALSE));
     if (!isDown && evKey != KEY_LEFTCTRL && evKey != KEY_RIGHTCTRL &&

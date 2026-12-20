@@ -151,6 +151,7 @@ private:
     std::pair<double, double> mapNormToStreamCoords(const InputTargetCache& tgt, float normX, float normY);
 
     std::atomic<bool> initialized_{false};
+    std::atomic<bool> shuttingDown_{false};
     std::atomic<bool> clipboardEnabled_{false};
     std::atomic<uint64_t> lastStreamRecoverUs_{0};
     mutable std::mutex clipMu_;
