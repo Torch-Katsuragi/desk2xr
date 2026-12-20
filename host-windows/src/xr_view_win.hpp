@@ -11,10 +11,14 @@
 #include <windows.h>
 #include <objbase.h>
 #include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <mfreadwrite.h>
 #include <mftransform.h>
 #include <mferror.h>
 #include <codecapi.h>
@@ -25,7 +29,6 @@
 #include "net_http_io.hpp"
 #include "text_json_win.hpp"
 #include "logger_win.hpp"
-#include "uhid_adb_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -38,60 +41,115 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace desk2xr {
 
-inline bool is_valid_xr_view_nonce(const std::string& nonce) {
-    if (nonce.size() != 32) return false;
-    for (unsigned char c : nonce) {
-        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        if (!ok) return false;
+struct Nv12Frame {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> data; // Tightly packed Y (w*h) followed by UV (w*(h/2))
+};
+
+// Scans an Annex-B H.264 buffer, extracts SPS (NAL 7) and PPS (NAL 8) normalized with 4-byte start
+// codes, and reports whether an IDR slice (NAL 5) is present.
+inline void extract_h264_nal_info(
+    const uint8_t* data,
+    size_t len,
+    std::vector<uint8_t>& outSps,
+    std::vector<uint8_t>& outPps,
+    bool& outHasIdr
+) {
+    outSps.clear();
+    outPps.clear();
+    outHasIdr = false;
+    if (!data || len < 4u) return;
+
+    static constexpr uint8_t kSc4[4] = { 0x00, 0x00, 0x00, 0x01 };
+    auto findSc = [&](size_t from, size_t& scPos, size_t& scLen) -> bool {
+        for (size_t i = from; i + 2u < len; ++i) {
+            if (data[i] == 0x00 && data[i + 1] == 0x00) {
+                if (data[i + 2] == 0x01) {
+                    scPos = i;
+                    scLen = 3u;
+                    return true;
+                }
+                if (i + 3u < len && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+                    scPos = i;
+                    scLen = 4u;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    size_t curPos = 0, curLen = 0;
+    if (!findSc(0, curPos, curLen)) return;
+
+    while (curPos + curLen < len) {
+        const size_t nalOff = curPos + curLen;
+        size_t nextPos = 0, nextLen = 0;
+        const bool hasNext = findSc(nalOff, nextPos, nextLen);
+        const size_t nalEnd = hasNext ? nextPos : len;
+        if (nalEnd > nalOff) {
+            const uint8_t nalType = data[nalOff] & 0x1Fu;
+            if (nalType == 7u && outSps.empty()) {
+                outSps.insert(outSps.end(), kSc4, kSc4 + 4);
+                outSps.insert(outSps.end(), data + nalOff, data + nalEnd);
+            } else if (nalType == 8u && outPps.empty()) {
+                outPps.insert(outPps.end(), kSc4, kSc4 + 4);
+                outPps.insert(outPps.end(), data + nalOff, data + nalEnd);
+            } else if (nalType == 5u) {
+                outHasIdr = true;
+            }
+        }
+        if (!hasNext) break;
+        curPos = nextPos;
+        curLen = nextLen;
     }
-    return true;
 }
 
-inline std::string parse_xr_surfaceflinger_display_id(const std::string& sfOut) {
-    std::istringstream iss(sfOut);
-    std::string line;
-    std::string firstId;
-    std::string primaryId;
-    std::string externalId;
+// BT.709 limited-range NV12 -> BGRA32 helper (used only for GDI/non-NV12 fallback & self-test).
+inline void convert_nv12_to_bgra_bt709(
+    const uint8_t* nv12,
+    uint32_t w,
+    uint32_t h,
+    std::vector<uint8_t>& outBgra
+) {
+    if (!nv12 || w == 0 || h == 0) return;
+    const uint32_t evenH = h & ~1u;
+    const uint8_t* yBase = nv12;
+    const uint8_t* uvBase = nv12 + static_cast<size_t>(w) * evenH;
+    outBgra.resize(static_cast<size_t>(w) * evenH * 4u);
 
-    while (std::getline(iss, line)) {
-        size_t pos = line.find("Display ");
-        if (pos == std::string::npos) continue;
-        size_t digitStart = pos + 8;
-        while (digitStart < line.size() && line[digitStart] == ' ') digitStart++;
-        size_t digitEnd = digitStart;
-        while (digitEnd < line.size() && std::isdigit(static_cast<unsigned char>(line[digitEnd]))) {
-            digitEnd++;
-        }
-        if (digitEnd <= digitStart) continue;
-        std::string id = line.substr(digitStart, digitEnd - digitStart);
-        if (firstId.empty()) firstId = id;
-
-        std::string lower = ascii_lower_copy(line);
-        if (lower.find("hwc display 1") != std::string::npos ||
-            lower.find("hdmi") != std::string::npos ||
-            lower.find("xreal") != std::string::npos ||
-            lower.find("external") != std::string::npos) {
-            if (externalId.empty()) externalId = id;
-        } else if (lower.find("hwc display 0") != std::string::npos) {
-            if (primaryId.empty()) primaryId = id;
+    for (uint32_t row = 0; row < evenH; ++row) {
+        const uint8_t* yRow = yBase + static_cast<size_t>(row) * w;
+        const uint8_t* uvRow = uvBase + static_cast<size_t>(row >> 1u) * w;
+        uint8_t* dstRow = outBgra.data() + static_cast<size_t>(row) * w * 4u;
+        for (uint32_t col = 0; col < w; ++col) {
+            const uint32_t uvOff = (col & ~1u);
+            int y = static_cast<int>(yRow[col]) - 16;
+            if (y < 0) y = 0;
+            const int u = static_cast<int>(uvRow[uvOff]) - 128;
+            const int v = static_cast<int>(uvRow[uvOff + 1u]) - 128;
+            const int c = 298 * y;
+            // BT.709 studio-range YCbCr -> full-range RGB (scaled by 256)
+            const int r = std::clamp((c + 459 * v + 128) >> 8, 0, 255);
+            const int g = std::clamp((c - 55 * u - 136 * v + 128) >> 8, 0, 255);
+            const int b = std::clamp((c + 541 * u + 128) >> 8, 0, 255);
+            uint8_t* px = dstRow + static_cast<size_t>(col) * 4u;
+            px[0] = static_cast<uint8_t>(b);
+            px[1] = static_cast<uint8_t>(g);
+            px[2] = static_cast<uint8_t>(r);
+            px[3] = 255u;
         }
     }
-
-    if (!externalId.empty()) return externalId;
-    if (!primaryId.empty()) return primaryId;
-    return firstId;
 }
 
-// Reassembles raw Annex-B H.264 byte chunks into individual Access Units (frame-delimited NAL groups).
-// Only NALs bounded by two start codes are consumed from m_buf, so TCP stalls mid-IDR never corrupt m_buf.
+// Reassembles raw Annex-B H.264 byte chunks into individual Access Units (kept for unit testing).
 class XrViewAnnexBSplitter {
 public:
     template <typename Callback>
@@ -106,8 +164,6 @@ public:
         drain_complete_nals(std::forward<Callback>(onAccessUnit));
     }
 
-    // Emits completed accumulated AU safely; if a static frame's trailing slice sits in m_buf
-    // long after the encoder stopped sending, peeks a snapshot WITHOUT discarding m_buf bytes.
     template <typename Callback>
     void flush_idle(Callback&& onAccessUnit, bool allowTrailingPeek = true) {
         drain_complete_nals(std::forward<Callback>(onAccessUnit));
@@ -209,7 +265,6 @@ private:
             if (nalType == 9u || nalType == 7u || nalType == 8u || nalType == 6u) {
                 startsNewAu = true;
             } else if (isVcl && len >= 2u && (nal[1] & 0x80u) != 0u) {
-                // first_mb_in_slice == 0 begins with Exp-Golomb bit '1' (MSB 0x80)
                 startsNewAu = true;
             }
         }
@@ -233,7 +288,7 @@ private:
     size_t m_peekedAtSize = 0;
 };
 
-// Low-latency synchronous Media Foundation H.264 decoder producing top-down BGRA32 frames.
+// Low-latency synchronous Media Foundation H.264 decoder emitting tightly-packed NV12 frames.
 class XrViewH264Decoder {
 public:
     ~XrViewH264Decoder() { shutdown(); }
@@ -431,13 +486,15 @@ private:
                             const uint32_t oy = (area.OffsetY.value > 0) ? static_cast<uint32_t>(area.OffsetY.value) : 0u;
                             if (ox + static_cast<uint32_t>(area.Area.cx) <= m_frameW &&
                                 oy + static_cast<uint32_t>(area.Area.cy) <= m_frameH) {
-                                m_cropX = ox;
-                                m_cropY = oy;
-                                m_cropW = static_cast<uint32_t>(area.Area.cx);
-                                m_cropH = static_cast<uint32_t>(area.Area.cy);
+                                m_cropX = ox & ~1u;
+                                m_cropY = oy & ~1u;
+                                m_cropW = static_cast<uint32_t>(area.Area.cx) & ~1u;
+                                m_cropH = static_cast<uint32_t>(area.Area.cy) & ~1u;
                             }
                         }
                     }
+                    m_cropW = std::max<uint32_t>(2u, m_cropW & ~1u);
+                    m_cropH = std::max<uint32_t>(2u, m_cropH & ~1u);
                     return true;
                 }
             }
@@ -477,7 +534,7 @@ private:
 
             IMFSample* outSamp = odb.pSample ? odb.pSample : m_outSample.get();
             if (outSamp) {
-                convert_nv12_sample_and_emit(outSamp, std::forward<OnFrameFn>(onFrame));
+                emit_nv12_sample(outSamp, std::forward<OnFrameFn>(onFrame));
             }
             if (odb.pEvents) odb.pEvents->Release();
             if (mftProvides && odb.pSample) odb.pSample->Release();
@@ -485,7 +542,7 @@ private:
     }
 
     template <typename OnFrameFn>
-    void convert_nv12_sample_and_emit(IMFSample* sample, OnFrameFn&& onFrame) {
+    void emit_nv12_sample(IMFSample* sample, OnFrameFn&& onFrame) {
         if (!sample || m_cropW == 0 || m_cropH == 0 || m_frameW == 0 || m_frameH == 0) return;
 
         winrt::com_ptr<IMFMediaBuffer> buf;
@@ -526,29 +583,30 @@ private:
             uvBase = rawPtr + static_cast<size_t>(pitch) * m_frameH;
         }
 
-        m_bgraScratch.resize(static_cast<size_t>(m_cropW) * m_cropH * 4u);
-        for (uint32_t row = 0; row < m_cropH; ++row) {
-            const uint32_t sy = m_cropY + row;
-            const uint8_t* yRow = yBase + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
-            const uint8_t* uvRow = uvBase + static_cast<size_t>(sy >> 1u) * static_cast<size_t>(pitch);
-            uint8_t* dstRow = m_bgraScratch.data() + static_cast<size_t>(row) * m_cropW * 4u;
+        const uint32_t outW = m_cropW;
+        const uint32_t outH = m_cropH;
+        const size_t yBytes = static_cast<size_t>(outW) * outH;
+        const size_t uvBytes = static_cast<size_t>(outW) * (outH >> 1u);
+        m_nv12Scratch.width = outW;
+        m_nv12Scratch.height = outH;
+        m_nv12Scratch.data.resize(yBytes + uvBytes);
 
-            for (uint32_t col = 0; col < m_cropW; ++col) {
-                const uint32_t sx = m_cropX + col;
-                const uint32_t uvOff = (sx & ~1u);
-                int y = static_cast<int>(yRow[sx]) - 16;
-                if (y < 0) y = 0;
-                const int u = static_cast<int>(uvRow[uvOff]) - 128;
-                const int v = static_cast<int>(uvRow[uvOff + 1u]) - 128;
-                const int c = 298 * y;
-                const int r = std::clamp((c + 459 * v + 128) >> 8, 0, 255);
-                const int g = std::clamp((c - 55 * u - 136 * v + 128) >> 8, 0, 255);
-                const int b = std::clamp((c + 541 * u + 128) >> 8, 0, 255);
-                uint8_t* px = dstRow + static_cast<size_t>(col) * 4u;
-                px[0] = static_cast<uint8_t>(b);
-                px[1] = static_cast<uint8_t>(g);
-                px[2] = static_cast<uint8_t>(r);
-                px[3] = 255u;
+        if (m_cropX == 0u && m_cropY == 0u &&
+            outW == m_frameW && outH == m_frameH &&
+            static_cast<uint32_t>(pitch) == outW) {
+            std::memcpy(m_nv12Scratch.data.data(), yBase, yBytes + uvBytes);
+        } else {
+            uint8_t* dstY = m_nv12Scratch.data.data();
+            for (uint32_t row = 0; row < outH; ++row) {
+                const uint8_t* src = yBase + static_cast<size_t>(m_cropY + row) * static_cast<size_t>(pitch) + m_cropX;
+                std::memcpy(dstY + static_cast<size_t>(row) * outW, src, outW);
+            }
+            uint8_t* dstUv = m_nv12Scratch.data.data() + yBytes;
+            const uint32_t uvRows = outH >> 1u;
+            const uint32_t uvSrcRowStart = m_cropY >> 1u;
+            for (uint32_t row = 0; row < uvRows; ++row) {
+                const uint8_t* src = uvBase + static_cast<size_t>(uvSrcRowStart + row) * static_cast<size_t>(pitch) + m_cropX;
+                std::memcpy(dstUv + static_cast<size_t>(row) * outW, src, outW);
             }
         }
 
@@ -558,7 +616,7 @@ private:
             buf->Unlock();
         }
 
-        onFrame(m_bgraScratch, m_cropW, m_cropH);
+        onFrame(m_nv12Scratch);
     }
 
     bool m_comOwned = false;
@@ -574,27 +632,350 @@ private:
     uint32_t m_cropY = 0u;
     uint32_t m_cropW = 1920u;
     uint32_t m_cropH = 1200u;
-    std::vector<uint8_t> m_bgraScratch;
+    Nv12Frame m_nv12Scratch;
+};
+
+// Zero-transcode H.264 -> MP4 recorder backed by Windows Media Foundation IMFSinkWriter.
+// Starts cleanly on the first IDR frame with valid SPS/PPS sequence headers.
+class XrViewMp4Recorder {
+public:
+    ~XrViewMp4Recorder() { stop_recording(); }
+
+    static std::wstring default_recordings_dir_w() {
+        std::wstring baseW;
+        wchar_t* p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &p)) && p) {
+            baseW = p;
+            CoTaskMemFree(p);
+        } else {
+            wchar_t tmp[MAX_PATH]{};
+            DWORD n = GetTempPathW(MAX_PATH, tmp);
+            baseW.assign(tmp, n);
+        }
+        while (!baseW.empty() && (baseW.back() == L'\\' || baseW.back() == L'/')) {
+            baseW.pop_back();
+        }
+        std::wstring dirW = baseW + L"\\Desk2XR";
+        CreateDirectoryW(dirW.c_str(), nullptr);
+        return dirW;
+    }
+
+    static std::wstring make_default_output_path_w() {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t name[96]{};
+        std::swprintf(name, 96, L"\\Desk2XR_AURA_%04u%02u%02u_%02u%02u%02u.mp4",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        return default_recordings_dir_w() + name;
+    }
+
+    void configure(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrateBps) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_width = std::max<uint32_t>(64u, w & ~1u);
+        m_height = std::max<uint32_t>(64u, h & ~1u);
+        m_fps = std::clamp<uint32_t>(fps, 15u, 120u);
+        m_bitrate = std::clamp<uint32_t>(bitrateBps, 2000000u, 40000000u);
+    }
+
+    bool start_recording(const std::wstring& customPathW = L"") {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_armed || m_writing) return true;
+        m_targetPathW = customPathW.empty() ? make_default_output_path_w() : customPathW;
+        m_armed = true;
+        m_writing = false;
+        m_hasFirstPts = false;
+        m_firstPtsUs = 0;
+        m_lastSampleTime100ns = -1;
+        m_frameCount = 0;
+        m_recStart = std::chrono::steady_clock::now();
+        DESK2XR_LOG_INFO("[xr_view_rec] Recording armed -> %s", wide_to_utf8(m_targetPathW).c_str());
+        return true;
+    }
+
+    void stop_recording() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        stop_locked(true);
+    }
+
+    bool toggle_recording() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_armed || m_writing) {
+            stop_locked(true);
+            return false;
+        }
+        m_targetPathW = make_default_output_path_w();
+        m_armed = true;
+        m_writing = false;
+        m_hasFirstPts = false;
+        m_firstPtsUs = 0;
+        m_lastSampleTime100ns = -1;
+        m_frameCount = 0;
+        m_recStart = std::chrono::steady_clock::now();
+        DESK2XR_LOG_INFO("[xr_view_rec] Recording armed -> %s", wide_to_utf8(m_targetPathW).c_str());
+        return true;
+    }
+
+    void on_access_unit(const uint8_t* data, size_t len, uint64_t ptsUs, bool hintKeyframe) {
+        if (!data || len == 0) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+
+        std::vector<uint8_t> sps, pps;
+        bool hasIdr = false;
+        extract_h264_nal_info(data, len, sps, pps, hasIdr);
+        if (!sps.empty()) m_sps = std::move(sps);
+        if (!pps.empty()) m_pps = std::move(pps);
+
+        if (!m_armed) return;
+        const bool isKey = hintKeyframe || hasIdr;
+
+        if (!m_writing) {
+            if (!isKey || m_sps.empty() || m_pps.empty()) {
+                return;
+            }
+            if (!open_writer_locked()) {
+                DESK2XR_LOG_WARN("[xr_view_rec] Failed to open IMFSinkWriter for %s",
+                                 wide_to_utf8(m_targetPathW).c_str());
+                stop_locked(false);
+                return;
+            }
+            m_recStart = std::chrono::steady_clock::now();
+            m_hasFirstPts = true;
+            m_firstPtsUs = ptsUs;
+            m_lastSampleTime100ns = -1;
+        }
+
+        const LONGLONG defaultStep = static_cast<LONGLONG>(10000000ULL / std::max<uint32_t>(1u, m_fps));
+        LONGLONG sampleTime = 0;
+        if (m_hasFirstPts && ptsUs >= m_firstPtsUs) {
+            sampleTime = static_cast<LONGLONG>((ptsUs - m_firstPtsUs) * 10ULL);
+        } else {
+            sampleTime = (m_lastSampleTime100ns >= 0) ? (m_lastSampleTime100ns + defaultStep) : 0;
+        }
+        if (m_lastSampleTime100ns >= 0 && sampleTime <= m_lastSampleTime100ns) {
+            sampleTime = m_lastSampleTime100ns + defaultStep;
+        }
+        const LONGLONG sampleDur = (m_lastSampleTime100ns >= 0)
+            ? std::clamp<LONGLONG>(sampleTime - m_lastSampleTime100ns, 10000LL, 2000000LL)
+            : defaultStep;
+
+        winrt::com_ptr<IMFMediaBuffer> buf;
+        if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), buf.put())) || !buf) return;
+        BYTE* dst = nullptr;
+        if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return;
+        std::memcpy(dst, data, len);
+        buf->Unlock();
+        buf->SetCurrentLength(static_cast<DWORD>(len));
+
+        winrt::com_ptr<IMFSample> sample;
+        if (FAILED(MFCreateSample(sample.put())) || !sample) return;
+        sample->AddBuffer(buf.get());
+        sample->SetSampleTime(sampleTime);
+        sample->SetSampleDuration(sampleDur);
+        if (isKey) {
+            sample->SetUINT32(MFSampleExtension_CleanPoint, 1u);
+        }
+
+        HRESULT hr = m_writer->WriteSample(m_streamIdx, sample.get());
+        if (FAILED(hr)) {
+            DESK2XR_LOG_WARN("[xr_view_rec] WriteSample failed (hr=0x%08X), finalizing", static_cast<unsigned>(hr));
+            stop_locked(true);
+            return;
+        }
+        m_lastSampleTime100ns = sampleTime;
+        ++m_frameCount;
+    }
+
+    bool is_active() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_armed || m_writing;
+    }
+
+    bool is_recording() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_writing;
+    }
+
+    uint32_t elapsed_seconds() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_writing) return 0u;
+        auto sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - m_recStart).count();
+        return (sec > 0) ? static_cast<uint32_t>(sec) : 0u;
+    }
+
+    uint64_t frame_count() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_frameCount;
+    }
+
+    std::wstring last_saved_path() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_lastSavedPathW;
+    }
+
+private:
+    bool open_writer_locked() {
+        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (coHr == S_OK) {
+            m_comOwned = true;
+        }
+        if (FAILED(MFStartup(MF_VERSION))) {
+            if (m_comOwned) {
+                CoUninitialize();
+                m_comOwned = false;
+            }
+            return false;
+        }
+        m_mfStarted = true;
+
+        winrt::com_ptr<IMFAttributes> sinkAttrs;
+        if (SUCCEEDED(MFCreateAttributes(sinkAttrs.put(), 2)) && sinkAttrs) {
+            sinkAttrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+            sinkAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
+        }
+
+        HRESULT hr = MFCreateSinkWriterFromURL(m_targetPathW.c_str(), nullptr, sinkAttrs.get(), m_writer.put());
+        if (FAILED(hr) || !m_writer) {
+            release_mf_locked();
+            return false;
+        }
+
+        std::vector<uint8_t> seqHdr;
+        seqHdr.reserve(m_sps.size() + m_pps.size());
+        seqHdr.insert(seqHdr.end(), m_sps.begin(), m_sps.end());
+        seqHdr.insert(seqHdr.end(), m_pps.begin(), m_pps.end());
+
+        winrt::com_ptr<IMFMediaType> outMt;
+        if (FAILED(MFCreateMediaType(outMt.put())) || !outMt) {
+            release_mf_locked();
+            return false;
+        }
+        outMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        outMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        outMt->SetUINT32(MF_MT_AVG_BITRATE, m_bitrate);
+        outMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(outMt.get(), MF_MT_FRAME_SIZE, m_width, m_height);
+        MFSetAttributeRatio(outMt.get(), MF_MT_FRAME_RATE, m_fps, 1u);
+        MFSetAttributeRatio(outMt.get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u);
+        outMt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, seqHdr.data(), static_cast<UINT32>(seqHdr.size()));
+
+        hr = m_writer->AddStream(outMt.get(), &m_streamIdx);
+        if (FAILED(hr)) {
+            DESK2XR_LOG_WARN("[xr_view_rec] AddStream failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            release_mf_locked();
+            return false;
+        }
+
+        winrt::com_ptr<IMFMediaType> inMt;
+        if (FAILED(MFCreateMediaType(inMt.put())) || !inMt || FAILED(outMt->CopyAllItems(inMt.get()))) {
+            release_mf_locked();
+            return false;
+        }
+        hr = m_writer->SetInputMediaType(m_streamIdx, inMt.get(), nullptr);
+        if (FAILED(hr)) {
+            DESK2XR_LOG_WARN("[xr_view_rec] SetInputMediaType H264 passthrough failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            release_mf_locked();
+            return false;
+        }
+
+        hr = m_writer->BeginWriting();
+        if (FAILED(hr)) {
+            DESK2XR_LOG_WARN("[xr_view_rec] BeginWriting failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            release_mf_locked();
+            return false;
+        }
+
+        m_writing = true;
+        DESK2XR_LOG_INFO("[xr_view_rec] START %ux%u @ %ufps -> %s",
+                         m_width, m_height, m_fps, wide_to_utf8(m_targetPathW).c_str());
+        return true;
+    }
+
+    void stop_locked(bool finalize) {
+        if (!m_armed && !m_writing) return;
+        const bool wasWriting = m_writing;
+        const uint64_t frames = m_frameCount;
+        const std::wstring savedPath = m_targetPathW;
+
+        if (m_writer && wasWriting && finalize) {
+            HRESULT hr = m_writer->Finalize();
+            if (FAILED(hr)) {
+                DESK2XR_LOG_WARN("[xr_view_rec] Finalize failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            } else if (frames > 0) {
+                m_lastSavedPathW = savedPath;
+                DESK2XR_LOG_INFO("[xr_view_rec] SAVED %llu frames -> %s",
+                                 static_cast<unsigned long long>(frames), wide_to_utf8(savedPath).c_str());
+            }
+        }
+        release_mf_locked();
+        m_armed = false;
+        m_writing = false;
+        m_hasFirstPts = false;
+        m_lastSampleTime100ns = -1;
+    }
+
+    void release_mf_locked() {
+        m_writer = nullptr;
+        if (m_mfStarted) {
+            MFShutdown();
+            m_mfStarted = false;
+        }
+        if (m_comOwned) {
+            CoUninitialize();
+            m_comOwned = false;
+        }
+    }
+
+    mutable std::mutex m_mtx;
+    uint32_t m_width = 1920u;
+    uint32_t m_height = 1200u;
+    uint32_t m_fps = 60u;
+    uint32_t m_bitrate = 12000000u;
+    std::vector<uint8_t> m_sps;
+    std::vector<uint8_t> m_pps;
+    std::wstring m_targetPathW;
+    std::wstring m_lastSavedPathW;
+    bool m_armed = false;
+    bool m_writing = false;
+    bool m_hasFirstPts = false;
+    uint64_t m_firstPtsUs = 0;
+    LONGLONG m_lastSampleTime100ns = -1;
+    uint64_t m_frameCount = 0;
+    std::chrono::steady_clock::time_point m_recStart{};
+    bool m_comOwned = false;
+    bool m_mfStarted = false;
+    DWORD m_streamIdx = 0;
+    winrt::com_ptr<IMFSinkWriter> m_writer;
 };
 
 inline std::wstring format_xr_view_window_title(
     const std::string& capTag,
     uint32_t w,
     uint32_t h,
-    uint32_t fps
+    uint32_t fps,
+    bool isRecording = false,
+    uint32_t recSeconds = 0u
 ) {
-    std::wstring base = L"Desk2XR - AURA Home Space";
-    if (w == 0 || h == 0) return base;
+    std::wstring out;
+    if (isRecording) {
+        const uint32_t mm = recSeconds / 60u;
+        const uint32_t ss = recSeconds % 60u;
+        wchar_t recBuf[32]{};
+        std::swprintf(recBuf, 32, L"[REC %02u:%02u] ", mm, ss);
+        out += recBuf;
+    }
+    out += L"Desk2XR - AURA Home Space";
+    if (w == 0 || h == 0) return out;
 
     std::string low = ascii_lower_copy(capTag);
     std::wstring modeLabel;
     if (low == "single_app") {
         modeLabel = L"Single App";
-    } else if (low == "full_mr_os" || low == "full_mr_adb") {
+    } else if (low == "full_mr_os") {
         modeLabel = L"3D MR";
     }
 
-    std::wstring out = base + L"  [";
+    out += L"  [";
     if (!modeLabel.empty()) {
         out += modeLabel + L" \u00B7 ";
     }
@@ -606,34 +987,57 @@ inline std::wstring format_xr_view_window_title(
     return out;
 }
 
-// Dedicated resizable Win32 preview window (visible to XR virtual displays, OBS, and screen sharing).
+// Dedicated resizable Win32 preview window with GPU NV12 rendering, optional capture exclusion,
+// placement memory, and built-in zero-transcode MP4 recording trigger (F9 / right-click menu).
 class XrViewWindow {
 public:
     static constexpr DWORD kWdaNone = 0x00000000u;
+    static constexpr DWORD kWdaExcludeFromCapture = 0x00000011u;
+
+    struct RecordState {
+        bool active = false;
+        bool writing = false;
+        uint32_t seconds = 0;
+        std::wstring lastSavedPath;
+    };
 
     ~XrViewWindow() { stop(); }
 
-    bool start(std::function<void()> onUserClosed, bool showWindow = true, const std::string& capTag = "") {
+    bool start(
+        std::function<void()> onUserClosed,
+        bool showWindow = true,
+        const std::string& capTag = "",
+        bool initialExcludeCapture = false,
+        bool initialTopmost = false,
+        bool initialFullscreen = false,
+        std::function<void()> onToggleRecord = nullptr,
+        std::function<RecordState()> queryRecordState = nullptr
+    ) {
         stop();
         m_closedByUser.store(false);
         m_programmaticClose.store(false);
         m_paintQueued.store(false);
-        m_affinityActive.store(0u);
-        m_alwaysOnTop.store(false);
+        m_excludeCaptureRequested.store(initialExcludeCapture);
+        m_affinityActive.store(kWdaNone);
+        m_alwaysOnTop.store(initialTopmost);
+        m_initialFullscreen = initialFullscreen;
         m_isFullscreen.store(false);
         m_onUserClosed = std::move(onUserClosed);
+        m_onToggleRecord = std::move(onToggleRecord);
+        m_queryRecordState = std::move(queryRecordState);
         m_showWindow = showWindow;
         m_capTag = capTag;
 
         {
             std::lock_guard<std::mutex> lk(m_frameMtx);
-            m_frameW = 0;
-            m_frameH = 0;
-            m_paintW = 0;
-            m_paintH = 0;
+            m_frameNv12.width = 0;
+            m_frameNv12.height = 0;
+            m_frameNv12.data.clear();
+            m_paintNv12.width = 0;
+            m_paintNv12.height = 0;
+            m_paintNv12.data.clear();
+            m_paintBgraFallback.clear();
             m_hasNewFrame = false;
-            m_frameBgra.clear();
-            m_paintBgra.clear();
             m_titleW = 0;
             m_titleH = 0;
             m_titleFps = 0;
@@ -641,6 +1045,14 @@ public:
             m_hasTitleUpdate = false;
             m_fpsWindowStart = std::chrono::steady_clock::now();
         }
+        m_lastToolbarHadSavedBanner = false;
+        m_lastSeenSavedPathW.clear();
+        m_savedBannerPathW.clear();
+        m_hoveredCmd = 0;
+        m_pressedCmd = 0;
+        m_trackingMouseLeave = false;
+        m_toolbarBtnCount.store(0);
+        m_hasVideoChild.store(false);
         {
             std::lock_guard<std::mutex> lk(m_initMtx);
             m_initDone = false;
@@ -669,19 +1081,46 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(m_initMtx);
+            m_videoHwnd = nullptr;
             m_hwnd = nullptr;
+        }
+        m_hasVideoChild.store(false);
+    }
+
+    void set_exclude_from_capture(bool exclude) {
+        m_excludeCaptureRequested.store(exclude);
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            hwnd = m_hwnd;
+        }
+        if (hwnd && IsWindow(hwnd)) {
+            PostMessageW(hwnd, WM_APP_SET_AFFINITY, exclude ? 1 : 0, 0);
         }
     }
 
-    // Swaps frame data without duplicating the 9MB BGRA buffer under lock.
-    void present_frame(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
-        if (w == 0 || h == 0 || bgra.size() < static_cast<size_t>(w) * h * 4u) return;
+    void notify_record_state_changed() {
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            hwnd = m_hwnd;
+        }
+        if (hwnd && IsWindow(hwnd)) {
+            PostMessageW(hwnd, WM_APP_UPDATE_TITLE, 0, 0);
+        }
+    }
+
+    void present_nv12_frame(Nv12Frame& frame) {
+        const uint32_t w = frame.width;
+        const uint32_t h = frame.height;
+        const size_t need = static_cast<size_t>(w) * h + static_cast<size_t>(w) * (h >> 1u);
+        if (w == 0 || h == 0 || frame.data.size() < need) return;
         bool postTitleUpdate = false;
         {
             std::lock_guard<std::mutex> lk(m_frameMtx);
-            m_frameW = w;
-            m_frameH = h;
-            m_frameBgra.swap(bgra);
+            m_frameNv12.width = w;
+            m_frameNv12.height = h;
+            m_frameNv12.data.swap(frame.data);
             m_hasNewFrame = true;
 
             const auto now = std::chrono::steady_clock::now();
@@ -706,16 +1145,19 @@ public:
             }
         }
         HWND hwnd = nullptr;
+        HWND videoHwnd = nullptr;
         {
             std::lock_guard<std::mutex> lk(m_initMtx);
             hwnd = m_hwnd;
+            videoHwnd = m_videoHwnd;
         }
         if (hwnd && IsWindow(hwnd)) {
             if (postTitleUpdate) {
                 PostMessageW(hwnd, WM_APP_UPDATE_TITLE, 0, 0);
             }
+            HWND paintTarget = (videoHwnd && IsWindow(videoHwnd)) ? videoHwnd : hwnd;
             if (!m_paintQueued.exchange(true)) {
-                InvalidateRect(hwnd, nullptr, FALSE);
+                InvalidateRect(paintTarget, nullptr, FALSE);
             }
         }
     }
@@ -736,12 +1178,72 @@ public:
         return m_isFullscreen.load();
     }
 
+    bool is_exclude_requested() const {
+        return m_excludeCaptureRequested.load();
+    }
+
+    bool has_video_child() const {
+        return m_hasVideoChild.load();
+    }
+
+    size_t toolbar_button_count() const {
+        return m_toolbarBtnCount.load();
+    }
+
 private:
-    static constexpr UINT WM_APP_CLOSE_SELF   = WM_APP + 10;
-    static constexpr UINT WM_APP_UPDATE_TITLE = WM_APP + 11;
-    static constexpr UINT IDM_XRVIEW_FULLSCREEN = 41001;
-    static constexpr UINT IDM_XRVIEW_TOPMOST    = 41002;
+    static constexpr UINT WM_APP_CLOSE_SELF    = WM_APP + 10;
+    static constexpr UINT WM_APP_UPDATE_TITLE  = WM_APP + 11;
+    static constexpr UINT WM_APP_SET_AFFINITY  = WM_APP + 12;
+    static constexpr UINT_PTR IDT_REC_TICK     = 41099;
+    static constexpr UINT IDM_XRVIEW_FULLSCREEN   = 41001;
+    static constexpr UINT IDM_XRVIEW_TOPMOST      = 41002;
+    static constexpr UINT IDM_XRVIEW_EXCL_CAPTURE = 41003;
+    static constexpr UINT IDM_XRVIEW_TOGGLE_REC   = 41004;
+    static constexpr UINT IDM_XRVIEW_OPEN_REC_DIR = 41005;
     static constexpr const wchar_t* kWindowClassName = L"Desk2XR_XrViewWindowClass";
+    static constexpr const wchar_t* kVideoClassName  = L"Desk2XR_XrViewVideoChildClass";
+
+    struct ToolbarBtn {
+        UINT cmdId = 0;
+        RECT rc{};
+        std::wstring label;
+        bool isActive = false;
+        bool isRecordBtn = false;
+    };
+
+    static bool is_japanese_ui() {
+        return (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_JAPANESE);
+    }
+
+    static int scale_dpi(HWND hwnd, int px) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        static GetDpiForWindowFn fn = reinterpret_cast<GetDpiForWindowFn>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        const UINT dpi = (fn && hwnd) ? fn(hwnd) : 96u;
+        return MulDiv(px, static_cast<int>(dpi > 0 ? dpi : 96u), 96);
+    }
+
+    int current_toolbar_height(HWND hwnd) const {
+        return m_isFullscreen.load() ? 0 : scale_dpi(hwnd, 40);
+    }
+
+    static std::wstring extract_filename_w(const std::wstring& path) {
+        const size_t pos = path.find_last_of(L"\\/");
+        return (pos == std::wstring::npos) ? path : path.substr(pos + 1);
+    }
+
+    static std::mutex& placement_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static bool& has_saved_rect() {
+        static bool b = false;
+        return b;
+    }
+    static RECT& saved_normal_rect() {
+        static RECT r{};
+        return r;
+    }
 
     static void register_class_once(HINSTANCE hInst) {
         static std::once_flag flag;
@@ -752,61 +1254,175 @@ private:
             wc.lpfnWndProc = &XrViewWindow::wnd_proc;
             wc.hInstance = hInst;
             wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
-            wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+            wc.hbrBackground = nullptr;
             wc.lpszClassName = kWindowClassName;
             RegisterClassExW(&wc);
+
+            WNDCLASSEXW vc{};
+            vc.cbSize = sizeof(vc);
+            vc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+            vc.lpfnWndProc = &XrViewWindow::video_wnd_proc;
+            vc.hInstance = hInst;
+            vc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+            vc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+            vc.lpszClassName = kVideoClassName;
+            RegisterClassExW(&vc);
         });
+    }
+
+    void save_normal_placement(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd) || m_isFullscreen.load() || IsIconic(hwnd) || IsZoomed(hwnd)) {
+            return;
+        }
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc) && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 240) {
+            std::lock_guard<std::mutex> lk(placement_mutex());
+            saved_normal_rect() = rc;
+            has_saved_rect() = true;
+        }
+    }
+
+    void apply_display_affinity(HWND hwnd, bool exclude) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        const DWORD target = exclude ? kWdaExcludeFromCapture : kWdaNone;
+        if (!SetWindowDisplayAffinity(hwnd, target) && exclude) {
+            // Fallback for older builds without WDA_EXCLUDEFROMCAPTURE
+            SetWindowDisplayAffinity(hwnd, 0x00000001u /* WDA_MONITOR */);
+        }
+        DWORD actual = kWdaNone;
+        if (GetWindowDisplayAffinity(hwnd, &actual)) {
+            m_affinityActive.store(actual);
+        } else {
+            m_affinityActive.store(target);
+        }
+    }
+
+    void invalidate_toolbar(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        const int tbH = current_toolbar_height(hwnd);
+        if (tbH <= 0) return;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        RECT tbRc{ 0, 0, rc.right, tbH };
+        InvalidateRect(hwnd, &tbRc, FALSE);
+    }
+
+    void layout_video_child(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int cw = std::max<int>(1, rc.right - rc.left);
+        const int ch = std::max<int>(1, rc.bottom - rc.top);
+        const int tbH = current_toolbar_height(hwnd);
+        const int vh = std::max<int>(1, ch - tbH);
+        HWND videoHwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            videoHwnd = m_videoHwnd;
+        }
+        if (videoHwnd && IsWindow(videoHwnd)) {
+            MoveWindow(videoHwnd, 0, tbH, cw, vh, TRUE);
+            on_resize_d3d11(cw, vh);
+        }
+        if (tbH > 0) {
+            RECT tbRc{ 0, 0, cw, tbH };
+            InvalidateRect(hwnd, &tbRc, FALSE);
+        }
     }
 
     void ui_thread_main() {
         HINSTANCE hInst = GetModuleHandleW(nullptr);
         register_class_once(hInst);
 
-        RECT wr{ 0, 0, 1280, 800 };
-        DWORD style = WS_OVERLAPPEDWINDOW;
-        AdjustWindowRectEx(&wr, style, FALSE, 0);
+        int wx = CW_USEDEFAULT;
+        int wy = CW_USEDEFAULT;
+        int ww = 0;
+        int wh = 0;
+        DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        {
+            std::lock_guard<std::mutex> lk(placement_mutex());
+            if (has_saved_rect() && MonitorFromRect(&saved_normal_rect(), MONITOR_DEFAULTTONULL) != nullptr) {
+                const RECT& r = saved_normal_rect();
+                wx = r.left;
+                wy = r.top;
+                ww = r.right - r.left;
+                wh = r.bottom - r.top;
+            }
+        }
+        if (ww <= 0 || wh <= 0) {
+            RECT wr{ 0, 0, 1280, 840 };
+            AdjustWindowRectEx(&wr, style, FALSE, 0);
+            ww = wr.right - wr.left;
+            wh = wr.bottom - wr.top;
+        }
 
         HWND hwnd = CreateWindowExW(
             0,
             kWindowClassName,
             L"Desk2XR - AURA Home Space",
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            wr.right - wr.left,
-            wr.bottom - wr.top,
+            wx, wy, ww, wh,
             nullptr,
             nullptr,
             hInst,
             this
         );
 
+        HWND videoHwnd = nullptr;
+        if (hwnd) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int cw = std::max<int>(1, rc.right - rc.left);
+            const int ch = std::max<int>(1, rc.bottom - rc.top);
+            const int tbH = current_toolbar_height(hwnd);
+            const int vh = std::max<int>(1, ch - tbH);
+            videoHwnd = CreateWindowExW(
+                0,
+                kVideoClassName,
+                nullptr,
+                WS_CHILD | WS_VISIBLE,
+                0, tbH, cw, vh,
+                hwnd,
+                nullptr,
+                hInst,
+                this
+            );
+            m_hasVideoChild.store(videoHwnd != nullptr);
+            rebuild_toolbar_buttons(hwnd, cw, tbH);
+        }
+
         {
             std::lock_guard<std::mutex> lk(m_initMtx);
             m_hwnd = hwnd;
-            m_initOk = (hwnd != nullptr);
+            m_videoHwnd = videoHwnd;
+            m_initOk = (hwnd != nullptr && videoHwnd != nullptr);
             m_initDone = true;
         }
-        if (!hwnd) {
+        if (!hwnd || !videoHwnd) {
+            if (hwnd) DestroyWindow(hwnd);
             m_initCv.notify_all();
             return;
         }
 
         BOOL darkMode = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
-        DWORD actualAffinity = kWdaNone;
-        if (GetWindowDisplayAffinity(hwnd, &actualAffinity)) {
-            m_affinityActive.store(actualAffinity);
-        } else {
-            m_affinityActive.store(kWdaNone);
-        }
+        apply_display_affinity(hwnd, m_excludeCaptureRequested.load());
 
         if (m_showWindow) {
-            init_d3d11(hwnd);
+            init_d3d11(videoHwnd);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (m_alwaysOnTop.load()) {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (m_initialFullscreen) {
+                toggle_fullscreen(hwnd);
+            }
             UpdateWindow(hwnd);
+            UpdateWindow(videoHwnd);
+            SetTimer(hwnd, IDT_REC_TICK, 500u, nullptr);
         }
         m_initCv.notify_all();
 
@@ -816,6 +1432,135 @@ private:
             DispatchMessageW(&msg);
         }
         release_d3d11();
+    }
+
+    void execute_command(HWND hwnd, UINT cmd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        if (cmd == IDM_XRVIEW_TOGGLE_REC && m_onToggleRecord) {
+            m_onToggleRecord();
+            refresh_window_title(hwnd);
+            invalidate_toolbar(hwnd);
+        } else if (cmd == IDM_XRVIEW_OPEN_REC_DIR) {
+            std::wstring savedPath;
+            if (m_queryRecordState) savedPath = m_queryRecordState().lastSavedPath;
+            if (!savedPath.empty() && GetFileAttributesW(savedPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                std::wstring args = L"/select,\"" + savedPath + L"\"";
+                ShellExecuteW(hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+            } else {
+                std::wstring dirW = XrViewMp4Recorder::default_recordings_dir_w();
+                ShellExecuteW(hwnd, L"open", dirW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        } else if (cmd == IDM_XRVIEW_FULLSCREEN) {
+            toggle_fullscreen(hwnd);
+        } else if (cmd == IDM_XRVIEW_TOPMOST) {
+            toggle_always_on_top(hwnd);
+            invalidate_toolbar(hwnd);
+        } else if (cmd == IDM_XRVIEW_EXCL_CAPTURE) {
+            const bool next = !m_excludeCaptureRequested.load();
+            m_excludeCaptureRequested.store(next);
+            apply_display_affinity(hwnd, next);
+            invalidate_toolbar(hwnd);
+        } else if (cmd == SC_CLOSE) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+
+    void show_context_menu(HWND hwnd) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        if (HMENU pop = CreatePopupMenu()) {
+            const bool ja = is_japanese_ui();
+            const bool recActive = m_queryRecordState && m_queryRecordState().active;
+            if (m_onToggleRecord) {
+                AppendMenuW(pop, MF_STRING | (recActive ? MF_CHECKED : 0),
+                            IDM_XRVIEW_TOGGLE_REC,
+                            recActive
+                                ? (ja ? L"\u9332\u753B\u505C\u6B62 (F9)" : L"Stop MP4 Recording (F9)")
+                                : (ja ? L"\u9332\u753B\u958B\u59CB (F9)" : L"Start MP4 Recording (F9)"));
+                AppendMenuW(pop, MF_STRING, IDM_XRVIEW_OPEN_REC_DIR,
+                            ja ? L"\u4FDD\u5B58\u5148\u3092\u958B\u304F" : L"Open Recordings Folder");
+                AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
+            }
+            AppendMenuW(pop, MF_STRING | (m_isFullscreen.load() ? MF_CHECKED : 0),
+                        IDM_XRVIEW_FULLSCREEN,
+                        ja ? L"\u5168\u753B\u9762 (F11 / \u30C0\u30D6\u30EB\u30AF\u30EA\u30C3\u30AF)" : L"Full Screen (Double-Click / F11)");
+            AppendMenuW(pop, MF_STRING | (m_alwaysOnTop.load() ? MF_CHECKED : 0),
+                        IDM_XRVIEW_TOPMOST,
+                        ja ? L"\u5E38\u306B\u6700\u524D\u9762" : L"Always on Top");
+            AppendMenuW(pop, MF_STRING | (m_excludeCaptureRequested.load() ? MF_CHECKED : 0),
+                        IDM_XRVIEW_EXCL_CAPTURE,
+                        ja ? L"PC\u753B\u9762\u30AD\u30E3\u30D7\u30C1\u30E3\u304B\u3089\u9664\u5916" : L"Hide from PC Screen Capture");
+            AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(pop, MF_STRING, SC_CLOSE,
+                        ja ? L"AURA\u914D\u4FE1\u3092\u505C\u6B62\u3057\u3066\u9589\u3058\u308B" : L"Stop AURA View && Close");
+            SetForegroundWindow(hwnd);
+            UINT cmd = TrackPopupMenu(pop, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+            DestroyMenu(pop);
+            if (cmd != 0) {
+                execute_command(hwnd, cmd);
+            }
+        }
+    }
+
+    bool handle_keydown(HWND hwnd, WPARAM wp) {
+        if (wp == VK_F11) {
+            toggle_fullscreen(hwnd);
+            return true;
+        }
+        if (wp == VK_F9) {
+            execute_command(hwnd, IDM_XRVIEW_TOGGLE_REC);
+            return true;
+        }
+        if (wp == VK_ESCAPE && m_isFullscreen.load()) {
+            toggle_fullscreen(hwnd);
+            return true;
+        }
+        return false;
+    }
+
+    UINT hit_test_toolbar(int x, int y) const {
+        for (const auto& b : m_toolbarBtns) {
+            if (x >= b.rc.left && x < b.rc.right && y >= b.rc.top && y < b.rc.bottom) {
+                return b.cmdId;
+            }
+        }
+        return 0;
+    }
+
+    static LRESULT CALLBACK video_wnd_proc(HWND vhwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        XrViewWindow* self = nullptr;
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            self = static_cast<XrViewWindow*>(cs->lpCreateParams);
+            SetWindowLongPtrW(vhwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        } else {
+            self = reinterpret_cast<XrViewWindow*>(GetWindowLongPtrW(vhwnd, GWLP_USERDATA));
+        }
+        if (!self) return DefWindowProcW(vhwnd, msg, wp, lp);
+
+        HWND parent = GetParent(vhwnd);
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_LBUTTONDOWN:
+                if (parent) SetFocus(parent);
+                return 0;
+            case WM_LBUTTONDBLCLK:
+                if (parent) self->toggle_fullscreen(parent);
+                return 0;
+            case WM_RBUTTONUP:
+                if (parent) self->show_context_menu(parent);
+                return 0;
+            case WM_KEYDOWN:
+                if (parent && self->handle_keydown(parent, wp)) return 0;
+                break;
+            case WM_PAINT:
+                self->on_paint_video(vhwnd);
+                return 0;
+            default:
+                break;
+        }
+        return DefWindowProcW(vhwnd, msg, wp, lp);
     }
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -834,60 +1579,132 @@ private:
                 return 1;
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                mmi->ptMinTrackSize.x = 480;
-                mmi->ptMinTrackSize.y = 320;
+                mmi->ptMinTrackSize.x = 560;
+                mmi->ptMinTrackSize.y = 360;
                 return 0;
             }
             case WM_SIZE:
                 if (wp != SIZE_MINIMIZED) {
-                    const int cw = static_cast<int>(LOWORD(lp));
-                    const int ch = static_cast<int>(HIWORD(lp));
-                    self->on_resize_d3d11(cw, ch);
+                    self->layout_video_child(hwnd);
                 }
                 return 0;
-            case WM_LBUTTONDBLCLK:
-                self->toggle_fullscreen(hwnd);
-                return 0;
-            case WM_KEYDOWN:
-                if (wp == VK_F11) {
-                    self->toggle_fullscreen(hwnd);
-                    return 0;
+            case WM_DPICHANGED: {
+                auto* suggested = reinterpret_cast<RECT*>(lp);
+                if (suggested) {
+                    SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                                 suggested->right - suggested->left,
+                                 suggested->bottom - suggested->top,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
                 }
-                if (wp == VK_ESCAPE && self->m_isFullscreen.load()) {
-                    self->toggle_fullscreen(hwnd);
+                self->layout_video_child(hwnd);
+                self->invalidate_toolbar(hwnd);
+                return 0;
+            }
+            case WM_TIMER:
+                if (wp == IDT_REC_TICK) {
+                    const RecordState rs = self->m_queryRecordState ? self->m_queryRecordState() : RecordState{};
+                    self->track_saved_banner(rs);
+                    const bool bannerActive = (!self->m_savedBannerPathW.empty() &&
+                        std::chrono::steady_clock::now() < self->m_savedBannerUntil);
+                    if (rs.active || self->m_lastTitleHadRec || bannerActive || self->m_lastToolbarHadSavedBanner) {
+                        self->refresh_window_title(hwnd);
+                        self->invalidate_toolbar(hwnd);
+                    }
+                    self->m_lastToolbarHadSavedBanner = bannerActive;
                     return 0;
                 }
                 break;
-            case WM_RBUTTONUP: {
-                POINT pt{};
-                GetCursorPos(&pt);
-                if (HMENU pop = CreatePopupMenu()) {
-                    AppendMenuW(pop, MF_STRING | (self->m_isFullscreen.load() ? MF_CHECKED : 0),
-                                IDM_XRVIEW_FULLSCREEN, L"Full Screen (Double-Click / F11)");
-                    AppendMenuW(pop, MF_STRING | (self->m_alwaysOnTop.load() ? MF_CHECKED : 0),
-                                IDM_XRVIEW_TOPMOST, L"Always on Top");
-                    AppendMenuW(pop, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(pop, MF_STRING, SC_CLOSE, L"Stop AURA View && Close");
-                    SetForegroundWindow(hwnd);
-                    UINT cmd = TrackPopupMenu(pop, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
-                    DestroyMenu(pop);
-                    if (cmd == IDM_XRVIEW_FULLSCREEN) {
-                        self->toggle_fullscreen(hwnd);
-                    } else if (cmd == IDM_XRVIEW_TOPMOST) {
-                        self->toggle_always_on_top(hwnd);
-                    } else if (cmd == SC_CLOSE) {
-                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            case WM_MOUSEMOVE: {
+                const int mx = static_cast<short>(LOWORD(lp));
+                const int my = static_cast<short>(HIWORD(lp));
+                if (!self->m_trackingMouseLeave) {
+                    TRACKMOUSEEVENT tme{};
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    TrackMouseEvent(&tme);
+                    self->m_trackingMouseLeave = true;
+                }
+                const UINT hit = (my < self->current_toolbar_height(hwnd)) ? self->hit_test_toolbar(mx, my) : 0;
+                if (hit != self->m_hoveredCmd) {
+                    self->m_hoveredCmd = hit;
+                    self->invalidate_toolbar(hwnd);
+                }
+                return 0;
+            }
+            case WM_MOUSELEAVE:
+                self->m_trackingMouseLeave = false;
+                if (self->m_hoveredCmd != 0 || self->m_pressedCmd != 0) {
+                    self->m_hoveredCmd = 0;
+                    self->m_pressedCmd = 0;
+                    self->invalidate_toolbar(hwnd);
+                }
+                return 0;
+            case WM_SETCURSOR:
+                if (LOWORD(lp) == HTCLIENT && self->m_hoveredCmd != 0) {
+                    SetCursor(LoadCursorA(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+                break;
+            case WM_LBUTTONDOWN: {
+                const int mx = static_cast<short>(LOWORD(lp));
+                const int my = static_cast<short>(HIWORD(lp));
+                const UINT hit = (my < self->current_toolbar_height(hwnd)) ? self->hit_test_toolbar(mx, my) : 0;
+                if (hit != 0) {
+                    self->m_pressedCmd = hit;
+                    SetCapture(hwnd);
+                    self->invalidate_toolbar(hwnd);
+                }
+                return 0;
+            }
+            case WM_LBUTTONUP: {
+                const int mx = static_cast<short>(LOWORD(lp));
+                const int my = static_cast<short>(HIWORD(lp));
+                const UINT pressed = self->m_pressedCmd;
+                if (pressed != 0) {
+                    ReleaseCapture();
+                    self->m_pressedCmd = 0;
+                    const UINT hit = (my < self->current_toolbar_height(hwnd)) ? self->hit_test_toolbar(mx, my) : 0;
+                    self->invalidate_toolbar(hwnd);
+                    if (hit == pressed) {
+                        self->execute_command(hwnd, hit);
                     }
                 }
                 return 0;
             }
+            case WM_CAPTURECHANGED:
+                if (self->m_pressedCmd != 0) {
+                    self->m_pressedCmd = 0;
+                    self->invalidate_toolbar(hwnd);
+                }
+                return 0;
+            case WM_LBUTTONDBLCLK: {
+                const int my = static_cast<short>(HIWORD(lp));
+                if (my >= self->current_toolbar_height(hwnd)) {
+                    self->toggle_fullscreen(hwnd);
+                }
+                return 0;
+            }
+            case WM_KEYDOWN:
+                if (self->handle_keydown(hwnd, wp)) return 0;
+                break;
+            case WM_RBUTTONUP:
+                self->show_context_menu(hwnd);
+                return 0;
+            case WM_APP_SET_AFFINITY:
+                self->apply_display_affinity(hwnd, wp != 0);
+                self->invalidate_toolbar(hwnd);
+                return 0;
             case WM_APP_UPDATE_TITLE:
                 self->refresh_window_title(hwnd);
+                self->invalidate_toolbar(hwnd);
                 return 0;
             case WM_APP_CLOSE_SELF:
+                self->save_normal_placement(hwnd);
                 DestroyWindow(hwnd);
                 return 0;
             case WM_CLOSE:
+                self->save_normal_placement(hwnd);
                 if (!self->m_programmaticClose.load()) {
                     self->m_closedByUser.store(true);
                     if (self->m_onUserClosed) {
@@ -897,16 +1714,19 @@ private:
                 DestroyWindow(hwnd);
                 return 0;
             case WM_DESTROY: {
+                KillTimer(hwnd, IDT_REC_TICK);
                 self->release_d3d11();
                 {
                     std::lock_guard<std::mutex> lk(self->m_initMtx);
+                    self->m_videoHwnd = nullptr;
                     self->m_hwnd = nullptr;
                 }
+                self->m_hasVideoChild.store(false);
                 PostQuitMessage(0);
                 return 0;
             }
             case WM_PAINT:
-                self->on_paint(hwnd);
+                self->on_paint_toolbar(hwnd);
                 return 0;
             default:
                 break;
@@ -932,7 +1752,8 @@ private:
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
                 m_isFullscreen.store(true);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, (m_savedStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE);
+                SetWindowLongPtrW(hwnd, GWL_STYLE,
+                                  ((m_savedStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE));
                 SetWindowPos(
                     hwnd,
                     m_alwaysOnTop.load() ? HWND_TOPMOST : HWND_NOTOPMOST,
@@ -942,12 +1763,13 @@ private:
                     mi.rcMonitor.bottom - mi.rcMonitor.top,
                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER
                 );
+                layout_video_child(hwnd);
             }
         } else {
             m_isFullscreen.store(false);
             LONG_PTR restoreStyle = (m_savedStyle != 0)
-                ? m_savedStyle
-                : static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+                ? (m_savedStyle | WS_CLIPCHILDREN)
+                : static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE);
             SetWindowLongPtrW(hwnd, GWL_STYLE, restoreStyle);
             if (m_savedPlacement.length == sizeof(WINDOWPLACEMENT)) {
                 SetWindowPlacement(hwnd, &m_savedPlacement);
@@ -958,6 +1780,17 @@ private:
                 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
             );
+            layout_video_child(hwnd);
+            invalidate_toolbar(hwnd);
+        }
+    }
+
+    void track_saved_banner(const RecordState& rs) {
+        if (!rs.lastSavedPath.empty() && rs.lastSavedPath != m_lastSeenSavedPathW) {
+            m_lastSeenSavedPathW = rs.lastSavedPath;
+            m_savedBannerPathW = rs.lastSavedPath;
+            m_savedBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            m_lastToolbarHadSavedBanner = true;
         }
     }
 
@@ -970,8 +1803,256 @@ private:
             h = m_titleH;
             fps = m_titleFps;
         }
-        std::wstring title = format_xr_view_window_title(m_capTag, w, h, fps);
+        RecordState rs{};
+        if (m_queryRecordState) rs = m_queryRecordState();
+        track_saved_banner(rs);
+        m_lastTitleHadRec = rs.active;
+        std::wstring title = format_xr_view_window_title(m_capTag, w, h, fps, rs.active, rs.seconds);
         SetWindowTextW(hwnd, title.c_str());
+    }
+
+    void rebuild_toolbar_buttons(HWND hwnd, int cw, int tbH) {
+        m_toolbarBtns.clear();
+        m_toolbarDividerX = -1;
+        if (tbH <= 0) {
+            m_toolbarBtnCount.store(0);
+            return;
+        }
+
+        const bool ja = is_japanese_ui();
+        RecordState rs{};
+        if (m_queryRecordState) rs = m_queryRecordState();
+
+        HDC hdc = GetDC(hwnd);
+        HFONT font = CreateFontW(-scale_dpi(hwnd, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                 ja ? L"Yu Gothic UI" : L"Segoe UI");
+        HFONT oldFont = hdc ? static_cast<HFONT>(SelectObject(hdc, font)) : nullptr;
+
+        const int padX = scale_dpi(hwnd, 10);
+        const int btnH = scale_dpi(hwnd, 26);
+        const int btnY = std::max(0, (tbH - btnH) / 2);
+        const int gap = scale_dpi(hwnd, 6);
+        const int innerPad = scale_dpi(hwnd, 10);
+        int curX = padX;
+
+        auto measureTextW = [&](const std::wstring& txt) -> int {
+            if (!hdc || txt.empty()) return scale_dpi(hwnd, 64);
+            SIZE sz{};
+            GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+            return sz.cx;
+        };
+
+        auto addBtn = [&](UINT cmdId, const std::wstring& label, bool active, bool isRec, int extraLeft) {
+            if (curX >= cw - scale_dpi(hwnd, 8)) return;
+            const int textW = measureTextW(label);
+            const int bw = textW + innerPad * 2 + extraLeft;
+            RECT rc{ curX, btnY, curX + bw, btnY + btnH };
+            m_toolbarBtns.push_back(ToolbarBtn{ cmdId, rc, label, active, isRec });
+            curX += bw + gap;
+        };
+
+        if (m_onToggleRecord) {
+            std::wstring recLabel;
+            if (rs.active) {
+                const uint32_t mm = rs.seconds / 60u;
+                const uint32_t ss = rs.seconds % 60u;
+                wchar_t buf[48]{};
+                if (ja) {
+                    std::swprintf(buf, 48, L"\u9332\u753B\u505C\u6B62 %02u:%02u", mm, ss);
+                } else {
+                    std::swprintf(buf, 48, L"Stop %02u:%02u", mm, ss);
+                }
+                recLabel = buf;
+            } else {
+                recLabel = ja ? L"\u9332\u753B\u958B\u59CB (F9)" : L"Record (F9)";
+            }
+            addBtn(IDM_XRVIEW_TOGGLE_REC, recLabel, rs.active, true, scale_dpi(hwnd, 14));
+            addBtn(IDM_XRVIEW_OPEN_REC_DIR, ja ? L"\u4FDD\u5B58\u5148\u3092\u958B\u304F" : L"Open Folder", false, false, 0);
+
+            m_toolbarDividerX = curX + scale_dpi(hwnd, 2);
+            curX += scale_dpi(hwnd, 11);
+        }
+
+        addBtn(IDM_XRVIEW_TOPMOST,
+               ja ? L"\u6700\u524D\u9762" : L"Always on Top",
+               m_alwaysOnTop.load(), false, 0);
+        addBtn(IDM_XRVIEW_EXCL_CAPTURE,
+               ja ? L"\u30AD\u30E3\u30D7\u30C1\u30E3\u9664\u5916" : L"Hide from Capture",
+               m_excludeCaptureRequested.load(), false, 0);
+        addBtn(IDM_XRVIEW_FULLSCREEN,
+               ja ? L"\u5168\u753B\u9762 (F11)" : L"Fullscreen",
+               m_isFullscreen.load(), false, 0);
+
+        if (hdc && oldFont) SelectObject(hdc, oldFont);
+        if (font) DeleteObject(font);
+        if (hdc) ReleaseDC(hwnd, hdc);
+
+        m_toolbarBtnCount.store(m_toolbarBtns.size());
+    }
+
+    void on_paint_toolbar(HWND hwnd) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int cw = std::max<int>(1, rc.right - rc.left);
+        const int tbH = current_toolbar_height(hwnd);
+        if (tbH <= 0) {
+            EndPaint(hwnd, &ps);
+            return;
+        }
+
+        rebuild_toolbar_buttons(hwnd, cw, tbH);
+
+        HDC memDc = CreateCompatibleDC(hdc);
+        HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, tbH);
+        HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDc, memBmp));
+
+        // Background + bottom divider line
+        RECT bgRc{ 0, 0, cw, tbH };
+        HBRUSH bgBrush = CreateSolidBrush(RGB(20, 24, 33));
+        FillRect(memDc, &bgRc, bgBrush);
+        DeleteObject(bgBrush);
+
+        RECT lineRc{ 0, tbH - 1, cw, tbH };
+        HBRUSH lineBrush = CreateSolidBrush(RGB(40, 48, 64));
+        FillRect(memDc, &lineRc, lineBrush);
+        DeleteObject(lineBrush);
+
+        const bool ja = is_japanese_ui();
+        HFONT btnFont = CreateFontW(-scale_dpi(hwnd, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                    ja ? L"Yu Gothic UI" : L"Segoe UI");
+        HFONT oldFont = static_cast<HFONT>(SelectObject(memDc, btnFont));
+        SetBkMode(memDc, TRANSPARENT);
+
+        const int rad = scale_dpi(hwnd, 6);
+        const int innerPad = scale_dpi(hwnd, 10);
+
+        // Draw buttons
+        for (const auto& b : m_toolbarBtns) {
+            const bool hovered = (b.cmdId == m_hoveredCmd);
+            const bool pressed = (b.cmdId == m_pressedCmd);
+
+            COLORREF fillCol = RGB(30, 36, 48);
+            COLORREF borderCol = RGB(48, 57, 74);
+            COLORREF textCol = RGB(226, 232, 240);
+
+            if (b.isRecordBtn && b.isActive) {
+                fillCol = pressed ? RGB(153, 27, 27) : (hovered ? RGB(185, 28, 28) : RGB(220, 38, 38));
+                borderCol = RGB(248, 113, 113);
+                textCol = RGB(255, 255, 255);
+            } else if (b.isActive) {
+                fillCol = pressed ? RGB(15, 42, 68) : (hovered ? RGB(23, 62, 97) : RGB(19, 52, 83));
+                borderCol = RGB(56, 189, 248);
+                textCol = RGB(125, 211, 252);
+            } else if (pressed) {
+                fillCol = RGB(45, 55, 72);
+                borderCol = RGB(82, 96, 120);
+            } else if (hovered) {
+                fillCol = RGB(39, 47, 62);
+                borderCol = RGB(71, 85, 105);
+            }
+
+            HBRUSH bBrush = CreateSolidBrush(fillCol);
+            HPEN bPen = CreatePen(PS_SOLID, 1, borderCol);
+            HGDIOBJ oldBrush = SelectObject(memDc, bBrush);
+            HGDIOBJ oldPen = SelectObject(memDc, bPen);
+            RoundRect(memDc, b.rc.left, b.rc.top, b.rc.right, b.rc.bottom, rad, rad);
+            SelectObject(memDc, oldBrush);
+            SelectObject(memDc, oldPen);
+            DeleteObject(bBrush);
+            DeleteObject(bPen);
+
+            int textLeft = b.rc.left + innerPad;
+            if (b.isRecordBtn) {
+                const int iconSz = scale_dpi(hwnd, 8);
+                const int iconX = b.rc.left + innerPad;
+                const int iconY = (b.rc.top + b.rc.bottom - iconSz) / 2;
+                if (b.isActive) {
+                    RECT sqRc{ iconX, iconY, iconX + iconSz, iconY + iconSz };
+                    HBRUSH wBrush = CreateSolidBrush(RGB(255, 255, 255));
+                    FillRect(memDc, &sqRc, wBrush);
+                    DeleteObject(wBrush);
+                } else {
+                    HBRUSH rBrush = CreateSolidBrush(RGB(239, 68, 68));
+                    HPEN rPen = CreatePen(PS_SOLID, 1, RGB(239, 68, 68));
+                    HGDIOBJ ob = SelectObject(memDc, rBrush);
+                    HGDIOBJ op = SelectObject(memDc, rPen);
+                    Ellipse(memDc, iconX, iconY, iconX + iconSz, iconY + iconSz);
+                    SelectObject(memDc, ob);
+                    SelectObject(memDc, op);
+                    DeleteObject(rBrush);
+                    DeleteObject(rPen);
+                }
+                textLeft += scale_dpi(hwnd, 14);
+            }
+
+            SetTextColor(memDc, textCol);
+            RECT txtRc{ textLeft, b.rc.top, b.rc.right - scale_dpi(hwnd, 4), b.rc.bottom };
+            DrawTextW(memDc, b.label.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        // Subtle vertical divider between recording & window controls
+        if (m_toolbarDividerX > 0) {
+            const int divTop = scale_dpi(hwnd, 9);
+            const int divBot = tbH - scale_dpi(hwnd, 9);
+            RECT dRc{ m_toolbarDividerX, divTop, m_toolbarDividerX + 1, divBot };
+            HBRUSH dBrush = CreateSolidBrush(RGB(48, 57, 74));
+            FillRect(memDc, &dRc, dBrush);
+            DeleteObject(dBrush);
+        }
+
+        // Right-aligned live status or transient saved confirmation
+        int minRightX = scale_dpi(hwnd, 12);
+        if (!m_toolbarBtns.empty()) {
+            minRightX = m_toolbarBtns.back().rc.right + scale_dpi(hwnd, 12);
+        }
+        const int maxRightX = cw - scale_dpi(hwnd, 12);
+        if (maxRightX > minRightX + scale_dpi(hwnd, 40)) {
+            std::wstring statusTxt;
+            COLORREF statusCol = RGB(148, 163, 184);
+            const bool bannerActive = (!m_savedBannerPathW.empty() &&
+                std::chrono::steady_clock::now() < m_savedBannerUntil);
+            if (bannerActive) {
+                const std::wstring fname = extract_filename_w(m_savedBannerPathW);
+                statusTxt = (ja ? L"\u4FDD\u5B58\u5B8C\u4E86: " : L"Saved: ") + fname;
+                statusCol = RGB(52, 211, 153);
+            } else {
+                uint32_t w = 0, h = 0, fps = 0;
+                {
+                    std::lock_guard<std::mutex> lk(m_frameMtx);
+                    w = m_titleW;
+                    h = m_titleH;
+                    fps = m_titleFps;
+                }
+                if (w > 0 && h > 0) {
+                    statusTxt = std::to_wstring(w) + L"\u00D7" + std::to_wstring(h);
+                    if (fps > 0) {
+                        statusTxt += L" \u00B7 " + std::to_wstring(fps) + L" fps";
+                    }
+                }
+            }
+            if (!statusTxt.empty()) {
+                SetTextColor(memDc, statusCol);
+                RECT sRc{ minRightX, 0, maxRightX, tbH };
+                DrawTextW(memDc, statusTxt.c_str(), -1, &sRc,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+        }
+
+        SelectObject(memDc, oldFont);
+        DeleteObject(btnFont);
+
+        BitBlt(hdc, 0, 0, cw, tbH, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDc);
+
+        EndPaint(hwnd, &ps);
     }
 
     static void compute_letterbox_rect(int cw, int ch, uint32_t fw, uint32_t fh,
@@ -983,6 +2064,113 @@ private:
         dh = std::max<int>(1, static_cast<int>(fh * scale));
         dx = (cw - dw) / 2;
         dy = (ch - dh) / 2;
+    }
+
+    bool ensure_video_processor(uint32_t inW, uint32_t inH, int cw, int ch) {
+        const UINT needOutW = std::max<UINT>(static_cast<UINT>(cw), 1920u);
+        const UINT needOutH = std::max<UINT>(static_cast<UINT>(ch), 1200u);
+        if (m_videoEnum && m_videoProc &&
+            inW == m_vpInW && inH == m_vpInH &&
+            static_cast<UINT>(cw) <= m_vpOutW && static_cast<UINT>(ch) <= m_vpOutH) {
+            return true;
+        }
+        m_outputView = nullptr;
+        m_inputView = nullptr;
+        m_videoProc = nullptr;
+        m_videoEnum = nullptr;
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+        cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cd.InputWidth = inW;
+        cd.InputHeight = inH;
+        cd.OutputWidth = needOutW;
+        cd.OutputHeight = needOutH;
+        cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&cd, m_videoEnum.put())) || !m_videoEnum ||
+            FAILED(m_videoDev->CreateVideoProcessor(m_videoEnum.get(), 0, m_videoProc.put())) || !m_videoProc) {
+            m_vpInW = 0;
+            m_vpInH = 0;
+            m_vpOutW = 0;
+            m_vpOutH = 0;
+            return false;
+        }
+        m_vpInW = inW;
+        m_vpInH = inH;
+        m_vpOutW = needOutW;
+        m_vpOutH = needOutH;
+        return true;
+    }
+
+    bool ensure_input_texture(uint32_t fw, uint32_t fh) {
+        const bool wantNv12 = m_useNv12Gpu;
+        if (m_srcTex && m_inputView && fw == m_srcTexW && fh == m_srcTexH && m_srcTexIsNv12 == wantNv12) {
+            return true;
+        }
+        m_inputView = nullptr;
+        m_srcTex = nullptr;
+
+        if (wantNv12) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = fw;
+            td.Height = fh;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_NV12;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = 0;
+
+            HRESULT hr = m_d3dDev->CreateTexture2D(&td, nullptr, m_srcTex.put());
+            if (FAILED(hr) || !m_srcTex) {
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                hr = m_d3dDev->CreateTexture2D(&td, nullptr, m_srcTex.put());
+            }
+            if (SUCCEEDED(hr) && m_srcTex) {
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+                ivd.FourCC = 0;
+                ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                ivd.Texture2D.MipSlice = 0;
+                ivd.Texture2D.ArraySlice = 0;
+                if (SUCCEEDED(m_videoDev->CreateVideoProcessorInputView(
+                        m_srcTex.get(), m_videoEnum.get(), &ivd, m_inputView.put())) && m_inputView) {
+                    m_srcTexW = fw;
+                    m_srcTexH = fh;
+                    m_srcTexIsNv12 = true;
+                    return true;
+                }
+            }
+            DESK2XR_LOG_WARN("[xr_view] NV12 D3D11 VP input unsupported; falling back to D3D11 BGRA texture");
+            m_useNv12Gpu = false;
+            m_inputView = nullptr;
+            m_srcTex = nullptr;
+        }
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = fw;
+        td.Height = fh;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(m_d3dDev->CreateTexture2D(&td, nullptr, m_srcTex.put())) || !m_srcTex) {
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+        ivd.FourCC = 0;
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        ivd.Texture2D.ArraySlice = 0;
+        if (FAILED(m_videoDev->CreateVideoProcessorInputView(
+                m_srcTex.get(), m_videoEnum.get(), &ivd, m_inputView.put())) || !m_inputView) {
+            m_srcTex = nullptr;
+            return false;
+        }
+        m_srcTexW = fw;
+        m_srcTexH = fh;
+        m_srcTexIsNv12 = false;
+        return true;
     }
 
     void init_d3d11(HWND hwnd) {
@@ -1045,15 +2233,8 @@ private:
             return;
         }
 
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
-        cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        cd.InputWidth = 1920u;
-        cd.InputHeight = 1200u;
-        cd.OutputWidth = static_cast<UINT>(cw);
-        cd.OutputHeight = static_cast<UINT>(ch);
-        cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-        if (FAILED(m_videoDev->CreateVideoProcessorEnumerator(&cd, m_videoEnum.put())) || !m_videoEnum ||
-            FAILED(m_videoDev->CreateVideoProcessor(m_videoEnum.get(), 0, m_videoProc.put())) || !m_videoProc) {
+        m_useNv12Gpu = true;
+        if (!ensure_video_processor(1920u, 1200u, cw, ch)) {
             release_d3d11();
             return;
         }
@@ -1073,14 +2254,20 @@ private:
         m_scH = ch;
     }
 
-    bool render_d3d11(uint32_t fw, uint32_t fh, int cw, int ch) {
-        if (!m_d3dReady || !m_swapChain || !m_videoDev || !m_videoCtx || !m_videoEnum || !m_videoProc) {
+    bool render_d3d11(const Nv12Frame& frame, int cw, int ch) {
+        const uint32_t fw = frame.width;
+        const uint32_t fh = frame.height;
+        if (!m_d3dReady || !m_swapChain || !m_videoDev || !m_videoCtx) {
             return false;
         }
         if (cw <= 0 || ch <= 0 || fw == 0 || fh == 0) return false;
         if (cw != m_scW || ch != m_scH) {
             on_resize_d3d11(cw, ch);
             if (!m_d3dReady) return false;
+        }
+        if (!ensure_video_processor(fw, fh, cw, ch)) {
+            release_d3d11();
+            return false;
         }
         if (!m_outputView) {
             winrt::com_ptr<ID3D11Texture2D> backBuf;
@@ -1097,37 +2284,27 @@ private:
                 return false;
             }
         }
-        if (!m_srcTex || fw != m_srcTexW || fh != m_srcTexH) {
-            m_inputView = nullptr;
-            m_srcTex = nullptr;
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = fw;
-            td.Height = fh;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(m_d3dDev->CreateTexture2D(&td, nullptr, m_srcTex.put())) || !m_srcTex) {
-                release_d3d11();
-                return false;
-            }
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
-            ivd.FourCC = 0;
-            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-            ivd.Texture2D.MipSlice = 0;
-            ivd.Texture2D.ArraySlice = 0;
-            if (FAILED(m_videoDev->CreateVideoProcessorInputView(m_srcTex.get(), m_videoEnum.get(), &ivd,
-                                                                m_inputView.put())) || !m_inputView) {
-                release_d3d11();
-                return false;
-            }
-            m_srcTexW = fw;
-            m_srcTexH = fh;
+        if (!ensure_input_texture(fw, fh)) {
+            release_d3d11();
+            return false;
         }
 
-        m_d3dCtx->UpdateSubresource(m_srcTex.get(), 0, nullptr, m_paintBgra.data(), fw * 4u, 0);
+        if (m_srcTexIsNv12) {
+            m_d3dCtx->UpdateSubresource(m_srcTex.get(), 0, nullptr, frame.data.data(), fw, 0);
+        } else {
+            convert_nv12_to_bgra_bt709(frame.data.data(), fw, fh, m_paintBgraFallback);
+            m_d3dCtx->UpdateSubresource(m_srcTex.get(), 0, nullptr, m_paintBgraFallback.data(), fw * 4u, 0);
+        }
+
+        winrt::com_ptr<ID3D11VideoContext1> vc1;
+        if (SUCCEEDED(m_videoCtx->QueryInterface(IID_PPV_ARGS(vc1.put()))) && vc1) {
+            if (m_srcTexIsNv12) {
+                vc1->VideoProcessorSetStreamColorSpace1(m_videoProc.get(), 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            } else {
+                vc1->VideoProcessorSetStreamColorSpace1(m_videoProc.get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            }
+            vc1->VideoProcessorSetOutputColorSpace1(m_videoProc.get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        }
 
         int dx = 0, dy = 0, dw = 1, dh = 1;
         compute_letterbox_rect(cw, ch, fw, fh, dx, dy, dw, dh);
@@ -1147,6 +2324,12 @@ private:
         stream.Enable = TRUE;
         stream.pInputSurface = m_inputView.get();
         if (FAILED(m_videoCtx->VideoProcessorBlt(m_videoProc.get(), m_outputView.get(), 0, 1, &stream))) {
+            if (m_srcTexIsNv12) {
+                m_useNv12Gpu = false;
+                m_inputView = nullptr;
+                m_srcTex = nullptr;
+                return false;
+            }
             release_d3d11();
             return false;
         }
@@ -1164,6 +2347,11 @@ private:
         m_srcTex = nullptr;
         m_srcTexW = 0;
         m_srcTexH = 0;
+        m_srcTexIsNv12 = false;
+        m_vpInW = 0;
+        m_vpInH = 0;
+        m_vpOutW = 0;
+        m_vpOutH = 0;
         m_scW = 0;
         m_scH = 0;
         m_videoProc = nullptr;
@@ -1175,7 +2363,7 @@ private:
         m_d3dDev = nullptr;
     }
 
-    void on_paint(HWND hwnd) {
+    void on_paint_video(HWND hwnd) {
         m_paintQueued.store(false);
         RECT rc{};
         GetClientRect(hwnd, &rc);
@@ -1185,17 +2373,24 @@ private:
         {
             std::lock_guard<std::mutex> lk(m_frameMtx);
             if (m_hasNewFrame) {
-                m_paintBgra.swap(m_frameBgra);
-                m_paintW = m_frameW;
-                m_paintH = m_frameH;
+                m_paintNv12.width = m_frameNv12.width;
+                m_paintNv12.height = m_frameNv12.height;
+                m_paintNv12.data.swap(m_frameNv12.data);
                 m_hasNewFrame = false;
             }
         }
-        const uint32_t fw = m_paintW;
-        const uint32_t fh = m_paintH;
+        const uint32_t fw = m_paintNv12.width;
+        const uint32_t fh = m_paintNv12.height;
 
-        if (fw > 0 && fh > 0 && m_paintBgra.size() >= static_cast<size_t>(fw) * fh * 4u && m_d3dReady) {
-            if (render_d3d11(fw, fh, cw, ch)) {
+        if (fw > 0 && fh > 0 && !m_paintNv12.data.empty()) {
+            if (!m_d3dReady) {
+                init_d3d11(hwnd);
+            }
+            if (m_d3dReady && render_d3d11(m_paintNv12, cw, ch)) {
+                ValidateRect(hwnd, nullptr);
+                return;
+            }
+            if (m_d3dReady && !m_useNv12Gpu && render_d3d11(m_paintNv12, cw, ch)) {
                 ValidateRect(hwnd, nullptr);
                 return;
             }
@@ -1204,7 +2399,7 @@ private:
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
 
-        if (fw == 0 || fh == 0 || m_paintBgra.size() < static_cast<size_t>(fw) * fh * 4u) {
+        if (fw == 0 || fh == 0 || m_paintNv12.data.empty()) {
             FillRect(hdc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(195, 200, 210));
@@ -1215,7 +2410,8 @@ private:
             return;
         }
 
-        // Aspect-preserving letterbox/pillarbox on #000000 background
+        convert_nv12_to_bgra_bt709(m_paintNv12.data.data(), fw, fh, m_paintBgraFallback);
+
         int dx = 0, dy = 0, dw = 1, dh = 1;
         compute_letterbox_rect(cw, ch, fw, fh, dx, dy, dw, dh);
 
@@ -1236,7 +2432,7 @@ private:
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = static_cast<LONG>(fw);
-        bmi.bmiHeader.biHeight = -static_cast<LONG>(fh); // top-down
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(fh);
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
@@ -1247,7 +2443,7 @@ private:
             hdc,
             dx, dy, dw, dh,
             0, 0, static_cast<int>(fw), static_cast<int>(fh),
-            m_paintBgra.data(),
+            m_paintBgraFallback.data(),
             &bmi,
             DIB_RGB_COLORS,
             SRCCOPY
@@ -1257,8 +2453,24 @@ private:
     }
 
     std::function<void()> m_onUserClosed;
+    std::function<void()> m_onToggleRecord;
+    std::function<RecordState()> m_queryRecordState;
     bool m_showWindow = true;
+    bool m_initialFullscreen = false;
+    bool m_lastTitleHadRec = false;
+    bool m_lastToolbarHadSavedBanner = false;
+    std::wstring m_lastSeenSavedPathW;
+    std::wstring m_savedBannerPathW;
+    std::chrono::steady_clock::time_point m_savedBannerUntil{};
+    std::vector<ToolbarBtn> m_toolbarBtns;
+    int m_toolbarDividerX = -1;
+    UINT m_hoveredCmd = 0;
+    UINT m_pressedCmd = 0;
+    bool m_trackingMouseLeave = false;
+    std::atomic<bool> m_hasVideoChild{ false };
+    std::atomic<size_t> m_toolbarBtnCount{ 0 };
     std::string m_capTag;
+    std::atomic<bool> m_excludeCaptureRequested{ false };
     std::atomic<DWORD> m_affinityActive{ 0u };
     std::atomic<bool> m_alwaysOnTop{ false };
     std::atomic<bool> m_isFullscreen{ false };
@@ -1269,8 +2481,14 @@ private:
     std::atomic<bool> m_paintQueued{ false };
 
     bool m_d3dReady = false;
+    bool m_useNv12Gpu = true;
+    bool m_srcTexIsNv12 = false;
     int m_scW = 0;
     int m_scH = 0;
+    uint32_t m_vpInW = 0;
+    uint32_t m_vpInH = 0;
+    UINT m_vpOutW = 0;
+    UINT m_vpOutH = 0;
     uint32_t m_srcTexW = 0;
     uint32_t m_srcTexH = 0;
     winrt::com_ptr<ID3D11Device> m_d3dDev;
@@ -1289,13 +2507,13 @@ private:
     bool m_initDone = false;
     bool m_initOk = false;
     HWND m_hwnd = nullptr;
+    HWND m_videoHwnd = nullptr;
     std::thread m_uiThread;
 
     std::mutex m_frameMtx;
-    uint32_t m_frameW = 0;
-    uint32_t m_frameH = 0;
-    uint32_t m_paintW = 0;
-    uint32_t m_paintH = 0;
+    Nv12Frame m_frameNv12;
+    Nv12Frame m_paintNv12;
+    std::vector<uint8_t> m_paintBgraFallback;
     bool m_hasNewFrame = false;
     uint32_t m_titleW = 0;
     uint32_t m_titleH = 0;
@@ -1303,11 +2521,9 @@ private:
     uint32_t m_fpsWindowFrames = 0;
     bool m_hasTitleUpdate = false;
     std::chrono::steady_clock::time_point m_fpsWindowStart{};
-    std::vector<uint8_t> m_frameBgra;
-    std::vector<uint8_t> m_paintBgra;
 };
 
-// Manages the single active AURA -> PC reverse stream session. Strictly initiated by paired AURA client.
+// Manages the single active AURA -> PC reverse stream session (standard MediaProjection push mode).
 class XrViewSessionController {
 public:
     void stop_all() {
@@ -1318,40 +2534,38 @@ public:
         if (m_activeLeaseSock != INVALID_SOCKET) {
             shutdown(m_activeLeaseSock, SD_BOTH);
         }
-        if (m_activeAdbSock != INVALID_SOCKET) {
-            shutdown(m_activeAdbSock, SD_BOTH);
-        }
     }
 
     void handle_http_session(
         SOCKET clientSock,
         const std::string& target,
         const std::string& clientIp,
-        const std::string& adbPathHint,
         std::atomic<bool>& serverStop
     ) {
         const std::string mode = ascii_lower_copy(get_query_param(target, "mode"));
         const std::string capTag = ascii_lower_copy(get_query_param(target, "cap"));
+        const std::string winStyle = ascii_lower_copy(get_query_param(target, "win"));
         const std::string wStr = get_query_param(target, "w");
         const std::string hStr = get_query_param(target, "h");
         const int rawW = wStr.empty() ? 1920 : std::atoi(wStr.c_str());
         const int rawH = hStr.empty() ? 1200 : std::atoi(hStr.c_str());
         const uint32_t width = static_cast<uint32_t>(std::clamp(rawW > 0 ? rawW : 1920, 640, 3840) & ~1);
         const uint32_t height = static_cast<uint32_t>(std::clamp(rawH > 0 ? rawH : 1200, 360, 2400) & ~1);
+        const int fpsRaw = std::atoi(get_query_param(target, "fps").c_str());
+        const uint32_t fps = (fpsRaw >= 15 && fpsRaw <= 72) ? static_cast<uint32_t>(fpsRaw) : 60u;
         const int brRaw = std::atoi(get_query_param(target, "bitrate").c_str());
         const uint32_t bitrate = (brRaw >= 2000000 && brRaw <= 40000000) ? static_cast<uint32_t>(brRaw) : 12000000u;
+        const bool initialExcl = (get_query_param(target, "excl") == "1");
+        const bool initialTopmost = (winStyle == "topmost");
+        const bool initialFullscreen = (winStyle == "fullscreen");
 
         if (serverStop.load()) {
             send_http_json(clientSock, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_stopping\"}");
             return;
         }
-
-        if (mode == "adb") {
-            run_adb_mode(clientSock, target, clientIp, adbPathHint, width, height, bitrate, capTag, serverStop);
-            return;
-        }
         if (mode == "push") {
-            run_push_mode(clientSock, clientIp, width, height, capTag, serverStop);
+            run_push_mode(clientSock, clientIp, width, height, fps, bitrate, capTag,
+                          initialExcl, initialTopmost, initialFullscreen, serverStop);
             return;
         }
 
@@ -1359,26 +2573,6 @@ public:
     }
 
 private:
-    static bool contains_annexb_start_code(const uint8_t* data, size_t len) {
-        if (!data || len < 4) return false;
-        for (size_t i = 0; i + 3 < len; ++i) {
-            if (data[i] == 0x00 && data[i + 1] == 0x00 &&
-                (data[i + 2] == 0x01 || (i + 3 < len && data[i + 2] == 0x00 && data[i + 3] == 0x01))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool contains_stop_token(std::string& tail, const char* data, size_t len) {
-        tail.append(data, len);
-        const bool found = (tail.find("STOP") != std::string::npos);
-        if (tail.size() > 3u) {
-            tail.erase(0, tail.size() - 3u);
-        }
-        return found;
-    }
-
     static bool recv_exact_stop_aware(
         SOCKET s,
         void* outBuf,
@@ -1412,309 +2606,17 @@ private:
         return true;
     }
 
-    static SOCKET try_open_screenrecord(
-        const std::string& serial,
-        const std::string& dispArg,
-        uint32_t width,
-        uint32_t height,
-        uint32_t bitrate,
-        const std::atomic<bool>& serverStop,
-        std::vector<uint8_t>& firstChunk
-    ) {
-        firstChunk.clear();
-        std::ostringstream cmd;
-        cmd << "screenrecord --output-format=h264 --time-limit 0 --bit-rate " << bitrate
-            << " --size " << width << "x" << height;
-        if (!dispArg.empty()) {
-            cmd << " --display-id " << dispArg;
-        }
-        cmd << " -";
-        SOCKET adbSock = UhidAdbBridge::open_xr_exec_stream(serial, cmd.str(), 3000);
-        if (adbSock == INVALID_SOCKET) return INVALID_SOCKET;
-
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
-        uint8_t tmp[4096];
-        while (std::chrono::steady_clock::now() < deadline && !serverStop.load()) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(adbSock, &rfds);
-            TIMEVAL tv{ 0, 100000 };
-            int rc = select(0, &rfds, nullptr, nullptr, &tv);
-            if (rc > 0) {
-                int n = recv(adbSock, reinterpret_cast<char*>(tmp), sizeof(tmp), 0);
-                if (n <= 0) break;
-                firstChunk.insert(firstChunk.end(), tmp, tmp + n);
-                if (contains_annexb_start_code(firstChunk.data(), firstChunk.size())) {
-                    return adbSock;
-                }
-                if (firstChunk.size() > 65536) break;
-            } else if (rc < 0) {
-                break;
-            }
-        }
-        closesocket(adbSock);
-        return INVALID_SOCKET;
-    }
-
-    void run_adb_mode(
-        SOCKET clientSock,
-        const std::string& target,
-        const std::string& clientIp,
-        const std::string& adbPathHint,
-        uint32_t width,
-        uint32_t height,
-        uint32_t bitrate,
-        const std::string& capTag,
-        std::atomic<bool>& serverStop
-    ) {
-        // Validate & establish prerequisites BEFORE touching any currently running session
-        const std::string nonce = get_query_param(target, "nonce");
-        if (!is_valid_xr_view_nonce(nonce)) {
-            send_http_json(clientSock, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_nonce\"}");
-            return;
-        }
-
-        XrViewH264Decoder decoder;
-        if (!decoder.init(width, height)) {
-            send_http_json(clientSock, 409, "Conflict", "{\"ok\":false,\"error\":\"decoder_unavailable\"}");
-            return;
-        }
-
-        const int adbPort = std::atoi(get_query_param(target, "adb_port").c_str());
-        const std::string serial = UhidAdbBridge::resolve_xr_serial_for_client(clientIp, adbPathHint, adbPort);
-        if (serial.empty()) {
-            DESK2XR_LOG_INFO("[xr_view] adb mode unavailable (no XR ADB serial for %s)", clientIp.c_str());
-            send_http_json(clientSock, 409, "Conflict", "{\"ok\":false,\"error\":\"adb_unavailable\"}");
-            return;
-        }
-
-        const std::string leaseCmd =
-            "cat /sdcard/Android/data/com.k_root.desk2xr/files/xr_view_lease_" + nonce + ".txt 2>/dev/null";
-        std::string leaseRaw;
-        if (!UhidAdbBridge::run_xr_shell_text(serial, leaseCmd, leaseRaw, 2000)) {
-            send_http_json(clientSock, 409, "Conflict", "{\"ok\":false,\"error\":\"adb_unavailable\"}");
-            return;
-        }
-        while (!leaseRaw.empty() && (leaseRaw.back() == '\r' || leaseRaw.back() == '\n' || leaseRaw.back() == ' ')) {
-            leaseRaw.pop_back();
-        }
-        if (!constant_time_equals(leaseRaw, nonce)) {
-            DESK2XR_LOG_WARN("[xr_view] lease nonce mismatch from %s", clientIp.c_str());
-            send_http_json(clientSock, 403, "Forbidden", "{\"ok\":false,\"error\":\"lease_mismatch\"}");
-            return;
-        }
-
-        std::string sfOut;
-        UhidAdbBridge::run_xr_shell_text(serial, "dumpsys SurfaceFlinger --display-id 2>/dev/null", sfOut, 2500);
-        std::string activeDispId = parse_xr_surfaceflinger_display_id(sfOut);
-
-        std::vector<uint8_t> initChunk;
-        SOCKET adbSock = try_open_screenrecord(serial, activeDispId, width, height, bitrate, serverStop, initChunk);
-        if (adbSock == INVALID_SOCKET && !activeDispId.empty()) {
-            activeDispId.clear();
-            adbSock = try_open_screenrecord(serial, "", width, height, bitrate, serverStop, initChunk);
-        }
-        if (adbSock == INVALID_SOCKET) {
-            DESK2XR_LOG_WARN("[xr_view] screenrecord stream failed to produce H.264 on %s", serial.c_str());
-            send_http_json(clientSock, 409, "Conflict", "{\"ok\":false,\"error\":\"capture_unavailable\"}");
-            return;
-        }
-
-        // Everything verified: preempt any existing viewer session now
-        stop_all();
-        std::lock_guard<std::mutex> sessionGuard(m_sessionExecMtx);
-        if (serverStop.load()) {
-            closesocket(adbSock);
-            send_http_json(clientSock, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_stopping\"}");
-            return;
-        }
-
-        std::atomic<bool> localStop{ false };
-        {
-            std::lock_guard<std::mutex> lk(m_ctrlMtx);
-            m_activeStopFlag = &localStop;
-            m_activeLeaseSock = clientSock;
-            m_activeAdbSock = adbSock;
-        }
-
-        XrViewWindow window;
-        if (!window.start([&]() {
-                localStop.store(true);
-                std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                if (m_activeAdbSock != INVALID_SOCKET) {
-                    shutdown(m_activeAdbSock, SD_BOTH);
-                }
-            }, true, capTag.empty() ? std::string("full_mr_adb") : capTag)) {
-            {
-                std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                m_activeStopFlag = nullptr;
-                m_activeLeaseSock = INVALID_SOCKET;
-                m_activeAdbSock = INVALID_SOCKET;
-            }
-            closesocket(adbSock);
-            send_http_json(clientSock, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"window_failed\"}");
-            return;
-        }
-
-        const std::string okHdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/octet-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Desk2XR-XrView-Mode: adb\r\n\r\n";
-        if (!send_all(clientSock, okHdr.data(), okHdr.size())) {
-            localStop.store(true);
-            window.stop();
-            {
-                std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                m_activeStopFlag = nullptr;
-                m_activeLeaseSock = INVALID_SOCKET;
-                m_activeAdbSock = INVALID_SOCKET;
-            }
-            closesocket(adbSock);
-            return;
-        }
-
-        DESK2XR_LOG_INFO("[xr_view] START adb mode client=%s display=%s %ux%u @ %u bps",
-                         clientIp.c_str(), activeDispId.empty() ? "default" : activeDispId.c_str(), width, height, bitrate);
-
-        // Bidirectional heartbeat & PC-stop monitor on AURA's TCP lease socket
-        std::thread leaseWatch([&]() {
-            char buf[64];
-            std::string stopTail;
-            auto lastPingSent = std::chrono::steady_clock::now();
-            auto lastClientRx = std::chrono::steady_clock::now();
-            while (!localStop.load() && !serverStop.load()) {
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                FD_SET(clientSock, &rfds);
-                TIMEVAL tv{ 0, 200000 };
-                int rc = select(0, &rfds, nullptr, nullptr, &tv);
-                const auto now = std::chrono::steady_clock::now();
-                if (rc > 0) {
-                    int n = recv(clientSock, buf, sizeof(buf), 0);
-                    if (n <= 0 || contains_stop_token(stopTail, buf, static_cast<size_t>(n))) {
-                        localStop.store(true);
-                        break;
-                    }
-                    lastClientRx = now;
-                } else if (rc < 0) {
-                    localStop.store(true);
-                    break;
-                } else if (now - lastClientRx >= std::chrono::milliseconds(3500)) {
-                    DESK2XR_LOG_INFO("[xr_view] AURA lease heartbeat timeout -> stopping ADB capture");
-                    localStop.store(true);
-                    break;
-                }
-                if (now - lastPingSent >= std::chrono::seconds(1)) {
-                    lastPingSent = now;
-                    const char hb = 0x01;
-                    if (!send_all(clientSock, &hb, 1)) {
-                        localStop.store(true);
-                        break;
-                    }
-                }
-            }
-            std::lock_guard<std::mutex> lk(m_ctrlMtx);
-            if (m_activeAdbSock != INVALID_SOCKET) {
-                shutdown(m_activeAdbSock, SD_BOTH);
-            }
-        });
-
-        XrViewAnnexBSplitter splitter;
-        uint64_t ptsUs = 0;
-        auto onAccessUnit = [&](const uint8_t* au, size_t auLen) {
-            ptsUs += 16667ULL;
-            decoder.decode_access_unit(au, auLen, ptsUs, [&](std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
-                window.present_frame(bgra, w, h);
-            });
-        };
-
-        splitter.push_bytes(initChunk.data(), initChunk.size(), onAccessUnit);
-        std::vector<uint8_t> rxBuf(65536);
-        auto lastAdbRx = std::chrono::steady_clock::now();
-
-        while (!localStop.load() && !serverStop.load() && !window.is_closed_by_user()) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(adbSock, &rfds);
-            TIMEVAL tv{ 0, 15000 };
-            int rc = select(0, &rfds, nullptr, nullptr, &tv);
-            if (rc == 0) {
-                const auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - lastAdbRx).count();
-                splitter.flush_idle(onAccessUnit, idleMs >= 45);
-                continue;
-            }
-            if (rc < 0) break;
-            int n = recv(adbSock, reinterpret_cast<char*>(rxBuf.data()), static_cast<int>(rxBuf.size()), 0);
-            if (n <= 0) {
-                // Re-arm once cleanly if a device build enforces a 180s screenrecord time cap while lease lives
-                if (localStop.load() || serverStop.load() || window.is_closed_by_user()) break;
-                splitter.flush_idle(onAccessUnit, true);
-                splitter.reset();
-                closesocket(adbSock);
-                adbSock = INVALID_SOCKET;
-                {
-                    std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                    m_activeAdbSock = INVALID_SOCKET;
-                }
-                std::vector<uint8_t> restartChunk;
-                SOCKET nextSock = try_open_screenrecord(serial, activeDispId, width, height, bitrate, serverStop, restartChunk);
-                if (nextSock == INVALID_SOCKET || localStop.load() || serverStop.load()) {
-                    if (nextSock != INVALID_SOCKET) closesocket(nextSock);
-                    break;
-                }
-                adbSock = nextSock;
-                {
-                    std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                    m_activeAdbSock = adbSock;
-                }
-                lastAdbRx = std::chrono::steady_clock::now();
-                splitter.push_bytes(restartChunk.data(), restartChunk.size(), onAccessUnit);
-                continue;
-            }
-            lastAdbRx = std::chrono::steady_clock::now();
-            splitter.push_bytes(rxBuf.data(), static_cast<size_t>(n), onAccessUnit);
-        }
-
-        localStop.store(true);
-        // Stop UI thread first so onUserClosed never touches closed sockets
-        window.stop();
-
-        {
-            std::lock_guard<std::mutex> lk(m_ctrlMtx);
-            if (m_activeAdbSock != INVALID_SOCKET) {
-                shutdown(m_activeAdbSock, SD_BOTH);
-            }
-        }
-        if (leaseWatch.joinable()) leaseWatch.join();
-
-        if (window.is_closed_by_user()) {
-            DWORD sndTv = 400u;
-            setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTv), sizeof(sndTv));
-            const char stopMsg[4] = { 'S', 'T', 'O', 'P' };
-            send_all(clientSock, stopMsg, 4);
-        }
-        shutdown(clientSock, SD_BOTH);
-
-        {
-            std::lock_guard<std::mutex> lk(m_ctrlMtx);
-            m_activeStopFlag = nullptr;
-            m_activeLeaseSock = INVALID_SOCKET;
-            m_activeAdbSock = INVALID_SOCKET;
-        }
-        if (adbSock != INVALID_SOCKET) {
-            closesocket(adbSock);
-        }
-        DESK2XR_LOG_INFO("[xr_view] STOP adb mode client=%s", clientIp.c_str());
-    }
-
     void run_push_mode(
         SOCKET clientSock,
         const std::string& clientIp,
         uint32_t width,
         uint32_t height,
+        uint32_t fps,
+        uint32_t bitrate,
         const std::string& capTag,
+        bool initialExcl,
+        bool initialTopmost,
+        bool initialFullscreen,
         std::atomic<bool>& serverStop
     ) {
         XrViewH264Decoder decoder;
@@ -1735,14 +2637,27 @@ private:
             std::lock_guard<std::mutex> lk(m_ctrlMtx);
             m_activeStopFlag = &localStop;
             m_activeLeaseSock = clientSock;
-            m_activeAdbSock = INVALID_SOCKET;
         }
 
+        XrViewMp4Recorder recorder;
+        recorder.configure(width, height, fps, bitrate);
+
         XrViewWindow window;
+        auto onToggleRec = [&]() {
+            recorder.toggle_recording();
+        };
+        auto queryRec = [&]() -> XrViewWindow::RecordState {
+            return XrViewWindow::RecordState{
+                recorder.is_active(),
+                recorder.is_recording(),
+                recorder.elapsed_seconds(),
+                recorder.last_saved_path()
+            };
+        };
         if (!window.start([&]() {
                 localStop.store(true);
                 shutdown(clientSock, SD_RECEIVE);
-            }, true, capTag)) {
+            }, true, capTag, initialExcl, initialTopmost, initialFullscreen, onToggleRec, queryRec)) {
             {
                 std::lock_guard<std::mutex> lk(m_ctrlMtx);
                 m_activeStopFlag = nullptr;
@@ -1768,10 +2683,16 @@ private:
             return;
         }
 
-        DESK2XR_LOG_INFO("[xr_view] START push mode client=%s %ux%u", clientIp.c_str(), width, height);
+        DESK2XR_LOG_INFO("[xr_view] START push mode client=%s cap=%s %ux%u @ %ufps %ubps excl=%d win=%s",
+                         clientIp.c_str(), capTag.c_str(), width, height, fps, bitrate,
+                         initialExcl ? 1 : 0,
+                         initialFullscreen ? "fullscreen" : (initialTopmost ? "topmost" : "normal"));
 
+        bool lastRemoteExclInit = false;
+        bool lastRemoteExclVal = initialExcl;
         std::vector<uint8_t> payload;
         auto lastRx = std::chrono::steady_clock::now();
+
         while (!localStop.load() && !serverStop.load() && !window.is_closed_by_user()) {
             KdvHeader hdr{};
             if (!recv_exact_stop_aware(clientSock, &hdr, sizeof(hdr), localStop, serverStop, lastRx, 4500)) break;
@@ -1782,8 +2703,15 @@ private:
             if ((hdr.flags & KDV_FLAG_HOST_SHUTDOWN) != 0 && hdr.payload_len == 0) {
                 break;
             }
+            if ((hdr.flags & KDV_FLAG_XRVIEW_EXCL_VALID) != 0) {
+                const bool remoteExcl = (hdr.flags & KDV_FLAG_XRVIEW_EXCL_CAPTURE) != 0;
+                if (!lastRemoteExclInit || remoteExcl != lastRemoteExclVal) {
+                    lastRemoteExclInit = true;
+                    lastRemoteExclVal = remoteExcl;
+                    window.set_exclude_from_capture(remoteExcl);
+                }
+            }
             if (hdr.payload_len == 0) {
-                // Keepalive header from AURA
                 continue;
             }
             if (hdr.payload_len > 4u * 1024u * 1024u) {
@@ -1793,13 +2721,17 @@ private:
             payload.resize(hdr.payload_len);
             if (!recv_exact_stop_aware(clientSock, payload.data(), payload.size(), localStop, serverStop, lastRx, 4500)) break;
 
+            const bool isKeyHint = (hdr.flags & 0x0001u) != 0;
+            recorder.on_access_unit(payload.data(), payload.size(), hdr.pts_us, isKeyHint);
+
             decoder.decode_access_unit(payload.data(), payload.size(), hdr.pts_us,
-                                       [&](std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
-                                           window.present_frame(bgra, w, h);
+                                       [&](Nv12Frame& frame) {
+                                           window.present_nv12_frame(frame);
                                        });
         }
 
         localStop.store(true);
+        recorder.stop_recording();
         window.stop();
         if (window.is_closed_by_user()) {
             DWORD sndTv = 400u;
@@ -1813,7 +2745,6 @@ private:
             std::lock_guard<std::mutex> lk(m_ctrlMtx);
             m_activeStopFlag = nullptr;
             m_activeLeaseSock = INVALID_SOCKET;
-            m_activeAdbSock = INVALID_SOCKET;
         }
         DESK2XR_LOG_INFO("[xr_view] STOP push mode client=%s", clientIp.c_str());
     }
@@ -1822,7 +2753,6 @@ private:
     std::mutex m_ctrlMtx;
     std::atomic<bool>* m_activeStopFlag = nullptr;
     SOCKET m_activeLeaseSock = INVALID_SOCKET;
-    SOCKET m_activeAdbSock = INVALID_SOCKET;
 };
 
 } // namespace desk2xr

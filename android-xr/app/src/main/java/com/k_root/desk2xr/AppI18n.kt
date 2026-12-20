@@ -6,6 +6,23 @@ import java.util.Locale
 
 data class LangOption(val code: String, val autonym: String)
 
+data class XrViewSettingsStrings(
+    val catTitle: String = "AURA View -> PC",
+    val catSummaryIdleFmt: String = "%1\$d×%2\$d • %3\$d fps",
+    val catSummaryActiveFmt: String = "ON (%1\$s)",
+    val secMain: String = "AURA View -> PC",
+    val statusIdleTitle: String = "Start AURA View -> PC",
+    val statusIdleSummary: String = "Choose Entire Screen or Single App in Android's prompt (no Developer Mode required). Resolution & FPS match the device automatically.",
+    val statusActiveTitleFmt: String = "Streaming to %1\$s",
+    val statusActiveSummary: String = "Tap to stop streaming AURA view to PC",
+    val statusOtherTitleFmt: String = "Active on %1\$s",
+    val statusOtherSummaryFmt: String = "Tap to switch streaming destination to %1\$s",
+    val stopOnScreenOffTitle: String = "Auto-Stop When Glasses Removed",
+    val stopOnScreenOffSummary: String = "Stops streaming automatically on screen off. Turn OFF while filming demos so lifting the glasses keeps streaming.",
+    val excludeCaptureTitle: String = "Hide from PC Screen Capture",
+    val excludeCaptureSummary: String = "OFF lets OBS / screen sharing record the PC preview window. ON prevents mirror-loop on Desk2XR virtual displays (applies live).",
+)
+
 data class SetupWizardStrings(
     val setupBackBtn: String = "Back",
     val setupNextBtn: String = "Next",
@@ -82,10 +99,10 @@ data class SetupWizardStrings(
     val xrViewNotifTitle: String = "Streaming AURA View to PC",
     val xrViewNotifTextFmt: String = "Connected to %1\$s — tap in Desk2XR to stop",
     val xrViewModeTitle: String = "AURA View -> PC Mode",
-    val xrViewModeSingleNoCam: String = "No Background: Single App (Black BG, Camera OFF, OS Indicator)",
-    val xrViewModeFullMrOs: String = "With Camera BG: Full 3D Space (Standard OS Cast, Top Indicator ON)",
-    val xrViewModeFullMrAdb: String = "With Camera BG: Full 3D Space (1-Tap Fast ADB, No OS Top Dot)",
-    val xrViewModeDialogHint: String = "On XREAL AURA, full 3D space capture composites the front camera. Choose Single App for camera-free black background, or Full 3D Space for Mixed Reality (long-press AURA View -> PC or open Settings anytime to change).",
+    val xrViewModeSingleNoCam: String = "Single App Only (Black Background, 2D)",
+    val xrViewModeFullMrOs: String = "Full 3D Space (With Camera Background)",
+    val xrViewModeFullMrAdb: String = "Full 3D Space (With Camera Background)",
+    val xrViewModeDialogHint: String = "On XREAL AURA, Full 3D Space captures the mixed-reality composite including the front camera. Choose Single App Only to share one 2D app window on a black background without the camera.",
     val pcKbMouseSpeedTitle: String = "Mouse Pointer Speed",
     val pcKbWheelSpeedTitle: String = "Scroll Wheel Speed",
     val quickDeckVoiceBtn: String = "Voice",
@@ -1063,11 +1080,11 @@ object AppI18n {
             "%1\$s にAURA画面を配信中", "配信先を %1\$s に切り替える",
             "AURA画面の配信を停止", "AURA画面をPCへ配信中",
             "%1\$s に表示中（Desk2XRからいつでも停止できます）",
-            "AURA画面→PC の配信モード",
-            "背景なし: 単一アプリ選択（黒背景・カメラOFF・OSランプ点灯）",
-            "カメラ背景あり: 3D空間全体（OS標準キャスト・上部ランプ点灯）",
-            "カメラ背景あり: 3D空間全体（ワンタップ高速ADB・OS上部ランプなし）",
-            "XREAL AURAの仕様上、3D空間全体の配信には前面カメラ背景が合成されます。カメラを使わず黒背景にする場合は「単一アプリ選択」、現実背景つきのMR配信は「3D空間全体」を選べます（サイドバーのボタン長押しや設定からいつでも変更可能）。",
+            "AURA画面→PC の配信範囲",
+            "単一アプリのみ（黒背景・2D）",
+            "3D空間全体（カメラ背景あり）",
+            "3D空間全体（カメラ背景あり）",
+            "XREAL AURAの仕様上、3D空間全体の配信には前面カメラ背景が合成されます。カメラを使わず黒背景にする場合は「単一アプリのみ（2D）」を選んでください。",
         ),
         "en" to XrViewI18nPack(
             "AURA View -> PC", "AURA View: ON", "AURA->%1\$s",
@@ -1079,11 +1096,11 @@ object AppI18n {
             "AURA View Active on %1\$s", "Switch Destination to %1\$s",
             "Stop AURA View Streaming", "Streaming AURA View to PC",
             "Connected to %1\$s — tap in Desk2XR to stop",
-            "AURA View -> PC Mode",
-            "No Background: Single App (Black BG, Camera OFF, OS Indicator)",
-            "With Camera BG: Full 3D Space (Standard OS Cast, Top Indicator ON)",
-            "With Camera BG: Full 3D Space (1-Tap Fast ADB, No OS Top Dot)",
-            "On XREAL AURA, full 3D space capture composites the front camera. Choose Single App for camera-free black background, or Full 3D Space for Mixed Reality (long-press AURA View -> PC or open Settings anytime to change).",
+            "AURA View -> PC Scope",
+            "Single App Only (Black Background, 2D)",
+            "Full 3D Space (With Camera Background)",
+            "Full 3D Space (With Camera Background)",
+            "On XREAL AURA, Full 3D Space captures the mixed-reality composite including the front camera. Choose Single App Only to share one 2D app window on a black background without the camera.",
         ),
         "zh-CN" to XrViewI18nPack(
             "AURA画面→PC", "AURA投屏: ON", "AURA→%1\$s",
@@ -1614,6 +1631,28 @@ object AppI18n {
             "Di XREAL AURA, perekaman ruang 3D penuh menggabungkan kamera depan. Pilih Satu Aplikasi untuk latar hitam tanpa kamera, atau Ruang 3D Penuh untuk Mixed Reality (tekan lama tombol atau ubah di Pengaturan).",
         ),
     )
+
+    private val enXrViewSettingsStrings = XrViewSettingsStrings()
+
+    private val jaXrViewSettingsStrings = XrViewSettingsStrings(
+        catTitle = "AURA画面 → PC",
+        catSummaryIdleFmt = "%1\$d×%2\$d • %3\$d fps",
+        catSummaryActiveFmt = "配信中 (%1\$s)",
+        secMain = "AURA画面 → PC",
+        statusIdleTitle = "AURA画面→PC を開始",
+        statusIdleSummary = "OSの確認画面で配信範囲（画面全体・単一アプリ）を選べます（開発者モード不要）。解像度とFPSは端末に自動一致します。",
+        statusActiveTitleFmt = "%1\$s へ配信中",
+        statusActiveSummary = "タップしてAURA画面のPC配信を停止します",
+        statusOtherTitleFmt = "%1\$s に配信中",
+        statusOtherSummaryFmt = "タップして配信先を %1\$s へ切り替えます",
+        stopOnScreenOffTitle = "グラス着脱・画面消灯で自動停止",
+        stopOnScreenOffSummary = "画面消灯時に配信を自動停止します。デモ撮影でグラスを額に上げてPC確認したい場合はOFFにしてください。",
+        excludeCaptureTitle = "PC画面キャプチャから除外",
+        excludeCaptureSummary = "OFFならOBS・画面共有で録画できます。ONにするとDesk2XR仮想モニタへの映り込み・合わせ鏡を防ぎます（配信中も即時反映）。",
+    )
+
+    fun xrViewSettings(context: Context? = null): XrViewSettingsStrings =
+        if (resolvedCode(context) == "ja") jaXrViewSettingsStrings else enXrViewSettingsStrings
 
     fun s(context: Context? = null): AppStrings {
         val code = resolvedCode(context)

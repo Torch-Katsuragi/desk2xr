@@ -3100,8 +3100,7 @@ private:
 
     void handle_xr_view_session(SOCKET s, const std::string& target, const std::string& clientIp) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        std::string adbPath = m_usbBridge.status().adb_path;
-        m_xrViewCtrl.handle_http_session(s, target, clientIp, adbPath, m_stop);
+        m_xrViewCtrl.handle_http_session(s, target, clientIp, m_stop);
     }
 
     DisplayStreamHealthSnapshot probe_display_stream_health() {

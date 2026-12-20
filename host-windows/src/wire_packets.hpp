@@ -56,5 +56,7 @@ inline constexpr uint16_t KDV_FLAG_AV1                     = 0x0100u;
 inline constexpr uint16_t KDV_FLAG_CURSOR_LOCKED           = 0x0200u;
 inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;
 inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN_CANCELLED = 0x0020u;
+inline constexpr uint16_t KDV_FLAG_XRVIEW_EXCL_CAPTURE     = 0x0040u;
+inline constexpr uint16_t KDV_FLAG_XRVIEW_EXCL_VALID       = 0x0080u;
 
 } // namespace desk2xr

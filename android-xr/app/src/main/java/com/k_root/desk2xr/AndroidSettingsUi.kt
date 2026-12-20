@@ -182,6 +182,7 @@ object VirtualResolutionMatrix {
 
 enum class SettingsIcon {
     DISPLAY,
+    XR_VIEW,
     AUDIO,
     INPUT,
     CONNECTION,
@@ -251,6 +252,32 @@ class SettingsIconView(
                 val baseY = cy + s * 0.30f
                 canvas.drawLine(cx, rectF.bottom, cx, baseY, strokePaint)
                 canvas.drawLine(cx - s * 0.18f, baseY, cx + s * 0.18f, baseY, strokePaint)
+            }
+
+            SettingsIcon.XR_VIEW -> {
+                // Visor frame (top-left) -> arrow -> PC monitor (bottom-right)
+                val gw = s * 0.48f
+                val gh = s * 0.22f
+                rectF.set(cx - s * 0.36f, cy - s * 0.32f, cx - s * 0.36f + gw, cy - s * 0.32f + gh)
+                canvas.drawRoundRect(rectF, s * 0.07f, s * 0.07f, strokePaint)
+                // Arrow pointing down-right
+                val ax1 = cx - s * 0.08f
+                val ay1 = cy - s * 0.02f
+                val ax2 = cx + s * 0.08f
+                val ay2 = cy + s * 0.12f
+                path.reset()
+                path.moveTo(ax1, ay1)
+                path.lineTo(ax2, ay2)
+                path.moveTo(ax2 - s * 0.11f, ay2)
+                path.lineTo(ax2, ay2)
+                path.lineTo(ax2, ay2 - s * 0.11f)
+                canvas.drawPath(path, strokePaint)
+                // Monitor target at bottom-right
+                val mw = s * 0.44f
+                val mh = s * 0.30f
+                rectF.set(cx + s * 0.36f - mw, cy + s * 0.04f, cx + s * 0.36f, cy + s * 0.04f + mh)
+                canvas.drawRoundRect(rectF, s * 0.06f, s * 0.06f, strokePaint)
+                canvas.drawLine(cx + s * 0.04f, cy + s * 0.38f, cx + s * 0.26f, cy + s * 0.38f, strokePaint)
             }
 
             SettingsIcon.AUDIO -> {

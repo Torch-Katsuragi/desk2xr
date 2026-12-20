@@ -3,6 +3,7 @@ host-windows/build/
 dist/
 release/
 android-xr/.gradle/
+android-xr/.kotlin/
 android-xr/build/
 android-xr/app/build/
 android-xr/local.properties

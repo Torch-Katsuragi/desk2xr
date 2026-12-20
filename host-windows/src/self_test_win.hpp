@@ -948,23 +948,23 @@ inline int run_self_test() {
 
     // XrView reverse streaming components self-test
     {
-        const std::string sfSample =
-            "Display 4630946706660803329 (HWC display 0): port=0 pnpId=QCM displayName=\"\"\n"
-            "Display 4626964206039778834 (HWC display 1): port=1 pnpId=MRG displayName=\"HDMI画面\"\n";
-        if (parse_xr_surfaceflinger_display_id(sfSample) != "4626964206039778834" ||
-            parse_xr_surfaceflinger_display_id("Display 123456 (HWC display 0): port=0\n") != "123456" ||
-            !parse_xr_surfaceflinger_display_id("no displays\n").empty()) {
-            std::fprintf(stderr, "FAIL [XrView]: SurfaceFlinger display ID parser failed\n");
+        // Validate H.264 Annex-B SPS/PPS/IDR extractor (both 3-byte and 4-byte start codes)
+        static constexpr uint8_t kSyntheticAu[] = {
+            0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+            0x00, 0x00, 0x01, 0x65, 0x88, 0x84
+        };
+        std::vector<uint8_t> exSps, exPps;
+        bool exIdr = false;
+        extract_h264_nal_info(kSyntheticAu, sizeof(kSyntheticAu), exSps, exPps, exIdr);
+        if (exSps.size() != 8u || exSps[3] != 0x01 || exSps[4] != 0x67 ||
+            exPps.size() != 8u || exPps[3] != 0x01 || exPps[4] != 0x68 ||
+            !exIdr) {
+            std::fprintf(stderr, "FAIL [XrView]: H.264 SPS/PPS/IDR extractor failed\n");
             return 42;
         }
-        if (!is_valid_xr_view_nonce("0123456789abcdef0123456789abcdef") ||
-            is_valid_xr_view_nonce("0123456789ABCDEF0123456789abcdef") ||
-            is_valid_xr_view_nonce("short")) {
-            std::fprintf(stderr, "FAIL [XrView]: nonce validator failed\n");
-            return 43;
-        }
 
-        // Encode synthetic BGRA frame via H.264 VideoEncoderMF -> split Annex-B -> decode via XrViewH264Decoder
+        // Encode synthetic BGRA frame via H.264 VideoEncoderMF -> split Annex-B -> decode via XrViewH264Decoder (NV12)
         VideoEncoderMF testEnc;
         const uint32_t vw = 640u, vh = 400u;
         if (!testEnc.init(d3d.device.get(), d3d.context.get(), vw, vh, 60u, 4000000u,
@@ -1015,51 +1015,80 @@ inline int run_self_test() {
             std::fprintf(stderr, "FAIL [XrView]: H.264 MFT decoder init failed\n");
             return 47;
         }
+
+        // Verify zero-transcode MP4 recorder end-to-end using a temp file
+        wchar_t tmpDirW[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmpDirW);
+        std::wstring mp4PathW = std::wstring(tmpDirW) + L"desk2xr_xrview_selftest_" +
+                                std::to_wstring(GetCurrentProcessId()) + L".mp4";
+        DeleteFileW(mp4PathW.c_str());
+        XrViewMp4Recorder recorder;
+        recorder.configure(vw, vh, 60u, 4000000u);
+        recorder.start_recording(mp4PathW);
+
         bool decodedOk = false;
-        uint32_t decW = 0, decH = 0;
-        std::vector<uint8_t> decBgra;
+        Nv12Frame decNv12;
+        uint64_t recPtsUs = 0;
         auto onAu = [&](const uint8_t* au, size_t auLen) {
-            decoder.decode_access_unit(au, auLen, 16667ULL, [&](std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
-                if (!bgra.empty() && w == vw && h == vh) {
+            recorder.on_access_unit(au, auLen, recPtsUs, false);
+            decoder.decode_access_unit(au, auLen, recPtsUs, [&](Nv12Frame& frame) {
+                if (!frame.data.empty() && frame.width == vw && frame.height == vh) {
                     decodedOk = true;
-                    decW = w;
-                    decH = h;
-                    decBgra = bgra;
+                    decNv12.width = frame.width;
+                    decNv12.height = frame.height;
+                    decNv12.data = frame.data;
                 }
             });
+            recPtsUs += 16667ULL;
         };
-        // Feed fragmented 137-byte slices and simulate a TCP stall + flush_idle mid-IDR!
         size_t splitAt = std::min<size_t>(encodedStream.size() / 2u, 300u);
         for (size_t off = 0; off < splitAt; off += 137u) {
             size_t chunk = std::min<size_t>(137u, splitAt - off);
             splitter.push_bytes(encodedStream.data() + off, chunk, onAu);
         }
-        // Premature mid-IDR idle flush MUST NOT discard the incomplete tail in m_buf
         splitter.flush_idle(onAu, true);
         for (size_t off = splitAt; off < encodedStream.size(); off += 137u) {
             size_t chunk = std::min<size_t>(137u, encodedStream.size() - off);
             splitter.push_bytes(encodedStream.data() + off, chunk, onAu);
         }
-        // Trailing AUD forces start-code completion of the final frame after mid-IDR stall
         static constexpr uint8_t kAudTail[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
         splitter.push_bytes(kAudTail, sizeof(kAudTail), onAu);
         splitter.flush_idle(onAu, true);
+        recorder.stop_recording();
+
+        // Check MP4 container header ('ftyp') and non-trivial file size
+        bool mp4Ok = false;
+        if (FILE* f = _wfopen(mp4PathW.c_str(), L"rb")) {
+            uint8_t hdr[16]{};
+            size_t rd = std::fread(hdr, 1, sizeof(hdr), f);
+            std::fseek(f, 0, SEEK_END);
+            long fsz = std::ftell(f);
+            std::fclose(f);
+            mp4Ok = (rd >= 12u && fsz > 256L && std::memcmp(hdr + 4, "ftyp", 4) == 0);
+        }
+        DeleteFileW(mp4PathW.c_str());
+        if (!mp4Ok) {
+            std::fprintf(stderr, "FAIL [XrView]: MP4 passthrough recorder output invalid\n");
+            return 43;
+        }
+
         if (!decodedOk) {
-            decoder.flush_decoder([&](std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
-                if (!bgra.empty() && w == vw && h == vh) {
+            decoder.flush_decoder([&](Nv12Frame& frame) {
+                if (!frame.data.empty() && frame.width == vw && frame.height == vh) {
                     decodedOk = true;
-                    decW = w;
-                    decH = h;
-                    decBgra = bgra;
+                    decNv12.width = frame.width;
+                    decNv12.height = frame.height;
+                    decNv12.data = frame.data;
                 }
             });
         }
-        if (!decodedOk || decBgra.size() < static_cast<size_t>(vw) * vh * 4u) {
-            std::fprintf(stderr, "FAIL [XrView]: H.264 roundtrip decode failed\n");
+        if (!decodedOk || decNv12.data.size() < static_cast<size_t>(vw) * vh + static_cast<size_t>(vw) * (vh / 2u)) {
+            std::fprintf(stderr, "FAIL [XrView]: H.264 NV12 roundtrip decode failed\n");
             return 48;
         }
-        const size_t centerOff = (static_cast<size_t>(200) * decW + 320u) * 4u;
-        // Source color is 0xFF28A0E8 (B=232, G=160, R=40) on black 0xFF000000 background.
+        std::vector<uint8_t> decBgra;
+        convert_nv12_to_bgra_bt709(decNv12.data.data(), decNv12.width, decNv12.height, decBgra);
+        const size_t centerOff = (static_cast<size_t>(200) * decNv12.width + 320u) * 4u;
         if (decBgra[centerOff] < 180u || decBgra[centerOff + 1u] < 120u || decBgra[centerOff + 2u] > 90u ||
             decBgra[0] > 32u || decBgra[1] > 32u || decBgra[2] > 32u) {
             std::fprintf(stderr, "FAIL [XrView]: decoded pixel mismatch center=(B=%u G=%u R=%u) corner=(B=%u G=%u R=%u)\n",
@@ -1068,36 +1097,42 @@ inline int run_self_test() {
             return 49;
         }
 
-        // Preview window title formatting & hidden XrViewWindow creation verification
+        // Preview window title formatting (including [REC MM:SS]) & hidden window affinity/child verification
+        const std::wstring tEmpty = format_xr_view_window_title("", 1920u, 1200u, 60u);
         const std::wstring tSingle = format_xr_view_window_title("single_app", 1920u, 1200u, 60u);
-        const std::wstring tMr = format_xr_view_window_title("full_mr_adb", 1920u, 1200u, 59u);
-        if (tSingle.find(L"Desk2XR - AURA Home Space") != 0 ||
+        const std::wstring tMrRec = format_xr_view_window_title("full_mr_os", 1920u, 1200u, 59u, true, 5u);
+        if (tEmpty.find(L"Desk2XR - AURA Home Space") != 0 ||
+            tEmpty.find(L"1920\u00D71200") == std::wstring::npos ||
+            tSingle.find(L"Desk2XR - AURA Home Space") != 0 ||
             tSingle.find(L"Single App") == std::wstring::npos ||
             tSingle.find(L"1920\u00D71200") == std::wstring::npos ||
-            tMr.find(L"3D MR") == std::wstring::npos ||
-            tMr.find(L"59 fps") == std::wstring::npos) {
+            tMrRec.find(L"[REC 00:05] ") != 0 ||
+            tMrRec.find(L"3D MR") == std::wstring::npos ||
+            tMrRec.find(L"59 fps") == std::wstring::npos) {
             std::fprintf(stderr, "FAIL [XrView]: format_xr_view_window_title mismatch\n");
             return 52;
         }
 
         XrViewWindow testWin;
-        if (!testWin.start([]() {}, false, "single_app")) {
+        if (!testWin.start([]() {}, false, "", true, true, false)) {
             std::fprintf(stderr, "FAIL [XrView]: XrViewWindow hidden creation failed\n");
             return 50;
         }
-        const DWORD aff = testWin.current_affinity();
+        const bool hasChild = testWin.has_video_child();
+        const DWORD affInit = testWin.current_affinity();
         const bool initTopmost = testWin.is_always_on_top();
         const bool initFull = testWin.is_fullscreen();
-        testWin.present_frame(decBgra, decW, decH);
+        testWin.set_exclude_from_capture(false);
+        testWin.present_nv12_frame(decNv12);
         testWin.stop();
-        if (aff != XrViewWindow::kWdaNone || initTopmost || initFull) {
-            std::fprintf(stderr, "FAIL [XrView]: unexpected window state (aff=0x%lX top=%d full=%d)\n",
-                         static_cast<unsigned long>(aff), initTopmost ? 1 : 0, initFull ? 1 : 0);
+        if (!hasChild || affInit == XrViewWindow::kWdaNone || !initTopmost || initFull) {
+            std::fprintf(stderr, "FAIL [XrView]: unexpected window state (child=%d aff=0x%lX top=%d full=%d)\n",
+                         hasChild ? 1 : 0, static_cast<unsigned long>(affInit), initTopmost ? 1 : 0, initFull ? 1 : 0);
             return 51;
         }
 
-        std::printf("PASS [XrView]: display parser, nonce check, fragmented Annex-B + MF H.264 decode (%ux%u), and preview window verified\n",
-                    decW, decH);
+        std::printf("PASS [XrView]: SPS/PPS/IDR parser, NV12 H.264 decode (%ux%u), MP4 passthrough recorder, and preview window verified\n",
+                    decNv12.width, decNv12.height);
     }
 
     // Display visibility safety failsafe state machine verification

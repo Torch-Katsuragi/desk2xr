@@ -48,7 +48,7 @@ if errorlevel 1 (
 )
 
 set "CL_COMMON=/nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src""
-set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib wtsapi32.lib userenv.lib"
+set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib wtsapi32.lib userenv.lib"
 set "LINK_COMMON=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%"
 
 set "ARM64_ERR=0"

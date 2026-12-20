@@ -192,6 +192,11 @@ class LauncherActivity : AppCompatActivity() {
         updateXrViewControlUi()
         updateHostTabsUi()
     }
+    private val xrViewNotifPermLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        proceedStartXrViewForCurrentHost()
+    }
     private val xrViewMediaProjLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -395,9 +400,6 @@ class LauncherActivity : AppCompatActivity() {
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
         XrViewShareController.removeListener(xrViewListener)
-        if (isFinishing) {
-            XrViewShareController.stop(this)
-        }
         XrDeveloperModeHelper.unregisterSettingsObserver(this, devModeObserver)
         devModeObserver = null
         wirelessPairWatcherCleanup?.invoke()
@@ -834,7 +836,7 @@ class LauncherActivity : AppCompatActivity() {
             onXrViewButtonClicked()
         }.apply {
             setOnLongClickListener {
-                showXrViewModePickerDialog(startAfterPick = XrViewShareController.isRunning)
+                openAppSettings("xr_view")
                 true
             }
         }
@@ -1455,29 +1457,6 @@ class LauncherActivity : AppCompatActivity() {
                         s.activeStreamStatusTitle,
                         StreamWindowRegistry.activeStreamsTelemetrySummary() ?: s.activeStreamNoneMsg
                     )
-                    val curXrMode = XrViewShareController.getCaptureMode(this@LauncherActivity)
-                    val xrModes = listOf(
-                        XrViewShareController.MODE_SINGLE_APP_NO_CAM,
-                        XrViewShareController.MODE_FULL_MR_OS,
-                        XrViewShareController.MODE_FULL_MR_ADB
-                    )
-                    addExpandableChoiceRow(
-                        id = "xr_view_mode",
-                        title = s.xrViewModeTitle,
-                        summary = xrViewModeLabel(curXrMode, s),
-                        choices = xrModes.map { mode ->
-                            ExpandableChoiceItem(
-                                title = xrViewModeLabel(mode, s),
-                                selected = (mode == curXrMode)
-                            ) {
-                                XrViewShareController.setCaptureMode(this@LauncherActivity, mode)
-                                rebuildAppSettingsPage(preserveNavigation = true)
-                                if (XrViewShareController.isRunning) {
-                                    startXrViewForCurrentHost(mode)
-                                }
-                            }
-                        }
-                    )
                 }
                 pane.addSection(s.appSettingsSecVirtual) {
                     addNavRow(
@@ -1488,6 +1467,7 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
             },
+            buildXrViewSettingsCategory(s),
             SettingsTwoPaneView.CategorySpec(
                 id = "audio_input",
                 icon = SettingsIcon.AUDIO,
@@ -2101,7 +2081,8 @@ class LauncherActivity : AppCompatActivity() {
             val isCur = (curKey == key && isCurrentHostConnected)
             val openCnt = StreamWindowRegistry.openCountForHost(key)
             val hasMediaOrInput = AudioBridge.isActiveForHost(key) ||
-                (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key))
+                (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) ||
+                XrViewShareController.isActiveForHost(key)
             val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
             val labelText = buildString {
                 append(disc.name)
@@ -3630,102 +3611,74 @@ class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun xrViewModeLabel(mode: String, s: AppStrings): String = when (mode) {
-        XrViewShareController.MODE_FULL_MR_OS -> s.xrViewModeFullMrOs
-        XrViewShareController.MODE_FULL_MR_ADB -> s.xrViewModeFullMrAdb
-        else -> s.xrViewModeSingleNoCam
+    private fun buildXrViewSettingsCategory(s: AppStrings): SettingsTwoPaneView.CategorySpec {
+        val xs = AppI18n.xrViewSettings(this)
+        val metrics = XrViewShareController.resolveDeviceCaptureMetrics(this)
+        val excl = XrViewShareController.getExcludeFromPcCapture(this)
+        val stopOff = XrViewShareController.getStopOnScreenOff(this)
+        val curKey = currentHostKey()
+        val catSummary = when {
+            XrViewShareController.isActiveForHost(curKey) ||
+                XrViewShareController.isActiveForOtherHost(curKey) ->
+                AppI18n.fmt(xs.catSummaryActiveFmt, XrViewShareController.currentHostName.ifEmpty { "PC" })
+            else -> AppI18n.fmt(xs.catSummaryIdleFmt, metrics.width, metrics.height, metrics.fps)
+        }
+        return SettingsTwoPaneView.CategorySpec(
+            id = "xr_view",
+            icon = SettingsIcon.XR_VIEW,
+            title = xs.catTitle,
+            summary = catSummary
+        ) { pane ->
+            pane.addSection(xs.secMain) {
+                val activeForCur = XrViewShareController.isActiveForHost(curKey)
+                val activeForOther = XrViewShareController.isActiveForOtherHost(curKey)
+                val actionTitle = when {
+                    activeForCur -> AppI18n.fmt(xs.statusActiveTitleFmt, XrViewShareController.currentHostName.ifEmpty { "PC" })
+                    activeForOther -> AppI18n.fmt(xs.statusOtherTitleFmt, XrViewShareController.currentHostName.ifEmpty { "PC" })
+                    else -> xs.statusIdleTitle
+                }
+                val actionSummary = when {
+                    activeForCur -> xs.statusActiveSummary
+                    activeForOther -> AppI18n.fmt(xs.statusOtherSummaryFmt, currentHost?.name ?: curKey)
+                    else -> xs.statusIdleSummary
+                }
+                addActionRow(
+                    title = actionTitle,
+                    summary = actionSummary,
+                    trailingText = if (activeForCur || activeForOther) s.xrViewStopBtn else "Start",
+                    destructive = activeForCur,
+                    enabled = activeForCur || activeForOther || (currentHost != null && isCurrentHostConnected)
+                ) {
+                    onXrViewButtonClicked()
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+
+                addSwitchRow(
+                    title = xs.stopOnScreenOffTitle,
+                    summary = xs.stopOnScreenOffSummary,
+                    checked = stopOff
+                ) { next ->
+                    XrViewShareController.setStopOnScreenOff(this@LauncherActivity, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+
+                addSwitchRow(
+                    title = xs.excludeCaptureTitle,
+                    summary = xs.excludeCaptureSummary,
+                    checked = excl
+                ) { next ->
+                    XrViewShareController.setExcludeFromPcCapture(this@LauncherActivity, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
+        }
     }
 
     private fun buildXrViewProjectionIntent(
         mpm: android.media.projection.MediaProjectionManager,
-        captureMode: String,
-    ): Intent {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            try {
-                val cfg = if (captureMode == XrViewShareController.MODE_SINGLE_APP_NO_CAM) {
-                    android.media.projection.MediaProjectionConfig.createConfigForUserChoice()
-                } else {
-                    android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
-                }
-                return mpm.createScreenCaptureIntent(cfg)
-            } catch (_: Throwable) {
-            }
-        }
-        return mpm.createScreenCaptureIntent()
-    }
+    ): Intent = mpm.createScreenCaptureIntent()
 
-    private fun showXrViewModePickerDialog(startAfterPick: Boolean) {
-        val s = AppI18n.s(this)
-        val modes = listOf(
-            XrViewShareController.MODE_SINGLE_APP_NO_CAM,
-            XrViewShareController.MODE_FULL_MR_OS,
-            XrViewShareController.MODE_FULL_MR_ADB
-        )
-        val currentMode = XrViewShareController.getCaptureMode(this)
-        var selectedMode = currentMode
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(8))
-        }
-        val hintView = TextView(this).apply {
-            text = s.xrViewModeDialogHint
-            textSize = 13f
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(12)
-            }
-        }
-        container.addView(hintView)
-
-        val radioGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        modes.forEachIndexed { idx, mode ->
-            val rb = RadioButton(this).apply {
-                id = idx + 1
-                text = xrViewModeLabel(mode, s)
-                textSize = 14f
-                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
-                setPadding(dp(8), dp(8), dp(4), dp(8))
-            }
-            radioGroup.addView(rb)
-            if (mode == currentMode) {
-                radioGroup.check(rb.id)
-            }
-        }
-        radioGroup.setOnCheckedChangeListener { _, checkedId ->
-            val idx = checkedId - 1
-            if (idx in modes.indices) {
-                selectedMode = modes[idx]
-            }
-        }
-        container.addView(radioGroup)
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle(s.xrViewModeTitle)
-            .setView(container)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                XrViewShareController.setCaptureMode(this, selectedMode)
-                if (isAppSettingsOpen) {
-                    rebuildAppSettingsPage(preserveNavigation = true)
-                }
-                if (startAfterPick) {
-                    startXrViewForCurrentHost(selectedMode)
-                }
-            }
-            .setNegativeButton(s.cancelBtn, null)
-            .show()
-    }
-
-    private fun startXrViewForCurrentHost(explicitMode: String? = null) {
+    private fun startXrViewForCurrentHost() {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -3733,43 +3686,46 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
-        val captureMode = explicitMode ?: XrViewShareController.getCaptureMode(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            val alreadyPrompted = prefs.getBoolean("xr_view_notif_perm_prompted", false)
+            if (!alreadyPrompted || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                prefs.edit().putBoolean("xr_view_notif_perm_prompted", true).apply()
+                xrViewNotifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        proceedStartXrViewForCurrentHost()
+    }
+
+    private fun proceedStartXrViewForCurrentHost() {
+        val s = AppI18n.s(this)
+        val ip = currentHost?.ip ?: lastConnectedIp
+        val token = currentToken()
+        if (ip.isEmpty() || token.isNullOrEmpty() || !isCurrentHostConnected) {
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         val hostKey = currentHostKey()
         val hostName = currentHost?.name ?: ip
-        val adbPortNeeded = (
-            captureMode == XrViewShareController.MODE_FULL_MR_ADB &&
-                ip != "127.0.0.1" &&
-                XrDeveloperModeHelper.isWirelessDebuggingEnabled(this)
-            )
-        scope.launch {
-            val adbPort = if (adbPortNeeded) {
-                withContext(Dispatchers.IO) {
-                    XrDeveloperModeHelper.discoverLocalAdbPort(this@LauncherActivity, timeoutMs = 450L)
-                }
-            } else {
-                0
-            }
-            if (isFinishing || isDestroyed) return@launch
-            XrViewShareController.start(
-                ctx = this@LauncherActivity,
-                ip = ip,
-                port = port,
-                token = token,
-                hostKey = hostKey,
-                hostName = hostName,
-                adbPort = adbPort,
-                captureMode = captureMode,
-                onNeedMediaProjection = { reqMode ->
-                    if (!isFinishing && !isDestroyed) {
-                        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
-                        if (mpm != null) {
-                            xrViewMediaProjLauncher.launch(buildXrViewProjectionIntent(mpm, reqMode))
-                        }
+        XrViewShareController.start(
+            ctx = this,
+            ip = ip,
+            port = port,
+            token = token,
+            hostKey = hostKey,
+            hostName = hostName,
+            onNeedMediaProjection = {
+                if (!isFinishing && !isDestroyed) {
+                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
+                    if (mpm != null) {
+                        xrViewMediaProjLauncher.launch(buildXrViewProjectionIntent(mpm))
                     }
                 }
-            )
-        }
+            }
+        )
     }
 
     private fun onXrViewButtonClicked() {
@@ -3797,16 +3753,6 @@ class LauncherActivity : AppCompatActivity() {
         }
         if (XrViewShareController.isRunning || XrViewShareController.isConnecting) {
             XrViewShareController.stop(this)
-            return
-        }
-        if (!XrViewShareController.hasChosenCaptureMode(this)) {
-            val ip = currentHost?.ip ?: lastConnectedIp
-            val token = currentToken()
-            if (ip.isEmpty() || token.isNullOrEmpty() || !isCurrentHostConnected) {
-                Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
-                return
-            }
-            showXrViewModePickerDialog(startAfterPick = true)
             return
         }
         startXrViewForCurrentHost()

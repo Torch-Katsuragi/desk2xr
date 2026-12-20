@@ -1,67 +1,54 @@
 package com.k_root.desk2xr
 
 import android.app.Activity
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import java.io.BufferedInputStream
 import java.io.File
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.concurrent.thread
 
 /**
- * Controls reverse streaming of XREAL AURA's Home Space composite to a paired Windows Host.
- * Strictly opt-in from AURA only: defaults to OFF on every session, never auto-restores,
- * and tears down on host disconnect, screen-off, heartbeat timeout, or PC preview window close.
+ * Controls reverse streaming of XREAL AURA's screen/space to a paired PC host via standard
+ * Android [android.media.projection.MediaProjection]. Strictly opt-in from AURA only:
+ * defaults to OFF on every session, never auto-restores, and works without Developer Mode.
  */
 object XrViewShareController {
     private const val TAG = "Desk2XR-XrView"
-    private const val LEASE_PREFIX = "xr_view_lease_"
     private const val LEASE_SUFFIX = ".txt"
     private const val PREFS_NAME = "desk2xr_prefs"
-    private const val KEY_CAPTURE_MODE = "xr_view_capture_mode"
-    private const val KEY_MODE_CHOSEN = "xr_view_mode_chosen"
-    private const val ADB_NOTIF_CHANNEL_ID = "desk2xr_xr_view"
-    private const val ADB_NOTIF_ID = 4103
 
-    const val MODE_SINGLE_APP_NO_CAM = "single_app"
-    const val MODE_FULL_MR_OS = "full_mr_os"
-    const val MODE_FULL_MR_ADB = "full_mr_adb"
+    private const val KEY_EXCLUDE_CAPTURE = "xr_view_exclude_capture"
+    private const val KEY_STOP_ON_SCREEN_OFF = "xr_view_stop_on_screen_off"
 
-    const val STREAM_WIDTH = 1920
-    const val STREAM_HEIGHT = 1200
-    const val STREAM_BITRATE = 12_000_000
+    const val DEFAULT_WIDTH = 1920
+    const val DEFAULT_HEIGHT = 1200
+    const val DEFAULT_DENSITY_DPI = 240
+    const val DEFAULT_FPS = 60
+    const val DEFAULT_BITRATE_BPS = 16_000_000
+
+    data class CaptureMetrics(
+        val width: Int,
+        val height: Int,
+        val densityDpi: Int,
+        val fps: Int,
+        val bitrateBps: Int,
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
-    private val secureRandom = SecureRandom()
     private val sessionGen = AtomicLong(0L)
     private val stopFlag = AtomicBoolean(true)
 
     @Volatile
     private var appCtx: Context? = null
-
-    @Volatile
-    private var activeAdbSocket: Socket? = null
-
-    @Volatile
-    private var adbThread: Thread? = null
 
     @Volatile
     private var screenOffReceiver: BroadcastReceiver? = null
@@ -87,6 +74,10 @@ object XrViewShareController {
         private set
 
     @Volatile
+    var liveExcludeFromPcCapture: Boolean = false
+        private set
+
+    @Volatile
     private var pendingGen: Long = 0L
 
     @Volatile
@@ -105,7 +96,10 @@ object XrViewShareController {
     private var pendingPushHostName: String = ""
 
     @Volatile
-    private var pendingCaptureMode: String = MODE_SINGLE_APP_NO_CAM
+    private var pendingMetrics: CaptureMetrics? = null
+
+    @Volatile
+    private var pendingExcludeCapture: Boolean = false
 
     fun addListener(l: () -> Unit) {
         listeners.add(l)
@@ -135,84 +129,74 @@ object XrViewShareController {
         return (isRunning || isConnecting) && currentHostId.isNotEmpty() && currentHostId != hostKey
     }
 
-    private fun normalizeCaptureMode(mode: String?): String = when (mode) {
-        MODE_FULL_MR_OS -> MODE_FULL_MR_OS
-        MODE_FULL_MR_ADB -> MODE_FULL_MR_ADB
-        else -> MODE_SINGLE_APP_NO_CAM
-    }
+    private fun prefs(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun getCaptureMode(ctx: Context): String {
-        val raw = ctx.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_CAPTURE_MODE, MODE_SINGLE_APP_NO_CAM)
-        return normalizeCaptureMode(raw)
-    }
-
-    fun hasChosenCaptureMode(ctx: Context): Boolean {
-        return ctx.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_MODE_CHOSEN, false)
-    }
-
-    fun setCaptureMode(ctx: Context, mode: String) {
-        val norm = normalizeCaptureMode(mode)
-        ctx.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_CAPTURE_MODE, norm)
-            .putBoolean(KEY_MODE_CHOSEN, true)
-            .apply()
-    }
-
-    private fun postAdbOngoingNotification(ctx: Context, hostName: String) {
-        try {
-            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val ch = NotificationChannel(
-                ADB_NOTIF_CHANNEL_ID,
-                "Desk2XR AURA View",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            nm.createNotificationChannel(ch)
-
-            val stopIntent = Intent(ctx, XrViewShareService::class.java).apply {
-                action = XrViewShareService.ACTION_STOP
-            }
-            val stopPending = PendingIntent.getService(
-                ctx,
-                ADB_NOTIF_ID,
-                stopIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val st = AppI18n.s(ctx)
-            val notif = NotificationCompat.Builder(ctx, ADB_NOTIF_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.presence_video_online)
-                .setContentTitle(st.xrViewNotifTitle)
-                .setContentText(AppI18n.fmt(st.xrViewNotifTextFmt, hostName))
-                .setOngoing(true)
-                .addAction(0, st.xrViewStopBtn, stopPending)
-                .build()
-            nm.notify(ADB_NOTIF_ID, notif)
-        } catch (_: Throwable) {
+    @Suppress("DEPRECATION")
+    fun resolveDeviceCaptureMetrics(ctx: Context): CaptureMetrics {
+        val dm = android.util.DisplayMetrics()
+        val displayMgr = ctx.getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
+        val display = displayMgr?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+        if (display != null) {
+            display.getRealMetrics(dm)
+        } else {
+            dm.setTo(ctx.resources.displayMetrics)
         }
-    }
-
-    private fun cancelAdbOngoingNotification(ctx: Context?) {
-        val app = ctx?.applicationContext ?: appCtx ?: return
-        try {
-            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            nm.cancel(ADB_NOTIF_ID)
-        } catch (_: Throwable) {
+        var w = if (dm.widthPixels > 0) dm.widthPixels else DEFAULT_WIDTH
+        var h = if (dm.heightPixels > 0) dm.heightPixels else DEFAULT_HEIGHT
+        val dpi = dm.densityDpi.coerceIn(120, 480)
+        // Guard against raw side-by-side stereo displays (e.g. 3840x1200 -> 1920x1200 single-eye).
+        if (w >= (h * 2.5f).toInt()) {
+            w /= 2
         }
+        val maxEdge = maxOf(w, h)
+        if (maxEdge > 1920) {
+            val scale = 1920.0 / maxEdge.toDouble()
+            w = (w * scale).toInt()
+            h = (h * scale).toInt()
+        }
+        w = (w and 1.inv()).coerceAtLeast(640)
+        h = (h and 1.inv()).coerceAtLeast(360)
+        val fps = DEFAULT_FPS
+        val bitrateBps = ((w.toLong() * h.toLong() * DEFAULT_BITRATE_BPS.toLong()) /
+            (DEFAULT_WIDTH.toLong() * DEFAULT_HEIGHT.toLong()))
+            .toInt()
+            .coerceIn(6_000_000, 24_000_000)
+        return CaptureMetrics(
+            width = w,
+            height = h,
+            densityDpi = dpi,
+            fps = fps,
+            bitrateBps = bitrateBps,
+        )
     }
 
+    fun getExcludeFromPcCapture(ctx: Context): Boolean {
+        val v = prefs(ctx).getBoolean(KEY_EXCLUDE_CAPTURE, false)
+        liveExcludeFromPcCapture = v
+        return v
+    }
+
+    fun setExcludeFromPcCapture(ctx: Context, exclude: Boolean) {
+        liveExcludeFromPcCapture = exclude
+        prefs(ctx).edit().putBoolean(KEY_EXCLUDE_CAPTURE, exclude).apply()
+    }
+
+    fun getStopOnScreenOff(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_STOP_ON_SCREEN_OFF, true)
+
+    fun setStopOnScreenOff(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_STOP_ON_SCREEN_OFF, enabled).apply()
+    }
+
+    // Best-effort cleanup of legacy lease files left by older app versions.
     fun cleanupStaleLeaseFile(ctx: Context) {
         try {
             val dir = ctx.getExternalFilesDir(null) ?: return
             val files = dir.listFiles() ?: return
-            for (f in files) {
+            for (f: File in files) {
                 if (f.name.startsWith("xr_view_lease") && f.name.endsWith(LEASE_SUFFIX)) {
                     try {
-                        f.writeText("")
                         f.delete()
                     } catch (_: Throwable) {
                     }
@@ -222,43 +206,6 @@ object XrViewShareController {
         }
     }
 
-    private fun deleteLeaseFileForNonce(ctx: Context, nonce: String) {
-        if (nonce.isEmpty()) return
-        try {
-            val f = File(ctx.getExternalFilesDir(null) ?: return, "$LEASE_PREFIX$nonce$LEASE_SUFFIX")
-            if (f.exists()) {
-                f.writeText("")
-                f.delete()
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun writeLeaseNonce(ctx: Context, nonce: String): Boolean {
-        return try {
-            val dir = ctx.getExternalFilesDir(null) ?: return false
-            if (!dir.exists()) dir.mkdirs()
-            val f = File(dir, "$LEASE_PREFIX$nonce$LEASE_SUFFIX")
-            f.writeText("$nonce\n")
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "writeLeaseNonce failed: ${t.message}")
-            false
-        }
-    }
-
-    private fun generateHexNonce32(): String {
-        val bytes = ByteArray(16)
-        secureRandom.nextBytes(bytes)
-        val sb = StringBuilder(32)
-        for (b in bytes) {
-            val v = b.toInt() and 0xFF
-            sb.append(Character.forDigit(v ushr 4, 16))
-            sb.append(Character.forDigit(v and 0x0F, 16))
-        }
-        return sb.toString()
-    }
-
     private fun ensureScreenOffReceiverRegistered(ctx: Context) {
         val app = ctx.applicationContext
         appCtx = app
@@ -266,8 +213,12 @@ object XrViewShareController {
         val recv = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                    Log.i(TAG, "Screen OFF detected — stopping AURA view stream")
-                    stop(app)
+                    if (getStopOnScreenOff(app)) {
+                        Log.i(TAG, "Screen OFF detected — stopping AURA view stream")
+                        stop(app)
+                    } else {
+                        Log.i(TAG, "Screen OFF detected — keeping AURA view stream active (setting OFF)")
+                    }
                 }
             }
         }
@@ -301,18 +252,19 @@ object XrViewShareController {
         token: String,
         hostKey: String,
         hostName: String,
-        adbPort: Int,
-        captureMode: String = getCaptureMode(ctx),
-        onNeedMediaProjection: (String) -> Unit,
+        onNeedMediaProjection: () -> Unit,
     ) {
         stop(ctx, silent = true)
 
-        val normMode = normalizeCaptureMode(captureMode)
+        val metrics = resolveDeviceCaptureMetrics(ctx)
+        val excl = getExcludeFromPcCapture(ctx)
+        liveExcludeFromPcCapture = excl
+
         val app = ctx.applicationContext
         appCtx = app
         val gen = sessionGen.incrementAndGet()
         stopFlag.set(false)
-        isConnecting = (normMode == MODE_FULL_MR_ADB)
+        isConnecting = true
         isRunning = false
         activeMode = ""
         currentHostId = hostKey
@@ -323,184 +275,26 @@ object XrViewShareController {
         pendingPushToken = token
         pendingPushHostKey = hostKey
         pendingPushHostName = hostName.ifEmpty { ip }
-        pendingCaptureMode = normMode
+        pendingMetrics = metrics
+        pendingExcludeCapture = excl
         notifyListeners()
 
-        if (normMode != MODE_FULL_MR_ADB) {
-            mainHandler.post {
-                if (sessionGen.get() == gen && pendingGen == gen && !stopFlag.get()) {
-                    onNeedMediaProjection(normMode)
-                }
+        mainHandler.post {
+            if (sessionGen.get() == gen && pendingGen == gen && !stopFlag.get()) {
+                onNeedMediaProjection()
             }
-            return
         }
-
-        thread(start = true, name = "Desk2XR-XrView-Adb") {
-            val nonce = generateHexNonce32()
-            val leaseWritten = writeLeaseNonce(app, nonce)
-            var sock: Socket? = null
-            var handoffToPush = false
-            var userStopped = false
-
-            try {
-                if (!leaseWritten) {
-                    handoffToPush = true
-                    return@thread
-                }
-                val s = Socket()
-                s.tcpNoDelay = true
-                sock = s
-                activeAdbSocket = s
-                if (stopFlag.get() || sessionGen.get() != gen) {
-                    userStopped = true
-                    return@thread
-                }
-                s.connect(InetSocketAddress(ip, port), 2500)
-                if (stopFlag.get() || sessionGen.get() != gen) {
-                    userStopped = true
-                    return@thread
-                }
-                // Allow up to 15s for host ADB mDNS connect + SurfaceFlinger + screenrecord warmup
-                s.soTimeout = 15000
-
-                val path = "/xr_view?mode=adb&cap=$normMode&nonce=$nonce&adb_port=$adbPort&w=$STREAM_WIDTH&h=$STREAM_HEIGHT&bitrate=$STREAM_BITRATE"
-                val req = buildString {
-                    append("GET ").append(path).append(" HTTP/1.1\r\n")
-                    append("Host: ").append(ip).append(":").append(port).append("\r\n")
-                    append("Authorization: Bearer ").append(token).append("\r\n")
-                    append("Connection: keep-alive\r\n\r\n")
-                }
-                val os = s.getOutputStream()
-                os.write(req.toByteArray(Charsets.UTF_8))
-                os.flush()
-
-                val bis = BufferedInputStream(s.getInputStream())
-                val statusLine = readHttpStatusLine(bis)
-                val headers = readHttpHeaders(bis)
-
-                if (stopFlag.get() || sessionGen.get() != gen) {
-                    userStopped = true
-                    return@thread
-                }
-
-                when {
-                    statusLine.contains(" 200 ") -> {
-                        activeMode = "adb"
-                        isConnecting = false
-                        isRunning = true
-                        ensureScreenOffReceiverRegistered(app)
-                        postAdbOngoingNotification(app, currentHostName)
-                        notifyListeners()
-                        val st = AppI18n.s(app)
-                        showToast(app, AppI18n.fmt(st.xrViewStartedAdbToastFmt, currentHostName))
-
-                        // Bidirectional keepalive & PC-initiated STOP watcher
-                        s.soTimeout = 900
-                        val buf = ByteArray(64)
-                        val hbByte = byteArrayOf(0x01)
-                        var stopTail = ""
-                        var lastHostRxMs = SystemClock.elapsedRealtime()
-                        var lastTxMs = lastHostRxMs
-                        while (!stopFlag.get() && sessionGen.get() == gen) {
-                            val nowMs = SystemClock.elapsedRealtime()
-                            if (nowMs - lastTxMs >= 900L) {
-                                os.write(hbByte)
-                                os.flush()
-                                lastTxMs = nowMs
-                            }
-                            val n = try {
-                                bis.read(buf)
-                            } catch (_: java.net.SocketTimeoutException) {
-                                if (SystemClock.elapsedRealtime() - lastHostRxMs >= 3500L) {
-                                    Log.i(TAG, "Host heartbeat timeout in ADB XR view mode")
-                                    break
-                                }
-                                continue
-                            }
-                            if (n <= 0) break
-                            lastHostRxMs = SystemClock.elapsedRealtime()
-                            stopTail += String(buf, 0, n, Charsets.US_ASCII)
-                            if (stopTail.contains("STOP")) break
-                            if (stopTail.length > 3) {
-                                stopTail = stopTail.takeLast(3)
-                            }
-                        }
-                    }
-                    statusLine.contains(" 404 ") -> {
-                        val st = AppI18n.s(app)
-                        showToast(app, st.xrViewHostUnsupportedToast)
-                    }
-                    statusLine.contains(" 409 ") -> {
-                        val errBody = readSmallBody(bis, headers)
-                        val errTag = extractJsonErrorTag(errBody)
-                        if (errTag == "decoder_unavailable") {
-                            val st = AppI18n.s(app)
-                            showToast(app, AppI18n.fmt(st.xrViewFailedToastFmt, errTag))
-                        } else {
-                            handoffToPush = true
-                        }
-                    }
-                    else -> {
-                        val errBody = readSmallBody(bis, headers)
-                        val errTag = extractJsonErrorTag(errBody).ifEmpty { statusLine.ifEmpty { "http_error" } }
-                        val st = AppI18n.s(app)
-                        showToast(app, AppI18n.fmt(st.xrViewFailedToastFmt, errTag))
-                    }
-                }
-            } catch (t: Throwable) {
-                if (!stopFlag.get() && sessionGen.get() == gen) {
-                    Log.w(TAG, "ADB XR view stream ended: ${t.message}")
-                    if (!isRunning && t is java.net.SocketTimeoutException) {
-                        handoffToPush = true
-                    } else if (!isRunning) {
-                        val st = AppI18n.s(app)
-                        showToast(app, AppI18n.fmt(st.xrViewFailedToastFmt, t.javaClass.simpleName))
-                    }
-                }
-            } finally {
-                // Only remove this specific session's lease file so rapid reconnect never races
-                deleteLeaseFileForNonce(app, nonce)
-                cancelAdbOngoingNotification(app)
-                try {
-                    sock?.close()
-                } catch (_: Throwable) {
-                }
-                if (activeAdbSocket === sock) {
-                    activeAdbSocket = null
-                }
-                val wasRunning = isRunning
-                if (sessionGen.get() == gen) {
-                    isConnecting = false
-                    isRunning = false
-                    activeMode = ""
-                    if (handoffToPush && !stopFlag.get() && !userStopped && pendingGen == gen) {
-                        notifyListeners()
-                        mainHandler.post {
-                            if (sessionGen.get() == gen && pendingGen == gen && !stopFlag.get()) {
-                                onNeedMediaProjection(MODE_FULL_MR_OS)
-                            }
-                        }
-                    } else {
-                        clearPendingPush()
-                        currentHostId = ""
-                        currentHostName = ""
-                        unregisterScreenOffReceiver(app)
-                        notifyListeners()
-                        if (wasRunning && !stopFlag.get()) {
-                            showToast(app, AppI18n.s(app).xrViewStoppedToast)
-                        }
-                    }
-                }
-            }
-        }.also { adbThread = it }
     }
 
     fun onMediaProjectionResult(ctx: Context, resultCode: Int, data: Intent?) {
         val app = ctx.applicationContext
         appCtx = app
         val curGen = sessionGen.get()
+        val metrics = pendingMetrics
+        val excl = pendingExcludeCapture
         if (resultCode != Activity.RESULT_OK ||
             data == null ||
+            metrics == null ||
             stopFlag.get() ||
             pendingGen != curGen ||
             pendingPushIp.isEmpty() ||
@@ -516,16 +310,16 @@ object XrViewShareController {
         val token = pendingPushToken
         val hKey = pendingPushHostKey
         val hName = pendingPushHostName
-        val capMode = pendingCaptureMode
         clearPendingPush()
 
         val gen = sessionGen.incrementAndGet()
         stopFlag.set(false)
         isConnecting = true
         isRunning = false
-        activeMode = "push"
+        activeMode = ""
         currentHostId = hKey
         currentHostName = hName
+        liveExcludeFromPcCapture = excl
         ensureScreenOffReceiverRegistered(app)
         notifyListeners()
 
@@ -538,7 +332,12 @@ object XrViewShareController {
             putExtra(XrViewShareService.EXTRA_HOST_TOKEN, token)
             putExtra(XrViewShareService.EXTRA_HOST_ID, hKey)
             putExtra(XrViewShareService.EXTRA_HOST_NAME, hName)
-            putExtra(XrViewShareService.EXTRA_CAPTURE_MODE, capMode)
+            putExtra(XrViewShareService.EXTRA_WIDTH, metrics.width)
+            putExtra(XrViewShareService.EXTRA_HEIGHT, metrics.height)
+            putExtra(XrViewShareService.EXTRA_DENSITY_DPI, metrics.densityDpi)
+            putExtra(XrViewShareService.EXTRA_FPS, metrics.fps)
+            putExtra(XrViewShareService.EXTRA_BITRATE_BPS, metrics.bitrateBps)
+            putExtra(XrViewShareService.EXTRA_EXCLUDE_CAPTURE, excl)
             putExtra(XrViewShareService.EXTRA_SESSION_GEN, gen)
         }
         ContextCompat.startForegroundService(app, svcIntent)
@@ -548,7 +347,6 @@ object XrViewShareController {
         if (sessionGen.get() != gen || stopFlag.get()) return
         isConnecting = false
         isRunning = true
-        activeMode = "push"
         currentHostName = hostName
         notifyListeners()
         appCtx?.let { app ->
@@ -569,7 +367,12 @@ object XrViewShareController {
         notifyListeners()
         appCtx?.let { app ->
             if (!errorDetail.isNullOrEmpty() && !stopFlag.get()) {
-                showToast(app, AppI18n.fmt(AppI18n.s(app).xrViewFailedToastFmt, errorDetail))
+                val msg = if (errorDetail.contains(" 404 ")) {
+                    AppI18n.s(app).xrViewHostUnsupportedToast
+                } else {
+                    AppI18n.fmt(AppI18n.s(app).xrViewFailedToastFmt, errorDetail)
+                }
+                showToast(app, msg)
             } else if (wasRunning && !stopFlag.get()) {
                 showToast(app, AppI18n.s(app).xrViewStoppedToast)
             }
@@ -584,7 +387,8 @@ object XrViewShareController {
         pendingPushToken = ""
         pendingPushHostKey = ""
         pendingPushHostName = ""
-        pendingCaptureMode = MODE_SINGLE_APP_NO_CAM
+        pendingMetrics = null
+        pendingExcludeCapture = false
     }
 
     private fun clearStateAfterCancel(ctx: Context) {
@@ -606,25 +410,7 @@ object XrViewShareController {
         sessionGen.incrementAndGet()
         clearPendingPush()
 
-        val adbSock = activeAdbSocket
-        activeAdbSocket = null
-        if (adbSock != null) {
-            thread(start = true, name = "Desk2XR-XrView-Close") {
-                try {
-                    adbSock.getOutputStream().write("STOP".toByteArray(Charsets.US_ASCII))
-                    adbSock.getOutputStream().flush()
-                } catch (_: Throwable) {
-                }
-                try {
-                    adbSock.close()
-                } catch (_: Throwable) {
-                }
-            }
-        }
-
         if (app != null) {
-            cleanupStaleLeaseFile(app)
-            cancelAdbOngoingNotification(app)
             unregisterScreenOffReceiver(app)
             try {
                 app.stopService(Intent(app, XrViewShareService::class.java))
@@ -641,53 +427,5 @@ object XrViewShareController {
         if (!silent && wasActive && app != null) {
             showToast(app, AppI18n.s(app).xrViewStoppedToast)
         }
-    }
-
-    private fun readHttpStatusLine(bis: BufferedInputStream): String {
-        val sb = StringBuilder()
-        while (sb.length < 1024) {
-            val b = bis.read()
-            if (b < 0) break
-            if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
-        }
-        return sb.toString()
-    }
-
-    private fun readHttpHeaders(bis: BufferedInputStream): Map<String, String> {
-        val map = HashMap<String, String>()
-        val line = StringBuilder()
-        while (true) {
-            line.clear()
-            while (line.length < 4096) {
-                val b = bis.read()
-                if (b < 0) return map
-                if (b == '\n'.code) break
-                if (b != '\r'.code) line.append(b.toChar())
-            }
-            if (line.isEmpty()) return map
-            val idx = line.indexOf(':')
-            if (idx > 0) {
-                map[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
-            }
-        }
-    }
-
-    private fun readSmallBody(bis: BufferedInputStream, headers: Map<String, String>): String {
-        val cl = headers["content-length"]?.toIntOrNull() ?: return ""
-        if (cl <= 0 || cl > 4096) return ""
-        val buf = ByteArray(cl)
-        var off = 0
-        while (off < cl) {
-            val n = bis.read(buf, off, cl - off)
-            if (n <= 0) break
-            off += n
-        }
-        return String(buf, 0, off, Charsets.UTF_8)
-    }
-
-    private fun extractJsonErrorTag(json: String): String {
-        val m = Regex("\"error\"\\s*:\\s*\"([^\"]{1,64})\"").find(json)
-        return m?.groupValues?.getOrNull(1) ?: ""
     }
 }

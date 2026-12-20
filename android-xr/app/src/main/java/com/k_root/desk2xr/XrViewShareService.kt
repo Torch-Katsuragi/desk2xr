@@ -27,14 +27,13 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
- * Foreground MediaProjection fallback service used when Developer Options / ADB is unavailable.
+ * Foreground MediaProjection service streaming AURA's view to a paired PC host over HTTP KDV1.
  * Each session owns an isolated [SessionResources] object released strictly by its own worker thread.
  */
 class XrViewShareService : Service() {
@@ -45,6 +44,8 @@ class XrViewShareService : Service() {
         private const val KDV1_MAGIC = 0x4B445631
         private const val KDV_FLAG_KEYFRAME = 0x0001
         private const val KDV_FLAG_STOP = 0x0010
+        private const val KDV_FLAG_XRVIEW_EXCL_CAPTURE = 0x0040
+        private const val KDV_FLAG_XRVIEW_EXCL_VALID = 0x0080
 
         const val ACTION_START = "com.k_root.desk2xr.action.START_XR_VIEW"
         const val ACTION_STOP = "com.k_root.desk2xr.action.STOP_XR_VIEW"
@@ -55,7 +56,12 @@ class XrViewShareService : Service() {
         const val EXTRA_HOST_TOKEN = "host_token"
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_HOST_NAME = "host_name"
-        const val EXTRA_CAPTURE_MODE = "capture_mode"
+        const val EXTRA_WIDTH = "stream_width"
+        const val EXTRA_HEIGHT = "stream_height"
+        const val EXTRA_DENSITY_DPI = "stream_density_dpi"
+        const val EXTRA_FPS = "stream_fps"
+        const val EXTRA_BITRATE_BPS = "stream_bitrate_bps"
+        const val EXTRA_EXCLUDE_CAPTURE = "exclude_capture"
         const val EXTRA_SESSION_GEN = "session_gen"
     }
 
@@ -149,7 +155,13 @@ class XrViewShareService : Service() {
         val hostPort = intent.getIntExtra(EXTRA_HOST_PORT, Desk2XRProtocol.DEFAULT_TCP_PORT)
         val token = intent.getStringExtra(EXTRA_HOST_TOKEN) ?: ""
         val hostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: hostIp
-        val captureMode = intent.getStringExtra(EXTRA_CAPTURE_MODE) ?: XrViewShareController.MODE_SINGLE_APP_NO_CAM
+        val width = (intent.getIntExtra(EXTRA_WIDTH, XrViewShareController.DEFAULT_WIDTH).coerceIn(640, 3840) and 1.inv())
+        val height = (intent.getIntExtra(EXTRA_HEIGHT, XrViewShareController.DEFAULT_HEIGHT).coerceIn(360, 2400) and 1.inv())
+        val densityDpi = intent.getIntExtra(EXTRA_DENSITY_DPI, XrViewShareController.DEFAULT_DENSITY_DPI).coerceIn(120, 480)
+        val fps = intent.getIntExtra(EXTRA_FPS, XrViewShareController.DEFAULT_FPS).coerceIn(15, 72)
+        val bitrateBps = intent.getIntExtra(EXTRA_BITRATE_BPS, XrViewShareController.DEFAULT_BITRATE_BPS)
+            .coerceIn(2_000_000, 40_000_000)
+        val initialExclude = intent.getBooleanExtra(EXTRA_EXCLUDE_CAPTURE, false)
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE)
         val gen = intent.getLongExtra(EXTRA_SESSION_GEN, 0L)
 
@@ -175,7 +187,6 @@ class XrViewShareService : Service() {
             return START_NOT_STICKY
         }
 
-        // Stop any previous worker cleanly and join briefly before launching the new worker
         stopAndJoinPreviousWorker()
 
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
@@ -203,7 +214,20 @@ class XrViewShareService : Service() {
             activeGen = gen
             activeSession = res
             workerThread = thread(start = true, name = "Desk2XR-XrView-Push-$gen") {
-                runPushLoop(res, cbHandler, hostIp, hostPort, token, hostName, captureMode)
+                runPushLoop(
+                    res = res,
+                    cbHandler = cbHandler,
+                    hostIp = hostIp,
+                    hostPort = hostPort,
+                    token = token,
+                    hostName = hostName,
+                    width = width,
+                    height = height,
+                    densityDpi = densityDpi,
+                    fps = fps,
+                    bitrateBps = bitrateBps,
+                    initialExclude = initialExclude,
+                )
             }
         }
 
@@ -226,6 +250,47 @@ class XrViewShareService : Service() {
         }
     }
 
+    private fun configureAvcEncoder(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        useLowLatencyHints: Boolean,
+    ): MediaCodec {
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            if (useLowLatencyHints) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
+        }
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return codec
+        } catch (t: Throwable) {
+            try {
+                codec.release()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
+    }
+
+    private fun currentExcludeFlags(): Int {
+        val excl = XrViewShareController.liveExcludeFromPcCapture
+        return KDV_FLAG_XRVIEW_EXCL_VALID or (if (excl) KDV_FLAG_XRVIEW_EXCL_CAPTURE else 0)
+    }
+
     private fun runPushLoop(
         res: SessionResources,
         cbHandler: Handler,
@@ -233,7 +298,12 @@ class XrViewShareService : Service() {
         hostPort: Int,
         token: String,
         hostName: String,
-        captureMode: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        fps: Int,
+        bitrateBps: Int,
+        initialExclude: Boolean,
     ) {
         var errorDetail: String? = null
         var csdBytes: ByteArray? = null
@@ -248,9 +318,13 @@ class XrViewShareService : Service() {
 
             val os = BufferedOutputStream(sock.getOutputStream(), 65536)
             val req = buildString {
-                append("GET /xr_view?mode=push&cap=").append(URLEncoder.encode(captureMode, "UTF-8"))
-                append("&w=").append(XrViewShareController.STREAM_WIDTH)
-                append("&h=").append(XrViewShareController.STREAM_HEIGHT).append(" HTTP/1.1\r\n")
+                append("GET /xr_view?mode=push")
+                append("&w=").append(width)
+                append("&h=").append(height)
+                append("&fps=").append(fps)
+                append("&bitrate=").append(bitrateBps)
+                append("&excl=").append(if (initialExclude) "1" else "0")
+                append(" HTTP/1.1\r\n")
                 append("Host: ").append(hostIp).append(":").append(hostPort).append("\r\n")
                 append("Authorization: Bearer ").append(token).append("\r\n")
                 append("Connection: keep-alive\r\n\r\n")
@@ -286,29 +360,22 @@ class XrViewShareService : Service() {
                 res.requestStop()
             }
 
-            val fmt = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC,
-                XrViewShareController.STREAM_WIDTH,
-                XrViewShareController.STREAM_HEIGHT
-            ).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, XrViewShareController.STREAM_BITRATE)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            val codec = try {
+                configureAvcEncoder(width, height, fps, bitrateBps, useLowLatencyHints = true)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Low-latency encoder config rejected (${t.message}), retrying standard config")
+                configureAvcEncoder(width, height, fps, bitrateBps, useLowLatencyHints = false)
             }
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             res.mediaCodec = codec
-            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surf = codec.createInputSurface()
             res.inputSurface = surf
             codec.start()
 
             val vd = res.projection.createVirtualDisplay(
                 "Desk2XR-XrView",
-                XrViewShareController.STREAM_WIDTH,
-                XrViewShareController.STREAM_HEIGHT,
-                240,
+                width,
+                height,
+                densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 surf,
                 null,
@@ -321,23 +388,27 @@ class XrViewShareService : Service() {
             val bufInfo = MediaCodec.BufferInfo()
             val hdrBuf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             var lastTxMs = SystemClock.elapsedRealtime()
+            var lastSentExcl = initialExclude
 
             while (!res.stopping.get() && XrViewShareController.isCurrentGeneration(gen)) {
                 val idx = codec.dequeueOutputBuffer(bufInfo, 50_000L)
                 if (idx == MediaCodec.INFO_TRY_AGAIN_LATER || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val nowMs = SystemClock.elapsedRealtime()
-                    if (nowMs - lastTxMs >= 1000L) {
+                    val curExcl = XrViewShareController.liveExcludeFromPcCapture
+                    val exclChanged = (curExcl != lastSentExcl)
+                    if (exclChanged || nowMs - lastTxMs >= 1000L) {
                         hdrBuf.clear()
                         hdrBuf.putInt(KDV1_MAGIC)
-                        hdrBuf.putShort(0)
-                        hdrBuf.putShort(0)
-                        hdrBuf.putShort(0)
+                        hdrBuf.putShort(currentExcludeFlags().toShort())
+                        hdrBuf.putShort(width.toShort())
+                        hdrBuf.putShort(height.toShort())
                         hdrBuf.putShort(0)
                         hdrBuf.putLong(0L)
                         hdrBuf.putInt(0)
                         os.write(hdrBuf.array())
                         os.flush()
                         lastTxMs = nowMs
+                        lastSentExcl = curExcl
                     }
                     continue
                 }
@@ -363,11 +434,13 @@ class XrViewShareService : Service() {
                                 chunk
                             }
 
+                            val curExcl = XrViewShareController.liveExcludeFromPcCapture
+                            val flags = (if (isKey) KDV_FLAG_KEYFRAME else 0) or currentExcludeFlags()
                             hdrBuf.clear()
                             hdrBuf.putInt(KDV1_MAGIC)
-                            hdrBuf.putShort(if (isKey) KDV_FLAG_KEYFRAME.toShort() else 0)
-                            hdrBuf.putShort(XrViewShareController.STREAM_WIDTH.toShort())
-                            hdrBuf.putShort(XrViewShareController.STREAM_HEIGHT.toShort())
+                            hdrBuf.putShort(flags.toShort())
+                            hdrBuf.putShort(width.toShort())
+                            hdrBuf.putShort(height.toShort())
                             hdrBuf.putShort(0)
                             hdrBuf.putLong(bufInfo.presentationTimeUs)
                             hdrBuf.putInt(payload.size)
@@ -375,6 +448,7 @@ class XrViewShareService : Service() {
                             os.write(payload)
                             os.flush()
                             lastTxMs = SystemClock.elapsedRealtime()
+                            lastSentExcl = curExcl
                         }
                     }
                 } finally {
