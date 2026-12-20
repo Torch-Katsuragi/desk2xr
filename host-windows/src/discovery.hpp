@@ -154,6 +154,30 @@ inline bool is_tailscale_cgnat_ip(const std::string& ip) {
     return (hostOrder & 0xFFC00000u) == 0x64400000u;
 }
 
+inline std::vector<std::string> pick_pairing_qr_ips(const std::vector<std::string>& effectiveIps) {
+    std::vector<std::string> picked;
+    std::string topLan;
+    std::string topTs;
+    for (const auto& ip : effectiveIps) {
+        if (is_tailscale_cgnat_ip(ip)) {
+            if (topTs.empty()) topTs = ip;
+        } else {
+            if (topLan.empty()) topLan = ip;
+        }
+    }
+    if (!topLan.empty()) picked.push_back(topLan);
+    if (!topTs.empty() && std::find(picked.begin(), picked.end(), topTs) == picked.end()) {
+        picked.push_back(topTs);
+    }
+    for (const auto& ip : effectiveIps) {
+        if (picked.size() >= 2) break;
+        if (std::find(picked.begin(), picked.end(), ip) == picked.end()) {
+            picked.push_back(ip);
+        }
+    }
+    return picked;
+}
+
 inline std::string ipv4_list_to_json(const std::vector<std::string>& ips) {
     std::ostringstream oss;
     oss << "[";

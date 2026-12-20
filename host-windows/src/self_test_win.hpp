@@ -1541,6 +1541,15 @@ inline int run_self_test() {
         std::printf("PASS [AbrInstantRecovery]: FG 50Mbps -> BG 12Mbps -> instant FG 50Mbps recovery verified\n");
     }
 
+    {
+        auto picked = pick_pairing_qr_ips({ "10.0.0.10", "10.0.1.20", "100.90.1.2" });
+        if (picked.size() != 2 || picked[0] != "10.0.0.10" || picked[1] != "100.90.1.2") {
+            std::fprintf(stderr, "FAIL [PairingQrIps]: pick_pairing_qr_ips must keep top LAN + Tailscale IP\n");
+            return 87;
+        }
+        std::printf("PASS [PairingQrIps]: QR LAN+Tailscale IP selection verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

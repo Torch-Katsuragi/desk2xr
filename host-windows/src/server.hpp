@@ -172,10 +172,9 @@ public:
             std::lock_guard<std::mutex> lock(m_cfgMutex);
             otk = m_oneTimeKey;
         }
-        auto addrs = get_local_ipv4_addresses();
+        auto addrs = pick_pairing_qr_ips(get_local_ipv4_addresses());
         std::string ipCsv;
-        size_t maxIps = std::min<size_t>(2, addrs.size());
-        for (size_t i = 0; i < maxIps; ++i) {
+        for (size_t i = 0; i < addrs.size(); ++i) {
             if (i > 0) ipCsv.push_back(',');
             ipCsv += addrs[i];
         }

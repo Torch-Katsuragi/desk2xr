@@ -693,8 +693,16 @@ object HostDiscovery {
 
     suspend fun probeSavedHostFast(host: SavedHost, timeoutMs: Int = 650): DiscoveredHost? = withContext(Dispatchers.IO) {
         val (tsAddrs, lanAddrs) = host.addresses.distinct().partition { isTailscaleOrCgnatAddress(it) }
+        fun matchesSavedHost(h: DiscoveredHost?): DiscoveredHost? =
+            h?.takeIf { host.hostId.startsWith("ip:") || it.hostId == host.hostId }
+
+        // Check USB loopback first so USB-connected hosts never launch unnecessary LAN/Tailscale probe sockets.
+        val usbHit = matchesSavedHost(probeUsbFast(host.hostId, host.port))
+        if (usbHit != null) {
+            return@withContext usbHit
+        }
+
         coroutineScope {
-            val usbJob = async { probeUsbFast(host.hostId, host.port) }
             val lanJobs = lanAddrs.map { addr ->
                 async {
                     Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, timeoutMs)
@@ -704,16 +712,6 @@ object HostDiscovery {
                 async {
                     Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, maxOf(timeoutMs, 2500))
                 }
-            }
-
-            fun matchesSavedHost(h: DiscoveredHost?): DiscoveredHost? =
-                h?.takeIf { host.hostId.startsWith("ip:") || it.hostId == host.hostId }
-
-            val usbHit = matchesSavedHost(usbJob.await())
-            if (usbHit != null) {
-                lanJobs.forEach { it.cancel() }
-                tsJobs.forEach { it.cancel() }
-                return@coroutineScope usbHit
             }
 
             val lanHit = lanJobs.awaitAll()

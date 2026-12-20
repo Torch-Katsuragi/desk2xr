@@ -164,6 +164,7 @@ class LauncherActivity : AppCompatActivity() {
     private var pendingImePickerOnResume = false
     private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pendingOnlineRescan = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastSourcesSyncMs = 0L
     private val restoringHostKeys = HashSet<String>()
     private val autoKbAttemptedTransportIsUsb = HashMap<String, Boolean>()
@@ -1668,11 +1669,13 @@ class LauncherActivity : AppCompatActivity() {
                         statusText.text = s.rescanningPcs
                         scope.launch {
                             val allSaved = HostStore.loadAll(prefs)
-                            discoveredHosts = HostDiscovery.discoverAll(
+                            val found = HostDiscovery.discoverAll(
                                 this@LauncherActivity,
                                 allSaved,
                                 includeSubnetSweepFallback = true
                             )
+                            syncDiscoveredAddressesToSavedHosts(found)
+                            discoveredHosts = found
                             rebuildAppSettingsPage(preserveNavigation = true)
                         }
                     }
@@ -2022,11 +2025,29 @@ class LauncherActivity : AppCompatActivity() {
         } ?: candidates.first()
     }
 
+    private fun syncDiscoveredAddressesToSavedHosts(found: List<DiscoveredHost>) {
+        if (found.isEmpty()) return
+        val savedById = HostStore.loadAll(prefs).associateBy { it.hostId }
+        for (disc in found) {
+            val sh = savedById[disc.hostId] ?: continue
+            val tok = sh.token
+            if (tok.isNullOrEmpty()) continue
+            val hasNewAddr = disc.addresses.any { it !in sh.addresses } ||
+                (disc.ip.isNotEmpty() && disc.ip !in sh.addresses && !HostStore.isLoopbackAddress(disc.ip))
+            if (hasNewAddr) {
+                HostStore.upsertHost(prefs, disc, tok, setAsLast = false)
+            }
+        }
+    }
+
     private fun refreshOnlineHostsQuietly(
         includeSubnetSweep: Boolean = false,
         unicastSavedOnly: Boolean = false,
     ) {
-        if (!onlineScanInFlight.compareAndSet(false, true)) return
+        if (!onlineScanInFlight.compareAndSet(false, true)) {
+            pendingOnlineRescan.set(true)
+            return
+        }
         scope.launch {
             try {
                 val allSaved = HostStore.loadAll(prefs)
@@ -2039,6 +2060,7 @@ class LauncherActivity : AppCompatActivity() {
                         includeSubnetSweepFallback = includeSubnetSweep
                     )
                 }
+                syncDiscoveredAddressesToSavedHosts(found)
                 discoveredHosts = found
                 isInitialHostSearching = false
                 updateHostTabsUi()
@@ -2054,6 +2076,12 @@ class LauncherActivity : AppCompatActivity() {
             } catch (_: Exception) {
             } finally {
                 onlineScanInFlight.set(false)
+                if (pendingOnlineRescan.compareAndSet(true, false)) {
+                    refreshOnlineHostsQuietly(
+                        includeSubnetSweep = false,
+                        unicastSavedOnly = StreamWindowRegistry.activeHostKeys().isNotEmpty() || isCurrentHostConnected
+                    )
+                }
             }
         }
     }
@@ -2780,6 +2808,7 @@ class LauncherActivity : AppCompatActivity() {
 
             val allSaved = HostStore.loadAll(prefs)
             val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = true)
+            syncDiscoveredAddressesToSavedHosts(found)
             discoveredHosts = found
             isInitialHostSearching = false
 
