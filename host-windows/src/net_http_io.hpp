@@ -42,6 +42,17 @@ struct HostConfig {
     std::string ui_lang = "auto";
     bool allow_lock_screen_input = true;
     std::vector<std::string> paired_tokens;
+    std::string media_hub_token;
+    uint16_t media_hub_port = 49164u;
+    int xr_audio_mix_mode = 0;   // legacy compatibility: 0=App+Mic, 1=App, 2=Mic, 3=App+Mic+PC, 4=Mute
+    int xr_av_offset_ms = 40;    // -100..200 ms fine-tune offset for legacy mic
+    int xr_vol_aura_app = 100;   // 0..200%
+    int xr_vol_aura_mic = 100;   // 0..200%
+    int xr_vol_pc_audio = 100;   // 0..200%
+    bool xr_mute_aura_app = false;
+    bool xr_mute_aura_mic = false;
+    bool xr_mute_pc_audio = true;
+    bool xr_mixer_open = true;
     std::string config_path;
 };
 
@@ -136,7 +147,18 @@ inline std::string format_host_config_json(const HostConfig& cfg) {
         if (i > 0) oss << ", ";
         oss << "\"" << json_escape(cfg.paired_tokens[i]) << "\"";
     }
-    oss << "]\n}\n";
+    oss << "],\n"
+        << "  \"media_hub_token\": \"" << json_escape(cfg.media_hub_token) << "\",\n"
+        << "  \"media_hub_port\": " << cfg.media_hub_port << ",\n"
+        << "  \"xr_audio_mix_mode\": " << cfg.xr_audio_mix_mode << ",\n"
+        << "  \"xr_av_offset_ms\": " << cfg.xr_av_offset_ms << ",\n"
+        << "  \"xr_vol_aura_app\": " << cfg.xr_vol_aura_app << ",\n"
+        << "  \"xr_vol_aura_mic\": " << cfg.xr_vol_aura_mic << ",\n"
+        << "  \"xr_vol_pc_audio\": " << cfg.xr_vol_pc_audio << ",\n"
+        << "  \"xr_mute_aura_app\": " << (cfg.xr_mute_aura_app ? "true" : "false") << ",\n"
+        << "  \"xr_mute_aura_mic\": " << (cfg.xr_mute_aura_mic ? "true" : "false") << ",\n"
+        << "  \"xr_mute_pc_audio\": " << (cfg.xr_mute_pc_audio ? "true" : "false") << ",\n"
+        << "  \"xr_mixer_open\": " << (cfg.xr_mixer_open ? "true" : "false") << "\n}\n";
     return oss.str();
 }
 
@@ -178,6 +200,7 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
     cfg.host_id = random_hex(16);
     cfg.server_name = get_computer_name_utf8();
     cfg.pairing_pin = pinOverride.empty() ? random_pin_6() : pinOverride;
+    cfg.media_hub_token = random_hex(16);
 
     std::string existingContent;
     bool loadedExisting = false;
@@ -195,6 +218,25 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
         std::string lang = extract_json_str_val(existingContent, "ui_lang");
         if (!lang.empty()) cfg.ui_lang = lang;
         cfg.allow_lock_screen_input = extract_json_bool(existingContent, "allow_lock_screen_input", true);
+        std::string mtok = extract_json_str_val(existingContent, "media_hub_token");
+        if (mtok.size() >= 16) cfg.media_hub_token = mtok;
+        int mport = extract_json_int(existingContent, "media_hub_port", 49164);
+        if (mport >= 1024 && mport <= 65535) cfg.media_hub_port = static_cast<uint16_t>(mport);
+        cfg.xr_audio_mix_mode = std::clamp(extract_json_int(existingContent, "xr_audio_mix_mode", 0), 0, 4);
+        cfg.xr_av_offset_ms = std::clamp(extract_json_int(existingContent, "xr_av_offset_ms", 40), -100, 200);
+        if (existingContent.find("\"xr_vol_aura_app\"") == std::string::npos) {
+            cfg.xr_mute_aura_app = (cfg.xr_audio_mix_mode == 2 || cfg.xr_audio_mix_mode == 4);
+            cfg.xr_mute_aura_mic = (cfg.xr_audio_mix_mode == 1 || cfg.xr_audio_mix_mode == 4);
+            cfg.xr_mute_pc_audio = (cfg.xr_audio_mix_mode != 3);
+        } else {
+            cfg.xr_vol_aura_app = std::clamp(extract_json_int(existingContent, "xr_vol_aura_app", 100), 0, 200);
+            cfg.xr_vol_aura_mic = std::clamp(extract_json_int(existingContent, "xr_vol_aura_mic", 100), 0, 200);
+            cfg.xr_vol_pc_audio = std::clamp(extract_json_int(existingContent, "xr_vol_pc_audio", 100), 0, 200);
+            cfg.xr_mute_aura_app = extract_json_bool(existingContent, "xr_mute_aura_app", false);
+            cfg.xr_mute_aura_mic = extract_json_bool(existingContent, "xr_mute_aura_mic", false);
+            cfg.xr_mute_pc_audio = extract_json_bool(existingContent, "xr_mute_pc_audio", true);
+            cfg.xr_mixer_open = extract_json_bool(existingContent, "xr_mixer_open", true);
+        }
         if (pinOverride.empty()) {
             std::string pin = extract_json_str_val(existingContent, "pairing_pin");
             if (pin.size() == 6) cfg.pairing_pin = pin;

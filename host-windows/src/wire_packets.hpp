@@ -58,5 +58,11 @@ inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;
 inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN_CANCELLED = 0x0020u;
 inline constexpr uint16_t KDV_FLAG_XRVIEW_EXCL_CAPTURE     = 0x0040u;
 inline constexpr uint16_t KDV_FLAG_XRVIEW_EXCL_VALID       = 0x0080u;
+// When set on KDV1 over /xr_view?mode=push:
+//   width    = sample rate Hz (48000)
+//   height   = channel count (2 = stereo interleaved PCM16LE, 1 = mono PCM16LE)
+//   reserved = source bitmask (0x0001 = AudioPlaybackCapture, 0x0002 = AURA Mic)
+//   pts_us   = CLOCK_MONOTONIC timestamp in microseconds (matches MediaCodec video pts_us)
+inline constexpr uint16_t KDV_FLAG_XRVIEW_AUDIO_PCM        = 0x0400u;
 
 } // namespace desk2xr

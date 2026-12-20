@@ -37,9 +37,11 @@ public:
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
               VideoCodecPref codecPref,
-              uint32_t maxEdge = 0) {
+              uint32_t maxEdge = 0,
+              bool broadcastCbrClosedGop = false) {
         shutdown();
         if (!d3dDevice || !d3dContext) return false;
+        m_broadcastMode = broadcastCbrClosedGop;
 
         m_dll = LoadLibraryW(L"nvEncodeAPI64.dll");
         if (!m_dll) return false;
@@ -199,7 +201,7 @@ public:
         m_bitrate = std::max<uint32_t>(1000000, newBitrate);
         m_fps = std::max<uint32_t>(1, newFps);
 
-        apply_rc_params(m_encodeConfig, m_bitrate, m_fps, m_isHevc);
+        apply_rc_params(m_encodeConfig, m_bitrate, m_fps, m_isHevc, m_broadcastMode);
         m_initParams.frameRateNum = m_fps;
         m_initParams.frameRateDen = 1;
 
@@ -430,7 +432,19 @@ private:
         return SUCCEEDED(m_videoCtx->VideoProcessorBlt(m_vp.get(), m_vpOutView.get(), 0, 1, &stream));
     }
 
-    static void apply_rc_params(NV_ENC_CONFIG& cfg, uint32_t bitrate, uint32_t fps, bool isHevc) {
+    static void apply_rc_params(NV_ENC_CONFIG& cfg, uint32_t bitrate, uint32_t fps, bool isHevc, bool broadcastMode = false) {
+        if (broadcastMode) {
+            cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+            cfg.rcParams.averageBitRate = bitrate;
+            cfg.rcParams.maxBitRate = bitrate;
+            cfg.rcParams.vbvBufferSize = bitrate * 2u;
+            cfg.rcParams.vbvInitialDelay = bitrate;
+            cfg.rcParams.zeroReorderDelay = 1;
+            cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+            cfg.rcParams.enableMinQP = 0;
+            cfg.rcParams.enableAQ = 1;
+            return;
+        }
         cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         cfg.rcParams.averageBitRate = std::max<uint32_t>(1000000u, static_cast<uint32_t>(static_cast<uint64_t>(bitrate) * 3ULL / 4ULL));
         cfg.rcParams.maxBitRate = bitrate;
@@ -472,8 +486,8 @@ private:
         m_encodeConfig = presetCfg.presetCfg;
         m_encodeConfig.version = NV_ENC_CONFIG_VER;
         m_encodeConfig.frameIntervalP = 1;
-        m_encodeConfig.gopLength = NVENC_INFINITE_GOPLENGTH;
-        apply_rc_params(m_encodeConfig, m_bitrate, m_fps, useHevc || useAv1);
+        m_encodeConfig.gopLength = m_broadcastMode ? (m_fps * 2u) : NVENC_INFINITE_GOPLENGTH;
+        apply_rc_params(m_encodeConfig, m_bitrate, m_fps, useHevc || useAv1, m_broadcastMode);
 
         if (useAv1) {
             m_encodeConfig.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
@@ -513,12 +527,12 @@ private:
         } else {
             m_encodeConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             auto& h264 = m_encodeConfig.encodeCodecConfig.h264Config;
-            h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            h264.idrPeriod = m_broadcastMode ? (m_fps * 2u) : NVENC_INFINITE_GOPLENGTH;
             h264.repeatSPSPPS = 1;
-            h264.sliceMode = 3;
-            h264.sliceModeData = 4;
+            h264.sliceMode = m_broadcastMode ? 0 : 3;
+            h264.sliceModeData = m_broadcastMode ? 0 : 4;
             h264.chromaFormatIDC = 1;
-            h264.maxNumRefFrames = 1;
+            h264.maxNumRefFrames = m_broadcastMode ? 2 : 1;
             h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
             h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
             h264.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
@@ -621,6 +635,7 @@ private:
     bool m_use10BitSurface = false;
     bool m_useVp = false;
     bool m_firstFrame = true;
+    bool m_broadcastMode = false;
     std::atomic<bool> m_forceIdr{ false };
 };
 
@@ -639,14 +654,15 @@ public:
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
               VideoCodecPref codecPref,
-              const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0) {
+              const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0,
+              bool broadcastCbrClosedGop = false) {
         shutdown();
-        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, maxEdge)) {
+        if (m_nvenc.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, maxEdge, broadcastCbrClosedGop)) {
             m_useNvenc = true;
             return true;
         }
         m_nvenc.shutdown();
-        if (m_mf.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, adapterLuid, maxEdge)) {
+        if (m_mf.init(d3dDevice, d3dContext, srcW, srcH, fps, bitrate, codecPref, adapterLuid, maxEdge, broadcastCbrClosedGop)) {
             m_useNvenc = false;
             return true;
         }

@@ -1,28 +1,38 @@
 package com.k_root.desk2xr
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
@@ -46,6 +56,9 @@ class XrViewShareService : Service() {
         private const val KDV_FLAG_STOP = 0x0010
         private const val KDV_FLAG_XRVIEW_EXCL_CAPTURE = 0x0040
         private const val KDV_FLAG_XRVIEW_EXCL_VALID = 0x0080
+        private const val KDV_FLAG_XRVIEW_AUDIO_PCM = 0x0400
+        private const val AUDIO_SRC_PLAYBACK = 0x0001
+        private const val AUDIO_SRC_MIC = 0x0002
 
         const val ACTION_START = "com.k_root.desk2xr.action.START_XR_VIEW"
         const val ACTION_STOP = "com.k_root.desk2xr.action.STOP_XR_VIEW"
@@ -73,6 +86,8 @@ class XrViewShareService : Service() {
         val stopping = AtomicBoolean(false)
         @Volatile var socket: Socket? = null
         @Volatile var readerThread: Thread? = null
+        @Volatile var audioThread: Thread? = null
+        @Volatile var audioRecord: AudioRecord? = null
         @Volatile var virtualDisplay: VirtualDisplay? = null
         @Volatile var mediaCodec: MediaCodec? = null
         @Volatile var inputSurface: Surface? = null
@@ -88,6 +103,17 @@ class XrViewShareService : Service() {
 
         fun releaseAll() {
             stopping.set(true)
+            AudioBridge.setXrViewMicTapListener(null)
+            AudioBridge.setXrViewOtherSpeakerTap(null)
+            try {
+                audioRecord?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                audioRecord?.release()
+            } catch (_: Throwable) {
+            }
+            audioRecord = null
             try {
                 virtualDisplay?.release()
             } catch (_: Throwable) {
@@ -154,6 +180,7 @@ class XrViewShareService : Service() {
         val hostIp = intent.getStringExtra(EXTRA_HOST_IP) ?: ""
         val hostPort = intent.getIntExtra(EXTRA_HOST_PORT, Desk2XRProtocol.DEFAULT_TCP_PORT)
         val token = intent.getStringExtra(EXTRA_HOST_TOKEN) ?: ""
+        val hostId = intent.getStringExtra(EXTRA_HOST_ID) ?: ""
         val hostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: hostIp
         val width = (intent.getIntExtra(EXTRA_WIDTH, XrViewShareController.DEFAULT_WIDTH).coerceIn(640, 3840) and 1.inv())
         val height = (intent.getIntExtra(EXTRA_HEIGHT, XrViewShareController.DEFAULT_HEIGHT).coerceIn(360, 2400) and 1.inv())
@@ -220,6 +247,7 @@ class XrViewShareService : Service() {
                     hostIp = hostIp,
                     hostPort = hostPort,
                     token = token,
+                    hostId = hostId,
                     hostName = hostName,
                     width = width,
                     height = height,
@@ -265,6 +293,13 @@ class XrViewShareService : Service() {
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
             if (useLowLatencyHints) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                val level = if (width.toLong() * height.toLong() > 1920L * 1088L) {
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel5
+                } else {
+                    MediaCodecInfo.CodecProfileLevel.AVCLevel42
+                }
+                setInteger(MediaFormat.KEY_LEVEL, level)
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -297,6 +332,7 @@ class XrViewShareService : Service() {
         hostIp: String,
         hostPort: Int,
         token: String,
+        hostId: String,
         hostName: String,
         width: Int,
         height: Int,
@@ -317,6 +353,7 @@ class XrViewShareService : Service() {
             res.socket = sock
 
             val os = BufferedOutputStream(sock.getOutputStream(), 65536)
+            val txLock = Any()
             val req = buildString {
                 append("GET /xr_view?mode=push")
                 append("&w=").append(width)
@@ -327,6 +364,7 @@ class XrViewShareService : Service() {
                 append(" HTTP/1.1\r\n")
                 append("Host: ").append(hostIp).append(":").append(hostPort).append("\r\n")
                 append("Authorization: Bearer ").append(token).append("\r\n")
+                append("X-Desk2XR-XrView-Client-Caps: audio1,stat1,idr1\r\n")
                 append("Connection: keep-alive\r\n\r\n")
             }
             os.write(req.toByteArray(Charsets.UTF_8))
@@ -334,15 +372,18 @@ class XrViewShareService : Service() {
 
             val bis = BufferedInputStream(sock.getInputStream())
             val statusLine = readLineAscii(bis)
-            skipHeaders(bis)
+            val respHeaders = readHeadersMap(bis)
             if (!statusLine.contains(" 200 ")) {
                 errorDetail = statusLine.ifEmpty { "http_error" }
                 return
             }
+            val hostCaps = respHeaders["x-desk2xr-xrview-caps"].orEmpty().lowercase()
+            val hostHasAudio1 = hostCaps.contains("audio1")
 
             sock.soTimeout = 0
             res.readerThread = thread(start = true, name = "Desk2XR-XrView-Rx-$gen") {
-                val buf = ByteArray(64)
+                val buf = ByteArray(128)
+                var lineAcc = ""
                 var stopTail = ""
                 while (!res.stopping.get() && XrViewShareController.isCurrentGeneration(gen)) {
                     val n = try {
@@ -351,11 +392,37 @@ class XrViewShareService : Service() {
                         -1
                     }
                     if (n <= 0) break
-                    stopTail += String(buf, 0, n, Charsets.US_ASCII)
+                    val chunkStr = String(buf, 0, n, Charsets.US_ASCII)
+                    stopTail += chunkStr
                     if (stopTail.contains("STOP")) break
                     if (stopTail.length > 3) {
                         stopTail = stopTail.takeLast(3)
                     }
+                    lineAcc += chunkStr
+                    var nlIdx = lineAcc.indexOf('\n')
+                    while (nlIdx >= 0) {
+                        val line = lineAcc.substring(0, nlIdx).trim()
+                        lineAcc = lineAcc.substring(nlIdx + 1)
+                        when {
+                            line == "STOP" -> {
+                                res.requestStop()
+                                break
+                            }
+                            line == "IDR" -> {
+                                try {
+                                    res.mediaCodec?.setParameters(Bundle().apply {
+                                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                    })
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            line.startsWith("STAT ") -> {
+                                updateNotificationForRemoteStat(hostName, line)
+                            }
+                        }
+                        nlIdx = lineAcc.indexOf('\n')
+                    }
+                    if (lineAcc.length > 256) lineAcc = ""
                 }
                 res.requestStop()
             }
@@ -385,6 +452,14 @@ class XrViewShareService : Service() {
 
             XrViewShareController.onPushServiceRunning(gen, hostName)
 
+            // Phase P3: Unified AudioPlaybackCapture (excluding our own UID) + other connected hosts' speaker tap + shared AudioBridge mic tap
+            if (hostHasAudio1 &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) {
+                startUnifiedAudioThread(res, gen, os, txLock, hostId, hostIp, token)
+            }
+
             val bufInfo = MediaCodec.BufferInfo()
             val hdrBuf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             var lastTxMs = SystemClock.elapsedRealtime()
@@ -397,16 +472,18 @@ class XrViewShareService : Service() {
                     val curExcl = XrViewShareController.liveExcludeFromPcCapture
                     val exclChanged = (curExcl != lastSentExcl)
                     if (exclChanged || nowMs - lastTxMs >= 1000L) {
-                        hdrBuf.clear()
-                        hdrBuf.putInt(KDV1_MAGIC)
-                        hdrBuf.putShort(currentExcludeFlags().toShort())
-                        hdrBuf.putShort(width.toShort())
-                        hdrBuf.putShort(height.toShort())
-                        hdrBuf.putShort(0)
-                        hdrBuf.putLong(0L)
-                        hdrBuf.putInt(0)
-                        os.write(hdrBuf.array())
-                        os.flush()
+                        synchronized(txLock) {
+                            hdrBuf.clear()
+                            hdrBuf.putInt(KDV1_MAGIC)
+                            hdrBuf.putShort(currentExcludeFlags().toShort())
+                            hdrBuf.putShort(width.toShort())
+                            hdrBuf.putShort(height.toShort())
+                            hdrBuf.putShort(0)
+                            hdrBuf.putLong(0L)
+                            hdrBuf.putInt(0)
+                            os.write(hdrBuf.array())
+                            os.flush()
+                        }
                         lastTxMs = nowMs
                         lastSentExcl = curExcl
                     }
@@ -436,17 +513,19 @@ class XrViewShareService : Service() {
 
                             val curExcl = XrViewShareController.liveExcludeFromPcCapture
                             val flags = (if (isKey) KDV_FLAG_KEYFRAME else 0) or currentExcludeFlags()
-                            hdrBuf.clear()
-                            hdrBuf.putInt(KDV1_MAGIC)
-                            hdrBuf.putShort(flags.toShort())
-                            hdrBuf.putShort(width.toShort())
-                            hdrBuf.putShort(height.toShort())
-                            hdrBuf.putShort(0)
-                            hdrBuf.putLong(bufInfo.presentationTimeUs)
-                            hdrBuf.putInt(payload.size)
-                            os.write(hdrBuf.array())
-                            os.write(payload)
-                            os.flush()
+                            synchronized(txLock) {
+                                hdrBuf.clear()
+                                hdrBuf.putInt(KDV1_MAGIC)
+                                hdrBuf.putShort(flags.toShort())
+                                hdrBuf.putShort(width.toShort())
+                                hdrBuf.putShort(height.toShort())
+                                hdrBuf.putShort(0)
+                                hdrBuf.putLong(bufInfo.presentationTimeUs)
+                                hdrBuf.putInt(payload.size)
+                                os.write(hdrBuf.array())
+                                os.write(payload)
+                                os.flush()
+                            }
                             lastTxMs = SystemClock.elapsedRealtime()
                             lastSentExcl = curExcl
                         }
@@ -457,16 +536,18 @@ class XrViewShareService : Service() {
             }
 
             try {
-                hdrBuf.clear()
-                hdrBuf.putInt(KDV1_MAGIC)
-                hdrBuf.putShort(KDV_FLAG_STOP.toShort())
-                hdrBuf.putShort(0)
-                hdrBuf.putShort(0)
-                hdrBuf.putShort(0)
-                hdrBuf.putLong(0L)
-                hdrBuf.putInt(0)
-                os.write(hdrBuf.array())
-                os.flush()
+                synchronized(txLock) {
+                    hdrBuf.clear()
+                    hdrBuf.putInt(KDV1_MAGIC)
+                    hdrBuf.putShort(KDV_FLAG_STOP.toShort())
+                    hdrBuf.putShort(0)
+                    hdrBuf.putShort(0)
+                    hdrBuf.putShort(0)
+                    hdrBuf.putLong(0L)
+                    hdrBuf.putInt(0)
+                    os.write(hdrBuf.array())
+                    os.flush()
+                }
             } catch (_: Throwable) {
             }
         } catch (t: Throwable) {
@@ -476,6 +557,10 @@ class XrViewShareService : Service() {
             }
         } finally {
             res.releaseAll()
+            try {
+                res.audioThread?.join(250L)
+            } catch (_: Throwable) {
+            }
             try {
                 res.readerThread?.join(250L)
             } catch (_: Throwable) {
@@ -494,6 +579,364 @@ class XrViewShareService : Service() {
                 stopSelf()
             }
         }
+    }
+
+    private class OtherHostStereoRing(private val capacityFrames: Int = 9600) {
+        private val lock = Any()
+        private val buf = ShortArray(capacityFrames * 2)
+        private var wrFrame = 0
+        private var rdFrame = 0
+        private var availFrames = 0
+        private var primed = false
+        private var lastL = 0
+        private var lastR = 0
+        @Volatile
+        var lastWriteUptimeMs: Long = 0L
+
+        fun pushPcm16LeStereo(bytes: ByteArray, byteLen: Int) {
+            val frames = byteLen / 4
+            if (frames <= 0) return
+            val nowMs = SystemClock.uptimeMillis()
+            synchronized(lock) {
+                if (lastWriteUptimeMs > 0L && (nowMs - lastWriteUptimeMs) > 250L) {
+                    wrFrame = 0
+                    rdFrame = 0
+                    availFrames = 0
+                    primed = false
+                    lastL = 0
+                    lastR = 0
+                }
+                lastWriteUptimeMs = nowMs
+                var b = 0
+                for (i in 0 until frames) {
+                    if (b + 3 >= byteLen) break
+                    val l = ((bytes[b].toInt() and 0xFF) or (bytes[b + 1].toInt() shl 8)).toShort()
+                    val r = ((bytes[b + 2].toInt() and 0xFF) or (bytes[b + 3].toInt() shl 8)).toShort()
+                    b += 4
+                    val wOff = wrFrame * 2
+                    buf[wOff] = l
+                    buf[wOff + 1] = r
+                    wrFrame = (wrFrame + 1) % capacityFrames
+                    if (availFrames < capacityFrames) {
+                        availFrames++
+                    } else {
+                        rdFrame = (rdFrame + 1) % capacityFrames
+                    }
+                }
+                // Cap accumulated drift backlog: >100ms -> trim down to 50ms cushion
+                if (availFrames > 4800) {
+                    val drop = availFrames - 2400
+                    rdFrame = (rdFrame + drop) % capacityFrames
+                    availFrames = 2400
+                }
+            }
+        }
+
+        fun mixInto(accumFloat: FloatArray, frames: Int): Boolean {
+            synchronized(lock) {
+                if (!primed) {
+                    if (availFrames < 1440) return false // 30ms jitter cushion
+                    primed = true
+                }
+                var mixedAny = false
+                for (f in 0 until frames) {
+                    val dstIdx = f * 2
+                    if (availFrames > 0) {
+                        val rOff = rdFrame * 2
+                        val l = buf[rOff].toInt()
+                        val r = buf[rOff + 1].toInt()
+                        rdFrame = (rdFrame + 1) % capacityFrames
+                        availFrames--
+                        accumFloat[dstIdx] += l.toFloat()
+                        accumFloat[dstIdx + 1] += r.toFloat()
+                        lastL = l
+                        lastR = r
+                        mixedAny = true
+                    } else {
+                        // Fade out smoothly over 16 frames on underrun to avoid clicks
+                        val remain = frames - f
+                        val fadeLen = minOf(16, remain)
+                        for (k in 0 until fadeLen) {
+                            val g = 1.0f - (k.toFloat() / fadeLen.toFloat())
+                            val fi = (f + k) * 2
+                            accumFloat[fi] += lastL.toFloat() * g
+                            accumFloat[fi + 1] += lastR.toFloat() * g
+                        }
+                        lastL = 0
+                        lastR = 0
+                        primed = false
+                        break
+                    }
+                }
+                return mixedAny
+            }
+        }
+    }
+
+    private fun startUnifiedAudioThread(
+        res: SessionResources,
+        gen: Long,
+        os: BufferedOutputStream,
+        txLock: Any,
+        targetHostId: String,
+        targetHostIp: String,
+        targetToken: String,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        res.audioThread = thread(start = true, name = "Desk2XR-XrView-Audio-$gen") {
+            val sampleRate = 48000
+            val framesPerChunk = 960 // 20ms stereo @ 48kHz
+            val stereoBytes = framesPerChunk * 2 * 2
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(stereoBytes * 4)
+
+            val micLock = Any()
+            val micRing = ShortArray(sampleRate / 2) // 500ms mono ring
+            var micWr = 0
+            var micRd = 0
+            var micAvail = 0
+            val micLastUptimeMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+            val otherRings = java.util.concurrent.ConcurrentHashMap<String, OtherHostStereoRing>()
+
+            AudioBridge.setXrViewOtherSpeakerTap { sHostKey, sIp, sTok, pcmBytes, byteLen ->
+                if (res.stopping.get() || byteLen < 4) return@setXrViewOtherSpeakerTap
+                // Strictly exclude the receiving PC so its own audio is never echoed back via AURA
+                val isSelf = (targetHostId.isNotEmpty() && sHostKey == targetHostId) ||
+                    (targetToken.isNotEmpty() && sTok == targetToken) ||
+                    (targetHostId.isEmpty() && targetHostIp.isNotEmpty() && sIp == targetHostIp)
+                if (isSelf) return@setXrViewOtherSpeakerTap
+                val ring = otherRings[sHostKey] ?: run {
+                    if (otherRings.size >= 8) return@setXrViewOtherSpeakerTap
+                    otherRings.computeIfAbsent(sHostKey) { OtherHostStereoRing() }
+                }
+                ring.pushPcm16LeStereo(pcmBytes, byteLen)
+            }
+
+            AudioBridge.setXrViewMicTapListener { frameBytes, offset, monoSamples ->
+                if (res.stopping.get() || monoSamples <= 0) return@setXrViewMicTapListener
+                synchronized(micLock) {
+                    var idx = offset
+                    for (i in 0 until monoSamples) {
+                        if (idx + 1 >= frameBytes.size) break
+                        val lo = frameBytes[idx].toInt() and 0xFF
+                        val hi = frameBytes[idx + 1].toInt() shl 8
+                        val s = (hi or lo).toShort()
+                        micRing[micWr] = s
+                        micWr = (micWr + 1) % micRing.size
+                        if (micAvail < micRing.size) {
+                            micAvail++
+                        } else {
+                            micRd = (micRd + 1) % micRing.size
+                        }
+                        idx += 2
+                    }
+                    micLastUptimeMs.set(SystemClock.uptimeMillis())
+                }
+            }
+
+            var rec: AudioRecord? = null
+            try {
+                // Critical: exclude our own UID so Desk2XR's receiving PC speaker AudioTrack is never echoed back!
+                val capCfg = AudioPlaybackCaptureConfiguration.Builder(res.projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .excludeUid(Process.myUid())
+                    .build()
+
+                val audioFmt = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .build()
+
+                rec = AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(capCfg)
+                    .setAudioFormat(audioFmt)
+                    .setBufferSizeInBytes(minBuf)
+                    .build()
+                res.audioRecord = rec
+                rec.startRecording()
+
+                val pcmShorts = ShortArray(framesPerChunk * 2)
+                val mixAcc = FloatArray(framesPerChunk * 2)
+                val outPayload = ByteArray(stereoBytes)
+                val micOutPayload = ByteArray(framesPerChunk * 2 * 2)
+                val hdrBuf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+                val ts = AudioTimestamp()
+
+                while (!res.stopping.get() && XrViewShareController.isCurrentGeneration(gen)) {
+                    val readShorts = rec.read(pcmShorts, 0, pcmShorts.size, AudioRecord.READ_BLOCKING)
+                    if (readShorts <= 0) continue
+                    val gotFrames = readShorts / 2
+                    if (gotFrames <= 0) continue
+
+                    // Mix audio from other connected Desk2XR hosts (excluding the receiving PC) into AURA App playback
+                    if (otherRings.isNotEmpty()) {
+                        val sampleCount = gotFrames * 2
+                        for (i in 0 until sampleCount) {
+                            mixAcc[i] = pcmShorts[i].toFloat()
+                        }
+                        val nowUptime = SystemClock.uptimeMillis()
+                        var mixedAnyOther = false
+                        val it = otherRings.entries.iterator()
+                        while (it.hasNext()) {
+                            val entry = it.next()
+                            val ring = entry.value
+                            val ageMs = nowUptime - ring.lastWriteUptimeMs
+                            if (ageMs <= 400L) {
+                                if (ring.mixInto(mixAcc, gotFrames)) {
+                                    mixedAnyOther = true
+                                }
+                            } else if (ageMs > 5000L) {
+                                it.remove()
+                            }
+                        }
+                        if (mixedAnyOther) {
+                            for (i in 0 until sampleCount) {
+                                var v = mixAcc[i]
+                                val av = kotlin.math.abs(v)
+                                if (av > 26000.0f) {
+                                    val sgn = if (v >= 0.0f) 1.0f else -1.0f
+                                    v = sgn * (26000.0f + 6767.0f * kotlin.math.tanh((av - 26000.0f) / 6767.0f))
+                                }
+                                pcmShorts[i] = v.toInt().coerceIn(-32768, 32767).toShort()
+                            }
+                        }
+                    }
+
+                    val ptsUs = try {
+                        if (rec.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS && ts.nanoTime > 0L) {
+                            ts.nanoTime / 1000L
+                        } else {
+                            SystemClock.elapsedRealtimeNanos() / 1000L
+                        }
+                    } catch (_: Throwable) {
+                        SystemClock.elapsedRealtimeNanos() / 1000L
+                    }
+
+                    // 1. Send AURA app playback + other connected hosts (stereo, AUDIO_SRC_PLAYBACK = 0x0001)
+                    val payloadBytes = gotFrames * 4
+                    var b = 0
+                    for (i in 0 until gotFrames * 2) {
+                        val s = pcmShorts[i].toInt()
+                        outPayload[b++] = (s and 0xFF).toByte()
+                        outPayload[b++] = ((s ushr 8) and 0xFF).toByte()
+                    }
+
+                    // 2. Drain pure AURA mic tap (mono, AUDIO_SRC_MIC = 0x0002) separately for independent PC mixer control
+                    var micCount = 0
+                    synchronized(micLock) {
+                        val maxMic = framesPerChunk * 2
+                        while (micAvail > 0 && micCount < maxMic) {
+                            val ms = micRing[micRd].toInt()
+                            micRd = (micRd + 1) % micRing.size
+                            micAvail--
+                            val mb = micCount * 2
+                            micOutPayload[mb] = (ms and 0xFF).toByte()
+                            micOutPayload[mb + 1] = ((ms ushr 8) and 0xFF).toByte()
+                            micCount++
+                        }
+                    }
+                    val micBytes = micCount * 2
+
+                    synchronized(txLock) {
+                        hdrBuf.clear()
+                        hdrBuf.putInt(KDV1_MAGIC)
+                        hdrBuf.putShort(KDV_FLAG_XRVIEW_AUDIO_PCM.toShort())
+                        hdrBuf.putShort(sampleRate.toShort())
+                        hdrBuf.putShort(2) // stereo
+                        hdrBuf.putShort(AUDIO_SRC_PLAYBACK.toShort())
+                        hdrBuf.putLong(ptsUs)
+                        hdrBuf.putInt(payloadBytes)
+                        os.write(hdrBuf.array())
+                        os.write(outPayload, 0, payloadBytes)
+
+                        if (micBytes > 0) {
+                            hdrBuf.clear()
+                            hdrBuf.putInt(KDV1_MAGIC)
+                            hdrBuf.putShort(KDV_FLAG_XRVIEW_AUDIO_PCM.toShort())
+                            hdrBuf.putShort(sampleRate.toShort())
+                            hdrBuf.putShort(1) // mono
+                            hdrBuf.putShort(AUDIO_SRC_MIC.toShort())
+                            hdrBuf.putLong(ptsUs)
+                            hdrBuf.putInt(micBytes)
+                            os.write(hdrBuf.array())
+                            os.write(micOutPayload, 0, micBytes)
+                        }
+                        os.flush()
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!res.stopping.get()) {
+                    Log.w(TAG, "Unified audio capture unavailable: ${t.message}")
+                }
+            } finally {
+                AudioBridge.setXrViewOtherSpeakerTap(null)
+                AudioBridge.setXrViewMicTapListener(null)
+                try {
+                    rec?.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    rec?.release()
+                } catch (_: Throwable) {
+                }
+                if (res.audioRecord === rec) res.audioRecord = null
+            }
+        }
+    }
+
+    private fun updateNotificationForRemoteStat(hostName: String, statLine: String) {
+        try {
+            val isRec = statLine.contains("REC=1")
+            val isLive = statLine.contains("LIVE=1")
+            val isAi = statLine.contains("AI=1")
+            val badges = buildList {
+                if (isLive) add("LIVE")
+                if (isRec) add("REC")
+                if (isAi) add("AI")
+            }
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            val st = AppI18n.s(this)
+            val title = if (badges.isNotEmpty()) {
+                "[${badges.joinToString(" · ")}] ${st.xrViewNotifTitle}"
+            } else {
+                st.xrViewNotifTitle
+            }
+            val stopIntent = Intent(this, XrViewShareService::class.java).apply { action = ACTION_STOP }
+            val stopPending = PendingIntent.getService(
+                this, 0, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.presence_video_online)
+                .setContentTitle(title)
+                .setContentText(AppI18n.fmt(st.xrViewNotifTextFmt, hostName))
+                .setOngoing(true)
+                .addAction(0, st.xrViewStopBtn, stopPending)
+                .build()
+            nm.notify(NOTIF_ID, notif)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun readHeadersMap(bis: BufferedInputStream): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        while (true) {
+            val line = readLineAscii(bis)
+            if (line.isEmpty()) break
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val k = line.substring(0, colon).trim().lowercase()
+                val v = line.substring(colon + 1).trim()
+                map[k] = v
+            }
+        }
+        return map
     }
 
     private fun startsWithSps(data: ByteArray): Boolean {

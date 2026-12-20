@@ -25,6 +25,9 @@
 #include "logger_win.hpp"
 #include "text_json_win.hpp"
 #include "vdd_config_win.hpp"
+#include "vcam_shared_win.hpp"
+#include "vcam_host_win.hpp"
+#include "xr_broadcast_audio_win.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1657,6 +1660,13 @@ inline int run_system_service() {
 
         ensure_vdd_extra_resolutions_xml(true);
 
+        VcamGlobalShmServiceHolder vcamShmHolder;
+        if (vcamShmHolder.open_or_create()) {
+            DESK2XR_LOG_INFO("[service] Virtual camera shared memory active (%ls)", kVcamShmGlobalName);
+        } else {
+            DESK2XR_LOG_WARN("[service] Failed to create virtual camera shared memory");
+        }
+
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
 
@@ -1876,6 +1886,19 @@ inline bool install_system_service() {
     wchar_t exePath[MAX_PATH]{};
     DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return false;
+    {
+        std::wstring exeDir(exePath, n);
+        size_t sl = exeDir.find_last_of(L"\\/");
+        if (sl != std::wstring::npos) {
+            std::wstring vcamDll = exeDir.substr(0, sl + 1) + L"desk2xr-vcam.dll";
+            if (register_vcam_com_server_hklm(vcamDll)) {
+                DESK2XR_LOG_INFO("[service] Registered virtual camera COM server: %ls", vcamDll.c_str());
+            } else {
+                DESK2XR_LOG_INFO("[service] desk2xr-vcam.dll not registered (missing or denied): %ls", vcamDll.c_str());
+            }
+        }
+    }
+    install_broadcast_virtual_audio_device();
     std::wstring binPath = L"\"" + std::wstring(exePath, n) + L"\" --service";
 
     SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
@@ -1970,6 +1993,8 @@ inline bool request_service_launch_user_host(bool showUi) {
 }
 
 inline bool uninstall_system_service() {
+    unregister_vcam_com_server_hklm();
+    uninstall_broadcast_virtual_audio_device();
     HANDLE hStop = OpenEventW(EVENT_MODIFY_STATE, FALSE, SYS_STOP_EVENT_NAME);
     if (hStop) {
         SetEvent(hStop);

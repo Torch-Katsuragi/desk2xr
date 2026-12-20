@@ -88,6 +88,12 @@ Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; DestName: "desk2xr-host.e
 #else
 Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif
+#if FileExists("..\build\desk2xr-vcam-arm64.dll")
+Source: "..\build\desk2xr-vcam-arm64.dll"; DestDir: "{app}"; DestName: "desk2xr-vcam.dll"; Flags: ignoreversion; Check: IsArm64
+Source: "..\build\desk2xr-vcam.dll"; DestDir: "{app}"; DestName: "desk2xr-vcam.dll"; Flags: ignoreversion; Check: not IsArm64
+#else
+Source: "..\build\desk2xr-vcam.dll"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "..\build\adb\adb.exe"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
 Source: "..\build\adb\AdbWinApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
 Source: "..\build\adb\AdbWinUsbApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
@@ -189,6 +195,7 @@ begin
     Exec('sc.exe', 'stop Desk2XRHostService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM desk2xr-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM Desk2XRHost.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('net.exe', 'stop FrameServer /y', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   if (not IsSelfUpdateTopologyPreserveActive()) and FileExists(ExpandConstant('{app}\desk2xr-host.exe')) then
   begin
     if not ExecAsOriginalUser(ExpandConstant('{app}\desk2xr-host.exe'), '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then

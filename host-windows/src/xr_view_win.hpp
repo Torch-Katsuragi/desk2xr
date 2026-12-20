@@ -25,6 +25,7 @@
 #include <strmif.h>
 #include <winrt/base.h>
 
+#include "media_core.hpp"
 #include "wire_packets.hpp"
 #include "net_http_io.hpp"
 #include "text_json_win.hpp"
@@ -46,108 +47,6 @@
 #include <vector>
 
 namespace desk2xr {
-
-struct Nv12Frame {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    std::vector<uint8_t> data; // Tightly packed Y (w*h) followed by UV (w*(h/2))
-};
-
-// Scans an Annex-B H.264 buffer, extracts SPS (NAL 7) and PPS (NAL 8) normalized with 4-byte start
-// codes, and reports whether an IDR slice (NAL 5) is present.
-inline void extract_h264_nal_info(
-    const uint8_t* data,
-    size_t len,
-    std::vector<uint8_t>& outSps,
-    std::vector<uint8_t>& outPps,
-    bool& outHasIdr
-) {
-    outSps.clear();
-    outPps.clear();
-    outHasIdr = false;
-    if (!data || len < 4u) return;
-
-    static constexpr uint8_t kSc4[4] = { 0x00, 0x00, 0x00, 0x01 };
-    auto findSc = [&](size_t from, size_t& scPos, size_t& scLen) -> bool {
-        for (size_t i = from; i + 2u < len; ++i) {
-            if (data[i] == 0x00 && data[i + 1] == 0x00) {
-                if (data[i + 2] == 0x01) {
-                    scPos = i;
-                    scLen = 3u;
-                    return true;
-                }
-                if (i + 3u < len && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
-                    scPos = i;
-                    scLen = 4u;
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
-    size_t curPos = 0, curLen = 0;
-    if (!findSc(0, curPos, curLen)) return;
-
-    while (curPos + curLen < len) {
-        const size_t nalOff = curPos + curLen;
-        size_t nextPos = 0, nextLen = 0;
-        const bool hasNext = findSc(nalOff, nextPos, nextLen);
-        const size_t nalEnd = hasNext ? nextPos : len;
-        if (nalEnd > nalOff) {
-            const uint8_t nalType = data[nalOff] & 0x1Fu;
-            if (nalType == 7u && outSps.empty()) {
-                outSps.insert(outSps.end(), kSc4, kSc4 + 4);
-                outSps.insert(outSps.end(), data + nalOff, data + nalEnd);
-            } else if (nalType == 8u && outPps.empty()) {
-                outPps.insert(outPps.end(), kSc4, kSc4 + 4);
-                outPps.insert(outPps.end(), data + nalOff, data + nalEnd);
-            } else if (nalType == 5u) {
-                outHasIdr = true;
-            }
-        }
-        if (!hasNext) break;
-        curPos = nextPos;
-        curLen = nextLen;
-    }
-}
-
-// BT.709 limited-range NV12 -> BGRA32 helper (used only for GDI/non-NV12 fallback & self-test).
-inline void convert_nv12_to_bgra_bt709(
-    const uint8_t* nv12,
-    uint32_t w,
-    uint32_t h,
-    std::vector<uint8_t>& outBgra
-) {
-    if (!nv12 || w == 0 || h == 0) return;
-    const uint32_t evenH = h & ~1u;
-    const uint8_t* yBase = nv12;
-    const uint8_t* uvBase = nv12 + static_cast<size_t>(w) * evenH;
-    outBgra.resize(static_cast<size_t>(w) * evenH * 4u);
-
-    for (uint32_t row = 0; row < evenH; ++row) {
-        const uint8_t* yRow = yBase + static_cast<size_t>(row) * w;
-        const uint8_t* uvRow = uvBase + static_cast<size_t>(row >> 1u) * w;
-        uint8_t* dstRow = outBgra.data() + static_cast<size_t>(row) * w * 4u;
-        for (uint32_t col = 0; col < w; ++col) {
-            const uint32_t uvOff = (col & ~1u);
-            int y = static_cast<int>(yRow[col]) - 16;
-            if (y < 0) y = 0;
-            const int u = static_cast<int>(uvRow[uvOff]) - 128;
-            const int v = static_cast<int>(uvRow[uvOff + 1u]) - 128;
-            const int c = 298 * y;
-            // BT.709 studio-range YCbCr -> full-range RGB (scaled by 256)
-            const int r = std::clamp((c + 459 * v + 128) >> 8, 0, 255);
-            const int g = std::clamp((c - 55 * u - 136 * v + 128) >> 8, 0, 255);
-            const int b = std::clamp((c + 541 * u + 128) >> 8, 0, 255);
-            uint8_t* px = dstRow + static_cast<size_t>(col) * 4u;
-            px[0] = static_cast<uint8_t>(b);
-            px[1] = static_cast<uint8_t>(g);
-            px[2] = static_cast<uint8_t>(r);
-            px[3] = 255u;
-        }
-    }
-}
 
 // Reassembles raw Annex-B H.264 byte chunks into individual Access Units (kept for unit testing).
 class XrViewAnnexBSplitter {
@@ -288,12 +187,14 @@ private:
     size_t m_peekedAtSize = 0;
 };
 
-// Low-latency synchronous Media Foundation H.264 decoder emitting tightly-packed NV12 frames.
+// Low-latency Media Foundation H.264 decoder (prefers D3D11 hardware MFT, falls back to sync SW MFT).
 class XrViewH264Decoder {
 public:
     ~XrViewH264Decoder() { shutdown(); }
 
-    bool init(uint32_t initialW = 1920u, uint32_t initialH = 1200u) {
+    bool is_hardware() const { return m_isHardware; }
+
+    bool init(uint32_t initialW = 1920u, uint32_t initialH = 1200u, bool preferHardware = true) {
         shutdown();
 
         const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -308,85 +209,24 @@ public:
         }
         m_mfStarted = true;
 
-        MFT_REGISTER_TYPE_INFO inType{ MFMediaType_Video, MFVideoFormat_H264 };
-        MFT_REGISTER_TYPE_INFO outType{ MFMediaType_Video, MFVideoFormat_NV12 };
-        IMFActivate** activates = nullptr;
-        UINT32 count = 0;
-        HRESULT hr = MFTEnumEx(
-            MFT_CATEGORY_VIDEO_DECODER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            &inType,
-            &outType,
-            &activates,
-            &count
-        );
-        if (FAILED(hr) || count == 0 || !activates) {
-            DESK2XR_LOG_WARN("[xr_view] MFTEnumEx found no synchronous H.264 decoder (hr=0x%08X)", static_cast<unsigned>(hr));
-            shutdown();
-            return false;
+        if (preferHardware && try_init_mft(initialW, initialH, true)) {
+            DESK2XR_LOG_INFO("[xr_view] H.264 decoder initialized (hardware D3D11 MFT, async=%d)", m_isAsync ? 1 : 0);
+            m_initialized = true;
+            return true;
         }
-
-        hr = activates[0]->ActivateObject(IID_PPV_ARGS(m_mft.put()));
-        for (UINT32 i = 0; i < count; ++i) {
-            activates[i]->Release();
+        release_mft_only();
+        if (try_init_mft(initialW, initialH, false)) {
+            DESK2XR_LOG_INFO("[xr_view] H.264 decoder initialized (software sync MFT)");
+            m_initialized = true;
+            return true;
         }
-        CoTaskMemFree(activates);
-        if (FAILED(hr) || !m_mft) {
-            DESK2XR_LOG_WARN("[xr_view] ActivateObject H.264 MFT failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            shutdown();
-            return false;
-        }
-
-        winrt::com_ptr<IMFAttributes> mftAttrs;
-        if (SUCCEEDED(m_mft->GetAttributes(mftAttrs.put())) && mftAttrs) {
-            mftAttrs->SetUINT32(CODECAPI_AVLowLatencyMode, 1u);
-        }
-        winrt::com_ptr<ICodecAPI> codecApi;
-        if (SUCCEEDED(m_mft->QueryInterface(IID_PPV_ARGS(codecApi.put()))) && codecApi) {
-            VARIANT v{};
-            VariantInit(&v);
-            v.vt = VT_BOOL;
-            v.boolVal = VARIANT_TRUE;
-            codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
-            VariantClear(&v);
-        }
-
-        winrt::com_ptr<IMFMediaType> inMt;
-        if (FAILED(MFCreateMediaType(inMt.put()))) {
-            shutdown();
-            return false;
-        }
-        inMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        inMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(inMt.get(), MF_MT_FRAME_SIZE, std::max(64u, initialW), std::max(64u, initialH));
-        hr = m_mft->SetInputType(0, inMt.get(), 0);
-        if (FAILED(hr)) {
-            DESK2XR_LOG_WARN("[xr_view] MFT SetInputType H264 failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            shutdown();
-            return false;
-        }
-
-        if (!select_nv12_output_type()) {
-            DESK2XR_LOG_WARN("[xr_view] MFT failed to select NV12 output type");
-            shutdown();
-            return false;
-        }
-
-        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        m_initialized = true;
-        return true;
+        DESK2XR_LOG_WARN("[xr_view] No usable H.264 decoder MFT found");
+        shutdown();
+        return false;
     }
 
     void shutdown() {
-        if (m_mft) {
-            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-        }
-        m_outBuf = nullptr;
-        m_outSample = nullptr;
-        m_mft = nullptr;
+        release_mft_only();
         m_initialized = false;
         if (m_mfStarted) {
             MFShutdown();
@@ -415,6 +255,18 @@ public:
         inSample->AddBuffer(inBuf.get());
         inSample->SetSampleTime(static_cast<LONGLONG>(ptsUs * 10ULL));
 
+        if (m_isAsync) {
+            if (!wait_async_need_input(std::forward<OnFrameFn>(onFrame))) {
+                return false;
+            }
+            HRESULT hr = m_mft->ProcessInput(0, inSample.get(), 0);
+            if (FAILED(hr)) {
+                return false;
+            }
+            drain_async_available(std::forward<OnFrameFn>(onFrame));
+            return true;
+        }
+
         HRESULT hr = m_mft->ProcessInput(0, inSample.get(), 0);
         if (hr == MF_E_NOTACCEPTING) {
             drain_output(std::forward<OnFrameFn>(onFrame));
@@ -431,7 +283,201 @@ public:
     void flush_decoder(OnFrameFn&& onFrame) {
         if (!m_initialized || !m_mft) return;
         m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        drain_output(std::forward<OnFrameFn>(onFrame));
+        if (m_isAsync) {
+            drain_async_available(std::forward<OnFrameFn>(onFrame), 8);
+        } else {
+            drain_output(std::forward<OnFrameFn>(onFrame));
+        }
+    }
+
+private:
+    void release_mft_only() {
+        if (m_mft) {
+            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if (m_useD3dMgr) {
+                m_mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+        }
+        m_eventGen = nullptr;
+        m_outBuf = nullptr;
+        m_outSample = nullptr;
+        m_stagingNv12 = nullptr;
+        m_mft = nullptr;
+        m_dxgiMgr = nullptr;
+        m_d3dCtx = nullptr;
+        m_d3dDev = nullptr;
+        m_useD3dMgr = false;
+        m_isAsync = false;
+        m_isHardware = false;
+        m_pendingNeedInput = 0;
+    }
+
+    bool try_init_mft(uint32_t initialW, uint32_t initialH, bool hardware) {
+        MFT_REGISTER_TYPE_INFO inType{ MFMediaType_Video, MFVideoFormat_H264 };
+        MFT_REGISTER_TYPE_INFO outType{ MFMediaType_Video, MFVideoFormat_NV12 };
+        const UINT32 flags = hardware
+            ? (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)
+            : (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, &inType, &outType, &activates, &count);
+        if (FAILED(hr) || count == 0 || !activates) {
+            return false;
+        }
+        for (UINT32 i = 0; i < count; ++i) {
+            winrt::com_ptr<IMFTransform> cand;
+            if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(cand.put()))) && cand) {
+                if (configure_candidate(cand.get(), initialW, initialH, hardware)) {
+                    m_mft = cand;
+                    for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
+                    CoTaskMemFree(activates);
+                    return true;
+                }
+                activates[i]->ShutdownObject();
+            }
+        }
+        for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
+        CoTaskMemFree(activates);
+        return false;
+    }
+
+    bool configure_candidate(IMFTransform* mft, uint32_t initialW, uint32_t initialH, bool hardware) {
+        m_isAsync = false;
+        m_useD3dMgr = false;
+        m_isHardware = false;
+        m_eventGen = nullptr;
+        m_pendingNeedInput = 0;
+
+        winrt::com_ptr<IMFAttributes> mftAttrs;
+        if (SUCCEEDED(mft->GetAttributes(mftAttrs.put())) && mftAttrs) {
+            UINT32 asyncVal = 0;
+            if (SUCCEEDED(mftAttrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncVal)) && asyncVal == 1u) {
+                if (!hardware) return false;
+                if (FAILED(mftAttrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, 1u))) return false;
+                if (FAILED(mft->QueryInterface(IID_PPV_ARGS(m_eventGen.put()))) || !m_eventGen) return false;
+                m_isAsync = true;
+            }
+            mftAttrs->SetUINT32(CODECAPI_AVLowLatencyMode, 1u);
+        }
+
+        if (hardware) {
+            static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+                D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0
+            };
+            UINT d3dFlags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, d3dFlags,
+                                         kLevels, ARRAYSIZE(kLevels), D3D11_SDK_VERSION,
+                                         m_d3dDev.put(), nullptr, m_d3dCtx.put())) || !m_d3dDev || !m_d3dCtx) {
+                return false;
+            }
+            winrt::com_ptr<ID3D10Multithread> mt;
+            if (SUCCEEDED(m_d3dDev->QueryInterface(IID_PPV_ARGS(mt.put()))) && mt) {
+                mt->SetMultithreadProtected(TRUE);
+            }
+            UINT resetToken = 0;
+            if (FAILED(MFCreateDXGIDeviceManager(&resetToken, m_dxgiMgr.put())) ||
+                FAILED(m_dxgiMgr->ResetDevice(m_d3dDev.get(), resetToken)) ||
+                FAILED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(m_dxgiMgr.get())))) {
+                return false;
+            }
+            m_useD3dMgr = true;
+            m_isHardware = true;
+        }
+
+        winrt::com_ptr<ICodecAPI> codecApi;
+        if (SUCCEEDED(mft->QueryInterface(IID_PPV_ARGS(codecApi.put()))) && codecApi) {
+            VARIANT v{};
+            VariantInit(&v);
+            v.vt = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            VariantClear(&v);
+        }
+
+        winrt::com_ptr<IMFMediaType> inMt;
+        if (FAILED(MFCreateMediaType(inMt.put()))) return false;
+        inMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        inMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(inMt.get(), MF_MT_FRAME_SIZE, std::max(64u, initialW), std::max(64u, initialH));
+        if (FAILED(mft->SetInputType(0, inMt.get(), 0))) return false;
+
+        m_mft.copy_from(mft);
+        if (!select_nv12_output_type()) {
+            m_mft = nullptr;
+            return false;
+        }
+        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        return true;
+    }
+
+    template <typename OnFrameFn>
+    bool wait_async_need_input(OnFrameFn&& onFrame) {
+        if (m_pendingNeedInput > 0) {
+            --m_pendingNeedInput;
+            return true;
+        }
+        if (!m_eventGen) return false;
+        for (int tries = 0; tries < 32; ++tries) {
+            winrt::com_ptr<IMFMediaEvent> ev;
+            if (FAILED(m_eventGen->GetEvent(0, ev.put())) || !ev) return false;
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            if (met == METransformNeedInput) {
+                return true;
+            }
+            if (met == METransformHaveOutput) {
+                process_one_output(std::forward<OnFrameFn>(onFrame));
+            }
+        }
+        return false;
+    }
+
+    template <typename OnFrameFn>
+    void drain_async_available(OnFrameFn&& onFrame, int maxPolls = 16) {
+        if (!m_eventGen) return;
+        for (int i = 0; i < maxPolls; ++i) {
+            winrt::com_ptr<IMFMediaEvent> ev;
+            HRESULT hr = m_eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
+            if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !ev) break;
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            if (met == METransformNeedInput) {
+                ++m_pendingNeedInput;
+            } else if (met == METransformHaveOutput) {
+                process_one_output(std::forward<OnFrameFn>(onFrame));
+            }
+        }
+    }
+
+    template <typename OnFrameFn>
+    void process_one_output(OnFrameFn&& onFrame) {
+        MFT_OUTPUT_STREAM_INFO osi{};
+        if (FAILED(m_mft->GetOutputStreamInfo(0, &osi))) return;
+        const bool mftProvides = ((osi.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0) ||
+                                 ((osi.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) != 0);
+        MFT_OUTPUT_DATA_BUFFER odb{};
+        odb.dwStreamID = 0;
+        if (!mftProvides) {
+            if (!ensure_output_sample(osi.cbSize)) return;
+            odb.pSample = m_outSample.get();
+        }
+        DWORD status = 0;
+        HRESULT hr = m_mft->ProcessOutput(0, 1, &odb, &status);
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (odb.pEvents) odb.pEvents->Release();
+            if (mftProvides && odb.pSample) odb.pSample->Release();
+            select_nv12_output_type();
+            return;
+        }
+        if (SUCCEEDED(hr)) {
+            IMFSample* outSamp = odb.pSample ? odb.pSample : m_outSample.get();
+            if (outSamp) emit_nv12_sample(outSamp, std::forward<OnFrameFn>(onFrame));
+        }
+        if (odb.pEvents) odb.pEvents->Release();
+        if (mftProvides && odb.pSample) odb.pSample->Release();
     }
 
 private:
@@ -546,7 +592,68 @@ private:
         if (!sample || m_cropW == 0 || m_cropH == 0 || m_frameW == 0 || m_frameH == 0) return;
 
         winrt::com_ptr<IMFMediaBuffer> buf;
-        if (FAILED(sample->ConvertToContiguousBuffer(buf.put())) || !buf) return;
+        if (FAILED(sample->GetBufferByIndex(0, buf.put())) || !buf) {
+            if (FAILED(sample->ConvertToContiguousBuffer(buf.put())) || !buf) return;
+        }
+
+        // Hardware D3D11 DXGI surface readback path
+        winrt::com_ptr<IMFDXGIBuffer> dxgiBuf;
+        if (m_d3dDev && m_d3dCtx && SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(dxgiBuf.put()))) && dxgiBuf) {
+            winrt::com_ptr<ID3D11Texture2D> gpuTex;
+            UINT subRes = 0;
+            if (SUCCEEDED(dxgiBuf->GetResource(IID_PPV_ARGS(gpuTex.put()))) && gpuTex &&
+                SUCCEEDED(dxgiBuf->GetSubresourceIndex(&subRes))) {
+                D3D11_TEXTURE2D_DESC td{};
+                gpuTex->GetDesc(&td);
+                if (td.Format == DXGI_FORMAT_NV12) {
+                    D3D11_TEXTURE2D_DESC sd{};
+                    if (m_stagingNv12) m_stagingNv12->GetDesc(&sd);
+                    if (!m_stagingNv12 || sd.Width != td.Width || sd.Height != td.Height) {
+                        m_stagingNv12 = nullptr;
+                        sd = td;
+                        sd.Usage = D3D11_USAGE_STAGING;
+                        sd.BindFlags = 0;
+                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        sd.MiscFlags = 0;
+                        sd.ArraySize = 1;
+                        sd.MipLevels = 1;
+                        m_d3dDev->CreateTexture2D(&sd, nullptr, m_stagingNv12.put());
+                    }
+                    if (m_stagingNv12) {
+                        m_d3dCtx->CopySubresourceRegion(m_stagingNv12.get(), 0, 0, 0, 0, gpuTex.get(), subRes, nullptr);
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        if (SUCCEEDED(m_d3dCtx->Map(m_stagingNv12.get(), 0, D3D11_MAP_READ, 0, &map)) && map.pData) {
+                            const uint32_t outW = m_cropW;
+                            const uint32_t outH = m_cropH;
+                            const size_t yBytes = static_cast<size_t>(outW) * outH;
+                            const size_t uvBytes = static_cast<size_t>(outW) * (outH >> 1u);
+                            m_nv12Scratch.width = outW;
+                            m_nv12Scratch.height = outH;
+                            m_nv12Scratch.data.resize(yBytes + uvBytes);
+                            const uint8_t* yBaseG = static_cast<const uint8_t*>(map.pData);
+                            const uint8_t* uvBaseG = yBaseG + static_cast<size_t>(map.RowPitch) * td.Height;
+                            uint8_t* dstY = m_nv12Scratch.data.data();
+                            for (uint32_t row = 0; row < outH; ++row) {
+                                std::memcpy(dstY + static_cast<size_t>(row) * outW,
+                                            yBaseG + static_cast<size_t>(m_cropY + row) * map.RowPitch + m_cropX, outW);
+                            }
+                            uint8_t* dstUv = m_nv12Scratch.data.data() + yBytes;
+                            for (uint32_t row = 0; row < (outH >> 1u); ++row) {
+                                std::memcpy(dstUv + static_cast<size_t>(row) * outW,
+                                            uvBaseG + static_cast<size_t>((m_cropY >> 1u) + row) * map.RowPitch + m_cropX, outW);
+                            }
+                            m_d3dCtx->Unmap(m_stagingNv12.get(), 0);
+                            onFrame(m_nv12Scratch);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        winrt::com_ptr<IMFMediaBuffer> contig;
+        if (FAILED(sample->ConvertToContiguousBuffer(contig.put())) || !contig) return;
+        buf = contig;
 
         const uint8_t* yBase = nullptr;
         const uint8_t* uvBase = nullptr;
@@ -622,6 +729,15 @@ private:
     bool m_comOwned = false;
     bool m_mfStarted = false;
     bool m_initialized = false;
+    bool m_isHardware = false;
+    bool m_isAsync = false;
+    bool m_useD3dMgr = false;
+    int m_pendingNeedInput = 0;
+    winrt::com_ptr<ID3D11Device> m_d3dDev;
+    winrt::com_ptr<ID3D11DeviceContext> m_d3dCtx;
+    winrt::com_ptr<ID3D11Texture2D> m_stagingNv12;
+    winrt::com_ptr<IMFDXGIDeviceManager> m_dxgiMgr;
+    winrt::com_ptr<IMFMediaEventGenerator> m_eventGen;
     winrt::com_ptr<IMFTransform> m_mft;
     winrt::com_ptr<IMFSample> m_outSample;
     winrt::com_ptr<IMFMediaBuffer> m_outBuf;
@@ -675,6 +791,78 @@ public:
         m_height = std::max<uint32_t>(64u, h & ~1u);
         m_fps = std::clamp<uint32_t>(fps, 15u, 120u);
         m_bitrate = std::clamp<uint32_t>(bitrateBps, 2000000u, 40000000u);
+    }
+
+    void set_aac_user_data(const std::vector<uint8_t>& blob, uint32_t sampleRate = 48000u,
+                           uint16_t channels = 2u, uint32_t bitrateBps = 160000u) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_aacUserData = blob;
+        m_aacSampleRate = sampleRate;
+        m_aacChannels = channels;
+        m_aacBitrate = bitrateBps;
+    }
+
+    void on_stream_reset(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrateBps,
+                         const std::vector<uint8_t>& sps, const std::vector<uint8_t>& pps) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        const bool dimChanged = (m_writing && (w != m_width || h != m_height));
+        m_width = std::max<uint32_t>(64u, w & ~1u);
+        m_height = std::max<uint32_t>(64u, h & ~1u);
+        m_fps = std::clamp<uint32_t>(fps, 15u, 120u);
+        m_bitrate = std::clamp<uint32_t>(bitrateBps, 2000000u, 40000000u);
+        if (!sps.empty()) m_sps = sps;
+        if (!pps.empty()) m_pps = pps;
+        if (dimChanged) {
+            stop_locked(true);
+            m_targetPathW = make_default_output_path_w();
+            m_armed = true;
+            m_writing = false;
+            m_hasFirstPts = false;
+            m_firstPtsUs = 0;
+            m_lastSampleTime100ns = -1;
+            m_lastAudioTime100ns = -1;
+            m_frameCount = 0;
+            DESK2XR_LOG_INFO("[xr_view_rec] Stream reset (%ux%u) -> rotating segment %s",
+                             m_width, m_height, wide_to_utf8(m_targetPathW).c_str());
+        }
+    }
+
+    void on_aac_frame(const AacFrame& af) {
+        if (!af.raw_block || af.raw_block->empty()) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_writing || !m_hasAudioStream || !m_writer) return;
+        const LONGLONG dur100ns = static_cast<LONGLONG>((1024ULL * 10000000ULL) / std::max<uint32_t>(1u, af.sample_rate));
+        LONGLONG sampleTime = 0;
+        if (m_hasFirstPts && static_cast<uint64_t>(af.host_us) >= m_firstPtsUs) {
+            sampleTime = static_cast<LONGLONG>((static_cast<uint64_t>(af.host_us) - m_firstPtsUs) * 10ULL);
+        } else {
+            sampleTime = (m_lastAudioTime100ns >= 0) ? (m_lastAudioTime100ns + dur100ns) : 0;
+        }
+        if (m_lastAudioTime100ns >= 0 && sampleTime <= m_lastAudioTime100ns) {
+            sampleTime = m_lastAudioTime100ns + dur100ns;
+        }
+        winrt::com_ptr<IMFMediaBuffer> buf;
+        const DWORD len = static_cast<DWORD>(af.raw_block->size());
+        if (FAILED(MFCreateMemoryBuffer(len, buf.put())) || !buf) return;
+        BYTE* dst = nullptr;
+        if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return;
+        std::memcpy(dst, af.raw_block->data(), len);
+        buf->Unlock();
+        buf->SetCurrentLength(len);
+        winrt::com_ptr<IMFSample> samp;
+        if (FAILED(MFCreateSample(samp.put())) || !samp) return;
+        samp->AddBuffer(buf.get());
+        samp->SetSampleTime(sampleTime);
+        samp->SetSampleDuration(dur100ns);
+        if (SUCCEEDED(m_writer->WriteSample(m_audioStreamIdx, samp.get()))) {
+            m_lastAudioTime100ns = sampleTime;
+            ++m_audioFrameCount;
+        }
+    }
+
+    uint64_t audio_frame_count() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return m_audioFrameCount;
     }
 
     bool start_recording(const std::wstring& customPathW = L"") {
@@ -878,6 +1066,30 @@ private:
             return false;
         }
 
+        // Optional Track 2: AAC-LC passthrough (Raw AAC payloadType=0)
+        m_hasAudioStream = false;
+        if (!m_aacUserData.empty()) {
+            winrt::com_ptr<IMFMediaType> aOut;
+            if (SUCCEEDED(MFCreateMediaType(aOut.put())) && aOut) {
+                aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+                aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16u);
+                aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, m_aacSampleRate);
+                aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, m_aacChannels);
+                aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, m_aacBitrate / 8u);
+                aOut->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0u);
+                aOut->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29u);
+                aOut->SetBlob(MF_MT_USER_DATA, m_aacUserData.data(), static_cast<UINT32>(m_aacUserData.size()));
+                if (SUCCEEDED(m_writer->AddStream(aOut.get(), &m_audioStreamIdx))) {
+                    winrt::com_ptr<IMFMediaType> aIn;
+                    if (SUCCEEDED(MFCreateMediaType(aIn.put())) && aIn && SUCCEEDED(aOut->CopyAllItems(aIn.get())) &&
+                        SUCCEEDED(m_writer->SetInputMediaType(m_audioStreamIdx, aIn.get(), nullptr))) {
+                        m_hasAudioStream = true;
+                    }
+                }
+            }
+        }
+
         hr = m_writer->BeginWriting();
         if (FAILED(hr)) {
             DESK2XR_LOG_WARN("[xr_view_rec] BeginWriting failed (hr=0x%08X)", static_cast<unsigned>(hr));
@@ -912,6 +1124,8 @@ private:
         m_writing = false;
         m_hasFirstPts = false;
         m_lastSampleTime100ns = -1;
+        m_lastAudioTime100ns = -1;
+        m_hasAudioStream = false;
     }
 
     void release_mf_locked() {
@@ -940,7 +1154,15 @@ private:
     bool m_hasFirstPts = false;
     uint64_t m_firstPtsUs = 0;
     LONGLONG m_lastSampleTime100ns = -1;
+    LONGLONG m_lastAudioTime100ns = -1;
     uint64_t m_frameCount = 0;
+    uint64_t m_audioFrameCount = 0;
+    std::vector<uint8_t> m_aacUserData;
+    uint32_t m_aacSampleRate = 48000u;
+    uint16_t m_aacChannels = 2u;
+    uint32_t m_aacBitrate = 160000u;
+    bool m_hasAudioStream = false;
+    DWORD m_audioStreamIdx = 0;
     std::chrono::steady_clock::time_point m_recStart{};
     bool m_comOwned = false;
     bool m_mfStarted = false;
@@ -1001,6 +1223,28 @@ public:
         std::wstring lastSavedPath;
     };
 
+    struct MixerUiSnapshot {
+        AudioMixerSnapshot audio;
+        bool vcam_active = false;
+        bool broadcast_mic_ready = false;
+        bool spout_active = false;
+        bool pc_monitor_active = false;
+    };
+
+    struct BroadcastCallbacks {
+        std::function<bool()> isBroadcastActive;
+        std::function<bool()> shouldHideOnClose;
+        std::function<void()> onHideToTray;
+        std::function<MixerUiSnapshot()> queryMixerState;
+        std::function<void(size_t ch, int pct, bool persist)> setChannelVolume;
+        std::function<void(size_t ch, bool muted)> setChannelMuted;
+        std::function<void(int offsetMs)> setAvOffsetMs;
+        std::function<void()> toggleSpout;
+        std::function<void()> togglePcMonitor;
+        std::function<void(bool open)> onMixerOpenChanged;
+        bool initialMixerOpen = true;
+    };
+
     ~XrViewWindow() { stop(); }
 
     bool start(
@@ -1011,7 +1255,8 @@ public:
         bool initialTopmost = false,
         bool initialFullscreen = false,
         std::function<void()> onToggleRecord = nullptr,
-        std::function<RecordState()> queryRecordState = nullptr
+        std::function<RecordState()> queryRecordState = nullptr,
+        BroadcastCallbacks broadcastCbs = {}
     ) {
         stop();
         m_closedByUser.store(false);
@@ -1025,6 +1270,8 @@ public:
         m_onUserClosed = std::move(onUserClosed);
         m_onToggleRecord = std::move(onToggleRecord);
         m_queryRecordState = std::move(queryRecordState);
+        m_mixerOpen = broadcastCbs.initialMixerOpen && static_cast<bool>(broadcastCbs.queryMixerState);
+        m_broadcastCbs = std::move(broadcastCbs);
         m_showWindow = showWindow;
         m_capTag = capTag;
 
@@ -1050,6 +1297,9 @@ public:
         m_savedBannerPathW.clear();
         m_hoveredCmd = 0;
         m_pressedCmd = 0;
+        m_draggingSliderCh = -1;
+        m_hoveredSliderCh = -1;
+        m_mixerBtnPulseTick = 0;
         m_trackingMouseLeave = false;
         m_toolbarBtnCount.store(0);
         m_hasVideoChild.store(false);
@@ -1108,6 +1358,49 @@ public:
         if (hwnd && IsWindow(hwnd)) {
             PostMessageW(hwnd, WM_APP_UPDATE_TITLE, 0, 0);
         }
+    }
+
+    void show_window() {
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            hwnd = m_hwnd;
+        }
+        m_hiddenByUser.store(false);
+        if (hwnd && IsWindow(hwnd)) {
+            PostMessageW(hwnd, WM_APP_SET_VISIBILITY, 1, 0);
+        }
+    }
+
+    void hide_window() {
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            hwnd = m_hwnd;
+        }
+        m_hiddenByUser.store(true);
+        if (hwnd && IsWindow(hwnd)) {
+            PostMessageW(hwnd, WM_APP_SET_VISIBILITY, 0, 0);
+        }
+    }
+
+    bool is_visible_for_render() const {
+        if (m_hiddenByUser.load()) return false;
+        HWND hwnd = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m_initMtx);
+            hwnd = m_hwnd;
+        }
+        return hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+    }
+
+    void show_transient_banner(const std::wstring& msg) {
+        {
+            std::lock_guard<std::mutex> lk(m_bannerMtx);
+            m_customBannerW = msg;
+            m_customBannerUntil = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        }
+        notify_record_state_changed();
     }
 
     void present_nv12_frame(Nv12Frame& frame) {
@@ -1191,15 +1484,27 @@ public:
     }
 
 private:
-    static constexpr UINT WM_APP_CLOSE_SELF    = WM_APP + 10;
-    static constexpr UINT WM_APP_UPDATE_TITLE  = WM_APP + 11;
-    static constexpr UINT WM_APP_SET_AFFINITY  = WM_APP + 12;
-    static constexpr UINT_PTR IDT_REC_TICK     = 41099;
+    static constexpr UINT WM_APP_CLOSE_SELF      = WM_APP + 10;
+    static constexpr UINT WM_APP_UPDATE_TITLE    = WM_APP + 11;
+    static constexpr UINT WM_APP_SET_AFFINITY    = WM_APP + 12;
+    static constexpr UINT WM_APP_SET_VISIBILITY  = WM_APP + 13;
+    static constexpr UINT_PTR IDT_REC_TICK       = 41099;
+    static constexpr UINT_PTR IDT_MIXER_TICK     = 41100;
     static constexpr UINT IDM_XRVIEW_FULLSCREEN   = 41001;
     static constexpr UINT IDM_XRVIEW_TOPMOST      = 41002;
     static constexpr UINT IDM_XRVIEW_EXCL_CAPTURE = 41003;
     static constexpr UINT IDM_XRVIEW_TOGGLE_REC   = 41004;
     static constexpr UINT IDM_XRVIEW_OPEN_REC_DIR = 41005;
+    static constexpr UINT IDM_XRVIEW_BROADCAST    = 41006;
+    static constexpr UINT IDM_XRVIEW_HIDE_TRAY    = 41007;
+    static constexpr UINT IDM_MIX_MUTE_0          = 41020;
+    static constexpr UINT IDM_MIX_MUTE_1          = 41021;
+    static constexpr UINT IDM_MIX_MUTE_2          = 41022;
+    static constexpr UINT IDM_MIX_SPOUT           = 41023;
+    static constexpr UINT IDM_MIX_PCMON           = 41024;
+    static constexpr UINT IDM_MIX_AV_MINUS        = 41025;
+    static constexpr UINT IDM_MIX_AV_RESET        = 41026;
+    static constexpr UINT IDM_MIX_AV_PLUS         = 41027;
     static constexpr const wchar_t* kWindowClassName = L"Desk2XR_XrViewWindowClass";
     static constexpr const wchar_t* kVideoClassName  = L"Desk2XR_XrViewVideoChildClass";
 
@@ -1209,6 +1514,19 @@ private:
         std::wstring label;
         bool isActive = false;
         bool isRecordBtn = false;
+        bool isMixerBtn = false;
+    };
+
+    struct MixerChannelLayout {
+        RECT rowRc{};
+        RECT muteRc{};
+        RECT sliderHitRc{};
+        int trackLeft = 0;
+        int trackRight = 0;
+        int meterTop = 0;
+        int meterH = 0;
+        int sliderY = 0;
+        int sliderH = 0;
     };
 
     static bool is_japanese_ui() {
@@ -1223,8 +1541,17 @@ private:
         return MulDiv(px, static_cast<int>(dpi > 0 ? dpi : 96u), 96);
     }
 
-    int current_toolbar_height(HWND hwnd) const {
+    int current_toolbar_bar_height(HWND hwnd) const {
         return m_isFullscreen.load() ? 0 : scale_dpi(hwnd, 40);
+    }
+
+    int current_mixer_drawer_height(HWND hwnd) const {
+        if (m_isFullscreen.load() || !m_mixerOpen || !m_broadcastCbs.queryMixerState) return 0;
+        return scale_dpi(hwnd, 134);
+    }
+
+    int current_toolbar_height(HWND hwnd) const {
+        return current_toolbar_bar_height(hwnd) + current_mixer_drawer_height(hwnd);
     }
 
     static std::wstring extract_filename_w(const std::wstring& path) {
@@ -1307,6 +1634,27 @@ private:
         InvalidateRect(hwnd, &tbRc, FALSE);
     }
 
+    void invalidate_mixer_drawer(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        const int barH = current_toolbar_bar_height(hwnd);
+        const int mixH = current_mixer_drawer_height(hwnd);
+        if (mixH <= 0) return;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        RECT mRc{ 0, barH, rc.right, barH + mixH };
+        InvalidateRect(hwnd, &mRc, FALSE);
+    }
+
+    void invalidate_mixer_button(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        for (const auto& b : m_toolbarBtns) {
+            if (b.cmdId == IDM_XRVIEW_BROADCAST) {
+                InvalidateRect(hwnd, &b.rc, FALSE);
+                return;
+            }
+        }
+    }
+
     void layout_video_child(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return;
         RECT rc{};
@@ -1350,7 +1698,7 @@ private:
             }
         }
         if (ww <= 0 || wh <= 0) {
-            RECT wr{ 0, 0, 1280, 840 };
+            RECT wr{ 0, 0, 1280, 940 };
             AdjustWindowRectEx(&wr, style, FALSE, 0);
             ww = wr.right - wr.left;
             wh = wr.bottom - wr.top;
@@ -1388,7 +1736,7 @@ private:
                 this
             );
             m_hasVideoChild.store(videoHwnd != nullptr);
-            rebuild_toolbar_buttons(hwnd, cw, tbH);
+            rebuild_toolbar_buttons(hwnd, cw, current_toolbar_bar_height(hwnd));
         }
 
         {
@@ -1423,6 +1771,9 @@ private:
             UpdateWindow(hwnd);
             UpdateWindow(videoHwnd);
             SetTimer(hwnd, IDT_REC_TICK, 500u, nullptr);
+            if (m_broadcastCbs.queryMixerState) {
+                SetTimer(hwnd, IDT_MIXER_TICK, 33u, nullptr);
+            }
         }
         m_initCv.notify_all();
 
@@ -1450,6 +1801,44 @@ private:
                 std::wstring dirW = XrViewMp4Recorder::default_recordings_dir_w();
                 ShellExecuteW(hwnd, L"open", dirW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
+        } else if (cmd == IDM_XRVIEW_BROADCAST && m_broadcastCbs.queryMixerState) {
+            m_mixerOpen = !m_mixerOpen;
+            if (m_broadcastCbs.onMixerOpenChanged) {
+                m_broadcastCbs.onMixerOpenChanged(m_mixerOpen);
+            }
+            layout_video_child(hwnd);
+            invalidate_toolbar(hwnd);
+        } else if (cmd == IDM_MIX_MUTE_0 || cmd == IDM_MIX_MUTE_1 || cmd == IDM_MIX_MUTE_2) {
+            const size_t ch = static_cast<size_t>(cmd - IDM_MIX_MUTE_0);
+            if (m_broadcastCbs.queryMixerState && m_broadcastCbs.setChannelMuted) {
+                const bool curMuted = m_broadcastCbs.queryMixerState().audio.ch[ch].muted;
+                m_broadcastCbs.setChannelMuted(ch, !curMuted);
+                invalidate_mixer_drawer(hwnd);
+            }
+        } else if (cmd == IDM_MIX_SPOUT) {
+            if (m_broadcastCbs.toggleSpout) {
+                m_broadcastCbs.toggleSpout();
+                invalidate_mixer_drawer(hwnd);
+                invalidate_toolbar(hwnd);
+            }
+        } else if (cmd == IDM_MIX_PCMON) {
+            if (m_broadcastCbs.togglePcMonitor) {
+                m_broadcastCbs.togglePcMonitor();
+                invalidate_mixer_drawer(hwnd);
+            }
+        } else if (cmd == IDM_MIX_AV_MINUS || cmd == IDM_MIX_AV_PLUS || cmd == IDM_MIX_AV_RESET) {
+            if (m_broadcastCbs.queryMixerState && m_broadcastCbs.setAvOffsetMs) {
+                const int curOff = m_broadcastCbs.queryMixerState().audio.av_offset_ms;
+                const int nextOff = (cmd == IDM_MIX_AV_RESET)
+                    ? 40
+                    : std::clamp(curOff + (cmd == IDM_MIX_AV_PLUS ? 10 : -10), -100, 200);
+                m_broadcastCbs.setAvOffsetMs(nextOff);
+                invalidate_mixer_drawer(hwnd);
+            }
+        } else if (cmd == IDM_XRVIEW_HIDE_TRAY) {
+            m_hiddenByUser.store(true);
+            ShowWindow(hwnd, SW_HIDE);
+            if (m_broadcastCbs.onHideToTray) m_broadcastCbs.onHideToTray();
         } else if (cmd == IDM_XRVIEW_FULLSCREEN) {
             toggle_fullscreen(hwnd);
         } else if (cmd == IDM_XRVIEW_TOPMOST) {
@@ -1524,7 +1913,55 @@ private:
                 return b.cmdId;
             }
         }
+        for (const auto& b : m_mixerBtns) {
+            if (x >= b.rc.left && x < b.rc.right && y >= b.rc.top && y < b.rc.bottom) {
+                return b.cmdId;
+            }
+        }
         return 0;
+    }
+
+    int hit_test_mixer_slider(int x, int y) const {
+        if (!m_mixerOpen || m_isFullscreen.load()) return -1;
+        for (size_t c = 0; c < kAudioChannelCount; ++c) {
+            const RECT& r = m_mixerCh[c].sliderHitRc;
+            if (r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                return static_cast<int>(c);
+            }
+        }
+        return -1;
+    }
+
+    int hit_test_mixer_row(int y) const {
+        if (!m_mixerOpen || m_isFullscreen.load()) return -1;
+        for (size_t c = 0; c < kAudioChannelCount; ++c) {
+            const RECT& r = m_mixerCh[c].rowRc;
+            if (r.bottom > r.top && y >= r.top && y < r.bottom) {
+                return static_cast<int>(c);
+            }
+        }
+        return -1;
+    }
+
+    int slider_x_to_volume_pct(int ch, int mx, bool allowSnap) const {
+        if (ch < 0 || ch >= static_cast<int>(kAudioChannelCount)) return 100;
+        const int tl = m_mixerCh[ch].trackLeft;
+        const int tr = m_mixerCh[ch].trackRight;
+        const int tw = std::max(1, tr - tl);
+        const double ratio = std::clamp(static_cast<double>(mx - tl) / static_cast<double>(tw), 0.0, 1.0);
+        int pct = static_cast<int>(std::lround(ratio * 200.0));
+        if (allowSnap && std::abs(pct - 100) <= 3) {
+            pct = 100;
+        }
+        return std::clamp(pct, 0, 200);
+    }
+
+    void apply_slider_drag_at(HWND hwnd, int ch, int mx, bool persist) {
+        if (ch < 0 || ch >= static_cast<int>(kAudioChannelCount) || !m_broadcastCbs.setChannelVolume) return;
+        const bool snap = (GetKeyState(VK_SHIFT) >= 0);
+        const int pct = slider_x_to_volume_pct(ch, mx, snap);
+        m_broadcastCbs.setChannelVolume(static_cast<size_t>(ch), pct, persist);
+        invalidate_mixer_drawer(hwnd);
     }
 
     static LRESULT CALLBACK video_wnd_proc(HWND vhwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1579,8 +2016,8 @@ private:
                 return 1;
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                mmi->ptMinTrackSize.x = 560;
-                mmi->ptMinTrackSize.y = 360;
+                mmi->ptMinTrackSize.x = 620;
+                mmi->ptMinTrackSize.y = 420;
                 return 0;
             }
             case WM_SIZE:
@@ -1613,10 +2050,27 @@ private:
                     self->m_lastToolbarHadSavedBanner = bannerActive;
                     return 0;
                 }
+                if (wp == IDT_MIXER_TICK) {
+                    if (self->m_broadcastCbs.queryMixerState &&
+                        !self->m_isFullscreen.load() &&
+                        !self->m_hiddenByUser.load() &&
+                        IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                        if (self->m_mixerOpen) {
+                            self->invalidate_mixer_drawer(hwnd);
+                        } else if ((++self->m_mixerBtnPulseTick % 3u) == 0u) {
+                            self->invalidate_mixer_button(hwnd);
+                        }
+                    }
+                    return 0;
+                }
                 break;
             case WM_MOUSEMOVE: {
                 const int mx = static_cast<short>(LOWORD(lp));
                 const int my = static_cast<short>(HIWORD(lp));
+                if (self->m_draggingSliderCh >= 0) {
+                    self->apply_slider_drag_at(hwnd, self->m_draggingSliderCh, mx, false);
+                    return 0;
+                }
                 if (!self->m_trackingMouseLeave) {
                     TRACKMOUSEEVENT tme{};
                     tme.cbSize = sizeof(tme);
@@ -1625,23 +2079,27 @@ private:
                     TrackMouseEvent(&tme);
                     self->m_trackingMouseLeave = true;
                 }
-                const UINT hit = (my < self->current_toolbar_height(hwnd)) ? self->hit_test_toolbar(mx, my) : 0;
-                if (hit != self->m_hoveredCmd) {
+                const bool inChrome = (my < self->current_toolbar_height(hwnd));
+                const int slHit = inChrome ? self->hit_test_mixer_slider(mx, my) : -1;
+                const UINT hit = (inChrome && slHit < 0) ? self->hit_test_toolbar(mx, my) : 0;
+                if (hit != self->m_hoveredCmd || slHit != self->m_hoveredSliderCh) {
                     self->m_hoveredCmd = hit;
+                    self->m_hoveredSliderCh = slHit;
                     self->invalidate_toolbar(hwnd);
                 }
                 return 0;
             }
             case WM_MOUSELEAVE:
                 self->m_trackingMouseLeave = false;
-                if (self->m_hoveredCmd != 0 || self->m_pressedCmd != 0) {
+                if (self->m_hoveredCmd != 0 || self->m_pressedCmd != 0 || self->m_hoveredSliderCh >= 0) {
                     self->m_hoveredCmd = 0;
                     self->m_pressedCmd = 0;
+                    self->m_hoveredSliderCh = -1;
                     self->invalidate_toolbar(hwnd);
                 }
                 return 0;
             case WM_SETCURSOR:
-                if (LOWORD(lp) == HTCLIENT && self->m_hoveredCmd != 0) {
+                if (LOWORD(lp) == HTCLIENT && (self->m_hoveredCmd != 0 || self->m_hoveredSliderCh >= 0 || self->m_draggingSliderCh >= 0)) {
                     SetCursor(LoadCursorA(nullptr, IDC_HAND));
                     return TRUE;
                 }
@@ -1649,17 +2107,39 @@ private:
             case WM_LBUTTONDOWN: {
                 const int mx = static_cast<short>(LOWORD(lp));
                 const int my = static_cast<short>(HIWORD(lp));
-                const UINT hit = (my < self->current_toolbar_height(hwnd)) ? self->hit_test_toolbar(mx, my) : 0;
-                if (hit != 0) {
-                    self->m_pressedCmd = hit;
-                    SetCapture(hwnd);
-                    self->invalidate_toolbar(hwnd);
+                if (my < self->current_toolbar_height(hwnd)) {
+                    const int slHit = self->hit_test_mixer_slider(mx, my);
+                    if (slHit >= 0) {
+                        self->m_draggingSliderCh = slHit;
+                        self->m_hoveredSliderCh = slHit;
+                        SetCapture(hwnd);
+                        if (self->m_broadcastCbs.queryMixerState && self->m_broadcastCbs.setChannelMuted) {
+                            if (self->m_broadcastCbs.queryMixerState().audio.ch[static_cast<size_t>(slHit)].muted) {
+                                self->m_broadcastCbs.setChannelMuted(static_cast<size_t>(slHit), false);
+                            }
+                        }
+                        self->apply_slider_drag_at(hwnd, slHit, mx, false);
+                        return 0;
+                    }
+                    const UINT hit = self->hit_test_toolbar(mx, my);
+                    if (hit != 0) {
+                        self->m_pressedCmd = hit;
+                        SetCapture(hwnd);
+                        self->invalidate_toolbar(hwnd);
+                    }
                 }
                 return 0;
             }
             case WM_LBUTTONUP: {
                 const int mx = static_cast<short>(LOWORD(lp));
                 const int my = static_cast<short>(HIWORD(lp));
+                if (self->m_draggingSliderCh >= 0) {
+                    const int ch = self->m_draggingSliderCh;
+                    self->m_draggingSliderCh = -1;
+                    ReleaseCapture();
+                    self->apply_slider_drag_at(hwnd, ch, mx, true);
+                    return 0;
+                }
                 const UINT pressed = self->m_pressedCmd;
                 if (pressed != 0) {
                     ReleaseCapture();
@@ -1673,24 +2153,63 @@ private:
                 return 0;
             }
             case WM_CAPTURECHANGED:
+                if (self->m_draggingSliderCh >= 0) {
+                    self->m_draggingSliderCh = -1;
+                    self->invalidate_mixer_drawer(hwnd);
+                }
                 if (self->m_pressedCmd != 0) {
                     self->m_pressedCmd = 0;
                     self->invalidate_toolbar(hwnd);
                 }
                 return 0;
             case WM_LBUTTONDBLCLK: {
+                const int mx = static_cast<short>(LOWORD(lp));
                 const int my = static_cast<short>(HIWORD(lp));
+                const int slHit = self->hit_test_mixer_slider(mx, my);
+                if (slHit >= 0) {
+                    if (self->m_broadcastCbs.setChannelVolume) {
+                        self->m_broadcastCbs.setChannelVolume(static_cast<size_t>(slHit), 100, true);
+                        self->invalidate_mixer_drawer(hwnd);
+                    }
+                    return 0;
+                }
                 if (my >= self->current_toolbar_height(hwnd)) {
                     self->toggle_fullscreen(hwnd);
                 }
                 return 0;
             }
+            case WM_MOUSEWHEEL: {
+                POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+                ScreenToClient(hwnd, &pt);
+                const int rowHit = self->hit_test_mixer_row(pt.y);
+                if (rowHit >= 0 && self->m_broadcastCbs.queryMixerState && self->m_broadcastCbs.setChannelVolume) {
+                    const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    const int step = (delta > 0) ? 5 : -5;
+                    const int cur = self->m_broadcastCbs.queryMixerState().audio.ch[static_cast<size_t>(rowHit)].volume_pct;
+                    const int next = std::clamp(cur + step, 0, 200);
+                    self->m_broadcastCbs.setChannelVolume(static_cast<size_t>(rowHit), next, true);
+                    self->invalidate_mixer_drawer(hwnd);
+                    return 0;
+                }
+                break;
+            }
             case WM_KEYDOWN:
                 if (self->handle_keydown(hwnd, wp)) return 0;
                 break;
-            case WM_RBUTTONUP:
+            case WM_RBUTTONUP: {
+                const int mx = static_cast<short>(LOWORD(lp));
+                const int my = static_cast<short>(HIWORD(lp));
+                const int slHit = self->hit_test_mixer_slider(mx, my);
+                if (slHit >= 0) {
+                    if (self->m_broadcastCbs.setChannelVolume) {
+                        self->m_broadcastCbs.setChannelVolume(static_cast<size_t>(slHit), 100, true);
+                        self->invalidate_mixer_drawer(hwnd);
+                    }
+                    return 0;
+                }
                 self->show_context_menu(hwnd);
                 return 0;
+            }
             case WM_APP_SET_AFFINITY:
                 self->apply_display_affinity(hwnd, wp != 0);
                 self->invalidate_toolbar(hwnd);
@@ -1699,12 +2218,32 @@ private:
                 self->refresh_window_title(hwnd);
                 self->invalidate_toolbar(hwnd);
                 return 0;
+            case WM_APP_SET_VISIBILITY:
+                if (wp != 0) {
+                    self->m_hiddenByUser.store(false);
+                    ShowWindow(hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(hwnd);
+                    self->refresh_window_title(hwnd);
+                    self->invalidate_toolbar(hwnd);
+                } else {
+                    self->m_hiddenByUser.store(true);
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
             case WM_APP_CLOSE_SELF:
                 self->save_normal_placement(hwnd);
                 DestroyWindow(hwnd);
                 return 0;
             case WM_CLOSE:
                 self->save_normal_placement(hwnd);
+                if (!self->m_programmaticClose.load() &&
+                    self->m_broadcastCbs.shouldHideOnClose &&
+                    self->m_broadcastCbs.shouldHideOnClose()) {
+                    self->m_hiddenByUser.store(true);
+                    ShowWindow(hwnd, SW_HIDE);
+                    if (self->m_broadcastCbs.onHideToTray) self->m_broadcastCbs.onHideToTray();
+                    return 0;
+                }
                 if (!self->m_programmaticClose.load()) {
                     self->m_closedByUser.store(true);
                     if (self->m_onUserClosed) {
@@ -1715,6 +2254,7 @@ private:
                 return 0;
             case WM_DESTROY: {
                 KillTimer(hwnd, IDT_REC_TICK);
+                KillTimer(hwnd, IDT_MIXER_TICK);
                 self->release_d3d11();
                 {
                     std::lock_guard<std::mutex> lk(self->m_initMtx);
@@ -1844,12 +2384,12 @@ private:
             return sz.cx;
         };
 
-        auto addBtn = [&](UINT cmdId, const std::wstring& label, bool active, bool isRec, int extraLeft) {
+        auto addBtn = [&](UINT cmdId, const std::wstring& label, bool active, bool isRec, bool isMixer, int extraLeft) {
             if (curX >= cw - scale_dpi(hwnd, 8)) return;
             const int textW = measureTextW(label);
             const int bw = textW + innerPad * 2 + extraLeft;
             RECT rc{ curX, btnY, curX + bw, btnY + btnH };
-            m_toolbarBtns.push_back(ToolbarBtn{ cmdId, rc, label, active, isRec });
+            m_toolbarBtns.push_back(ToolbarBtn{ cmdId, rc, label, active, isRec, isMixer });
             curX += bw + gap;
         };
 
@@ -1868,8 +2408,14 @@ private:
             } else {
                 recLabel = ja ? L"\u9332\u753B\u958B\u59CB (F9)" : L"Record (F9)";
             }
-            addBtn(IDM_XRVIEW_TOGGLE_REC, recLabel, rs.active, true, scale_dpi(hwnd, 14));
-            addBtn(IDM_XRVIEW_OPEN_REC_DIR, ja ? L"\u4FDD\u5B58\u5148\u3092\u958B\u304F" : L"Open Folder", false, false, 0);
+            addBtn(IDM_XRVIEW_TOGGLE_REC, recLabel, rs.active, true, false, scale_dpi(hwnd, 14));
+            addBtn(IDM_XRVIEW_OPEN_REC_DIR, ja ? L"\u4FDD\u5B58\u5148\u3092\u958B\u304F" : L"Open Folder", false, false, false, 0);
+            if (m_broadcastCbs.queryMixerState) {
+                addBtn(IDM_XRVIEW_BROADCAST,
+                       ja ? (m_mixerOpen ? L"\u97F3\u91CF\u30DF\u30AD\u30B5\u30FC \u25B4" : L"\u97F3\u91CF\u30DF\u30AD\u30B5\u30FC \u25BE")
+                          : (m_mixerOpen ? L"Audio Mixer \u25B4" : L"Audio Mixer \u25BE"),
+                       m_mixerOpen, false, true, scale_dpi(hwnd, 14));
+            }
 
             m_toolbarDividerX = curX + scale_dpi(hwnd, 2);
             curX += scale_dpi(hwnd, 11);
@@ -1877,13 +2423,13 @@ private:
 
         addBtn(IDM_XRVIEW_TOPMOST,
                ja ? L"\u6700\u524D\u9762" : L"Always on Top",
-               m_alwaysOnTop.load(), false, 0);
+               m_alwaysOnTop.load(), false, false, 0);
         addBtn(IDM_XRVIEW_EXCL_CAPTURE,
                ja ? L"\u30AD\u30E3\u30D7\u30C1\u30E3\u9664\u5916" : L"Hide from Capture",
-               m_excludeCaptureRequested.load(), false, 0);
+               m_excludeCaptureRequested.load(), false, false, 0);
         addBtn(IDM_XRVIEW_FULLSCREEN,
                ja ? L"\u5168\u753B\u9762 (F11)" : L"Fullscreen",
-               m_isFullscreen.load(), false, 0);
+               m_isFullscreen.load(), false, false, 0);
 
         if (hdc && oldFont) SelectObject(hdc, oldFont);
         if (font) DeleteObject(font);
@@ -1892,31 +2438,415 @@ private:
         m_toolbarBtnCount.store(m_toolbarBtns.size());
     }
 
+    void draw_speaker_icon(HDC hdc, int cx, int cy, int s, bool muted, COLORREF col) {
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, s / 7), col);
+        HBRUSH br = CreateSolidBrush(col);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBr = SelectObject(hdc, br);
+        const int half = std::max(3, s / 2);
+        const int xBody = cx - half + 1;
+        POINT poly[6] = {
+            { xBody, cy - half / 2 },
+            { xBody + half / 2, cy - half / 2 },
+            { xBody + half, cy - half + 1 },
+            { xBody + half, cy + half - 1 },
+            { xBody + half / 2, cy + half / 2 },
+            { xBody, cy + half / 2 },
+        };
+        Polygon(hdc, poly, 6);
+        if (muted) {
+            const int x1 = cx + 1;
+            const int x2 = cx + half;
+            const int y1 = cy - half / 2 - 1;
+            const int y2 = cy + half / 2 + 1;
+            MoveToEx(hdc, x1, y1, nullptr); LineTo(hdc, x2, y2);
+            MoveToEx(hdc, x2, y1, nullptr); LineTo(hdc, x1, y2);
+        } else {
+            MoveToEx(hdc, cx + 2, cy - 2, nullptr); LineTo(hdc, cx + 3, cy); LineTo(hdc, cx + 2, cy + 2);
+            MoveToEx(hdc, cx + 4, cy - 4, nullptr); LineTo(hdc, cx + 6, cy); LineTo(hdc, cx + 4, cy + 4);
+        }
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldPen);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+
+    void draw_mixer_drawer(HWND hwnd, HDC memDc, int cw, int y0, int mixH, const MixerUiSnapshot& snap) {
+        m_mixerBtns.clear();
+        for (auto& c : m_mixerCh) c = MixerChannelLayout{};
+        if (mixH <= 0) return;
+
+        const bool ja = is_japanese_ui();
+        RECT bgRc{ 0, y0, cw, y0 + mixH };
+        HBRUSH bgBrush = CreateSolidBrush(RGB(15, 19, 27));
+        FillRect(memDc, &bgRc, bgBrush);
+        DeleteObject(bgBrush);
+
+        RECT botLine{ 0, y0 + mixH - 1, cw, y0 + mixH };
+        HBRUSH botBrush = CreateSolidBrush(RGB(45, 55, 72));
+        FillRect(memDc, &botLine, botBrush);
+        DeleteObject(botBrush);
+
+        HFONT rowFont = CreateFontW(-scale_dpi(hwnd, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                    ja ? L"Yu Gothic UI" : L"Segoe UI");
+        HFONT smallFont = CreateFontW(-scale_dpi(hwnd, 11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                      CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                      ja ? L"Yu Gothic UI" : L"Segoe UI");
+        HFONT oldFont = static_cast<HFONT>(SelectObject(memDc, rowFont));
+        SetBkMode(memDc, TRANSPARENT);
+
+        const wchar_t* chLabels[kAudioChannelCount] = {
+            ja ? L"AURA \u30A2\u30D7\u30EA\u97F3" : L"AURA App",
+            ja ? L"AURA \u30DE\u30A4\u30AF" : L"AURA Mic",
+            ja ? L"PC \u30B5\u30A6\u30F3\u30C9" : L"PC Sound",
+        };
+        const UINT muteIds[kAudioChannelCount] = { IDM_MIX_MUTE_0, IDM_MIX_MUTE_1, IDM_MIX_MUTE_2 };
+
+        const int padX = scale_dpi(hwnd, 12);
+        const int muteW = scale_dpi(hwnd, 26);
+        const int muteH = scale_dpi(hwnd, 22);
+        const int labelW = scale_dpi(hwnd, 112);
+        const int pctW = scale_dpi(hwnd, 56);
+        const int rowStep = scale_dpi(hwnd, 30);
+        const int rowH = scale_dpi(hwnd, 26);
+        const int trackLeft = padX + muteW + scale_dpi(hwnd, 8) + labelW + scale_dpi(hwnd, 8);
+        const int trackRight = std::max(trackLeft + scale_dpi(hwnd, 80), cw - padX - pctW - scale_dpi(hwnd, 6));
+        const int trackW = std::max(1, trackRight - trackLeft);
+        const int rad = scale_dpi(hwnd, 5);
+
+        for (size_t c = 0; c < kAudioChannelCount; ++c) {
+            const AudioChannelState& st = snap.audio.ch[c];
+            const int rowTop = y0 + scale_dpi(hwnd, 7) + static_cast<int>(c) * rowStep;
+            const int rowBot = rowTop + rowH;
+            const int muteY = rowTop + (rowH - muteH) / 2;
+
+            MixerChannelLayout lay;
+            lay.rowRc = RECT{ 0, rowTop, cw, rowBot };
+            lay.muteRc = RECT{ padX, muteY, padX + muteW, muteY + muteH };
+            lay.trackLeft = trackLeft;
+            lay.trackRight = trackRight;
+            lay.meterTop = rowTop + scale_dpi(hwnd, 3);
+            lay.meterH = std::max(5, scale_dpi(hwnd, 7));
+            lay.sliderY = rowTop + scale_dpi(hwnd, 16);
+            lay.sliderH = std::max(4, scale_dpi(hwnd, 5));
+            lay.sliderHitRc = RECT{ trackLeft - scale_dpi(hwnd, 6), rowTop, trackRight + scale_dpi(hwnd, 6), rowBot };
+            m_mixerCh[c] = lay;
+
+            // 1. Mute pill button
+            m_mixerBtns.push_back(ToolbarBtn{ muteIds[c], lay.muteRc, L"", st.muted, false, false });
+            const bool muteHov = (m_hoveredCmd == muteIds[c]);
+            const bool mutePrs = (m_pressedCmd == muteIds[c]);
+            COLORREF mFill = st.muted
+                ? (mutePrs ? RGB(105, 24, 32) : (muteHov ? RGB(88, 22, 29) : RGB(69, 20, 26)))
+                : (mutePrs ? RGB(42, 52, 70) : (muteHov ? RGB(36, 45, 62) : RGB(26, 33, 46)));
+            COLORREF mBord = st.muted ? RGB(239, 68, 68) : (muteHov ? RGB(71, 85, 105) : RGB(44, 54, 72));
+            HBRUSH mb = CreateSolidBrush(mFill);
+            HPEN mp = CreatePen(PS_SOLID, 1, mBord);
+            HGDIOBJ ob = SelectObject(memDc, mb);
+            HGDIOBJ op = SelectObject(memDc, mp);
+            RoundRect(memDc, lay.muteRc.left, lay.muteRc.top, lay.muteRc.right, lay.muteRc.bottom, rad, rad);
+            SelectObject(memDc, ob);
+            SelectObject(memDc, op);
+            DeleteObject(mb);
+            DeleteObject(mp);
+            draw_speaker_icon(memDc,
+                              (lay.muteRc.left + lay.muteRc.right) / 2 - 1,
+                              (lay.muteRc.top + lay.muteRc.bottom) / 2,
+                              scale_dpi(hwnd, 11),
+                              st.muted,
+                              st.muted ? RGB(248, 113, 113) : RGB(56, 189, 248));
+
+            // 2. Activity dot + channel name
+            const int dotSz = std::max(5, scale_dpi(hwnd, 6));
+            const int dotX = lay.muteRc.right + scale_dpi(hwnd, 8);
+            const int dotY = rowTop + (rowH - dotSz) / 2;
+            COLORREF dotCol = st.active
+                ? (st.muted ? RGB(100, 116, 139) : RGB(52, 211, 153))
+                : RGB(48, 57, 74);
+            HBRUSH db = CreateSolidBrush(dotCol);
+            HPEN dp = CreatePen(PS_SOLID, 1, dotCol);
+            ob = SelectObject(memDc, db);
+            op = SelectObject(memDc, dp);
+            Ellipse(memDc, dotX, dotY, dotX + dotSz, dotY + dotSz);
+            SelectObject(memDc, ob);
+            SelectObject(memDc, op);
+            DeleteObject(db);
+            DeleteObject(dp);
+
+            SetTextColor(memDc, st.muted ? RGB(115, 130, 150) : RGB(226, 232, 240));
+            RECT lblRc{ dotX + dotSz + scale_dpi(hwnd, 7), rowTop, trackLeft - scale_dpi(hwnd, 6), rowBot };
+            DrawTextW(memDc, chLabels[c], -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            // 3. Live segmented dBFS VU meter
+            RECT mBg{ trackLeft, lay.meterTop, trackRight, lay.meterTop + lay.meterH };
+            HBRUSH mBgBr = CreateSolidBrush(RGB(24, 30, 42));
+            FillRect(memDc, &mBg, mBgBr);
+            DeleteObject(mBgBr);
+
+            const int segW = std::max(2, scale_dpi(hwnd, 3));
+            const int segGap = std::max(1, scale_dpi(hwnd, 1));
+            const int segStep = segW + segGap;
+            const int litW = static_cast<int>(std::lround(std::clamp(st.meter, 0.0f, 1.0f) * static_cast<float>(trackW)));
+            for (int sx = 0; sx < litW; sx += segStep) {
+                const int wDraw = std::min(segW, litW - sx);
+                const float pos = static_cast<float>(sx) / static_cast<float>(trackW);
+                COLORREF sCol = st.muted
+                    ? RGB(71, 85, 105)
+                    : (pos >= 0.94f ? RGB(239, 68, 68)
+                       : (pos >= 0.76f ? RGB(245, 158, 11) : RGB(34, 197, 94)));
+                RECT segRc{ trackLeft + sx, lay.meterTop, trackLeft + sx + wDraw, lay.meterTop + lay.meterH };
+                HBRUSH sb = CreateSolidBrush(sCol);
+                FillRect(memDc, &segRc, sb);
+                DeleteObject(sb);
+            }
+            if (st.peak_hold > 0.02f) {
+                const int pkX = std::clamp(trackLeft + static_cast<int>(std::lround(st.peak_hold * static_cast<float>(trackW))),
+                                           trackLeft, trackRight - 2);
+                RECT pkRc{ pkX, lay.meterTop, pkX + 2, lay.meterTop + lay.meterH };
+                HBRUSH pkb = CreateSolidBrush(st.muted ? RGB(100, 116, 139) : RGB(226, 232, 240));
+                FillRect(memDc, &pkRc, pkb);
+                DeleteObject(pkb);
+            }
+
+            // 4. Draggable 0%..200% volume fader bar
+            RECT slBg{ trackLeft, lay.sliderY, trackRight, lay.sliderY + lay.sliderH };
+            HBRUSH slBgBr = CreateSolidBrush(RGB(30, 38, 52));
+            FillRect(memDc, &slBg, slBgBr);
+            DeleteObject(slBgBr);
+
+            const int unityX = trackLeft + trackW / 2;
+            const int knobX = trackLeft + std::clamp((st.volume_pct * trackW) / 200, 0, trackW);
+            if (knobX > trackLeft) {
+                if (st.muted) {
+                    RECT fRc{ trackLeft, lay.sliderY, knobX, lay.sliderY + lay.sliderH };
+                    HBRUSH fb = CreateSolidBrush(RGB(51, 65, 85));
+                    FillRect(memDc, &fRc, fb);
+                    DeleteObject(fb);
+                } else {
+                    const int baseEnd = std::min(knobX, unityX);
+                    RECT fRc{ trackLeft, lay.sliderY, baseEnd, lay.sliderY + lay.sliderH };
+                    HBRUSH fb = CreateSolidBrush(RGB(56, 189, 248));
+                    FillRect(memDc, &fRc, fb);
+                    DeleteObject(fb);
+                    if (knobX > unityX) {
+                        RECT bRc{ unityX, lay.sliderY, knobX, lay.sliderY + lay.sliderH };
+                        HBRUSH bb = CreateSolidBrush(RGB(251, 191, 36));
+                        FillRect(memDc, &bRc, bb);
+                        DeleteObject(bb);
+                    }
+                }
+            }
+
+            // 100% unity detent tick
+            RECT uRc{ unityX - 1, lay.sliderY - 2, unityX + 1, lay.sliderY + lay.sliderH + 2 };
+            HBRUSH ub = CreateSolidBrush(RGB(100, 116, 139));
+            FillRect(memDc, &uRc, ub);
+            DeleteObject(ub);
+
+            // Thumb knob
+            const bool activeKnob = (m_draggingSliderCh == static_cast<int>(c) || m_hoveredSliderCh == static_cast<int>(c));
+            const int kRad = scale_dpi(hwnd, activeKnob ? 6 : 5);
+            const int kCy = lay.sliderY + lay.sliderH / 2;
+            HBRUSH kb = CreateSolidBrush(st.muted ? RGB(148, 163, 184) : RGB(248, 250, 252));
+            HPEN kp = CreatePen(PS_SOLID, activeKnob ? 2 : 1,
+                                st.muted ? RGB(100, 116, 139)
+                                         : (st.volume_pct > 100 ? RGB(251, 191, 36) : RGB(56, 189, 248)));
+            ob = SelectObject(memDc, kb);
+            op = SelectObject(memDc, kp);
+            Ellipse(memDc, knobX - kRad, kCy - kRad, knobX + kRad, kCy + kRad);
+            SelectObject(memDc, ob);
+            SelectObject(memDc, op);
+            DeleteObject(kb);
+            DeleteObject(kp);
+
+            // 5. Right % / Mute readout
+            SelectObject(memDc, smallFont);
+            std::wstring valTxt;
+            COLORREF valCol;
+            if (st.muted && m_draggingSliderCh != static_cast<int>(c)) {
+                valTxt = ja ? L"\u30DF\u30E5\u30FC\u30C8" : L"MUTE";
+                valCol = RGB(248, 113, 113);
+            } else {
+                valTxt = std::to_wstring(st.volume_pct) + L"%";
+                valCol = st.muted ? RGB(148, 163, 184) : (st.volume_pct > 100 ? RGB(251, 191, 36) : RGB(203, 213, 225));
+            }
+            SetTextColor(memDc, valCol);
+            RECT valRc{ trackRight + scale_dpi(hwnd, 4), rowTop, cw - padX, rowBot };
+            DrawTextW(memDc, valTxt.c_str(), -1, &valRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(memDc, rowFont);
+        }
+
+        // Footer Output & Sync Strip
+        const int footerTop = y0 + scale_dpi(hwnd, 99);
+        const int footerBot = y0 + mixH - 1;
+        RECT fDiv{ padX, footerTop, cw - padX, footerTop + 1 };
+        HBRUSH fDivBr = CreateSolidBrush(RGB(30, 37, 50));
+        FillRect(memDc, &fDiv, fDivBr);
+        DeleteObject(fDivBr);
+
+        SelectObject(memDc, smallFont);
+        const int pillH = scale_dpi(hwnd, 22);
+        const int pillY = footerTop + (footerBot - footerTop - pillH) / 2;
+        const int pillGap = scale_dpi(hwnd, 5);
+
+        auto measureSmallW = [&](const std::wstring& s) -> int {
+            SIZE sz{};
+            GetTextExtentPoint32W(memDc, s.c_str(), static_cast<int>(s.size()), &sz);
+            return sz.cx;
+        };
+
+        auto drawPillBtn = [&](UINT cmdId, int x, int w, const std::wstring& label, bool active) {
+            RECT r{ x, pillY, x + w, pillY + pillH };
+            m_mixerBtns.push_back(ToolbarBtn{ cmdId, r, label, active, false, false });
+            const bool hov = (m_hoveredCmd == cmdId);
+            const bool prs = (m_pressedCmd == cmdId);
+            COLORREF fc = active
+                ? (prs ? RGB(15, 42, 68) : (hov ? RGB(23, 62, 97) : RGB(19, 52, 83)))
+                : (prs ? RGB(42, 52, 70) : (hov ? RGB(36, 45, 62) : RGB(24, 30, 42)));
+            COLORREF bc = active ? RGB(56, 189, 248) : (hov ? RGB(71, 85, 105) : RGB(44, 54, 72));
+            COLORREF tc = active ? RGB(125, 211, 252) : RGB(203, 213, 225);
+            HBRUSH b = CreateSolidBrush(fc);
+            HPEN p = CreatePen(PS_SOLID, 1, bc);
+            HGDIOBJ ob = SelectObject(memDc, b);
+            HGDIOBJ op = SelectObject(memDc, p);
+            RoundRect(memDc, r.left, r.top, r.right, r.bottom, rad, rad);
+            SelectObject(memDc, ob);
+            SelectObject(memDc, op);
+            DeleteObject(b);
+            DeleteObject(p);
+            SetTextColor(memDc, tc);
+            DrawTextW(memDc, label.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        };
+
+        // Right-aligned Hide Preview pill
+        const std::wstring hideLbl = ja ? L"\u30D7\u30EC\u30D3\u30E5\u30FC\u3092\u96A0\u3059" : L"Hide Preview";
+        const int hideW = measureSmallW(hideLbl) + scale_dpi(hwnd, 16);
+        const int hideX = cw - padX - hideW;
+        drawPillBtn(IDM_XRVIEW_HIDE_TRAY, hideX, hideW, hideLbl, false);
+
+        // Left status indicator + master mini-meter
+        int curX = padX;
+        const int sDotSz = std::max(5, scale_dpi(hwnd, 6));
+        const int sDotY = pillY + (pillH - sDotSz) / 2;
+        const bool outOk = (snap.vcam_active || snap.broadcast_mic_ready);
+        COLORREF sDotCol = outOk ? RGB(52, 211, 153) : RGB(100, 116, 139);
+        HBRUSH sdb = CreateSolidBrush(sDotCol);
+        HPEN sdp = CreatePen(PS_SOLID, 1, sDotCol);
+        HGDIOBJ ob = SelectObject(memDc, sdb);
+        HGDIOBJ op = SelectObject(memDc, sdp);
+        Ellipse(memDc, curX, sDotY, curX + sDotSz, sDotY + sDotSz);
+        SelectObject(memDc, ob);
+        SelectObject(memDc, op);
+        DeleteObject(sdb);
+        DeleteObject(sdp);
+        curX += sDotSz + scale_dpi(hwnd, 5);
+
+        std::wstring outStatus;
+        if (ja) {
+            outStatus = std::wstring(snap.vcam_active ? L"\u4EEE\u60F3\u30AB\u30E1\u30E9" : L"\u30AB\u30E1\u30E9OFF")
+                      + L" \u00B7 "
+                      + (snap.broadcast_mic_ready ? L"\u914D\u4FE1\u30DE\u30A4\u30AF" : L"\u30DE\u30A4\u30AFOFF");
+        } else {
+            outStatus = std::wstring(snap.vcam_active ? L"AURA Cam" : L"Cam OFF")
+                      + L" \u00B7 "
+                      + (snap.broadcast_mic_ready ? L"Broadcast Mic" : L"Mic OFF");
+        }
+        const int stW = measureSmallW(outStatus);
+        SetTextColor(memDc, outOk ? RGB(148, 163, 184) : RGB(100, 116, 139));
+        RECT stRc{ curX, pillY, curX + stW + 2, pillY + pillH };
+        DrawTextW(memDc, outStatus.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        curX += stW + scale_dpi(hwnd, 8);
+
+        // Master output mini-meter
+        const int mmW = scale_dpi(hwnd, 36);
+        const int mmH = std::max(4, scale_dpi(hwnd, 5));
+        const int mmY = pillY + (pillH - mmH) / 2;
+        if (curX + mmW < hideX - scale_dpi(hwnd, 180)) {
+            RECT mmBg{ curX, mmY, curX + mmW, mmY + mmH };
+            HBRUSH mmBr = CreateSolidBrush(RGB(26, 33, 46));
+            FillRect(memDc, &mmBg, mmBr);
+            DeleteObject(mmBr);
+            const int lit = static_cast<int>(std::lround(std::clamp(snap.audio.master_meter, 0.0f, 1.0f) * static_cast<float>(mmW)));
+            if (lit > 0) {
+                RECT mmF{ curX, mmY, curX + lit, mmY + mmH };
+                HBRUSH mmFb = CreateSolidBrush(snap.audio.master_meter >= 0.94f ? RGB(239, 68, 68)
+                                               : (snap.audio.master_meter >= 0.76f ? RGB(245, 158, 11) : RGB(52, 211, 153)));
+                FillRect(memDc, &mmF, mmFb);
+                DeleteObject(mmFb);
+            }
+            curX += mmW + scale_dpi(hwnd, 10);
+        }
+
+        // Compact output/sync pills
+        const std::wstring spoutLbl = L"Spout2";
+        const int spoutW = measureSmallW(spoutLbl) + scale_dpi(hwnd, 14);
+        if (curX + spoutW < hideX - pillGap) {
+            drawPillBtn(IDM_MIX_SPOUT, curX, spoutW, spoutLbl, snap.spout_active);
+            curX += spoutW + pillGap;
+        }
+        const std::wstring pcMonLbl = ja ? L"PC\u8A66\u8074" : L"PC Monitor";
+        const int pcMonW = measureSmallW(pcMonLbl) + scale_dpi(hwnd, 14);
+        if (curX + pcMonW < hideX - pillGap) {
+            drawPillBtn(IDM_MIX_PCMON, curX, pcMonW, pcMonLbl, snap.pc_monitor_active);
+            curX += pcMonW + pillGap + scale_dpi(hwnd, 4);
+        }
+
+        const int stepW = scale_dpi(hwnd, 20);
+        wchar_t offBuf[32]{};
+        if (ja) {
+            std::swprintf(offBuf, 32, L"\u540C\u671F %+dms", snap.audio.av_offset_ms);
+        } else {
+            std::swprintf(offBuf, 32, L"Sync %+dms", snap.audio.av_offset_ms);
+        }
+        const std::wstring offLbl(offBuf);
+        const int offW = measureSmallW(offLbl) + scale_dpi(hwnd, 12);
+        if (curX + stepW + offW + stepW + 4 < hideX - pillGap) {
+            drawPillBtn(IDM_MIX_AV_MINUS, curX, stepW, L"-", false);
+            curX += stepW + 2;
+            drawPillBtn(IDM_MIX_AV_RESET, curX, offW, offLbl, false);
+            curX += offW + 2;
+            drawPillBtn(IDM_MIX_AV_PLUS, curX, stepW, L"+", false);
+        }
+
+        SelectObject(memDc, oldFont);
+        DeleteObject(rowFont);
+        DeleteObject(smallFont);
+    }
+
     void on_paint_toolbar(HWND hwnd) {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
         const int cw = std::max<int>(1, rc.right - rc.left);
-        const int tbH = current_toolbar_height(hwnd);
-        if (tbH <= 0) {
+        const int barH = current_toolbar_bar_height(hwnd);
+        const int mixH = current_mixer_drawer_height(hwnd);
+        const int totalH = barH + mixH;
+        if (totalH <= 0) {
             EndPaint(hwnd, &ps);
             return;
         }
 
-        rebuild_toolbar_buttons(hwnd, cw, tbH);
+        MixerUiSnapshot mixSnap{};
+        if (m_broadcastCbs.queryMixerState) {
+            mixSnap = m_broadcastCbs.queryMixerState();
+        }
+        rebuild_toolbar_buttons(hwnd, cw, barH);
 
         HDC memDc = CreateCompatibleDC(hdc);
-        HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, tbH);
+        HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, totalH);
         HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDc, memBmp));
 
-        // Background + bottom divider line
-        RECT bgRc{ 0, 0, cw, tbH };
+        // Background + bottom divider line for top toolbar strip
+        RECT bgRc{ 0, 0, cw, barH };
         HBRUSH bgBrush = CreateSolidBrush(RGB(20, 24, 33));
         FillRect(memDc, &bgRc, bgBrush);
         DeleteObject(bgBrush);
 
-        RECT lineRc{ 0, tbH - 1, cw, tbH };
+        RECT lineRc{ 0, barH - 1, cw, barH };
         HBRUSH lineBrush = CreateSolidBrush(RGB(40, 48, 64));
         FillRect(memDc, &lineRc, lineBrush);
         DeleteObject(lineBrush);
@@ -1989,6 +2919,23 @@ private:
                     DeleteObject(rPen);
                 }
                 textLeft += scale_dpi(hwnd, 14);
+            } else if (b.isMixerBtn) {
+                const int eqBaseY = b.rc.bottom - scale_dpi(hwnd, 7);
+                const int maxEqH = scale_dpi(hwnd, 12);
+                const int barW = std::max(2, scale_dpi(hwnd, 2));
+                const int barGap = std::max(1, scale_dpi(hwnd, 2));
+                const int startX = b.rc.left + innerPad;
+                for (size_t i = 0; i < 3; ++i) {
+                    const float m = mixSnap.audio.ch[i].muted ? 0.0f : std::clamp(mixSnap.audio.ch[i].meter, 0.0f, 1.0f);
+                    const int bh = std::max(scale_dpi(hwnd, 3), static_cast<int>(std::lround(m * static_cast<float>(maxEqH))));
+                    const int bx = startX + static_cast<int>(i) * (barW + barGap);
+                    RECT eqRc{ bx, eqBaseY - bh, bx + barW, eqBaseY };
+                    COLORREF ec = (m > 0.05f) ? RGB(52, 211, 153) : (b.isActive ? RGB(125, 211, 252) : RGB(148, 163, 184));
+                    HBRUSH eb = CreateSolidBrush(ec);
+                    FillRect(memDc, &eqRc, eb);
+                    DeleteObject(eb);
+                }
+                textLeft += scale_dpi(hwnd, 14);
             }
 
             SetTextColor(memDc, textCol);
@@ -1999,7 +2946,7 @@ private:
         // Subtle vertical divider between recording & window controls
         if (m_toolbarDividerX > 0) {
             const int divTop = scale_dpi(hwnd, 9);
-            const int divBot = tbH - scale_dpi(hwnd, 9);
+            const int divBot = barH - scale_dpi(hwnd, 9);
             RECT dRc{ m_toolbarDividerX, divTop, m_toolbarDividerX + 1, divBot };
             HBRUSH dBrush = CreateSolidBrush(RGB(48, 57, 74));
             FillRect(memDc, &dRc, dBrush);
@@ -2015,9 +2962,19 @@ private:
         if (maxRightX > minRightX + scale_dpi(hwnd, 40)) {
             std::wstring statusTxt;
             COLORREF statusCol = RGB(148, 163, 184);
+            std::wstring customBanner;
+            {
+                std::lock_guard<std::mutex> lk(m_bannerMtx);
+                if (!m_customBannerW.empty() && std::chrono::steady_clock::now() < m_customBannerUntil) {
+                    customBanner = m_customBannerW;
+                }
+            }
             const bool bannerActive = (!m_savedBannerPathW.empty() &&
                 std::chrono::steady_clock::now() < m_savedBannerUntil);
-            if (bannerActive) {
+            if (!customBanner.empty()) {
+                statusTxt = customBanner;
+                statusCol = RGB(52, 211, 153);
+            } else if (bannerActive) {
                 const std::wstring fname = extract_filename_w(m_savedBannerPathW);
                 statusTxt = (ja ? L"\u4FDD\u5B58\u5B8C\u4E86: " : L"Saved: ") + fname;
                 statusCol = RGB(52, 211, 153);
@@ -2038,7 +2995,7 @@ private:
             }
             if (!statusTxt.empty()) {
                 SetTextColor(memDc, statusCol);
-                RECT sRc{ minRightX, 0, maxRightX, tbH };
+                RECT sRc{ minRightX, 0, maxRightX, barH };
                 DrawTextW(memDc, statusTxt.c_str(), -1, &sRc,
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
@@ -2047,7 +3004,11 @@ private:
         SelectObject(memDc, oldFont);
         DeleteObject(btnFont);
 
-        BitBlt(hdc, 0, 0, cw, tbH, memDc, 0, 0, SRCCOPY);
+        if (mixH > 0) {
+            draw_mixer_drawer(hwnd, memDc, cw, barH, mixH, mixSnap);
+        }
+
+        BitBlt(hdc, 0, 0, cw, totalH, memDc, 0, 0, SRCCOPY);
         SelectObject(memDc, oldBmp);
         DeleteObject(memBmp);
         DeleteDC(memDc);
@@ -2455,6 +3416,11 @@ private:
     std::function<void()> m_onUserClosed;
     std::function<void()> m_onToggleRecord;
     std::function<RecordState()> m_queryRecordState;
+    BroadcastCallbacks m_broadcastCbs;
+    std::atomic<bool> m_hiddenByUser{ false };
+    std::mutex m_bannerMtx;
+    std::wstring m_customBannerW;
+    std::chrono::steady_clock::time_point m_customBannerUntil{};
     bool m_showWindow = true;
     bool m_initialFullscreen = false;
     bool m_lastTitleHadRec = false;
@@ -2463,6 +3429,12 @@ private:
     std::wstring m_savedBannerPathW;
     std::chrono::steady_clock::time_point m_savedBannerUntil{};
     std::vector<ToolbarBtn> m_toolbarBtns;
+    std::vector<ToolbarBtn> m_mixerBtns;
+    std::array<MixerChannelLayout, kAudioChannelCount> m_mixerCh{};
+    bool m_mixerOpen = false;
+    int m_draggingSliderCh = -1;
+    int m_hoveredSliderCh = -1;
+    uint32_t m_mixerBtnPulseTick = 0;
     int m_toolbarDividerX = -1;
     UINT m_hoveredCmd = 0;
     UINT m_pressedCmd = 0;
@@ -2502,7 +3474,7 @@ private:
     winrt::com_ptr<ID3D11VideoProcessorInputView> m_inputView;
     winrt::com_ptr<ID3D11VideoProcessorOutputView> m_outputView;
 
-    std::mutex m_initMtx;
+    mutable std::mutex m_initMtx;
     std::condition_variable m_initCv;
     bool m_initDone = false;
     bool m_initOk = false;
@@ -2521,238 +3493,6 @@ private:
     uint32_t m_fpsWindowFrames = 0;
     bool m_hasTitleUpdate = false;
     std::chrono::steady_clock::time_point m_fpsWindowStart{};
-};
-
-// Manages the single active AURA -> PC reverse stream session (standard MediaProjection push mode).
-class XrViewSessionController {
-public:
-    void stop_all() {
-        std::lock_guard<std::mutex> lk(m_ctrlMtx);
-        if (m_activeStopFlag) {
-            m_activeStopFlag->store(true);
-        }
-        if (m_activeLeaseSock != INVALID_SOCKET) {
-            shutdown(m_activeLeaseSock, SD_BOTH);
-        }
-    }
-
-    void handle_http_session(
-        SOCKET clientSock,
-        const std::string& target,
-        const std::string& clientIp,
-        std::atomic<bool>& serverStop
-    ) {
-        const std::string mode = ascii_lower_copy(get_query_param(target, "mode"));
-        const std::string capTag = ascii_lower_copy(get_query_param(target, "cap"));
-        const std::string winStyle = ascii_lower_copy(get_query_param(target, "win"));
-        const std::string wStr = get_query_param(target, "w");
-        const std::string hStr = get_query_param(target, "h");
-        const int rawW = wStr.empty() ? 1920 : std::atoi(wStr.c_str());
-        const int rawH = hStr.empty() ? 1200 : std::atoi(hStr.c_str());
-        const uint32_t width = static_cast<uint32_t>(std::clamp(rawW > 0 ? rawW : 1920, 640, 3840) & ~1);
-        const uint32_t height = static_cast<uint32_t>(std::clamp(rawH > 0 ? rawH : 1200, 360, 2400) & ~1);
-        const int fpsRaw = std::atoi(get_query_param(target, "fps").c_str());
-        const uint32_t fps = (fpsRaw >= 15 && fpsRaw <= 72) ? static_cast<uint32_t>(fpsRaw) : 60u;
-        const int brRaw = std::atoi(get_query_param(target, "bitrate").c_str());
-        const uint32_t bitrate = (brRaw >= 2000000 && brRaw <= 40000000) ? static_cast<uint32_t>(brRaw) : 12000000u;
-        const bool initialExcl = (get_query_param(target, "excl") == "1");
-        const bool initialTopmost = (winStyle == "topmost");
-        const bool initialFullscreen = (winStyle == "fullscreen");
-
-        if (serverStop.load()) {
-            send_http_json(clientSock, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_stopping\"}");
-            return;
-        }
-        if (mode == "push") {
-            run_push_mode(clientSock, clientIp, width, height, fps, bitrate, capTag,
-                          initialExcl, initialTopmost, initialFullscreen, serverStop);
-            return;
-        }
-
-        send_http_json(clientSock, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_mode\"}");
-    }
-
-private:
-    static bool recv_exact_stop_aware(
-        SOCKET s,
-        void* outBuf,
-        size_t len,
-        const std::atomic<bool>& stopA,
-        const std::atomic<bool>& stopB,
-        std::chrono::steady_clock::time_point& lastRx,
-        int idleTimeoutMs
-    ) {
-        char* p = static_cast<char*>(outBuf);
-        size_t got = 0;
-        while (got < len) {
-            if (stopA.load() || stopB.load()) return false;
-            if (idleTimeoutMs > 0) {
-                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - lastRx).count();
-                if (elapsedMs >= idleTimeoutMs) return false;
-            }
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(s, &rfds);
-            TIMEVAL tv{ 0, 150000 };
-            int rc = select(0, &rfds, nullptr, nullptr, &tv);
-            if (rc == 0) continue;
-            if (rc < 0) return false;
-            int n = recv(s, p + got, static_cast<int>(len - got), 0);
-            if (n <= 0) return false;
-            lastRx = std::chrono::steady_clock::now();
-            got += static_cast<size_t>(n);
-        }
-        return true;
-    }
-
-    void run_push_mode(
-        SOCKET clientSock,
-        const std::string& clientIp,
-        uint32_t width,
-        uint32_t height,
-        uint32_t fps,
-        uint32_t bitrate,
-        const std::string& capTag,
-        bool initialExcl,
-        bool initialTopmost,
-        bool initialFullscreen,
-        std::atomic<bool>& serverStop
-    ) {
-        XrViewH264Decoder decoder;
-        if (!decoder.init(width, height)) {
-            send_http_json(clientSock, 409, "Conflict", "{\"ok\":false,\"error\":\"decoder_unavailable\"}");
-            return;
-        }
-
-        stop_all();
-        std::lock_guard<std::mutex> sessionGuard(m_sessionExecMtx);
-        if (serverStop.load()) {
-            send_http_json(clientSock, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_stopping\"}");
-            return;
-        }
-
-        std::atomic<bool> localStop{ false };
-        {
-            std::lock_guard<std::mutex> lk(m_ctrlMtx);
-            m_activeStopFlag = &localStop;
-            m_activeLeaseSock = clientSock;
-        }
-
-        XrViewMp4Recorder recorder;
-        recorder.configure(width, height, fps, bitrate);
-
-        XrViewWindow window;
-        auto onToggleRec = [&]() {
-            recorder.toggle_recording();
-        };
-        auto queryRec = [&]() -> XrViewWindow::RecordState {
-            return XrViewWindow::RecordState{
-                recorder.is_active(),
-                recorder.is_recording(),
-                recorder.elapsed_seconds(),
-                recorder.last_saved_path()
-            };
-        };
-        if (!window.start([&]() {
-                localStop.store(true);
-                shutdown(clientSock, SD_RECEIVE);
-            }, true, capTag, initialExcl, initialTopmost, initialFullscreen, onToggleRec, queryRec)) {
-            {
-                std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                m_activeStopFlag = nullptr;
-                m_activeLeaseSock = INVALID_SOCKET;
-            }
-            send_http_json(clientSock, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"window_failed\"}");
-            return;
-        }
-
-        const std::string okHdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/octet-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Desk2XR-XrView-Mode: push\r\n\r\n";
-        if (!send_all(clientSock, okHdr.data(), okHdr.size())) {
-            localStop.store(true);
-            window.stop();
-            {
-                std::lock_guard<std::mutex> lk(m_ctrlMtx);
-                m_activeStopFlag = nullptr;
-                m_activeLeaseSock = INVALID_SOCKET;
-            }
-            return;
-        }
-
-        DESK2XR_LOG_INFO("[xr_view] START push mode client=%s cap=%s %ux%u @ %ufps %ubps excl=%d win=%s",
-                         clientIp.c_str(), capTag.c_str(), width, height, fps, bitrate,
-                         initialExcl ? 1 : 0,
-                         initialFullscreen ? "fullscreen" : (initialTopmost ? "topmost" : "normal"));
-
-        bool lastRemoteExclInit = false;
-        bool lastRemoteExclVal = initialExcl;
-        std::vector<uint8_t> payload;
-        auto lastRx = std::chrono::steady_clock::now();
-
-        while (!localStop.load() && !serverStop.load() && !window.is_closed_by_user()) {
-            KdvHeader hdr{};
-            if (!recv_exact_stop_aware(clientSock, &hdr, sizeof(hdr), localStop, serverStop, lastRx, 4500)) break;
-            if (hdr.magic != KDV1_MAGIC) {
-                DESK2XR_LOG_WARN("[xr_view] invalid KDV1 header magic=0x%08X", hdr.magic);
-                break;
-            }
-            if ((hdr.flags & KDV_FLAG_HOST_SHUTDOWN) != 0 && hdr.payload_len == 0) {
-                break;
-            }
-            if ((hdr.flags & KDV_FLAG_XRVIEW_EXCL_VALID) != 0) {
-                const bool remoteExcl = (hdr.flags & KDV_FLAG_XRVIEW_EXCL_CAPTURE) != 0;
-                if (!lastRemoteExclInit || remoteExcl != lastRemoteExclVal) {
-                    lastRemoteExclInit = true;
-                    lastRemoteExclVal = remoteExcl;
-                    window.set_exclude_from_capture(remoteExcl);
-                }
-            }
-            if (hdr.payload_len == 0) {
-                continue;
-            }
-            if (hdr.payload_len > 4u * 1024u * 1024u) {
-                DESK2XR_LOG_WARN("[xr_view] oversize KDV1 frame=%u", hdr.payload_len);
-                break;
-            }
-            payload.resize(hdr.payload_len);
-            if (!recv_exact_stop_aware(clientSock, payload.data(), payload.size(), localStop, serverStop, lastRx, 4500)) break;
-
-            const bool isKeyHint = (hdr.flags & 0x0001u) != 0;
-            recorder.on_access_unit(payload.data(), payload.size(), hdr.pts_us, isKeyHint);
-
-            decoder.decode_access_unit(payload.data(), payload.size(), hdr.pts_us,
-                                       [&](Nv12Frame& frame) {
-                                           window.present_nv12_frame(frame);
-                                       });
-        }
-
-        localStop.store(true);
-        recorder.stop_recording();
-        window.stop();
-        if (window.is_closed_by_user()) {
-            DWORD sndTv = 400u;
-            setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTv), sizeof(sndTv));
-            const char stopMsg[4] = { 'S', 'T', 'O', 'P' };
-            send_all(clientSock, stopMsg, 4);
-        }
-        shutdown(clientSock, SD_BOTH);
-
-        {
-            std::lock_guard<std::mutex> lk(m_ctrlMtx);
-            m_activeStopFlag = nullptr;
-            m_activeLeaseSock = INVALID_SOCKET;
-        }
-        DESK2XR_LOG_INFO("[xr_view] STOP push mode client=%s", clientIp.c_str());
-    }
-
-    std::mutex m_sessionExecMtx;
-    std::mutex m_ctrlMtx;
-    std::atomic<bool>* m_activeStopFlag = nullptr;
-    SOCKET m_activeLeaseSock = INVALID_SOCKET;
 };
 
 } // namespace desk2xr

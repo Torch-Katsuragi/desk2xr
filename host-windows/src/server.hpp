@@ -23,7 +23,7 @@
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
-#include "xr_view_win.hpp"
+#include "xr_media_hub_win.hpp"
 #include "clipboard_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
@@ -72,6 +72,42 @@ public:
         HostUpdater::instance().set_setup_diag_provider([this](const std::string& reqVddMin) {
             return compute_setup_diagnostics_cached(reqVddMin);
         });
+        XrMediaHubController::HubCallbacks hubCbs;
+        hubCbs.getMediaToken = [this]() {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            return m_cfg.media_hub_token;
+        };
+        hubCbs.rotateMediaToken = [this]() {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            m_cfg.media_hub_token = random_hex(16);
+            save_host_config(m_cfg);
+            return m_cfg.media_hub_token;
+        };
+        hubCbs.isPairedToken = [this](const std::string& tok) {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            for (const auto& t : m_cfg.paired_tokens) {
+                if (constant_time_equals(t, tok)) return true;
+            }
+            return false;
+        };
+        hubCbs.getConfigSnapshot = [this]() {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            return m_cfg;
+        };
+        hubCbs.saveMediaPrefs = [this](const HostConfig& patch) {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            m_cfg.xr_audio_mix_mode = patch.xr_audio_mix_mode;
+            m_cfg.xr_av_offset_ms = patch.xr_av_offset_ms;
+            m_cfg.xr_vol_aura_app = patch.xr_vol_aura_app;
+            m_cfg.xr_vol_aura_mic = patch.xr_vol_aura_mic;
+            m_cfg.xr_vol_pc_audio = patch.xr_vol_pc_audio;
+            m_cfg.xr_mute_aura_app = patch.xr_mute_aura_app;
+            m_cfg.xr_mute_aura_mic = patch.xr_mute_aura_mic;
+            m_cfg.xr_mute_pc_audio = patch.xr_mute_pc_audio;
+            m_cfg.xr_mixer_open = patch.xr_mixer_open;
+            save_host_config(m_cfg);
+        };
+        m_xrViewCtrl.configure_callbacks(std::move(hubCbs));
     }
 
     ~Desk2XRHostServer() {
@@ -153,6 +189,9 @@ public:
 
     bool is_ar_only() const { return m_displayMgr.is_ar_only_mode(); }
     bool is_vdd_installed() const { return m_displayMgr.is_vdd_available(); }
+    bool is_xr_view_active() const { return m_xrViewCtrl.is_stream_active(); }
+    void show_xr_view_preview() { m_xrViewCtrl.show_preview_window(); }
+    void stop_xr_view_stream() { m_xrViewCtrl.stop_all(); }
 
     void force_restore_displays() {
         ScreenToolsManager::instance().clear_blackout();
@@ -194,6 +233,7 @@ public:
         m_stop.store(true);
         PcKeyboardBridgeSession::shutdown_global_win_h_watcher();
         m_xrViewCtrl.stop_all();
+        m_xrViewCtrl.stop_media_http_server();
         m_gamepadCtrl.unplug_all();
         ClipboardWatcher::instance().stop();
         ScreenToolsManager::instance().stop();
@@ -220,6 +260,7 @@ public:
             PcKeyboardBridgeSession::notify_local_clipboard_changed();
         });
         m_displayMgr.start();
+        m_xrViewCtrl.start_media_http_server(m_cfg.media_hub_port);
 
         m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (m_listenSock == INVALID_SOCKET) return false;
@@ -1424,7 +1465,7 @@ private:
         }
 
         if (method == "GET" && path == "/xr_view") {
-            handle_xr_view_session(s, target, clientIp);
+            handle_xr_view_session(s, target, headerBlock, clientIp);
             return;
         }
 
@@ -3097,9 +3138,9 @@ private:
         );
     }
 
-    void handle_xr_view_session(SOCKET s, const std::string& target, const std::string& clientIp) {
+    void handle_xr_view_session(SOCKET s, const std::string& target, const std::string& headerBlock, const std::string& clientIp) {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        m_xrViewCtrl.handle_http_session(s, target, clientIp, m_stop);
+        m_xrViewCtrl.handle_http_session(s, target, headerBlock, clientIp, m_stop);
     }
 
     DisplayStreamHealthSnapshot probe_display_stream_health() {
@@ -3286,7 +3327,7 @@ private:
     TouchInjector m_touchInjector;
     DeckModifierController m_deckCtrl;
     GamepadController m_gamepadCtrl;
-    XrViewSessionController m_xrViewCtrl;
+    XrMediaHubController m_xrViewCtrl;
     std::atomic<uint64_t> m_lastGamepadStreamId{ 0 };
     std::atomic<uint64_t> m_lastControlStreamId{ 0 };
     std::atomic<uint64_t> m_auraVoiceTriggerSeq{ 0 };

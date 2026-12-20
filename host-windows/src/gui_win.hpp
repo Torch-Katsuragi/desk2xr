@@ -41,6 +41,8 @@ constexpr UINT ID_TRAY_UPDATE_HOST  = 1007;
 constexpr UINT ID_TRAY_CHECK_UPDATE = 1008;
 constexpr UINT ID_TRAY_OPEN_LOG     = 1009;
 constexpr UINT ID_TRAY_ALLOW_LOCK   = 1010;
+constexpr UINT ID_TRAY_SHOW_XRVIEW  = 1011;
+constexpr UINT ID_TRAY_STOP_XRVIEW  = 1012;
 
 constexpr UINT ID_BTN_REGEN_QR      = 2001;
 constexpr UINT ID_BTN_QR_BRIGHT     = 2006;
@@ -461,8 +463,14 @@ private:
             std::wstring stopItem = std::wstring(kbLbl) + L" - " + stopLbl;
             AppendMenuW(menu, MF_STRING, ID_TRAY_STOP_KB, stopItem.c_str());
         }
-        auto upd = HostUpdater::instance().snapshot();
         bool isJa = (active_lang() == "ja");
+        if (m_srv.is_xr_view_active()) {
+            AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW_XRVIEW,
+                        isJa ? L"AURA\u30D7\u30EC\u30D3\u30E5\u30FC\u3092\u8868\u793A" : L"Show AURA Preview");
+            AppendMenuW(menu, MF_STRING, ID_TRAY_STOP_XRVIEW,
+                        isJa ? L"AURA\u753B\u9762\u914D\u4FE1\u3092\u505C\u6B62" : L"Stop AURA View Stream");
+        }
+        auto upd = HostUpdater::instance().snapshot();
         if (upd.update_available &&
             upd.phase != HostUpdatePhase::Downloading &&
             upd.phase != HostUpdatePhase::Verifying &&
@@ -1046,6 +1054,12 @@ private:
                 PcKeyboardBridgeSession::request_stop_from_host();
                 update_kb_relay_controls();
                 InvalidateRect(m_hwnd, nullptr, FALSE);
+                break;
+            case ID_TRAY_SHOW_XRVIEW:
+                m_srv.show_xr_view_preview();
+                break;
+            case ID_TRAY_STOP_XRVIEW:
+                m_srv.stop_xr_view_stream();
                 break;
             case ID_BTN_UPDATE_HOST:
             case ID_TRAY_UPDATE_HOST:

@@ -21,12 +21,45 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace desk2xr {
+
+// Allows XrMediaHub to tap incoming AURA microphone PCM (KDA1 type=2) even when no
+// virtual microphone driver (Steam Streaming Microphone / VB-Cable) is installed.
+class XrAudioTapRegistry {
+public:
+    using LegacyMicCb = std::function<void(const int16_t* monoSamples, size_t sampleCount)>;
+
+    static void set_legacy_mic_callback(LegacyMicCb cb) {
+        std::lock_guard<std::mutex> lk(mutex());
+        callback() = std::move(cb);
+    }
+
+    static void notify_legacy_mic_pcm16_mono(const int16_t* monoSamples, size_t sampleCount) {
+        if (!monoSamples || sampleCount == 0) return;
+        LegacyMicCb cb;
+        {
+            std::lock_guard<std::mutex> lk(mutex());
+            cb = callback();
+        }
+        if (cb) cb(monoSamples, sampleCount);
+    }
+
+private:
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static LegacyMicCb& callback() {
+        static LegacyMicCb c;
+        return c;
+    }
+};
 
 #pragma pack(push, 1)
 struct KdaHeader {
@@ -437,6 +470,7 @@ inline bool is_steam_virtual_endpoint_name(const std::wstring& fname) {
 
 inline bool is_any_virtual_audio_endpoint_name(const std::wstring& fname) {
     return is_steam_virtual_endpoint_name(fname) ||
+           icontains_wide(fname, L"Desk2XR Broadcast") ||
            icontains_wide(fname, L"CABLE Input") ||
            icontains_wide(fname, L"CABLE Output");
 }
@@ -1365,6 +1399,11 @@ private:
             if (hdr.payload_len > 0 && !recv_exact_audio(s, payload.data(), hdr.payload_len)) {
                 sessionAlive.store(false);
                 break;
+            }
+            if (hdr.type == 2 && hdr.payload_len >= 2) {
+                XrAudioTapRegistry::notify_legacy_mic_pcm16_mono(
+                    reinterpret_cast<const int16_t*>(payload.data()),
+                    static_cast<size_t>(hdr.payload_len) / sizeof(int16_t));
             }
             if (hdr.type != 2 || !renderClient || !renderService || hdr.payload_len < 2) continue;
 

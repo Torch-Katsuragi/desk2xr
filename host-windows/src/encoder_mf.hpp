@@ -120,7 +120,8 @@ public:
     bool init(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
               uint32_t srcW, uint32_t srcH, uint32_t fps, uint32_t bitrate,
               VideoCodecPref codecPref,
-              const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0) {
+              const LUID* adapterLuid = nullptr, uint32_t maxEdge = 0,
+              bool broadcastCbrClosedGop = false) {
         shutdown();
 
         m_device.copy_from(d3dDevice);
@@ -130,6 +131,8 @@ public:
         compute_scaled_encode_size(srcW, srcH, maxEdge, m_encW, m_encH);
         m_fps = std::max<uint32_t>(1, fps);
         m_bitrate = std::max<uint32_t>(1000000, bitrate);
+        m_broadcastMode = broadcastCbrClosedGop;
+        m_framesSinceKey = 0;
         m_gpuNv12Allowed = true;
         if (adapterLuid) {
             m_adapterLuid = *adapterLuid;
@@ -319,6 +322,10 @@ public:
         inSample->SetSampleTime(mfPts);
         inSample->SetSampleDuration(mfDur);
 
+        if (m_broadcastMode && m_framesSinceKey >= m_fps * 2u) {
+            force_keyframe();
+            m_framesSinceKey = 0;
+        }
         if (m_isAsync) {
             if (!wait_for_need_input()) return false;
         }
@@ -349,6 +356,11 @@ public:
             }
         } else {
             process_annexb_nals(rawAnnexB, outFrame);
+        }
+        if (outFrame.is_keyframe) {
+            m_framesSinceKey = 0;
+        } else {
+            ++m_framesSinceKey;
         }
         outFrame.width = static_cast<uint16_t>(m_encW);
         outFrame.height = static_cast<uint16_t>(m_encH);
@@ -500,7 +512,7 @@ private:
 
         VariantInit(&v);
         v.vt = VT_UI4;
-        v.ulVal = m_fps * 4;
+        v.ulVal = m_broadcastMode ? (m_fps * 2u) : (m_fps * 4u);
         m_codecApi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
 
         VariantInit(&v);
@@ -513,25 +525,42 @@ private:
         v.ulVal = 0;
         m_codecApi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
-        VariantInit(&v);
-        v.vt = VT_UI4;
-        v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
-        if (FAILED(m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+        if (m_broadcastMode) {
             VariantInit(&v);
             v.vt = VT_UI4;
             v.ulVal = eAVEncCommonRateControlMode_CBR;
             m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = m_bitrate;
+            m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = m_bitrate;
+            m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+        } else {
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+            if (FAILED(m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+                VariantInit(&v);
+                v.vt = VT_UI4;
+                v.ulVal = eAVEncCommonRateControlMode_CBR;
+                m_codecApi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+            }
+
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = static_cast<ULONG>(std::max<uint64_t>(1000000ULL, static_cast<uint64_t>(m_bitrate) * 3ULL / 4ULL));
+            m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = m_bitrate;
+            m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
         }
-
-        VariantInit(&v);
-        v.vt = VT_UI4;
-        v.ulVal = static_cast<ULONG>(std::max<uint64_t>(1000000ULL, static_cast<uint64_t>(m_bitrate) * 3ULL / 4ULL));
-        m_codecApi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-
-        VariantInit(&v);
-        v.vt = VT_UI4;
-        v.ulVal = m_bitrate;
-        m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
     void cache_sequence_header_from_type(IMFMediaType* mt, bool isHevc) {
@@ -1060,6 +1089,8 @@ private:
     bool m_isHardware = false;
     bool m_isHevc = false;
     bool m_isAv1 = false;
+    bool m_broadcastMode = false;
+    uint32_t m_framesSinceKey = 0;
     bool m_gpuNv12Allowed = true;
     OstFusedGpuProcessor m_ostProc;
     bool m_useD3DManager = false;

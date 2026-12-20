@@ -48,7 +48,8 @@ if errorlevel 1 (
 )
 
 set "CL_COMMON=/nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src""
-set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib wtsapi32.lib userenv.lib"
+set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib cfgmgr32.lib wtsapi32.lib userenv.lib windowscodecs.lib"
+set "VCAM_LIBS=mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib ole32.lib advapi32.lib"
 set "LINK_COMMON=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%"
 
 set "ARM64_ERR=0"
@@ -67,6 +68,12 @@ if errorlevel 1 (
     exit /b 1
 )
 cl %CL_COMMON% "%~dp0src\main.cpp" "desk2xr_host.res" /Fe:"desk2xr-host.exe" %CL_LIBS% /link %LINK_COMMON%
+if errorlevel 1 (
+    endlocal & set "ERR=1"
+    popd
+    exit /b 1
+)
+cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /LD /DWIN32_LEAN_AND_MEAN /I"%~dp0src" "%~dp0src\vcam_source_dll.cpp" /Fe:"desk2xr-vcam.dll" %VCAM_LIBS% /link /DEF:"%~dp0src\vcam_source.def" /PDBALTPATH:%%_PDB%%
 set "X64_ERR=%errorlevel%"
 endlocal & set "ERR=%X64_ERR%"
 if not "%ERR%"=="0" (
@@ -85,6 +92,10 @@ if exist "%VCVARS_DIR%\vcvarsamd64_arm64.bat" (
             if not errorlevel 1 (
                 cl %CL_COMMON% "%~dp0src\main.cpp" "desk2xr_host_arm64.res" /Fe:"desk2xr-host-arm64.exe" %CL_LIBS% /link %LINK_COMMON%
                 set "ARM64_ERR=!errorlevel!"
+                if "!ARM64_ERR!"=="0" (
+                    cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /LD /DWIN32_LEAN_AND_MEAN /I"%~dp0src" "%~dp0src\vcam_source_dll.cpp" /Fe:"desk2xr-vcam-arm64.dll" %VCAM_LIBS% /link /DEF:"%~dp0src\vcam_source.def" /PDBALTPATH:%%_PDB%%
+                    set "ARM64_ERR=!errorlevel!"
+                )
             ) else (
                 set "ARM64_ERR=1"
             )

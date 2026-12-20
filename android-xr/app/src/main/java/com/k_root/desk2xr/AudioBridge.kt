@@ -71,6 +71,27 @@ object AudioBridge {
     @Volatile
     private var liveMicMeterAtUptimeMs: Long = 0L
 
+    fun interface XrViewOtherSpeakerTap {
+        fun onSpeakerPcm(hostKey: String, hostIp: String, hostToken: String, pcmBytes: ByteArray, byteLen: Int)
+    }
+
+    @Volatile
+    private var xrViewMicTapListener: ((ByteArray, Int, Int) -> Unit)? = null
+
+    @Volatile
+    private var xrViewOtherSpeakerTap: XrViewOtherSpeakerTap? = null
+
+    /** Registers an optional tap receiving 48kHz mono PCM16LE mic frames (unity gain, pre-userMicGain). */
+    fun setXrViewMicTapListener(listener: ((ByteArray, Int, Int) -> Unit)?) {
+        xrViewMicTapListener = listener
+        syncSharedMicCapture()
+    }
+
+    /** Registers an optional tap receiving post-volume 48kHz stereo PCM16LE speaker frames per connected host. */
+    fun setXrViewOtherSpeakerTap(tap: XrViewOtherSpeakerTap?) {
+        xrViewOtherSpeakerTap = tap
+    }
+
     @Volatile
     var mutePcOn: Boolean = true
         private set
@@ -423,8 +444,9 @@ object AudioBridge {
             val targetSession = activeMicHostKey.takeIf { it.isNotEmpty() }
                 ?.let { sessions[it] }
                 ?.takeIf { it.micOn }
+            val wantTap = (xrViewMicTapListener != null)
 
-            if (targetSession == null) {
+            if (targetSession == null && !wantTap) {
                 val oldStop = sharedMicStop
                 val oldThread = sharedMicThread
                 sharedMicStop = null
@@ -472,6 +494,7 @@ object AudioBridge {
                     rec.startRecording()
                     Log.i(TAG, "Shared AudioRecord started (ch=$chCount)")
                     val frame = ByteArray(8 + MIC_CHUNK_BYTES)
+                    val tapBytes = ByteArray(MIC_CHUNK_BYTES)
                     val hdrBuf = ByteBuffer.wrap(frame, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
                     while (!stopFlag.get()) {
                         var off = 0
@@ -536,11 +559,25 @@ object AudioBridge {
 
                         val dstKey = activeMicHostKey
                         val userMicGain = userVolumeToLinearGain(getMicGainPercent(dstKey))
+                        val tapListener = xrViewMicTapListener
                         var outSumSq = 0.0f
                         var outPeak = 0.0f
                         for (f in 0 until gotFrames) {
                             curGain += (targetGain - curGain) * 0.008f
-                            var v = monoWork[f] * curGain * userMicGain
+                            val speechSample = monoWork[f] * curGain
+                            if (tapListener != null) {
+                                var tv = speechSample
+                                val tav = abs(tv)
+                                if (tav > 24000.0f) {
+                                    val sgn = if (tv >= 0.0f) 1.0f else -1.0f
+                                    tv = sgn * (24000.0f + 8767.0f * tanh((tav - 24000.0f) / 8767.0f))
+                                }
+                                val tapPcm = tv.toInt().coerceIn(-32768, 32767)
+                                val tOff = f * 2
+                                tapBytes[tOff] = (tapPcm and 0xFF).toByte()
+                                tapBytes[tOff + 1] = ((tapPcm ushr 8) and 0xFF).toByte()
+                            }
+                            var v = speechSample * userMicGain
                             val av = abs(v)
                             if (av > 24000.0f) {
                                 val sgn = if (v >= 0.0f) 1.0f else -1.0f
@@ -559,6 +596,12 @@ object AudioBridge {
                         liveMicMeterAtUptimeMs = SystemClock.uptimeMillis()
 
                         val payloadBytes = gotFrames * 2
+                        if (tapListener != null) {
+                            try {
+                                tapListener.invoke(tapBytes, 0, gotFrames)
+                            } catch (_: Throwable) {
+                            }
+                        }
                         hdrBuf.putInt(0, KDA1_MAGIC)
                         hdrBuf.putShort(4, TYPE_MIC.toShort())
                         hdrBuf.putShort(6, payloadBytes.toShort())
@@ -855,6 +898,13 @@ object AudioBridge {
                             liveSpkMeterLevel = spkLvl
                             lastSpkMeterUptimeMs = SystemClock.uptimeMillis()
                             track?.write(payloadBuf, 0, activePlen)
+                            val spkTap = xrViewOtherSpeakerTap
+                            if (spkTap != null) {
+                                try {
+                                    spkTap.onSpeakerPcm(hostKey, curIp, curTok, payloadBuf, activePlen)
+                                } catch (_: Throwable) {
+                                }
+                            }
                         }
                     }
                 } catch (t: Throwable) {
