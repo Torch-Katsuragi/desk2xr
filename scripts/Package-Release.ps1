@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.3.21"
+    [string]$Version = "0.3.22"
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,6 +61,10 @@ if (Test-Path $Arm64HostExe) {
     if (Test-Path $Arm64ZipPath) { Remove-Item $Arm64ZipPath -Force }
     Copy-Item $StageDir $Arm64StageDir -Recurse -Force
     Copy-Item $Arm64HostExe (Join-Path $Arm64StageDir "Desk2XRHost.exe") -Force
+    $Arm64VcamDll = Join-Path $RepoRoot "host-windows\build\desk2xr-vcam-arm64.dll"
+    if (Test-Path $Arm64VcamDll) {
+        Copy-Item $Arm64VcamDll (Join-Path $Arm64StageDir "desk2xr-vcam.dll") -Force
+    }
     Compress-Archive -Path (Join-Path $Arm64StageDir "*") -DestinationPath $Arm64ZipPath -CompressionLevel Optimal
     Write-Host "PACKAGED: $Arm64ZipPath ($([Math]::Round((Get-Item $Arm64ZipPath).Length / 1KB, 1)) KB)"
 }

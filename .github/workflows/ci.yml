@@ -93,3 +93,29 @@ jobs:
           path: |
             host-linux/dist/Desk2XRHost-Linux-*.deb
             host-linux/dist/Desk2XRHost-Linux-*.tar.gz
+
+  build-linux-arm64-host:
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config \
+            libpipewire-0.3-dev libglib2.0-dev libpulse-dev libssl-dev \
+            libavcodec-dev libavutil-dev libswscale-dev libjpeg-dev \
+            libqrencode-dev libva-dev libdrm-dev
+      - name: Build, Self-Test & Package Linux Host (ARM64)
+        run: ./host-linux/package.sh
+      - name: Verify Linux ARM64 Packages Exist
+        run: |
+          ls -lh host-linux/dist/Desk2XRHost-Linux-*.deb host-linux/dist/Desk2XRHost-Linux-*.tar.gz
+      - name: Upload Linux ARM64 Host Packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-host-packages
+          path: |
+            host-linux/dist/Desk2XRHost-Linux-*.deb
+            host-linux/dist/Desk2XRHost-Linux-*.tar.gz
