@@ -139,6 +139,7 @@ struct DcMonitorState {
     int logicalY = 0;
     double scale = 1.0;
     bool isPrimary = false;
+    bool isActive = false;
 };
 
 bool fetchDisplayConfigState(
@@ -218,11 +219,13 @@ bool fetchDisplayConfigState(
             st.connector = connName;
             if (auto it = logicalMap.find(st.connector); it != logicalMap.end()) {
                 std::tie(st.logicalX, st.logicalY, st.scale, st.isPrimary) = it->second;
+                st.isActive = true;
             }
             GVariantIter modeIter;
             g_variant_iter_init(&modeIter, modes);
             GVariant* modeItem = nullptr;
             bool gotCurrent = false;
+            bool gotPreferred = false;
             while ((modeItem = g_variant_iter_next_value(&modeIter)) != nullptr) {
                 const gchar* modeId = nullptr;
                 int32_t mw = 0, mh = 0;
@@ -234,11 +237,14 @@ bool fetchDisplayConfigState(
                 GVariant* scalesVar = g_variant_get_child_value(modeItem, 5);
                 GVariant* props = g_variant_get_child_value(modeItem, 6);
                 gboolean isCur = FALSE;
+                gboolean isPref = FALSE;
                 if (props) {
                     g_variant_lookup(props, "is-current", "b", &isCur);
+                    g_variant_lookup(props, "is-preferred", "b", &isPref);
                     g_variant_unref(props);
                 }
-                if (isCur || !gotCurrent) {
+                const bool take = isCur || (!gotCurrent && (isPref || (!gotPreferred && st.currentModeId.empty())));
+                if (take) {
                     st.currentModeId = modeId ? modeId : "";
                     st.width = mw > 0 ? mw : 1920;
                     st.height = mh > 0 ? mh : 1080;
@@ -255,6 +261,7 @@ bool fetchDisplayConfigState(
                         if (st.supportedScales.empty()) st.supportedScales.push_back(1.0);
                     }
                     if (isCur) gotCurrent = true;
+                    if (isPref) gotPreferred = true;
                 }
                 if (scalesVar) g_variant_unref(scalesVar);
                 g_variant_unref(modeItem);
@@ -949,7 +956,12 @@ bool MutterDisplayManager::applyMutterLayoutLocked(bool forcePhysicalPrimary) {
     std::vector<std::string> physConns;
     for (const auto& m : dcMons) {
         byConn[m.connector] = m;
-        if (m.connector.rfind("Meta-", 0) != 0) physConns.push_back(m.connector);
+        if (m.connector.rfind("Meta-", 0) != 0) {
+            physConns.push_back(m.connector);
+            if (m.isActive && !m.currentModeId.empty()) {
+                savedPhysModes_[m.connector] = SavedPhysMode{m.currentModeId, m.width, m.height, m.hz, m.scale};
+            }
+        }
     }
 
     if (!physOrder_.empty()) {
@@ -1008,21 +1020,34 @@ bool MutterDisplayManager::applyMutterLayoutLocked(bool forcePhysicalPrimary) {
 
     auto pushPhys = [&](const std::string& pc, bool isPrim) {
         const auto& pm = byConn[pc];
-        if (pm.currentModeId.empty()) return;
-        plan.push_back(PlannedMon{pc, pm.currentModeId, curX, 0, pm.width, pm.scale, isPrim});
-        curX += layoutStepWidth(pm.width, pm.scale, layoutMode);
+        std::string modeId = pm.currentModeId;
+        int width = pm.width;
+        double scale = pm.scale;
+        if (!pm.isActive) {
+            if (auto sit = savedPhysModes_.find(pc); sit != savedPhysModes_.end() && !sit->second.modeId.empty()) {
+                modeId = sit->second.modeId;
+                width = sit->second.width;
+                scale = sit->second.scale;
+            }
+        }
+        if (modeId.empty()) return;
+        plan.push_back(PlannedMon{pc, modeId, curX, 0, width, scale, isPrim});
+        curX += layoutStepWidth(width, scale, layoutMode);
     };
 
     if (useVirtualPrimary) {
+        // Omit physical connectors in AR-Only mode so Mutter disables them
+        // and migrates existing Wayland/X11 windows onto Meta-0.
         for (size_t i = 0; i < virtualSlots_.size(); ++i) pushVirt(virtualSlots_[i], i == 0);
-        for (const auto& pc : physConns) pushPhys(pc, false);
     } else {
         for (size_t i = 0; i < physConns.size(); ++i) pushPhys(physConns[i], i == 0);
         for (size_t i = 0; i < virtualSlots_.size(); ++i) pushVirt(virtualSlots_[i], physConns.empty() && i == 0);
     }
 
-    // Always include every active connector so Mutter 46 never crashes or rejects
+    // Keep any leftover virtual Meta-* connectors included; physical connectors
+    // are intentionally omitted when useVirtualPrimary is true.
     for (const auto& m : dcMons) {
+        if (useVirtualPrimary && m.connector.rfind("Meta-", 0) != 0) continue;
         bool included = false;
         for (const auto& p : plan) if (p.conn == m.connector) { included = true; break; }
         if (!included && !m.currentModeId.empty()) {
@@ -1033,36 +1058,50 @@ bool MutterDisplayManager::applyMutterLayoutLocked(bool forcePhysicalPrimary) {
 
     if (plan.empty()) return false;
 
-    {
-        std::string dbg = "[mutter] ApplyMonitorsConfig serial=" + std::to_string(serial) +
-                          " lm=" + std::to_string(layoutMode) + " | plan=";
-        for (const auto& p : plan) {
-            dbg += p.conn + "@" + std::to_string(p.x) + "x" + std::to_string(p.scale).substr(0, 4) + (p.primary ? "*" : "") + " ";
+    auto sendApply = [&](const std::vector<PlannedMon>& targetPlan, GError** outErr) -> GVariant* {
+        {
+            std::string dbg = "[mutter] ApplyMonitorsConfig serial=" + std::to_string(serial) +
+                              " lm=" + std::to_string(layoutMode) + " | plan=";
+            for (const auto& p : targetPlan) {
+                dbg += p.conn + "@" + std::to_string(p.x) + "x" + std::to_string(p.scale).substr(0, 4) + (p.primary ? "*" : "") + " ";
+            }
+            HostLogger::shared().info(dbg);
         }
-        HostLogger::shared().info(dbg);
-    }
 
-    GVariantBuilder lmBuilder;
-    g_variant_builder_init(&lmBuilder, G_VARIANT_TYPE("a(iiduba(ssa{sv}))"));
-    for (const auto& p : plan) {
-        GVariantBuilder monArr;
-        g_variant_builder_init(&monArr, G_VARIANT_TYPE("a(ssa{sv})"));
-        GVariantBuilder emptyProps;
-        g_variant_builder_init(&emptyProps, G_VARIANT_TYPE("a{sv}"));
-        g_variant_builder_add(&monArr, "(ssa{sv})", p.conn.c_str(), p.modeId.c_str(), &emptyProps);
-        g_variant_builder_add(&lmBuilder, "(iiduba(ssa{sv}))", p.x, p.y, p.scale, 0U, p.primary ? TRUE : FALSE, &monArr);
-    }
+        GVariantBuilder lmBuilder;
+        g_variant_builder_init(&lmBuilder, G_VARIANT_TYPE("a(iiduba(ssa{sv}))"));
+        for (const auto& p : targetPlan) {
+            GVariantBuilder monArr;
+            g_variant_builder_init(&monArr, G_VARIANT_TYPE("a(ssa{sv})"));
+            GVariantBuilder emptyProps;
+            g_variant_builder_init(&emptyProps, G_VARIANT_TYPE("a{sv}"));
+            g_variant_builder_add(&monArr, "(ssa{sv})", p.conn.c_str(), p.modeId.c_str(), &emptyProps);
+            g_variant_builder_add(&lmBuilder, "(iiduba(ssa{sv}))", p.x, p.y, p.scale, 0U, p.primary ? TRUE : FALSE, &monArr);
+        }
 
-    GVariantBuilder topProps;
-    g_variant_builder_init(&topProps, G_VARIANT_TYPE("a{sv}"));
+        GVariantBuilder topProps;
+        g_variant_builder_init(&topProps, G_VARIANT_TYPE("a{sv}"));
+
+        return g_dbus_connection_call_sync(
+            conn, "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig", "ApplyMonitorsConfig",
+            g_variant_new("(uua(iiduba(ssa{sv}))a{sv})", serial, 1U, &lmBuilder, &topProps),
+            nullptr, G_DBUS_CALL_FLAGS_NONE, 2500, nullptr, outErr
+        );
+    };
 
     GError* err = nullptr;
-    GVariant* applyRes = g_dbus_connection_call_sync(
-        conn, "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
-        "org.gnome.Mutter.DisplayConfig", "ApplyMonitorsConfig",
-        g_variant_new("(uua(iiduba(ssa{sv}))a{sv})", serial, 1U, &lmBuilder, &topProps),
-        nullptr, G_DBUS_CALL_FLAGS_NONE, 2500, nullptr, &err
-    );
+    GVariant* applyRes = sendApply(plan, &err);
+    if (!applyRes && useVirtualPrimary && !physConns.empty()) {
+        HostLogger::shared().warn(std::string("[mutter] ApplyMonitorsConfig (AR-Only omit phys) failed: ") +
+                                  (err ? err->message : "unknown") + " -> retrying with physical connectors included");
+        if (err) {
+            g_error_free(err);
+            err = nullptr;
+        }
+        for (const auto& pc : physConns) pushPhys(pc, false);
+        applyRes = sendApply(plan, &err);
+    }
     if (!applyRes) {
         HostLogger::shared().warn(std::string("[mutter] ApplyMonitorsConfig warning: ") + (err ? err->message : "unknown"));
         if (err) g_error_free(err);
@@ -1192,7 +1231,7 @@ void MutterDisplayManager::refreshPhysicalStreamsLocked() {
             continue;
         }
         auto mit = physByConn.find(connName);
-        if (mit != physByConn.end()) {
+        if (mit != physByConn.end() && mit->second.isActive) {
             LinuxMonitorInfo info;
             info.connector = mit->second.connector;
             info.pixelWidth = mit->second.width;
@@ -1276,14 +1315,33 @@ std::vector<LinuxMonitorInfo> MutterDisplayManager::enumerateMonitors() {
         }
         info.x = m.logicalX;
         info.y = m.logicalY;
-        info.width = m.width;
-        info.height = m.height;
-        info.pixelWidth = m.width;
-        info.pixelHeight = m.height;
-        info.refreshHz = m.hz;
-        info.dpiPercent = std::max(100, static_cast<int>(std::round(m.scale * 100.0)));
+        if (!m.isActive) {
+            if (auto smit = savedPhysModes_.find(m.connector); smit != savedPhysModes_.end()) {
+                info.width = smit->second.width;
+                info.height = smit->second.height;
+                info.pixelWidth = smit->second.width;
+                info.pixelHeight = smit->second.height;
+                info.refreshHz = smit->second.hz;
+                info.dpiPercent = std::max(100, static_cast<int>(std::round(smit->second.scale * 100.0)));
+            } else {
+                info.width = m.width;
+                info.height = m.height;
+                info.pixelWidth = m.width;
+                info.pixelHeight = m.height;
+                info.refreshHz = m.hz;
+                info.dpiPercent = std::max(100, static_cast<int>(std::round(m.scale * 100.0)));
+            }
+        } else {
+            info.width = m.width;
+            info.height = m.height;
+            info.pixelWidth = m.width;
+            info.pixelHeight = m.height;
+            info.refreshHz = m.hz;
+            info.dpiPercent = std::max(100, static_cast<int>(std::round(m.scale * 100.0)));
+        }
         info.isPrimary = m.isPrimary && !arOnlyMode_;
         info.isVirtual = false;
+        info.isActive = m.isActive;
         result.push_back(std::move(info));
         ++physIdx;
     }
@@ -1394,6 +1452,9 @@ std::shared_ptr<PipeWireCaptureStream> MutterDisplayManager::ensureMonitorStream
     if (!initialized_.load() && !initLocked()) return nullptr;
     if (mon.isVirtual) {
         for (auto& slot : virtualSlots_) if (slot.id == mon.id) return slot.stream;
+        return nullptr;
+    }
+    if (!mon.isActive || arOnlyMode_) {
         return nullptr;
     }
     std::unordered_map<uint64_t, FrameCallback> oldSubs;

@@ -30,6 +30,7 @@ struct LinuxMonitorInfo {
     int dpiPercent = 100;
     bool isPrimary = false;
     bool isVirtual = false;
+    bool isActive = true;
 };
 
 struct RawFrame {
@@ -189,6 +190,14 @@ private:
         std::shared_ptr<PipeWireCaptureStream> stream;
     };
     std::vector<VirtualDisplaySlot> virtualSlots_;
+    struct SavedPhysMode {
+        std::string modeId;
+        int width = 1920;
+        int height = 1080;
+        int hz = 60;
+        double scale = 1.0;
+    };
+    std::unordered_map<std::string, SavedPhysMode> savedPhysModes_;
     std::vector<std::string> physOrder_;
     std::unordered_map<std::string, std::shared_ptr<PipeWireCaptureStream>> physStreams_;
 

@@ -65,6 +65,7 @@ private:
     std::atomic<bool> running_{false};
     int busModuleId_ = -1;
     int remapModuleId_ = -1;
+    std::string savedDefaultSource_;
     void* paHandle_ = nullptr; // pa_simple*
 };
 

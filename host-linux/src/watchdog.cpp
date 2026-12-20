@@ -138,6 +138,7 @@ void restoreMutterPrimaryPhysical() {
             g_variant_iter_init(&mi, modes);
             GVariant* modeItem = nullptr;
             bool gotCur = false;
+            bool gotPref = false;
             while ((modeItem = g_variant_iter_next_value(&mi)) != nullptr) {
                 const gchar* id = nullptr;
                 int32_t mw = 0;
@@ -145,14 +146,18 @@ void restoreMutterPrimaryPhysical() {
                 g_variant_get_child(modeItem, 1, "i", &mw);
                 GVariant* mp = g_variant_get_child_value(modeItem, 6);
                 gboolean isCur = FALSE;
+                gboolean isPref = FALSE;
                 if (mp) {
                     g_variant_lookup(mp, "is-current", "b", &isCur);
+                    g_variant_lookup(mp, "is-preferred", "b", &isPref);
                     g_variant_unref(mp);
                 }
-                if (isCur || !gotCur) {
+                const bool take = isCur || (!gotCur && (isPref || (!gotPref && r.modeId.empty())));
+                if (take) {
                     r.modeId = id ? id : "";
                     r.w = mw > 0 ? mw : 1920;
                     if (isCur) gotCur = true;
+                    if (isPref) gotPref = true;
                 }
                 g_variant_unref(modeItem);
             }

@@ -58,7 +58,25 @@ bool isVirtualOrNullSink(const std::string& name) {
     return name.empty() || name == "auto_null" || name.rfind("desk2xr_", 0) == 0;
 }
 
+std::string findSinkIndexByName(const std::string& targetName) {
+    int rc = 0;
+    std::string list = runExecCapture({"pactl", "list", "short", "sinks"}, &rc);
+    if (rc != 0 || list.empty()) return "";
+    std::istringstream iss(list);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::istringstream ls(line);
+        std::string idx, name;
+        if ((ls >> idx >> name) && name == targetName) {
+            return idx;
+        }
+    }
+    return "";
+}
+
 void moveSinkInputsTo(const std::string& targetSink) {
+    if (targetSink.empty() || targetSink == "desk2xr_mic_bus") return;
+    std::string micBusSinkId = findSinkIndexByName("desk2xr_mic_bus");
     int rc = 0;
     std::string list = runExecCapture({"pactl", "list", "short", "sink-inputs"}, &rc);
     if (rc != 0 || list.empty()) return;
@@ -66,10 +84,12 @@ void moveSinkInputsTo(const std::string& targetSink) {
     std::string line;
     while (std::getline(iss, line)) {
         std::istringstream ls(line);
-        std::string idx;
-        if (ls >> idx && !idx.empty()) {
-            runExecCapture({"pactl", "move-sink-input", idx, targetSink});
+        std::string idx, sinkIdx;
+        if (!(ls >> idx) || idx.empty()) continue;
+        if ((ls >> sinkIdx) && !micBusSinkId.empty() && sinkIdx == micBusSinkId) {
+            continue;
         }
+        runExecCapture({"pactl", "move-sink-input", idx, targetSink});
     }
 }
 
@@ -80,55 +100,71 @@ std::string SystemAudioRedirectGuard::acquire(bool mutePc) {
     std::string defSink = runExecCapture({"pactl", "get-default-sink"});
     active_ = true;
 
-    if (!mutePc || isVirtualOrNullSink(defSink)) {
-        return defSink.empty() ? "@DEFAULT_MONITOR@" : (defSink + ".monitor");
+    if (defSink == "desk2xr_audio_capture") {
+        return "desk2xr_audio_capture.monitor";
     }
 
-    // Create a dedicated null sink so apps keep rendering unmuted audio into
-    // desk2xr_audio_capture.monitor while the physical sink stays muted.
+    const bool physSink = !isVirtualOrNullSink(defSink);
+    const bool needNullSink = mutePc || !physSink;
+    if (!needNullSink) {
+        return defSink + ".monitor";
+    }
+
+    // Create a dedicated stereo null sink so apps keep rendering unmuted audio into
+    // desk2xr_audio_capture.monitor while preventing PipeWire from promoting
+    // desk2xr_mic_bus to default sink when auto_null is absent or replaced.
     int rc = 0;
     std::string modStr = runExecCapture({
         "pactl", "load-module", "module-null-sink",
         "sink_name=desk2xr_audio_capture",
+        "rate=48000",
+        "channels=2",
         "sink_properties=device.description=Desk2XR_Audio_Redirect"
     }, &rc);
     int modId = (rc == 0) ? std::atoi(modStr.c_str()) : -1;
     if (modId > 0) {
         nullSinkModuleId_ = modId;
-        savedDefaultSink_ = defSink;
-        mutedPhysSink_ = defSink;
-        didRedirect_ = true;
         WatchdogClient::shared().addPulseModule(modId);
-        WatchdogClient::shared().setSavedDefaultSink(defSink);
+
+        if (physSink) {
+            savedDefaultSink_ = defSink;
+            mutedPhysSink_ = defSink;
+            didRedirect_ = true;
+            WatchdogClient::shared().setSavedDefaultSink(defSink);
+        }
 
         runExecCapture({"pactl", "set-default-sink", "desk2xr_audio_capture"});
         moveSinkInputsTo("desk2xr_audio_capture");
 
+        if (physSink && mutePc) {
+            std::string curMute = runExecCapture({"pactl", "get-sink-mute", defSink});
+            if (curMute.find("no") != std::string::npos) {
+                int mrc = 0;
+                runExecCapture({"pactl", "set-sink-mute", defSink, "1"}, &mrc);
+                if (mrc == 0) {
+                    didMutePhys_ = true;
+                    WatchdogClient::shared().setMutedSink(defSink);
+                }
+            }
+        }
+        HostLogger::shared().info("[audio] Redirected default sink '" + defSink + "' -> desk2xr_audio_capture (mute_pc=" +
+                                  (mutePc ? "1" : "0") + ")");
+        return "desk2xr_audio_capture.monitor";
+    }
+
+    if (physSink && mutePc) {
         std::string curMute = runExecCapture({"pactl", "get-sink-mute", defSink});
         if (curMute.find("no") != std::string::npos) {
             int mrc = 0;
             runExecCapture({"pactl", "set-sink-mute", defSink, "1"}, &mrc);
             if (mrc == 0) {
                 didMutePhys_ = true;
+                mutedPhysSink_ = defSink;
                 WatchdogClient::shared().setMutedSink(defSink);
             }
         }
-        HostLogger::shared().info("[audio] Redirected default sink '" + defSink + "' -> desk2xr_audio_capture (pre-mute loopback)");
-        return "desk2xr_audio_capture.monitor";
     }
-
-    // Fallback: mute physical sink directly if module-null-sink failed
-    std::string curMute = runExecCapture({"pactl", "get-sink-mute", defSink});
-    if (curMute.find("no") != std::string::npos) {
-        int mrc = 0;
-        runExecCapture({"pactl", "set-sink-mute", defSink, "1"}, &mrc);
-        if (mrc == 0) {
-            didMutePhys_ = true;
-            mutedPhysSink_ = defSink;
-            WatchdogClient::shared().setMutedSink(defSink);
-        }
-    }
-    return defSink + ".monitor";
+    return (defSink.empty() || defSink == "desk2xr_mic_bus") ? "desk2xr_audio_capture.monitor" : (defSink + ".monitor");
 }
 
 void SystemAudioRedirectGuard::restore() {
@@ -179,7 +215,10 @@ void AudioStreamPipeline::stop() {
 
 void AudioStreamPipeline::captureLoop() {
 #ifdef HAVE_PULSE
-    std::string monitorDev = monitorSource_.empty() ? "@DEFAULT_MONITOR@" : monitorSource_;
+    std::string monitorDev = monitorSource_;
+    if (monitorDev.empty() || monitorDev.rfind("desk2xr_mic_bus", 0) == 0 || monitorDev == "desk2xr_virtual_mic") {
+        monitorDev = "desk2xr_audio_capture.monitor";
+    }
 
     pa_sample_spec ss{};
     ss.format = PA_SAMPLE_S16LE;
@@ -191,20 +230,32 @@ void AudioStreamPipeline::captureLoop() {
     ba.fragsize = 1920; // 10ms @ 48kHz stereo S16LE
 
     int err = 0;
-    pa_simple* pa = pa_simple_new(
-        nullptr, "Desk2XRHost", PA_STREAM_RECORD,
-        monitorDev.c_str(), "System Audio Loopback",
-        &ss, nullptr, &ba, &err
-    );
-    if (!pa) {
+    pa_simple* pa = nullptr;
+    for (int attempt = 0; attempt < 5 && running_.load(); ++attempt) {
         pa = pa_simple_new(
-            nullptr, "Desk2XRHost", PA_STREAM_RECORD,
-            nullptr, "Audio Capture",
+            nullptr, "Desk2XRSpeakerCapture", PA_STREAM_RECORD,
+            monitorDev.c_str(), "System Audio Loopback",
             &ss, nullptr, &ba, &err
         );
+        if (pa) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    if (!pa && running_.load()) {
+        std::string curDefSink = runExecCapture({"pactl", "get-default-sink"});
+        if (!curDefSink.empty() && curDefSink != "desk2xr_mic_bus") {
+            std::string fallbackMon = curDefSink + ".monitor";
+            if (fallbackMon != monitorDev) {
+                HostLogger::shared().warn("[audio] Monitor '" + monitorDev + "' unavailable; retrying '" + fallbackMon + "'");
+                pa = pa_simple_new(
+                    nullptr, "Desk2XRSpeakerCapture", PA_STREAM_RECORD,
+                    fallbackMon.c_str(), "System Audio Loopback",
+                    &ss, nullptr, &ba, &err
+                );
+            }
+        }
     }
     if (!pa) {
-        HostLogger::shared().warn(std::string("[audio] PulseAudio monitor open failed: ") + pa_strerror(err));
+        HostLogger::shared().warn(std::string("[audio] PulseAudio monitor open failed for '") + monitorDev + "': " + pa_strerror(err));
         while (running_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
         return;
     }
@@ -223,6 +274,9 @@ bool VirtualMicPipeline::start() {
     std::lock_guard<std::mutex> lk(mu_);
     if (running_.load()) return true;
 
+    std::string prevDefSink = runExecCapture({"pactl", "get-default-sink"});
+    savedDefaultSource_ = runExecCapture({"pactl", "get-default-source"});
+
     int rc1 = 0;
     std::string busStr = runExecCapture({
         "pactl", "load-module", "module-null-sink",
@@ -234,9 +288,17 @@ bool VirtualMicPipeline::start() {
     busModuleId_ = (rc1 == 0) ? std::atoi(busStr.c_str()) : -1;
     if (busModuleId_ <= 0) {
         HostLogger::shared().warn("[mic] Failed to load desk2xr_mic_bus null sink");
+        savedDefaultSource_.clear();
         return false;
     }
     WatchdogClient::shared().addPulseModule(busModuleId_);
+
+    if (!prevDefSink.empty() && prevDefSink != "desk2xr_mic_bus" && prevDefSink != "auto_null") {
+        std::string afterDefSink = runExecCapture({"pactl", "get-default-sink"});
+        if (afterDefSink == "desk2xr_mic_bus") {
+            runExecCapture({"pactl", "set-default-sink", prevDefSink});
+        }
+    }
 
     int rc2 = 0;
     std::string remapStr = runExecCapture({
@@ -250,6 +312,7 @@ bool VirtualMicPipeline::start() {
     remapModuleId_ = (rc2 == 0) ? std::atoi(remapStr.c_str()) : -1;
     if (remapModuleId_ > 0) {
         WatchdogClient::shared().addPulseModule(remapModuleId_);
+        runExecCapture({"pactl", "set-default-source", "desk2xr_virtual_mic"});
     } else {
         HostLogger::shared().warn("[mic] module-remap-source failed; virtual mic bus monitor still usable");
     }
@@ -267,12 +330,16 @@ bool VirtualMicPipeline::start() {
 
     int err = 0;
     pa_simple* pa = pa_simple_new(
-        nullptr, "Desk2XRHost", PA_STREAM_PLAYBACK,
+        nullptr, "Desk2XRMicInjector", PA_STREAM_PLAYBACK,
         "desk2xr_mic_bus", "Desk2XR XR Microphone",
         &ss, nullptr, &ba, &err
     );
     if (!pa) {
         HostLogger::shared().warn(std::string("[mic] pa_simple_new playback failed: ") + pa_strerror(err));
+        if (!savedDefaultSource_.empty() && savedDefaultSource_.rfind("desk2xr_", 0) != 0) {
+            runExecCapture({"pactl", "set-default-source", savedDefaultSource_});
+        }
+        savedDefaultSource_.clear();
         if (remapModuleId_ > 0) {
             runExecCapture({"pactl", "unload-module", std::to_string(remapModuleId_)});
             WatchdogClient::shared().removePulseModule(remapModuleId_);
@@ -312,6 +379,10 @@ void VirtualMicPipeline::stop() {
         paHandle_ = nullptr;
     }
 #endif
+    if (!savedDefaultSource_.empty() && savedDefaultSource_.rfind("desk2xr_", 0) != 0) {
+        runExecCapture({"pactl", "set-default-source", savedDefaultSource_});
+    }
+    savedDefaultSource_.clear();
     if (remapModuleId_ > 0) {
         runExecCapture({"pactl", "unload-module", std::to_string(remapModuleId_)});
         WatchdogClient::shared().removePulseModule(remapModuleId_);
