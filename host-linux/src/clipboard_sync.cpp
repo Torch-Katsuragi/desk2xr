@@ -389,6 +389,31 @@ std::vector<std::filesystem::path> parseFileUriList(const std::string& text) {
     return out;
 }
 
+bool matchesLocalFilePathsText(const std::string& text, const std::vector<std::filesystem::path>& cachedPaths) {
+    if (cachedPaths.empty() || text.empty()) return false;
+    std::vector<std::string> lines;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t start = 0;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+        if (start > 0) line.erase(0, start);
+        if (!line.empty()) lines.push_back(line);
+    }
+    if (lines.size() != cachedPaths.size()) return false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::error_code ec;
+        if (!std::filesystem::exists(cachedPaths[i], ec) || ec) return false;
+        std::string normLine = lines[i];
+        if (normLine.rfind("file://", 0) == 0) {
+            normLine = urlDecodePath(normLine.substr(7));
+        }
+        if (normLine != cachedPaths[i].string()) return false;
+    }
+    return true;
+}
+
 std::vector<uint8_t> readClipTypes(int* rcOut) {
     if (MutterDisplayManager::shared().hasNativeClipboard()) {
         auto mimes = MutterDisplayManager::shared().currentMutterMimeTypes();
@@ -534,10 +559,16 @@ ClipboardSnapshot ClipboardSyncManager::snapshot() {
 }
 
 void ClipboardSyncManager::checkClipboardOnce() {
-    uint64_t nowUs = monotonicUs();
-    {
+    const bool nativeClip = MutterDisplayManager::shared().hasNativeClipboard();
+    if (nativeClip) {
+        if (MutterDisplayManager::shared().isMutterClipboardOwner()) return;
+    } else {
+        uint64_t nowUs = monotonicUs();
         std::lock_guard<std::mutex> lk(mu_);
-        if (nowUs < suppressUntilUs_) return;
+        if (nowUs < suppressUntilUs_) {
+            dirty_ = true;
+            return;
+        }
     }
 
     std::string notifyKind, notifyHash;
@@ -563,6 +594,8 @@ void ClipboardSyncManager::checkClipboardOnce() {
             hash_ = p->hash;
             filesBytes_ = 0;
             filesCount_ = 0;
+            lastLocalFilePaths_.clear();
+            lastLocalFilesHash_.clear();
             notifyKind = kind_;
             notifyHash = hash_;
             cb = onChanged_;
@@ -617,7 +650,26 @@ std::optional<D2xfBundleResult> ClipboardSyncManager::readCurrentFilesBundle() {
         auto typesRaw = readClipTypes(&rc);
         if (rc != 0 || typesRaw.empty()) return std::nullopt;
         std::string types(typesRaw.begin(), typesRaw.end());
-        if (!hasFileClipboardMime(types)) return std::nullopt;
+        if (!hasFileClipboardMime(types)) {
+            std::vector<std::filesystem::path> cachedPaths;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (kind_ == "files" && !lastLocalFilePaths_.empty()) {
+                    cachedPaths = lastLocalFilePaths_;
+                }
+            }
+            if (!cachedPaths.empty() &&
+                (types.find("text/plain") != std::string::npos || types.find("UTF8_STRING") != std::string::npos)) {
+                auto txtRaw = readClipType("", true, &rc);
+                if (rc == 0 && !txtRaw.empty()) {
+                    std::string txtStr(txtRaw.begin(), txtRaw.end());
+                    if (matchesLocalFilePathsText(txtStr, cachedPaths)) {
+                        return D2xfWire::encodeBundle(cachedPaths);
+                    }
+                }
+            }
+            return std::nullopt;
+        }
 
         std::vector<std::string> candidates;
         if (types.find("x-special/gnome-copied-files") != std::string::npos) {
@@ -631,7 +683,13 @@ std::optional<D2xfBundleResult> ClipboardSyncManager::readCurrentFilesBundle() {
             if (rc != 0 || urisRaw.empty()) continue;
             auto paths = parseFileUriList(std::string(urisRaw.begin(), urisRaw.end()));
             if (!paths.empty()) {
-                return D2xfWire::encodeBundle(paths);
+                auto bundle = D2xfWire::encodeBundle(paths);
+                if (bundle) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lastLocalFilePaths_ = std::move(paths);
+                    lastLocalFilesHash_ = bundle->hash;
+                }
+                return bundle;
             }
         }
         if (pass == 0) {
@@ -672,6 +730,8 @@ bool ClipboardSyncManager::writeFilesBundle(const uint8_t* data, size_t len, boo
         hash_ = staged->hash;
         filesBytes_ = staged->totalBytes;
         filesCount_ = staged->count;
+        lastLocalFilePaths_.clear();
+        lastLocalFilesHash_.clear();
     }
     if (ok && doPaste) {
         usleep(40000);
@@ -723,6 +783,8 @@ bool ClipboardSyncManager::writeUtf8Text(const std::string& text, bool doPaste) 
         hash_ = shortSha256("T:", reinterpret_cast<const uint8_t*>(text.data()), text.size());
         filesBytes_ = 0;
         filesCount_ = 0;
+        lastLocalFilePaths_.clear();
+        lastLocalFilesHash_.clear();
     }
     if (ok && doPaste) {
         usleep(40000);
@@ -741,6 +803,8 @@ bool ClipboardSyncManager::writePng(const std::vector<uint8_t>& pngData, bool do
         hash_ = shortSha256("I:", pngData.data(), pngData.size());
         filesBytes_ = 0;
         filesCount_ = 0;
+        lastLocalFilePaths_.clear();
+        lastLocalFilesHash_.clear();
     }
     if (ok && doPaste) {
         usleep(40000);

@@ -238,6 +238,7 @@ final class ClipboardSyncManager: @unchecked Sendable {
     static let shared = ClipboardSyncManager()
     private static let originType = NSPasteboard.PasteboardType("com.desk2xr.clip-origin")
     private let lock = NSLock()
+    private let pollLock = NSLock()
     private var seq: UInt64 = 0
     private var kind: String = ""
     private var hash: String = ""
@@ -245,7 +246,6 @@ final class ClipboardSyncManager: @unchecked Sendable {
     private var filesCount: Int = 0
     private var lastChangeCount: Int = -1
     private var ignoreChangeCount: Int = -1
-    private var suppressUntilNs: UInt64 = 0
     private var timer: DispatchSourceTimer?
 
     private init() {}
@@ -276,6 +276,13 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     func snapshot() -> ClipboardSnapshot {
+        let curCount = NSPasteboard.general.changeCount
+        lock.lock()
+        let needsPoll = (curCount != lastChangeCount)
+        lock.unlock()
+        if needsPoll {
+            pollPasteboard()
+        }
         lock.lock()
         defer { lock.unlock() }
         return ClipboardSnapshot(seq: seq, kind: kind, hash: hash, filesBytes: filesBytes, filesCount: filesCount)
@@ -289,7 +296,9 @@ final class ClipboardSyncManager: @unchecked Sendable {
     }
 
     private func pollPasteboard() {
-        let nowNs = DispatchTime.now().uptimeNanoseconds
+        pollLock.lock()
+        defer { pollLock.unlock() }
+
         let curCount = NSPasteboard.general.changeCount
         lock.lock()
         if curCount == lastChangeCount {
@@ -297,19 +306,26 @@ final class ClipboardSyncManager: @unchecked Sendable {
             return
         }
         lastChangeCount = curCount
-        if curCount == ignoreChangeCount || nowNs < suppressUntilNs {
-            if curCount == ignoreChangeCount { ignoreChangeCount = -1 }
+        if curCount == ignoreChangeCount {
+            ignoreChangeCount = -1
             lock.unlock()
             return
         }
+        let curKind = kind
+        let curHash = hash
         lock.unlock()
 
-        if let origin = NSPasteboard.general.string(forType: Self.originType), origin.hasPrefix("F:") {
-            let originHash = String(origin.dropFirst(2))
-            lock.lock()
-            let same = !originHash.isEmpty && originHash == hash
-            lock.unlock()
-            if same { return }
+        if let origin = NSPasteboard.general.string(forType: Self.originType), !origin.isEmpty {
+            let expected: String
+            switch curKind {
+            case "files": expected = "F:\(curHash)"
+            case "text": expected = "T:\(curHash)"
+            case "image": expected = "I:\(curHash)"
+            default: expected = ""
+            }
+            if !expected.isEmpty && origin == expected {
+                return
+            }
         }
 
         let fileUrls = readFileUrls()
@@ -357,7 +373,6 @@ final class ClipboardSyncManager: @unchecked Sendable {
             let newCount = pb.changeCount
             ignoreChangeCount = newCount
             lastChangeCount = newCount
-            suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
             kind = "files"
             hash = staged.hash
             filesBytes = staged.totalBytes
@@ -397,11 +412,11 @@ final class ClipboardSyncManager: @unchecked Sendable {
         pb.clearContents()
         let ok = pb.setString(text, forType: .string)
         if ok {
-            let newCount = pb.changeCount
             let h = shortSha256(prefix: "T:", data: Data(text.utf8))
+            pb.setString("T:\(h)", forType: Self.originType)
+            let newCount = pb.changeCount
             ignoreChangeCount = newCount
             lastChangeCount = newCount
-            suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
             kind = "text"
             hash = h
             filesBytes = 0
@@ -420,11 +435,11 @@ final class ClipboardSyncManager: @unchecked Sendable {
         pb.clearContents()
         pb.setData(pngData, forType: .png)
         if let t = tiff { pb.setData(t, forType: .tiff) }
-        let newCount = pb.changeCount
         let h = shortSha256(prefix: "I:", data: pngData)
+        pb.setString("I:\(h)", forType: Self.originType)
+        let newCount = pb.changeCount
         ignoreChangeCount = newCount
         lastChangeCount = newCount
-        suppressUntilNs = DispatchTime.now().uptimeNanoseconds + 1_500_000_000
         kind = "image"
         hash = h
         filesBytes = 0

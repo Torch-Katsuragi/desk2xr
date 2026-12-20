@@ -61,6 +61,7 @@ public:
     bool isScreenLocked() const;
 
     std::vector<std::string> currentMutterMimeTypes() const;
+    bool isMutterClipboardOwner() const;
     std::optional<std::vector<uint8_t>> readMutterClipboard(const std::string& mime, size_t maxBytes = 24ULL * 1024 * 1024);
     bool setMutterClipboard(const std::vector<std::string>& mimes, std::vector<uint8_t> data);
     bool setMutterClipboardMulti(const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries);

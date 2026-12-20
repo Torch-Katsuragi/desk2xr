@@ -502,6 +502,11 @@ std::vector<std::string> MutterDisplayManager::currentMutterMimeTypes() const {
     return sessionIsOwner_ ? ownedClipMimes_ : remoteClipMimes_;
 }
 
+bool MutterDisplayManager::isMutterClipboardOwner() const {
+    std::lock_guard<std::mutex> lk(clipMu_);
+    return sessionIsOwner_;
+}
+
 std::optional<std::vector<uint8_t>> MutterDisplayManager::readMutterClipboard(const std::string& mime, size_t maxBytes) {
     if (mime.empty()) return std::nullopt;
     {

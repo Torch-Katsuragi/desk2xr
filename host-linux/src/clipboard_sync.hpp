@@ -83,6 +83,8 @@ private:
     std::string hash_;
     uint64_t filesBytes_ = 0;
     int filesCount_ = 0;
+    std::vector<std::filesystem::path> lastLocalFilePaths_;
+    std::string lastLocalFilesHash_;
     uint64_t suppressUntilUs_ = 0;
     std::function<bool()> hasActiveClients_;
     std::function<void(const std::string&, const std::string&)> onChanged_;

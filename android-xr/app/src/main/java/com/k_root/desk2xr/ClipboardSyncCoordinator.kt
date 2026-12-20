@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.inputmethod.EditorInfo
@@ -35,12 +36,16 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class ClipboardImageProvider : ContentProvider() {
@@ -140,6 +145,7 @@ object ClipboardSyncCoordinator {
     private val screenshotObserverRegistered = AtomicBoolean(false)
     private val syncLock = Any()
     private val fileGen = AtomicLong(0L)
+    private val activeFileRelayCount = AtomicInteger(0)
     private val hostKnownHashes = ConcurrentHashMap<String, String>()
     private val handledScreenshotIds = java.util.Collections.synchronizedSet(HashSet<Long>())
 
@@ -176,6 +182,12 @@ object ClipboardSyncCoordinator {
     private var lastFilesBytes: Long = 0L
 
     @Volatile
+    private var lastFilesEventElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastFilesTopNames: Set<String> = emptySet()
+
+    @Volatile
     private var lastWrittenXrUriStr: String = ""
 
     @Volatile
@@ -205,20 +217,97 @@ object ClipboardSyncCoordinator {
                 try {
                     val endpoints = collectActiveEndpoints()
                     if (endpoints.isNotEmpty()) {
+                        val polled = ArrayList<Pair<SyncHostEndpoint, HostUpdateStatus>>(endpoints.size)
                         for (ep in endpoints) {
                             try {
                                 val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
                                 if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
-                                    handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false, filesBytes = st.clipFilesBytes)
+                                    polled.add(ep to st)
                                 }
                             } catch (_: Exception) {
                             }
                         }
+
+                        val changed = ArrayList<Pair<SyncHostEndpoint, HostUpdateStatus>>()
+                        synchronized(syncLock) {
+                            for ((ep, st) in polled) {
+                                if (!hostKnownHashes.containsKey(ep.hostKey)) {
+                                    hostKnownHashes[ep.hostKey] = st.clipHash
+                                    if (lastGlobalHash.isEmpty()) {
+                                        lastGlobalHash = st.clipHash
+                                    }
+                                    continue
+                                }
+                                if (st.clipHash != hostKnownHashes[ep.hostKey] && st.clipHash != lastGlobalHash) {
+                                    changed.add(ep to st)
+                                }
+                            }
+                        }
+
+                        // Boundary re-check: if a multi-host session sees only "text" changes,
+                        // briefly re-ping the other endpoints to catch a simultaneous "files" copy
+                        // before hypervisor clipboard sync (e.g. SPICE) leaks a raw path string.
+                        if (changed.isNotEmpty() && endpoints.size > 1 && changed.none { it.second.clipKind == "files" }) {
+                            val allText = changed.all { it.second.clipKind == "text" }
+                            if (allText) {
+                                try {
+                                    Thread.sleep(50L)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                                val changedKeys = changed.map { it.first.hostKey }.toSet()
+                                for (ep in endpoints) {
+                                    if (changedKeys.contains(ep.hostKey)) continue
+                                    try {
+                                        val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
+                                        if (st.clipKind == "files" && st.clipHash.isNotEmpty()) {
+                                            val isNewFile = synchronized(syncLock) {
+                                                st.clipHash != hostKnownHashes[ep.hostKey] && st.clipHash != lastGlobalHash
+                                            }
+                                            if (isNewFile) {
+                                                changed.add(ep to st)
+                                            }
+                                        }
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+
+                        if (changed.isNotEmpty()) {
+                            val primaryKey = primaryEndpoint?.hostKey
+                            val fileCandidates = changed.filter {
+                                it.second.clipKind == "files" && it.second.clipFilesBytes <= AUTO_FILE_SYNC_MAX_BYTES
+                            }
+                            if (fileCandidates.isNotEmpty()) {
+                                val winner = fileCandidates.firstOrNull { primaryKey != null && it.first.hostKey == primaryKey }
+                                    ?: fileCandidates.first()
+                                handleRemoteMeta(
+                                    winner.first,
+                                    winner.second.clipKind,
+                                    winner.second.clipHash,
+                                    isInstantPush = false,
+                                    filesBytes = winner.second.clipFilesBytes,
+                                )
+                            } else {
+                                for ((ep, st) in changed) {
+                                    handleRemoteMeta(
+                                        ep,
+                                        st.clipKind,
+                                        st.clipHash,
+                                        isInstantPush = false,
+                                        filesBytes = st.clipFilesBytes,
+                                    )
+                                }
+                            }
+                        }
+
                         var catchUpSrc: SyncHostEndpoint? = null
                         var catchUpHash = ""
                         synchronized(syncLock) {
                             val src = lastFilesSourceHost
-                            if (activeGlobalKind == "files" && src != null && lastGlobalHash.isNotEmpty() &&
+                            if (activeFileRelayCount.get() == 0 &&
+                                activeGlobalKind == "files" && src != null && lastGlobalHash.isNotEmpty() &&
                                 lastFilesBytes in 1..AUTO_FILE_SYNC_MAX_BYTES
                             ) {
                                 val hasMissing = endpoints.any { ep ->
@@ -233,8 +322,15 @@ object ClipboardSyncCoordinator {
                             }
                         }
                         if (catchUpSrc != null && catchUpHash.isNotEmpty()) {
+                            val srcEp = catchUpSrc!!
+                            val targetHash = catchUpHash
+                            activeFileRelayCount.incrementAndGet()
                             fileRelayExecutor.execute {
-                                relayFilesBetweenHosts(app, catchUpSrc!!, catchUpHash)
+                                try {
+                                    relayFilesBetweenHosts(app, srcEp, targetHash)
+                                } finally {
+                                    activeFileRelayCount.decrementAndGet()
+                                }
                             }
                         }
                     }
@@ -534,6 +630,79 @@ object ClipboardSyncCoordinator {
         }
     }
 
+    private fun extractD2xfTopNames(d2xfFile: File): Set<String> {
+        val out = HashSet<String>()
+        try {
+            RandomAccessFile(d2xfFile, "r").use { raf ->
+                if (raf.length() < 16L) return emptySet()
+                val hdr = ByteArray(16)
+                raf.readFully(hdr)
+                val hbb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = hbb.getInt()
+                val ver = hbb.getInt()
+                val count = hbb.getInt()
+                if (magic != 0x46583244 || ver != 1 || count <= 0 || count > 256) return emptySet()
+
+                val ehdr = ByteArray(20)
+                for (i in 0 until count) {
+                    if (raf.filePointer + 20L > raf.length()) break
+                    raf.readFully(ehdr)
+                    val ebb = ByteBuffer.wrap(ehdr).order(ByteOrder.LITTLE_ENDIAN)
+                    ebb.get() // typ
+                    ebb.get() // flags
+                    val pathLen = ebb.short.toInt() and 0xFFFF
+                    ebb.getLong() // mtime
+                    val dataLen = ebb.getLong()
+                    if (pathLen <= 0 || dataLen < 0L || raf.filePointer + pathLen.toLong() + dataLen + 4L > raf.length()) {
+                        break
+                    }
+                    val pathBytes = ByteArray(pathLen)
+                    raf.readFully(pathBytes)
+                    val relPath = String(pathBytes, Charsets.UTF_8)
+                    val top = Normalizer.normalize(relPath.substringBefore('/'), Normalizer.Form.NFC)
+                    if (top.isNotEmpty()) out.add(top)
+                    raf.seek(raf.filePointer + dataLen + 4L)
+                }
+            }
+        } catch (_: Exception) {
+            return emptySet()
+        }
+        return out
+    }
+
+    private fun isLikelyVmLeakedFileText(rawText: String, topNamesNfc: Set<String>, ageMs: Long): Boolean {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return false
+        val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty() || lines.size > 256) return false
+        for (line in lines) {
+            val decoded = if (line.startsWith("file://", ignoreCase = true)) {
+                val withoutScheme = line.substring(7)
+                try {
+                    URLDecoder.decode(withoutScheme.replace("+", "%2B"), "UTF-8")
+                } catch (_: Exception) {
+                    withoutScheme
+                }
+            } else {
+                line
+            }
+            val baseName = Normalizer.normalize(
+                decoded.substringAfterLast('/').substringAfterLast('\\'),
+                Normalizer.Form.NFC
+            )
+            val isPathOrUri = line.startsWith("/") ||
+                line.startsWith("file://", ignoreCase = true) ||
+                (line.length >= 3 && line[1] == ':' && (line[2] == '\\' || line[2] == '/'))
+            val matchesTopPathAnyAge = isPathOrUri && baseName.isNotEmpty() && topNamesNfc.contains(baseName)
+            val matchesTopRecent = ageMs in 0L until 4500L && baseName.isNotEmpty() && topNamesNfc.contains(baseName)
+            val looksLikeLocalPath = ageMs in 0L until 2500L &&
+                (line.startsWith("/") || line.startsWith("file:///", ignoreCase = true)) &&
+                !line.contains('\t')
+            if (!matchesTopPathAnyAge && !matchesTopRecent && !looksLikeLocalPath) return false
+        }
+        return true
+    }
+
     private fun handleRemoteMeta(
         host: SyncHostEndpoint,
         kind: String,
@@ -542,35 +711,64 @@ object ClipboardSyncCoordinator {
         filesBytes: Long = 0L,
     ) {
         if (hash.isEmpty() || kind == "none") return
-        synchronized(syncLock) {
-            val prevHostHash = hostKnownHashes.put(host.hostKey, hash)
-            if (prevHostHash == null && !isInstantPush) {
-                if (lastGlobalHash.isEmpty()) {
-                    lastGlobalHash = hash
-                }
-                return
-            }
-            if (!isInstantPush && hash == prevHostHash) return
-            if (hash == lastGlobalHash) return
-        }
-
         if (kind == "files") {
             if (filesBytes > AUTO_FILE_SYNC_MAX_BYTES) return
             synchronized(syncLock) {
+                val prevHostHash = hostKnownHashes.put(host.hostKey, hash)
+                if (prevHostHash == null && !isInstantPush) {
+                    if (lastGlobalHash.isEmpty()) {
+                        lastGlobalHash = hash
+                    }
+                    return
+                }
+                if (!isInstantPush && hash == prevHostHash) return
+                if (hash == lastGlobalHash) return
                 lastGlobalHash = hash
                 activeGlobalKind = "files"
                 lastFilesSourceHost = host
                 lastFilesBytes = filesBytes
+                lastFilesEventElapsedMs = SystemClock.elapsedRealtime()
+                lastFilesTopNames = emptySet()
             }
             val targets = collectActiveEndpoints().filter {
                 it.hostKey != host.hostKey && hostKnownHashes[it.hostKey] != hash
             }
             if (targets.isEmpty()) return
             val ctx = appCtx ?: return
+            activeFileRelayCount.incrementAndGet()
             fileRelayExecutor.execute {
-                relayFilesBetweenHosts(ctx, host, hash)
+                try {
+                    relayFilesBetweenHosts(ctx, host, hash)
+                } finally {
+                    activeFileRelayCount.decrementAndGet()
+                }
             }
             return
+        }
+
+        synchronized(syncLock) {
+            val prevHostHash = hostKnownHashes[host.hostKey]
+            if (prevHostHash == null && !isInstantPush) {
+                hostKnownHashes[host.hostKey] = hash
+                if (lastGlobalHash.isEmpty()) {
+                    lastGlobalHash = hash
+                }
+                return
+            }
+            if (!isInstantPush && hash == prevHostHash) return
+            if (hash == lastGlobalHash) {
+                hostKnownHashes[host.hostKey] = hash
+                return
+            }
+            // Guard A: never let a competing host's text change clobber an active file relay
+            // (e.g. hypervisor clipboard forwarding raw paths while D2XF is in flight).
+            if (kind == "text" &&
+                activeGlobalKind == "files" &&
+                activeFileRelayCount.get() > 0 &&
+                host.hostKey != lastFilesSourceHost?.hostKey
+            ) {
+                return
+            }
         }
 
         val payload = try {
@@ -589,9 +787,23 @@ object ClipboardSyncCoordinator {
                 hostKnownHashes[host.hostKey] = actualHash
                 return
             }
+            // Guard B: reject hypervisor-leaked file path/name text for the active file bundle.
+            if (!isImage &&
+                activeGlobalKind == "files" &&
+                lastFilesSourceHost != null &&
+                host.hostKey != lastFilesSourceHost?.hostKey
+            ) {
+                val ageMs = maxOf(0L, SystemClock.elapsedRealtime() - lastFilesEventElapsedMs)
+                val txt = String(payload.bytes, Charsets.UTF_8)
+                if (isLikelyVmLeakedFileText(txt, lastFilesTopNames, ageMs)) {
+                    hostKnownHashes[host.hostKey] = ""
+                    return
+                }
+            }
             lastGlobalHash = actualHash
             activeGlobalKind = if (isImage) "image" else "text"
             lastFilesSourceHost = null
+            lastFilesTopNames = emptySet()
             hostKnownHashes[host.hostKey] = actualHash
         }
 
@@ -630,12 +842,17 @@ object ClipboardSyncCoordinator {
             )?.ifEmpty { expectedHash } ?: return
 
             if (!tmpFile.exists() || tmpFile.length() <= 0L) return
+            val topNames = extractD2xfTopNames(tmpFile)
             synchronized(syncLock) {
                 hostKnownHashes[sourceHost.hostKey] = actualHash
                 lastGlobalHash = actualHash
                 activeGlobalKind = "files"
                 lastFilesSourceHost = sourceHost
                 lastFilesBytes = tmpFile.length()
+                lastFilesEventElapsedMs = SystemClock.elapsedRealtime()
+                if (topNames.isNotEmpty()) {
+                    lastFilesTopNames = topNames
+                }
             }
             val latestTargets = collectActiveEndpoints().filter {
                 it.hostKey != sourceHost.hostKey && hostKnownHashes[it.hostKey] != actualHash
