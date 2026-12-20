@@ -67,7 +67,7 @@ Google Play Closed Beta (`Alpha`) is **self-serve with instant access** — no w
 - **Bluetooth Gamepad Passthrough**: Forward Bluetooth controllers paired to your XR device as a native Xbox 360 controller on Windows via ViGEmBus (with one-tap host driver install, rumble vibration feedback, and a 200ms disconnect safety neutral watchdog)
 - **UAC & Secure Desktop Support**: Optional `Desk2XRHostService` lets you view and interact with Windows UAC / administrator prompts cleanly
 - **Driverless Two-Way Audio**: Streams PC audio via Windows 11 Process Loopback (no virtual audio driver install required, with soft-knee limiter boost and auto-mute PC) plus XR microphone forwarding to PC
-- **Headset-Only `AURA View -> PC` Preview & MP4 Recording**: Stream the entire 3D space or a single 2D app (chosen directly in Android's standard `MediaProjection` prompt, no Developer Mode required) at automatic device-native resolution to a dedicated GPU-accelerated Windows preview window with a top toolbar for zero-transcode MP4 recording (`Record` / `F9` -> `Videos\Desk2XR`), folder shortcut, Always on Top, Hide from Capture, and Fullscreen
+- **Live `AURA View -> PC`, Virtual Camera & 3-Ch Audio Mixer**: Stream the full 3D Home Space or a single 2D app (chosen directly in Android's standard `MediaProjection` prompt, no Developer Mode required) to a dedicated GPU-accelerated Windows preview window with zero-transcode MP4 + AAC recording (`F9` -> `Videos\Desk2XR`), automatic Windows 11 Virtual Camera (`Desk2XR AURA Camera`), dedicated `Desk2XR Broadcast Mic`, and `Spout2` output for OBS, Discord, Zoom, Chrome, or YouTube Studio — complete with a collapsible 3-channel visual audio mixer (`AURA App` including other connected PCs/Macs without echoing the receiving PC, `AURA Mic`, `PC Sound`), live VU meters, and automatic UI language sync with the streaming headset
 - **One-Tap Remote Host Update & 35 Languages**: Detect Windows Host updates right on the XR home screen to download, SHA-256 verify, install, and auto-reconnect in one tap; features a monochrome two-pane Android settings UI across 35 languages and a localized feedback form
 
 ## Example Setup: Multi-PC Spatial KVM
@@ -76,6 +76,14 @@ With Desk2XR, a single physical keyboard and mouse connected only to your primar
 
 <p align="center">
   <img src="docs/assets/multi-pc-spatial-kvm.png" alt="Desk2XR Multi-PC Spatial KVM hardware and Home Space setup diagram: PC 1 with 1 keyboard/mouse and standalone PC 2 both connecting to Android XR, expanding color-coded virtual monitors alongside XR Apps with shared clipboard" width="88%">
+</p>
+
+## Live `AURA View -> PC` Streaming, Virtual Camera & 3-Ch Audio Mixer
+
+Stream or demo what you see inside Home Space straight to a Windows 11 PC — select **`Desk2XR AURA Camera`** and **`Desk2XR Broadcast Mic`** in OBS, Discord, Zoom, or YouTube Studio, balance **`AURA App`**, **`AURA Mic`**, and **`PC Sound`** on the built-in 3-channel live VU mixer, or record lossless MP4 clips with **`F9`**:
+
+<p align="center">
+  <img src="docs/assets/aura-view-stream.gif" alt="Desk2XR v0.3.22 streaming XREAL AURA live AR view to Windows 11 PC with 3-channel audio mixer, Virtual Camera, Broadcast Mic, and direct MP4 recording alongside multi-PC spatial windows" width="88%">
 </p>
 
 ## Requirements

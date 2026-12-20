@@ -67,7 +67,7 @@ O Beta Fechado no Google Play (`Alpha`) tem **acesso imediato por autoinscriçã
 - **Passthrough de controle Bluetooth**: Encaminhe controles Bluetooth pareados no dispositivo XR como um controle Xbox 360 nativo no Windows via ViGEmBus (instalação do driver em 1 toque, feedback de vibração e watchdog neutro de 200 ms ao desconectar)
 - **Suporte a UAC e área segura**: Serviço opcional `Desk2XRHostService` para visualizar e interagir com prompts de administrador do Windows
 - **Áudio bidirecional sem driver extra**: Áudio do PC no XR via Windows 11 Process Loopback sem drivers virtuais (com limiter e mudo automático no PC) + microfone XR para o PC
-- **Prévia reversa `AURA View -> PC` e gravação MP4**: Transmita todo o espaço 3D ou um aplicativo 2D único (escolhido diretamente no diálogo padrão do `MediaProjection`, sem modo desenvolvedor) em resolução nativa automática para uma janela GPU dedicada no Windows com barra superior para gravação MP4 direta sem recodificação (`F9` -> `Videos\Desk2XR`), abrir pasta, Sempre no topo, exclusão de captura e tela cheia
+- **Prévia reversa `AURA View -> PC`, câmera virtual e mixer de 3 canais**: Transmita todo o espaço 3D ou um único app 2D (escolhido no diálogo padrão do `MediaProjection`, sem modo desenvolvedor) para uma janela GPU dedicada no Windows com gravação MP4+AAC sem recodificação (`F9` -> `Videos\Desk2XR`), câmera virtual do Windows 11 (`Desk2XR AURA Camera`), `Desk2XR Broadcast Mic` dedicado, saída `Spout2` para OBS / Discord / Zoom / Chrome / YouTube Studio, mixer visual de 3 canais com medidores VU ao vivo (`AURA App` incluindo áudio de outros PCs/Macs sem eco, `AURA Mic`, `PC Sound`) e sincronização automática de idioma com o headset
 - **Atualização remota do Host em 1 toque e 35 idiomas**: Detecte atualizações do host pela tela inicial do XR com verificação SHA-256, instalação e reconexão automática; ajustes em dois painéis em 35 idiomas e feedback integrado
 
 ## Exemplo de configuração: KVM espacial multi-PC
@@ -76,6 +76,14 @@ Com o Desk2XR, um único teclado e mouse conectados apenas ao **PC 1** controlam
 
 <p align="center">
   <img src="../assets/multi-pc-spatial-kvm.png" alt="Diagrama de hardware e Home Space do KVM espacial multi-PC Desk2XR" width="88%">
+</p>
+
+## Streaming `AURA View -> PC`, câmera virtual e mixer de 3 canais
+
+Compartilhe sua visão do Home Space direto no Windows 11: escolha **`Desk2XR AURA Camera`** e **`Desk2XR Broadcast Mic`** no OBS, Discord, Zoom ou YouTube Studio, ajuste **`AURA App`**, **`AURA Mic`** e **`PC Sound`** no mixer VU de 3 canais integrado, ou grave em MP4 sem perda com **`F9`**:
+
+<p align="center">
+  <img src="../assets/aura-view-stream.gif" alt="Desk2XR v0.3.22 transmitindo a visão AR ao vivo do XREAL AURA para Windows 11 com mixer de 3 canais, câmera virtual e gravação MP4" width="88%">
 </p>
 
 ## Requisitos

@@ -67,7 +67,7 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
 - **Bluetooth ゲームパッドパススルー**: XR 端末に繋いだ Bluetooth コントローラーを ViGEmBus 経由で Windows の Xbox 360 コントローラーとして転送（ホスト側ワンタップ導入・振動フィードバック・200ms 切断時安全ニュートラル機能付き）
 - **UAC / 管理者画面対応**: オプションの `Desk2XRHostService` により Windows の UAC 確認画面・セキュアデスクトップもそのまま表示・操作可能
 - **ドライバレス双方向音声**: Windows 11 Process Loopback により追加仮想オーディオドライバなしで PC 音声を XR へ配信（ソフトリミッター付き音量ブースト・PC 自動消音対応）、XR マイクの PC 転送にも対応
-- **XR 側限定トグル `AURA画面→PC` ＆ 無劣化 MP4 録画**: 開発者モード不要の標準 OS `MediaProjection` で配信範囲（画面全体・単一アプリ）を都度選び、端末ネイティブ解像度に自動一致させて PC の専用 GPU プレビューウィンドウへ逆配信。PC 側ウィンドウ上部のメニューバー（または `F9` キー・右クリック）から再エンコードなしの直接 MP4 録画（`Videos\Desk2XR` 保存・AURA の画面録画と非競合）・保存先表示・最前面・キャプチャ除外・全画面を操作できます
+- **`AURA画面→PC` 逆配信・仮想カメラ・3ch 音量ミキサー**: 開発者モード不要の標準 OS `MediaProjection` で配信範囲（画面全体・単一アプリ）を都度選び、Windows 専用 GPU プレビューウィンドウへ逆配信。無劣化 MP4 + AAC 直接録画（`F9` → `Videos\Desk2XR`）に加え、OBS / Discord / Zoom / Chrome / YouTube Studio からそのまま選べる Windows 11 仮想カメラ（`Desk2XR AURA Camera`）・配信用専用仮想マイク（`Desk2XR Broadcast Mic`）・`Spout2` 出力・3ch ビジュアル音量ミキサー（エコー防止付き他接続 PC/Mac 音声合流の `AURA アプリ音`・`AURA マイク`・`PC サウンド`、ライブ VU メーター付）・配信元 AURA の言語設定への UI 自動同期に対応
 - **AURA からのワンタップ PC 更新 ＆ 35 言語対応**: XR ホーム画面から Windows ホストの更新を検知して SHA-256 検証付きでワンタップ更新・自動再接続が可能。2ペイン Android 風モノクロ設定 UI・35 言語切替・言語別フィードバックフォームを備えます
 
 ## 構成例：マルチ PC 空間 KVM
@@ -76,6 +76,14 @@ Desk2XR を使うと、手元のメイン PC（**PC 1**）にだけ繋いだ 1 �
 
 <p align="center">
   <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR マルチ PC 空間 KVM のハードウェア接続と Home Space 展開構成図" width="88%">
+</p>
+
+## `AURA画面→PC` ライブ配信・仮想カメラ・3ch 音量ミキサー
+
+Home Space の視界を Windows 11 PC へそのまま配信・共有。OBS / Discord / Zoom / YouTube Studio で **`Desk2XR AURA Camera`** と **`Desk2XR Broadcast Mic`** を選ぶだけで配信でき、内蔵の 3ch ライブ VU ミキサーで **`AURA アプリ音`**・**`AURA マイク`**・**`PC サウンド`** を個別調整したり、**`F9`** で無劣化 MP4 録画できます。
+
+<p align="center">
+  <img src="../assets/aura-view-stream.gif" alt="Desk2XR v0.3.22 により XREAL AURA の視界を Windows 11 PC へライブ配信し、3ch 音量ミキサー・仮想カメラ・配信マイク・無劣化 MP4 録画をマルチ PC 空間ウィンドウと同時に動かすデモ" width="88%">
 </p>
 
 ## 動作要件

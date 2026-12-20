@@ -67,7 +67,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 - **蓝牙手柄透传**：将与 XR 设备配对的蓝牙手柄通过 ViGEmBus 映射为 Windows 原生 Xbox 360 控制器（支持主机端一键安装驱动、震动反馈及断连 200ms 安全归零看门狗）
 - **UAC 与安全桌面支持**：可选安装 `Desk2XRHostService` 系统服务，直接显示并操作 Windows 管理员权限弹窗
 - **免驱动双向音频**：通过 Windows 11 Process Loopback 无需安装虚拟声卡即可低延迟播放 PC 声音到 XR（带软限幅音量增益与 PC 自动静音），并将 XR 麦克风回传至 PC
-- **头显端限定 `AURA画面→PC` 反向预览与无损 MP4 录制**: 无需开发者模式，直接在系统标准 `MediaProjection` 弹窗中选择全屏或单个应用，自动匹配设备原生分辨率推流至 Windows 专用 GPU 预览窗口。窗口顶部工具栏（或 `F9` / 右键）支持直接无重编码录制 MP4（保存至 `Videos\Desk2XR`）、打开目录、窗口置顶、防录屏遮蔽与全屏
+- **实时 `AURA画面→PC` 推流、虚拟摄像头与 3 通道混音器**：无需开发者模式，直接在标准 `MediaProjection` 弹窗中选择全屏或单个应用并推流至 Windows 专用 GPU 预览窗口。支持无重编码 MP4 + AAC 录制（`F9` → `Videos\Desk2XR`）、OBS / Discord / Zoom / Chrome / YouTube Studio 直接选用的 Windows 11 虚拟摄像头（`Desk2XR AURA Camera`）、专用 `Desk2XR Broadcast Mic`、`Spout2` 输出、带实时 VU 电平表的 3 通道可视化混音器（含防回声合并其他已连接 PC/Mac 音频的 `AURA 应用`、`AURA 麦克风`、`PC 声音`），并自动同步推流端 AURA 的界面语言
 - **XR 端一键更新 Windows 主机 & 35 种语言**：在 XR 首页自动检测主机新版并经 SHA-256 校验后一键更新重连；黑白双栏 Android 风格设置支持 35 种语言及内置本地化反馈表单
 
 ## 部署示例：多 PC 空间 KVM
@@ -76,6 +76,14 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 
 <p align="center">
   <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR 多 PC 空间 KVM 硬件连接与 Home Space 架构图" width="88%">
+</p>
+
+## 实时 `AURA画面→PC` 推流、虚拟摄像头与 3 通道混音器
+
+将 Home Space 视角实时推送到 Windows 11 PC：在 OBS、Discord、Zoom 或 YouTube Studio 中直接选择 **`Desk2XR AURA Camera`** 与 **`Desk2XR Broadcast Mic`**，通过内置 3 通道实时 VU 混音器平衡 **`AURA 应用`**、**`AURA 麦克风`** 与 **`PC 声音`**，或按 **`F9`** 无损录制 MP4：
+
+<p align="center">
+  <img src="../assets/aura-view-stream.gif" alt="Desk2XR v0.3.22 将 XREAL AURA 实时 AR 视角推流至 Windows 11 PC 并配备 3 通道混音器、虚拟摄像头与无损 MP4 录制演示" width="88%">
 </p>
 
 ## 运行要求

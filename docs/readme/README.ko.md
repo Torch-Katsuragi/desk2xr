@@ -67,7 +67,7 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 - **Bluetooth 게임패드 패스스루**: XR 기기에 연결한 Bluetooth 컨트롤러를 ViGEmBus를 통해 Windows Xbox 360 컨트롤러로 전달(호스트 드라이버 원탭 설치, 진동 피드백, 연결 끊김 시 200ms 안전 중립 워치독 포함)
 - **UAC / 관리자 권한 창 지원**: 선택 설치되는 `Desk2XRHostService`를 통해 Windows UAC 프롬프트 및 보안 데스크톱 제어 가능
 - **드라이버 없는 양방향 오디오**: Windows 11 Process Loopback으로 별도 가상 오디오 드라이버 없이 XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크 전송
-- **헤드셋 전용 `AURA 화면→PC` 역송출 & 무손실 MP4 녹화**: 개발자 모드 없이 표준 OS `MediaProjection` 대화상자에서 전체 화면 또는 단일 앱을 직접 선택하고 기기 네이티브 해상도로 자동 맞춰 전용 Windows GPU 미리보기 창으로 전송합니다. 창 상단 메뉴바(`F9` / 버튼)에서 재인코딩 없는 MP4 직접 녹화(`Videos\Desk2XR`), 저장 폴더 열기, 항상 위, 캡처 제외, 전체 화면을 제어할 수 있습니다
+- **실시간 `AURA 화면→PC` 역송출 · 가상 카메라 · 3채널 오디오 믹서**: 개발자 모드 없이 표준 OS `MediaProjection` 대화상자로 전체 화면 또는 단일 앱을 선택해 전용 Windows GPU 미리보기 창으로 전송. 무손실 MP4 + AAC 녹화(`F9` → `Videos\Desk2XR`), OBS / Discord / Zoom / Chrome / YouTube Studio에서 바로 선택하는 Windows 11 가상 카메라(`Desk2XR AURA Camera`), 전용 `Desk2XR Broadcast Mic`, `Spout2` 출력, 실시간 VU 미터가 포함된 3채널 오디오 믹서(수신 PC 에코 없는 타 PC/Mac 합류 `AURA 앱`, `AURA 마이크`, `PC 사운드`) 및 송출 AURA 언어 설정 자동 동기화 지원
 - **XR에서 원탭 PC 호스트 업데이트 & 35개 언어**: XR 홈 화면에서 Windows 호스트 업데이트를 감지해 SHA-256 검증 후 원탭 업데이트·자동 재연결 지원. 모노크롬 2단 Android 설정 UI 및 다국어 피드백 폼 내장
 
 ## 구성 예시: 멀티 PC 공간 KVM
@@ -76,6 +76,14 @@ Desk2XR을 사용하면 **PC 1**에만 연결된 물리 키보드와 마우스 1
 
 <p align="center">
   <img src="../assets/multi-pc-spatial-kvm.png" alt="Desk2XR 멀티 PC 공간 KVM 하드웨어 및 Home Space 구성도" width="88%">
+</p>
+
+## 실시간 `AURA 화면→PC` 스트리밍 · 가상 카메라 · 3채널 믹서
+
+Home Space 화면을 Windows 11 PC로 바로 송출하세요. OBS, Discord, Zoom, YouTube Studio에서 **`Desk2XR AURA Camera`**와 **`Desk2XR Broadcast Mic`**을 선택하고, 내장 3채널 실시간 VU 믹서로 **`AURA 앱`** · **`AURA 마이크`** · **`PC 사운드`**를 조절하거나 **`F9`**로 무손실 MP4 녹화를 할 수 있습니다.
+
+<p align="center">
+  <img src="../assets/aura-view-stream.gif" alt="Desk2XR v0.3.22 XREAL AURA 실시간 AR 화면 PC 역송출, 가상 카메라, 방송 마이크 및 3채널 오디오 믹서 데모" width="88%">
 </p>
 
 ## 시스템 요구 사항
