@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-let DESK2XR_HOST_VERSION = "0.3.20"
+let DESK2XR_HOST_VERSION = "0.3.21"
 let DESK2XR_DEFAULT_TCP_PORT: UInt16 = 49152
 let DESK2XR_DEFAULT_UDP_PORT: UInt16 = 49153
 
