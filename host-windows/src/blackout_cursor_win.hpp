@@ -87,6 +87,15 @@ inline bool extract_cursor_sprite(HCURSOR hCur, int targetW, int targetH, Extrac
     ICONINFO ii{};
     if (!GetIconInfo(hCur, &ii)) return false;
 
+    struct IconBitmapGuard {
+        HBITMAP mask = nullptr;
+        HBITMAP color = nullptr;
+        ~IconBitmapGuard() {
+            if (mask) DeleteObject(mask);
+            if (color) DeleteObject(color);
+        }
+    } bmpGuard{ ii.hbmMask, ii.hbmColor };
+
     BITMAP bm{};
     HBITMAP refBmp = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
     int gotBm = refBmp ? GetObjectW(refBmp, sizeof(bm), &bm) : 0;
@@ -106,98 +115,264 @@ inline bool extract_cursor_sprite(HCURSOR hCur, int targetW, int targetH, Extrac
     out.hotX = MulDiv(static_cast<int>(ii.xHotspot), targetW, std::max(1, srcW));
     out.hotY = MulDiv(static_cast<int>(ii.yHotspot), targetH, std::max(1, srcH));
 
-    if (ii.hbmMask) DeleteObject(ii.hbmMask);
-    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    auto run_dual_bg_draw = [&](int drawW, int drawH,
+                                std::vector<uint8_t>& dstAlpha,
+                                std::vector<uint8_t>& dstXor,
+                                bool& dstHasXor,
+                                bool& dstHasVisible) -> bool {
+        HDC scrDc = GetDC(nullptr);
+        if (!scrDc) return false;
+        HDC memDc = CreateCompatibleDC(scrDc);
+        if (!memDc) {
+            ReleaseDC(nullptr, scrDc);
+            return false;
+        }
 
-    HDC scrDc = GetDC(nullptr);
-    if (!scrDc) return false;
-    HDC memDc = CreateCompatibleDC(scrDc);
-    if (!memDc) {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = drawW;
+        bmi.bmiHeader.biHeight = -drawH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* dibBits = nullptr;
+        HBITMAP hDib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
         ReleaseDC(nullptr, scrDc);
-        return false;
-    }
+        if (!hDib || !dibBits) {
+            if (hDib) DeleteObject(hDib);
+            DeleteDC(memDc);
+            return false;
+        }
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = targetW;
-    bmi.bmiHeader.biHeight = -targetH;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+        HGDIOBJ oldObj = SelectObject(memDc, hDib);
+        const size_t pxCount = static_cast<size_t>(drawW) * static_cast<size_t>(drawH);
+        const size_t byteCount = pxCount * 4ull;
 
-    void* dibBits = nullptr;
-    HBITMAP hDib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-    ReleaseDC(nullptr, scrDc);
-    if (!hDib || !dibBits) {
-        if (hDib) DeleteObject(hDib);
+        std::vector<uint32_t> p0(pxCount, 0x00000000u);
+        std::vector<uint32_t> p1(pxCount, 0x00FFFFFFu);
+
+        std::fill_n(reinterpret_cast<uint32_t*>(dibBits), pxCount, 0x00000000u);
+        BOOL ok0 = DrawIconEx(memDc, 0, 0, hCur, drawW, drawH, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        std::memcpy(p0.data(), dibBits, byteCount);
+
+        std::fill_n(reinterpret_cast<uint32_t*>(dibBits), pxCount, 0x00FFFFFFu);
+        BOOL ok1 = DrawIconEx(memDc, 0, 0, hCur, drawW, drawH, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        std::memcpy(p1.data(), dibBits, byteCount);
+
+        SelectObject(memDc, oldObj);
+        DeleteObject(hDib);
         DeleteDC(memDc);
-        return false;
-    }
 
-    HGDIOBJ oldObj = SelectObject(memDc, hDib);
-    const size_t pxCount = static_cast<size_t>(targetW) * static_cast<size_t>(targetH);
-    const size_t byteCount = pxCount * 4ull;
+        dstAlpha.resize(byteCount);
+        dstXor.resize(byteCount);
+        dstHasXor = false;
+        dstHasVisible = false;
 
-    std::vector<uint32_t> p0(pxCount, 0x00000000u);
-    std::vector<uint32_t> p1(pxCount, 0x00FFFFFFu);
+        for (size_t i = 0; i < pxCount; ++i) {
+            uint32_t c0 = p0[i];
+            uint32_t c1 = p1[i];
+            int b0 = static_cast<int>(c0 & 0xFFu);
+            int g0 = static_cast<int>((c0 >> 8) & 0xFFu);
+            int r0 = static_cast<int>((c0 >> 16) & 0xFFu);
 
-    std::fill_n(reinterpret_cast<uint32_t*>(dibBits), pxCount, 0x00000000u);
-    DrawIconEx(memDc, 0, 0, hCur, targetW, targetH, 0, nullptr, DI_NORMAL);
-    GdiFlush();
-    std::memcpy(p0.data(), dibBits, byteCount);
+            int b1 = static_cast<int>(c1 & 0xFFu);
+            int g1 = static_cast<int>((c1 >> 8) & 0xFFu);
+            int r1 = static_cast<int>((c1 >> 16) & 0xFFu);
 
-    std::fill_n(reinterpret_cast<uint32_t*>(dibBits), pxCount, 0x00FFFFFFu);
-    DrawIconEx(memDc, 0, 0, hCur, targetW, targetH, 0, nullptr, DI_NORMAL);
-    GdiFlush();
-    std::memcpy(p1.data(), dibBits, byteCount);
+            uint8_t* aDst = &dstAlpha[i * 4];
+            uint8_t* xDst = &dstXor[i * 4];
 
-    SelectObject(memDc, oldObj);
-    DeleteObject(hDib);
-    DeleteDC(memDc);
-
-    out.alphaBgra.resize(byteCount);
-    out.xorBgra.resize(byteCount);
-    out.hasXor = false;
-    out.hasVisiblePixels = false;
-
-    for (size_t i = 0; i < pxCount; ++i) {
-        uint32_t c0 = p0[i];
-        uint32_t c1 = p1[i];
-        int b0 = static_cast<int>(c0 & 0xFFu);
-        int g0 = static_cast<int>((c0 >> 8) & 0xFFu);
-        int r0 = static_cast<int>((c0 >> 16) & 0xFFu);
-
-        int b1 = static_cast<int>(c1 & 0xFFu);
-        int g1 = static_cast<int>((c1 >> 8) & 0xFFu);
-        int r1 = static_cast<int>((c1 >> 16) & 0xFFu);
-
-        uint8_t* aDst = &out.alphaBgra[i * 4];
-        uint8_t* xDst = &out.xorBgra[i * 4];
-
-        if ((r0 - r1) > 128 || (g0 - g1) > 128 || (b0 - b1) > 128) {
-            aDst[0] = aDst[1] = aDst[2] = aDst[3] = 0;
-            xDst[0] = xDst[1] = xDst[2] = xDst[3] = 255;
-            out.hasXor = true;
-            out.hasVisiblePixels = true;
-        } else {
-            int diff = ((r1 - r0) + (g1 - g0) + (b1 - b0)) / 3;
-            int a = std::clamp(255 - diff, 0, 255);
-            if (a == 0 && (r0 > 0 || g0 > 0 || b0 > 0)) {
-                a = std::max({ r0, g0, b0 });
+            if ((r0 - r1) > 128 || (g0 - g1) > 128 || (b0 - b1) > 128) {
+                aDst[0] = aDst[1] = aDst[2] = aDst[3] = 0;
+                xDst[0] = xDst[1] = xDst[2] = xDst[3] = 255;
+                dstHasXor = true;
+                dstHasVisible = true;
+            } else {
+                int diff = ((r1 - r0) + (g1 - g0) + (b1 - b0)) / 3;
+                int a = std::clamp(255 - diff, 0, 255);
+                if (a == 0 && (r0 > 0 || g0 > 0 || b0 > 0)) {
+                    a = std::max({ r0, g0, b0 });
+                }
+                uint8_t pb = static_cast<uint8_t>(std::clamp(b0, 0, 255));
+                uint8_t pg = static_cast<uint8_t>(std::clamp(g0, 0, 255));
+                uint8_t pr = static_cast<uint8_t>(std::clamp(r0, 0, 255));
+                uint8_t pa = static_cast<uint8_t>(std::clamp(a, 0, 255));
+                aDst[0] = pb;
+                aDst[1] = pg;
+                aDst[2] = pr;
+                aDst[3] = pa;
+                xDst[0] = xDst[1] = xDst[2] = xDst[3] = 0;
+                if (pa > 0) dstHasVisible = true;
             }
-            uint8_t pb = static_cast<uint8_t>(std::clamp(b0, 0, 255));
-            uint8_t pg = static_cast<uint8_t>(std::clamp(g0, 0, 255));
-            uint8_t pr = static_cast<uint8_t>(std::clamp(r0, 0, 255));
-            uint8_t pa = static_cast<uint8_t>(std::clamp(a, 0, 255));
-            aDst[0] = pb;
-            aDst[1] = pg;
-            aDst[2] = pr;
-            aDst[3] = pa;
-            xDst[0] = xDst[1] = xDst[2] = xDst[3] = 0;
-            if (pa > 0) out.hasVisiblePixels = true;
+        }
+        return (ok0 != FALSE && ok1 != FALSE);
+    };
+
+    auto scale_nearest_bgra = [&](const std::vector<uint8_t>& srcAlpha,
+                                  const std::vector<uint8_t>& srcXor,
+                                  int sW, int sH) {
+        const size_t dstPx = static_cast<size_t>(targetW) * static_cast<size_t>(targetH);
+        out.alphaBgra.assign(dstPx * 4ull, 0);
+        out.xorBgra.assign(dstPx * 4ull, 0);
+        out.hasXor = false;
+        out.hasVisiblePixels = false;
+        if (sW <= 0 || sH <= 0) return;
+        for (int y = 0; y < targetH; ++y) {
+            int sy = std::clamp(MulDiv(y, sH, targetH), 0, sH - 1);
+            for (int x = 0; x < targetW; ++x) {
+                int sx = std::clamp(MulDiv(x, sW, targetW), 0, sW - 1);
+                size_t si = (static_cast<size_t>(sy) * static_cast<size_t>(sW) + static_cast<size_t>(sx)) * 4ull;
+                size_t di = (static_cast<size_t>(y) * static_cast<size_t>(targetW) + static_cast<size_t>(x)) * 4ull;
+                if (si + 4ull <= srcAlpha.size()) {
+                    std::memcpy(&out.alphaBgra[di], &srcAlpha[si], 4);
+                    if (out.alphaBgra[di + 3] > 0) out.hasVisiblePixels = true;
+                }
+                if (si + 4ull <= srcXor.size()) {
+                    std::memcpy(&out.xorBgra[di], &srcXor[si], 4);
+                    if (out.xorBgra[di + 3] > 0) {
+                        out.hasXor = true;
+                        out.hasVisiblePixels = true;
+                    }
+                }
+            }
+        }
+    };
+
+    bool drawOk = run_dual_bg_draw(targetW, targetH, out.alphaBgra, out.xorBgra, out.hasXor, out.hasVisiblePixels);
+
+    if ((!drawOk || !out.hasVisiblePixels) && (srcW != targetW || srcH != targetH) &&
+        srcW > 0 && srcH > 0 && srcW <= 512 && srcH <= 512) {
+        std::vector<uint8_t> natAlpha, natXor;
+        bool natHasXor = false, natHasVis = false;
+        bool natOk = run_dual_bg_draw(srcW, srcH, natAlpha, natXor, natHasXor, natHasVis);
+        if (natOk && natHasVis) {
+            scale_nearest_bgra(natAlpha, natXor, srcW, srcH);
+            drawOk = true;
         }
     }
-    return true;
+
+    // Fallback: direct GetDIBits extraction from hbmColor / hbmMask when DrawIconEx yields no visible pixels.
+    if (!out.hasVisiblePixels && srcW > 0 && srcH > 0 && srcW <= 512 && srcH <= 512) {
+        auto read_bitmap_bgra = [](HBITMAP hbm, int w, int h, std::vector<uint32_t>& outPx) -> bool {
+            if (!hbm || w <= 0 || h <= 0) return false;
+            HDC scrDc = GetDC(nullptr);
+            if (!scrDc) return false;
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            outPx.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+            int lines = GetDIBits(scrDc, hbm, 0, static_cast<UINT>(h), outPx.data(), &bmi, DIB_RGB_COLORS);
+            ReleaseDC(nullptr, scrDc);
+            return lines == h;
+        };
+
+        const size_t srcPxCount = static_cast<size_t>(srcW) * static_cast<size_t>(srcH);
+        std::vector<uint8_t> natAlpha(srcPxCount * 4ull, 0);
+        std::vector<uint8_t> natXor(srcPxCount * 4ull, 0);
+        bool natHasVis = false;
+        bool extracted = false;
+
+        if (ii.hbmColor) {
+            std::vector<uint32_t> colorPx;
+            if (read_bitmap_bgra(ii.hbmColor, srcW, srcH, colorPx)) {
+                bool hasAlpha = false;
+                for (uint32_t c : colorPx) {
+                    if (((c >> 24) & 0xFFu) != 0) {
+                        hasAlpha = true;
+                        break;
+                    }
+                }
+                if (hasAlpha) {
+                    for (size_t i = 0; i < srcPxCount; ++i) {
+                        uint32_t c = colorPx[i];
+                        uint8_t b = static_cast<uint8_t>(c & 0xFFu);
+                        uint8_t g = static_cast<uint8_t>((c >> 8) & 0xFFu);
+                        uint8_t r = static_cast<uint8_t>((c >> 16) & 0xFFu);
+                        uint8_t a = static_cast<uint8_t>((c >> 24) & 0xFFu);
+                        if (r > a || g > a || b > a) {
+                            b = static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
+                            g = static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
+                            r = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
+                        }
+                        uint8_t* aDst = &natAlpha[i * 4ull];
+                        aDst[0] = b;
+                        aDst[1] = g;
+                        aDst[2] = r;
+                        aDst[3] = a;
+                        if (a > 0) natHasVis = true;
+                    }
+                    extracted = true;
+                } else if (ii.hbmMask) {
+                    BITMAP maskBm{};
+                    int maskH = srcH;
+                    if (GetObjectW(ii.hbmMask, sizeof(maskBm), &maskBm) > 0 && maskBm.bmHeight >= srcH) {
+                        maskH = maskBm.bmHeight;
+                    }
+                    std::vector<uint32_t> maskPx;
+                    if (maskBm.bmWidth == srcW && read_bitmap_bgra(ii.hbmMask, srcW, maskH, maskPx)) {
+                        for (size_t i = 0; i < srcPxCount; ++i) {
+                            uint32_t c = colorPx[i];
+                            uint32_t rgb = c & 0x00FFFFFFu;
+                            bool andBit = (maskPx[i] & 0x00FFFFFFu) != 0;
+                            if (!andBit) {
+                                uint8_t* aDst = &natAlpha[i * 4ull];
+                                aDst[0] = static_cast<uint8_t>(c & 0xFFu);
+                                aDst[1] = static_cast<uint8_t>((c >> 8) & 0xFFu);
+                                aDst[2] = static_cast<uint8_t>((c >> 16) & 0xFFu);
+                                aDst[3] = 255;
+                                natHasVis = true;
+                            } else if (rgb != 0) {
+                                uint8_t* xDst = &natXor[i * 4ull];
+                                xDst[0] = xDst[1] = xDst[2] = xDst[3] = 255;
+                                natHasVis = true;
+                            }
+                        }
+                        extracted = true;
+                    }
+                }
+            }
+        } else if (ii.hbmMask) {
+            BITMAP maskBm{};
+            if (GetObjectW(ii.hbmMask, sizeof(maskBm), &maskBm) > 0 &&
+                maskBm.bmWidth == srcW && maskBm.bmHeight >= srcH * 2) {
+                std::vector<uint32_t> monoPx;
+                if (read_bitmap_bgra(ii.hbmMask, srcW, srcH * 2, monoPx)) {
+                    for (size_t i = 0; i < srcPxCount; ++i) {
+                        bool andBit = (monoPx[i] & 0x00FFFFFFu) != 0;
+                        bool xorBit = (monoPx[i + srcPxCount] & 0x00FFFFFFu) != 0;
+                        if (!andBit && !xorBit) {
+                            uint8_t* aDst = &natAlpha[i * 4ull];
+                            aDst[0] = 0; aDst[1] = 0; aDst[2] = 0; aDst[3] = 255;
+                            natHasVis = true;
+                        } else if (!andBit && xorBit) {
+                            uint8_t* aDst = &natAlpha[i * 4ull];
+                            aDst[0] = 255; aDst[1] = 255; aDst[2] = 255; aDst[3] = 255;
+                            natHasVis = true;
+                        } else if (andBit && xorBit) {
+                            uint8_t* xDst = &natXor[i * 4ull];
+                            xDst[0] = xDst[1] = xDst[2] = xDst[3] = 255;
+                            natHasVis = true;
+                        }
+                    }
+                    extracted = true;
+                }
+            }
+        }
+
+        if (extracted && natHasVis) {
+            scale_nearest_bgra(natAlpha, natXor, srcW, srcH);
+            drawOk = true;
+        }
+    }
+
+    return drawOk || out.hasVisiblePixels;
 }
 
 // Dynamic Magnification.dll wrapper for DWM-level global system cursor hiding (including custom app HCURSORs).
@@ -363,6 +538,18 @@ public:
         }
     }
 
+    static bool are_os_core_cursors_visible() {
+        for (UINT id : kCoreSystemCursorIds) {
+            HCURSOR h = LoadCursorW(nullptr, MAKEINTRESOURCEW(id));
+            if (!h) continue;
+            ExtractedCursorSprite probe;
+            if (!extract_cursor_sprite(h, 32, 32, probe) || !probe.hasVisiblePixels) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static void recover_stale_blank_on_boot() {
         DWORD blanked = 0;
         DWORD sz = sizeof(blanked);
@@ -388,6 +575,9 @@ public:
             DESK2XR_LOG_WARN("[blackout] Stale CursorBlanked detected on startup -> restoring system cursors (trails=%lu)",
                              static_cast<unsigned long>(savedTrails));
             force_restore_system_cursors_os(static_cast<int>(savedTrails));
+        } else if (!are_os_core_cursors_visible()) {
+            DESK2XR_LOG_WARN("[blackout] Partial/stale blanked system cursors detected on startup -> restoring via SPI_SETCURSORS");
+            force_restore_system_cursors_os(-1);
         }
     }
 
@@ -403,15 +593,22 @@ public:
             }
 
             {
-                auto it = m_savedCursors.find(reinterpret_cast<uintptr_t>(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))));
-                bool normalOk = false;
-                if (it != m_savedCursors.end()) {
+                bool allCoreOk = true;
+                for (UINT cid : kCoreSystemCursorIds) {
+                    HCURSOR hSys = LoadCursorW(nullptr, MAKEINTRESOURCEW(cid));
+                    if (!hSys) continue;
+                    auto it = m_savedCursors.find(reinterpret_cast<uintptr_t>(hSys));
+                    if (it == m_savedCursors.end() || !it->second) {
+                        allCoreOk = false;
+                        break;
+                    }
                     ExtractedCursorSprite probe;
-                    if (extract_cursor_sprite(it->second, 32, 32, probe) && probe.hasVisiblePixels) {
-                        normalOk = true;
+                    if (!extract_cursor_sprite(it->second, 32, 32, probe) || !probe.hasVisiblePixels) {
+                        allCoreOk = false;
+                        break;
                     }
                 }
-                if (!normalOk) {
+                if (!allCoreOk) {
                     SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
                     destroy_saved_cursors_locked();
                     if (!clone_all_system_cursors_locked()) {
@@ -468,16 +665,40 @@ public:
         m_magHider.hide_cursor();
         m_reassertTick++;
         if (forceProbe || (m_reassertTick % 5u) == 0u) {
-            HCURSOR hCurArrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-            if (hCurArrow) {
+            bool anyReset = false;
+            for (UINT cid : kCoreSystemCursorIds) {
+                HCURSOR hCur = LoadCursorW(nullptr, MAKEINTRESOURCEW(cid));
+                if (!hCur) continue;
                 ExtractedCursorSprite probe;
-                if (extract_cursor_sprite(hCurArrow, 32, 32, probe) && probe.hasVisiblePixels) {
-                    clone_all_system_cursors_locked();
-                    apply_blank_system_cursors_locked();
-                    m_spriteCache.clear();
-                    m_epoch.fetch_add(1, std::memory_order_acq_rel);
-                    DESK2XR_LOG_INFO("[blackout] System cursors reset by OS -> re-blanked");
+                if (extract_cursor_sprite(hCur, 32, 32, probe) && probe.hasVisiblePixels) {
+                    anyReset = true;
+                    break;
                 }
+            }
+            if (anyReset) {
+                // Non-destructive update: only overwrite saved clones for cursors that are currently visible.
+                for (UINT id : kSystemCursorIds) {
+                    HCURSOR hShared = LoadCursorW(nullptr, MAKEINTRESOURCEW(id));
+                    if (!hShared) continue;
+                    ExtractedCursorSprite probe;
+                    if (!extract_cursor_sprite(hShared, 32, 32, probe) || !probe.hasVisiblePixels) {
+                        continue;
+                    }
+                    HCURSOR hClone = reinterpret_cast<HCURSOR>(CopyImage(hShared, IMAGE_CURSOR, 0, 0, 0));
+                    if (!hClone) hClone = CopyIcon(hShared);
+                    if (hClone) {
+                        auto key = reinterpret_cast<uintptr_t>(hShared);
+                        auto itOld = m_savedCursors.find(key);
+                        if (itOld != m_savedCursors.end() && itOld->second) {
+                            DestroyCursor(itOld->second);
+                        }
+                        m_savedCursors[key] = hClone;
+                    }
+                }
+                apply_blank_system_cursors_locked();
+                m_spriteCache.clear();
+                m_epoch.fetch_add(1, std::memory_order_acq_rel);
+                DESK2XR_LOG_INFO("[blackout] System cursors reset by OS -> re-blanked");
             }
         }
     }
@@ -488,17 +709,18 @@ public:
 
         HCURSOR srcCursor = hLiveCursor;
         bool isSystem = false;
+        UINT matchedSysId = 0;
+        for (UINT sysId : kSystemCursorIds) {
+            if (LoadCursorW(nullptr, MAKEINTRESOURCEW(sysId)) == hLiveCursor) {
+                isSystem = true;
+                matchedSysId = sysId;
+                break;
+            }
+        }
         auto itSys = m_savedCursors.find(reinterpret_cast<uintptr_t>(hLiveCursor));
         if (itSys != m_savedCursors.end() && itSys->second) {
             srcCursor = itSys->second;
             isSystem = true;
-        } else {
-            for (UINT sysId : kSystemCursorIds) {
-                if (LoadCursorW(nullptr, MAKEINTRESOURCEW(sysId)) == hLiveCursor) {
-                    isSystem = true;
-                    break;
-                }
-            }
         }
 
         UINT dpiX = 96, dpiY = 96;
@@ -546,25 +768,70 @@ public:
 
         SpriteCacheKey key{ reinterpret_cast<uintptr_t>(hLiveCursor), targetW, targetH };
         auto itCache = m_spriteCache.find(key);
-        if (itCache != m_spriteCache.end()) {
+        if (itCache != m_spriteCache.end() && itCache->second.hasVisiblePixels) {
             outSprite = itCache->second;
-            return outSprite.hasVisiblePixels;
+            return true;
         }
 
         ExtractedCursorSprite spr;
-        if (!extract_cursor_sprite(srcCursor, targetW, targetH, spr)) {
-            return false;
+        bool extractOk = extract_cursor_sprite(srcCursor, targetW, targetH, spr);
+
+        if (!m_blanked.load(std::memory_order_acquire) && isSystem && (!extractOk || !spr.hasVisiblePixels)) {
+            uint64_t nowMs = GetTickCount64();
+            if (nowMs - m_lastAutoHealTickMs >= 5000ULL) {
+                m_lastAutoHealTickMs = nowMs;
+                DESK2XR_LOG_WARN("[blackout] System cursor id=%u extracted blank -> self-healing via SPI_SETCURSORS",
+                                 matchedSysId);
+                SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+                m_spriteCache.clear();
+                srcCursor = matchedSysId ? LoadCursorW(nullptr, MAKEINTRESOURCEW(matchedSysId)) : hLiveCursor;
+                extractOk = extract_cursor_sprite(srcCursor, targetW, targetH, spr);
+            }
         }
-        if (m_spriteCache.size() > 48) {
-            m_spriteCache.clear();
+
+        if (extractOk && spr.hasVisiblePixels) {
+            if (m_spriteCache.size() > 48) {
+                m_spriteCache.clear();
+            }
+            m_spriteCache.emplace(key, spr);
+            outSprite = std::move(spr);
+            return true;
         }
-        m_spriteCache.emplace(key, spr);
-        outSprite = std::move(spr);
-        return outSprite.hasVisiblePixels;
+
+        // Fallback to IDC_ARROW (32512) so hover/text cursor changes never turn completely invisible.
+        HCURSOR arrowLive = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        if (arrowLive && (arrowLive != hLiveCursor || srcCursor != arrowLive)) {
+            HCURSOR arrowSrc = arrowLive;
+            auto itArrowSaved = m_savedCursors.find(reinterpret_cast<uintptr_t>(arrowLive));
+            if (itArrowSaved != m_savedCursors.end() && itArrowSaved->second) {
+                arrowSrc = itArrowSaved->second;
+            }
+            int arrowSz = std::clamp(MulDiv(query_user_cursor_base_size(), static_cast<int>(dpiX), 96), 16, 256);
+            SpriteCacheKey arrowKey{ reinterpret_cast<uintptr_t>(arrowLive), arrowSz, arrowSz };
+            auto itArrowCache = m_spriteCache.find(arrowKey);
+            if (itArrowCache != m_spriteCache.end() && itArrowCache->second.hasVisiblePixels) {
+                outSprite = itArrowCache->second;
+                return true;
+            }
+            ExtractedCursorSprite arrowSpr;
+            if (extract_cursor_sprite(arrowSrc, arrowSz, arrowSz, arrowSpr) && arrowSpr.hasVisiblePixels) {
+                if (m_spriteCache.size() > 48) {
+                    m_spriteCache.clear();
+                }
+                m_spriteCache.emplace(arrowKey, arrowSpr);
+                outSprite = std::move(arrowSpr);
+                return true;
+            }
+        }
+        return false;
     }
 
 private:
     BlackoutCursorManager() = default;
+
+    static constexpr std::array<UINT, 5> kCoreSystemCursorIds = {
+        32512u, 32513u, 32649u, 32644u, 32645u
+    };
 
     static constexpr std::array<UINT, 16> kSystemCursorIds = {
         32512u, 32513u, 32514u, 32515u,
@@ -696,6 +963,7 @@ private:
     std::mutex m_mtx;
     MagApiCursorHider m_magHider;
     uint32_t m_reassertTick = 0;
+    uint64_t m_lastAutoHealTickMs = 0;
     int m_savedMouseTrails = 0;
     HANDLE m_guardStopEv = nullptr;
     std::unordered_map<uintptr_t, HCURSOR> m_savedCursors;
@@ -831,6 +1099,7 @@ public:
         ctx->RSSetState(m_noCullRs.get());
         ctx->RSSetViewports(1, &vp);
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->OMSetDepthStencilState(nullptr, 0);
 
         const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         ID3D11ShaderResourceView* aSrv = m_alphaSrv.get();
@@ -1049,15 +1318,20 @@ inline bool test_blackout_cursor_and_band_self_test(ID3D11Device* dev, ID3D11Dev
 
     HCURSOR hArrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     HCURSOR hIbeam = LoadCursorW(nullptr, MAKEINTRESOURCEW(32513));
-    if (!hArrow || !hIbeam) return false;
+    HCURSOR hHand = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
+    if (!hArrow || !hIbeam || !hHand) return false;
 
-    ExtractedCursorSprite arrowSpr, ibeamSpr;
+    ExtractedCursorSprite arrowSpr, ibeamSpr, handSpr;
     if (!extract_cursor_sprite(hArrow, 32, 32, arrowSpr) || !arrowSpr.hasVisiblePixels) {
         std::fprintf(stderr, "FAIL [blackout]: IDC_ARROW extract failed\n");
         return false;
     }
     if (!extract_cursor_sprite(hIbeam, 32, 32, ibeamSpr) || !ibeamSpr.hasXor) {
         std::fprintf(stderr, "FAIL [blackout]: IDC_IBEAM XOR extract failed (hasXor=%d)\n", ibeamSpr.hasXor ? 1 : 0);
+        return false;
+    }
+    if (!extract_cursor_sprite(hHand, 32, 32, handSpr) || !handSpr.hasVisiblePixels) {
+        std::fprintf(stderr, "FAIL [blackout]: IDC_HAND extract failed\n");
         return false;
     }
 
@@ -1170,9 +1444,16 @@ inline bool test_blackout_cursor_and_band_self_test(ID3D11Device* dev, ID3D11Dev
     }
     ExtractedCursorSprite blankSpr;
     bool blankOk = extract_cursor_sprite(hBlankTest, 32, 32, blankSpr) && !blankSpr.hasVisiblePixels;
+    ExtractedCursorSprite fallbackSpr;
+    bool fallbackOk = BlackoutCursorManager::instance().resolve_cursor_sprite(hBlankTest, nullptr, fallbackSpr) &&
+                      fallbackSpr.hasVisiblePixels;
     DestroyCursor(hBlankTest);
     if (!blankOk) {
         std::fprintf(stderr, "FAIL [blackout]: blank ARGB cursor sprite was not transparent\n");
+        return false;
+    }
+    if (!fallbackOk) {
+        std::fprintf(stderr, "FAIL [blackout]: blank cursor did not fall back to IDC_ARROW\n");
         return false;
     }
     return true;

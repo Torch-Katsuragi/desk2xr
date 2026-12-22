@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "gui_linux.hpp"
 #include "http_server.hpp"
+#include "mcp_core.hpp"
 #include "mutter_backend.hpp"
 #include "self_test.hpp"
 #include "watchdog.hpp"
@@ -21,6 +22,24 @@ void onSignal(int) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Handle --mcp before watchdog or server startup so stdout stays pure JSON-RPC.
+    {
+        bool mcpFlag = false;
+        uint16_t mcpMediaPort = 0;
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--mcp") {
+                mcpFlag = true;
+            } else if (arg == "--media-port" && i + 1 < argc) {
+                mcpMediaPort = static_cast<uint16_t>(std::atoi(argv[++i]));
+            }
+        }
+        if (mcpFlag) {
+            desk2xr_mcp::McpServer mcp(d2x::DESK2XR_HOST_VERSION, mcpMediaPort);
+            return mcp.run_stdio();
+        }
+    }
+
     uint16_t port = d2x::DESK2XR_DEFAULT_TCP_PORT;
     bool showQr = true;
     std::string nameOverride;
@@ -38,8 +57,11 @@ int main(int argc, char** argv) {
             return d2x::installUserAutostart();
         } else if (arg == "--uninstall") {
             return d2x::uninstallUserAutostart();
+        } else if (arg == "--e2e-test") {
+            return d2x::runE2eTest();
         } else if (arg == "--self-test") {
-            return d2x::runSelfTest();
+            int rc = d2x::runSelfTest();
+            return (rc == 0) ? d2x::runE2eTest() : rc;
         } else if (arg == "--no-qr" || arg == "--minimized") {
             showQr = false;
         } else if (arg == "--show-qr") {

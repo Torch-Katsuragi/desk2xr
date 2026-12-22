@@ -32,8 +32,8 @@
 
 namespace desk2xr {
 
-inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.22";
-inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.22";
+inline constexpr const char* DESK2XR_HOST_VERSION = "0.3.23";
+inline constexpr const wchar_t* DESK2XR_HOST_VERSION_W = L"0.3.23";
 inline constexpr const char* DESK2XR_RECOMMENDED_VDD_VERSION = "26.12.3";
 
 inline constexpr const char* DESK2XR_RELEASES_API_URL =
@@ -777,8 +777,10 @@ public:
     }
 
     void stop() {
-        if (!m_running.exchange(false)) return;
-        m_bgCv.notify_all();
+        const bool wasRunning = m_running.exchange(false);
+        if (wasRunning) {
+            m_bgCv.notify_all();
+        }
         if (m_bgThread.joinable()) m_bgThread.join();
         std::thread apThread;
         {

@@ -45,6 +45,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace desk2xr {
@@ -190,6 +191,7 @@ public:
     bool is_ar_only() const { return m_displayMgr.is_ar_only_mode(); }
     bool is_vdd_installed() const { return m_displayMgr.is_vdd_available(); }
     bool is_xr_view_active() const { return m_xrViewCtrl.is_stream_active(); }
+    bool has_lingering_client_threads() const { return m_activeClientThreads.load(std::memory_order_acquire) > 0; }
     void show_xr_view_preview() { m_xrViewCtrl.show_preview_window(); }
     void stop_xr_view_stream() { m_xrViewCtrl.stop_all(); }
 
@@ -231,6 +233,30 @@ public:
 
     void stop() {
         m_stop.store(true);
+        if (m_listenSock != INVALID_SOCKET) {
+            shutdown(m_listenSock, SD_BOTH);
+            closesocket(m_listenSock);
+            m_listenSock = INVALID_SOCKET;
+        }
+        if (m_udpSock != INVALID_SOCKET) {
+            shutdown(m_udpSock, SD_BOTH);
+            closesocket(m_udpSock);
+            m_udpSock = INVALID_SOCKET;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (auto& st : m_activeStreams) {
+                if (st.alive) st.alive->store(false);
+                if (st.sock != INVALID_SOCKET) shutdown(st.sock, SD_BOTH);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_clientExitMutex);
+            for (SOCKET cs : m_liveClientSocks) {
+                if (cs != INVALID_SOCKET) shutdown(cs, SD_BOTH);
+            }
+        }
+        if (m_udpThread.joinable()) m_udpThread.join();
         PcKeyboardBridgeSession::shutdown_global_win_h_watcher();
         m_xrViewCtrl.stop_all();
         m_xrViewCtrl.stop_media_http_server();
@@ -240,17 +266,16 @@ public:
         HostUpdater::instance().stop();
         m_usbBridge.stop();
         m_mdns.stop();
-        m_thumbMgr.stop();
+        {
+            std::unique_lock<std::mutex> lk(m_clientExitMutex);
+            m_clientExitCv.wait_for(lk, std::chrono::milliseconds(3000), [this]() {
+                return m_activeClientThreads.load(std::memory_order_acquire) == 0;
+            });
+        }
+        if (!has_lingering_client_threads()) {
+            m_thumbMgr.stop();
+        }
         m_displayMgr.stop();
-        if (m_listenSock != INVALID_SOCKET) {
-            closesocket(m_listenSock);
-            m_listenSock = INVALID_SOCKET;
-        }
-        if (m_udpSock != INVALID_SOCKET) {
-            closesocket(m_udpSock);
-            m_udpSock = INVALID_SOCKET;
-        }
-        if (m_udpThread.joinable()) m_udpThread.join();
     }
 
     bool run() {
@@ -322,7 +347,26 @@ public:
             char ipBuf[INET_ADDRSTRLEN]{};
             inet_ntop(AF_INET, &clientAddr.sin_addr, ipBuf, sizeof(ipBuf));
             std::string clientIp(ipBuf[0] ? ipBuf : "unknown");
-            std::thread(&Desk2XRHostServer::handle_client, this, clientSock, std::move(clientIp)).detach();
+            {
+                std::lock_guard<std::mutex> lk(m_clientExitMutex);
+                if (m_stop.load()) {
+                    closesocket(clientSock);
+                    break;
+                }
+                m_activeClientThreads.fetch_add(1, std::memory_order_acq_rel);
+                m_liveClientSocks.insert(clientSock);
+            }
+            try {
+                std::thread(&Desk2XRHostServer::handle_client, this, clientSock, std::move(clientIp)).detach();
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(m_clientExitMutex);
+                    m_liveClientSocks.erase(clientSock);
+                    m_activeClientThreads.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                closesocket(clientSock);
+                m_clientExitCv.notify_all();
+            }
         }
         return true;
     }
@@ -1219,15 +1263,30 @@ private:
     }
 
     void handle_client(SOCKET s, std::string clientIp) {
+        struct ClientThreadExitGuard {
+            Desk2XRHostServer* self;
+            ~ClientThreadExitGuard() {
+                {
+                    std::lock_guard<std::mutex> lk(self->m_clientExitMutex);
+                    self->m_activeClientThreads.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                self->m_clientExitCv.notify_all();
+            }
+        } threadGuard{ this };
         struct SocketAutoClose {
+            Desk2XRHostServer* self;
             SOCKET sock;
             ~SocketAutoClose() {
                 if (sock != INVALID_SOCKET) {
+                    {
+                        std::lock_guard<std::mutex> lk(self->m_clientExitMutex);
+                        self->m_liveClientSocks.erase(sock);
+                    }
                     closesocket(sock);
                     sock = INVALID_SOCKET;
                 }
             }
-        } sockGuard{ s };
+        } sockGuard{ this, s };
 
         try {
         int nodelay = 1;
@@ -3315,6 +3374,10 @@ private:
     };
     std::mutex m_sessionsMutex;
     std::mutex m_audioExecMutex;
+    mutable std::mutex m_clientExitMutex;
+    std::condition_variable m_clientExitCv;
+    std::atomic<int> m_activeClientThreads{ 0 };
+    std::unordered_set<SOCKET> m_liveClientSocks;
     std::vector<ActiveStream> m_activeStreams;
     std::atomic<bool> m_anyVideoStreamFocused{ false };
     std::atomic<bool> m_anyFocusedVideoStreamCursorLocked{ false };

@@ -13,14 +13,43 @@ struct EncodedVideoFrame {
     let ptsUs: UInt64
     let isKeyframe: Bool
     let isHevc: Bool
+    let is10Bit: Bool
 }
 
 final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let supportsHevcMain10: Bool = {
+        var session: VTCompressionSession?
+        let spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue!
+        ]
+        let st = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 256,
+            height: 256,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        )
+        guard st == noErr, let s = session else { return false }
+        defer { VTCompressionSessionInvalidate(s) }
+        let pSt = VTSessionSetProperty(
+            s,
+            key: kVTCompressionPropertyKey_ProfileLevel,
+            value: kVTProfileLevel_HEVC_Main10_AutoLevel
+        )
+        return pSt == noErr
+    }()
+
     private let displayID: CGDirectDisplayID
     private let windowID: CGWindowID?
     private let targetFps: Int
     private let targetBitrate: Int
     private let useHevc: Bool
+    private var active10Bit: Bool
     private let maxEdge: Int
     private let onFrame: (EncodedVideoFrame) -> Void
     private let onError: (String) -> Void
@@ -61,6 +90,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         fps: Int,
         bitrate: Int,
         useHevc: Bool,
+        use10Bit: Bool = false,
         maxEdge: Int,
         onFrame: @escaping (EncodedVideoFrame) -> Void,
         onError: @escaping (String) -> Void
@@ -71,6 +101,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         self.targetBitrate = max(2_000_000, min(120_000_000, bitrate))
         self.currentBitrate = self.targetBitrate
         self.useHevc = useHevc
+        self.active10Bit = useHevc && use10Bit && Self.supportsHevcMain10
         self.maxEdge = maxEdge
         self.onFrame = onFrame
         self.onError = onError
@@ -112,7 +143,12 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
             cfg.sourceRect = sr
             cfg.destinationRect = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
         }
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        if useHevc && withStateLock({ active10Bit }) {
+            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            cfg.colorSpaceName = CGColorSpace.itur_709
+        } else {
+            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFps))
         cfg.queueDepth = 3
         cfg.showsCursor = true
@@ -512,7 +548,21 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
 
         if useHevc {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            let want10 = withStateLock { active10Bit }
+            if want10 {
+                let pSt = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main10_AutoLevel)
+                if pSt == noErr {
+                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+                } else {
+                    HostLogger.shared.warn("[video] HEVC Main10 unavailable (status=\(pSt)); falling back to HEVC 8-bit")
+                    withStateLock { active10Bit = false }
+                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+                }
+            } else {
+                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            }
         } else {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         }
@@ -651,13 +701,15 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
         guard !annexB.isEmpty else { return }
         let ptsUs = (DispatchTime.now().uptimeNanoseconds - startTimeNs) / 1000
+        let is10 = withStateLock { active10Bit }
         onFrame(EncodedVideoFrame(
             data: annexB,
             width: w,
             height: h,
             ptsUs: ptsUs,
             isKeyframe: isKey,
-            isHevc: useHevc
+            isHevc: useHevc,
+            is10Bit: is10
         ))
     }
 }

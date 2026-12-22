@@ -33,6 +33,7 @@ add_executable(desk2xr-host
     src/kb_bridge.cpp
     src/updater.cpp
     src/gui_linux.cpp
+    src/xr_media_hub_linux.cpp
     src/http_server.cpp
     src/self_test.cpp
 )

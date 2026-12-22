@@ -10,6 +10,7 @@
 #include "updater.hpp"
 #include "video_encoder.hpp"
 #include "watchdog.hpp"
+#include "xr_media_hub_linux.hpp"
 #ifdef HAVE_QRENCODE
 #include <qrencode.h>
 #endif
@@ -388,6 +389,7 @@ void Desk2XRHttpServer::broadcastClipboardChanged(const std::string& kind, const
 bool Desk2XRHttpServer::start(uint16_t preferredPort) {
     ::signal(SIGPIPE, SIG_IGN);
     MutterDisplayManager::shared().init();
+    XrMediaHubLinux::shared().startMediaHttpServer(49164u, true, true);
 
     const std::vector<uint16_t> candidates = {preferredPort, 49154, 49155, 49156, 49157, 49158, 49159, 49160};
     int boundFd = -1;
@@ -446,6 +448,8 @@ bool Desk2XRHttpServer::start(uint16_t preferredPort) {
 
 void Desk2XRHttpServer::stop() {
     bool was = running_.exchange(false);
+    XrMediaHubLinux::shared().stopActiveStream();
+    XrMediaHubLinux::shared().stopMediaHttpServer();
     if (listenFd_ >= 0) {
         ::shutdown(listenFd_, SHUT_RDWR);
         ::close(listenFd_);
@@ -920,6 +924,11 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
         return;
     }
 
+    if (method == "GET" && path == "/xr_view") {
+        XrMediaHubLinux::shared().handlePushSession(fd, target, headerBlock, clientIp);
+        return;
+    }
+
     if (method == "GET" && path == "/audio") {
         handleAudioSession(fd, target, clientIp);
         return;
@@ -1037,8 +1046,9 @@ void Desk2XRHttpServer::handleAudioSession(int fd, const std::string& target, co
                 markDead();
                 break;
             }
-            if (type == AudioType::MIC && micPipe) {
-                micPipe->writePcm(micBuf.data(), micBuf.size());
+            if (type == AudioType::MIC) {
+                XrMediaHubLinux::shared().pushLegacyMicPcm16(micBuf.data(), micBuf.size());
+                if (micPipe) micPipe->writePcm(micBuf.data(), micBuf.size());
             }
         }
     }

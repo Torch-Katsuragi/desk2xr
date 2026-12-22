@@ -159,6 +159,85 @@ public:
     bool is_spout_active() const { return m_spout.is_active(); }
     bool is_recording() const { return m_recorder && m_recorder->is_active(); }
 
+    std::string current_last_saved_path() const {
+        std::lock_guard<std::mutex> lk(m_recPathMtx);
+        return m_lastSavedPathUtf8;
+    }
+
+    void set_last_saved_path(const std::string& p) {
+        std::lock_guard<std::mutex> lk(m_recPathMtx);
+        m_lastSavedPathUtf8 = p;
+    }
+
+    void handle_mixer_post(SOCKET s, const std::string& body) {
+        auto extractInt = [&](const char* key, bool& found) -> int {
+            found = false;
+            std::string needle = std::string("\"") + key + "\"";
+            size_t p = body.find(needle);
+            if (p == std::string::npos) return 0;
+            p = body.find(':', p + needle.size());
+            if (p == std::string::npos) return 0;
+            ++p;
+            while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) ++p;
+            char* endp = nullptr;
+            long v = std::strtol(body.c_str() + p, &endp, 10);
+            if (endp == body.c_str() + p) return 0;
+            found = true;
+            return static_cast<int>(v);
+        };
+        auto extractBool = [&](const char* key, bool& found) -> bool {
+            found = false;
+            std::string needle = std::string("\"") + key + "\"";
+            size_t p = body.find(needle);
+            if (p == std::string::npos) return false;
+            p = body.find(':', p + needle.size());
+            if (p == std::string::npos) return false;
+            ++p;
+            while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n')) ++p;
+            if (body.compare(p, 4, "true") == 0) { found = true; return true; }
+            if (body.compare(p, 5, "false") == 0) { found = true; return false; }
+            return false;
+        };
+
+        bool f = false;
+        int v = extractInt("vol_aura_app", f);
+        if (f) m_mixer.set_channel_volume(kAudioChAuraApp, std::clamp(v, 0, 200));
+        v = extractInt("vol_aura_mic", f);
+        if (f) m_mixer.set_channel_volume(kAudioChAuraMic, std::clamp(v, 0, 200));
+        v = extractInt("vol_pc_audio", f);
+        if (f) m_mixer.set_channel_volume(kAudioChPcAudio, std::clamp(v, 0, 200));
+
+        bool b = extractBool("mute_aura_app", f);
+        if (f) m_mixer.set_channel_muted(kAudioChAuraApp, b);
+        b = extractBool("mute_aura_mic", f);
+        if (f) m_mixer.set_channel_muted(kAudioChAuraMic, b);
+        b = extractBool("mute_pc_audio", f);
+        if (f) m_mixer.set_channel_muted(kAudioChPcAudio, b);
+
+        v = extractInt("av_offset_ms", f);
+        if (f) m_mixer.set_av_offset_ms(std::clamp(v, -100, 200));
+
+        b = extractBool("pc_monitor", f);
+        if (f) m_pcMonitor.set_enabled(b);
+
+        bool recFlag = extractBool("recording", f);
+        if (f) {
+            std::lock_guard<std::mutex> lk(m_ctrlMtx);
+            if (m_recorder) {
+                if (recFlag) {
+                    if (m_recorder->start_recording()) {
+                        set_last_saved_path(wide_to_utf8(m_recorder->last_saved_path()));
+                    }
+                } else {
+                    m_recorder->stop_recording();
+                    set_last_saved_path(wide_to_utf8(m_recorder->last_saved_path()));
+                }
+                notify_stat_changed();
+            }
+        }
+        send_http_json(s, 200, "OK", build_status_json());
+    }
+
     std::string current_ui_lang() const {
         std::lock_guard<std::mutex> lk(m_langMtx);
         return m_streamUiLang;
@@ -302,6 +381,8 @@ public:
         const bool initialExcl = (get_query_param(target, "excl") == "1");
         const bool initialTopmost = (winStyle == "topmost");
         const bool initialFullscreen = (winStyle == "fullscreen");
+        const bool headless = (get_query_param(target, "headless") == "1") &&
+                              (clientIp == "127.0.0.1" || clientIp == "::1");
 
         const std::string clientCaps = ascii_lower_copy(extract_header_value(headerBlock, "x-desk2xr-xrview-client-caps"));
         const bool peerHasStat = (clientCaps.find("stat1") != std::string::npos);
@@ -315,7 +396,7 @@ public:
             set_current_ui_lang(initialUiLang);
             run_push_mode(clientSock, clientIp, width, height, fps, bitrate, capTag,
                           initialExcl, initialTopmost, initialFullscreen,
-                          peerHasStat, peerHasIdr, initialUiLang, serverStop);
+                          peerHasStat, peerHasIdr, initialUiLang, serverStop, headless);
             return;
         }
         send_http_json(clientSock, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_mode\"}");
@@ -370,6 +451,7 @@ public:
             << "\"height\":" << sp.height << ","
             << "\"fps\":" << m_measuredFps.load() << ","
             << "\"recording\":" << (is_recording() ? "true" : "false") << ","
+            << "\"last_saved_path\":\"" << json_escape(current_last_saved_path()) << "\","
             << "\"vcam_active\":" << (m_vcam.is_active() ? "true" : "false") << ","
             << "\"broadcast_mic_ready\":" << (m_broadcastAudio.is_ready() ? "true" : "false") << ","
             << "\"broadcast_mic_name\":\"" << json_escape(wide_to_utf8(m_broadcastAudio.endpoint_label())) << "\","
@@ -823,7 +905,8 @@ private:
         bool peerHasStat,
         bool peerHasIdr,
         const std::string& initialUiLang,
-        std::atomic<bool>& serverStop
+        std::atomic<bool>& serverStop,
+        bool headless = false
     ) {
         stop_all();
         std::lock_guard<std::mutex> sessionGuard(m_sessionExecMtx);
@@ -936,7 +1019,7 @@ private:
         if (!window.start([&]() {
                 localStop.store(true);
                 shutdown(clientSock, SD_RECEIVE);
-            }, true, capTag, initialExcl, initialTopmost, initialFullscreen,
+            }, !headless, capTag, initialExcl, initialTopmost, initialFullscreen,
             onToggleRec, queryRec, bcCbs, initialUiLang)) {
             stop_vcam_sink();
             stop_spout();
@@ -1205,7 +1288,11 @@ private:
 
         recSinkHandle.reset();
         recorder.stop_recording();
-        m_recorder = nullptr;
+        set_last_saved_path(wide_to_utf8(recorder.last_saved_path()));
+        {
+            std::lock_guard<std::mutex> lk(m_ctrlMtx);
+            m_recorder = nullptr;
+        }
 
         {
             std::lock_guard<std::mutex> lk(m_previewMtx);
@@ -1273,10 +1360,6 @@ private:
         std::istringstream iss(firstLine);
         std::string method, target;
         iss >> method >> target;
-        if (method != "GET") {
-            send_http_json(s, 405, "Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}");
-            return;
-        }
 
         std::string path = target;
         const size_t qPos = path.find('?');
@@ -1287,6 +1370,30 @@ private:
         if (!verify_media_request_security(headerBlock, target, m_mediaPort.load(), secCode, secErr)) {
             const char* st = (secCode == 421) ? "Misdirected Request" : "Forbidden";
             send_http_json(s, secCode, st, "{\"ok\":false,\"error\":\"" + json_escape(secErr) + "\"}");
+            return;
+        }
+
+        if (method == "POST" && path == "/api/xr_view/mixer") {
+            const std::string ctLow = ascii_lower_copy(extract_header_value(headerBlock, "content-type"));
+            if (ctLow.find("application/json") == std::string::npos) {
+                send_http_json(s, 415, "Unsupported Media Type", "{\"ok\":false,\"error\":\"json_content_type_required\"}");
+                return;
+            }
+            const std::string clStr = extract_header_value(headerBlock, "content-length");
+            const size_t cl = std::min<size_t>(4096u, static_cast<size_t>(std::max(0, std::atoi(clStr.c_str()))));
+            std::string body = (req.size() > hdrEnd + 4u) ? req.substr(hdrEnd + 4u) : std::string();
+            while (body.size() < cl) {
+                int n = recv(s, buf, static_cast<int>(std::min(sizeof(buf), cl - body.size())), 0);
+                if (n <= 0) break;
+                body.append(buf, static_cast<size_t>(n));
+            }
+            if (body.size() > cl) body.resize(cl);
+            handle_mixer_post(s, body);
+            return;
+        }
+
+        if (method != "GET") {
+            send_http_json(s, 405, "Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}");
             return;
         }
 
@@ -1302,7 +1409,9 @@ private:
             }
             const int maxEdgeRaw = std::atoi(get_query_param(target, "max_edge").c_str());
             const uint32_t maxEdge = (maxEdgeRaw >= 128 && maxEdgeRaw <= 3840) ? static_cast<uint32_t>(maxEdgeRaw) : 1024u;
-            const int qRaw = std::atoi(get_query_param(target, "q").c_str());
+            std::string qStr = get_query_param(target, "q");
+            if (qStr.empty()) qStr = get_query_param(target, "quality");
+            const int qRaw = std::atoi(qStr.c_str());
             const int quality = (qRaw >= 20 && qRaw <= 100) ? qRaw : 80;
 
             acquire_snapshot_lease();
@@ -1343,7 +1452,9 @@ private:
             const int fps = std::clamp(fpsRaw > 0 ? fpsRaw : 1, 1, 15);
             const int maxEdgeRaw = std::atoi(get_query_param(target, "max_edge").c_str());
             const uint32_t maxEdge = (maxEdgeRaw >= 128 && maxEdgeRaw <= 1920) ? static_cast<uint32_t>(maxEdgeRaw) : 1024u;
-            const int qRaw = std::atoi(get_query_param(target, "q").c_str());
+            std::string qStr = get_query_param(target, "q");
+            if (qStr.empty()) qStr = get_query_param(target, "quality");
+            const int qRaw = std::atoi(qStr.c_str());
             const int quality = (qRaw >= 20 && qRaw <= 100) ? qRaw : 80;
 
             acquire_snapshot_lease();
@@ -1446,15 +1557,18 @@ private:
             std::atomic<bool> dead{ false };
             auto sink = std::make_shared<WavHttpSink>(s, rate, [&]() { dead.store(true); });
             auto handle = m_hub.attach(sink);
+            std::vector<int16_t> silent(rate == 16000u ? 320u : 1920u, 0);
             while (!m_httpStop.load() && !dead.load() && !sink->is_dead()) {
                 fd_set rfds;
                 FD_ZERO(&rfds);
                 FD_SET(s, &rfds);
-                TIMEVAL tv{ 0, 200000 };
+                TIMEVAL tv{ 0, 20000 };
                 int rc = select(0, &rfds, nullptr, nullptr, &tv);
                 if (rc > 0) {
                     char tmp[64];
                     if (recv(s, tmp, sizeof(tmp), 0) <= 0) break;
+                } else if (!m_streamActive.load()) {
+                    if (!send_all(s, silent.data(), silent.size() * sizeof(int16_t))) break;
                 }
             }
             handle.reset();
@@ -1502,6 +1616,8 @@ private:
     std::string m_lastStatLine;
     mutable std::mutex m_langMtx;
     std::string m_streamUiLang = "en";
+    mutable std::mutex m_recPathMtx;
+    std::string m_lastSavedPathUtf8;
 
     std::mutex m_sessionExecMtx;
     std::mutex m_ctrlMtx;

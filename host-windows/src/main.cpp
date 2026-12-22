@@ -26,7 +26,9 @@
 #include "crash_recovery_win.hpp"
 #include "qos_win.hpp"
 #include "logger_win.hpp"
+#include "mcp_core.hpp"
 #include "self_test_win.hpp"
+#include "e2e_test_win.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -73,6 +75,28 @@ std::string get_writable_data_dir(const std::string& exeDir) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Handle --mcp BEFORE AttachConsole/singleton mutex so stdio pipes remain intact.
+    {
+        bool mcpFlag = false;
+        uint16_t mcpMediaPort = 0;
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--mcp") {
+                mcpFlag = true;
+            } else if (arg == "--media-port" && i + 1 < argc) {
+                mcpMediaPort = static_cast<uint16_t>(std::atoi(argv[++i]));
+            }
+        }
+        if (mcpFlag) {
+            WSADATA wsa{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+            desk2xr_mcp::McpServer mcp(desk2xr::DESK2XR_HOST_VERSION, mcpMediaPort);
+            int mrc = mcp.run_stdio();
+            WSACleanup();
+            return mrc;
+        }
+    }
+
     SetDllDirectoryW(L"");
     AttachConsole(ATTACH_PARENT_PROCESS);
     timeBeginPeriod(1);
@@ -124,21 +148,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::fprintf(stderr, "WSAStartup failed\n");
-        return 1;
-    }
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    if (FAILED(MFStartup(MF_VERSION))) {
-        std::fprintf(stderr, "MFStartup failed\n");
-        return 1;
-    }
-    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
-    ULONG_PTR gdiplusToken = 0;
-    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
-
     bool selfTest = false;
+    bool e2eTest = false;
     bool restoreDisplays = false;
     bool installFlag = false;
     bool uninstallFlag = false;
@@ -157,6 +168,8 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--self-test") {
             selfTest = true;
+        } else if (arg == "--e2e-test") {
+            e2eTest = true;
         } else if (arg == "--restore-displays") {
             restoreDisplays = true;
         } else if (arg == "--install") {
@@ -187,6 +200,47 @@ int main(int argc, char** argv) {
             pinOverride = argv[++i];
         }
     }
+
+    const bool isNormalHostMode = !(
+        serviceFlag || systemAgentFlag || installServiceFlag || launchUserHostFlag ||
+        stopServiceFlag || uninstallServiceFlag || installFlag || uninstallFlag ||
+        restoreDisplays || openLogFlag || selfTest || e2eTest
+    );
+    HANDLE singletonMutex = nullptr;
+    if (isNormalHostMode) {
+        singletonMutex = CreateMutexW(nullptr, FALSE, L"Local\\Desk2XRHostSingleton");
+        if (singletonMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (!minimizedFlag && !headlessFlag) {
+                HWND existing = FindWindowW(desk2xr::DESK2XR_GUI_WND_CLASS, nullptr);
+                if (existing) {
+                    PostMessageW(existing, desk2xr::WM_DESK2XR_SHOW_EXIST, 0, 0);
+                }
+            }
+            std::printf("[desk2xr-host] Already running; exiting duplicate instance.\n");
+            CloseHandle(singletonMutex);
+            timeEndPeriod(1);
+            return 0;
+        }
+    }
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::fprintf(stderr, "WSAStartup failed\n");
+        if (singletonMutex) CloseHandle(singletonMutex);
+        timeEndPeriod(1);
+        return 1;
+    }
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    if (FAILED(MFStartup(MF_VERSION))) {
+        std::fprintf(stderr, "MFStartup failed\n");
+        if (singletonMutex) CloseHandle(singletonMutex);
+        WSACleanup();
+        timeEndPeriod(1);
+        return 1;
+    }
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
 
     int rc = 0;
     if (serviceFlag) {
@@ -241,21 +295,15 @@ int main(int argc, char** argv) {
         std::wstring quoted = L"\"" + logPath + L"\"";
         ShellExecuteW(nullptr, L"open", L"notepad.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
         rc = 0;
+    } else if (e2eTest) {
+        rc = desk2xr::run_e2e_test();
     } else if (selfTest) {
         rc = desk2xr::run_self_test();
+        if (rc == 0) {
+            rc = desk2xr::run_e2e_test();
+        }
     } else {
-        HANDLE singletonMutex = CreateMutexW(nullptr, FALSE, L"Local\\Desk2XRHostSingleton");
-        if (singletonMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (!minimizedFlag && !headlessFlag) {
-                HWND existing = FindWindowW(desk2xr::DESK2XR_GUI_WND_CLASS, nullptr);
-                if (existing) {
-                    PostMessageW(existing, desk2xr::WM_DESK2XR_SHOW_EXIST, 0, 0);
-                }
-            }
-            std::printf("[desk2xr-host] Already running; exiting duplicate instance.\n");
-            CloseHandle(singletonMutex);
-            rc = 0;
-        } else {
+        {
             // Construct singletons BEFORE registering std::atexit so C++ LIFO destruction runs AFTER atexit.
             (void)desk2xr::HostLogger::instance();
             (void)desk2xr::BlackoutCursorManager::instance();
@@ -306,12 +354,22 @@ int main(int argc, char** argv) {
                 rc = gui.run();
             }
             g_server = nullptr;
+            bool lingering = srv.has_lingering_client_threads();
             desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
             desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
             desk2xr::BlackoutCursorManager::instance().set_blanked(false);
             desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
-            if (singletonMutex) CloseHandle(singletonMutex);
+            if (singletonMutex) {
+                CloseHandle(singletonMutex);
+                singletonMutex = nullptr;
+            }
+            if (lingering) {
+                DESK2XR_LOG_WARN("[shutdown] Client worker thread(s) still active after drain timeout; terminating cleanly before destructor/MFShutdown");
+                desk2xr::HostLogger::instance().shutdown();
+                timeEndPeriod(1);
+                TerminateProcess(GetCurrentProcess(), static_cast<UINT>(rc));
+            }
         }
     }
 

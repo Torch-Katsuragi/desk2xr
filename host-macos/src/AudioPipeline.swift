@@ -1,5 +1,6 @@
 import Foundation
 import CoreAudio
+import AudioToolbox
 import CoreMedia
 import CoreGraphics
 import ScreenCaptureKit
@@ -235,5 +236,212 @@ final class AudioStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         onError("Audio SCStream stopped: \(error.localizedDescription)")
+    }
+}
+
+// Optional zero-driver mic forwarding to an ALREADY-installed virtual loopback audio device
+// (e.g., BlackHole / Loopback / Soundflower / VB-Cable). Never changes macOS default devices.
+final class VirtualMicOutputSink: @unchecked Sendable {
+    private static let matchKeywords = ["blackhole", "loopback", "soundflower", "vb-cable", "vbcable"]
+
+    private var audioUnit: AudioComponentInstance?
+    private var deviceId: AudioDeviceID = kAudioObjectUnknown
+    private var ring = [Float](repeating: 0, count: 48_000) // ~1.0s mono @ 48kHz
+    private var writeIdx = 0
+    private var readIdx = 0
+    private var count = 0
+    private let lock = NSLock()
+    private var started = false
+    private(set) var deviceName: String = ""
+
+    static func detectVirtualLoopbackDevice() -> (id: AudioDeviceID, name: String)? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0 else { return nil }
+        let devCount = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devs = [AudioDeviceID](repeating: kAudioObjectUnknown, count: devCount)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devs) == noErr else {
+            return nil
+        }
+
+        for id in devs {
+            // Check output stream channels > 0
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var sSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &sSize) == noErr,
+                  sSize > 0 else { continue }
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(sSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { raw.deallocate() }
+            let abl = raw.assumingMemoryBound(to: AudioBufferList.self)
+            guard AudioObjectGetPropertyData(id, &streamAddr, 0, nil, &sSize, abl) == noErr else { continue }
+            let buffers = UnsafeMutableAudioBufferListPointer(abl)
+            let outCh = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+            guard outCh > 0 else { continue }
+
+            // Fetch device name
+            var nameAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioObjectPropertyName,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfName: Unmanaged<CFString>?
+            var nSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nSize, &cfName) == noErr,
+                  let name = cfName?.takeRetainedValue() as String? else { continue }
+            let low = name.lowercased()
+            if matchKeywords.contains(where: { low.contains($0) }) {
+                return (id, name)
+            }
+        }
+        return nil
+    }
+
+    func start() -> Bool {
+        lock.lock()
+        if started {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        guard let found = Self.detectVirtualLoopbackDevice() else {
+            HostLogger.shared.info("[audio] No optional virtual loopback device found; XR mic forwarding disabled")
+            return false
+        }
+
+        var desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let comp = AudioComponentFindNext(nil, &desc) else { return false }
+        var auOpt: AudioComponentInstance?
+        guard AudioComponentInstanceNew(comp, &auOpt) == noErr, let au = auOpt else { return false }
+
+        var disableIO: UInt32 = 0
+        var enableIO: UInt32 = 1
+        _ = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &disableIO, UInt32(MemoryLayout<UInt32>.size))
+        _ = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enableIO, UInt32(MemoryLayout<UInt32>.size))
+
+        var devId = found.id
+        guard AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devId, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else {
+            AudioComponentInstanceDispose(au)
+            return false
+        }
+
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        guard AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)) == noErr else {
+            AudioComponentInstanceDispose(au)
+            return false
+        }
+
+        var cb = AURenderCallbackStruct(
+            inputProc: { inRefCon, _, _, _, inNumberFrames, ioData -> OSStatus in
+                let sink = Unmanaged<VirtualMicOutputSink>.fromOpaque(inRefCon).takeUnretainedValue()
+                sink.render(frameCount: Int(inNumberFrames), ioData: ioData)
+                return noErr
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
+        guard AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr,
+              AudioUnitInitialize(au) == noErr,
+              AudioOutputUnitStart(au) == noErr else {
+            AudioComponentInstanceDispose(au)
+            return false
+        }
+
+        lock.lock()
+        audioUnit = au
+        deviceId = found.id
+        deviceName = found.name
+        started = true
+        lock.unlock()
+        HostLogger.shared.info("[audio] Forwarding XR mic to virtual audio device '\(found.name)'")
+        return true
+    }
+
+    func writeMonoPcm16(_ data: Data) {
+        let sampleCount = data.count / 2
+        guard sampleCount > 0 else { return }
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            lock.lock()
+            let cap = ring.count
+            for i in 0..<sampleCount {
+                let s = Float(Int16(littleEndian: ptr[i])) / 32768.0
+                if count >= cap {
+                    readIdx = (readIdx + 1) % cap
+                    count -= 1
+                }
+                ring[writeIdx] = s
+                writeIdx = (writeIdx + 1) % cap
+                count += 1
+            }
+            lock.unlock()
+        }
+    }
+
+    private func render(frameCount: Int, ioData: UnsafeMutablePointer<AudioBufferList>?) {
+        guard let ioData = ioData else { return }
+        let buffers = UnsafeMutableAudioBufferListPointer(ioData)
+        lock.lock()
+        let cap = ring.count
+        for i in 0..<frameCount {
+            let s: Float
+            if count > 0 {
+                s = ring[readIdx]
+                readIdx = (readIdx + 1) % cap
+                count -= 1
+            } else {
+                s = 0
+            }
+            for b in 0..<buffers.count {
+                if let dst = buffers[b].mData?.assumingMemoryBound(to: Float.self) {
+                    dst[i] = s
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        let au = audioUnit
+        audioUnit = nil
+        started = false
+        count = 0
+        readIdx = 0
+        writeIdx = 0
+        lock.unlock()
+        if let au = au {
+            AudioOutputUnitStop(au)
+            AudioUnitUninitialize(au)
+            AudioComponentInstanceDispose(au)
+        }
+    }
+
+    deinit {
+        stop()
     }
 }

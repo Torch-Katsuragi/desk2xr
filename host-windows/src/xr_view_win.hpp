@@ -26,6 +26,7 @@
 #include <winrt/base.h>
 
 #include "media_core.hpp"
+#include "fmp4_muxer.hpp"
 #include "wire_packets.hpp"
 #include "net_http_io.hpp"
 #include "text_json_win.hpp"
@@ -820,8 +821,6 @@ public:
             m_writing = false;
             m_hasFirstPts = false;
             m_firstPtsUs = 0;
-            m_lastSampleTime100ns = -1;
-            m_lastAudioTime100ns = -1;
             m_frameCount = 0;
             DESK2XR_LOG_INFO("[xr_view_rec] Stream reset (%ux%u) -> rotating segment %s",
                              m_width, m_height, wide_to_utf8(m_targetPathW).c_str());
@@ -831,32 +830,9 @@ public:
     void on_aac_frame(const AacFrame& af) {
         if (!af.raw_block || af.raw_block->empty()) return;
         std::lock_guard<std::mutex> lk(m_mtx);
-        if (!m_writing || !m_hasAudioStream || !m_writer) return;
-        const LONGLONG dur100ns = static_cast<LONGLONG>((1024ULL * 10000000ULL) / std::max<uint32_t>(1u, af.sample_rate));
-        LONGLONG sampleTime = 0;
-        if (m_hasFirstPts && static_cast<uint64_t>(af.host_us) >= m_firstPtsUs) {
-            sampleTime = static_cast<LONGLONG>((static_cast<uint64_t>(af.host_us) - m_firstPtsUs) * 10ULL);
-        } else {
-            sampleTime = (m_lastAudioTime100ns >= 0) ? (m_lastAudioTime100ns + dur100ns) : 0;
-        }
-        if (m_lastAudioTime100ns >= 0 && sampleTime <= m_lastAudioTime100ns) {
-            sampleTime = m_lastAudioTime100ns + dur100ns;
-        }
-        winrt::com_ptr<IMFMediaBuffer> buf;
-        const DWORD len = static_cast<DWORD>(af.raw_block->size());
-        if (FAILED(MFCreateMemoryBuffer(len, buf.put())) || !buf) return;
-        BYTE* dst = nullptr;
-        if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return;
-        std::memcpy(dst, af.raw_block->data(), len);
-        buf->Unlock();
-        buf->SetCurrentLength(len);
-        winrt::com_ptr<IMFSample> samp;
-        if (FAILED(MFCreateSample(samp.put())) || !samp) return;
-        samp->AddBuffer(buf.get());
-        samp->SetSampleTime(sampleTime);
-        samp->SetSampleDuration(dur100ns);
-        if (SUCCEEDED(m_writer->WriteSample(m_audioStreamIdx, samp.get()))) {
-            m_lastAudioTime100ns = sampleTime;
+        if (!m_writing || !m_hasAudioStream) return;
+        if (m_muxer.writeAudioRawAac(af.raw_block->data(), af.raw_block->size(),
+                                     static_cast<uint64_t>(std::max<int64_t>(0, af.host_us)))) {
             ++m_audioFrameCount;
         }
     }
@@ -874,8 +850,8 @@ public:
         m_writing = false;
         m_hasFirstPts = false;
         m_firstPtsUs = 0;
-        m_lastSampleTime100ns = -1;
         m_frameCount = 0;
+        m_audioFrameCount = 0;
         m_recStart = std::chrono::steady_clock::now();
         DESK2XR_LOG_INFO("[xr_view_rec] Recording armed -> %s", wide_to_utf8(m_targetPathW).c_str());
         return true;
@@ -884,6 +860,21 @@ public:
     void stop_recording() {
         std::lock_guard<std::mutex> lk(m_mtx);
         stop_locked(true);
+    }
+
+    // Simulates abrupt termination without flushing the active GOP fragment.
+    // Used by --self-test to verify previously flushed fMP4 fragments remain playable.
+    void simulate_crash_close_for_test() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_muxer.simulateCrashClose();
+        m_armed = false;
+        m_writing = false;
+        m_hasFirstPts = false;
+        m_hasAudioStream = false;
+    }
+
+    bool using_fragmented_mp4() const {
+        return true;
     }
 
     bool toggle_recording() {
@@ -897,8 +888,8 @@ public:
         m_writing = false;
         m_hasFirstPts = false;
         m_firstPtsUs = 0;
-        m_lastSampleTime100ns = -1;
         m_frameCount = 0;
+        m_audioFrameCount = 0;
         m_recStart = std::chrono::steady_clock::now();
         DESK2XR_LOG_INFO("[xr_view_rec] Recording armed -> %s", wide_to_utf8(m_targetPathW).c_str());
         return true;
@@ -922,7 +913,7 @@ public:
                 return;
             }
             if (!open_writer_locked()) {
-                DESK2XR_LOG_WARN("[xr_view_rec] Failed to open IMFSinkWriter for %s",
+                DESK2XR_LOG_WARN("[xr_view_rec] Failed to open fMP4 muxer for %s",
                                  wide_to_utf8(m_targetPathW).c_str());
                 stop_locked(false);
                 return;
@@ -930,47 +921,14 @@ public:
             m_recStart = std::chrono::steady_clock::now();
             m_hasFirstPts = true;
             m_firstPtsUs = ptsUs;
-            m_lastSampleTime100ns = -1;
         }
 
-        const LONGLONG defaultStep = static_cast<LONGLONG>(10000000ULL / std::max<uint32_t>(1u, m_fps));
-        LONGLONG sampleTime = 0;
-        if (m_hasFirstPts && ptsUs >= m_firstPtsUs) {
-            sampleTime = static_cast<LONGLONG>((ptsUs - m_firstPtsUs) * 10ULL);
-        } else {
-            sampleTime = (m_lastSampleTime100ns >= 0) ? (m_lastSampleTime100ns + defaultStep) : 0;
-        }
-        if (m_lastSampleTime100ns >= 0 && sampleTime <= m_lastSampleTime100ns) {
-            sampleTime = m_lastSampleTime100ns + defaultStep;
-        }
-        const LONGLONG sampleDur = (m_lastSampleTime100ns >= 0)
-            ? std::clamp<LONGLONG>(sampleTime - m_lastSampleTime100ns, 10000LL, 2000000LL)
-            : defaultStep;
-
-        winrt::com_ptr<IMFMediaBuffer> buf;
-        if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(len), buf.put())) || !buf) return;
-        BYTE* dst = nullptr;
-        if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return;
-        std::memcpy(dst, data, len);
-        buf->Unlock();
-        buf->SetCurrentLength(static_cast<DWORD>(len));
-
-        winrt::com_ptr<IMFSample> sample;
-        if (FAILED(MFCreateSample(sample.put())) || !sample) return;
-        sample->AddBuffer(buf.get());
-        sample->SetSampleTime(sampleTime);
-        sample->SetSampleDuration(sampleDur);
-        if (isKey) {
-            sample->SetUINT32(MFSampleExtension_CleanPoint, 1u);
-        }
-
-        HRESULT hr = m_writer->WriteSample(m_streamIdx, sample.get());
-        if (FAILED(hr)) {
-            DESK2XR_LOG_WARN("[xr_view_rec] WriteSample failed (hr=0x%08X), finalizing", static_cast<unsigned>(hr));
+        const uint64_t relPtsUs = (m_hasFirstPts && ptsUs >= m_firstPtsUs) ? (ptsUs - m_firstPtsUs) : 0ULL;
+        if (!m_muxer.writeVideoAnnexB(data, len, relPtsUs, isKey)) {
+            DESK2XR_LOG_WARN("[xr_view_rec] fMP4 write failed, finalizing");
             stop_locked(true);
             return;
         }
-        m_lastSampleTime100ns = sampleTime;
         ++m_frameCount;
     }
 
@@ -1004,103 +962,16 @@ public:
 
 private:
     bool open_writer_locked() {
-        const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (coHr == S_OK) {
-            m_comOwned = true;
-        }
-        if (FAILED(MFStartup(MF_VERSION))) {
-            if (m_comOwned) {
-                CoUninitialize();
-                m_comOwned = false;
-            }
+        const bool wantAudio = !m_aacUserData.empty();
+        if (!m_muxer.open(m_targetPathW, m_width, m_height, m_fps,
+                          m_sps, m_pps, wantAudio, m_aacSampleRate, m_aacChannels, m_aacUserData)) {
             return false;
         }
-        m_mfStarted = true;
-
-        winrt::com_ptr<IMFAttributes> sinkAttrs;
-        if (SUCCEEDED(MFCreateAttributes(sinkAttrs.put(), 2)) && sinkAttrs) {
-            sinkAttrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-            sinkAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
-        }
-
-        HRESULT hr = MFCreateSinkWriterFromURL(m_targetPathW.c_str(), nullptr, sinkAttrs.get(), m_writer.put());
-        if (FAILED(hr) || !m_writer) {
-            release_mf_locked();
-            return false;
-        }
-
-        std::vector<uint8_t> seqHdr;
-        seqHdr.reserve(m_sps.size() + m_pps.size());
-        seqHdr.insert(seqHdr.end(), m_sps.begin(), m_sps.end());
-        seqHdr.insert(seqHdr.end(), m_pps.begin(), m_pps.end());
-
-        winrt::com_ptr<IMFMediaType> outMt;
-        if (FAILED(MFCreateMediaType(outMt.put())) || !outMt) {
-            release_mf_locked();
-            return false;
-        }
-        outMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        outMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        outMt->SetUINT32(MF_MT_AVG_BITRATE, m_bitrate);
-        outMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        MFSetAttributeSize(outMt.get(), MF_MT_FRAME_SIZE, m_width, m_height);
-        MFSetAttributeRatio(outMt.get(), MF_MT_FRAME_RATE, m_fps, 1u);
-        MFSetAttributeRatio(outMt.get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u);
-        outMt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, seqHdr.data(), static_cast<UINT32>(seqHdr.size()));
-
-        hr = m_writer->AddStream(outMt.get(), &m_streamIdx);
-        if (FAILED(hr)) {
-            DESK2XR_LOG_WARN("[xr_view_rec] AddStream failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            release_mf_locked();
-            return false;
-        }
-
-        winrt::com_ptr<IMFMediaType> inMt;
-        if (FAILED(MFCreateMediaType(inMt.put())) || !inMt || FAILED(outMt->CopyAllItems(inMt.get()))) {
-            release_mf_locked();
-            return false;
-        }
-        hr = m_writer->SetInputMediaType(m_streamIdx, inMt.get(), nullptr);
-        if (FAILED(hr)) {
-            DESK2XR_LOG_WARN("[xr_view_rec] SetInputMediaType H264 passthrough failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            release_mf_locked();
-            return false;
-        }
-
-        // Optional Track 2: AAC-LC passthrough (Raw AAC payloadType=0)
-        m_hasAudioStream = false;
-        if (!m_aacUserData.empty()) {
-            winrt::com_ptr<IMFMediaType> aOut;
-            if (SUCCEEDED(MFCreateMediaType(aOut.put())) && aOut) {
-                aOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                aOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-                aOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16u);
-                aOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, m_aacSampleRate);
-                aOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, m_aacChannels);
-                aOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, m_aacBitrate / 8u);
-                aOut->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0u);
-                aOut->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29u);
-                aOut->SetBlob(MF_MT_USER_DATA, m_aacUserData.data(), static_cast<UINT32>(m_aacUserData.size()));
-                if (SUCCEEDED(m_writer->AddStream(aOut.get(), &m_audioStreamIdx))) {
-                    winrt::com_ptr<IMFMediaType> aIn;
-                    if (SUCCEEDED(MFCreateMediaType(aIn.put())) && aIn && SUCCEEDED(aOut->CopyAllItems(aIn.get())) &&
-                        SUCCEEDED(m_writer->SetInputMediaType(m_audioStreamIdx, aIn.get(), nullptr))) {
-                        m_hasAudioStream = true;
-                    }
-                }
-            }
-        }
-
-        hr = m_writer->BeginWriting();
-        if (FAILED(hr)) {
-            DESK2XR_LOG_WARN("[xr_view_rec] BeginWriting failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            release_mf_locked();
-            return false;
-        }
-
+        m_hasAudioStream = wantAudio;
         m_writing = true;
-        DESK2XR_LOG_INFO("[xr_view_rec] START %ux%u @ %ufps -> %s",
-                         m_width, m_height, m_fps, wide_to_utf8(m_targetPathW).c_str());
+        DESK2XR_LOG_INFO("[xr_view_rec] START fMP4 %ux%u @ %ufps (audio=%d) -> %s",
+                         m_width, m_height, m_fps, m_hasAudioStream ? 1 : 0,
+                         wide_to_utf8(m_targetPathW).c_str());
         return true;
     }
 
@@ -1110,38 +981,24 @@ private:
         const uint64_t frames = m_frameCount;
         const std::wstring savedPath = m_targetPathW;
 
-        if (m_writer && wasWriting && finalize) {
-            HRESULT hr = m_writer->Finalize();
-            if (FAILED(hr)) {
-                DESK2XR_LOG_WARN("[xr_view_rec] Finalize failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            } else if (frames > 0) {
+        if (wasWriting) {
+            m_muxer.close(finalize);
+            if (finalize && frames > 0) {
                 m_lastSavedPathW = savedPath;
-                DESK2XR_LOG_INFO("[xr_view_rec] SAVED %llu frames -> %s",
-                                 static_cast<unsigned long long>(frames), wide_to_utf8(savedPath).c_str());
+                DESK2XR_LOG_INFO("[xr_view_rec] SAVED %llu frames (%u fragments) -> %s",
+                                 static_cast<unsigned long long>(frames),
+                                 m_muxer.fragmentsWritten(),
+                                 wide_to_utf8(savedPath).c_str());
             }
         }
-        release_mf_locked();
         m_armed = false;
         m_writing = false;
         m_hasFirstPts = false;
-        m_lastSampleTime100ns = -1;
-        m_lastAudioTime100ns = -1;
         m_hasAudioStream = false;
     }
 
-    void release_mf_locked() {
-        m_writer = nullptr;
-        if (m_mfStarted) {
-            MFShutdown();
-            m_mfStarted = false;
-        }
-        if (m_comOwned) {
-            CoUninitialize();
-            m_comOwned = false;
-        }
-    }
-
     mutable std::mutex m_mtx;
+    desk2xr_fmp4::Fmp4Muxer m_muxer;
     uint32_t m_width = 1920u;
     uint32_t m_height = 1200u;
     uint32_t m_fps = 60u;
@@ -1154,8 +1011,6 @@ private:
     bool m_writing = false;
     bool m_hasFirstPts = false;
     uint64_t m_firstPtsUs = 0;
-    LONGLONG m_lastSampleTime100ns = -1;
-    LONGLONG m_lastAudioTime100ns = -1;
     uint64_t m_frameCount = 0;
     uint64_t m_audioFrameCount = 0;
     std::vector<uint8_t> m_aacUserData;
@@ -1163,12 +1018,7 @@ private:
     uint16_t m_aacChannels = 2u;
     uint32_t m_aacBitrate = 160000u;
     bool m_hasAudioStream = false;
-    DWORD m_audioStreamIdx = 0;
     std::chrono::steady_clock::time_point m_recStart{};
-    bool m_comOwned = false;
-    bool m_mfStarted = false;
-    DWORD m_streamIdx = 0;
-    winrt::com_ptr<IMFSinkWriter> m_writer;
 };
 
 inline std::string normalize_xr_view_lang(const std::string& rawTag, const std::string& fallbackHostPref = "auto") {

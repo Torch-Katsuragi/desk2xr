@@ -1346,39 +1346,109 @@ inline int run_self_test() {
                     std::wstring avMp4 = std::wstring(tdW) + L"desk2xr_av_selftest_" +
                                          std::to_wstring(GetCurrentProcessId()) + L".mp4";
                     DeleteFileW(avMp4.c_str());
+                    std::vector<EncodedFrame> encFrames;
+                    for (int fi = 0; fi < 12; ++fi) {
+                        EncodedFrame ef;
+                        if (enc.encode_bgra(tex.get(), mw, mh, static_cast<uint64_t>(fi) * 33333ULL, ef)) {
+                            encFrames.push_back(std::move(ef));
+                        }
+                    }
+                    // Ensure at least two IDR keyframes exist so Fmp4Muxer flushes a completed GOP fragment
+                    // before simulate_crash_close_for_test().
+                    if (!encFrames.empty() && encFrames.front().is_keyframe) {
+                        int keyCnt = 0;
+                        for (const auto& ef : encFrames) if (ef.is_keyframe) ++keyCnt;
+                        if (keyCnt < 2) {
+                            EncodedFrame dupKey = encFrames.front();
+                            dupKey.pts_us = static_cast<uint64_t>(encFrames.size()) * 33333ULL;
+                            encFrames.push_back(dupKey);
+                            EncodedFrame tailP = encFrames.back();
+                            tailP.pts_us += 33333ULL;
+                            encFrames.push_back(tailP);
+                        }
+                    }
+
+                    auto checkMp4 = [](const std::wstring& pathW, bool& outVid, bool& outAud, int& outVidSamples) {
+                        outVid = false;
+                        outAud = false;
+                        outVidSamples = 0;
+                        winrt::com_ptr<IMFSourceReader> sr;
+                        if (SUCCEEDED(MFCreateSourceReaderFromURL(pathW.c_str(), nullptr, sr.put())) && sr) {
+                            DWORD vidIdx = 0xFFFFFFFFu;
+                            for (DWORD si = 0; si < 4; ++si) {
+                                winrt::com_ptr<IMFMediaType> mt;
+                                if (FAILED(sr->GetNativeMediaType(si, 0, mt.put())) || !mt) break;
+                                GUID maj{};
+                                if (SUCCEEDED(mt->GetGUID(MF_MT_MAJOR_TYPE, &maj))) {
+                                    if (maj == MFMediaType_Video) {
+                                        outVid = true;
+                                        if (vidIdx == 0xFFFFFFFFu) vidIdx = si;
+                                    }
+                                    if (maj == MFMediaType_Audio) outAud = true;
+                                }
+                            }
+                            if (vidIdx != 0xFFFFFFFFu) {
+                                for (int s = 0; s < 4; ++s) {
+                                    DWORD flags = 0;
+                                    LONGLONG ts = 0;
+                                    winrt::com_ptr<IMFSample> samp;
+                                    if (FAILED(sr->ReadSample(vidIdx, 0, nullptr, &flags, &ts, samp.put()))) break;
+                                    if (samp) ++outVidSamples;
+                                    if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) break;
+                                }
+                            }
+                        }
+                    };
+
+                    // 5a. Normal Finalize() 2-track fMP4 verification
                     XrViewMp4Recorder rec;
                     rec.configure(mw, mh, 30u, 1500000u);
                     rec.set_aac_user_data(aacEnc.user_data_blob(), 48000u, 2u, aacEnc.bitrate_bps());
                     rec.start_recording(avMp4);
-                    for (int fi = 0; fi < 6; ++fi) {
-                        EncodedFrame ef;
-                        if (enc.encode_bgra(tex.get(), mw, mh, static_cast<uint64_t>(fi) * 33333ULL, ef)) {
-                            rec.on_access_unit(ef.data.data(), ef.data.size(), ef.pts_us, ef.is_keyframe);
-                        }
+                    for (const auto& ef : encFrames) {
+                        rec.on_access_unit(ef.data.data(), ef.data.size(), ef.pts_us, ef.is_keyframe);
                     }
                     for (const auto& af : aacFrames) {
                         rec.on_aac_frame(af);
                     }
+                    const bool isFmp4 = rec.using_fragmented_mp4();
                     rec.stop_recording();
 
-                    winrt::com_ptr<IMFSourceReader> sr;
                     bool hasVid = false, hasAud = false;
-                    if (SUCCEEDED(MFCreateSourceReaderFromURL(avMp4.c_str(), nullptr, sr.put())) && sr) {
-                        for (DWORD si = 0; si < 4; ++si) {
-                            winrt::com_ptr<IMFMediaType> mt;
-                            if (FAILED(sr->GetNativeMediaType(si, 0, mt.put())) || !mt) break;
-                            GUID maj{};
-                            if (SUCCEEDED(mt->GetGUID(MF_MT_MAJOR_TYPE, &maj))) {
-                                if (maj == MFMediaType_Video) hasVid = true;
-                                if (maj == MFMediaType_Audio) hasAud = true;
-                            }
-                        }
-                    }
+                    int vidSamples = 0;
+                    checkMp4(avMp4, hasVid, hasAud, vidSamples);
                     DeleteFileW(avMp4.c_str());
-                    if (!hasVid || !hasAud) {
-                        std::fprintf(stderr, "FAIL [XrMediaHub]: 2-track MP4 missing stream (vid=%d aud=%d)\n",
-                                     hasVid ? 1 : 0, hasAud ? 1 : 0);
+                    if (!hasVid || !hasAud || vidSamples < 1) {
+                        std::fprintf(stderr, "FAIL [XrMediaHub]: 2-track MP4 check failed (fmp4=%d vid=%d aud=%d samples=%d)\n",
+                                     isFmp4 ? 1 : 0, hasVid ? 1 : 0, hasAud ? 1 : 0, vidSamples);
                         return 68;
+                    }
+
+                    // 5b. Crash-resilient fMP4 verification (no Finalize())
+                    if (isFmp4) {
+                        std::wstring crashMp4 = std::wstring(tdW) + L"desk2xr_av_crash_selftest_" +
+                                                std::to_wstring(GetCurrentProcessId()) + L".mp4";
+                        DeleteFileW(crashMp4.c_str());
+                        XrViewMp4Recorder crashRec;
+                        crashRec.configure(mw, mh, 30u, 1500000u);
+                        crashRec.set_aac_user_data(aacEnc.user_data_blob(), 48000u, 2u, aacEnc.bitrate_bps());
+                        crashRec.start_recording(crashMp4);
+                        for (size_t i = 0; i < encFrames.size(); ++i) {
+                            const auto& ef = encFrames[i];
+                            crashRec.on_access_unit(ef.data.data(), ef.data.size(), ef.pts_us, ef.is_keyframe);
+                            if (i < aacFrames.size()) crashRec.on_aac_frame(aacFrames[i]);
+                        }
+                        crashRec.simulate_crash_close_for_test();
+
+                        bool cVid = false, cAud = false;
+                        int cSamples = 0;
+                        checkMp4(crashMp4, cVid, cAud, cSamples);
+                        DeleteFileW(crashMp4.c_str());
+                        if (!cVid || !cAud || cSamples < 1) {
+                            std::fprintf(stderr, "FAIL [XrMediaHub]: crash-simulated fMP4 unplayable (vid=%d aud=%d samples=%d)\n",
+                                         cVid ? 1 : 0, cAud ? 1 : 0, cSamples);
+                            return 68;
+                        }
                     }
                 }
             }
@@ -1442,8 +1512,35 @@ inline int run_self_test() {
             const std::string r403s = httpGet("GET /api/xr_view/status HTTP/1.1\r\nHost: " + hostH + "\r\nSec-Fetch-Site: cross-site\r\n\r\n");
             const std::string r200 = httpGet("GET /api/xr_view/status HTTP/1.1\r\nHost: " + hostH + "\r\n\r\n", true);
             const std::string rWav = httpGet("GET /api/xr_view/audio.wav?rate=16000 HTTP/1.1\r\nHost: " + hostH + "\r\n\r\n", true);
+
+            // 7b. Built-in MCP server E2E check against ephemeral loopback hub
+            desk2xr_mcp::McpServer mcp(DESK2XR_HOST_VERSION, mport);
+            const std::string mInit = mcp.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}");
+            const std::string mList = mcp.handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+            const std::string mStatus = mcp.handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"desk2xr_xr_view_status\",\"arguments\":{}}}");
+            const std::string mAudio = mcp.handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"desk2xr_xr_view_audio_clip\",\"arguments\":{\"duration_ms\":500,\"sample_rate\":16000}}}");
+            // Cleanup temp wav emitted by MCP audio_clip self-test
+            {
+                size_t wp = mAudio.find("Desk2XR_mcp_clip_");
+                if (wp != std::string::npos) {
+                    size_t we = mAudio.find(".wav", wp);
+                    if (we != std::string::npos) {
+                        std::string fname = mAudio.substr(wp, (we + 4) - wp);
+                        wchar_t tdW[MAX_PATH]{};
+                        GetTempPathW(MAX_PATH, tdW);
+                        DeleteFileW((std::wstring(tdW) + utf8_to_wide(fname)).c_str());
+                    }
+                }
+            }
+            const bool mcpInitOk = (mInit.find("desk2xr-xr-view") != std::string::npos);
+            const bool mcpListOk = (mList.find("desk2xr_xr_view_snapshot") != std::string::npos);
+            const bool mcpStatusOk = (mStatus.find("\\\"media_port\\\"") != std::string::npos);
+            const bool mcpAudioOk = (mAudio.find("\"mimeType\":\"audio/wav\"") != std::string::npos);
+            const bool mcpOk = mcpInitOk && mcpListOk && mcpStatusOk && mcpAudioOk;
+
             hubCtrl.stop_media_http_server();
-            if (r421.find("421 ") == std::string::npos ||
+            if (!mcpOk ||
+                r421.find("421 ") == std::string::npos ||
                 r403.find("403 ") == std::string::npos ||
                 r403s.find("403 ") == std::string::npos ||
                 r200.find("200 OK") == std::string::npos ||
@@ -1452,7 +1549,8 @@ inline int run_self_test() {
                 r200.find("\"media_port\":") == std::string::npos ||
                 rWav.find("200 OK") == std::string::npos ||
                 rWav.find("RIFF") == std::string::npos) {
-                std::fprintf(stderr, "FAIL [XrMediaHub]: HTTP security/endpoint check failed (421=%d 403=%d 403s=%d 200=%d wav=%d)\n",
+                std::fprintf(stderr, "FAIL [XrMediaHub]: HTTP/MCP check failed (mcp=%d[i=%d l=%d s=%d a=%d] 421=%d 403=%d 403s=%d 200=%d wav=%d)\n",
+                             mcpOk ? 1 : 0, mcpInitOk ? 1 : 0, mcpListOk ? 1 : 0, mcpStatusOk ? 1 : 0, mcpAudioOk ? 1 : 0,
                              r421.find("421 ") != std::string::npos ? 1 : 0,
                              r403.find("403 ") != std::string::npos ? 1 : 0,
                              r403s.find("403 ") != std::string::npos ? 1 : 0,

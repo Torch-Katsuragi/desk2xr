@@ -4,6 +4,7 @@ import CoreGraphics
 
 final class UdpSessionTarget: @unchecked Sendable {
     let key: UInt64
+    let authToken: String
     let input: InputInjector
     let v1Cipher: InputAesGcmCipher?
     let v2Ciphers: V2SessionCiphers?
@@ -21,6 +22,7 @@ final class UdpSessionTarget: @unchecked Sendable {
 
     init(
         key: UInt64,
+        authToken: String = "",
         bounds: CGRect,
         input: InputInjector,
         v1Cipher: InputAesGcmCipher? = nil,
@@ -33,6 +35,7 @@ final class UdpSessionTarget: @unchecked Sendable {
         boundsProvider: (() -> CGRect)? = nil
     ) {
         self.key = key
+        self.authToken = authToken
         self.bounds = bounds
         self.input = input
         self.v1Cipher = v1Cipher
@@ -127,6 +130,21 @@ final class UdpSessionTarget: @unchecked Sendable {
             }
         }
     }
+
+    func handleV2Plain(chan: UInt8, type: UInt8, plain: Data) {
+        guard isAlive() else { return }
+        if chan == ProtoV2.chanInput && plain.count == 12 {
+            handlePlainKdi12(plain)
+        } else if chan == ProtoV2.chanFeedback &&
+                  type == ProtoV2.typeFeedbackMetrics,
+                  let fb = D2xFeedbackPayload.parse(plain) {
+            onFeedback?(fb)
+        } else if chan == ProtoV2.chanDeck && plain.count == 8 {
+            if type == ProtoV2.typeDeckAction {
+                onDeckAction?(plain[2])
+            }
+        }
+    }
 }
 
 final class DiscoveryService: NSObject, NetServiceDelegate, @unchecked Sendable {
@@ -148,6 +166,12 @@ final class DiscoveryService: NSObject, NetServiceDelegate, @unchecked Sendable 
         lock.lock()
         udpTargets[target.key] = target
         lock.unlock()
+    }
+
+    func findUdpTarget(key: UInt64) -> UdpSessionTarget? {
+        lock.lock()
+        defer { lock.unlock() }
+        return udpTargets[key]
     }
 
     func unregisterUdpTarget(key: UInt64) {
@@ -284,14 +308,8 @@ final class DiscoveryService: NSObject, NetServiceDelegate, @unchecked Sendable 
                                         } else {
                                             target.handlePlainKdi12(plain)
                                         }
-                                    } else if u2h.chan == ProtoV2.chanFeedback &&
-                                              u2h.type == ProtoV2.typeFeedbackMetrics,
-                                              let fb = D2xFeedbackPayload.parse(plain) {
-                                        target.onFeedback?(fb)
-                                    } else if u2h.chan == ProtoV2.chanDeck && plain.count == 8 {
-                                        if u2h.type == ProtoV2.typeDeckAction {
-                                            target.onDeckAction?(plain[2])
-                                        }
+                                    } else {
+                                        target.handleV2Plain(chan: u2h.chan, type: UInt8(truncatingIfNeeded: u2h.type), plain: plain)
                                     }
                                 }
                             }

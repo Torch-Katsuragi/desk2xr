@@ -18,9 +18,9 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         return activeStopClosures.count
     }
 
-    func start(preferredPort: UInt16 = DESK2XR_DEFAULT_TCP_PORT) -> Bool {
+    func start(preferredPort: UInt16 = DESK2XR_DEFAULT_TCP_PORT, bindLoopbackOnly: Bool = false) -> Bool {
         signal(SIGPIPE, SIG_IGN)
-        let candidatePorts: [UInt16] = [preferredPort, 49154, 49155, 49156, 49157, 49158, 49159, 49160]
+        let candidatePorts: [UInt16] = (preferredPort == 0) ? [0] : [preferredPort, 49154, 49155, 49156, 49157, 49158, 49159, 49160]
         var boundFd: Int32 = -1
         for port in candidatePorts {
             let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
@@ -30,7 +30,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+            addr.sin_addr.s_addr = bindLoopbackOnly ? inet_addr("127.0.0.1") : INADDR_ANY.bigEndian
             addr.sin_port = port.bigEndian
             let rc = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -39,7 +39,18 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             }
             if rc == 0 && Darwin.listen(fd, 32) == 0 {
                 boundFd = fd
-                tcpPort = port
+                if port == 0 {
+                    var actual = sockaddr_in()
+                    var alen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    _ = withUnsafeMutablePointer(to: &actual) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.getsockname(fd, $0, &alen)
+                        }
+                    }
+                    tcpPort = UInt16(bigEndian: actual.sin_port)
+                } else {
+                    tcpPort = port
+                }
                 break
             }
             Darwin.close(fd)
@@ -53,9 +64,12 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         running = true
 
         let disc = DiscoveryService(tcpPort: tcpPort, udpPort: udpPort)
-        disc.start()
+        if !bindLoopbackOnly {
+            disc.start()
+            ClipboardSyncManager.shared.start()
+            _ = XrMediaHubMac.shared.startMediaHttpServer()
+        }
         discovery = disc
-        ClipboardSyncManager.shared.start()
 
         let snap = ConfigStore.shared.snapshot()
         let addrs = getLocalIPv4Addresses()
@@ -69,6 +83,14 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         return true
     }
 
+    func registerTestTarget(_ target: UdpSessionTarget) {
+        discovery?.registerUdpTarget(target)
+    }
+
+    func unregisterTestTarget(key: UInt64) {
+        discovery?.unregisterUdpTarget(key: key)
+    }
+
     func stop() {
         running = false
         if listenFd >= 0 {
@@ -78,6 +100,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         discovery?.stop()
         discovery = nil
         ClipboardSyncManager.shared.stop()
+        XrMediaHubMac.shared.stopMediaHttpServer()
         stopAllStreams()
         DisplayManager.shared.restoreOnExit()
     }
@@ -143,6 +166,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         if method == "GET" && path == "/api/info" {
             let cfg = ConfigStore.shared.snapshot().config
             let addrs = getLocalIPv4Addresses()
+            let recCodec = VideoStreamPipeline.supportsHevcMain10 ? "hevc10" : "hevc"
             let json = "{\"id\":\"\(jsonEscape(cfg.host_id))\"," +
                        "\"name\":\"\(jsonEscape(cfg.server_name))\"," +
                        "\"version\":\"\(DESK2XR_HOST_VERSION)\"," +
@@ -151,7 +175,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                        "\"state\":\"idle\",\"progress\":0,\"error\":\"\"," +
                        "\"host_arch\":\"arm64\"," +
                        "\"port\":\(tcpPort)," +
-                       "\"recommended_codec\":\"hevc\"," +
+                       "\"recommended_codec\":\"\(recCodec)\"," +
                        "\"usb_wired\":\(clientIp == "127.0.0.1" ? "true" : "false")," +
                        "\"addresses\":\(ipv4ListToJson(addrs))," +
                        "\"requires_pair\":true}"
@@ -174,6 +198,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                 sendHttpJson(fd: fd, status: 403, reason: "Forbidden", json: "{\"ok\":false,\"error\":\"invalid_pin\"}")
             case .success(let token, let hostId, let name):
                 let addrs = getLocalIPv4Addresses()
+                let recCodec = VideoStreamPipeline.supportsHevcMain10 ? "hevc10" : "hevc"
                 HostLogger.shared.info("[pair] from=\(clientIp) device=\"\(devName)\" -> SUCCESS")
                 let json = "{\"ok\":true," +
                            "\"token\":\"\(jsonEscape(token))\"," +
@@ -181,7 +206,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                            "\"name\":\"\(jsonEscape(name))\"," +
                            "\"usb_wired\":\(clientIp == "127.0.0.1" ? "true" : "false")," +
                            "\"vdd_available\":\(DisplayManager.shared.isVddAvailable ? "true" : "false")," +
-                           "\"recommended_codec\":\"hevc\"," +
+                           "\"recommended_codec\":\"\(recCodec)\"," +
                            "\"addresses\":\(ipv4ListToJson(addrs))}"
                 sendHttpJson(fd: fd, status: 200, reason: "OK", json: json)
             }
@@ -479,6 +504,11 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/xr_view" {
+            XrMediaHubMac.shared.handlePushSession(fd: fd, target: target, headers: headers, clientIp: clientIp)
+            return
+        }
+
         if method == "POST" && path == "/api/display/fit_window" {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let id = (obj["id"] as? String) ?? ""
@@ -501,6 +531,15 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/input" {
+            let encHdr = (headers["x-desk2xr-input-enc"] ?? "").lowercased()
+            let reqAesGcm = encHdr.contains("aes256gcm")
+            let protoHdr = headers["x-desk2xr-proto"] ?? ""
+            let reqProtoV2 = (Int(protoHdr.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) >= 2
+            handleInputSession(fd: fd, target: target, clientIp: clientIp, authToken: token, reqAesGcm: reqAesGcm, reqProtoV2: reqProtoV2)
+            return
+        }
+
         if method == "GET" && path == "/stream" {
             let encHdr = (headers["x-desk2xr-input-enc"] ?? "").lowercased()
             let reqAesGcm = encHdr.contains("aes256gcm")
@@ -515,6 +554,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
     private func handleAudioSession(fd: Int32, target: String, clientIp: String) {
         let enableSpk = (queryParam(target, "spk") != "0")
+        let enableMic = (queryParam(target, "mic") == "1")
         let mutePc = (queryParam(target, "mute_pc") != "0")
 
         guard CGPreflightScreenCaptureAccess() else {
@@ -525,7 +565,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         let okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-audio\r\nCache-Control: no-cache\r\n\r\n"
         guard sendAll(fd: fd, data: Data(okHdr.utf8)) else { return }
 
-        HostLogger.shared.info("[audio] START (\(clientIp)) spk=\(enableSpk ? 1 : 0) mute_pc=\(mutePc ? 1 : 0)")
+        HostLogger.shared.info("[audio] START (\(clientIp)) spk=\(enableSpk ? 1 : 0) mic=\(enableMic ? 1 : 0) mute_pc=\(mutePc ? 1 : 0)")
 
         let sendLock = NSLock()
         let aliveLock = NSLock()
@@ -584,6 +624,14 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             audioPipe = pipe
         }
 
+        var micSink: VirtualMicOutputSink?
+        if enableMic {
+            let sink = VirtualMicOutputSink()
+            if sink.start() {
+                micSink = sink
+            }
+        }
+
         sessionsLock.lock()
         activeStopClosures[sessionId] = markDead
         sessionsLock.unlock()
@@ -603,14 +651,29 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         }
         keepaliveTimer.resume()
 
-        // Read loop to detect socket close (and drain optional mic frames)
+        // Read loop: parse KDA1 mic frames and forward to optional virtual loopback device
         DispatchQueue.global(qos: .utility).async {
-            var buf = [UInt8](repeating: 0, count: 4096)
             while true {
-                let n = Darwin.recv(fd, &buf, buf.count, 0)
-                if n <= 0 {
+                guard let hdr = self.recvExact(fd: fd, count: 8) else {
                     markDead()
                     return
+                }
+                let magic = hdr.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
+                if magic != AudioWire.kda1Magic {
+                    markDead()
+                    return
+                }
+                let type = hdr.withUnsafeBytes { UInt16(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt16.self)) }
+                let payloadLen = Int(hdr.withUnsafeBytes { UInt16(littleEndian: $0.loadUnaligned(fromByteOffset: 6, as: UInt16.self)) })
+                if payloadLen > 0 {
+                    guard let payload = self.recvExact(fd: fd, count: payloadLen) else {
+                        markDead()
+                        return
+                    }
+                    if type == AudioWire.typeMic {
+                        micSink?.writeMonoPcm16(payload)
+                        XrMediaHubMac.shared.pushLegacyMicPcm16(payload)
+                    }
                 }
             }
         }
@@ -618,11 +681,139 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         finishSem.wait()
         keepaliveTimer.cancel()
         audioPipe?.stop()
+        micSink?.stop()
         muteGuard.restore()
         sessionsLock.lock()
         activeStopClosures.removeValue(forKey: sessionId)
         sessionsLock.unlock()
         HostLogger.shared.info("[audio] END (\(clientIp))")
+    }
+
+    private func handleInputSession(
+        fd: Int32,
+        target: String,
+        clientIp: String,
+        authToken: String,
+        reqAesGcm: Bool,
+        reqProtoV2: Bool
+    ) {
+        let keyHex = queryParam(target, "key")
+        guard !keyHex.isEmpty, keyHex.count <= 16,
+              let sessKey = UInt64(keyHex, radix: 16), sessKey != 0,
+              let disc = discovery else {
+            sendHttpJson(fd: fd, status: 400, reason: "Bad Request", json: "{\"ok\":false,\"error\":\"invalid_key\"}")
+            return
+        }
+        guard let streamTarget = disc.findUdpTarget(key: sessKey),
+              streamTarget.isAlive(),
+              streamTarget.authToken.isEmpty || constantTimeEquals(streamTarget.authToken, authToken) else {
+            sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"stream_not_found\"}")
+            return
+        }
+
+        var encEnabled = false
+        var useProtoV2 = false
+        var encNonceHex = ""
+        var auxV1: InputAesGcmCipher? = nil
+        var auxV2: V2SessionCiphers? = nil
+
+        if reqAesGcm && !authToken.isEmpty {
+            let nonce = ProtoV2.generateNonceHex()
+            if let v1 = InputAesGcmCipher(authToken: authToken, nonceHex: nonce) {
+                encEnabled = true
+                encNonceHex = nonce
+                auxV1 = v1
+                if reqProtoV2, let v2 = V2SessionCiphers(authToken: authToken, nonceHex: nonce, dir: ProtoV2.dirC2H) {
+                    useProtoV2 = true
+                    auxV2 = v2
+                }
+            }
+        }
+        if streamTarget.v1Cipher != nil && !encEnabled {
+            sendHttpJson(fd: fd, status: 400, reason: "Bad Request", json: "{\"ok\":false,\"error\":\"encryption_required\"}")
+            return
+        }
+
+        var one: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        var sndBuf: Int32 = 32768
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        var okHdr = "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: application/x-desk2xr-input\r\n" +
+                    "Cache-Control: no-cache\r\n"
+        if encEnabled { okHdr += "X-Desk2XR-Input-Nonce: \(encNonceHex)\r\n" }
+        if useProtoV2 { okHdr += "X-Desk2XR-Proto: 2\r\n" }
+        okHdr += "\r\n"
+        guard sendAll(fd: fd, data: Data(okHdr.utf8)) else { return }
+
+        let aliveLock = NSLock()
+        var alive = true
+        let sessionId = UUID()
+        let markDead: () -> Void = {
+            aliveLock.lock()
+            let was = alive
+            alive = false
+            aliveLock.unlock()
+            if was { Darwin.shutdown(fd, SHUT_RDWR) }
+        }
+        sessionsLock.lock()
+        activeStopClosures[sessionId] = markDead
+        sessionsLock.unlock()
+
+        HostLogger.shared.info("[input] ATTACH key=\(keyHex) (\(clientIp)) proto=\(useProtoV2 ? "v2" : "v1")")
+        while streamTarget.isAlive() {
+            aliveLock.lock()
+            let isAlive = alive
+            aliveLock.unlock()
+            if !isAlive { break }
+
+            if encEnabled {
+                guard let magicData = recvExact(fd: fd, count: 4) else { break }
+                let magic = magicData.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self)) }
+                if magic == ProtoV2.kde2Magic && useProtoV2 {
+                    guard let restHdr = recvExact(fd: fd, count: 16) else { break }
+                    var hdrRaw = Data(capacity: 20)
+                    hdrRaw.append(magicData)
+                    hdrRaw.append(restHdr)
+                    guard let k2h = Kde2Header.parse(hdrRaw),
+                          k2h.ver == ProtoV2.protoVer2,
+                          Int(k2h.payloadLen) <= ProtoV2.maxPayload else { break }
+                    let ctLen = Int(k2h.payloadLen)
+                    guard let ctAndTag = recvExact(fd: fd, count: ctLen + 16) else { break }
+                    if let ch = auxV2?.channel(k2h.chan),
+                       let plain = ch.decryptKde2(hdr: k2h, hdrRaw: hdrRaw, ct: ctAndTag.subdata(in: 0..<ctLen), tag: ctAndTag.subdata(in: ctLen..<(ctLen + 16))) {
+                        streamTarget.handleV2Plain(chan: k2h.chan, type: UInt8(truncatingIfNeeded: k2h.type), plain: plain)
+                    }
+                } else if magic == ProtoV2.kde1Magic {
+                    guard let rest = recvExact(fd: fd, count: 36) else { break }
+                    var pkt40 = Data(capacity: 40)
+                    pkt40.append(magicData)
+                    pkt40.append(rest)
+                    if let plain12 = auxV1?.decryptKde1(pkt40) {
+                        streamTarget.handlePlainKdi12(plain12)
+                    }
+                } else {
+                    break
+                }
+            } else {
+                guard let pktData = recvExact(fd: fd, count: KdiPacket.byteSize) else { break }
+                if let pkt = pktData.withUnsafeBytes({ KdiPacket.decode(from: $0) }) {
+                    if pkt.cmd == KdiCmd.windowFocus {
+                        streamTarget.onWindowFocus?(pkt.buttonOrDelta != 0)
+                    } else if pkt.cmd != KdiCmd.requestIdr {
+                        streamTarget.onUserInput?()
+                    }
+                    streamTarget.input.handlePacket(pkt, displayBounds: streamTarget.currentBounds()) {
+                        streamTarget.onForceKeyframe?()
+                    }
+                }
+            }
+        }
+        sessionsLock.lock()
+        activeStopClosures.removeValue(forKey: sessionId)
+        sessionsLock.unlock()
+        HostLogger.shared.info("[input] DETACH key=\(keyHex) (\(clientIp))")
     }
 
     private func recvExact(fd: Int32, count: Int) -> Data? {
@@ -653,6 +844,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         let id = queryParam(target, "id")
         let codecReq = queryParam(target, "codec").lowercased()
         let useHevc = (codecReq != "h264" && codecReq != "avc")
+        let use10Bit = useHevc && (codecReq == "hevc10" || codecReq == "hevc_10bit") && VideoStreamPipeline.supportsHevcMain10
         let fpsReq = Int(queryParam(target, "fps")) ?? 60
         let brReq = Int(queryParam(target, "bitrate")) ?? 30_000_000
         let maxEdgeReq = Int(queryParam(target, "max_edge")) ?? 0
@@ -748,6 +940,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             fps: fpsReq,
             bitrate: brReq,
             useHevc: useHevc,
+            use10Bit: use10Bit,
             maxEdge: maxEdgeReq,
             onFrame: { frame in
                 aliveLock.lock()
@@ -758,6 +951,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                 var flags: UInt16 = 0
                 if frame.isKeyframe { flags |= KdvFlag.keyframe }
                 if frame.isHevc { flags |= KdvFlag.hevc }
+                if frame.is10Bit { flags |= KdvFlag.bit10 }
                 if frame.width != lastW || frame.height != lastH {
                     if lastW != 0 { flags |= KdvFlag.resChanged }
                     lastW = frame.width
@@ -769,11 +963,12 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                     frameSeq &+= 1
                     if frameSeq == 0 { frameSeq = 1 }
                     let sendTsUs = DispatchTime.now().uptimeNanoseconds / 1000
+                    let cid: UInt8 = frame.isHevc ? (frame.is10Bit ? 2 : 1) : 0
                     hdrData = ProtoV2.encodeKdv2Header(
                         flags: flags,
                         width: UInt16(clamping: frame.width),
                         height: UInt16(clamping: frame.height),
-                        codecId: frame.isHevc ? 1 : 0,
+                        codecId: cid,
                         abrTier: abr.tier,
                         frameId: frameSeq,
                         ptsUs: frame.ptsUs,
@@ -820,6 +1015,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
         let udpTarget = UdpSessionTarget(
             key: udpKey,
+            authToken: authToken,
             bounds: initialBounds,
             input: inputInjector,
             v1Cipher: udpV1Cipher,
@@ -857,6 +1053,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         var okHdr = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: application/x-desk2xr-h264\r\n" +
                     "Cache-Control: no-cache\r\n" +
+                    "X-Desk2XR-Tcp-Input: 1\r\n" +
                     "X-Desk2XR-Udp-Input: \(udpPort),\(keyHex)\r\n"
         if encEnabled {
             okHdr += "X-Desk2XR-Input-Nonce: \(encNonceHex)\r\n"
@@ -874,7 +1071,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             return
         }
 
-        HostLogger.shared.info("[stream] START target=\(streamLabel) (\(clientIp)) proto=\(useProtoV2 ? "v2" : "v1") enc=\(encEnabled ? "aes256gcm" : "plain") codec=\(useHevc ? "HEVC" : "H264") \(encSize.0)x\(encSize.1) @ \(fpsReq)fps \(brReq)bps")
+        HostLogger.shared.info("[stream] START target=\(streamLabel) (\(clientIp)) proto=\(useProtoV2 ? "v2" : "v1") enc=\(encEnabled ? "aes256gcm" : "plain") codec=\(useHevc ? (use10Bit ? "HEVC10" : "HEVC") : "H264") \(encSize.0)x\(encSize.1) @ \(fpsReq)fps \(brReq)bps")
 
         discovery?.registerUdpTarget(udpTarget)
         sessionsLock.lock()
