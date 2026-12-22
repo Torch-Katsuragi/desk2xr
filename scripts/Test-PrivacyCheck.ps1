@@ -93,7 +93,7 @@ foreach ($rel in $tracked) {
     $ext = [IO.Path]::GetExtension($rel).ToLowerInvariant()
     if ($ext -in @('.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.exe', '.dll', '.lib', '.jar', '.zip', '.apk', '.aab', '.deb', '.dmg', '.gz', '.tgz')) { continue }
 
-    $lines = Get-Content $full -Encoding UTF8 -ErrorAction SilentlyContinue
+    $lines = @(Get-Content $full -Encoding UTF8 -ErrorAction SilentlyContinue)
     if (-not $lines) { continue }
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
         $ln = $lines[$idx]
