@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-let DESK2XR_HOST_VERSION = "0.3.22"
+let DESK2XR_HOST_VERSION = "0.3.23"
 let DESK2XR_DEFAULT_TCP_PORT: UInt16 = 49152
 let DESK2XR_DEFAULT_UDP_PORT: UInt16 = 49153
 
@@ -149,14 +149,28 @@ final class ConfigStore: @unchecked Sendable {
         return .success(token: tok, hostId: config.host_id, name: config.server_name)
     }
 
-    private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
-        let ab = Array(a.utf8)
-        let bb = Array(b.utf8)
-        guard ab.count == bb.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
-        return diff == 0
+    func registerEphemeralTestTokenForE2E() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let tok = "e2e_" + Self.randomHex(bytes: 16)
+        config.paired_tokens.append(tok)
+        return tok
     }
+
+    func removeEphemeralTestTokenForE2E(_ tok: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        config.paired_tokens.removeAll { $0 == tok }
+    }
+}
+
+func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+    let ab = Array(a.utf8)
+    let bb = Array(b.utf8)
+    guard ab.count == bb.count else { return false }
+    var diff: UInt8 = 0
+    for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+    return diff == 0
 }
 
 func jsonEscape(_ s: String) -> String {
