@@ -25,7 +25,7 @@ object StreamWindowRegistry {
 
     private data class PendingLaunch(val seq: Long, val timeMs: Long)
 
-    private val active = ConcurrentHashMap<String, WeakReference<StreamWindowActivity>>()
+    private val active = ConcurrentHashMap<String, WeakReference<StreamPanelSession>>()
     private val pendingLaunches = ConcurrentHashMap<String, PendingLaunch>()
     private val hostDeckStates = ConcurrentHashMap<String, HostDeckState>()
     private val deckListeners = CopyOnWriteArraySet<(String, HostDeckState) -> Unit>()
@@ -38,14 +38,30 @@ object StreamWindowRegistry {
     private var lastInteractedUri: String = ""
 
     @Volatile
-    private var activeMouseDragRef: WeakReference<StreamWindowActivity>? = null
+    private var activeMouseDragRef: WeakReference<StreamPanelSession>? = null
+
+    private val startedLaunchers = CopyOnWriteArraySet<Int>()
 
     @Volatile
     var isLauncherStarted: Boolean = false
         private set
 
     fun setLauncherStarted(started: Boolean, context: Context? = null) {
-        isLauncherStarted = started
+        val launcherAct = context as? LauncherActivity
+        if (launcherAct != null) {
+            val id = System.identityHashCode(launcherAct)
+            if (started) {
+                startedLaunchers.add(id)
+            } else {
+                startedLaunchers.remove(id)
+            }
+            isLauncherStarted = startedLaunchers.isNotEmpty()
+        } else {
+            if (!started) {
+                startedLaunchers.clear()
+            }
+            isLauncherStarted = started
+        }
         if (started && context != null) {
             val appContext = context.applicationContext
             mainHandler.postDelayed({
@@ -84,7 +100,7 @@ object StreamWindowRegistry {
         return false
     }
 
-    fun hasAnyStartedDesk2XrWindow(exclude: StreamWindowActivity? = null): Boolean {
+    fun hasAnyStartedDesk2XrWindow(exclude: StreamPanelSession? = null): Boolean {
         if (isLauncherStarted) return true
         return active.values.any { ref ->
             val a = ref.get()
@@ -92,12 +108,13 @@ object StreamWindowRegistry {
         }
     }
 
-    fun shouldAutoCloseStoppedStream(activity: StreamWindowActivity): Boolean {
+    fun shouldAutoCloseStoppedStream(activity: StreamPanelSession): Boolean {
+        if (activity.isEmbeddedInFullSpacePanel) return false
         if (!isAlive(activity) || activity.isActivityStarted || activity.isChangingConfigurations) {
             return false
         }
-        if (!isDeviceInteractiveAndUnlocked(activity)) return false
-        if (isAppTaskVisible(activity, activity.taskId)) return false
+        if (!isDeviceInteractiveAndUnlocked(activity.hostActivity)) return false
+        if (isAppTaskVisible(activity.hostActivity, activity.taskId)) return false
         return hasAnyStartedDesk2XrWindow(exclude = activity)
     }
 
@@ -114,6 +131,7 @@ object StreamWindowRegistry {
             if (act == null || !isAlive(act)) {
                 toClose.add(uriStr)
             } else if (
+                !act.isEmbeddedInFullSpacePanel &&
                 !act.isActivityStarted &&
                 !act.isChangingConfigurations &&
                 act.stoppedAtUptimeMs > 0L &&
@@ -178,8 +196,8 @@ object StreamWindowRegistry {
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (isAlive(act)) {
-                act.runOnUiThread {
-                    if (!act.isFinishing && !act.isDestroyed) {
+                mainHandler.post {
+                    if (isAlive(act)) {
                         act.pushWindowFocusState(forceUnfocused = true)
                     }
                 }
@@ -187,15 +205,15 @@ object StreamWindowRegistry {
         }
     }
 
-    fun notifyStreamWindowInteracted(target: StreamWindowActivity, uriStr: String) {
+    fun notifyStreamWindowInteracted(target: StreamPanelSession, uriStr: String) {
         if (uriStr.isNotEmpty()) {
             lastInteractedUri = uriStr
         }
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (act !== target && isAlive(act) && act.isEffectiveWindowFocused) {
-                act.runOnUiThread {
-                    if (!act.isFinishing && !act.isDestroyed) {
+                mainHandler.post {
+                    if (isAlive(act)) {
                         act.pushWindowFocusState(forceUnfocused = true)
                     }
                 }
@@ -211,14 +229,14 @@ object StreamWindowRegistry {
         return uri.pathSegments.firstOrNull() ?: ""
     }
 
-    private fun matchesUriOrAct(keyStr: String, act: StreamWindowActivity?, targetHostKey: String): Boolean {
+    private fun matchesUriOrAct(keyStr: String, act: StreamPanelSession?, targetHostKey: String): Boolean {
         if (targetHostKey.isEmpty()) return false
         val hKey = extractHostKey(try { Uri.parse(keyStr) } catch (_: Exception) { null })
         if (hKey.isNotEmpty()) return hKey == targetHostKey
         return act != null && act.matchesHostKey(targetHostKey)
     }
 
-    private fun isMonitorUri(keyStr: String, act: StreamWindowActivity?): Boolean {
+    private fun isMonitorUri(keyStr: String, act: StreamPanelSession?): Boolean {
         val uri = try { Uri.parse(keyStr) } catch (_: Exception) { null }
         if (uri?.scheme == "desk2xr" && uri.authority == "stream") {
             return uri.pathSegments.getOrNull(1) == "monitor"
@@ -246,11 +264,12 @@ object StreamWindowRegistry {
 
     fun notifyHostMonitorLayoutUpdated(hostKey: String, monitors: List<MonitorItem>) {
         if (hostKey.isEmpty() || monitors.isEmpty()) return
+        FullSpaceSessionController.onHostMonitorTopologyUpdated(hostKey, monitors)
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (isAlive(act) && act.matchesHostKey(hostKey) && act.isMonitorStream()) {
-                act.runOnUiThread {
-                    if (!act.isFinishing && !act.isDestroyed) {
+                mainHandler.post {
+                    if (isAlive(act)) {
                         act.updateOverlayMonitorLayout(monitors)
                     }
                 }
@@ -262,13 +281,39 @@ object StreamWindowRegistry {
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (isAlive(act) && (hostKey.isEmpty() || act.matchesHostKey(hostKey))) {
-                act.runOnUiThread {
-                    if (!act.isFinishing && !act.isDestroyed) {
+                mainHandler.post {
+                    if (isAlive(act)) {
                         act.onStreamQualityUpdated(newCodec, newBitrateMbps)
                     }
                 }
             }
         }
+    }
+
+    fun openMonitorIdsForHost(hostKey: String): List<String> {
+        if (hostKey.isEmpty()) return emptyList()
+        val ids = LinkedHashSet<String>()
+        val now = System.currentTimeMillis()
+        for ((k, ref) in active.entries) {
+            val act = ref.get()
+            if (isAlive(act) && matchesUriOrAct(k, act, hostKey)) {
+                val u = try { Uri.parse(k) } catch (_: Exception) { null }
+                val segs = u?.pathSegments.orEmpty()
+                if (segs.size >= 3 && segs[1] == "monitor" && segs[2].isNotEmpty()) {
+                    ids.add(segs[2])
+                }
+            }
+        }
+        for ((k, p) in pendingLaunches.entries) {
+            if (now - p.timeMs <= LAUNCH_GRACE_MS && matchesUriOrAct(k, null, hostKey)) {
+                val u = try { Uri.parse(k) } catch (_: Exception) { null }
+                val segs = u?.pathSegments.orEmpty()
+                if (segs.size >= 3 && segs[1] == "monitor" && segs[2].isNotEmpty()) {
+                    ids.add(segs[2])
+                }
+            }
+        }
+        return ids.toList().sorted()
     }
 
     fun openCountForHost(hostKey: String): Int {
@@ -318,8 +363,8 @@ object StreamWindowRegistry {
             val act = ref.get() ?: continue
             if (isAlive(act)) {
                 act.enqueueWinHInterceptControl(enabled)
-                act.runOnUiThread {
-                    if (!act.isFinishing && !act.isDestroyed) {
+                mainHandler.post {
+                    if (isAlive(act)) {
                         act.refreshQuickDeckVoiceState()
                     }
                 }
@@ -373,17 +418,17 @@ object StreamWindowRegistry {
         }
     }
 
-    fun register(uriStr: String, activity: StreamWindowActivity, launchSeq: Long = 0L) {
+    fun register(uriStr: String, activity: StreamPanelSession, launchSeq: Long = 0L) {
         if (uriStr.isEmpty()) return
         val curPend = pendingLaunches[uriStr]
         if (curPend != null && (launchSeq == 0L || curPend.seq <= launchSeq)) {
             pendingLaunches.remove(uriStr, curPend)
         }
         val prev = active.put(uriStr, WeakReference(activity))?.get()
-        if (prev != null && prev !== activity && !prev.isFinishing && !prev.isDestroyed) {
-            prev.runOnUiThread {
+        if (prev != null && prev !== activity && prev.isAlive) {
+            mainHandler.post {
                 try {
-                    prev.finishAndRemoveTask()
+                    finishStreamSession(prev)
                 } catch (_: Exception) {
                 }
             }
@@ -391,11 +436,11 @@ object StreamWindowRegistry {
         notifyListeners()
     }
 
-    fun setActiveMouseDragStream(activity: StreamWindowActivity) {
+    fun setActiveMouseDragStream(activity: StreamPanelSession) {
         activeMouseDragRef = WeakReference(activity)
     }
 
-    fun clearActiveMouseDragStream(activity: StreamWindowActivity) {
+    fun clearActiveMouseDragStream(activity: StreamPanelSession) {
         val cur = activeMouseDragRef?.get()
         if (cur == null || cur === activity) {
             activeMouseDragRef = null
@@ -411,7 +456,7 @@ object StreamWindowRegistry {
         }
     }
 
-    fun unregister(uriStr: String, activity: StreamWindowActivity) {
+    fun unregister(uriStr: String, activity: StreamPanelSession) {
         if (uriStr.isEmpty()) return
         clearActiveMouseDragStream(activity)
         if (lastInteractedUri == uriStr) {
@@ -424,8 +469,8 @@ object StreamWindowRegistry {
         notifyListeners()
     }
 
-    private fun isAlive(activity: StreamWindowActivity?): Boolean {
-        return activity != null && !activity.isFinishing && !activity.isDestroyed
+    private fun isAlive(activity: StreamPanelSession?): Boolean {
+        return activity != null && activity.isAlive
     }
 
     private fun isPendingLaunch(key: String, now: Long = System.currentTimeMillis()): Boolean {
@@ -435,28 +480,59 @@ object StreamWindowRegistry {
         return false
     }
 
+    private fun finishStreamSession(act: StreamPanelSession) {
+        act.closeSelfWindow()
+    }
+
+    fun listActiveActivities(): List<StreamPanelSession> {
+        val out = ArrayList<StreamPanelSession>()
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act)) {
+                out.add(act)
+            }
+        }
+        return out
+    }
+
+    fun snapshotOpenStreamSpecs(): List<FullSpaceStreamSpec> {
+        val out = ArrayList<FullSpaceStreamSpec>()
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act)) {
+                out.add(act.buildSnapshotSpec())
+            }
+        }
+        return out
+    }
+
     private fun isStreamTask(info: ActivityManager.RecentTaskInfo): Boolean {
+        val launcherCls = LauncherActivity::class.java.name
+        val baseCls = info.baseIntent?.component?.className
+        if (baseCls == launcherCls) return false
         val cls = StreamWindowActivity::class.java.name
-        if (info.baseIntent?.component?.className == cls) return true
-        if (info.topActivity?.className == cls) return true
-        if (info.baseIntent?.data?.scheme == "desk2xr") return true
+        if (baseCls == cls) return true
+        val data = info.baseIntent?.data
+        if (data?.scheme == "desk2xr" && data.authority == "stream") return true
         return false
     }
 
-    fun getActivity(uri: Uri): StreamWindowActivity? {
+    fun getSession(uri: Uri): StreamPanelSession? {
         val act = active[uri.toString()]?.get()
         return if (isAlive(act)) act else null
     }
 
+    fun getActivity(uri: Uri): StreamPanelSession? = getSession(uri)
+
     fun firstAliveActivity(): StreamWindowActivity? =
-        active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) }
+        active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) && !it.isFullSpacePanel }?.ownerHomeActivity
 
     fun preferredAudioActivityForHost(hostKey: String, primaryMonitorId: String = ""): StreamWindowActivity? {
         if (hostKey.isEmpty()) return null
         val hostActs = active.entries.asSequence()
             .mapNotNull { (uri, ref) ->
                 val act = ref.get()
-                if (isAlive(act) && act != null && act.matchesHostKey(hostKey)) uri to act else null
+                if (isAlive(act) && act != null && !act.isFullSpacePanel && act.matchesHostKey(hostKey)) uri to act else null
             }
             .toList()
         if (hostActs.isEmpty()) return null
@@ -465,21 +541,21 @@ object StreamWindowRegistry {
         if (monitors.isNotEmpty()) {
             if (primaryMonitorId.isNotEmpty()) {
                 monitors.firstOrNull { it.second.sourceIdForRegistry() == primaryMonitorId }
-                    ?.let { return it.second }
+                    ?.let { return it.second.ownerHomeActivity }
             }
             monitors.firstOrNull { it.second.isPrimaryMonitor() }
-                ?.let { return it.second }
+                ?.let { return it.second.ownerHomeActivity }
             val prefUri = lastInteractedUri
             if (prefUri.isNotEmpty()) {
                 monitors.firstOrNull { it.first == prefUri }
-                    ?.let { return it.second }
+                    ?.let { return it.second.ownerHomeActivity }
             }
-            return monitors.first().second
+            return monitors.first().second.ownerHomeActivity
         }
-        return hostActs.first().second
+        return hostActs.first().second.ownerHomeActivity
     }
 
-    fun findFocusedRemoteStream(excludeHostKey: String): StreamWindowActivity? {
+    fun findFocusedRemoteStream(excludeHostKey: String): StreamPanelSession? {
         if (PcKeyboardBridge.isExternalEditorActiveNow()) return null
         val prefUri = lastInteractedUri
         if (prefUri.isNotEmpty()) {
@@ -507,7 +583,7 @@ object StreamWindowRegistry {
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (isAlive(act)) {
-                act.runOnUiThread { act.hideSettingsOverlay() }
+                mainHandler.post { act.hideSettingsOverlay() }
             }
         }
     }
@@ -525,12 +601,16 @@ object StreamWindowRegistry {
         val key = uri.toString()
         pendingLaunches.remove(key)
         var closed = false
-        val ref = active.remove(key)?.get()
-        if (isAlive(ref)) {
+        if (FullSpaceSessionController.hasPanel(key)) {
+            FullSpaceSessionController.disposePanelOnly(key)
             closed = true
-            ref?.runOnUiThread {
+        }
+        val ref = active.remove(key)?.get()
+        if (ref != null && isAlive(ref)) {
+            closed = true
+            mainHandler.post {
                 try {
-                    ref.finishAndRemoveTask()
+                    finishStreamSession(ref)
                 } catch (_: Exception) {
                 }
             }
@@ -543,6 +623,7 @@ object StreamWindowRegistry {
                 } catch (_: Exception) {
                     null
                 } ?: continue
+                if (info.baseIntent?.component?.className == LauncherActivity::class.java.name) continue
                 if (info.baseIntent?.data == uri) {
                     try {
                         task.finishAndRemoveTask()
@@ -649,7 +730,7 @@ object StreamWindowRegistry {
                 pendingLaunches.remove(k)
             }
         }
-        val toFinish = ArrayList<StreamWindowActivity>()
+        val toFinish = ArrayList<StreamPanelSession>()
         for ((k, ref) in active.entries) {
             val act = ref.get()
             if (matchesUriOrAct(k, act, targetHostKey)) {
@@ -660,9 +741,9 @@ object StreamWindowRegistry {
             }
         }
         for (act in toFinish) {
-            act.runOnUiThread {
+            mainHandler.post {
                 try {
-                    act.finishAndRemoveTask()
+                    finishStreamSession(act)
                 } catch (_: Exception) {
                 }
             }
@@ -694,9 +775,9 @@ object StreamWindowRegistry {
         active.clear()
         for (act in snapshot) {
             if (isAlive(act)) {
-                act.runOnUiThread {
+                mainHandler.post {
                     try {
-                        act.finishAndRemoveTask()
+                        finishStreamSession(act)
                     } catch (_: Exception) {
                     }
                 }
@@ -783,7 +864,7 @@ object StreamWindowRegistry {
             dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
         if (!isPhysKb) return false
 
-        var target: StreamWindowActivity? = null
+        var target: StreamPanelSession? = null
         val lastUri = lastInteractedUri
         if (lastUri.isNotEmpty()) {
             val cand = active[lastUri]?.get()
@@ -801,7 +882,7 @@ object StreamWindowRegistry {
         return target.dispatchExternalHardwareKey(event)
     }
 
-    fun findGamepadTargetWindow(): StreamWindowActivity? {
+    fun findGamepadTargetWindow(): StreamPanelSession? {
         val lastUri = lastInteractedUri
         val lastCand = if (lastUri.isNotEmpty()) active[lastUri]?.get() else null
         if (lastCand != null && isAlive(lastCand) && lastCand.isTouchEnabled() && lastCand.isEffectiveWindowFocused) {

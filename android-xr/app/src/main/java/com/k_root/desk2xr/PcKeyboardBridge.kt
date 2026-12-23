@@ -106,13 +106,13 @@ object PcKeyboardBridge {
     @Volatile
     private var lastForwardedRelBtnMask: Int = 0
     @Volatile
-    private var lastRemoteStreamRef: java.lang.ref.WeakReference<StreamWindowActivity>? = null
+    private var lastRemoteStreamRef: java.lang.ref.WeakReference<StreamPanelSession>? = null
 
     private data class ForwardedRawKey(
         val vk: Int,
         val scanCode: Int,
         val isExt: Boolean,
-        val targetRef: java.lang.ref.WeakReference<StreamWindowActivity>,
+        val targetRef: java.lang.ref.WeakReference<StreamPanelSession>,
     )
     private val activeForwardedRawKeys = java.util.concurrent.ConcurrentHashMap<Int, ForwardedRawKey>()
 
@@ -130,7 +130,7 @@ object PcKeyboardBridge {
         for (k in keys) {
             val entry = activeForwardedRawKeys.remove(k) ?: continue
             val act = entry.targetRef.get()
-            if (act != null && !act.isFinishing && !act.isDestroyed) {
+            if (act != null && act.isAlive) {
                 act.handleForwardedPcRawKey(entry.vk, entry.scanCode, false, entry.isExt, bypassFocusGuard = true)
             }
         }
@@ -458,10 +458,10 @@ object PcKeyboardBridge {
     fun isExternalEditorActiveNow(): Boolean =
         lastEditorActive && lastExternalWindowFocused
 
-    private fun releaseForwardedRelMouseButtons(target: StreamWindowActivity?) {
+    private fun releaseForwardedRelMouseButtons(target: StreamPanelSession?) {
         if (lastForwardedRelBtnMask == 0) return
         lastForwardedRelBtnMask = 0
-        if (target != null && !target.isFinishing && !target.isDestroyed) {
+        if (target != null && target.isAlive) {
             target.handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
         }
     }
@@ -817,6 +817,11 @@ object PcKeyboardBridge {
                             mainHandler.post {
                                 try {
                                     val launchIntent = android.content.Intent(ctx, LauncherActivity::class.java).apply {
+                                        putExtra("summon_launcher", true)
+                                        putExtra(
+                                            LauncherActivity.EXTRA_INTERNAL_SUMMON_TOKEN,
+                                            LauncherActivity.INTERNAL_SUMMON_TOKEN,
+                                        )
                                         addFlags(
                                             android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
                                                 android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or

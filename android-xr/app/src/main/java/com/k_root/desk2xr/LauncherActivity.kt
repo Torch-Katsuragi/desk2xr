@@ -60,7 +60,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-class LauncherActivity : AppCompatActivity() {
+open class LauncherActivity : AppCompatActivity() {
 
     companion object {
         private const val FEEDBACK_FORM_JA_URL =
@@ -74,12 +74,16 @@ class LauncherActivity : AppCompatActivity() {
         private const val FEEDBACK_EN_ENTRY_DEVICE = "entry.1021052179"
 
         private const val GITHUB_ISSUES_URL = "https://github.com/Torch-Katsuragi/desk2xr/issues"
+        internal val INTERNAL_SUMMON_TOKEN: String = java.util.UUID.randomUUID().toString()
+        internal const val EXTRA_INTERNAL_SUMMON_TOKEN = "internal_summon_token"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: android.content.SharedPreferences
 
     private lateinit var hostTabsScroll: HorizontalScrollView
+    private var outerFrameView: FrameLayout? = null
+    private var fullSpaceChromeMenuHost: FrameLayout? = null
     private lateinit var hostTabsRow: LinearLayout
     private lateinit var appSettingsBtn: View
     private lateinit var statusText: TextView
@@ -95,6 +99,7 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var sourcesContainer: LinearLayout
     private lateinit var btnAllMons: Button
     private lateinit var modeBtn: Button
+    private lateinit var fullSpaceBtn: Button
     private lateinit var addVirtMonBtn: Button
     private lateinit var blackoutBtn: Button
     private lateinit var presetsBtn: Button
@@ -107,6 +112,19 @@ class LauncherActivity : AppCompatActivity() {
     private lateinit var initialSetupOverlay: InitialSetupOverlayView
     private var devModeObserver: ContentObserver? = null
     private var wirelessPairWatcherCleanup: (() -> Unit)? = null
+    private val fullSpaceListener: (Boolean) -> Unit = { _ ->
+        updateFullSpaceControlUi()
+        onGroupPlacementStateChanged()
+    }
+
+    internal fun onGroupPlacementStateChanged() {
+        if (!::hostTabsRow.isInitialized) return
+        lastRenderedTabsSig = ""
+        updateHostTabsUi()
+    }
+
+    internal fun currentDisplayStateForHost(hostKey: String): DisplayState? =
+        if (hostKey.isNotEmpty() && hostKey == currentHostKey()) lastDisplayState else null
     private lateinit var hostUpdateBanner: LinearLayout
     private lateinit var hostUpdateBannerText: TextView
     private lateinit var hostUpdateActionBtn: Button
@@ -130,6 +148,7 @@ class LauncherActivity : AppCompatActivity() {
     private var selectedFps = 72
     private var selectedCodec = "hevc10"
     private var lastMonitors: List<MonitorItem> = emptyList()
+    private val knownMonitorsByHost = java.util.concurrent.ConcurrentHashMap<String, List<MonitorItem>>()
     private var lastSources: SourcesResult? = null
     private var currentHost: DiscoveredHost? = null
     private var discoveredHosts: List<DiscoveredHost> = emptyList()
@@ -145,6 +164,10 @@ class LauncherActivity : AppCompatActivity() {
     private var lastRenderedTabsSig: String = ""
     private var isActivityVisible = false
     private var isAppSettingsOpen = false
+    private var suppressStartupAutoOpenFromFullSpaceExit = false
+    private var proxySoftKbEditText: EditText? = null
+    private var proxySoftKbTarget: StreamPanelSession? = null
+    private var isResettingProxyIme = false
     private var liveStreamTelemetryView: TextView? = null
     private val telemetryRefreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val telemetryRefreshRunnable: Runnable = object : Runnable {
@@ -230,8 +253,20 @@ class LauncherActivity : AppCompatActivity() {
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
         StreamWindowRegistry.purgeZombieTasks(this)
-        handleControlIntent(intent)
+        handlePublicLauncherIntent(intent)
         buildUi()
+        FullSpaceSessionController.consumeRecycledLauncherSnapshot()?.let { snap ->
+            suppressStartupAutoOpenFromFullSpaceExit = true
+            FullSpaceSessionController.suppressAutoOpenAfterFullSpaceExit = false
+            applyRecycleSnapshotIfPresent(snap)
+        }
+        if (FullSpaceSessionController.suppressAutoOpenAfterFullSpaceExit) {
+            suppressStartupAutoOpenFromFullSpaceExit = true
+            FullSpaceSessionController.suppressAutoOpenAfterFullSpaceExit = false
+        }
+        FullSpaceSessionController.attachLauncher(this)
+        FullSpaceSessionController.addSpaceListener(fullSpaceListener)
+        updateFullSpaceControlUi()
         devModeObserver = XrDeveloperModeHelper.registerSettingsObserver(this) {
             if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) {
                 if (PcKeyboardBridge.isRunning) {
@@ -302,10 +337,222 @@ class LauncherActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleControlIntent(intent)
+        handlePublicLauncherIntent(intent)
     }
 
-    private fun handleControlIntent(ctrlIntent: Intent?) {
+    private fun handlePublicLauncherIntent(inIntent: Intent?) {
+        if (inIntent == null) return
+        if (inIntent.getBooleanExtra("summon_launcher", false) &&
+            inIntent.getStringExtra(EXTRA_INTERNAL_SUMMON_TOKEN) == INTERNAL_SUMMON_TOKEN
+        ) {
+            FullSpaceSessionController.showAndRecenterLauncherPanel()
+        }
+        val uri = inIntent.data
+        if (inIntent.action == Intent.ACTION_VIEW && uri != null &&
+            uri.scheme.equals("desk2xr", ignoreCase = true) &&
+            uri.host.equals("pair", ignoreCase = true)
+        ) {
+            Desk2XRProtocol.parsePairingQr(uri.toString())?.let { payload ->
+                pairWithQrPayload(payload)
+            }
+        }
+    }
+
+    internal fun handleTestControlIntent(ctrlIntent: Intent?) {
+        if (ctrlIntent?.getBooleanExtra("summon_launcher", false) == true) {
+            FullSpaceSessionController.showAndRecenterLauncherPanel()
+        }
+        if (ctrlIntent?.getBooleanExtra("enter_full_space", false) == true) {
+            FullSpaceSessionController.switchToFullSpace()
+        }
+        if (ctrlIntent?.getBooleanExtra("exit_full_space", false) == true) {
+            FullSpaceSessionController.switchToHomeSpace()
+        }
+        if (ctrlIntent?.getBooleanExtra("open_all_monitors", false) == true) {
+            toggleAllMonitors()
+        }
+        if (ctrlIntent?.getBooleanExtra("recenter_panels", false) == true) {
+            FullSpaceSessionController.recenterAllPanels()
+        }
+        if (ctrlIntent?.getBooleanExtra("nudge_first_panel", false) == true) {
+            FullSpaceSessionController.nudgeFirstPanelForTest(0.32f, 0.14f, -0.08f)
+        }
+        if (ctrlIntent?.getBooleanExtra("overlap_first_two_panels", false) == true) {
+            FullSpaceSessionController.overlapFirstTwoPanelsForTest()
+        }
+        val focusIdx = ctrlIntent?.getIntExtra("focus_panel_index", Int.MIN_VALUE) ?: Int.MIN_VALUE
+        if (focusIdx != Int.MIN_VALUE) {
+            FullSpaceSessionController.focusPanelByIndexForTest(focusIdx)
+        }
+        if (ctrlIntent?.getBooleanExtra("test_halo_proxy_drag", false) == true) {
+            FullSpaceSessionController.runHaloProxySelfTest()
+        }
+        if (ctrlIntent?.getBooleanExtra("overlap_alpha_selftest", false) == true ||
+            ctrlIntent?.getStringExtra("cmd") == "overlap_alpha_selftest"
+        ) {
+            FullSpaceSessionController.runOverlapAlphaSelfTest()
+        }
+        if (ctrlIntent?.getBooleanExtra("viewer_rel_preset_selftest", false) == true ||
+            ctrlIntent?.getStringExtra("cmd") == "viewer_rel_preset_selftest"
+        ) {
+            FullSpaceSessionController.runViewerRelPresetSelfTest()
+        }
+        if (ctrlIntent?.getStringExtra("cmd") == "halo_proxy_selftest" ||
+            ctrlIntent?.getStringExtra("cmd") == "native_halo_depth_selftest"
+        ) {
+            FullSpaceSessionController.runNativeHaloDepthSelfTest()
+        }
+        if (ctrlIntent?.getStringExtra("cmd") == "group_move_selftest") {
+            FullSpaceSessionController.runGroupDragAndTapLockSelfTest()
+        }
+        if (ctrlIntent?.getStringExtra("cmd") == "audio_latency_selftest") {
+            AudioBridge.runLowLatencySelfTest()
+        }
+        val saveCfgName = ctrlIntent?.getStringExtra("save_test_config_preset")
+        if (!saveCfgName.isNullOrEmpty()) {
+            val hKey = currentHostKey()
+            if (hKey.isNotEmpty() && lastMonitors.isNotEmpty()) {
+                val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
+                    FullSpaceSessionController.captureHostSpatialPoses(hKey)?.let { (poses, yawOff) ->
+                        SpatialLayoutPreset(
+                            layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
+                            name = "",
+                            isAutosave = true,
+                            panels = poses,
+                            updatedAtMs = System.currentTimeMillis(),
+                            groupYawOffsetDeg = yawOff,
+                            viewerRelative = true,
+                        )
+                    }
+                } else null
+                HostDisplayProfileStore.saveManualConfigPreset(
+                    context = this,
+                    hostKey = hKey,
+                    customName = saveCfgName,
+                    arOnlyMode = lastDisplayState?.arOnlyMode ?: false,
+                    monitors = lastMonitors,
+                    openMonitorIds = StreamWindowRegistry.openMonitorIdsForHost(hKey),
+                    seedAutosaveSpatial = seedSpatial,
+                )
+            }
+        }
+        val saveSpName = ctrlIntent?.getStringExtra("save_test_spatial_preset")
+        if (!saveSpName.isNullOrEmpty() && FullSpaceSessionController.isFullSpaceActive) {
+            val hKey = currentHostKey()
+            if (hKey.isNotEmpty()) {
+                val cfgId = HostDisplayProfileStore.resolveActiveConfigId(
+                    context = this,
+                    hostKey = hKey,
+                    arOnlyMode = lastDisplayState?.arOnlyMode ?: false,
+                    monitors = lastMonitors,
+                    preferredConfigId = null,
+                )
+                FullSpaceSessionController.saveManualSpatialPresetForHost(hKey, cfgId, saveSpName)
+            }
+        }
+        if (ctrlIntent?.getBooleanExtra("apply_test_spatial_autosave", false) == true &&
+            FullSpaceSessionController.isFullSpaceActive
+        ) {
+            val h = currentHost
+            val hKey = currentHostKey()
+            val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
+            val tok = currentToken()
+            if (h != null && hKey.isNotEmpty() && ip.isNotEmpty() && !tok.isNullOrEmpty()) {
+                val openIds = StreamWindowRegistry.openMonitorIdsForHost(hKey).ifEmpty { lastMonitors.map { it.id } }
+                val auto = HostDisplayProfileStore.findLatestAutosaveSpatialLayout(this, hKey, openIds)
+                val targetMons = lastMonitors.filter { it.id in openIds }.ifEmpty { lastMonitors }
+                val specs = buildFullSpaceSpecsForMonitors(ip, h, hKey, tok, targetMons, lastMonitors)
+                FullSpaceSessionController.applySpatialLayoutPresetAndStartGroupMove(
+                    hostKey = hKey,
+                    configId = HostDisplayProfileStore.AUTOSAVE_CONFIG_ID,
+                    layout = auto,
+                    specsToOpen = specs,
+                    hostTopology = lastMonitors,
+                )
+            }
+        }
+        if (ctrlIntent?.getBooleanExtra("toggle_group_move_current_host", false) == true) {
+            FullSpaceSessionController.toggleGroupPlacementMode(currentHostKey())
+        }
+        if (ctrlIntent?.getBooleanExtra("test_group_drag_and_tap_lock", false) == true) {
+            FullSpaceSessionController.runGroupDragAndTapLockSelfTest()
+        }
+        if (ctrlIntent?.getBooleanExtra("test_focus_no_move", false) == true) {
+            FullSpaceSessionController.runFocusNoMoveSelfTest()
+        }
+        val selectHostIdx = ctrlIntent?.getIntExtra("select_host_index", -1) ?: -1
+        if (selectHostIdx >= 0) {
+            discoveredHosts.getOrNull(selectHostIdx)?.let { targetHost ->
+                connectToHost(targetHost)
+            }
+        }
+        val openMonIdx = ctrlIntent?.getIntExtra("open_monitor_index", -1) ?: -1
+        if (openMonIdx >= 0) {
+            val openIdxAction = {
+                val h = currentHost
+                val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
+                val mon = lastMonitors.getOrNull(openMonIdx)
+                if (ip.isNotEmpty() && mon != null) {
+                    val lbl = "Monitor ${mon.id}: ${mon.name}"
+                    openStreamWindow(ip, "monitor", mon.id, lbl, mon.width, mon.height)
+                    refreshToggleStates()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!openIdxAction()) {
+                displayStageFrame.postDelayed({ openIdxAction() }, 1500L)
+            }
+        }
+        val openWinIdx = ctrlIntent?.getIntExtra("open_app_window_index", -1) ?: -1
+        if (openWinIdx >= 0) {
+            val openWinAction = {
+                val h = currentHost
+                val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
+                val w = lastSources?.windows?.getOrNull(openWinIdx)
+                if (ip.isNotEmpty() && w != null) {
+                    openStreamWindow(ip, "window", w.id, w.title, w.width.coerceAtLeast(800), w.height.coerceAtLeast(600))
+                    refreshToggleStates()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!openWinAction() && ::displayStageFrame.isInitialized) {
+                displayStageFrame.postDelayed({ openWinAction() }, 1500L)
+            }
+        }
+        val chromeAction = ctrlIntent?.getStringExtra("test_chrome_action")
+        if (!chromeAction.isNullOrEmpty()) {
+            val chromeTarget = ctrlIntent.getStringExtra("test_chrome_target") ?: "first_stream"
+            FullSpaceSessionController.driveChromeForTest(chromeTarget, chromeAction)
+        }
+        if (ctrlIntent?.hasExtra("set_spatial_audio_enabled") == true) {
+            val enabled = ctrlIntent.getBooleanExtra("set_spatial_audio_enabled", true)
+            FullSpaceSessionController.setSpatialAudioEnabled(enabled)
+        }
+        if (ctrlIntent?.getBooleanExtra("cleanup_test_presets", false) == true) {
+            val hostKeys = (discoveredHosts.map { it.hostId.ifEmpty { it.ip } } + currentHostKey())
+                .filter { it.isNotEmpty() }
+                .distinct()
+            for (hk in hostKeys) {
+                for (cfg in HostDisplayProfileStore.listHostConfigPresets(this, hk)) {
+                    if (!cfg.isAutosave && cfg.name == "TestConfig") {
+                        HostDisplayProfileStore.deleteManualConfigPreset(this, hk, cfg.configId)
+                    } else {
+                        for (sp in cfg.spatialLayouts) {
+                            if (!sp.isAutosave && sp.name == "TestSpatial") {
+                                HostDisplayProfileStore.deleteSpatialLayoutPreset(this, hk, cfg.configId, sp.layoutId)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (ctrlIntent?.getBooleanExtra("dump_test_state", false) == true) {
+            writeTestStateDump()
+        }
         if (ctrlIntent?.getBooleanExtra("close_all_streams", false) == true) {
             StreamWindowRegistry.closeAll(this)
         }
@@ -331,6 +578,7 @@ class LauncherActivity : AppCompatActivity() {
         isActivityVisible = true
         PcKeyboardBridge.ensureRestoredIfInactive(this)
         StreamWindowRegistry.setLauncherStarted(true, this)
+        FullSpaceSessionController.onLauncherResumed(this)
         ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this)
         maybePromptScreenshotSyncPermission()
         StreamWindowRegistry.purgeZombieTasks(this)
@@ -374,9 +622,94 @@ class LauncherActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val f = currentFocus
+            if (f is EditText && f !== proxySoftKbEditText) {
+                StreamWindowRegistry.notifyNonStreamWindowFocused()
+            }
+        }
+        return handled
+    }
+
+    internal fun openProxySoftKeyboardForStream(target: StreamPanelSession) {
+        val outer = outerFrameView ?: return
+        proxySoftKbTarget = target
+        val edit = proxySoftKbEditText ?: EditText(this).apply {
+            layoutParams = FrameLayout.LayoutParams(1, 1)
+            alpha = 0f
+            setBackgroundColor(Color.TRANSPARENT)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+                android.view.inputmethod.EditorInfo.IME_ACTION_NONE
+            isFocusable = true
+            isFocusableInTouchMode = true
+            isResettingProxyIme = true
+            setText(" ")
+            setSelection(1)
+            isResettingProxyIme = false
+            setOnKeyListener { _, keyCode, event ->
+                val cur = proxySoftKbTarget
+                if (cur != null && cur.isAlive && event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
+                    cur.handleProxySoftKeyboardEnter()
+                    return@setOnKeyListener true
+                }
+                false
+            }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    if (isResettingProxyIme || s == null) return
+                    val cur = proxySoftKbTarget
+                    val str = s.toString()
+                    if (str.isEmpty()) {
+                        if (cur != null && cur.isAlive) {
+                            cur.handleProxySoftKeyboardBackspace()
+                        }
+                        isResettingProxyIme = true
+                        s.replace(0, s.length, " ")
+                        setSelection(1)
+                        isResettingProxyIme = false
+                    } else if (str != " ") {
+                        val committed = if (str.startsWith(" ")) str.substring(1) else str
+                        if (cur != null && cur.isAlive) {
+                            cur.handleProxySoftKeyboardText(committed)
+                        }
+                        isResettingProxyIme = true
+                        s.replace(0, s.length, " ")
+                        setSelection(1)
+                        isResettingProxyIme = false
+                    }
+                }
+            })
+        }.also {
+            proxySoftKbEditText = it
+            outer.addView(it)
+        }
+        isResettingProxyIme = true
+        edit.setText(" ")
+        edit.setSelection(1)
+        isResettingProxyIme = false
+        edit.requestFocus()
+        edit.postDelayed({
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                edit.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
+            }
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
+        }, 120L)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
+            val suppressed = FullSpaceSessionController.isFullSpaceActive &&
+                FullSpaceSessionController.shouldSuppressAutoWindowFocus(FullSpaceSessionController.LAUNCHER_TARGET_KEY_PUBLIC)
+            if (suppressed) {
+                return
+            }
             StreamWindowRegistry.notifyNonStreamWindowFocused()
             ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
         }
@@ -386,12 +719,13 @@ class LauncherActivity : AppCompatActivity() {
         super.onStop()
         isActivityVisible = false
         telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
-        StreamWindowRegistry.setLauncherStarted(false)
+        StreamWindowRegistry.setLauncherStarted(false, this)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        StreamWindowRegistry.setLauncherStarted(false)
+        proxySoftKbTarget = null
+        StreamWindowRegistry.setLauncherStarted(false, this)
         MonitorSettingsCoordinator.onActiveMonitorChanged = null
         MonitorSettingsCoordinator.onRequestOpenDisplay = null
         MonitorSettingsCoordinator.onRequestDeleteVirtual = null
@@ -401,6 +735,8 @@ class LauncherActivity : AppCompatActivity() {
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
         XrViewShareController.removeListener(xrViewListener)
+        FullSpaceSessionController.removeSpaceListener(fullSpaceListener)
+        FullSpaceSessionController.detachLauncher(this)
         XrDeveloperModeHelper.unregisterSettingsObserver(this, devModeObserver)
         devModeObserver = null
         wirelessPairWatcherCleanup?.invoke()
@@ -415,6 +751,7 @@ class LauncherActivity : AppCompatActivity() {
         val outerFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE))
         }
+        outerFrameView = outerFrame
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE))
@@ -821,6 +1158,9 @@ class LauncherActivity : AppCompatActivity() {
         modeBtn = makeSidebarBtn(s.modeQuickNormalBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             toggleDisplayMode()
         }
+        fullSpaceBtn = makeSidebarBtn(s.sidebarFullSpaceOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            FullSpaceSessionController.toggleSpaceMode()
+        }
         addVirtMonBtn = makeSidebarBtn(s.sidebarAddVirtBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             addVirtualMonitor()
         }
@@ -868,6 +1208,8 @@ class LauncherActivity : AppCompatActivity() {
         audioIconRow.addView(micBtn)
 
         sidebarCol.addView(modeBtn)
+        sidebarCol.addView(sidebarVSpace(7))
+        sidebarCol.addView(fullSpaceBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(addVirtMonBtn)
         sidebarCol.addView(sidebarVSpace(7))
@@ -1205,6 +1547,16 @@ class LauncherActivity : AppCompatActivity() {
                 applyHostMicGainPercent(nextPct, persist)
             }
         )
+
+        fullSpaceChromeMenuHost = FrameLayout(this).apply {
+            visibility = View.GONE
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }.also { outerFrame.addView(it) }
 
         setContentView(outerFrame)
     }
@@ -1930,6 +2282,7 @@ class LauncherActivity : AppCompatActivity() {
         }
         closeAllMonitorSettings()
         buildUi()
+        updateFullSpaceControlUi()
         devModeObserver = XrDeveloperModeHelper.registerSettingsObserver(this) {
             if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) {
                 if (PcKeyboardBridge.isRunning) {
@@ -2127,12 +2480,14 @@ class LauncherActivity : AppCompatActivity() {
         }
 
         val tabsSig = buildString {
-            append(isInitialHostSearching).append('|').append(curKey).append('|').append(isCurrentHostConnected).append('|')
+            append(isInitialHostSearching).append('|').append(curKey).append('|').append(isCurrentHostConnected)
+                .append('|').append(FullSpaceSessionController.isFullSpaceActive).append('|')
             for ((disc, labelText, meta) in tabModels) {
                 val (iconColorHex, transportKind, flags) = meta
+                val grpActive = FullSpaceSessionController.isGroupPlacementActive(disc.hostId)
                 append(disc.hostId).append(':').append(labelText).append(':').append(iconColorHex)
                     .append(':').append(transportKind.name).append(':').append(flags.first)
-                    .append(':').append(flags.second).append(';')
+                    .append(':').append(flags.second).append(':').append(grpActive).append(';')
             }
         }
         hostTabsScroll.visibility = View.VISIBLE
@@ -2158,6 +2513,9 @@ class LauncherActivity : AppCompatActivity() {
             for ((disc, labelText, meta) in tabModels) {
                 val (iconColorHex, transportKind, flags) = meta
                 val (isCur, isSessionActivated) = flags
+                val openCnt = StreamWindowRegistry.openCountForHost(disc.hostId)
+                val showGroupMove = FullSpaceSessionController.isFullSpaceActive && openCnt > 0
+                val isGroupMoving = FullSpaceSessionController.isGroupPlacementActive(disc.hostId)
                 hostTabsRow.addView(
                     createBrowserTabView(
                         context = this,
@@ -2166,7 +2524,10 @@ class LauncherActivity : AppCompatActivity() {
                         iconColorHex = iconColorHex,
                         isActive = isCur,
                         isClickableTab = !isCur,
-                        onDisconnect = if (isSessionActivated) ({ disconnectHostTab(disc) }) else null
+                        onDisconnect = if (isSessionActivated) ({ disconnectHostTab(disc) }) else null,
+                        onGroupMove = if (showGroupMove) ({ FullSpaceSessionController.toggleGroupPlacementMode(disc.hostId) }) else null,
+                        isGroupMoveActive = isGroupMoving,
+                        groupMoveDesc = s.groupMoveTabDesc,
                     ) {
                         connectToHost(disc)
                     }
@@ -3010,6 +3371,7 @@ class LauncherActivity : AppCompatActivity() {
                 HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
                 upsertOnlineHost(activeHost)
                 lastMonitors = finalRes.monitors
+                recordHostMonitors(activeHostKey, finalRes.monitors)
                 lastSources = finalRes
                 lastConnectedIp = activeHost.ip
                 lastSourcesSyncMs = System.currentTimeMillis()
@@ -3042,7 +3404,7 @@ class LauncherActivity : AppCompatActivity() {
                 }
                 showOnboardingCard(false)
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), finalRes)
-                if (didAutoRestore && finalSt?.arOnlyMode == true && StreamWindowRegistry.openMonitorCountForHost(activeHostKey) == 0) {
+                if (!suppressStartupAutoOpenFromFullSpaceExit && didAutoRestore && finalSt?.arOnlyMode == true && StreamWindowRegistry.openMonitorCountForHost(activeHostKey) == 0) {
                     openMonitorBatch(activeHost.ip, activeHostKey, finalRes.monitors.filter { it.isVirtual }, finalRes.monitors)
                 }
                 if (finalSt != null) {
@@ -3209,6 +3571,10 @@ class LauncherActivity : AppCompatActivity() {
         val s = AppI18n.s(this)
         if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             applyAudioToggle(AudioBridge.isSpeakerOn(currentHostKey()), true, AudioBridge.mutePcOn)
+        } else if (requestCode == StreamPanelSession.REQ_RECORD_AUDIO_VOICE_DECK &&
+            grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            StreamWindowRegistry.findGamepadTargetWindow()?.onRecordAudioPermissionGranted()
         } else if (requestCode == 1001) {
             Toast.makeText(this, s.micPermDeniedToast, Toast.LENGTH_SHORT).show()
         } else if (requestCode == 1002 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
@@ -3245,6 +3611,9 @@ class LauncherActivity : AppCompatActivity() {
             if (::initialSetupOverlay.isInitialized) {
                 initialSetupOverlay.refreshState(advanceIfPageCompleted = granted)
             }
+        } else if (requestCode == FullSpaceSessionController.REQ_HEAD_TRACKING_FOLLOW) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            FullSpaceSessionController.onHeadTrackingPermissionResult(granted)
         }
     }
 
@@ -4002,7 +4371,7 @@ class LauncherActivity : AppCompatActivity() {
         ).show(hostIp, hostPort, token)
     }
 
-    private fun currentHostKey(): String {
+    internal fun currentHostKey(): String {
         val hid = currentHost?.hostId
         if (!hid.isNullOrEmpty()) return hid
         return currentHost?.ip?.ifEmpty { lastConnectedIp } ?: lastConnectedIp
@@ -4139,6 +4508,7 @@ class LauncherActivity : AppCompatActivity() {
                 HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
                 upsertOnlineHost(activeHost)
                 lastMonitors = res.monitors
+                recordHostMonitors(activeHost.hostId.ifEmpty { activeHost.ip }, res.monitors)
                 lastSources = res
                 lastConnectedIp = activeHost.ip
                 lastSourcesSyncMs = System.currentTimeMillis()
@@ -4439,11 +4809,6 @@ class LauncherActivity : AppCompatActivity() {
             Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
             return
         }
-        val stCur = lastDisplayState
-        if (stCur?.vddAvailable == false) {
-            showVddRequiredToast(updateStatusBar = false)
-            return
-        }
         val hKey = currentHostKey()
         ArLayoutPresetsDialog(
             activity = this,
@@ -4458,6 +4823,9 @@ class LauncherActivity : AppCompatActivity() {
             onShowVddRequiredToast = { showVddRequiredToast(updateStatusBar = false) },
             onApplyTopologyRefreshResult = { targetIp, rSt, rRes -> applyTopologyRefreshResult(targetIp, rSt, rRes) },
             onOpenMonitorBatch = { targetIp, targetKey, vms, allMons -> openMonitorBatch(targetIp, targetKey, vms, allMons) },
+            onBuildFullSpaceSpecs = { targetIp, targetHost, targetKey, targetTok, targetMons, allMons ->
+                buildFullSpaceSpecsForMonitors(targetIp, targetHost, targetKey, targetTok, targetMons, allMons)
+            },
             onRefreshToggleStates = { refreshToggleStates() },
             formatModeSwitchError = { msg -> formatModeSwitchError(msg) },
         ).show(h, hKey, ip, token)
@@ -4529,6 +4897,7 @@ class LauncherActivity : AppCompatActivity() {
                     }
                 }
                 lastMonitors = res.monitors
+                recordHostMonitors(hKey, res.monitors)
                 lastSources = res
                 lastConnectedIp = ip
                 HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, st.arOnlyMode, res.monitors)
@@ -4570,6 +4939,7 @@ class LauncherActivity : AppCompatActivity() {
         lastDisplayState = st
         updateDisplayControlUi(st)
         lastMonitors = res.monitors
+        recordHostMonitors(currentHostKey(), res.monitors)
         lastSources = res
         lastConnectedIp = ip
         syncSettingsCoordinatorSnapshot()
@@ -4702,6 +5072,7 @@ class LauncherActivity : AppCompatActivity() {
                     Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
                 lastMonitors = res.monitors
+                recordHostMonitors(currentHostKey(), res.monitors)
                 lastSources = res
                 lastConnectedIp = ip
                 HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, currentHostKey(), st.arOnlyMode, res.monitors)
@@ -4726,6 +5097,7 @@ class LauncherActivity : AppCompatActivity() {
                         Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                     }
                     lastMonitors = res.monitors
+                    recordHostMonitors(currentHostKey(), res.monitors)
                     lastSources = res
                     renderSources(ip, res)
                 } catch (_: Exception) {
@@ -4955,6 +5327,7 @@ class LauncherActivity : AppCompatActivity() {
 
     private fun renderSources(ip: String, res: SourcesResult) {
         val hostKey = currentHostKey()
+        recordHostMonitors(hostKey, res.monitors)
         AudioBridge.updatePrimaryMonitorForHost(
             hostKey,
             res.monitors.firstOrNull { it.isPrimary }?.id
@@ -5141,20 +5514,42 @@ class LauncherActivity : AppCompatActivity() {
         return w to h
     }
 
-    private fun encodeOverlayMonitorsJson(monitors: List<MonitorItem>): String {
-        val arr = org.json.JSONArray()
-        for (m in monitors) {
-            arr.put(
-                org.json.JSONObject().apply {
-                    put("id", m.id)
-                    put("x", m.x)
-                    put("y", m.y)
-                    put("w", m.width)
-                    put("h", m.height)
-                }
+    private fun encodeOverlayMonitorsJson(monitors: List<MonitorItem>): String =
+        FullSpaceSessionController.encodeMonitorsTopologyJson(monitors)
+
+    internal fun buildFullSpaceSpecsForMonitors(
+        ip: String,
+        host: DiscoveredHost,
+        hostKey: String,
+        token: String,
+        targetMonitors: List<MonitorItem>,
+        allMonitors: List<MonitorItem>,
+    ): List<FullSpaceStreamSpec> {
+        val topoJson = if (allMonitors.isNotEmpty()) encodeOverlayMonitorsJson(allMonitors) else null
+        return targetMonitors.map { m ->
+            val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", m.id)
+            FullSpaceStreamSpec(
+                uriStr = uri.toString(),
+                hostKey = hostKey,
+                ip = ip,
+                hostId = host.hostId,
+                hostName = host.name,
+                isUsbWired = host.isUsbWired || ip == "127.0.0.1",
+                port = host.port,
+                token = token,
+                type = "monitor",
+                id = m.id,
+                label = "Monitor ${m.id}: ${m.name}",
+                fps = selectedFps,
+                bitrate = selectedBitrateMbps * 1_000_000,
+                codec = selectedCodec,
+                srcWidth = m.width,
+                srcHeight = m.height,
+                isPrimary = m.isPrimary,
+                showPlacementOverlay = targetMonitors.size >= 2 && allMonitors.size >= 2,
+                overlayMonitorsJson = topoJson,
             )
         }
-        return arr.toString()
     }
 
     private fun openMonitorBatch(
@@ -5167,6 +5562,16 @@ class LauncherActivity : AppCompatActivity() {
             !StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "monitor", it.id))
         }
         if (pendingTargets.isEmpty()) return
+        if (FullSpaceSessionController.isFullSpaceActive) {
+            val h = currentHost
+            val tok = currentToken()
+            if (h != null && !tok.isNullOrEmpty()) {
+                val specs = buildFullSpaceSpecsForMonitors(ip, h, hostKey, tok, pendingTargets, allHostMonitors)
+                if (FullSpaceSessionController.openStreamBatchInFullSpace(specs, allHostMonitors)) {
+                    return
+                }
+            }
+        }
         val resultingCount = StreamWindowRegistry.openMonitorCountForHost(hostKey) + pendingTargets.size
         for (m in pendingTargets) {
             val lbl = "Monitor ${m.id}: ${m.name}"
@@ -5180,6 +5585,234 @@ class LauncherActivity : AppCompatActivity() {
                 batchResultingMonitorCount = resultingCount,
                 overlayMonitors = allHostMonitors,
             )
+        }
+    }
+
+    private fun writeTestStateDump() {
+        try {
+            val outDir = getExternalFilesDir(null) ?: filesDir
+            val outFile = java.io.File(outDir, "desk2xr_test_state.json")
+            val tmpFile = java.io.File(outDir, "desk2xr_test_state.json.tmp")
+            val tasksArr = org.json.JSONArray()
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            if (am != null) {
+                for (t in am.appTasks) {
+                    val info = try { t.taskInfo } catch (_: Exception) { null } ?: continue
+                    val vis = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S_V2) {
+                        info.isVisible
+                    } else {
+                        false
+                    }
+                    tasksArr.put(org.json.JSONObject().apply {
+                        put("taskId", info.taskId)
+                        put("isVisible", vis)
+                        put("baseComponent", info.baseIntent?.component?.className ?: "")
+                        put("dataUri", info.baseIntent?.dataString ?: "")
+                    })
+                }
+            }
+            val hostsArr = org.json.JSONArray()
+            for ((idx, h) in discoveredHosts.withIndex()) {
+                hostsArr.put(org.json.JSONObject().apply {
+                    put("index", idx)
+                    put("hostId", h.hostId)
+                    put("name", h.name)
+                    put("ip", h.ip)
+                })
+            }
+            val json = org.json.JSONObject().apply {
+                put("launcherVisible", isActivityVisible)
+                put("launcherTaskId", taskId)
+                put("currentHostKey", currentHostKey())
+                put("discoveredHosts", hostsArr)
+                put("knownMonitorsCount", lastMonitors.size)
+                put("knownHostsCount", knownMonitorsByHost.size)
+                put("appTasks", tasksArr)
+                put("outerFrameSizePx", outerFrameView?.let {
+                    org.json.JSONArray().put(it.width).put(it.height)
+                })
+                put("xr", FullSpaceSessionController.buildTestTelemetryJson(this@LauncherActivity))
+            }
+            tmpFile.writeText(json.toString(2), Charsets.UTF_8)
+            if (!tmpFile.renameTo(outFile)) {
+                outFile.writeText(json.toString(2), Charsets.UTF_8)
+                tmpFile.delete()
+            }
+            android.util.Log.i("Desk2XR-TestApi", "STATE_WRITTEN path=${outFile.absolutePath}")
+        } catch (t: Throwable) {
+            android.util.Log.w("Desk2XR-TestApi", "STATE_WRITE_FAILED: ${t.message}")
+        }
+    }
+
+    fun presentFullSpaceChromeMenu(menuOverlay: View, open: Boolean): Int {
+        if (isFinishing || isDestroyed) return 0
+        val host = fullSpaceChromeMenuHost ?: return 0
+        if (open) {
+            (menuOverlay.parent as? android.view.ViewGroup)?.let {
+                if (it !== host) it.removeView(menuOverlay)
+            }
+            if (menuOverlay.parent !== host) {
+                host.addView(
+                    menuOverlay,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            host.visibility = View.VISIBLE
+            host.bringToFront()
+        } else {
+            host.visibility = View.GONE
+        }
+        return host.width.takeIf { it > 0 } ?: (outerFrameView?.width ?: 1363)
+    }
+
+    fun openAppSettingsFromChrome() {
+        if (!isAppSettingsOpen) {
+            openAppSettings()
+        }
+    }
+
+    private fun updateFullSpaceControlUi() {
+        if (!::fullSpaceBtn.isInitialized) return
+        val s = AppI18n.s(this)
+        val inFull = FullSpaceSessionController.isFullSpaceActive
+        if (inFull) {
+            fullSpaceBtn.text = s.sidebarFullSpaceOnBtn
+            stylePillButton(fullSpaceBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
+        } else {
+            fullSpaceBtn.text = s.sidebarFullSpaceOffBtn
+            stylePillButton(fullSpaceBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+        }
+        window?.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(
+                if (inFull) Color.TRANSPARENT else Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE)
+            )
+        )
+        outerFrameView?.let { frame ->
+            val density = resources.displayMetrics.density
+            if (inFull) {
+                val cornerPx = 32f * density
+                frame.outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                    }
+                }
+                frame.clipToOutline = true
+                frame.foreground = SpatialPanelRimDrawable(density, cornerRadiusDp = 32f, strokeWidthDp = 1.5f)
+            } else {
+                frame.clipToOutline = false
+                frame.foreground = null
+            }
+        }
+    }
+
+    private fun recordHostMonitors(hostKey: String, monitors: List<MonitorItem>) {
+        if (hostKey.isNotEmpty() && monitors.isNotEmpty()) {
+            knownMonitorsByHost[hostKey] = monitors
+        }
+    }
+
+    fun getKnownMonitorsByHost(): Map<String, List<MonitorItem>> {
+        val out = HashMap<String, List<MonitorItem>>(knownMonitorsByHost)
+        val hk = currentHostKey()
+        if (hk.isNotEmpty() && lastMonitors.isNotEmpty()) {
+            out[hk] = lastMonitors
+        }
+        return out
+    }
+
+    fun captureRecycleSnapshot(): LauncherRecycleSnapshot = LauncherRecycleSnapshot(
+        currentHost = currentHost,
+        lastConnectedIp = lastConnectedIp,
+        lastMonitors = lastMonitors,
+        lastSources = lastSources,
+        lastDisplayState = lastDisplayState,
+        knownMonitorsByHost = getKnownMonitorsByHost(),
+    )
+
+    private fun applyRecycleSnapshotIfPresent(snap: LauncherRecycleSnapshot) {
+        knownMonitorsByHost.clear()
+        knownMonitorsByHost.putAll(snap.knownMonitorsByHost)
+        if (snap.currentHost != null) {
+            currentHost = snap.currentHost
+            isCurrentHostConnected = true
+            isInitialHostSearching = false
+            activatedSessionHostKeys.add(snap.currentHost.hostId.ifEmpty { snap.currentHost.ip })
+        }
+        if (snap.lastConnectedIp.isNotEmpty()) {
+            lastConnectedIp = snap.lastConnectedIp
+        }
+        lastMonitors = snap.lastMonitors
+        lastSources = snap.lastSources
+        lastDisplayState = snap.lastDisplayState
+        showOnboardingCard(false)
+        snap.lastDisplayState?.let { updateDisplayControlUi(it) }
+        val res = snap.lastSources
+        val ip = snap.lastConnectedIp
+        if (res != null && ip.isNotEmpty()) {
+            renderSources(ip, res)
+        }
+        updateBulkMonitorButton()
+        updateHostSelectorUi(connected = snap.currentHost != null)
+        refreshToggleStates()
+    }
+
+    fun reopenStreamsInHomeSpace(specs: List<FullSpaceStreamSpec>) {
+        val monitorCountByHost = HashMap<String, Int>()
+        for (s in specs) {
+            if (s.type == "monitor") {
+                monitorCountByHost[s.hostKey] = (monitorCountByHost[s.hostKey] ?: 0) + 1
+            }
+        }
+        for (spec in specs) {
+            val uri = Uri.parse(spec.uriStr)
+            if (StreamWindowRegistry.isOpen(this, uri)) continue
+            val (boundW, boundH) = if (spec.homeWindowWidthPx >= 480 && spec.homeWindowHeightPx >= 270) {
+                clampNativeBounds(spec.homeWindowWidthPx, spec.homeWindowHeightPx)
+            } else {
+                clampNativeBounds(spec.srcWidth, spec.srcHeight)
+            }
+            val hostMons = knownMonitorsByHost[spec.hostKey] ?: if (spec.hostKey == currentHostKey()) lastMonitors else emptyList()
+            val showOverlay = spec.type == "monitor" &&
+                (monitorCountByHost[spec.hostKey] ?: 0) >= 2 &&
+                hostMons.size >= 2
+            val seq = StreamWindowRegistry.markLaunching(uri)
+            val intent = Intent(this, StreamWindowActivity::class.java).apply {
+                data = uri
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra("launchSeq", seq)
+                putExtra("ip", spec.ip)
+                putExtra("hostId", spec.hostId)
+                putExtra("hostName", spec.hostName)
+                putExtra("isUsbWired", spec.isUsbWired)
+                putExtra("port", spec.port)
+                putExtra("token", spec.token)
+                putExtra("type", spec.type)
+                putExtra("id", spec.id)
+                putExtra("label", spec.label)
+                putExtra("fps", spec.fps)
+                putExtra("bitrate", spec.bitrate)
+                putExtra("codec", spec.codec)
+                putExtra("srcWidth", spec.srcWidth)
+                putExtra("srcHeight", spec.srcHeight)
+                putExtra("is_primary", spec.isPrimary)
+                putExtra("showPlacementOverlay", showOverlay)
+                if (hostMons.isNotEmpty()) {
+                    putExtra("hostTopologyJson", encodeOverlayMonitorsJson(hostMons))
+                }
+                if (showOverlay) {
+                    putExtra("overlayMonitorsJson", encodeOverlayMonitorsJson(hostMons))
+                }
+            }
+            val opts = android.app.ActivityOptions.makeBasic().apply {
+                launchBounds = android.graphics.Rect(0, 0, boundW, boundH)
+            }
+            try {
+                startActivity(intent, opts.toBundle())
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -5201,6 +5834,32 @@ class LauncherActivity : AppCompatActivity() {
         val alreadyOpenMons = StreamWindowRegistry.openMonitorCountForHost(hKey)
         val resultingMons = batchResultingMonitorCount ?: (if (type == "monitor") alreadyOpenMons + 1 else 0)
         val showPlacementOverlay = (type == "monitor" && resultingMons >= 2 && overlayMonitors.size >= 2)
+        if (FullSpaceSessionController.isFullSpaceActive) {
+            val spec = FullSpaceStreamSpec(
+                uriStr = uri.toString(),
+                hostKey = hKey,
+                ip = liveIp,
+                hostId = currentHost?.hostId ?: "",
+                hostName = currentHost?.name ?: "",
+                isUsbWired = currentHost?.isUsbWired == true || liveIp == "127.0.0.1",
+                port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT,
+                token = token,
+                type = type,
+                id = id,
+                label = label,
+                fps = selectedFps,
+                bitrate = selectedBitrateMbps * 1_000_000,
+                codec = selectedCodec,
+                srcWidth = srcW,
+                srcHeight = srcH,
+                isPrimary = type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true,
+                showPlacementOverlay = showPlacementOverlay,
+                overlayMonitorsJson = if (overlayMonitors.isNotEmpty()) encodeOverlayMonitorsJson(overlayMonitors) else null,
+            )
+            if (FullSpaceSessionController.openStreamPanel(spec, overlayMonitors)) {
+                return
+            }
+        }
         val (boundW, boundH) = clampNativeBounds(srcW, srcH)
         val seq = StreamWindowRegistry.markLaunching(uri)
         val intent = Intent(this, StreamWindowActivity::class.java).apply {
@@ -5223,6 +5882,9 @@ class LauncherActivity : AppCompatActivity() {
             putExtra("srcHeight", srcH)
             putExtra("is_primary", type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true)
             putExtra("showPlacementOverlay", showPlacementOverlay)
+            if (overlayMonitors.isNotEmpty()) {
+                putExtra("hostTopologyJson", encodeOverlayMonitorsJson(overlayMonitors))
+            }
             if (showPlacementOverlay) {
                 putExtra("overlayMonitorsJson", encodeOverlayMonitorsJson(overlayMonitors))
             }

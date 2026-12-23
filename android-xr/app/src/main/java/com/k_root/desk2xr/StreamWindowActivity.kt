@@ -1,12 +1,15 @@
 package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
@@ -32,7 +35,9 @@ import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -64,10 +69,239 @@ import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.sqrt
 
-class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
+data class StreamLaunchParams(
+    val launchSeq: Long,
+    val uriStr: String,
+    val ip: String,
+    val hostId: String,
+    val hostName: String,
+    val port: Int,
+    val token: String,
+    val type: String,
+    val id: String,
+    val label: String,
+    val isPrimary: Boolean,
+    val fps: Int,
+    val bitrate: Int,
+    val codec: String,
+    val srcWidth: Int,
+    val srcHeight: Int,
+    val isUsbWired: Boolean,
+    val hostTopologyJson: String?,
+    val showPlacementOverlay: Boolean,
+    val overlayMonitorsJson: String?,
+    val wasRestoredFromKill: Boolean = false,
+) {
+    companion object {
+        fun fromIntent(intent: Intent, wasRestoredFromKill: Boolean): StreamLaunchParams {
+            val ip = intent.getStringExtra("ip") ?: ""
+            val hostId = intent.getStringExtra("hostId") ?: ""
+            val hostKey = hostId.ifEmpty { ip }
+            val srcType = intent.getStringExtra("type") ?: "monitor"
+            val srcId = intent.getStringExtra("id") ?: "0"
+            val uriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
+            return StreamLaunchParams(
+                launchSeq = intent.getLongExtra("launchSeq", 0L),
+                uriStr = uriStr,
+                ip = ip,
+                hostId = hostId,
+                hostName = intent.getStringExtra("hostName") ?: "",
+                port = intent.getIntExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT),
+                token = intent.getStringExtra("token") ?: "",
+                type = srcType,
+                id = srcId,
+                label = intent.getStringExtra("label") ?: "$srcType:$srcId",
+                isPrimary = intent.getBooleanExtra("is_primary", false),
+                fps = intent.getIntExtra("fps", 72),
+                bitrate = intent.getIntExtra("bitrate", 50_000_000),
+                codec = intent.getStringExtra("codec") ?: "h264",
+                srcWidth = intent.getIntExtra("srcWidth", 1920),
+                srcHeight = intent.getIntExtra("srcHeight", 1080),
+                isUsbWired = intent.getBooleanExtra("isUsbWired", ip == "127.0.0.1") || ip == "127.0.0.1",
+                hostTopologyJson = intent.getStringExtra("hostTopologyJson") ?: intent.getStringExtra("overlayMonitorsJson"),
+                showPlacementOverlay = intent.getBooleanExtra("showPlacementOverlay", false),
+                overlayMonitorsJson = intent.getStringExtra("overlayMonitorsJson"),
+                wasRestoredFromKill = wasRestoredFromKill,
+            )
+        }
+
+        fun fromFullSpaceSpec(
+            spec: FullSpaceStreamSpec,
+            launchSeq: Long,
+            resolvedTopology: List<MonitorItem>,
+        ): StreamLaunchParams {
+            val topoJson = if (resolvedTopology.isNotEmpty()) {
+                FullSpaceSessionController.encodeMonitorsTopologyJson(resolvedTopology)
+            } else {
+                spec.overlayMonitorsJson
+            }
+            return StreamLaunchParams(
+                launchSeq = launchSeq,
+                uriStr = spec.uriStr,
+                ip = spec.ip,
+                hostId = spec.hostId,
+                hostName = spec.hostName,
+                port = spec.port,
+                token = spec.token,
+                type = spec.type,
+                id = spec.id,
+                label = spec.label,
+                isPrimary = spec.isPrimary,
+                fps = spec.fps,
+                bitrate = spec.bitrate,
+                codec = spec.codec,
+                srcWidth = spec.srcWidth,
+                srcHeight = spec.srcHeight,
+                isUsbWired = spec.isUsbWired,
+                hostTopologyJson = topoJson,
+                showPlacementOverlay = spec.showPlacementOverlay,
+                overlayMonitorsJson = spec.overlayMonitorsJson,
+                wasRestoredFromKill = false,
+            )
+        }
+    }
+}
+
+open class StreamWindowActivity : AppCompatActivity() {
+    internal var session: StreamPanelSession? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val params = StreamLaunchParams.fromIntent(intent, wasRestoredFromKill = (savedInstanceState != null))
+        val s = StreamPanelSession(
+            hostActivity = this,
+            isFullSpacePanel = false,
+            params = params,
+            ownerHomeActivity = this,
+        )
+        session = s
+        if (!s.start()) {
+            return
+        }
+        setContentView(s.rootView)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        session?.onHostStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        session?.onHostResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        session?.onHostPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        session?.onHostStop()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        session?.dispose()
+        session = null
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        session?.onHostWindowFocusChanged(hasFocus)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (session?.dispatchKeyEvent(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (session?.dispatchGenericMotionEvent(event) == true) return true
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == StreamPanelSession.REQ_RECORD_AUDIO_VOICE_DECK &&
+            grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            session?.onRecordAudioPermissionGranted()
+        }
+    }
+}
+
+class StreamPanelSession(
+    val hostActivity: AppCompatActivity,
+    val isFullSpacePanel: Boolean,
+    private val params: StreamLaunchParams,
+    val ownerHomeActivity: StreamWindowActivity? = null,
+) : SurfaceHolder.Callback {
+
+    val isEmbeddedInFullSpacePanel: Boolean get() = isFullSpacePanel
+
+    private val appContext: Context get() = hostActivity.applicationContext
+    private val applicationContext: Context get() = hostActivity.applicationContext
+    private val resources get() = hostActivity.resources
+    private val mainExecutor get() = hostActivity.mainExecutor
+    internal val isFinishing: Boolean get() = isDisposed || hostActivity.isFinishing
+    internal val isDestroyed: Boolean get() = isDisposed || hostActivity.isDestroyed
+    internal val isChangingConfigurations: Boolean get() = ownerHomeActivity?.isChangingConfigurations == true
+    val taskId: Int get() = ownerHomeActivity?.taskId ?: -1
+
+    @Volatile
+    var isDisposed: Boolean = false
+        private set
+
+    private val disposedOnce = AtomicBoolean(false)
+
+    val isAlive: Boolean
+        get() = !isDisposed && !hostActivity.isFinishing && !hostActivity.isDestroyed
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun runOnUiThread(block: () -> Unit) = runOnMain(block)
+
+    private fun hasWindowFocus(): Boolean =
+        if (isFullSpacePanel) {
+            ::rootFrame.isInitialized && rootFrame.hasWindowFocus()
+        } else {
+            ownerHomeActivity?.hasWindowFocus() == true
+        }
+
+    private fun getSharedPreferences(name: String, mode: Int) =
+        hostActivity.getSharedPreferences(name, mode)
+
+    private fun getSystemService(name: String) =
+        hostActivity.getSystemService(name)
+
+    private fun checkSelfPermission(permission: String) =
+        hostActivity.checkSelfPermission(permission)
+
+    val rootView: FrameLayout
+        get() = rootFrame
+
+    fun closeSelfWindow() {
+        if (isFullSpacePanel) {
+            if (streamUriStr.isNotEmpty()) {
+                FullSpaceSessionController.disposePanelOnly(streamUriStr)
+            }
+            dispose()
+        } else {
+            ownerHomeActivity?.finishAndRemoveTask()
+        }
+    }
 
     companion object {
-        private const val REQ_RECORD_AUDIO_VOICE_DECK = 1002
+        const val REQ_RECORD_AUDIO_VOICE_DECK = 1002
         private val rawKeyPacerHandler: Handler by lazy {
             val ht = android.os.HandlerThread("Desk2XR-RawKeyPacer", Process.THREAD_PRIORITY_URGENT_DISPLAY)
             ht.isDaemon = true
@@ -77,13 +311,17 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private lateinit var rootFrame: FrameLayout
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var videoView: View
+    private var surfaceView: SurfaceView? = null
+    private var textureView: TextureView? = null
+    private var ownedTextureSurface: Surface? = null
     private lateinit var imeCatcher: EditText
     private var settingsPageCtrl: MonitorSettingsPageController? = null
     private var settingsMonitorItem: MonitorItem? = null
 
     private var streamWaitBanner: TextView? = null
     private var placementOverlayView: View? = null
+    private var fullSpaceChromeMenuHost: FrameLayout? = null
     private var quickDeckWrap: FrameLayout? = null
     private var quickDeckRow: LinearLayout? = null
     private val deckPills = ArrayList<TextView>()
@@ -107,6 +345,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var placementOverlayActive = false
     private var placementOverlayDismissing = false
     private var overlayMonitorBoxes: List<OverlayMonitorBox> = emptyList()
+    private var hostTopologyJson: String? = null
     private val hasRenderedFirstFrame = AtomicBoolean(false)
     private val streamDisconnectedOverlay = AtomicBoolean(false)
     private var cachedNullPointerIcon: PointerIcon? = null
@@ -186,6 +425,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     var isActivityStarted: Boolean = false
         private set
+    private var groupPlacementVisualActive = false
+    private var groupPlacementBanner: LinearLayout? = null
 
     @Volatile
     var stoppedAtUptimeMs: Long = 0L
@@ -301,62 +542,73 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var wasRestoredFromKill = false
     private var launchSeq = 0L
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        wasRestoredFromKill = (savedInstanceState != null)
-        launchSeq = intent.getLongExtra("launchSeq", 0L)
-        hostIp = intent.getStringExtra("ip") ?: ""
-        hostId = intent.getStringExtra("hostId") ?: ""
+    fun start(): Boolean {
+        wasRestoredFromKill = params.wasRestoredFromKill
+        launchSeq = params.launchSeq
+        hostIp = params.ip
+        hostId = params.hostId
         hostKey = hostId.ifEmpty { hostIp }
-        hostName = intent.getStringExtra("hostName") ?: ""
-        hostPort = intent.getIntExtra("port", Desk2XRProtocol.DEFAULT_TCP_PORT)
-        token = intent.getStringExtra("token") ?: ""
-        srcType = intent.getStringExtra("type") ?: "monitor"
-        srcId = intent.getStringExtra("id") ?: "0"
-        srcLabel = intent.getStringExtra("label") ?: "$srcType:$srcId"
-        isPrimaryMonitorHint = intent.getBooleanExtra("is_primary", false)
-        reqFps = intent.getIntExtra("fps", 72)
-        reqBitrate = intent.getIntExtra("bitrate", 50_000_000)
-        reqCodec = intent.getStringExtra("codec") ?: "h264"
-        initSrcW = intent.getIntExtra("srcWidth", 1920)
-        initSrcH = intent.getIntExtra("srcHeight", 1080)
-        currentIsUsb = intent.getBooleanExtra("isUsbWired", hostIp == "127.0.0.1") || hostIp == "127.0.0.1"
-        touchInputEnabled = MonitorControlPrefs.isTouchEnabled(this, srcType, srcId, hostKey)
-        preferTouchMode = MonitorControlPrefs.isPreferTouchMode(this, srcType, srcId, hostKey)
-        aspectRatioLocked = MonitorControlPrefs.isAspectLocked(this, srcType, srcId, hostKey)
-        quickDeckEnabled = MonitorControlPrefs.isQuickDeckEnabled(this, srcType, srcId, hostKey)
-        streamUriStr = intent.dataString ?: StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString()
+        hostName = params.hostName
+        hostPort = params.port
+        token = params.token
+        srcType = params.type
+        srcId = params.id
+        srcLabel = params.label
+        isPrimaryMonitorHint = params.isPrimary
+        reqFps = params.fps
+        reqBitrate = params.bitrate
+        reqCodec = params.codec
+        initSrcW = params.srcWidth
+        initSrcH = params.srcHeight
+        currentIsUsb = params.isUsbWired || hostIp == "127.0.0.1"
+        touchInputEnabled = MonitorControlPrefs.isTouchEnabled(hostActivity, srcType, srcId, hostKey)
+        preferTouchMode = MonitorControlPrefs.isPreferTouchMode(hostActivity, srcType, srcId, hostKey)
+        aspectRatioLocked = MonitorControlPrefs.isAspectLocked(hostActivity, srcType, srcId, hostKey)
+        quickDeckEnabled = MonitorControlPrefs.isQuickDeckEnabled(hostActivity, srcType, srcId, hostKey)
+        streamUriStr = params.uriStr.ifEmpty { StreamWindowRegistry.buildUri(hostKey, srcType, srcId).toString() }
         if (hostIp.isEmpty() || token.isEmpty()) {
-            finishAndRemoveTask()
-            return
+            closeSelfWindow()
+            return false
         }
+        hostTopologyJson = params.hostTopologyJson ?: params.overlayMonitorsJson
         val wantPlacementOverlay = !wasRestoredFromKill &&
             srcType == "monitor" &&
-            intent.getBooleanExtra("showPlacementOverlay", false)
+            params.showPlacementOverlay
         if (wantPlacementOverlay) {
-            overlayMonitorBoxes = parseOverlayMonitorsJson(intent.getStringExtra("overlayMonitorsJson"))
+            overlayMonitorBoxes = parseOverlayMonitorsJson(params.overlayMonitorsJson)
             placementOverlayActive = overlayMonitorBoxes.size >= 2 && overlayMonitorBoxes.any { it.id == srcId }
         }
-        title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
+        if (!isFullSpacePanel) {
+            ownerHomeActivity?.title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
+        } else {
+            isActivityStarted = true
+            stoppedAtUptimeMs = 0L
+        }
 
         StreamWindowRegistry.register(streamUriStr, this, launchSeq)
         StreamWindowRegistry.addListener(multiPcBorderListener)
         StreamWindowRegistry.addDeckListener(deckStateListener)
         AudioBridge.addListener(audioDeckListener)
         PcKeyboardBridge.addListener(kbBridgeCursorListener)
-        ClipboardSyncCoordinator.init(this)
-        PcKeyboardBridge.init(this)
-        PcKeyboardBridge.ensureRestoredIfInactive(this)
+        ClipboardSyncCoordinator.init(hostActivity)
+        PcKeyboardBridge.init(hostActivity)
+        PcKeyboardBridge.ensureRestoredIfInactive(hostActivity)
         buildUi()
         updateMultiPcBorderUi()
-        applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true) {
-            if (initSrcW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
-                requestXrSpatialPixelSize(initSrcW, initSrcH)
+        if (!isFullSpacePanel) {
+            applyXrPreferredAspectRatio(initSrcW, initSrcH, aspectRatioLocked, snapNowIfUnlocked = true) {
+                if (initSrcW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                    requestXrSpatialPixelSize(initSrcW, initSrcH)
+                }
             }
+            requestXrSpatialPixelSize(initSrcW, initSrcH)
+            suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
+            mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(hostActivity) }, 1200)
+        } else {
+            suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
+            setGroupPlacementVisualMode(FullSpaceSessionController.isGroupPlacementActiveForUri(streamUriStr))
         }
-        requestXrSpatialPixelSize(initSrcW, initSrcH)
-        suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
-        mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(this) }, 1200)
+        return true
     }
 
     fun hostKeyForRegistry(): String = hostKey.ifEmpty { hostIp }
@@ -371,6 +623,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         placementOverlayActive && !placementOverlayDismissing && placementOverlayView?.visibility == View.VISIBLE
 
     fun updateOverlayMonitorLayout(monitors: List<MonitorItem>) {
+        if (monitors.isNotEmpty()) {
+            hostTopologyJson = FullSpaceSessionController.encodeMonitorsTopologyJson(monitors)
+        }
         if (!isPlacementOverlayShowing()) return
         val next = monitors.mapNotNull { m ->
             if (m.id.isNotEmpty() && m.width > 0 && m.height > 0) {
@@ -415,6 +670,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun computeMultiPcBorderPx(): Int {
         val density = resources.displayMetrics.density
+        if (isEmbeddedInFullSpacePanel) {
+            return (8.5f * density).toInt().coerceIn(8, 12)
+        }
         val minPx = (7f * density).toInt().coerceAtLeast(7)
         val maxPx = (17f * density).toInt().coerceAtLeast(minPx)
         val w = if (::rootFrame.isInitialized && rootFrame.width > 0) rootFrame.width else initSrcW
@@ -425,19 +683,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun updateMultiPcBorderUi() {
         if (!::rootFrame.isInitialized || isFinishing || isDestroyed) return
-        rootFrame.setBackgroundColor(Color.BLACK)
+        val fullSpaceRim = isEmbeddedInFullSpacePanel
+        rootFrame.setBackgroundColor(if (fullSpaceRim) Color.TRANSPARENT else Color.BLACK)
         val pad = computeMultiPcBorderPx()
         if (rootFrame.paddingLeft != pad || rootFrame.paddingTop != pad ||
             rootFrame.paddingRight != pad || rootFrame.paddingBottom != pad) {
             rootFrame.setPadding(pad, pad, pad, pad)
             updateSurfaceAspectRatio()
         }
-        val showBorder = HostColorStore.isMultiPcBorderEnabled(this) &&
+        val showBorder = HostColorStore.isMultiPcBorderEnabled(hostActivity) &&
             StreamWindowRegistry.activeHostKeys().size >= 2
-        val accent = HostColorStore.colorIntForHost(this, hostKeyForRegistry())
+        val accent = HostColorStore.colorIntForHost(hostActivity, hostKeyForRegistry())
         val density = resources.displayMetrics.density
         val existing = rootFrame.foreground as? MultiPcBorderDrawable
-        if (existing != null && existing.accentColor == accent && existing.isColored == showBorder) {
+        if (existing != null && existing.accentColor == accent && existing.isColored == showBorder && existing.drawXrSystemRim == fullSpaceRim) {
             existing.padPx = pad
             existing.invalidateSelf()
         } else {
@@ -446,22 +705,82 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 showBorder,
                 pad,
                 density,
-                { if (::surfaceView.isInitialized) surfaceView else null },
-                { quickDeckWrap }
+                { if (::videoView.isInitialized) videoView else null },
+                { quickDeckWrap },
+                drawXrSystemRim = fullSpaceRim,
             )
         }
     }
 
-    override fun onStart() {
-        super.onStart()
+    fun onHostStart() {
         isActivityStarted = true
         stoppedAtUptimeMs = 0L
         mainHandler.removeCallbacks(evictionCheckRunnable)
     }
 
-    override fun onResume() {
-        super.onResume()
+    fun onHostResume() {
         updateMultiPcBorderUi()
+        if (isFullSpacePanel) {
+            setGroupPlacementVisualMode(FullSpaceSessionController.isGroupPlacementActiveForUri(streamUriStr))
+        }
+    }
+
+    fun setGroupPlacementVisualMode(active: Boolean) {
+        val apply = {
+            groupPlacementVisualActive = active
+            if (active) {
+                releaseLocalWindowHeldInputs(cancelTouchAndMouse = true)
+            }
+            if (::rootFrame.isInitialized) {
+                rootFrame.alpha = if (active) 0.62f else 1.0f
+            }
+            if (::videoView.isInitialized) {
+                videoView.alpha = if (active) 0.58f else if (streamDisconnectedOverlay.get()) 0.45f else 1.0f
+            }
+            if (active && ::rootFrame.isInitialized) {
+                val s = AppI18n.s(hostActivity)
+                val banner = groupPlacementBanner ?: LinearLayout(hostActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    isClickable = false
+                    isFocusable = false
+                    val accent = HostColorStore.colorIntForHost(hostActivity, hostKeyForRegistry())
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#DD141820"))
+                        cornerRadius = dp(18).toFloat()
+                        setStroke(dp(2), accent)
+                    }
+                    setPadding(dp(28), dp(18), dp(28), dp(18))
+                    addView(TextView(hostActivity).apply {
+                        text = s.groupMoveBannerTitle
+                        textSize = 22f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#F8FAFC"))
+                        gravity = Gravity.CENTER
+                    })
+                    addView(TextView(hostActivity).apply {
+                        text = s.groupMoveBannerSub
+                        textSize = 14f
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        gravity = Gravity.CENTER
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER
+                    )
+                }.also {
+                    groupPlacementBanner = it
+                    rootFrame.addView(it)
+                }
+                banner.visibility = View.VISIBLE
+                banner.bringToFront()
+            } else {
+                groupPlacementBanner?.visibility = View.GONE
+            }
+        }
+        runOnMain(apply)
     }
 
     fun matchesHostKey(targetKey: String): Boolean {
@@ -484,7 +803,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             token = newToken
         }
         pendingHandover = true
-        notifyStatsChanged(AppI18n.s(this).streamSwitchingRoute)
+        notifyStatsChanged(AppI18n.s(hostActivity).streamSwitchingRoute)
         Thread {
             try { streamSocket?.close() } catch (_: Exception) {}
         }.start()
@@ -493,7 +812,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun persistHostCodecFallback(fallbackCodec: String) {
         reqCodec = fallbackCodec
         if (hostKey.isNotEmpty()) {
-            getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
+            getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
                 .edit()
                 .putString("selected_codec_$hostKey", fallbackCodec)
                 .apply()
@@ -521,13 +840,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (viGEmPromptShown || stopFlag.get() || isFinishing || isDestroyed) return@post
             if (hostIp.isEmpty() || token.isEmpty()) return@post
             viGEmPromptShown = true
-            val s = AppI18n.s(this)
-            MaterialAlertDialogBuilder(this)
+            val s = AppI18n.s(hostActivity)
+            MaterialAlertDialogBuilder(hostActivity)
                 .setTitle(s.vigemInstallDialogTitle)
                 .setMessage(s.vigemInstallDialogBody)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(s.vigemInstallNowBtn) { _, _ ->
-                    Toast.makeText(this, s.vigemInstallLaunching, Toast.LENGTH_LONG).show()
+                    Toast.makeText(hostActivity, s.vigemInstallLaunching, Toast.LENGTH_LONG).show()
                     val ipSnap = hostIp
                     val portSnap = hostPort
                     val tokSnap = token
@@ -540,7 +859,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                         mainHandler.post {
                             if (!isFinishing && !isDestroyed) {
-                                Toast.makeText(this@StreamWindowActivity, msg, Toast.LENGTH_LONG).show()
+                                Toast.makeText(hostActivity, msg, Toast.LENGTH_LONG).show()
                             }
                         }
                     }.apply { isDaemon = true; start() }
@@ -557,35 +876,34 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         StreamWindowRegistry.clearActiveMouseDragStream(this)
     }
 
-    override fun onPause() {
-        super.onPause()
+    fun onHostPause() {
         cancelCrossMonitorMouseDrag()
         releaseLocalWindowHeldInputs(cancelTouchAndMouse = true)
         pushWindowFocusState(forceUnfocused = true)
     }
 
-    override fun onStop() {
-        super.onStop()
+    fun onHostStop() {
         isActivityStarted = false
         stoppedAtUptimeMs = SystemClock.uptimeMillis()
         mainHandler.removeCallbacks(evictionCheckRunnable)
-        if (!isFinishing && !isDestroyed && !isChangingConfigurations) {
+        if (!isFullSpacePanel && !isFinishing && !isDestroyed && !isChangingConfigurations) {
             mainHandler.postDelayed(evictionCheckRunnable, 450L)
         }
     }
 
     private fun checkAndAutoCloseIfEvicted() {
-        if (isActivityStarted || isFinishing || isDestroyed || isChangingConfigurations) return
+        if (isFullSpacePanel || isActivityStarted || isFinishing || isDestroyed || isChangingConfigurations) return
         if (StreamWindowRegistry.shouldAutoCloseStoppedStream(this)) {
             android.util.Log.i("Desk2XR", "Auto-closing evicted/minimized XR stream window: $streamUriStr")
             if (!StreamWindowRegistry.close(applicationContext, android.net.Uri.parse(streamUriStr))) {
-                finishAndRemoveTask()
+                closeSelfWindow()
             }
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
+    fun dispose() {
+        if (!disposedOnce.compareAndSet(false, true)) return
+        isDisposed = true
         stopFlag.set(true)
         isActivityStarted = false
         mainHandler.removeCallbacks(evictionCheckRunnable)
@@ -614,6 +932,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         try { streamSocket?.close() } catch (_: Exception) {}
         releaseCodec()
+        try { ownedTextureSurface?.release() } catch (_: Throwable) {}
+        ownedTextureSurface = null
+        surfaceReady = false
+        currentSurface = null
         updateLowLatencyWifiLock(false)
     }
 
@@ -671,8 +993,122 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         )
     }
 
+    fun buildTestTelemetryJson(): org.json.JSONObject = org.json.JSONObject().apply {
+        put("uri", streamUriStr)
+        put("hostKey", hostKeyForRegistry())
+        put("type", srcType)
+        put("id", srcId)
+        put("label", srcLabel)
+        put("embeddedInFullSpace", isEmbeddedInFullSpacePanel)
+        put("activityStarted", isActivityStarted)
+        put("surfaceReady", surfaceReady)
+        put("hasFirstFrame", hasRenderedFirstFrame.get())
+        put("renderedFrames", renderedFrames.get())
+        put("codecWidth", codecWidth)
+        put("codecHeight", codecHeight)
+        put("windowWidthPx", if (::rootFrame.isInitialized) rootFrame.width else 0)
+        put("windowHeightPx", if (::rootFrame.isInitialized) rootFrame.height else 0)
+        put("taskId", taskId)
+        put("isWindowVisible", if (isFullSpacePanel) (::rootFrame.isInitialized && rootFrame.visibility == View.VISIBLE) else (ownerHomeActivity?.window?.decorView?.visibility == View.VISIBLE))
+    }
+
+    fun buildSnapshotSpec(): FullSpaceStreamSpec {
+        val resolvedUri = streamUriStr.ifEmpty { StreamWindowRegistry.buildUri(hostKeyForRegistry(), srcType, srcId).toString() }
+        val (homeW, homeH) = if (!isEmbeddedInFullSpacePanel && ::rootFrame.isInitialized && rootFrame.width > 0 && rootFrame.height > 0) {
+            rootFrame.width to rootFrame.height
+        } else {
+            FullSpaceSessionController.getSavedHomeBoundsForUri(resolvedUri) ?: (0 to 0)
+        }
+        return FullSpaceStreamSpec(
+            uriStr = resolvedUri,
+            hostKey = hostKeyForRegistry(),
+            ip = hostIp,
+            hostId = hostId,
+            hostName = hostName,
+            isUsbWired = currentIsUsb,
+            port = hostPort,
+            token = token,
+            type = srcType,
+            id = srcId,
+            label = srcLabel,
+            fps = reqFps,
+            bitrate = reqBitrate,
+            codec = reqCodec,
+            srcWidth = if (codecWidth > 0) codecWidth else initSrcW,
+            srcHeight = if (codecHeight > 0) codecHeight else initSrcH,
+            isPrimary = isPrimaryMonitorHint,
+            overlayMonitorsJson = hostTopologyJson,
+            homeWindowWidthPx = homeW,
+            homeWindowHeightPx = homeH,
+        )
+    }
+
+    fun openMonitorSettingsFromChrome() {
+        val existing = settingsMonitorItem
+        if (existing != null) {
+            showSettingsOverlay(existing)
+            return
+        }
+        val fallback = MonitorItem(
+            id = srcId,
+            name = srcLabel,
+            device = srcId,
+            x = 0,
+            y = 0,
+            width = if (codecWidth > 0) codecWidth else initSrcW,
+            height = if (codecHeight > 0) codecHeight else initSrcH,
+            refreshHz = reqFps.coerceAtLeast(30),
+            dpiPercent = 100,
+            isPrimary = isPrimaryMonitorHint,
+            isVirtual = srcId.startsWith("VIRTUAL"),
+        )
+        showSettingsOverlay(fallback)
+        Thread {
+            try {
+                val res = Desk2XRProtocol.fetchSources(hostIp, hostPort, token)
+                val live = res.monitors.firstOrNull { it.id == srcId || it.device == srcId }
+                if (live != null) {
+                    refreshSettingsOverlayIfOpen(res.monitors)
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
     fun isSettingsOverlayVisible(): Boolean =
         settingsPageCtrl?.rootView?.visibility == View.VISIBLE
+
+    fun isChromeMenuOverlayVisible(): Boolean =
+        fullSpaceChromeMenuHost?.visibility == View.VISIBLE
+
+    fun presentFullSpaceChromeMenu(menuOverlay: View, open: Boolean): Int {
+        if (isFinishing || isDestroyed) return 0
+        val host = fullSpaceChromeMenuHost ?: return 0
+        if (open) {
+            (menuOverlay.parent as? android.view.ViewGroup)?.let {
+                if (it !== host) it.removeView(menuOverlay)
+            }
+            if (menuOverlay.parent !== host) {
+                host.addView(
+                    menuOverlay,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+            dismissPlacementOverlay()
+            releaseLocalWindowHeldInputs(cancelTouchAndMouse = true)
+            host.visibility = View.VISIBLE
+            host.bringToFront()
+            pushWindowFocusState(forceUnfocused = true)
+            refreshSurfacePointerIcon()
+        } else {
+            host.visibility = View.GONE
+            refreshSurfacePointerIcon()
+        }
+        return host.width.takeIf { it > 0 } ?: rootFrame.width
+    }
 
     fun showSettingsOverlay(monitor: MonitorItem) {
         mainHandler.post {
@@ -740,8 +1176,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     it.text = if (hostName.isNotEmpty()) "[$hostName] $line" else line
                     if (it.visibility != View.VISIBLE) it.visibility = View.VISIBLE
                 }
-                if (::surfaceView.isInitialized) {
-                    surfaceView.alpha = if (streamDisconnectedOverlay.get()) 0.45f else 1.0f
+                if (::videoView.isInitialized) {
+                    videoView.alpha = if (groupPlacementVisualActive) 0.58f else if (streamDisconnectedOverlay.get()) 0.45f else 1.0f
                 }
             }
             if (isSettingsOverlayVisible()) {
@@ -760,7 +1196,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setTouchEnabledFromControl(enabled: Boolean) {
         mainHandler.post {
             touchInputEnabled = enabled
-            MonitorControlPrefs.setTouchEnabled(this, srcType, srcId, enabled, hostKey)
+            MonitorControlPrefs.setTouchEnabled(hostActivity, srcType, srcId, enabled, hostKey)
             if (srcType == "monitor" && srcId.startsWith("VIRTUAL")) {
                 HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
             }
@@ -783,7 +1219,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setPreferTouchModeFromControl(preferTouch: Boolean) {
         mainHandler.post {
             preferTouchMode = preferTouch
-            MonitorControlPrefs.setPreferTouchMode(this, srcType, srcId, preferTouch, hostKey)
+            MonitorControlPrefs.setPreferTouchMode(hostActivity, srcType, srcId, preferTouch, hostKey)
             if (srcType == "monitor" && srcId.startsWith("VIRTUAL")) {
                 HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
             }
@@ -799,7 +1235,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setAspectLockedFromControl(locked: Boolean) {
         mainHandler.post {
             aspectRatioLocked = locked
-            MonitorControlPrefs.setAspectLocked(this, srcType, srcId, locked, hostKey)
+            MonitorControlPrefs.setAspectLocked(hostActivity, srcType, srcId, locked, hostKey)
             if (srcType == "monitor" && srcId.startsWith("VIRTUAL")) {
                 HostDisplayProfileStore.updateVirtualMonitorInputPrefs(applicationContext, hostKey, srcId)
             }
@@ -839,7 +1275,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     fun setQuickDeckEnabledFromControl(enabled: Boolean) {
         mainHandler.post {
             quickDeckEnabled = enabled
-            MonitorControlPrefs.setQuickDeckEnabled(this, srcType, srcId, enabled, hostKey)
+            MonitorControlPrefs.setQuickDeckEnabled(hostActivity, srcType, srcId, enabled, hostKey)
             quickDeckWrap?.visibility = if (enabled && isMonitorStream()) View.VISIBLE else View.GONE
             updateSurfaceAspectRatio()
             updateQuickDeckButtonsUi()
@@ -946,9 +1382,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun triggerVoiceTypingFromDeck() {
-        if (AuraVoiceTypingController.isInterceptWinHEnabled(this)) {
+        if (AuraVoiceTypingController.isInterceptWinHEnabled(hostActivity)) {
             AuraVoiceTypingController.launch(
-                context = this,
+                context = hostActivity,
                 hostIp = hostIp,
                 hostPort = hostPort,
                 hostToken = token,
@@ -962,7 +1398,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             return
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO_VOICE_DECK)
+            hostActivity.requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO_VOICE_DECK)
             return
         }
         if (hostIp.isNotEmpty() && token.isNotEmpty()) {
@@ -977,7 +1413,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 hostId = hk,
                 hostName = hostName,
             )
-            Toast.makeText(this, AppI18n.s(this).voiceTypingMicEnabledToast, Toast.LENGTH_SHORT).show()
+            Toast.makeText(hostActivity, AppI18n.s(hostActivity).voiceTypingMicEnabledToast, Toast.LENGTH_SHORT).show()
             updateQuickDeckButtonsUi()
             mainHandler.postDelayed({
                 if (!stopFlag.get() && !isFinishing && !isDestroyed) {
@@ -989,14 +1425,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_RECORD_AUDIO_VOICE_DECK &&
-            grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        ) {
-            triggerVoiceTypingFromDeck()
-        }
+    fun onRecordAudioPermissionGranted() {
+        triggerVoiceTypingFromDeck()
     }
 
     private fun handleModifierPillTap(bit: Int) {
@@ -1083,14 +1513,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun updateQuickDeckButtonsUi() {
         val st = StreamWindowRegistry.getHostDeckState(hostKeyForRegistry())
-        val s = AppI18n.s(this)
+        val s = AppI18n.s(hostActivity)
         styleDeckPill(deckCtrlBtn, "Ctrl", (st.latched and Desk2XRProtocol.MOD_CTRL) != 0, (st.locked and Desk2XRProtocol.MOD_CTRL) != 0)
         styleDeckPill(deckShiftBtn, "Shift", (st.latched and Desk2XRProtocol.MOD_SHIFT) != 0, (st.locked and Desk2XRProtocol.MOD_SHIFT) != 0)
         styleDeckPill(deckAltBtn, "Alt", (st.latched and Desk2XRProtocol.MOD_ALT) != 0, (st.locked and Desk2XRProtocol.MOD_ALT) != 0)
         styleDeckPill(deckWinBtn, "Win", (st.latched and Desk2XRProtocol.MOD_WIN) != 0, (st.locked and Desk2XRProtocol.MOD_WIN) != 0)
         styleDeckPill(deckRightClickBtn, s.quickDeckRightClickBtn, rightClickArmed)
         styleDeckPill(deckAltTabBtn, "Alt+Tab", st.altTab)
-        val voiceActive = AuraVoiceTypingController.isInterceptWinHEnabled(this) ||
+        val voiceActive = AuraVoiceTypingController.isInterceptWinHEnabled(hostActivity) ||
             AudioBridge.isMicOn(hostKeyForRegistry())
         styleDeckPill(deckVoiceBtn, s.quickDeckVoiceBtn, voiceActive)
     }
@@ -1112,7 +1542,42 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
     }
 
+    fun handleProxySoftKeyboardText(text: String) {
+        if (text.isEmpty() || !touchInputEnabled || isSettingsOverlayVisible()) return
+        if (text.length >= 2 || text.any { it.code > 0x7F }) {
+            sendAtomicTextToHost(text)
+        } else {
+            for (i in text.indices) {
+                val ch = text[i]
+                if (ch == '\n') {
+                    sendVkEvent(0x0D, true, false)
+                    sendVkEvent(0x0D, false, false)
+                } else {
+                    enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                }
+            }
+        }
+    }
+
+    fun handleProxySoftKeyboardBackspace() {
+        if (!touchInputEnabled || isSettingsOverlayVisible()) return
+        sendVkEvent(0x08, true, false)
+        sendVkEvent(0x08, false, false)
+    }
+
+    fun handleProxySoftKeyboardEnter() {
+        if (!touchInputEnabled || isSettingsOverlayVisible()) return
+        sendVkEvent(0x0D, true, false)
+        sendVkEvent(0x0D, false, false)
+    }
+
     fun openSoftKeyboardFromControl() {
+        if (isFullSpacePanel) {
+            mainHandler.post {
+                (hostActivity as? LauncherActivity)?.openProxySoftKeyboardForStream(this)
+            }
+            return
+        }
         mainHandler.post {
             softKbRequested = true
             imeCatcher.requestFocus()
@@ -1120,7 +1585,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     imeCatcher.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
                 }
-                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                val imm = getSystemService(AppCompatActivity.INPUT_METHOD_SERVICE) as? InputMethodManager
                 imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
             }, 120)
         }
@@ -1158,11 +1623,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
+    fun onHostWindowFocusChanged(hasFocus: Boolean) {
         if (hasFocus) {
+            if (isFullSpacePanel && FullSpaceSessionController.shouldSuppressAutoWindowFocus(streamUriStr)) {
+                return
+            }
             markThisStreamInteracted()
-            ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
+            ClipboardSyncCoordinator.checkLocalXrClipboardNow(hostActivity)
             if (pendingDeferredHsmResizeW > 0 && pendingDeferredHsmResizeH > 0) {
                 val dw = pendingDeferredHsmResizeW
                 val dh = pendingDeferredHsmResizeH
@@ -1183,14 +1650,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun resolveNullPointerIcon(): PointerIcon {
         var ic = cachedNullPointerIcon
         if (ic == null) {
-            ic = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+            ic = PointerIcon.getSystemIcon(hostActivity, PointerIcon.TYPE_NULL)
             cachedNullPointerIcon = ic
         }
         return ic
     }
 
     private fun shouldHideXrCursor(ev: MotionEvent? = null): Boolean {
-        if (!touchInputEnabled || isSettingsOverlayVisible() || !hasRenderedFirstFrame.get()) return false
+        if (!touchInputEnabled || isSettingsOverlayVisible() || isChromeMenuOverlayVisible() || !hasRenderedFirstFrame.get()) return false
         if (isHostCursorLocked && isEffectiveWindowFocused) return true
         if (!preferTouchMode) return true
         if (ev != null) return isHardwareMouseEvent(ev)
@@ -1198,10 +1665,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun refreshSurfacePointerIcon(ev: MotionEvent? = null) {
-        if (!::surfaceView.isInitialized) return
+        if (!::videoView.isInitialized) return
         val desired = if (shouldHideXrCursor(ev)) resolveNullPointerIcon() else null
-        if (surfaceView.pointerIcon != desired) {
-            surfaceView.pointerIcon = desired
+        if (videoView.pointerIcon != desired) {
+            videoView.pointerIcon = desired
         }
         if (::rootFrame.isInitialized && rootFrame.pointerIcon != desired) {
             rootFrame.pointerIcon = desired
@@ -1210,64 +1677,154 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            window?.decorView?.defaultFocusHighlightEnabled = false
+        if (!isFullSpacePanel && Build.VERSION.SDK_INT >= 26) {
+            ownerHomeActivity?.window?.decorView?.defaultFocusHighlightEnabled = false
         }
-        rootFrame = object : FrameLayout(this) {
+        rootFrame = object : FrameLayout(hostActivity) {
             override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
                 if (shouldHideXrCursor(event)) {
                     return resolveNullPointerIcon()
                 }
                 return super.onResolvePointerIcon(event, pointerIndex)
+            }
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (isFullSpacePanel && FullSpaceSessionController.isGroupPlacementActiveForUri(streamUriStr)) {
+                    return FullSpaceSessionController.onGroupPlacementSurfaceTouch(streamUriStr, width, height, ev)
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (this@StreamPanelSession.dispatchKeyEvent(event)) return true
+                return super.dispatchKeyEvent(event)
+            }
+
+            override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+                if (isFullSpacePanel && touchInputEnabled && !isSettingsOverlayVisible() &&
+                    GamepadRouter.handleGenericMotionEvent(hostActivity, event)
+                ) {
+                    return true
+                }
+                return super.dispatchGenericMotionEvent(event)
             }
         }.apply {
-            setBackgroundColor(Color.BLACK)
-            if (Build.VERSION.SDK_INT >= 26) {
-                defaultFocusHighlightEnabled = false
-            }
-        }
-
-        surfaceView = object : SurfaceView(this) {
-            override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
-                if (shouldHideXrCursor(event)) {
-                    return resolveNullPointerIcon()
-                }
-                return super.onResolvePointerIcon(event, pointerIndex)
-            }
-
-            override fun onPointerCaptureChange(hasCapture: Boolean) {
-                super.onPointerCaptureChange(hasCapture)
-                isLocalPointerCaptured = hasCapture
-                if (!hasCapture) {
-                    localCapturedFracX = 0f
-                    localCapturedFracY = 0f
-                    localCapturedWheelAccumV = 0f
-                    localCapturedWheelAccumH = 0f
-                    if (localCapturedBtnMask != 0) {
-                        localCapturedBtnMask = 0
-                        handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+            if (isEmbeddedInFullSpacePanel) {
+                setBackgroundColor(Color.TRANSPARENT)
+                val cornerPx = 32f * resources.displayMetrics.density
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
                     }
                 }
+                clipToOutline = true
+            } else {
+                setBackgroundColor(Color.BLACK)
             }
-        }.apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
-            )
-            isFocusable = true
-            isFocusableInTouchMode = true
             if (Build.VERSION.SDK_INT >= 26) {
                 defaultFocusHighlightEnabled = false
             }
-            holder.addCallback(this@StreamWindowActivity)
         }
-        attachVideoInputListeners(surfaceView)
-        attachCapturedPointerListener(surfaceView)
-        rootFrame.addView(surfaceView)
 
-        val waitBanner = TextView(this).apply {
-            text = "${if (hostName.isNotEmpty()) "[$hostName] " else ""}${AppI18n.s(this@StreamWindowActivity).streamConnecting}"
+        if (isFullSpacePanel) {
+            val tv = object : TextureView(hostActivity) {
+                override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
+                    if (shouldHideXrCursor(event)) {
+                        return resolveNullPointerIcon()
+                    }
+                    return super.onResolvePointerIcon(event, pointerIndex)
+                }
+            }.apply {
+                isOpaque = false
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER
+                )
+                isFocusable = true
+                isFocusableInTouchMode = true
+                if (Build.VERSION.SDK_INT >= 26) {
+                    defaultFocusHighlightEnabled = false
+                }
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                        val bw = if (codecWidth > 0) codecWidth else initSrcW.coerceAtLeast(1)
+                        val bh = if (codecHeight > 0) codecHeight else initSrcH.coerceAtLeast(1)
+                        st.setDefaultBufferSize(bw, bh)
+                        ownedTextureSurface?.release()
+                        val surf = Surface(st)
+                        ownedTextureSurface = surf
+                        currentSurface = surf
+                        applyTargetSurfaceFrameRate(surf)
+                        surfaceReady = true
+                        if (netThread == null && !stopFlag.get()) {
+                            startStreamLoop()
+                        }
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                        currentSurface?.let { applyTargetSurfaceFrameRate(it) }
+                    }
+
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        surfaceReady = false
+                        currentSurface = null
+                        releaseCodec()
+                        ownedTextureSurface?.release()
+                        ownedTextureSurface = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                }
+            }
+            textureView = tv
+            videoView = tv
+        } else {
+            val sv = object : SurfaceView(hostActivity) {
+                override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
+                    if (shouldHideXrCursor(event)) {
+                        return resolveNullPointerIcon()
+                    }
+                    return super.onResolvePointerIcon(event, pointerIndex)
+                }
+
+                override fun onPointerCaptureChange(hasCapture: Boolean) {
+                    super.onPointerCaptureChange(hasCapture)
+                    isLocalPointerCaptured = hasCapture
+                    if (!hasCapture) {
+                        localCapturedFracX = 0f
+                        localCapturedFracY = 0f
+                        localCapturedWheelAccumV = 0f
+                        localCapturedWheelAccumH = 0f
+                        if (localCapturedBtnMask != 0) {
+                            localCapturedBtnMask = 0
+                            handleForwardedRemoteRelativeMouse(0, true, 0, 0, 0, 0)
+                        }
+                    }
+                }
+            }.apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER
+                )
+                isFocusable = true
+                isFocusableInTouchMode = true
+                if (Build.VERSION.SDK_INT >= 26) {
+                    defaultFocusHighlightEnabled = false
+                }
+                holder.addCallback(this@StreamPanelSession)
+            }
+            surfaceView = sv
+            videoView = sv
+            attachCapturedPointerListener(sv)
+        }
+        attachVideoInputListeners(videoView)
+        rootFrame.addView(videoView)
+
+        val waitBanner = TextView(hostActivity).apply {
+            text = "${if (hostName.isNotEmpty()) "[$hostName] " else ""}${AppI18n.s(hostActivity).streamConnecting}"
             textSize = 13.5f
             setTextColor(Color.parseColor("#E2E8F0"))
             gravity = Gravity.CENTER
@@ -1294,7 +1851,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         if (placementOverlayActive) {
             val density = resources.displayMetrics.density
-            val overlayView = object : View(this) {
+            val overlayView = object : View(hostActivity) {
                 private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#C40E1117")
                     style = Paint.Style.FILL
@@ -1393,7 +1950,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             rootFrame.addView(overlayView)
         }
 
-        imeCatcher = EditText(this).apply {
+        imeCatcher = EditText(hostActivity).apply {
             layoutParams = FrameLayout.LayoutParams(1, 1)
             alpha = 0f
             setBackgroundColor(Color.TRANSPARENT)
@@ -1437,8 +1994,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         rootFrame.addView(imeCatcher)
 
-        val sUi = AppI18n.s(this)
-        val deckBar = FrameLayout(this).apply {
+        val sUi = AppI18n.s(hostActivity)
+        val deckBar = FrameLayout(hostActivity).apply {
             setBackgroundColor(Color.parseColor("#FF222733"))
             isFocusable = false
             isFocusableInTouchMode = false
@@ -1453,11 +2010,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
             visibility = if (quickDeckEnabled && isMonitorStream()) View.VISIBLE else View.GONE
         }
-        deckBar.addView(View(this).apply {
+        deckBar.addView(View(hostActivity).apply {
             setBackgroundColor(Color.parseColor("#FF475569"))
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(1), Gravity.TOP)
         })
-        val deckScroll = HorizontalScrollView(this).apply {
+        val deckScroll = HorizontalScrollView(hostActivity).apply {
             isHorizontalScrollBarEnabled = false
             isFocusable = false
             isFocusableInTouchMode = false
@@ -1466,7 +2023,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        val deckRow = LinearLayout(this).apply {
+        val deckRow = LinearLayout(hostActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -1476,12 +2033,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         quickDeckRow = deckRow
         deckPills.clear()
         fun addDeckSpacer(dpVal: Int = 6) {
-            deckRow.addView(View(this).apply {
+            deckRow.addView(View(hostActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(dpVal), 1)
             })
         }
         fun makeDeckPill(label: String, onClick: (() -> Unit)? = null): TextView {
-            return TextView(this).apply {
+            return TextView(hostActivity).apply {
                 text = label
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
@@ -1566,7 +2123,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             makeDeckPill("⌨") { openSoftKeyboardFromControl() },
             makeDeckPill("✕") {
                 setQuickDeckEnabledFromControl(false)
-                Toast.makeText(this, AppI18n.s(this).quickDeckHiddenToast, Toast.LENGTH_SHORT).show()
+                Toast.makeText(hostActivity, AppI18n.s(hostActivity).quickDeckHiddenToast, Toast.LENGTH_SHORT).show()
             },
         )
         for ((idx, w) in deckWidgets.withIndex()) {
@@ -1579,7 +2136,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         rootFrame.addView(deckBar)
         updateQuickDeckButtonsUi()
 
-        val ctrl = MonitorSettingsPageController(this) { hideSettingsOverlay() }
+        val ctrl = MonitorSettingsPageController(hostActivity) { hideSettingsOverlay() }
         settingsPageCtrl = ctrl
         ctrl.rootView.visibility = View.GONE
         ctrl.rootView.layoutParams = FrameLayout.LayoutParams(
@@ -1628,7 +2185,18 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             rootFrame.foreground?.invalidateSelf()
         }
 
-        setContentView(rootFrame)
+        if (isEmbeddedInFullSpacePanel) {
+            fullSpaceChromeMenuHost = FrameLayout(hostActivity).apply {
+                visibility = View.GONE
+                clipChildren = false
+                clipToPadding = false
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }.also { rootFrame.addView(it) }
+        }
+
     }
 
     private fun deckBarHeightForWidth(winW: Int): Int {
@@ -1711,13 +2279,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         applyQuickDeckSizing(pw, deckH, targetW, targetH)
         val wantGravity = if (deckH > 0) (Gravity.TOP or Gravity.CENTER_HORIZONTAL) else Gravity.CENTER
-        val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+        val lp = videoView.layoutParams as FrameLayout.LayoutParams
         if (lp.width != targetW || lp.height != targetH || lp.gravity != wantGravity || lp.topMargin != 0) {
             lp.width = targetW
             lp.height = targetH
             lp.gravity = wantGravity
             lp.topMargin = 0
-            surfaceView.layoutParams = lp
+            videoView.layoutParams = lp
         }
         rootFrame.foreground?.invalidateSelf()
     }
@@ -1823,8 +2391,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val hwMouse = isHardwareMouseEvent(ev)
 
             if (action == MotionEvent.ACTION_DOWN) {
-                if (!surfaceView.isFocused) {
-                    surfaceView.requestFocus()
+                if (!videoView.isFocused) {
+                    videoView.requestFocus()
                 }
                 markThisStreamInteracted()
                 currentGestureIsTouch = preferTouchMode && !rightClickArmed && !hwMouse
@@ -2031,7 +2599,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
                     if (!hoverInBounds) {
-                        surfaceView.pointerIcon = null
+                        videoView.pointerIcon = null
                         if (::rootFrame.isInitialized) {
                             rootFrame.pointerIcon = null
                         }
@@ -2055,7 +2623,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 MotionEvent.ACTION_SCROLL -> {
                     val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                     val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                    val wheelPct = PcKeyboardBridge.getWheelSpeedPct(this@StreamWindowActivity)
+                    val wheelPct = PcKeyboardBridge.getWheelSpeedPct(hostActivity)
                     if (vScroll != 0f) {
                         val delta = normalizeAndroidScrollAxis(vScroll, wheelPct)
                         if (delta.toInt() != 0) {
@@ -2071,7 +2639,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     true
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
-                    surfaceView.pointerIcon = null
+                    videoView.pointerIcon = null
                     if (::rootFrame.isInitialized) {
                         rootFrame.pointerIcon = null
                     }
@@ -2123,7 +2691,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     fun syncLocalPointerCaptureState() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !::surfaceView.isInitialized) return
+        val sv = surfaceView ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val kbBridgeOwnsMouse = PcKeyboardBridge.isRunning && PcKeyboardBridge.mouseActive && !PcKeyboardBridge.clipboardOnly
         val wantCapture = !stopFlag.get() && !isFinishing && !isDestroyed &&
             surfaceReady && isHostCursorLocked && isEffectiveWindowFocused &&
@@ -2138,10 +2707,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             localCapturedWheelAccumV = 0f
             localCapturedWheelAccumH = 0f
             try {
-                if (!surfaceView.isFocused) {
-                    surfaceView.requestFocus()
+                if (!sv.isFocused) {
+                    sv.requestFocus()
                 }
-                surfaceView.requestPointerCapture()
+                sv.requestPointerCapture()
             } catch (_: Throwable) {
                 isLocalPointerCaptured = false
             }
@@ -2152,7 +2721,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
             localCapturedWheelAccumV = 0f
             localCapturedWheelAccumH = 0f
             try {
-                surfaceView.releasePointerCapture()
+                sv.releasePointerCapture()
             } catch (_: Throwable) {
             }
             if (localCapturedBtnMask != 0) {
@@ -2448,7 +3017,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (isSettingsOverlayVisible()) {
             if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                 if (event.action == KeyEvent.ACTION_UP) {
@@ -2458,9 +3027,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 return true
             }
-            return super.dispatchKeyEvent(event)
+            return false
         }
-        if (touchInputEnabled && GamepadRouter.handleKeyEvent(this, event)) {
+        if (touchInputEnabled && GamepadRouter.handleKeyEvent(hostActivity, event)) {
             return true
         }
         if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
@@ -2469,12 +3038,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
             if (isPhysicalKeyboard && !softKbRequested && ::imeCatcher.isInitialized && imeCatcher.hasFocus()) {
                 imeCatcher.clearFocus()
-                surfaceView.requestFocus()
+                videoView.requestFocus()
             }
             val isDown = event.action == KeyEvent.ACTION_DOWN
             val isUp = event.action == KeyEvent.ACTION_UP
             if (isDown || isUp) {
-                if (AuraVoiceTypingController.isInterceptWinHEnabled(this)) {
+                if (AuraVoiceTypingController.isInterceptWinHEnabled(hostActivity)) {
                     val deckMods = StreamWindowRegistry.getHostDeckState(hostKeyForRegistry()).latched
                     val winDown = event.isMetaPressed || (deckMods and Desk2XRProtocol.MOD_WIN) != 0
                     val ctrlShiftVoice = event.isCtrlPressed && event.isShiftPressed && !event.isAltPressed && !event.isMetaPressed
@@ -2482,7 +3051,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (isDown && event.repeatCount == 0) {
                             StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
                             AuraVoiceTypingController.launch(
-                                context = this,
+                                context = hostActivity,
                                 hostIp = hostIp,
                                 hostPort = hostPort,
                                 hostToken = token,
@@ -2538,14 +3107,14 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
         }
-        return super.dispatchKeyEvent(event)
+        return false
     }
 
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (touchInputEnabled && !isSettingsOverlayVisible() && GamepadRouter.handleGenericMotionEvent(this, event)) {
+    fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (touchInputEnabled && !isSettingsOverlayVisible() && GamepadRouter.handleGenericMotionEvent(hostActivity, event)) {
             return true
         }
-        return super.dispatchGenericMotionEvent(event)
+        return false
     }
 
     private fun enqueueKdi(cmd: Short, btn: Short, nx: Float, ny: Float) {
@@ -2637,20 +3206,20 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             if (consecutiveMissingCount >= closeLimit) {
                                 shouldCloseWindow = true
                             } else {
-                                notifyStatsChanged(AppI18n.s(this).streamReconnecting)
+                                notifyStatsChanged(AppI18n.s(hostActivity).streamReconnecting)
                             }
                         } else if (errCode == "capture_start_failed") {
-                            notifyStatsChanged(AppI18n.s(this).streamCaptureBlockedMsg)
+                            notifyStatsChanged(AppI18n.s(hostActivity).streamCaptureBlockedMsg)
                         } else if (reqCodec != "h264" && errCode != "d3d_init_failed") {
                             android.util.Log.i("Desk2XR", "Stream HTTP non-200 with codec=$reqCodec on $hostName ($srcType:$srcId); falling back to h264")
                             reqCodec = "h264"
                             pendingHandover = true
-                            notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
+                            notifyStatsChanged(AppI18n.s(hostActivity).streamFallbackH264Msg)
                         } else {
                             val errMsg = if (errCode.isNotEmpty()) {
-                                AppI18n.fmt(AppI18n.s(this).streamHostErrorFmt, errCode)
+                                AppI18n.fmt(AppI18n.s(hostActivity).streamHostErrorFmt, errCode)
                             } else {
-                                AppI18n.s(this).streamConnFailedRetry
+                                AppI18n.s(hostActivity).streamConnFailedRetry
                             }
                             notifyStatsChanged(errMsg)
                         }
@@ -3127,7 +3696,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
                         pushWindowFocusState()
                         if (negotiatedProtoV2) {
-                            enqueueWinHInterceptControl(AuraVoiceTypingController.isInterceptWinHEnabled(this@StreamWindowActivity))
+                            enqueueWinHInterceptControl(AuraVoiceTypingController.isInterceptWinHEnabled(hostActivity))
                         }
 
                         android.util.Log.i("Desk2XR", "Stream HTTP 200 OK [$hostName $hostIp $srcType:$srcId codec=$reqCodec]")
@@ -3193,7 +3762,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                             mainHandler.post {
                                                 if (!stopFlag.get() && !isFinishing && !isDestroyed) {
                                                     AuraVoiceTypingController.launch(
-                                                        context = this@StreamWindowActivity,
+                                                        context = hostActivity,
                                                         hostIp = hostIp,
                                                         hostPort = hostPort,
                                                         hostToken = token,
@@ -3425,7 +3994,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                     android.util.Log.w("Desk2XR", "Stream received $sessionPackets packets over ${nowMs - sessionStartMs}ms on $hostName ($srcType:$srcId) without configuring $reqCodec decoder; falling back to $nextFallback")
                                     persistHostCodecFallback(nextFallback)
                                     pendingHandover = true
-                                    notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
+                                    notifyStatsChanged(AppI18n.s(hostActivity).streamFallbackH264Msg)
                                     break
                                 }
 
@@ -3440,7 +4009,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                         try {
                                             val usbHost = Desk2XRProtocol.fetchHostInfo("127.0.0.1", Desk2XRProtocol.DEFAULT_TCP_PORT, 200, "usb")
                                             if (usbHost != null && usbHost.hostId == hostId && !stopFlag.get() && !(currentIsUsb || hostIp == "127.0.0.1")) {
-                                                val prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
+                                                val prefs = getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
                                                 val usbTok = HostStore.findToken(prefs, usbHost) ?: token
                                                 android.util.Log.i("Desk2XR", "USB bridge matched hostId=$hostId while streaming on Wi-Fi, upgrading to 127.0.0.1")
                                                 AudioBridge.notifyTransportSwitched("127.0.0.1", usbTok, applicationContext, usbHost.hostId)
@@ -3462,9 +4031,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             android.util.Log.w("Desk2XR", "Stream ended with 0 rendered frames (packets=$sessionPackets) using codec=$reqCodec on $hostName ($srcType:$srcId); falling back to $nextFallback")
                             persistHostCodecFallback(nextFallback)
                             pendingHandover = true
-                            notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
+                            notifyStatsChanged(AppI18n.s(hostActivity).streamFallbackH264Msg)
                         } else if (!stopFlag.get() && surfaceReady && !shouldCloseWindow) {
-                            val s = AppI18n.s(this)
+                            val s = AppI18n.s(hostActivity)
                             notifyStatsChanged(if (pendingHandover) s.streamSwitchingRoute else s.streamDisconnectedRetry)
                         }
                     }
@@ -3476,9 +4045,9 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (sessionDecodedFrames == 0 && reqCodec != "h264" && e is SocketTimeoutException) {
                             persistHostCodecFallback("h264")
                             pendingHandover = true
-                            notifyStatsChanged(AppI18n.s(this).streamFallbackH264Msg)
+                            notifyStatsChanged(AppI18n.s(hostActivity).streamFallbackH264Msg)
                         } else {
-                            notifyStatsChanged(AppI18n.s(this).streamReconnecting)
+                            notifyStatsChanged(AppI18n.s(hostActivity).streamReconnecting)
                         }
                     }
                 } finally {
@@ -3502,7 +4071,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (stopFlag.get() || !surfaceReady) break
                 if (shouldCloseWindow) {
                     StreamWindowRegistry.notifySourceInvalidated(hostKey)
-                    mainHandler.post { finishAndRemoveTask() }
+                    mainHandler.post { closeSelfWindow() }
                     break
                 }
                 if (hostAnnouncedShutdown && !pendingHandover) {
@@ -3510,13 +4079,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     if (!stillUp) {
                         android.util.Log.i("Desk2XR", "Host shutdown confirmed by signal loss [$hostName $srcType:$srcId]; closing immediately")
                         StreamWindowRegistry.notifySourceInvalidated(hostKey)
-                        mainHandler.post { finishAndRemoveTask() }
+                        mainHandler.post { closeSelfWindow() }
                         break
                     }
                 }
                 if (!pendingHandover) {
                     streamDisconnectedOverlay.set(true)
-                    notifyStatsChanged(AppI18n.s(this).streamReconnecting)
+                    notifyStatsChanged(AppI18n.s(hostActivity).streamReconnecting)
                 }
 
                 var sourceMissing = false
@@ -3539,7 +4108,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                     } catch (_: Exception) {
                         if (hostId.isNotEmpty()) {
-                            val prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
+                            val prefs = getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
                             val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hostId }
                             val probeList = (listOf("127.0.0.1") + (saved?.addresses ?: emptyList()))
                                 .filter { it.isNotEmpty() }
@@ -3598,7 +4167,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     val closeLimit = if (srcType == "monitor") 3 else 2
                     if (consecutiveMissingCount >= closeLimit) {
                         StreamWindowRegistry.notifySourceInvalidated(hostKey)
-                        mainHandler.post { finishAndRemoveTask() }
+                        mainHandler.post { closeSelfWindow() }
                         break
                     }
                 }
@@ -3610,11 +4179,11 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     consecutiveFailures++
                     if (hostAnnouncedShutdown || (wasRestoredFromKill && consecutiveFailures >= 2) || consecutiveFailures >= 5) {
                         StreamWindowRegistry.notifySourceInvalidated(hostKey)
-                        mainHandler.post { finishAndRemoveTask() }
+                        mainHandler.post { closeSelfWindow() }
                         break
                     }
                     if (consecutiveFailures >= 2) {
-                        notifyStatsChanged(AppI18n.fmt(AppI18n.s(this).streamHostUnresponsiveFmt, consecutiveFailures))
+                        notifyStatsChanged(AppI18n.fmt(AppI18n.s(hostActivity).streamHostUnresponsiveFmt, consecutiveFailures))
                     }
                 } else {
                     consecutiveFailures = 0
@@ -3632,6 +4201,12 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun requestXrSpatialPixelSize(rawW: Int, rawH: Int) {
         if (rawW <= 0 || rawH <= 0) return
+        if (isEmbeddedInFullSpacePanel) {
+            FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
+                streamUriStr, rawW, rawH, aspectRatioLocked, snapSize = true
+            )
+            return
+        }
         val (effW, effH) = effectiveWindowDims(rawW, rawH)
         var targetW = effW
         var targetH = effH
@@ -3668,7 +4243,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 null
             }
-            setMethod.invoke(ext, this, targetW, targetH, mainExecutor, consumerProxy)
+            ownerHomeActivity?.let { setMethod.invoke(ext, it, targetW, targetH, mainExecutor, consumerProxy) }
         } catch (t: Throwable) {
             android.util.Log.w("Desk2XR", "XrExtensions.setMainWindowSize unavailable: ${t.message}")
         }
@@ -3727,6 +4302,10 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         pinnedWidthPx: Int = 0,
         onComplete: ((Any?) -> Unit)? = null,
     ) {
+        if (isEmbeddedInFullSpacePanel) {
+            onComplete?.invoke(null)
+            return
+        }
         val clamped = if (ratioOrZero > 0f) ratioOrZero.coerceIn(0.1f, 10f) else 0f
         val pinWidth = (pinnedWidthPx in 513..3408)
         try {
@@ -3806,7 +4385,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                     null
                 }
-                hsmMethod.invoke(ext, this, cfgObj, mainExecutor, consumerProxy)
+                ownerHomeActivity?.let { hsmMethod.invoke(ext, it, cfgObj, mainExecutor, consumerProxy) }
                 return
             }
 
@@ -3825,7 +4404,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 null
             }
-            setMethod.invoke(ext, this, clamped, mainExecutor, consumerProxy)
+            ownerHomeActivity?.let { setMethod.invoke(ext, it, clamped, mainExecutor, consumerProxy) }
         } catch (t: Throwable) {
             android.util.Log.w("Desk2XR", "XrExtensions aspect config unavailable: ${t.message}")
             onComplete?.invoke(null)
@@ -3841,6 +4420,13 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
         overridePinnedWidthPx: Int = 0,
         onApplied: (() -> Unit)? = null,
     ) {
+        if (isEmbeddedInFullSpacePanel) {
+            FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
+                streamUriStr, rawW, rawH, locked, snapSize = snapHsmSize
+            )
+            onApplied?.invoke()
+            return
+        }
         val gen = ++aspectSnapGeneration
         val (effW, effH) = effectiveWindowDims(rawW, rawH, overridePinnedWidthPx)
         val validRatio = if (effW > 0 && effH > 0) {
@@ -4089,7 +4675,7 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         lastUserDragW = nw
         lastUserDragH = nh
-        val savedArea = MonitorControlPrefs.getPreferredPixelArea(this, srcId, hostKey)
+        val savedArea = MonitorControlPrefs.getPreferredPixelArea(hostActivity, srcId, hostKey)
         val fallbackArea = maxOf(codecWidth.toLong() * codecHeight.toLong(), initSrcW.toLong() * initSrcH.toLong())
         val anchorArea = if (savedArea > 0L) savedArea else fallbackArea
         suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 2600L
@@ -4126,7 +4712,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun onCodecConfigured(w: Int, h: Int) {
         mainHandler.post {
             applyTargetSurfaceFrameRate(currentSurface)
-            surfaceView.holder.setFixedSize(w, h)
+            surfaceView?.holder?.setFixedSize(w, h)
+            textureView?.surfaceTexture?.setDefaultBufferSize(w, h)
             updateSurfaceAspectRatio()
             if (pendingQualitySwitchToast) {
                 pendingQualitySwitchToast = false
@@ -4137,8 +4724,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     else -> "H264"
                 }
                 Toast.makeText(
-                    this,
-                    AppI18n.fmt(AppI18n.s(this).streamSwitchedToastFmt, codecLabel, w, h),
+                    hostActivity,
+                    AppI18n.fmt(AppI18n.s(hostActivity).streamSwitchedToastFmt, codecLabel, w, h),
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -4229,8 +4816,8 @@ class StreamWindowActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         if (firstNow || reconnectedNow) {
                             mainHandler.post {
                                 streamWaitBanner?.visibility = View.GONE
-                                if (::surfaceView.isInitialized) {
-                                    surfaceView.alpha = 1.0f
+                                if (::videoView.isInitialized) {
+                                    videoView.alpha = if (groupPlacementVisualActive) 0.58f else 1.0f
                                 }
                                 refreshSurfacePointerIcon()
                             }

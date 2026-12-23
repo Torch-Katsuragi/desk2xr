@@ -41,11 +41,73 @@ data class ArLayoutPreset(
     )
 }
 
+data class MonitorBoxSnapshot(
+    val id: String,
+    val name: String,
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+    val hz: Int,
+    val dpiPercent: Int,
+    val isPrimary: Boolean,
+    val isVirtual: Boolean,
+)
+
+data class SavedSpatialPanelPose(
+    val monitorId: String,
+    val relX: Float,
+    val relY: Float,
+    val relZ: Float,
+    val qx: Float,
+    val qy: Float,
+    val qz: Float,
+    val qw: Float,
+    val widthMeters: Float,
+    val heightMeters: Float,
+    val scaleRatio: Float = 1f,
+)
+
+data class SpatialLayoutPreset(
+    val layoutId: String,
+    val name: String,
+    val isAutosave: Boolean,
+    val panels: List<SavedSpatialPanelPose>,
+    val updatedAtMs: Long,
+    val groupYawOffsetDeg: Float = 0f,
+    val viewerRelative: Boolean = false,
+)
+
+data class HostMonitorConfigPreset(
+    val configId: String,
+    val hostKey: String,
+    val name: String,
+    val isAutosave: Boolean,
+    val arOnlyMode: Boolean,
+    val allMonitors: List<MonitorBoxSnapshot>,
+    val virtualMonitors: List<SavedVirtualMonitorSpec>,
+    val layoutPositions: List<MonitorPositionSpec>,
+    val openMonitorIds: List<String>,
+    val updatedAtMs: Long,
+    val spatialLayouts: List<SpatialLayoutPreset>,
+) {
+    fun toHostProfile(): HostDisplayProfile = HostDisplayProfile(
+        hostKey = hostKey,
+        arOnlyMode = arOnlyMode,
+        virtualMonitors = virtualMonitors,
+        layoutPositions = layoutPositions,
+        updatedAtMs = updatedAtMs,
+    )
+}
+
 object HostDisplayProfileStore {
     private val PREF_NAME get() = MonitorControlPrefs.PREF_NAME
     private const val KEY_PROFILES = "host_display_profiles_v1"
     private const val KEY_NAMED_PRESETS = "host_named_display_profiles_v1"
     private const val KEY_GLOBAL_AR_PRESETS = "global_ar_layout_presets_v1"
+    private const val KEY_HOST_CONFIG_PRESETS_V2 = "host_monitor_config_presets_v2"
+    const val AUTOSAVE_CONFIG_ID = "__autosave__"
+    const val AUTOSAVE_LAYOUT_ID = "__autosave__"
 
     private fun kbSharePrefKey(hostKey: String): String = "kb_share_on_$hostKey"
 
@@ -208,6 +270,13 @@ object HostDisplayProfileStore {
         val root = readRoot(context)
         root.put(hostKey, serializeProfile(profile))
         writeRoot(context, root)
+        updateAutosaveConfigFromLive(
+            context = context,
+            hostKey = hostKey,
+            arOnlyMode = arOnlyMode,
+            monitors = monitors,
+            openMonitorIds = StreamWindowRegistry.openMonitorIdsForHost(hostKey),
+        )
     }
 
     @Synchronized
@@ -616,5 +685,600 @@ object HostDisplayProfileStore {
         }
         return canonicalArPresetSignature(liveSpecs, liveLayout) ==
             canonicalArPresetSignature(preset.virtualMonitors, preset.layoutPositions)
+    }
+
+    // ---- Per-host 2-tier presets (Monitor Config -> Full Space Spatial Layout) ----
+
+    private fun readConfigV2Root(context: Context): JSONObject {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_HOST_CONFIG_PRESETS_V2, null) ?: return JSONObject()
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun writeConfigV2Root(context: Context, root: JSONObject) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_HOST_CONFIG_PRESETS_V2, root.toString()).apply()
+    }
+
+    private fun serializeMonitorBox(m: MonitorBoxSnapshot): JSONObject = JSONObject().apply {
+        put("id", m.id)
+        put("name", m.name)
+        put("x", m.x)
+        put("y", m.y)
+        put("w", m.width)
+        put("h", m.height)
+        put("hz", m.hz)
+        put("dpi", m.dpiPercent)
+        put("primary", m.isPrimary)
+        put("virtual", m.isVirtual)
+    }
+
+    private fun parseMonitorBoxes(arr: JSONArray?): List<MonitorBoxSnapshot> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<MonitorBoxSnapshot>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id", "")
+            val w = o.optInt("w", 0)
+            val h = o.optInt("h", 0)
+            if (id.isEmpty() || w <= 0 || h <= 0) continue
+            out.add(
+                MonitorBoxSnapshot(
+                    id = id,
+                    name = o.optString("name", id),
+                    x = o.optInt("x", 0),
+                    y = o.optInt("y", 0),
+                    width = w,
+                    height = h,
+                    hz = o.optInt("hz", 60),
+                    dpiPercent = o.optInt("dpi", 100),
+                    isPrimary = o.optBoolean("primary", false),
+                    isVirtual = o.optBoolean("virtual", false),
+                )
+            )
+        }
+        return out
+    }
+
+    private fun serializeSpatialPose(p: SavedSpatialPanelPose): JSONObject = JSONObject().apply {
+        put("id", p.monitorId)
+        put("rx", p.relX.toDouble())
+        put("ry", p.relY.toDouble())
+        put("rz", p.relZ.toDouble())
+        put("qx", p.qx.toDouble())
+        put("qy", p.qy.toDouble())
+        put("qz", p.qz.toDouble())
+        put("qw", p.qw.toDouble())
+        put("wm", p.widthMeters.toDouble())
+        put("hm", p.heightMeters.toDouble())
+        put("sr", p.scaleRatio.toDouble())
+    }
+
+    private fun parseSpatialPoses(arr: JSONArray?): List<SavedSpatialPanelPose> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<SavedSpatialPanelPose>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id", "")
+            val wm = o.optDouble("wm", 0.0).toFloat()
+            val hm = o.optDouble("hm", 0.0).toFloat()
+            if (id.isEmpty() || wm <= 0.05f || hm <= 0.05f) continue
+            val rx = o.optDouble("rx", 0.0).toFloat()
+            val ry = o.optDouble("ry", 0.0).toFloat()
+            val rz = o.optDouble("rz", 0.0).toFloat()
+            val qx = o.optDouble("qx", 0.0).toFloat()
+            val qy = o.optDouble("qy", 0.0).toFloat()
+            val qz = o.optDouble("qz", 0.0).toFloat()
+            val qw = o.optDouble("qw", 1.0).toFloat()
+            val sr = o.optDouble("sr", 1.0).toFloat().coerceIn(0.35f, 3.0f)
+            if (!rx.isFinite() || !ry.isFinite() || !rz.isFinite() ||
+                !qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()
+            ) continue
+            out.add(SavedSpatialPanelPose(id, rx, ry, rz, qx, qy, qz, qw, wm, hm, sr))
+        }
+        return out
+    }
+
+    private fun serializeSpatialLayout(l: SpatialLayoutPreset): JSONObject = JSONObject().apply {
+        put("layout_id", l.layoutId)
+        put("name", l.name)
+        put("is_autosave", l.isAutosave)
+        put("updated_at_ms", l.updatedAtMs)
+        put("group_yaw_offset_deg", l.groupYawOffsetDeg.toDouble())
+        put("viewer_rel", l.viewerRelative)
+        val pArr = JSONArray()
+        for (p in l.panels) pArr.put(serializeSpatialPose(p))
+        put("panels", pArr)
+    }
+
+    private fun parseSpatialLayouts(arr: JSONArray?): List<SpatialLayoutPreset> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<SpatialLayoutPreset>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val lid = o.optString("layout_id", "")
+            if (lid.isEmpty()) continue
+            val isAuto = o.optBoolean("is_autosave", lid == AUTOSAVE_LAYOUT_ID)
+            out.add(
+                SpatialLayoutPreset(
+                    layoutId = lid,
+                    name = o.optString("name", ""),
+                    isAutosave = isAuto,
+                    panels = parseSpatialPoses(o.optJSONArray("panels")),
+                    updatedAtMs = o.optLong("updated_at_ms", 0L),
+                    groupYawOffsetDeg = o.optDouble("group_yaw_offset_deg", 0.0).toFloat(),
+                    viewerRelative = o.optBoolean("viewer_rel", false),
+                )
+            )
+        }
+        return sortSpatialLayouts(out)
+    }
+
+    private fun sortSpatialLayouts(list: List<SpatialLayoutPreset>): List<SpatialLayoutPreset> {
+        val auto = list.firstOrNull { it.isAutosave || it.layoutId == AUTOSAVE_LAYOUT_ID }
+        val manuals = list.filterNot { it.isAutosave || it.layoutId == AUTOSAVE_LAYOUT_ID }
+            .sortedByDescending { it.updatedAtMs }
+        return if (auto != null) listOf(auto) + manuals else manuals
+    }
+
+    private fun serializeConfigPreset(c: HostMonitorConfigPreset): JSONObject {
+        val obj = serializeProfile(c.toHostProfile())
+        obj.put("config_id", c.configId)
+        obj.put("name", c.name)
+        obj.put("is_autosave", c.isAutosave)
+        val mArr = JSONArray()
+        for (m in c.allMonitors) mArr.put(serializeMonitorBox(m))
+        obj.put("all_monitors", mArr)
+        val oArr = JSONArray()
+        for (id in c.openMonitorIds.distinct()) oArr.put(id)
+        obj.put("open_monitor_ids", oArr)
+        val sArr = JSONArray()
+        for (sl in sortSpatialLayouts(c.spatialLayouts)) sArr.put(serializeSpatialLayout(sl))
+        obj.put("spatial_layouts", sArr)
+        return obj
+    }
+
+    private fun parseConfigPreset(hostKey: String, o: JSONObject): HostMonitorConfigPreset? {
+        val cid = o.optString("config_id", "")
+        if (cid.isEmpty()) return null
+        val isAuto = o.optBoolean("is_autosave", cid == AUTOSAVE_CONFIG_ID)
+        val openArr = o.optJSONArray("open_monitor_ids")
+        val openIds = ArrayList<String>()
+        if (openArr != null) {
+            for (i in 0 until openArr.length()) {
+                val id = openArr.optString(i, "")
+                if (id.isNotEmpty()) openIds.add(id)
+            }
+        }
+        return HostMonitorConfigPreset(
+            configId = cid,
+            hostKey = hostKey,
+            name = o.optString("name", ""),
+            isAutosave = isAuto,
+            arOnlyMode = o.optBoolean("ar_only", false),
+            allMonitors = parseMonitorBoxes(o.optJSONArray("all_monitors")),
+            virtualMonitors = parseVirtualMonitors(o.optJSONArray("virtual_monitors")),
+            layoutPositions = parseLayoutPositions(o.optJSONArray("layout_positions")),
+            openMonitorIds = openIds.distinct(),
+            updatedAtMs = o.optLong("updated_at_ms", 0L),
+            spatialLayouts = parseSpatialLayouts(o.optJSONArray("spatial_layouts")),
+        )
+    }
+
+    private fun sortHostConfigs(list: List<HostMonitorConfigPreset>): List<HostMonitorConfigPreset> {
+        val auto = list.firstOrNull { it.isAutosave || it.configId == AUTOSAVE_CONFIG_ID }
+        val manuals = list.filterNot { it.isAutosave || it.configId == AUTOSAVE_CONFIG_ID }
+            .sortedByDescending { it.updatedAtMs }
+        return if (auto != null) listOf(auto) + manuals else manuals
+    }
+
+    private fun writeHostConfigsList(context: Context, hostKey: String, list: List<HostMonitorConfigPreset>) {
+        val root = readConfigV2Root(context)
+        val arr = JSONArray()
+        for (c in sortHostConfigs(list)) {
+            arr.put(serializeConfigPreset(c))
+        }
+        root.put(hostKey, arr)
+        writeConfigV2Root(context, root)
+    }
+
+    private fun toMonitorBoxes(monitors: List<MonitorItem>): List<MonitorBoxSnapshot> =
+        monitors.map { m ->
+            MonitorBoxSnapshot(
+                id = m.id,
+                name = m.name,
+                x = m.x,
+                y = m.y,
+                width = m.width,
+                height = m.height,
+                hz = m.refreshHz,
+                dpiPercent = m.dpiPercent,
+                isPrimary = m.isPrimary,
+                isVirtual = m.isVirtual,
+            )
+        }
+
+    private fun toSavedVirtualSpecs(context: Context, hostKey: String, monitors: List<MonitorItem>): List<SavedVirtualMonitorSpec> =
+        monitors.filter { it.isVirtual }.sortedBy { it.id }.map { m ->
+            SavedVirtualMonitorSpec(
+                id = m.id,
+                width = m.width,
+                height = m.height,
+                hz = m.refreshHz,
+                dpiPercent = m.dpiPercent,
+                aspectLocked = MonitorControlPrefs.isAspectLocked(context, "monitor", m.id, hostKey),
+                touchEnabled = MonitorControlPrefs.isTouchEnabled(context, "monitor", m.id, hostKey),
+                preferTouchMode = MonitorControlPrefs.isPreferTouchMode(context, "monitor", m.id, hostKey),
+            )
+        }
+
+    fun canonicalMonitorConfigSignature(
+        arOnlyMode: Boolean,
+        allMons: List<MonitorBoxSnapshot>,
+        vms: List<SavedVirtualMonitorSpec>,
+    ): String {
+        val mode = if (arOnlyMode) "AR" else "NORM"
+        if (allMons.isNotEmpty()) {
+            val part = allMons.sortedBy { it.id }.joinToString("|") {
+                "${it.id}:${if (it.isVirtual) "V" else "P"}:${it.width}x${it.height}"
+            }
+            return "$mode#$part"
+        }
+        val vPart = vms.sortedBy { it.id }.joinToString("|") { "${it.id}:V:${it.width}x${it.height}" }
+        return "$mode#$vPart"
+    }
+
+    private fun migrateHostConfigsIfNeeded(context: Context, hostKey: String): List<HostMonitorConfigPreset> {
+        val migrated = ArrayList<HostMonitorConfigPreset>()
+        val legacy = load(context, hostKey)
+        if (legacy != null) {
+            val posMap = legacy.layoutPositions.associate { it.id to (it.x to it.y) }
+            val boxes = legacy.virtualMonitors.mapIndexed { idx, vm ->
+                val (px, py) = posMap[vm.id] ?: (0 to 0)
+                MonitorBoxSnapshot(vm.id, vm.id, px, py, vm.width, vm.height, vm.hz, vm.dpiPercent, idx == 0, true)
+            }
+            migrated.add(
+                HostMonitorConfigPreset(
+                    configId = AUTOSAVE_CONFIG_ID,
+                    hostKey = hostKey,
+                    name = "",
+                    isAutosave = true,
+                    arOnlyMode = legacy.arOnlyMode,
+                    allMonitors = boxes,
+                    virtualMonitors = legacy.virtualMonitors,
+                    layoutPositions = legacy.layoutPositions,
+                    openMonitorIds = boxes.map { it.id },
+                    updatedAtMs = legacy.updatedAtMs,
+                    spatialLayouts = emptyList(),
+                )
+            )
+        }
+        val globalAr = listGlobalArPresets(context)
+        for (ap in globalAr) {
+            val posMap = ap.layoutPositions.associate { it.id to (it.x to it.y) }
+            val boxes = ap.virtualMonitors.mapIndexed { idx, vm ->
+                val (px, py) = posMap[vm.id] ?: (0 to 0)
+                MonitorBoxSnapshot(vm.id, vm.id, px, py, vm.width, vm.height, vm.hz, vm.dpiPercent, idx == 0, true)
+            }
+            migrated.add(
+                HostMonitorConfigPreset(
+                    configId = "mig_${ap.presetId}",
+                    hostKey = hostKey,
+                    name = "AR ${boxes.size}×",
+                    isAutosave = false,
+                    arOnlyMode = true,
+                    allMonitors = boxes,
+                    virtualMonitors = ap.virtualMonitors,
+                    layoutPositions = ap.layoutPositions,
+                    openMonitorIds = boxes.map { it.id },
+                    updatedAtMs = ap.updatedAtMs,
+                    spatialLayouts = emptyList(),
+                )
+            )
+        }
+        if (migrated.isNotEmpty()) {
+            writeHostConfigsList(context, hostKey, migrated)
+        }
+        return sortHostConfigs(migrated)
+    }
+
+    @Synchronized
+    fun listHostConfigPresets(
+        context: Context,
+        hostKey: String,
+        liveArOnly: Boolean? = null,
+        liveMonitors: List<MonitorItem> = emptyList(),
+    ): List<HostMonitorConfigPreset> {
+        if (hostKey.isEmpty()) return emptyList()
+        val root = readConfigV2Root(context)
+        val rawArr = root.optJSONArray(hostKey)
+        val parsed = if (rawArr == null) {
+            migrateHostConfigsIfNeeded(context, hostKey)
+        } else {
+            val out = ArrayList<HostMonitorConfigPreset>(rawArr.length())
+            for (i in 0 until rawArr.length()) {
+                val o = rawArr.optJSONObject(i) ?: continue
+                parseConfigPreset(hostKey, o)?.let { out.add(it) }
+            }
+            sortHostConfigs(out)
+        }
+        if (parsed.none { it.isAutosave || it.configId == AUTOSAVE_CONFIG_ID } && liveMonitors.isNotEmpty()) {
+            val synth = HostMonitorConfigPreset(
+                configId = AUTOSAVE_CONFIG_ID,
+                hostKey = hostKey,
+                name = "",
+                isAutosave = true,
+                arOnlyMode = liveArOnly ?: false,
+                allMonitors = toMonitorBoxes(liveMonitors),
+                virtualMonitors = toSavedVirtualSpecs(context, hostKey, liveMonitors),
+                layoutPositions = liveMonitors.map { MonitorPositionSpec(it.id, it.x, it.y) },
+                openMonitorIds = StreamWindowRegistry.openMonitorIdsForHost(hostKey).ifEmpty { liveMonitors.map { it.id } },
+                updatedAtMs = System.currentTimeMillis(),
+                spatialLayouts = emptyList(),
+            )
+            return listOf(synth) + parsed
+        }
+        return parsed
+    }
+
+    @Synchronized
+    fun updateAutosaveConfigFromLive(
+        context: Context,
+        hostKey: String,
+        arOnlyMode: Boolean,
+        monitors: List<MonitorItem>,
+        openMonitorIds: List<String>,
+    ) {
+        if (hostKey.isEmpty() || monitors.isEmpty()) return
+        val existing = listHostConfigPresets(context, hostKey)
+        val prevAuto = existing.firstOrNull { it.isAutosave || it.configId == AUTOSAVE_CONFIG_ID }
+        val liveIdSet = monitors.map { it.id }.toSet()
+        val effectiveOpen = when {
+            openMonitorIds.isNotEmpty() -> openMonitorIds.filter { it in liveIdSet }.distinct()
+            prevAuto != null && prevAuto.openMonitorIds.any { it in liveIdSet } ->
+                prevAuto.openMonitorIds.filter { it in liveIdSet }.distinct()
+            else -> monitors.map { it.id }
+        }
+        val nextAuto = HostMonitorConfigPreset(
+            configId = AUTOSAVE_CONFIG_ID,
+            hostKey = hostKey,
+            name = "",
+            isAutosave = true,
+            arOnlyMode = arOnlyMode,
+            allMonitors = toMonitorBoxes(monitors),
+            virtualMonitors = toSavedVirtualSpecs(context, hostKey, monitors),
+            layoutPositions = monitors.map { MonitorPositionSpec(it.id, it.x, it.y) },
+            openMonitorIds = effectiveOpen,
+            updatedAtMs = System.currentTimeMillis(),
+            spatialLayouts = prevAuto?.spatialLayouts.orEmpty(),
+        )
+        val manuals = existing.filterNot { it.isAutosave || it.configId == AUTOSAVE_CONFIG_ID }
+        writeHostConfigsList(context, hostKey, listOf(nextAuto) + manuals)
+    }
+
+    @Synchronized
+    fun saveManualConfigPreset(
+        context: Context,
+        hostKey: String,
+        customName: String = "",
+        arOnlyMode: Boolean,
+        monitors: List<MonitorItem>,
+        openMonitorIds: List<String>,
+        seedAutosaveSpatial: SpatialLayoutPreset? = null,
+    ): HostMonitorConfigPreset? {
+        if (hostKey.isEmpty() || monitors.isEmpty()) return null
+        val existing = listHostConfigPresets(context, hostKey)
+        val liveIdSet = monitors.map { it.id }.toSet()
+        val effectiveOpen = openMonitorIds.filter { it in liveIdSet }.distinct().ifEmpty { monitors.map { it.id } }
+        val now = System.currentTimeMillis()
+        val cid = "cfg_${now}_${UUID.randomUUID().toString().take(6)}"
+        val boxes = toMonitorBoxes(monitors)
+        val defaultName = customName.trim().ifEmpty {
+            val modeTag = if (arOnlyMode) "AR" else "Normal"
+            val physCnt = boxes.count { !it.isVirtual }
+            val virtCnt = boxes.count { it.isVirtual }
+            if (arOnlyMode) "$modeTag ${virtCnt}V" else "$modeTag ${physCnt}P+${virtCnt}V"
+        }
+        val spatials = if (seedAutosaveSpatial != null && seedAutosaveSpatial.panels.isNotEmpty()) {
+            listOf(
+                seedAutosaveSpatial.copy(
+                    layoutId = AUTOSAVE_LAYOUT_ID,
+                    isAutosave = true,
+                    updatedAtMs = now,
+                )
+            )
+        } else {
+            emptyList()
+        }
+        val preset = HostMonitorConfigPreset(
+            configId = cid,
+            hostKey = hostKey,
+            name = defaultName,
+            isAutosave = false,
+            arOnlyMode = arOnlyMode,
+            allMonitors = boxes,
+            virtualMonitors = toSavedVirtualSpecs(context, hostKey, monitors),
+            layoutPositions = monitors.map { MonitorPositionSpec(it.id, it.x, it.y) },
+            openMonitorIds = effectiveOpen,
+            updatedAtMs = now,
+            spatialLayouts = spatials,
+        )
+        writeHostConfigsList(context, hostKey, existing + preset)
+        return preset
+    }
+
+    @Synchronized
+    fun deleteManualConfigPreset(context: Context, hostKey: String, configId: String) {
+        if (hostKey.isEmpty() || configId.isEmpty() || configId == AUTOSAVE_CONFIG_ID) return
+        val next = listHostConfigPresets(context, hostKey).filterNot { it.configId == configId }
+        writeHostConfigsList(context, hostKey, next)
+    }
+
+    fun matchesLiveConfig(
+        preset: HostMonitorConfigPreset,
+        st: DisplayState?,
+        monitors: List<MonitorItem>,
+    ): Boolean {
+        if (st == null || monitors.isEmpty()) return false
+        if (st.arOnlyMode != preset.arOnlyMode) return false
+        val liveBoxes = toMonitorBoxes(monitors)
+        val liveVirt = monitors.filter { it.isVirtual }.sortedBy { it.id }.map {
+            SavedVirtualMonitorSpec(it.id, it.width, it.height, it.refreshHz, it.dpiPercent, false, true, true)
+        }
+        return canonicalMonitorConfigSignature(st.arOnlyMode, liveBoxes, liveVirt) ==
+            canonicalMonitorConfigSignature(preset.arOnlyMode, preset.allMonitors, preset.virtualMonitors)
+    }
+
+    fun resolveActiveConfigId(
+        context: Context,
+        hostKey: String,
+        arOnlyMode: Boolean,
+        monitors: List<MonitorItem>,
+        preferredConfigId: String?,
+    ): String {
+        val list = listHostConfigPresets(context, hostKey, arOnlyMode, monitors)
+        if (!preferredConfigId.isNullOrEmpty()) {
+            val pref = list.firstOrNull { it.configId == preferredConfigId }
+            if (pref != null && pref.arOnlyMode == arOnlyMode) return pref.configId
+        }
+        val liveBoxes = toMonitorBoxes(monitors)
+        val liveVirt = monitors.filter { it.isVirtual }.sortedBy { it.id }.map {
+            SavedVirtualMonitorSpec(it.id, it.width, it.height, it.refreshHz, it.dpiPercent, false, true, true)
+        }
+        val sig = canonicalMonitorConfigSignature(arOnlyMode, liveBoxes, liveVirt)
+        val matchedManual = list.firstOrNull {
+            !it.isAutosave && canonicalMonitorConfigSignature(it.arOnlyMode, it.allMonitors, it.virtualMonitors) == sig
+        }
+        return matchedManual?.configId ?: AUTOSAVE_CONFIG_ID
+    }
+
+    @Synchronized
+    fun saveSpatialLayoutPreset(
+        context: Context,
+        hostKey: String,
+        configId: String,
+        asAutosave: Boolean,
+        customName: String = "",
+        panels: List<SavedSpatialPanelPose>,
+        groupYawOffsetDeg: Float = 0f,
+        overwriteLayoutId: String? = null,
+        viewerRelative: Boolean = true,
+    ): SpatialLayoutPreset? {
+        if (hostKey.isEmpty() || panels.isEmpty()) return null
+        val targetConfigId = configId.ifEmpty { AUTOSAVE_CONFIG_ID }
+        val existing = listHostConfigPresets(context, hostKey).toMutableList()
+        val now = System.currentTimeMillis()
+        val layoutId = when {
+            asAutosave -> AUTOSAVE_LAYOUT_ID
+            !overwriteLayoutId.isNullOrEmpty() && overwriteLayoutId != AUTOSAVE_LAYOUT_ID -> overwriteLayoutId
+            else -> "spl_${now}_${UUID.randomUUID().toString().take(6)}"
+        }
+        val name = if (asAutosave) {
+            ""
+        } else {
+            customName.trim().ifEmpty { "Layout ${panels.size}×" }
+        }
+        val newLayout = SpatialLayoutPreset(
+            layoutId = layoutId,
+            name = name,
+            isAutosave = asAutosave,
+            panels = panels,
+            updatedAtMs = now,
+            groupYawOffsetDeg = groupYawOffsetDeg,
+            viewerRelative = viewerRelative,
+        )
+        val mirrorAutosave = SpatialLayoutPreset(
+            layoutId = AUTOSAVE_LAYOUT_ID,
+            name = "",
+            isAutosave = true,
+            panels = panels,
+            updatedAtMs = now,
+            groupYawOffsetDeg = groupYawOffsetDeg,
+            viewerRelative = viewerRelative,
+        )
+
+        var foundTarget = false
+        for (i in existing.indices) {
+            val c = existing[i]
+            if (c.configId == targetConfigId) {
+                foundTarget = true
+                val nextSpatials = sortSpatialLayouts(
+                    c.spatialLayouts.filterNot { it.layoutId == layoutId } + newLayout
+                )
+                existing[i] = c.copy(spatialLayouts = nextSpatials)
+            }
+        }
+        if (!foundTarget) {
+            existing.add(
+                0,
+                HostMonitorConfigPreset(
+                    configId = targetConfigId,
+                    hostKey = hostKey,
+                    name = "",
+                    isAutosave = (targetConfigId == AUTOSAVE_CONFIG_ID),
+                    arOnlyMode = false,
+                    allMonitors = emptyList(),
+                    virtualMonitors = emptyList(),
+                    layoutPositions = emptyList(),
+                    openMonitorIds = panels.map { it.monitorId }.distinct(),
+                    updatedAtMs = now,
+                    spatialLayouts = listOf(newLayout),
+                )
+            )
+        }
+        if (targetConfigId != AUTOSAVE_CONFIG_ID) {
+            val autoIdx = existing.indexOfFirst { it.isAutosave || it.configId == AUTOSAVE_CONFIG_ID }
+            if (autoIdx >= 0) {
+                val ac = existing[autoIdx]
+                val nextAutoSpatials = sortSpatialLayouts(
+                    ac.spatialLayouts.filterNot { it.layoutId == AUTOSAVE_LAYOUT_ID } + mirrorAutosave
+                )
+                existing[autoIdx] = ac.copy(spatialLayouts = nextAutoSpatials)
+            }
+        }
+        writeHostConfigsList(context, hostKey, existing)
+        return newLayout
+    }
+
+    @Synchronized
+    fun deleteSpatialLayoutPreset(context: Context, hostKey: String, configId: String, layoutId: String) {
+        if (hostKey.isEmpty() || configId.isEmpty() || layoutId.isEmpty() || layoutId == AUTOSAVE_LAYOUT_ID) return
+        val existing = listHostConfigPresets(context, hostKey).map { c ->
+            if (c.configId == configId) {
+                c.copy(spatialLayouts = c.spatialLayouts.filterNot { it.layoutId == layoutId })
+            } else {
+                c
+            }
+        }
+        writeHostConfigsList(context, hostKey, existing)
+    }
+
+    fun findLatestAutosaveSpatialLayout(
+        context: Context,
+        hostKey: String,
+        openMonitorIds: List<String>,
+    ): SpatialLayoutPreset? {
+        if (hostKey.isEmpty() || openMonitorIds.isEmpty()) return null
+        val want = openMonitorIds.toSet()
+        val configs = listHostConfigPresets(context, hostKey)
+        var best: SpatialLayoutPreset? = null
+        var bestOverlap = 0
+        var bestTime = -1L
+        for (c in configs) {
+            val auto = c.spatialLayouts.firstOrNull { it.isAutosave || it.layoutId == AUTOSAVE_LAYOUT_ID } ?: continue
+            if (auto.panels.isEmpty()) continue
+            val overlap = auto.panels.count { it.monitorId in want }
+            if (overlap <= 0) continue
+            if (overlap > bestOverlap || (overlap == bestOverlap && auto.updatedAtMs > bestTime)) {
+                best = auto
+                bestOverlap = overlap
+                bestTime = auto.updatedAtMs
+            }
+        }
+        return best
     }
 }

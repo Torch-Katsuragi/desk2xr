@@ -409,7 +409,7 @@ object GamepadRouter {
         return true
     }
 
-    private fun sendSlotLocked(target: StreamWindowActivity, slot: Int, st: SlotState, nowMs: Long) {
+    private fun sendSlotLocked(target: StreamPanelSession, slot: Int, st: SlotState, nowMs: Long) {
         st.lastSendUptimeMs = nowMs
         val pkt = Desk2XRProtocol.buildGamepadPayload(
             slot = slot,

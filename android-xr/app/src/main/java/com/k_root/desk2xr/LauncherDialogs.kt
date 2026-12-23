@@ -614,24 +614,31 @@ internal class ArLayoutPresetsDialog(
     private val onShowVddRequiredToast: () -> Unit,
     private val onApplyTopologyRefreshResult: (String, DisplayState, SourcesResult) -> Unit,
     private val onOpenMonitorBatch: (String, String, List<MonitorItem>, List<MonitorItem>) -> Unit,
+    private val onBuildFullSpaceSpecs: (String, DiscoveredHost, String, String, List<MonitorItem>, List<MonitorItem>) -> List<FullSpaceStreamSpec>,
     private val onRefreshToggleStates: () -> Unit,
     private val formatModeSwitchError: (String) -> String,
 ) {
     fun show(host: DiscoveredHost, hostKey: String, ip: String, token: String) {
         val s = AppI18n.s(activity)
-        val stCur = getLastDisplayState()
+        val inFullSpace = FullSpaceSessionController.isFullSpaceActive
         var dialogRef: AlertDialog? = null
-        var armedDeletePresetId: String? = null
+        var selectedConfig: HostMonitorConfigPreset? = null
+        var armedDeleteId: String? = null
         val deleteOverlaysById = HashMap<String, View>()
+        val accentColor = HostColorStore.colorIntForHost(activity, hostKey)
+        val dashEffect = android.graphics.DashPathEffect(
+            floatArrayOf(activity.dpPx(7).toFloat(), activity.dpPx(4).toFloat()),
+            0f
+        )
 
         fun spPx(v: Float): Float = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP, v, activity.resources.displayMetrics
         )
 
         fun setArmedDeleteId(nextId: String?) {
-            armedDeletePresetId = nextId
-            for ((pid, ov) in deleteOverlaysById) {
-                ov.visibility = if (pid == nextId) View.VISIBLE else View.GONE
+            armedDeleteId = nextId
+            for ((id, ov) in deleteOverlaysById) {
+                ov.visibility = if (id == nextId) View.VISIBLE else View.GONE
             }
         }
 
@@ -641,12 +648,20 @@ internal class ArLayoutPresetsDialog(
             setPadding(activity.dpPx(18), activity.dpPx(10), activity.dpPx(18), activity.dpPx(10))
         }
 
-        root.addView(TextView(activity).apply {
-            text = s.presetsDialogHint
+        val headerHint = TextView(activity).apply {
             textSize = 12f
             setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
             setPadding(0, 0, 0, activity.dpPx(10))
-        })
+        }
+
+        val actionBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = activity.dpPx(10) }
+        }
 
         val listScroll = ScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
@@ -660,23 +675,59 @@ internal class ArLayoutPresetsDialog(
         }
         listScroll.addView(listCol)
 
-        fun applyArLayoutPreset(preset: ArLayoutPreset) {
-            val stNow = getLastDisplayState() ?: return
+        root.addView(headerHint)
+        root.addView(actionBar)
+        root.addView(listScroll)
+
+        fun applyConfigToHostAndThen(
+            preset: HostMonitorConfigPreset,
+            targetSpatialLayout: SpatialLayoutPreset? = null,
+            enterFullSpaceGroupMove: Boolean = false,
+        ) {
+            val stNow = getLastDisplayState()
+            val monsNow = getLastMonitors()
             if (isBusyTopology()) return
-            if (!stNow.vddAvailable) {
+            val needHostSwitch = stNow != null && stNow.vddAvailable &&
+                (stNow.arOnlyMode != preset.arOnlyMode ||
+                    preset.virtualMonitors.isNotEmpty() ||
+                    monsNow.any { it.isVirtual })
+            if (preset.arOnlyMode && stNow != null && !stNow.vddAvailable) {
                 onShowVddRequiredToast()
                 return
             }
+            if (!needHostSwitch) {
+                val wantIds = preset.openMonitorIds.toSet()
+                val targets = if (wantIds.isNotEmpty()) {
+                    monsNow.filter { it.id in wantIds }.ifEmpty { monsNow }
+                } else {
+                    monsNow
+                }
+                if (enterFullSpaceGroupMove && FullSpaceSessionController.isFullSpaceActive) {
+                    val specs = onBuildFullSpaceSpecs(ip, host, hostKey, token, targets, monsNow)
+                    FullSpaceSessionController.applySpatialLayoutPresetAndStartGroupMove(
+                        hostKey = hostKey,
+                        configId = preset.configId,
+                        layout = targetSpatialLayout,
+                        specsToOpen = specs,
+                        hostTopology = monsNow,
+                    )
+                } else {
+                    onOpenMonitorBatch(ip, hostKey, targets, monsNow)
+                    onRefreshToggleStates()
+                    Toast.makeText(activity, AppI18n.s(activity).presetsAppliedConfigToast, Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
+
             setBusyTopology(true)
             addRestoringHostKey(hostKey)
             setStatusText(AppI18n.fmt(AppI18n.s(activity).restoringSavedProfileFmt, host.name))
             scope.launch {
                 try {
-                    val monsNow = getLastMonitors()
                     val (rRes, rSt) = withContext(Dispatchers.IO) {
                         HostDisplayProfileStore.applyProfileToHost(
                             activity, ip, host.port, token,
-                            preset.toHostProfile(hostKey), stNow, monsNow
+                            preset.toHostProfile(), stNow, monsNow
                         )
                     }
                     if (rSt.arOnlyMode) {
@@ -687,15 +738,32 @@ internal class ArLayoutPresetsDialog(
                     HostDisplayProfileStore.saveFromLiveState(activity, hostKey, rSt.arOnlyMode, rRes.monitors)
                     if (!activity.isFinishing && !activity.isDestroyed) {
                         onApplyTopologyRefreshResult(ip, rSt, rRes)
-                        if (rSt.arOnlyMode) {
-                            onOpenMonitorBatch(ip, hostKey, rRes.monitors.filter { it.isVirtual }, rRes.monitors)
-                            onRefreshToggleStates()
+                        val wantIds = preset.openMonitorIds.toSet()
+                        val targets = if (rSt.arOnlyMode) {
+                            rRes.monitors.filter { it.isVirtual }
+                        } else if (wantIds.isNotEmpty()) {
+                            rRes.monitors.filter { it.id in wantIds }.ifEmpty { rRes.monitors }
+                        } else {
+                            rRes.monitors
                         }
-                        Toast.makeText(
-                            activity,
-                            AppI18n.s(activity).presetsAppliedCardToast,
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        if (enterFullSpaceGroupMove && FullSpaceSessionController.isFullSpaceActive) {
+                            val specs = onBuildFullSpaceSpecs(ip, host, hostKey, token, targets, rRes.monitors)
+                            FullSpaceSessionController.applySpatialLayoutPresetAndStartGroupMove(
+                                hostKey = hostKey,
+                                configId = preset.configId,
+                                layout = targetSpatialLayout,
+                                specsToOpen = specs,
+                                hostTopology = rRes.monitors,
+                            )
+                        } else {
+                            onOpenMonitorBatch(ip, hostKey, targets, rRes.monitors)
+                            onRefreshToggleStates()
+                            Toast.makeText(
+                                activity,
+                                AppI18n.s(activity).presetsAppliedConfigToast,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 } catch (e: Exception) {
                     if (!activity.isFinishing && !activity.isDestroyed) {
@@ -708,59 +776,94 @@ internal class ArLayoutPresetsDialog(
             }
         }
 
-        val accentColor = HostColorStore.colorIntForHost(activity, hostKey)
-        val dashEffect = android.graphics.DashPathEffect(
-            floatArrayOf(activity.dpPx(7).toFloat(), activity.dpPx(4).toFloat()),
-            0f
-        )
+        lateinit var renderCurrentLevel: () -> Unit
 
-        lateinit var renderPresets: () -> Unit
-
-        fun createPresetTopologyCard(preset: ArLayoutPreset): View {
+        fun buildDeleteOverlay(id: String, onDeleteConfirmed: () -> Unit): View {
             val uiS = AppI18n.s(activity)
-            val isActiveMatch = HostDisplayProfileStore.matchesLiveArState(
-                preset,
-                getLastDisplayState(),
-                getLastMonitors()
-            )
+            return FrameLayout(activity).apply {
+                visibility = if (armedDeleteId == id) View.VISIBLE else View.GONE
+                isClickable = true
+                isFocusable = true
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#D90D0F14"))
+                    cornerRadius = activity.dpPx(14).toFloat()
+                    setStroke(activity.dpPx(1), Color.parseColor("#EF4444"))
+                }
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setOnClickListener { setArmedDeleteId(null) }
+                addView(
+                    activity.buildPillButton(uiS.presetsDeleteCenterBtn, "#DC2626", Color.WHITE, cornerDp = 10) {
+                        onDeleteConfirmed()
+                    }.apply {
+                        textSize = 14f
+                        setTypeface(null, Typeface.BOLD)
+                        setPadding(activity.dpPx(26), activity.dpPx(10), activity.dpPx(26), activity.dpPx(10))
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            Gravity.CENTER
+                        )
+                    }
+                )
+            }
+        }
+
+        fun createConfigCard(preset: HostMonitorConfigPreset): View {
+            val uiS = AppI18n.s(activity)
+            val isActiveMatch = HostDisplayProfileStore.matchesLiveConfig(preset, getLastDisplayState(), getLastMonitors())
             val cardCornerPx = activity.dpPx(14).toFloat()
+            val boxes = if (preset.allMonitors.isNotEmpty()) {
+                preset.allMonitors
+            } else {
+                val pm = preset.layoutPositions.associate { it.id to (it.x to it.y) }
+                preset.virtualMonitors.mapIndexed { idx, vm ->
+                    val (px, py) = pm[vm.id] ?: (0 to 0)
+                    MonitorBoxSnapshot(vm.id, vm.id, px, py, vm.width, vm.height, vm.hz, vm.dpiPercent, idx == 0, true)
+                }
+            }
+            val spatialCount = preset.spatialLayouts.size
 
             val cardWrapper = FrameLayout(activity).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    activity.dpPx(152)
+                    activity.dpPx(142)
                 ).apply { bottomMargin = activity.dpPx(10) }
             }
 
             val canvasView = object : View(activity) {
-                private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.parseColor(if (isActiveMatch) "#1B2029" else "#14161C")
+                private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (preset.isAutosave) "#171D26" else if (isActiveMatch) "#1B2029" else "#14161C")
                     style = Paint.Style.FILL
                 }
-                private val cardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = if (isActiveMatch) accentColor else Color.parseColor("#2E323C")
+                private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = when {
+                        preset.isAutosave -> accentColor
+                        isActiveMatch -> accentColor
+                        else -> Color.parseColor("#2E323C")
+                    }
                     style = Paint.Style.STROKE
-                    strokeWidth = activity.dpPx(if (isActiveMatch) 2 else 1).toFloat()
+                    strokeWidth = activity.dpPx(if (preset.isAutosave || isActiveMatch) 2 else 1).toFloat()
                 }
-                private val monFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                private val monFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#20242E")
                     style = Paint.Style.FILL
                 }
-                private val monStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = if (isActiveMatch) accentColor else Color.argb(
-                        210, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)
-                    )
+                private val physStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = accentColor
+                    style = Paint.Style.STROKE
+                    strokeWidth = activity.dpPx(2).toFloat()
+                }
+                private val virtStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(215, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
                     style = Paint.Style.STROKE
                     strokeWidth = activity.dpPx(2).toFloat()
                     pathEffect = dashEffect
                 }
-                private val resPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#F8FAFC")
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    textAlign = Paint.Align.CENTER
-                }
-                private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.parseColor("#94A3B8")
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                     textAlign = Paint.Align.CENTER
                 }
@@ -772,230 +875,490 @@ internal class ArLayoutPresetsDialog(
                     val w = width.toFloat()
                     val hPx = height.toFloat()
                     if (w <= 0f || hPx <= 0f) return
+                    val inset = borderPaint.strokeWidth * 0.5f
+                    cardRect.set(inset, inset, w - inset, hPx - inset)
+                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, bgPaint)
+                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, borderPaint)
 
-                    val strokeInset = cardBorderPaint.strokeWidth * 0.5f
-                    cardRect.set(strokeInset, strokeInset, w - strokeInset, hPx - strokeInset)
-                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, cardBgPaint)
-                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, cardBorderPaint)
-
-                    val vms = preset.virtualMonitors
-                    if (vms.isEmpty()) return
-                    val posMap = preset.layoutPositions.associate { it.id to (it.x to it.y) }
-
-                    var minX = Int.MAX_VALUE
-                    var minY = Int.MAX_VALUE
-                    var maxX = Int.MIN_VALUE
-                    var maxY = Int.MIN_VALUE
-                    for (vm in vms) {
-                        val (px, py) = posMap[vm.id] ?: (0 to 0)
-                        minX = minOf(minX, px)
-                        minY = minOf(minY, py)
-                        maxX = maxOf(maxX, px + vm.width)
-                        maxY = maxOf(maxY, py + vm.height)
+                    if (boxes.isEmpty()) return
+                    var minX = Int.MAX_VALUE; var minY = Int.MAX_VALUE
+                    var maxX = Int.MIN_VALUE; var maxY = Int.MIN_VALUE
+                    for (b in boxes) {
+                        minX = minOf(minX, b.x); minY = minOf(minY, b.y)
+                        maxX = maxOf(maxX, b.x + b.width); maxY = maxOf(maxY, b.y + b.height)
                     }
                     val totalW = (maxX - minX).coerceAtLeast(1).toFloat()
                     val totalH = (maxY - minY).coerceAtLeast(1).toFloat()
-
                     val padH = activity.dpPx(16).toFloat()
-                    val padV = activity.dpPx(12).toFloat()
+                    val padTop = activity.dpPx(34).toFloat()
+                    val padBot = activity.dpPx(12).toFloat()
                     val availW = (w - padH * 2f).coerceAtLeast(24f)
-                    val availH = (hPx - padV * 2f).coerceAtLeast(24f)
+                    val availH = (hPx - padTop - padBot).coerceAtLeast(24f)
                     val scale = minOf(availW / totalW, availH / totalH)
                     val drawW = totalW * scale
                     val drawH = totalH * scale
                     val offX = (w - drawW) * 0.5f - minX * scale
-                    val offY = (hPx - drawH) * 0.5f - minY * scale
-                    val gapPx = if (vms.size > 1) activity.dpPx(2).toFloat() else 0f
-                    val boxRad = activity.dpPx(8).toFloat()
-
-                    for (vm in vms) {
-                        val (px, py) = posMap[vm.id] ?: (0 to 0)
-                        val l = offX + px * scale + gapPx
-                        val t = offY + py * scale + gapPx
-                        val r = offX + (px + vm.width) * scale - gapPx
-                        val b = offY + (py + vm.height) * scale - gapPx
-                        if (r - l < 12f || b - t < 12f) continue
-                        boxRect.set(l, t, r, b)
-
-                        canvas.drawRoundRect(boxRect, boxRad, boxRad, monFillPaint)
-                        canvas.drawRoundRect(boxRect, boxRad, boxRad, monStrokePaint)
-
-                        val boxW = boxRect.width()
-                        val boxH = boxRect.height()
-                        val resLabel = "${vm.width}×${vm.height}"
-                        val hasExtraDetail = (vm.hz > 0 && vm.hz != 72) || (vm.dpiPercent in 100..300 && vm.dpiPercent != 100)
-                        val showExtra = hasExtraDetail && boxH >= activity.dpPx(52).toFloat() && boxW >= activity.dpPx(64).toFloat()
-
-                        var ts = spPx(if (vms.size <= 2) 18f else 15.5f)
-                        val maxTextW = (boxW - activity.dpPx(10).toFloat()).coerceAtLeast(16f)
-                        val maxTextH = if (showExtra) (boxH * 0.48f) else (boxH - activity.dpPx(8).toFloat())
-                        resPaint.textSize = ts
-                        val measW = resPaint.measureText(resLabel)
-                        if (measW > maxTextW && measW > 0f) {
-                            ts *= (maxTextW / measW)
+                    val offY = padTop + (availH - drawH) * 0.5f - minY * scale
+                    val gapPx = if (boxes.size > 1) activity.dpPx(2).toFloat() else 0f
+                    val boxRad = activity.dpPx(7).toFloat()
+                    for (b in boxes) {
+                        val l = offX + b.x * scale + gapPx
+                        val t = offY + b.y * scale + gapPx
+                        val r = offX + (b.x + b.width) * scale - gapPx
+                        val bt = offY + (b.y + b.height) * scale - gapPx
+                        if (r - l < 10f || bt - t < 10f) continue
+                        boxRect.set(l, t, r, bt)
+                        canvas.drawRoundRect(boxRect, boxRad, boxRad, monFill)
+                        canvas.drawRoundRect(boxRect, boxRad, boxRad, if (b.isVirtual) virtStroke else physStroke)
+                        val lbl = "${b.width}×${b.height}"
+                        var ts = spPx(if (boxes.size <= 2) 14f else 11.5f)
+                        labelPaint.textSize = ts
+                        val maxTW = (boxRect.width() - activity.dpPx(8)).coerceAtLeast(12f)
+                        val mw = labelPaint.measureText(lbl)
+                        if (mw > maxTW && mw > 0f) {
+                            ts = (ts * maxTW / mw).coerceAtLeast(spPx(8f))
+                            labelPaint.textSize = ts
                         }
-                        resPaint.textSize = ts.coerceAtLeast(spPx(9f))
-                        val fm = resPaint.fontMetrics
-                        val resH = fm.descent - fm.ascent
-                        if (resH > maxTextH && resH > 0f) {
-                            ts = (resPaint.textSize * (maxTextH / resH)).coerceAtLeast(spPx(8.5f))
-                            resPaint.textSize = ts
-                        }
-                        val fmFinal = resPaint.fontMetrics
-
-                        if (showExtra) {
-                            val subLabel = "${vm.hz}Hz • ${vm.dpiPercent}%"
-                            var subTs = spPx(10.5f)
-                            subPaint.textSize = subTs
-                            val subMeasW = subPaint.measureText(subLabel)
-                            if (subMeasW > maxTextW && subMeasW > 0f) {
-                                subTs = (subTs * (maxTextW / subMeasW)).coerceAtLeast(spPx(8f))
-                                subPaint.textSize = subTs
-                            }
-                            val resCenterY = boxRect.centerY() - activity.dpPx(7).toFloat()
-                            val resBase = resCenterY - (fmFinal.ascent + fmFinal.descent) * 0.5f
-                            canvas.drawText(resLabel, boxRect.centerX(), resBase, resPaint)
-
-                            val sfm = subPaint.fontMetrics
-                            val subCenterY = boxRect.centerY() + activity.dpPx(10).toFloat()
-                            val subBase = subCenterY - (sfm.ascent + sfm.descent) * 0.5f
-                            canvas.drawText(subLabel, boxRect.centerX(), subBase, subPaint)
-                        } else {
-                            val resBase = boxRect.centerY() - (fmFinal.ascent + fmFinal.descent) * 0.5f
-                            canvas.drawText(resLabel, boxRect.centerX(), resBase, resPaint)
-                        }
+                        val fm = labelPaint.fontMetrics
+                        val base = boxRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                        canvas.drawText(lbl, boxRect.centerX(), base, labelPaint)
                     }
                 }
             }.apply {
                 isClickable = true
                 isFocusable = true
-                isLongClickable = true
+                isLongClickable = !preset.isAutosave
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
-                setOnLongClickListener {
-                    setArmedDeleteId(preset.presetId)
-                    true
+                if (!preset.isAutosave) {
+                    setOnLongClickListener {
+                        setArmedDeleteId(preset.configId)
+                        true
+                    }
                 }
                 setOnClickListener {
-                    if (armedDeletePresetId != null) {
+                    if (armedDeleteId != null) {
                         setArmedDeleteId(null)
+                    } else if (inFullSpace) {
+                        selectedConfig = preset
+                        renderCurrentLevel()
                     } else {
                         dialogRef?.dismiss()
-                        applyArLayoutPreset(preset)
+                        applyConfigToHostAndThen(preset, enterFullSpaceGroupMove = false)
                     }
                 }
             }
             cardWrapper.addView(canvasView)
 
-            val deleteOverlay = FrameLayout(activity).apply {
-                visibility = if (armedDeletePresetId == preset.presetId) View.VISIBLE else View.GONE
+            val topRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = false
+                setPadding(activity.dpPx(12), activity.dpPx(8), activity.dpPx(12), 0)
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP
+                )
+            }
+            if (preset.isAutosave) {
+                topRow.addView(TextView(activity).apply {
+                    text = uiS.presetsAutosaveBadge
+                    textSize = 10f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#0B0D12"))
+                    setPadding(activity.dpPx(7), activity.dpPx(2), activity.dpPx(7), activity.dpPx(2))
+                    background = GradientDrawable().apply {
+                        setColor(accentColor)
+                        cornerRadius = activity.dpPx(6).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = activity.dpPx(8) }
+                })
+            }
+            topRow.addView(TextView(activity).apply {
+                text = if (preset.isAutosave) uiS.presetsAutosaveConfigLabel else preset.name
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F8FAFC"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            if (inFullSpace) {
+                topRow.addView(TextView(activity).apply {
+                    text = AppI18n.fmt(uiS.presetsSpatialCountFmt, spatialCount) + "  ›"
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+                })
+            }
+            cardWrapper.addView(topRow)
+
+            if (!preset.isAutosave) {
+                val delOv = buildDeleteOverlay(preset.configId) {
+                    HostDisplayProfileStore.deleteManualConfigPreset(activity, hostKey, preset.configId)
+                    armedDeleteId = null
+                    Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                    renderCurrentLevel()
+                }
+                deleteOverlaysById[preset.configId] = delOv
+                cardWrapper.addView(delOv)
+            }
+            return cardWrapper
+        }
+
+        fun createSpatialLayoutCard(parentConfig: HostMonitorConfigPreset, layout: SpatialLayoutPreset): View {
+            val uiS = AppI18n.s(activity)
+            val cardCornerPx = activity.dpPx(14).toFloat()
+            val cardWrapper = FrameLayout(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    activity.dpPx(132)
+                ).apply { bottomMargin = activity.dpPx(10) }
+            }
+            val canvasView = object : View(activity) {
+                private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor(if (layout.isAutosave) "#171D26" else "#14161C")
+                    style = Paint.Style.FILL
+                }
+                private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (layout.isAutosave) accentColor else Color.parseColor("#2E323C")
+                    style = Paint.Style.STROKE
+                    strokeWidth = activity.dpPx(if (layout.isAutosave) 2 else 1).toFloat()
+                }
+                private val monFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(120, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+                    style = Paint.Style.FILL
+                }
+                private val monStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = accentColor
+                    style = Paint.Style.STROKE
+                    strokeWidth = activity.dpPx(2).toFloat()
+                }
+                private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#94A3B8")
+                    textAlign = Paint.Align.CENTER
+                    textSize = spPx(11.5f)
+                }
+                private val idPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#F8FAFC")
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textAlign = Paint.Align.CENTER
+                    textSize = spPx(10f)
+                }
+                private val cardRect = RectF()
+                private val boxRect = RectF()
+
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    val w = width.toFloat(); val hPx = height.toFloat()
+                    if (w <= 0f || hPx <= 0f) return
+                    val inset = borderPaint.strokeWidth * 0.5f
+                    cardRect.set(inset, inset, w - inset, hPx - inset)
+                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, bgPaint)
+                    canvas.drawRoundRect(cardRect, cardCornerPx, cardCornerPx, borderPaint)
+
+                    val ps = layout.panels
+                    if (ps.isEmpty()) {
+                        canvas.drawText(uiS.presetsAutosaveSpatialDefaultSub, w * 0.5f, hPx * 0.62f, subPaint)
+                        return
+                    }
+                    var minX = if (layout.viewerRelative) -0.18f else Float.MAX_VALUE
+                    var minY = Float.MAX_VALUE
+                    var maxX = if (layout.viewerRelative) 0.18f else -Float.MAX_VALUE
+                    var maxY = -Float.MAX_VALUE
+                    for (p in ps) {
+                        val hw = p.widthMeters * 0.5f * p.scaleRatio
+                        val hh = p.heightMeters * 0.5f * p.scaleRatio
+                        minX = minOf(minX, p.relX - hw); maxX = maxOf(maxX, p.relX + hw)
+                        minY = minOf(minY, p.relY - hh); maxY = maxOf(maxY, p.relY + hh)
+                    }
+                    val totalW = (maxX - minX).coerceAtLeast(0.2f)
+                    val totalH = (maxY - minY).coerceAtLeast(0.2f)
+                    val padH = activity.dpPx(18).toFloat()
+                    val padTop = activity.dpPx(34).toFloat()
+                    val padBot = activity.dpPx(12).toFloat()
+                    val availW = (w - padH * 2f).coerceAtLeast(24f)
+                    val availH = (hPx - padTop - padBot).coerceAtLeast(24f)
+                    val scale = minOf(availW / totalW, availH / totalH)
+                    val drawW = totalW * scale
+                    val drawH = totalH * scale
+                    val offX = (w - drawW) * 0.5f - minX * scale
+                    val offY = padTop + (availH - drawH) * 0.5f + maxY * scale
+                    if (layout.viewerRelative) {
+                        val gx = offX
+                        val gazePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = Color.argb(110, 148, 163, 184)
+                            style = Paint.Style.STROKE
+                            strokeWidth = activity.dpPx(1).toFloat().coerceAtLeast(1f)
+                        }
+                        canvas.drawLine(gx, padTop, gx, hPx - padBot, gazePaint)
+                        canvas.drawCircle(gx, hPx - padBot + activity.dpPx(4).toFloat(), activity.dpPx(2).toFloat().coerceAtLeast(2f), gazePaint)
+                    }
+                    val rad = activity.dpPx(6).toFloat()
+                    for (p in ps) {
+                        val hw = p.widthMeters * 0.5f * p.scaleRatio
+                        val hh = p.heightMeters * 0.5f * p.scaleRatio
+                        val l = offX + (p.relX - hw) * scale + 2f
+                        val r = offX + (p.relX + hw) * scale - 2f
+                        val t = offY - (p.relY + hh) * scale + 2f
+                        val bt = offY - (p.relY - hh) * scale - 2f
+                        if (r - l < 8f || bt - t < 8f) continue
+                        boxRect.set(l, t, r, bt)
+                        canvas.drawRoundRect(boxRect, rad, rad, monFill)
+                        canvas.drawRoundRect(boxRect, rad, rad, monStroke)
+                        val shortId = p.monitorId.replace("PHYSICAL", "P").replace("VIRTUAL", "V")
+                        val fm = idPaint.fontMetrics
+                        canvas.drawText(shortId, boxRect.centerX(), boxRect.centerY() - (fm.ascent + fm.descent) * 0.5f, idPaint)
+                    }
+                }
+            }.apply {
                 isClickable = true
                 isFocusable = true
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#D90D0F14"))
-                    cornerRadius = cardCornerPx
-                    setStroke(activity.dpPx(1), Color.parseColor("#EF4444"))
-                }
+                isLongClickable = !layout.isAutosave
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
+                if (!layout.isAutosave) {
+                    setOnLongClickListener {
+                        setArmedDeleteId(layout.layoutId)
+                        true
+                    }
+                }
                 setOnClickListener {
-                    setArmedDeleteId(null)
+                    if (armedDeleteId != null) {
+                        setArmedDeleteId(null)
+                    } else {
+                        dialogRef?.dismiss()
+                        applyConfigToHostAndThen(
+                            preset = parentConfig,
+                            targetSpatialLayout = if (layout.panels.isNotEmpty()) layout else null,
+                            enterFullSpaceGroupMove = true,
+                        )
+                    }
                 }
             }
-            val deleteCenterBtn = activity.buildPillButton(
-                uiS.presetsDeleteCenterBtn,
-                "#DC2626",
-                Color.WHITE,
-                cornerDp = 10
-            ) {
-                HostDisplayProfileStore.deleteGlobalArPreset(activity, preset.presetId)
-                armedDeletePresetId = null
-                Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
-                renderPresets()
-            }.apply {
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setPadding(activity.dpPx(26), activity.dpPx(10), activity.dpPx(26), activity.dpPx(10))
+            cardWrapper.addView(canvasView)
+
+            val topRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(activity.dpPx(12), activity.dpPx(8), activity.dpPx(12), 0)
                 layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
+                    Gravity.TOP
                 )
             }
-            deleteOverlay.addView(deleteCenterBtn)
-            deleteOverlaysById[preset.presetId] = deleteOverlay
-            cardWrapper.addView(deleteOverlay)
+            if (layout.isAutosave) {
+                topRow.addView(TextView(activity).apply {
+                    text = uiS.presetsAutosaveBadge
+                    textSize = 10f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#0B0D12"))
+                    setPadding(activity.dpPx(7), activity.dpPx(2), activity.dpPx(7), activity.dpPx(2))
+                    background = GradientDrawable().apply {
+                        setColor(accentColor)
+                        cornerRadius = activity.dpPx(6).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = activity.dpPx(8) }
+                })
+            }
+            topRow.addView(TextView(activity).apply {
+                text = if (layout.isAutosave) uiS.presetsAutosaveSpatialLabel else layout.name
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F8FAFC"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            if (!layout.isAutosave) {
+                topRow.addView(
+                    activity.buildPillButton(
+                        uiS.presetsOverwriteBtn,
+                        MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                        Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                        cornerDp = 8,
+                        strokeHex = MonochromeTokens.BORDER_SUBTLE
+                    ) {
+                        val updated = FullSpaceSessionController.saveManualSpatialPresetForHost(
+                            hostKey = hostKey,
+                            configId = parentConfig.configId,
+                            customName = layout.name,
+                            overwriteLayoutId = layout.layoutId,
+                        )
+                        if (updated != null) {
+                            Toast.makeText(activity, uiS.presetsOverwrittenToast, Toast.LENGTH_SHORT).show()
+                            selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
+                                activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                            ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
+                            renderCurrentLevel()
+                        } else {
+                            Toast.makeText(activity, uiS.presetsNoOpenMonitorsToast, Toast.LENGTH_SHORT).show()
+                        }
+                    }.apply {
+                        textSize = 11f
+                        minimumHeight = activity.dpPx(28)
+                        minHeight = activity.dpPx(28)
+                        setPadding(activity.dpPx(10), activity.dpPx(4), activity.dpPx(10), activity.dpPx(4))
+                    }
+                )
+            }
+            cardWrapper.addView(topRow)
 
+            if (!layout.isAutosave) {
+                val delOv = buildDeleteOverlay(layout.layoutId) {
+                    HostDisplayProfileStore.deleteSpatialLayoutPreset(activity, hostKey, parentConfig.configId, layout.layoutId)
+                    armedDeleteId = null
+                    Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                    selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
+                        activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                    ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
+                    renderCurrentLevel()
+                }
+                deleteOverlaysById[layout.layoutId] = delOv
+                cardWrapper.addView(delOv)
+            }
             return cardWrapper
         }
 
-        renderPresets = {
+        renderCurrentLevel = {
             val uiS = AppI18n.s(activity)
             listCol.removeAllViews()
+            actionBar.removeAllViews()
             deleteOverlaysById.clear()
-            val items = HostDisplayProfileStore.listGlobalArPresets(activity)
-            if (items.isEmpty()) {
-                listCol.addView(TextView(activity).apply {
-                    text = uiS.presetsEmptyArMsg
-                    textSize = 13f
-                    setLineSpacing(activity.dpPx(4).toFloat(), 1.0f)
-                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-                    setPadding(activity.dpPx(4), activity.dpPx(20), activity.dpPx(4), activity.dpPx(20))
-                })
+            armedDeleteId = null
+
+            val curCfg = selectedConfig
+            if (curCfg == null) {
+                dialogRef?.setTitle(AppI18n.fmt(uiS.presetsPerHostTitleFmt, host.name))
+                headerHint.text = if (inFullSpace) uiS.presetsConfigHintFull else uiS.presetsConfigHintHome
+                val saveBtn = activity.buildPillButton(
+                    uiS.presetsSaveCurrentConfigBtn,
+                    MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                    Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                    cornerDp = 10,
+                    strokeHex = MonochromeTokens.ACCENT_LIGHT
+                ) {
+                    val monsNow = getLastMonitors()
+                    if (monsNow.isEmpty()) return@buildPillButton
+                    val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
+                        FullSpaceSessionController.captureHostSpatialPoses(hostKey)?.let { (poses, yawOff) ->
+                            SpatialLayoutPreset(
+                                layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
+                                name = "",
+                                isAutosave = true,
+                                panels = poses,
+                                updatedAtMs = System.currentTimeMillis(),
+                                groupYawOffsetDeg = yawOff,
+                            )
+                        }
+                    } else null
+                    val saved = HostDisplayProfileStore.saveManualConfigPreset(
+                        context = activity,
+                        hostKey = hostKey,
+                        arOnlyMode = getLastDisplayState()?.arOnlyMode ?: false,
+                        monitors = monsNow,
+                        openMonitorIds = StreamWindowRegistry.openMonitorIdsForHost(hostKey),
+                        seedAutosaveSpatial = seedSpatial,
+                    )
+                    if (saved != null) {
+                        Toast.makeText(activity, uiS.presetsSavedConfigToast, Toast.LENGTH_SHORT).show()
+                        renderCurrentLevel()
+                        listScroll.post { listScroll.fullScroll(View.FOCUS_UP) }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                actionBar.addView(saveBtn)
+
+                val configs = HostDisplayProfileStore.listHostConfigPresets(
+                    activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                )
+                for (cfg in configs) {
+                    listCol.addView(createConfigCard(cfg))
+                }
             } else {
-                for (item in items) {
-                    listCol.addView(createPresetTopologyCard(item))
+                val cfgLabel = if (curCfg.isAutosave) uiS.presetsAutosaveConfigLabel else curCfg.name
+                dialogRef?.setTitle(AppI18n.fmt(uiS.presetsSpatialTitleFmt, cfgLabel))
+                headerHint.text = uiS.presetsSpatialHint
+                val backBtn = activity.buildPillButton(
+                    uiS.presetsBackToConfigsBtn,
+                    MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                    Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                    cornerDp = 10,
+                    strokeHex = MonochromeTokens.BORDER_SUBTLE
+                ) {
+                    selectedConfig = null
+                    renderCurrentLevel()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = activity.dpPx(8) }
+                }
+                val saveSpatialBtn = activity.buildPillButton(
+                    uiS.presetsSaveCurrentSpatialBtn,
+                    MonochromeTokens.SURFACE_CONTAINER_HIGH,
+                    Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+                    cornerDp = 10,
+                    strokeHex = MonochromeTokens.ACCENT_LIGHT
+                ) {
+                    val saved = FullSpaceSessionController.saveManualSpatialPresetForHost(
+                        hostKey = hostKey,
+                        configId = curCfg.configId,
+                    )
+                    if (saved != null) {
+                        Toast.makeText(activity, uiS.presetsSavedSpatialToast, Toast.LENGTH_SHORT).show()
+                        selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
+                            activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                        ).firstOrNull { it.configId == curCfg.configId } ?: curCfg
+                        renderCurrentLevel()
+                    } else {
+                        Toast.makeText(activity, uiS.presetsNoOpenMonitorsToast, Toast.LENGTH_SHORT).show()
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                actionBar.addView(backBtn)
+                actionBar.addView(saveSpatialBtn)
+
+                val refreshed = HostDisplayProfileStore.listHostConfigPresets(
+                    activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                ).firstOrNull { it.configId == curCfg.configId } ?: curCfg
+                val existingAuto = refreshed.spatialLayouts.firstOrNull {
+                    it.isAutosave || it.layoutId == HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID
+                } ?: SpatialLayoutPreset(
+                    layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
+                    name = "",
+                    isAutosave = true,
+                    panels = emptyList(),
+                    updatedAtMs = refreshed.updatedAtMs,
+                )
+                listCol.addView(createSpatialLayoutCard(refreshed, existingAuto))
+                for (sl in refreshed.spatialLayouts.filterNot {
+                    it.isAutosave || it.layoutId == HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID
+                }) {
+                    listCol.addView(createSpatialLayoutCard(refreshed, sl))
                 }
             }
         }
 
-        val canSaveAr = (stCur?.arOnlyMode == true && getLastMonitors().any { it.isVirtual })
-        val saveBtnLabel = if (canSaveAr) s.presetsSaveCurrentArBtn else s.presetsSaveNeedArBtn
-        val saveBtnBg = if (canSaveAr) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A"
-        val saveBtnFg = Color.parseColor(if (canSaveAr) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED)
-        val saveBtnStroke = if (canSaveAr) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.BORDER_SUBTLE
-        val saveCurrentBtn = activity.buildPillButton(
-            saveBtnLabel,
-            saveBtnBg,
-            saveBtnFg,
-            cornerDp = 10,
-            strokeHex = saveBtnStroke
-        ) {
-            val uiS = AppI18n.s(activity)
-            val monsNow = getLastMonitors()
-            val nowCanSave = (getLastDisplayState()?.arOnlyMode == true && monsNow.any { it.isVirtual })
-            if (!nowCanSave) {
-                Toast.makeText(activity, uiS.presetsSaveNeedArToast, Toast.LENGTH_LONG).show()
-                return@buildPillButton
-            }
-            val saved = HostDisplayProfileStore.saveGlobalArPreset(activity, hostKey, monsNow)
-            if (saved != null) {
-                armedDeletePresetId = null
-                Toast.makeText(activity, uiS.presetsSavedCardToast, Toast.LENGTH_SHORT).show()
-                renderPresets()
-                listScroll.post { listScroll.fullScroll(View.FOCUS_UP) }
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = activity.dpPx(10) }
-        }
-
-        root.addView(saveCurrentBtn)
-        root.addView(listScroll)
-        renderPresets()
-
         val dlg = MaterialAlertDialogBuilder(activity)
-            .setTitle(s.presetsDialogTitle)
+            .setTitle(AppI18n.fmt(s.presetsPerHostTitleFmt, host.name))
             .setView(root)
             .setPositiveButton(s.closeBtn, null)
             .create()
         dialogRef = dlg
+        renderCurrentLevel()
         dlg.show()
     }
 }

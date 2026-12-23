@@ -3,10 +3,12 @@ package com.k_root.desk2xr
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.drawable.Drawable
 import android.view.View
 import org.json.JSONArray
@@ -39,6 +41,66 @@ internal fun parseOverlayMonitorsJson(raw: String?): List<OverlayMonitorBox> {
     }
 }
 
+internal class SpatialPanelRimDrawable(
+    private val density: Float,
+    private val cornerRadiusDp: Float = 32f,
+    private val strokeWidthDp: Float = 1.5f,
+) : Drawable() {
+    private val strokePx = (strokeWidthDp * density).coerceAtLeast(1.25f)
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx
+    }
+    private val rimRect = RectF()
+    private var lastW = -1f
+    private var lastH = -1f
+
+    override fun draw(canvas: Canvas) {
+        val bw = bounds.width().toFloat()
+        val bh = bounds.height().toFloat()
+        if (bw <= 2f || bh <= 2f) return
+        if (bw != lastW || bh != lastH) {
+            lastW = bw
+            lastH = bh
+            rimPaint.shader = LinearGradient(
+                bounds.left.toFloat(),
+                bounds.top.toFloat(),
+                bounds.right.toFloat(),
+                bounds.bottom.toFloat(),
+                intArrayOf(
+                    Color.argb(210, 244, 246, 250),
+                    Color.argb(96, 198, 204, 214),
+                    Color.argb(176, 240, 243, 248),
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        val inset = strokePx * 0.5f
+        val r = (cornerRadiusDp * density - inset).coerceAtLeast(2f)
+        rimRect.set(
+            bounds.left + inset,
+            bounds.top + inset,
+            bounds.right - inset,
+            bounds.bottom - inset,
+        )
+        canvas.drawRoundRect(rimRect, r, r, rimPaint)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        rimPaint.alpha = alpha
+        invalidateSelf()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        rimPaint.colorFilter = colorFilter
+        invalidateSelf()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
 internal class MultiPcBorderDrawable(
     val accentColor: Int,
     val isColored: Boolean,
@@ -46,10 +108,15 @@ internal class MultiPcBorderDrawable(
     private val density: Float,
     private val surfaceProvider: () -> View?,
     private val deckProvider: () -> View?,
+    val drawXrSystemRim: Boolean = false,
 ) : Drawable() {
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = accentColor
+    }
+    private val bezelFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FF171A1F")
     }
     private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -59,6 +126,10 @@ internal class MultiPcBorderDrawable(
         style = Paint.Style.STROKE
         strokeWidth = 1f
         color = Color.argb(115, 0, 0, 0)
+    }
+    private val outerHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = (if (isColored) 1.3f else 1.5f) * density
     }
     private val maskPath = Path().apply {
         fillType = Path.FillType.EVEN_ODD
@@ -70,6 +141,29 @@ internal class MultiPcBorderDrawable(
     private val innerRect = RectF()
     private val keyRect = RectF()
     private val fullRect = RectF()
+    private var lastGradL = -1f
+    private var lastGradT = -1f
+    private var lastGradR = -1f
+    private var lastGradB = -1f
+
+    private fun ensureRimGradient(l: Float, t: Float, r: Float, b: Float) {
+        if (l == lastGradL && t == lastGradT && r == lastGradR && b == lastGradB) return
+        lastGradL = l
+        lastGradT = t
+        lastGradR = r
+        lastGradB = b
+        outerHighlightPaint.shader = LinearGradient(
+            l, t, r, b,
+            intArrayOf(
+                Color.argb(216, 245, 246, 252),
+                Color.argb(106, 216, 218, 224),
+                Color.argb(184, 245, 246, 252),
+                Color.argb(106, 216, 218, 224),
+            ),
+            floatArrayOf(0f, 0.36f, 0.68f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+    }
 
     override fun draw(canvas: Canvas) {
         val bw = bounds.width().toFloat()
@@ -101,11 +195,43 @@ internal class MultiPcBorderDrawable(
         if (inR <= inL || inB <= inT) return
 
         val minEdge = minOf(bw, bh)
-        val outerR = maxOf(minEdge * 0.0345f, 41.5f * density)
-        val innerR = (outerR - pad).coerceAtLeast(6f * density)
+        val outerR = if (drawXrSystemRim) {
+            32f * density
+        } else {
+            maxOf(minEdge * 0.0345f, 41.5f * density)
+        }
+        val innerR = if (drawXrSystemRim) {
+            (outerR - pad).coerceAtLeast(16f * density)
+        } else {
+            (outerR - pad).coerceAtLeast(6f * density)
+        }
 
         fullRect.set(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
         innerRect.set(inL, inT, inR, inB)
+
+        if (drawXrSystemRim) {
+            val outL = bounds.left.toFloat()
+            val outT = bounds.top.toFloat()
+            val outR = bounds.right.toFloat()
+            val outB = bounds.bottom.toFloat()
+            outerRect.set(outL, outT, outR, outB)
+
+            ringPath.reset()
+            ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
+            ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
+            canvas.drawPath(ringPath, if (isColored) borderPaint else bezelFillPaint)
+
+            keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
+            val keyR = (innerR - 0.5f).coerceAtLeast(1f)
+            canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
+
+            val sw = outerHighlightPaint.strokeWidth
+            val inset = sw * 0.5f
+            ensureRimGradient(outL, outT, outR, outB)
+            keyRect.set(outL + inset, outT + inset, outR - inset, outB - inset)
+            canvas.drawRoundRect(keyRect, (outerR - inset).coerceAtLeast(2f), (outerR - inset).coerceAtLeast(2f), outerHighlightPaint)
+            return
+        }
 
         if (!isColored) {
             maskPath.reset()

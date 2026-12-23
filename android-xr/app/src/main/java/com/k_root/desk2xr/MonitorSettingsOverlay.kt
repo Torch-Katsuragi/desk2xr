@@ -293,7 +293,7 @@ class MonitorSettingsPageController(
 
     fun updateHeaderStatsOnly(
         monitor: MonitorItem,
-        liveAct: StreamWindowActivity?,
+        liveAct: StreamPanelSession?,
         isOpen: Boolean,
         hostName: String = "",
     ) {
@@ -310,7 +310,7 @@ class MonitorSettingsPageController(
 
     fun bind(
         monitor: MonitorItem,
-        liveAct: StreamWindowActivity?,
+        liveAct: StreamPanelSession?,
         resetScroll: Boolean = true,
         explicitSession: MonitorSettingsCoordinator.SessionSnapshot? = null,
     ) {
@@ -601,7 +601,7 @@ class MonitorSettingsPageController(
         hostKey: String,
         monitor: MonitorItem,
         opt: DisplayModeOption,
-        liveAct: StreamWindowActivity?,
+        liveAct: StreamPanelSession?,
         snap: MonitorSettingsCoordinator.SessionSnapshot,
     ) {
         val s = AppI18n.s(activity)
@@ -651,7 +651,7 @@ class MonitorSettingsPageController(
         hostKey: String,
         monitor: MonitorItem,
         selectedDpi: Int,
-        liveAct: StreamWindowActivity?,
+        liveAct: StreamPanelSession?,
         snap: MonitorSettingsCoordinator.SessionSnapshot,
     ) {
         val s = AppI18n.s(activity)

@@ -1,0 +1,4441 @@
+package com.k_root.desk2xr
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.media.AudioTrack
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.PointerIcon
+import android.view.View
+import android.widget.Toast
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.lifecycleScope
+import androidx.xr.arcore.ArDevice
+import androidx.xr.runtime.DeviceTrackingMode
+import androidx.xr.runtime.Session
+import androidx.xr.runtime.SessionCreateSuccess
+import androidx.xr.runtime.math.FloatSize2d
+import androidx.xr.runtime.math.FloatSize3d
+import androidx.xr.runtime.math.IntSize2d
+import androidx.xr.runtime.math.Pose
+import androidx.xr.runtime.math.Quaternion
+import androidx.xr.runtime.math.Ray
+import androidx.xr.runtime.math.Vector3
+import androidx.xr.scenecore.Entity
+import androidx.xr.scenecore.EntityMoveListener
+import androidx.xr.scenecore.InputEvent
+import androidx.xr.scenecore.InteractableComponent
+import androidx.xr.scenecore.MovableComponent
+import androidx.xr.scenecore.PanelClippingConfig
+import androidx.xr.scenecore.PanelEntity
+import androidx.xr.scenecore.PointSourceParams
+import androidx.xr.scenecore.ResizableComponent
+import androidx.xr.scenecore.ResizeEvent
+import androidx.xr.scenecore.Space
+import androidx.xr.scenecore.SpatialAudioTrackBuilder
+import androidx.xr.scenecore.SpatialCapability
+import androidx.xr.scenecore.scene
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.function.Consumer
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+data class FullSpaceStreamSpec(
+    val uriStr: String,
+    val hostKey: String,
+    val ip: String,
+    val hostId: String,
+    val hostName: String,
+    val isUsbWired: Boolean,
+    val port: Int,
+    val token: String,
+    val type: String,
+    val id: String,
+    val label: String,
+    val fps: Int,
+    val bitrate: Int,
+    val codec: String,
+    val srcWidth: Int,
+    val srcHeight: Int,
+    val isPrimary: Boolean,
+    val showPlacementOverlay: Boolean = false,
+    val overlayMonitorsJson: String? = null,
+    val homeWindowWidthPx: Int = 0,
+    val homeWindowHeightPx: Int = 0,
+)
+
+data class LauncherRecycleSnapshot(
+    val currentHost: DiscoveredHost?,
+    val lastConnectedIp: String,
+    val lastMonitors: List<MonitorItem>,
+    val lastSources: SourcesResult?,
+    val lastDisplayState: DisplayState?,
+    val knownMonitorsByHost: Map<String, List<MonitorItem>>,
+)
+
+/**
+ * Coordinates Desk2XR's Full Space mode using Jetpack XR SceneCore ActivityPanelEntity windows
+ * while keeping Home Space completely untouched (zero Session / attachSpatialScene in Home Space).
+ */
+object FullSpaceSessionController {
+    private const val TAG = "Desk2XR-FullSpace"
+    private const val PREF_SPATIAL_AUDIO = "full_space_spatial_audio_enabled"
+    private const val PERM_HEAD_TRACKING = "android.permission.HEAD_TRACKING"
+    const val REQ_HEAD_TRACKING_FOLLOW = 4409
+    const val LAUNCHER_TARGET_KEY_PUBLIC = "__launcher__"
+    private const val LAUNCHER_TARGET_KEY = LAUNCHER_TARGET_KEY_PUBLIC
+    private const val PIXELS_PER_METER = 2550f
+    private const val DEFAULT_FULL_SPACE_SCALE = 2.35f
+    private const val BASE_ARC_RADIUS_UNIT = 0.88f
+    private const val MAX_COMFORT_RADIUS_UNIT = 1.65f
+    private const val MONITOR_GAP_UNIT = 0.055f
+    private const val HOST_GROUP_GAP_UNIT = 0.14f
+    private const val MAX_HALF_ARC_RAD = 0.98f // ~56 deg each side (112 deg total forward FOV)
+    private const val MIN_PANEL_M_W = 0.28f
+    private const val MIN_PANEL_M_H = 0.18f
+    private const val MAX_PANEL_M_W = 1.60f
+    private const val MAX_PANEL_M_H = 0.938f
+    private const val MIN_PIXEL_DIM = 480
+    private const val MAX_PIXEL_W = 4096
+    private const val MAX_PIXEL_H = 2396
+    private const val FOLLOW_TICK_MS = 33L
+    private const val FOLLOW_LERP_ALPHA = 0.18f
+    private const val HALO_OUTER_M = 0.052f
+    private const val GROUP_PLACEMENT_ALPHA = 0.56f
+    private const val MOTION_DIM_ALPHA = 0.75f
+    private const val MOTION_ALPHA_TICK_MS = 50L
+    private const val MOTION_ALPHA_STEP_RAMP = 0.09f
+    private const val HEAD_TURN_START_DEG_PER_SEC = 38f
+    private const val HEAD_TURN_HOLD_DEG_PER_SEC = 20f
+    private const val HEAD_TURN_HOLD_MS = 240L
+    private const val STREAM_RESIZE_THROTTLE_MS = 45L
+    private const val MAIN_RESIZE_THROTTLE_MS = 90L
+    private const val GROUP_TAP_SLOP_M = 0.022f
+    private const val GROUP_TAP_MAX_MS = 550L
+    private const val ENTRY_WATCHDOG_MS = 3000L
+    private const val POSE_WAIT_FALLBACK_MS = 220L
+    private const val EXIT_WATCHDOG_MS = 1200L
+    private const val RECYCLE_POLL_MS = 35L
+    private const val RECYCLE_MAX_POLLS = 18
+    private const val RECYCLE_SETTLE_MS = 55L
+    private const val HOME_RESTORE_DELAY_MS = 220L
+    private const val TOPOLOGY_FETCH_TIMEOUT_MS = 450L
+
+    private class FullSpaceSessionLifecycleOwner(
+        private val activity: LauncherActivity,
+    ) : LifecycleOwner {
+        private val registry = LifecycleRegistry(this)
+        private var destroyed = false
+        private val activityObserver = LifecycleEventObserver { _, _ ->
+            syncFromActivity()
+        }
+
+        override val lifecycle: Lifecycle
+            get() = registry
+
+        init {
+            syncFromActivity()
+            activity.lifecycle.addObserver(activityObserver)
+        }
+
+        private fun syncFromActivity() {
+            if (destroyed) return
+            val target = activity.lifecycle.currentState
+            if (target == Lifecycle.State.DESTROYED) {
+                destroySession()
+                return
+            }
+            if (registry.currentState != target) {
+                try {
+                    registry.currentState = target
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        fun destroySession() {
+            if (destroyed) return
+            destroyed = true
+            try {
+                activity.lifecycle.removeObserver(activityObserver)
+            } catch (_: Throwable) {
+            }
+            try {
+                if (registry.currentState.isAtLeast(Lifecycle.State.CREATED)) {
+                    registry.currentState = Lifecycle.State.DESTROYED
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private data class PanelEntry(
+        val spec: FullSpaceStreamSpec,
+        val entity: PanelEntity,
+        val streamSession: StreamPanelSession,
+        val movable: MovableComponent,
+        val moveListener: EntityMoveListener,
+        val resizable: ResizableComponent,
+        val chrome: FullSpaceWindowChrome,
+        var currentTopology: List<MonitorItem>,
+        var autoArcPose: Pose = Pose.Identity,
+        var panelScale: Float = DEFAULT_FULL_SPACE_SCALE,
+        var hasCustomPose: Boolean = false,
+        var rayTrackerInteractable: InteractableComponent? = null,
+    )
+
+    private data class SavedPanelLayout(
+        val relPoseNormalized: Pose,
+        val sizeMeters: FloatSize2d,
+        val scaleFactor: Float = DEFAULT_FULL_SPACE_SCALE,
+    )
+
+    private data class FollowState(
+        val localOffsetFromHeadYaw: Pose,
+    )
+
+    private data class OccupiedBox(
+        val pose: Pose,
+        val halfW: Float,
+        val halfH: Float,
+    )
+
+    private data class GroupPlacementState(
+        val hostKey: String,
+        var pivotPose: Pose,
+        val localOffsets: ConcurrentHashMap<String, Pose> = ConcurrentHashMap(),
+        val shieldsByUri: ConcurrentHashMap<String, Pair<PanelEntity, InteractableComponent>> = ConcurrentHashMap(),
+    )
+
+    private data class GroupShieldGesture(
+        val hostKey: String,
+        val uriStr: String,
+        val downUptimeMs: Long,
+        val downOrigin: Vector3,
+        val downDir: Vector3,
+        val downAnchorWorld: Vector3,
+        val downPivot: Pose,
+        val grabDistM: Float,
+        var exceededSlop: Boolean = false,
+    )
+
+    private data class GroupSurfaceGesture(
+        val hostKey: String,
+        val uriStr: String,
+        val downUptimeMs: Long,
+        val downX: Float,
+        val downY: Float,
+        var exceededSlop: Boolean = false,
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+    private val panels = ConcurrentHashMap<String, PanelEntry>()
+    private val followedTargets = ConcurrentHashMap<String, FollowState>()
+    private val savedCustomLayouts = ConcurrentHashMap<String, SavedPanelLayout>()
+    private val savedHomeBoundsByUri = ConcurrentHashMap<String, Pair<Int, Int>>()
+    private val groupPlacements = ConcurrentHashMap<String, GroupPlacementState>()
+    private val activeConfigIdByHost = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var activeGroupShieldGesture: GroupShieldGesture? = null
+
+    @Volatile
+    private var activeGroupSurfaceGesture: GroupSurfaceGesture? = null
+
+    @Volatile
+    private var suppressAutoWindowFocusUntilUptimeMs: Long = 0L
+
+    @Volatile
+    var suppressAutoOpenAfterFullSpaceExit: Boolean = false
+
+    @Volatile
+    private var panelDepthTestDisabled: Boolean = false
+
+    @Volatile
+    private var lastGroupMoveDiag: String = "none"
+
+    @Volatile
+    private var focusNoMoveDiag: String = "none"
+
+    @Volatile
+    private var overlapAlphaDiag: String = "none"
+
+    @Volatile
+    private var viewerRelPresetDiag: String = "none"
+
+    private val activeManipulationTokens = HashSet<String>()
+
+    @Volatile
+    private var lastManipulationHeartbeatUptimeMs: Long = 0L
+
+    @Volatile
+    private var activePanelManipulationCount: Int = 0
+
+    @Volatile
+    private var headMotionDimUntilUptimeMs: Long = 0L
+
+    @Volatile
+    private var currentSceneMotionAlpha: Float = 1.0f
+
+    private val lastAppliedEntityAlpha = ConcurrentHashMap<String, Float>()
+
+    @Volatile
+    private var prevHeadRotForVelocity: Quaternion? = null
+
+    @Volatile
+    private var prevHeadRotAtUptimeMs: Long = 0L
+
+    @Volatile
+    private var appContextRef: Context? = null
+
+    @Volatile
+    private var spatialAudioEnabledCache: Boolean? = null
+
+    private val focusOrderKeys = ArrayList<String>()
+
+    @Volatile
+    private var lastPointerOriginAct: Vector3? = null
+
+    @Volatile
+    private var lastPointerOriginUptimeMs: Long = 0L
+
+    @Volatile
+    private var lastPointerDirAct: Vector3? = null
+
+    @Volatile
+    private var lastPointerDirUptimeMs: Long = 0L
+
+    @Volatile
+    private var isForwardingSpatialInput: Boolean = false
+
+    @Volatile
+    private var proxyFocusSuppressKey: String? = null
+
+    @Volatile
+    private var proxyFocusSuppressUntilMs: Long = 0L
+
+    @Volatile
+    private var lastHaloProxyDiag: String = "none"
+
+    @Volatile
+    private var headPoseWaitRetries: Int = 0
+
+    @Volatile
+    private var savedLauncherCustomPoseNormalized: Pose? = null
+
+    @Volatile
+    private var savedLauncherCustomScale: Float? = null
+
+    @Volatile
+    private var launcherRef: WeakReference<LauncherActivity>? = null
+
+    @Volatile
+    private var xrSession: Session? = null
+
+    private var sessionLifecycleOwner: FullSpaceSessionLifecycleOwner? = null
+
+    @Volatile
+    private var arDevice: ArDevice? = null
+
+    @Volatile
+    private var headTrackingConfigured = false
+
+    @Volatile
+    private var pendingFollowTargetKey: String? = null
+
+    @Volatile
+    private var spatialCapsListener: Consumer<Set<SpatialCapability>>? = null
+
+    @Volatile
+    var isFullSpaceActive: Boolean = false
+        private set
+
+    @Volatile
+    private var pendingFullSpaceEntryRequest = false
+
+    @Volatile
+    private var pendingFullSpaceInitialBatch = false
+
+    @Volatile
+    private var launcherInitialPlacementDone = false
+
+    @Volatile
+    private var pendingMoveToFullSpaceSpecs: List<FullSpaceStreamSpec> = emptyList()
+
+    @Volatile
+    private var pendingMoveToFullSpaceTopology: Map<String, List<MonitorItem>> = emptyMap()
+
+    @Volatile
+    private var pendingReturnToHomeSpecs: List<FullSpaceStreamSpec> = emptyList()
+
+    @Volatile
+    private var recyclingToHomeSpace = false
+
+    @Volatile
+    private var recycledLauncherSnapshot: LauncherRecycleSnapshot? = null
+
+    @Volatile
+    private var pendingHomeRestoreAfterRecycle: List<FullSpaceStreamSpec> = emptyList()
+
+    private var launcherRayTracker: InteractableComponent? = null
+    private var launcherMovable: MovableComponent? = null
+    private var launcherMoveListener: EntityMoveListener? = null
+    private var launcherResizable: ResizableComponent? = null
+    private var launcherChrome: FullSpaceWindowChrome? = null
+    private var launcherChromeAttached = false
+    private var userRequestedHomeSpace = false
+
+    @Volatile
+    private var lastRecommendedPose: Pose? = null
+
+    @Volatile
+    private var lastRecommendedScale: Float? = null
+
+    @Volatile
+    private var workspaceAnchorPose: Pose? = null
+
+    @Volatile
+    private var workspaceViewerRefPose: Pose? = null
+
+    @Volatile
+    private var workspaceScale: Float = DEFAULT_FULL_SPACE_SCALE
+
+    @Volatile
+    private var sessionInitInFlight = false
+
+    private val xrExtensionsPresent: Boolean by lazy {
+        runCatching { Class.forName("com.android.extensions.xr.XrExtensions") }.isSuccess
+    }
+
+    private val entryWatchdogRunnable = Runnable {
+        if (!isFullSpaceActive && pendingFullSpaceEntryRequest) {
+            Log.w(TAG, "Full Space entry timed out after ${ENTRY_WATCHDOG_MS}ms; restoring Home Space")
+            pendingFullSpaceEntryRequest = false
+            pendingFullSpaceInitialBatch = false
+            val toRestore = pendingMoveToFullSpaceSpecs
+            pendingMoveToFullSpaceSpecs = emptyList()
+            pendingMoveToFullSpaceTopology = emptyMap()
+            teardownSessionOnly()
+            restoreHomeSpaceStreamsIfAny(toRestore)
+            notifySpaceListeners(false)
+        }
+    }
+
+    private val poseWaitFallbackRunnable = Runnable {
+        val session = xrSession ?: return@Runnable
+        if (!isFullSpaceActive) return@Runnable
+        Log.i(TAG, "Pose wait fallback fired; completing Full Space layout (scale=$workspaceScale)")
+        completePendingFullSpaceSpawnAndLayout(session)
+    }
+
+    private val exitWatchdogRunnable = Runnable {
+        if (xrSession != null && userRequestedHomeSpace) {
+            Log.w(TAG, "Home Space transition watchdog fired; finalizing clean task recycle (all monitors closed)")
+            pendingReturnToHomeSpecs = emptyList()
+            suppressAutoOpenAfterFullSpaceExit = true
+            finalizeExitToCleanHomeSpace(emptyList())
+        }
+    }
+
+    private val followTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isFullSpaceActive || followedTargets.isEmpty()) return
+            val session = xrSession ?: return
+            val headPose = queryHeadYawPitchPoseInActivitySpace(session)
+            if (headPose != null) {
+                for ((key, state) in followedTargets.entries) {
+                    val entity: PanelEntity = if (key == LAUNCHER_TARGET_KEY) {
+                        activeLauncherPanelEntity(session)
+                    } else {
+                        panels[key]?.entity ?: continue
+                    }
+                    try {
+                        if (!entity.isEnabled()) continue
+                        val targetPose = headPose.compose(state.localOffsetFromHeadYaw)
+                        val curPose = entity.getPose(Space.ACTIVITY)
+                        val nextPos = lerpVec(curPose.translation, targetPose.translation, FOLLOW_LERP_ALPHA)
+                        val nextRot = slerpQuat(curPose.rotation, targetPose.rotation, FOLLOW_LERP_ALPHA)
+                        entity.setPose(Pose(nextPos, nextRot), Space.ACTIVITY)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, FOLLOW_TICK_MS)
+        }
+    }
+
+    private val motionAlphaTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isFullSpaceActive) return
+            val session = xrSession ?: return
+            val nowMs = SystemClock.uptimeMillis()
+            val act = launcherRef?.get()
+            if (act != null &&
+                ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) == PackageManager.PERMISSION_GRANTED
+            ) {
+                val headRot = queryLiveHeadPoseInActivitySpace(session)?.rotation
+                if (headRot != null) {
+                    val prevRot = prevHeadRotForVelocity
+                    val dtMs = nowMs - prevHeadRotAtUptimeMs
+                    if (prevRot != null && dtMs in 15L..400L) {
+                        val dot = abs(
+                            prevRot.x * headRot.x +
+                                prevRot.y * headRot.y +
+                                prevRot.z * headRot.z +
+                                prevRot.w * headRot.w
+                        ).coerceIn(0f, 1f)
+                        val angleDeg = Math.toDegrees(2.0 * acos(dot.toDouble())).toFloat()
+                        val omega = angleDeg / (dtMs.toFloat() / 1000f)
+                        val alreadyDimmed = nowMs < headMotionDimUntilUptimeMs
+                        val threshold = if (alreadyDimmed) HEAD_TURN_HOLD_DEG_PER_SEC else HEAD_TURN_START_DEG_PER_SEC
+                        if (omega >= threshold) {
+                            headMotionDimUntilUptimeMs = nowMs + HEAD_TURN_HOLD_MS
+                        }
+                    }
+                    prevHeadRotForVelocity = headRot
+                    prevHeadRotAtUptimeMs = nowMs
+                }
+            }
+            if (activeManipulationTokens.isNotEmpty() && nowMs - lastManipulationHeartbeatUptimeMs > 12_000L) {
+                activeManipulationTokens.clear()
+                activePanelManipulationCount = 0
+            }
+            val wantDim = activePanelManipulationCount > 0 || nowMs < headMotionDimUntilUptimeMs
+            val targetAlpha = if (wantDim) MOTION_DIM_ALPHA else 1.0f
+            currentSceneMotionAlpha = when {
+                activePanelManipulationCount > 0 -> MOTION_DIM_ALPHA
+                abs(currentSceneMotionAlpha - targetAlpha) <= MOTION_ALPHA_STEP_RAMP -> targetAlpha
+                currentSceneMotionAlpha < targetAlpha -> currentSceneMotionAlpha + MOTION_ALPHA_STEP_RAMP
+                else -> currentSceneMotionAlpha - MOTION_ALPHA_STEP_RAMP
+            }
+            applySceneAlphaIfNeeded(session)
+            mainHandler.postDelayed(this, MOTION_ALPHA_TICK_MS)
+        }
+    }
+
+    private fun startMotionAlphaLoop() {
+        mainHandler.removeCallbacks(motionAlphaTickRunnable)
+        mainHandler.postDelayed(motionAlphaTickRunnable, MOTION_ALPHA_TICK_MS)
+    }
+
+    private fun stopMotionAlphaLoop() {
+        mainHandler.removeCallbacks(motionAlphaTickRunnable)
+        activeManipulationTokens.clear()
+        lastManipulationHeartbeatUptimeMs = 0L
+        activePanelManipulationCount = 0
+        headMotionDimUntilUptimeMs = 0L
+        currentSceneMotionAlpha = 1.0f
+        prevHeadRotForVelocity = null
+        prevHeadRotAtUptimeMs = 0L
+        lastAppliedEntityAlpha.clear()
+    }
+
+    private fun setManipulationToken(token: String, active: Boolean) {
+        val run = {
+            if (active) {
+                activeManipulationTokens.add(token)
+                lastManipulationHeartbeatUptimeMs = SystemClock.uptimeMillis()
+            } else {
+                activeManipulationTokens.remove(token)
+            }
+            activePanelManipulationCount = activeManipulationTokens.size
+            if (isFullSpaceActive) {
+                if (activePanelManipulationCount > 0) {
+                    currentSceneMotionAlpha = MOTION_DIM_ALPHA
+                }
+                xrSession?.let { applySceneAlphaIfNeeded(it) }
+                startMotionAlphaLoop()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) run() else mainHandler.post(run)
+    }
+
+    private fun clearManipulationTokensForTarget(targetKey: String) {
+        setManipulationToken("move:$targetKey", false)
+        setManipulationToken("resize:$targetKey", false)
+        setManipulationToken("chrome:$targetKey", false)
+    }
+
+    fun encodeMonitorsTopologyJson(monitors: List<MonitorItem>): String {
+        val arr = JSONArray()
+        for (m in monitors) {
+            arr.put(JSONObject().apply {
+                put("id", m.id)
+                put("name", m.name)
+                put("device", m.device)
+                put("x", m.x)
+                put("y", m.y)
+                put("w", m.width)
+                put("h", m.height)
+                put("hz", m.refreshHz)
+                put("dpi", m.dpiPercent)
+                put("primary", m.isPrimary)
+                put("virtual", m.isVirtual)
+            })
+        }
+        return arr.toString()
+    }
+
+    fun decodeMonitorsTopologyJson(raw: String?): List<MonitorItem> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<MonitorItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                val w = if (o.has("w")) o.optInt("w", 0) else o.optInt("width", 0)
+                val h = if (o.has("h")) o.optInt("h", 0) else o.optInt("height", 0)
+                if (id.isEmpty() || w <= 0 || h <= 0) continue
+                out.add(
+                    MonitorItem(
+                        id = id,
+                        name = o.optString("name", id),
+                        device = o.optString("device", id),
+                        x = o.optInt("x", 0),
+                        y = o.optInt("y", 0),
+                        width = w,
+                        height = h,
+                        refreshHz = o.optInt("hz", 60),
+                        dpiPercent = o.optInt("dpi", 100),
+                        isPrimary = if (o.has("primary")) o.optBoolean("primary", false) else o.optBoolean("is_primary", false),
+                        isVirtual = if (o.has("virtual")) o.optBoolean("virtual", false) else o.optBoolean("is_virtual", false),
+                    )
+                )
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun onHostMonitorTopologyUpdated(hostKey: String, monitors: List<MonitorItem>) {
+        if (hostKey.isEmpty() || monitors.isEmpty()) return
+        for (entry in panels.values) {
+            if (entry.spec.hostKey == hostKey) {
+                entry.currentTopology = monitors
+            }
+        }
+    }
+
+    private fun resolveRuntimePixelsPerMeter(session: Session): Float {
+        return try {
+            val mp = activeLauncherPanelEntity(session)
+            val pxW = mp.sizeInPixels.width
+            val mW = mp.size.width
+            if (pxW > 100 && mW > 0.05f) {
+                (pxW.toFloat() / mW).coerceIn(1200f, 5000f)
+            } else {
+                PIXELS_PER_METER
+            }
+        } catch (_: Throwable) {
+            PIXELS_PER_METER
+        }
+    }
+
+    fun addSpaceListener(listener: (Boolean) -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeSpaceListener(listener: (Boolean) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    private fun notifySpaceListeners(active: Boolean) {
+        mainHandler.post {
+            for (l in listeners) {
+                try {
+                    l(active)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    fun currentLauncher(): LauncherActivity? =
+        launcherRef?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+
+    private fun activeLauncherPanelEntity(session: Session): PanelEntity =
+        session.scene.mainPanelEntity
+
+    fun isAvailable(): Boolean = xrSession != null || xrExtensionsPresent
+
+    fun hasPanel(uriStr: String): Boolean = uriStr.isNotEmpty() && panels.containsKey(uriStr)
+
+    fun getSavedHomeBoundsForUri(uriStr: String): Pair<Int, Int>? =
+        if (uriStr.isEmpty()) null else savedHomeBoundsByUri[uriStr]
+
+    fun consumeRecycledLauncherSnapshot(): LauncherRecycleSnapshot? {
+        val snap = recycledLauncherSnapshot
+        recycledLauncherSnapshot = null
+        return snap
+    }
+
+    fun onLauncherResumed(activity: LauncherActivity) {
+        launcherRef = WeakReference(activity)
+        if (pendingHomeRestoreAfterRecycle.isNotEmpty() || recyclingToHomeSpace) {
+            val toRestore = pendingHomeRestoreAfterRecycle
+            pendingHomeRestoreAfterRecycle = emptyList()
+            recyclingToHomeSpace = false
+            if (toRestore.isNotEmpty()) {
+                val capped = capForHomeSpace(activity, toRestore)
+                mainHandler.postDelayed({
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activity.reopenStreamsInHomeSpace(capped)
+                    }
+                }, HOME_RESTORE_DELAY_MS)
+            }
+        }
+    }
+
+    fun isSpatialAudioEnabled(context: Context? = null): Boolean {
+        spatialAudioEnabledCache?.let { return it }
+        val ctx = context ?: launcherRef?.get() ?: appContextRef ?: return true
+        val loaded = try {
+            ctx.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .getBoolean(PREF_SPATIAL_AUDIO, true)
+        } catch (_: Throwable) {
+            true
+        }
+        spatialAudioEnabledCache = loaded
+        return loaded
+    }
+
+    fun setSpatialAudioEnabled(enabled: Boolean) {
+        spatialAudioEnabledCache = enabled
+        val ctx = launcherRef?.get() ?: appContextRef
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_SPATIAL_AUDIO, enabled)
+                    .apply()
+            } catch (_: Throwable) {
+            }
+        }
+        AudioBridge.requestRebindAllTracks()
+        AudioBridge.onFullSpaceRoutingChanged()
+        launcherChrome?.refreshDynamicStates()
+        for (entry in panels.values) {
+            entry.chrome.refreshDynamicStates()
+        }
+    }
+
+    fun currentSpatialAudioBindingSignature(hostKey: String, primaryMonitorId: String): String {
+        if (!isFullSpaceActive) return "home"
+        if (!isSpatialAudioEnabled()) return "full:off"
+        val hostPanels = panels.values.filter { it.spec.hostKey == hostKey }
+        if (hostPanels.isEmpty()) return "full:on:none"
+        val target = hostPanels.firstOrNull { it.spec.id == primaryMonitorId }
+            ?: hostPanels.firstOrNull { it.spec.isPrimary }
+            ?: hostPanels.first()
+        return "full:on:${System.identityHashCode(target.entity)}"
+    }
+
+    /**
+     * Only records the launcher reference. Session creation is strictly lazy on [switchToFullSpace]
+     * so Home Space runs 100% natively (spControl=false) without attaching a SpatialScene.
+     */
+    fun attachLauncher(activity: LauncherActivity) {
+        launcherRef = WeakReference(activity)
+        appContextRef = activity.applicationContext
+    }
+
+    fun detachLauncher(activity: LauncherActivity) {
+        val current = launcherRef?.get()
+        if (current != null && current !== activity) return
+        launcherRef = null
+        if (recyclingToHomeSpace) {
+            return
+        }
+        mainHandler.removeCallbacks(entryWatchdogRunnable)
+        mainHandler.removeCallbacks(poseWaitFallbackRunnable)
+        mainHandler.removeCallbacks(exitWatchdogRunnable)
+        pendingFullSpaceEntryRequest = false
+        pendingFullSpaceInitialBatch = false
+        userRequestedHomeSpace = false
+        pendingFollowTargetKey = null
+        stopFollowLoop()
+        stopMotionAlphaLoop()
+        followedTargets.clear()
+        groupPlacements.clear()
+        activeGroupSurfaceGesture = null
+        cleanupAllPanels()
+        detachLauncherChrome()
+        teardownSessionOnly()
+        isFullSpaceActive = false
+    }
+
+    private fun teardownSessionOnly() {
+        mainHandler.removeCallbacks(entryWatchdogRunnable)
+        mainHandler.removeCallbacks(poseWaitFallbackRunnable)
+        mainHandler.removeCallbacks(exitWatchdogRunnable)
+        val session = xrSession
+        val listener = spatialCapsListener
+        spatialCapsListener = null
+        if (session != null) {
+            try {
+                session.scene.clearSpaceChangedListener()
+            } catch (_: Throwable) {
+            }
+            if (listener != null) {
+                try {
+                    session.scene.removeSpatialCapabilitiesChangedListener(listener)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        disposeAllGroupShields()
+        stopMotionAlphaLoop()
+        val owner = sessionLifecycleOwner
+        sessionLifecycleOwner = null
+        xrSession = null
+        arDevice = null
+        headTrackingConfigured = false
+        savedCustomLayouts.clear()
+        savedLauncherCustomPoseNormalized = null
+        savedLauncherCustomScale = null
+        synchronized(focusOrderKeys) { focusOrderKeys.clear() }
+        groupPlacements.clear()
+        activeGroupShieldGesture = null
+        activeGroupSurfaceGesture = null
+        headPoseWaitRetries = 0
+        proxyFocusSuppressKey = null
+        proxyFocusSuppressUntilMs = 0L
+        lastRecommendedPose = null
+        lastRecommendedScale = null
+        workspaceAnchorPose = null
+        workspaceViewerRefPose = null
+        workspaceScale = DEFAULT_FULL_SPACE_SCALE
+        launcherInitialPlacementDone = false
+        pendingFullSpaceInitialBatch = false
+        owner?.destroySession()
+        Log.i(TAG, "Jetpack XR Session torn down -> pure Home Space")
+    }
+
+    private fun isFinitePose(pose: Pose): Boolean {
+        val t = pose.translation
+        val r = pose.rotation
+        return t.x.isFinite() && t.y.isFinite() && t.z.isFinite() &&
+            r.x.isFinite() && r.y.isFinite() && r.z.isFinite() && r.w.isFinite()
+    }
+
+    private fun resolveInitialWorkspaceScale(session: Session): Float {
+        lastRecommendedScale?.takeIf { it.isFinite() && it in 0.35f..5.0f }?.let { return it }
+        val mainScale = try {
+            activeLauncherPanelEntity(session).getScale(Space.ACTIVITY)
+        } catch (_: Throwable) {
+            1f
+        }
+        if (mainScale.isFinite() && mainScale in 1.15f..4.5f) {
+            return mainScale
+        }
+        val actRealScale = try {
+            @Suppress("DEPRECATION")
+            session.scene.activitySpace.getScale(Space.REAL_WORLD)
+        } catch (_: Throwable) {
+            0f
+        }
+        if (actRealScale.isFinite() && actRealScale > 0.05f) {
+            val inv = 1f / actRealScale
+            if (inv in 1.15f..4.5f) {
+                return inv
+            }
+        }
+        return DEFAULT_FULL_SPACE_SCALE
+    }
+
+    private fun ensureHeadTrackingConfiguredIfPermitted(act: LauncherActivity, session: Session): Boolean {
+        val granted = ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) return false
+        if (!headTrackingConfigured) {
+            try {
+                session.configure(session.config.copy(deviceTracking = DeviceTrackingMode.SPATIAL))
+                headTrackingConfigured = true
+            } catch (t: Throwable) {
+                Log.i(TAG, "DeviceTracking SPATIAL configure skipped: ${t.message}")
+            }
+        }
+        if (arDevice == null) {
+            try {
+                arDevice = ArDevice.getInstance(session)
+            } catch (_: Throwable) {
+                arDevice = null
+            }
+        }
+        return arDevice != null
+    }
+
+    fun onHeadTrackingPermissionResult(granted: Boolean) {
+        val target = pendingFollowTargetKey
+        pendingFollowTargetKey = null
+        val act = launcherRef?.get()
+        if (!granted) {
+            if (act != null) {
+                Toast.makeText(act, "Follow Mode requires Head Tracking permission", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        val session = xrSession ?: return
+        if (act != null) {
+            ensureHeadTrackingConfiguredIfPermitted(act, session)
+        }
+        if (target != null && isFullSpaceActive) {
+            toggleFollowMode(target)
+        }
+    }
+
+    private fun onSpatialCapabilitiesChanged(session: Session, caps: Set<SpatialCapability>) {
+        val nowFull = caps.contains(SpatialCapability.SPATIAL_UI)
+        val wasFull = isFullSpaceActive
+        isFullSpaceActive = nowFull
+
+        if (nowFull && !wasFull) {
+            workspaceScale = resolveInitialWorkspaceScale(session)
+            Log.i(TAG, "Entered Full Space mode (initialScale=$workspaceScale, lastRecScale=$lastRecommendedScale)")
+            mainHandler.removeCallbacks(entryWatchdogRunnable)
+            mainHandler.removeCallbacks(exitWatchdogRunnable)
+            pendingFullSpaceEntryRequest = false
+            userRequestedHomeSpace = false
+            setupLauncherInFullSpace(session)
+            startMotionAlphaLoop()
+            AudioBridge.onFullSpaceRoutingChanged()
+
+            val hasScaleOrPose = lastRecommendedScale != null || lastRecommendedPose != null
+            if (hasScaleOrPose) {
+                completePendingFullSpaceSpawnAndLayout(session)
+            } else {
+                mainHandler.removeCallbacks(poseWaitFallbackRunnable)
+                mainHandler.postDelayed(poseWaitFallbackRunnable, POSE_WAIT_FALLBACK_MS)
+            }
+            notifySpaceListeners(true)
+        } else if (!nowFull && wasFull) {
+            Log.i(TAG, "Exited Full Space mode -> scheduling clean Home Space task recycle (all monitors closed)")
+            mainHandler.removeCallbacks(entryWatchdogRunnable)
+            mainHandler.removeCallbacks(poseWaitFallbackRunnable)
+            mainHandler.removeCallbacks(exitWatchdogRunnable)
+            stopMotionAlphaLoop()
+            AudioBridge.onFullSpaceRoutingChanged()
+            pendingReturnToHomeSpecs = emptyList()
+            suppressAutoOpenAfterFullSpaceExit = true
+            finalizeExitToCleanHomeSpace(emptyList())
+        } else if (nowFull != wasFull) {
+            AudioBridge.onFullSpaceRoutingChanged()
+            notifySpaceListeners(nowFull)
+        }
+    }
+
+    private fun finalizeExitToCleanHomeSpace(toRestore: List<FullSpaceStreamSpec>) {
+        if (recyclingToHomeSpace) return
+        recyclingToHomeSpace = true
+        isFullSpaceActive = false
+        userRequestedHomeSpace = false
+        pendingFullSpaceEntryRequest = false
+        pendingFullSpaceInitialBatch = false
+        stopFollowLoop()
+        stopMotionAlphaLoop()
+        followedTargets.clear()
+        disposeAllGroupShields()
+        groupPlacements.clear()
+        activeGroupShieldGesture = null
+        activeGroupSurfaceGesture = null
+        val act = launcherRef?.get()
+        val snapSource = currentLauncher() ?: act
+        if (act != null && !act.isDestroyed) {
+            recycledLauncherSnapshot = snapSource?.captureRecycleSnapshot()
+        }
+        suppressAutoOpenAfterFullSpaceExit = true
+        pendingHomeRestoreAfterRecycle = emptyList()
+        cleanupAllPanels()
+        detachLauncherChrome()
+        try {
+            xrSession?.scene?.mainPanelEntity?.setEnabled(true)
+            xrSession?.scene?.mainPanelEntity?.setScale(1f, Space.ACTIVITY)
+        } catch (_: Throwable) {
+        }
+        teardownSessionOnly()
+        notifySpaceListeners(false)
+
+        if (act == null || act.isDestroyed) {
+            recyclingToHomeSpace = false
+            return
+        }
+        val appCtx = act.applicationContext
+        val taintedTaskId = act.taskId
+        launcherRef = null
+
+        try {
+            StreamWindowRegistry.closeAll(appCtx)
+        } catch (_: Throwable) {
+        }
+        try {
+            act.finishAndRemoveTask()
+        } catch (_: Throwable) {
+            try { act.finish() } catch (_: Throwable) {}
+        }
+        val am = appCtx.getSystemService(ActivityManager::class.java)
+        if (am != null) {
+            for (t in am.appTasks) {
+                try {
+                    t.finishAndRemoveTask()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        pollUntilCleanTaskAndRelaunch(appCtx, taintedTaskId, attempt = 0)
+    }
+
+    private fun pollUntilCleanTaskAndRelaunch(appCtx: Context, taintedTaskId: Int, attempt: Int) {
+        val am = appCtx.getSystemService(ActivityManager::class.java)
+        val remaining = if (am != null) {
+            am.appTasks.count { t ->
+                val info = try { t.taskInfo } catch (_: Throwable) { null }
+                info != null && (info.taskId == taintedTaskId || info.baseIntent?.component?.className == LauncherActivity::class.java.name)
+            }
+        } else {
+            0
+        }
+        if (remaining > 0 && attempt < RECYCLE_MAX_POLLS) {
+            if (am != null && attempt % 3 == 0) {
+                for (t in am.appTasks) {
+                    try { t.finishAndRemoveTask() } catch (_: Throwable) {}
+                }
+            }
+            mainHandler.postDelayed(
+                { pollUntilCleanTaskAndRelaunch(appCtx, taintedTaskId, attempt + 1) },
+                RECYCLE_POLL_MS
+            )
+            return
+        }
+        Log.i(TAG, "Tainted task #$taintedTaskId cleared (remaining=$remaining, attempts=$attempt); launching clean Home Space task")
+        mainHandler.postDelayed({
+            try {
+                val launchIntent = Intent(appCtx, LauncherActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                appCtx.startActivity(launchIntent)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Clean Home Space relaunch failed: ${t.message}")
+                recyclingToHomeSpace = false
+            }
+        }, RECYCLE_SETTLE_MS)
+    }
+
+    private fun capForHomeSpace(act: LauncherActivity, toRestore: List<FullSpaceStreamSpec>): List<FullSpaceStreamSpec> =
+        if (toRestore.size > 4) {
+            Toast.makeText(
+                act,
+                "Home Space shows up to 4 monitor windows alongside the control panel",
+                Toast.LENGTH_SHORT
+            ).show()
+            toRestore.take(4)
+        } else {
+            toRestore
+        }
+
+    private fun restoreHomeSpaceStreamsIfAny(toRestore: List<FullSpaceStreamSpec>) {
+        if (toRestore.isEmpty()) return
+        val act = launcherRef?.get() ?: return
+        if (act.isFinishing || act.isDestroyed) return
+        val capped = capForHomeSpace(act, toRestore)
+        mainHandler.postDelayed({
+            act.reopenStreamsInHomeSpace(capped)
+        }, 280L)
+    }
+
+    private fun completePendingFullSpaceSpawnAndLayout(session: Session) {
+        mainHandler.removeCallbacks(poseWaitFallbackRunnable)
+        val act = launcherRef?.get()
+        if (headPoseWaitRetries < 12 &&
+            act != null &&
+            ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) == PackageManager.PERMISSION_GRANTED &&
+            queryHeadYawPoseInActivitySpace(session) == null
+        ) {
+            headPoseWaitRetries++
+            mainHandler.postDelayed({
+                if (xrSession === session && isFullSpaceActive) {
+                    completePendingFullSpaceSpawnAndLayout(session)
+                }
+            }, 50L)
+            return
+        }
+        resolveWorkspaceViewerRefPose(session, forceRefresh = true)
+        pendingFullSpaceInitialBatch = false
+        val specsToSpawn = pendingMoveToFullSpaceSpecs
+        val topoMap = pendingMoveToFullSpaceTopology
+        pendingMoveToFullSpaceSpecs = emptyList()
+        pendingMoveToFullSpaceTopology = emptyMap()
+
+        if (specsToSpawn.isNotEmpty()) {
+            for (spec in specsToSpawn) {
+                val resolvedTopo = topoMap[spec.hostKey]?.takeIf { it.isNotEmpty() }
+                    ?: specsToSpawn.asSequence()
+                        .filter { it.hostKey == spec.hostKey }
+                        .map { decodeMonitorsTopologyJson(it.overlayMonitorsJson) }
+                        .firstOrNull { it.isNotEmpty() }
+                        .orEmpty()
+                openStreamPanel(
+                    spec = spec,
+                    hostTopology = resolvedTopo,
+                    deferLayout = true,
+                )
+            }
+            applyTidyWorkspaceLayout(session, respectSavedCustom = true)
+            launcherInitialPlacementDone = true
+            Log.i(TAG, "Spawned ${specsToSpawn.size} Full Space windows with topology-aware arc layout")
+        } else {
+            if (!launcherInitialPlacementDone) {
+                positionLauncherForMonitors(session, hasOpenMonitors = panels.isNotEmpty())
+                launcherInitialPlacementDone = true
+            }
+        }
+    }
+
+    fun toggleSpaceMode() {
+        if (isFullSpaceActive) {
+            switchToHomeSpace()
+        } else {
+            switchToFullSpace()
+        }
+    }
+
+    fun switchToFullSpace() {
+        val act = launcherRef?.get() ?: return
+        if (isFullSpaceActive || sessionInitInFlight || pendingFullSpaceEntryRequest || recyclingToHomeSpace) return
+
+        val specs = StreamWindowRegistry.snapshotOpenStreamSpecs()
+        for (spec in specs) {
+            if (spec.homeWindowWidthPx >= 480 && spec.homeWindowHeightPx >= 270) {
+                savedHomeBoundsByUri[spec.uriStr] = spec.homeWindowWidthPx to spec.homeWindowHeightPx
+            }
+        }
+
+        val initialTopoMap = HashMap<String, List<MonitorItem>>(act.getKnownMonitorsByHost())
+        for (spec in specs) {
+            if (initialTopoMap[spec.hostKey].isNullOrEmpty()) {
+                val decoded = decodeMonitorsTopologyJson(spec.overlayMonitorsJson)
+                if (decoded.isNotEmpty()) {
+                    initialTopoMap[spec.hostKey] = decoded
+                }
+            }
+        }
+
+        pendingMoveToFullSpaceSpecs = specs
+        pendingMoveToFullSpaceTopology = initialTopoMap
+        pendingFullSpaceInitialBatch = true
+        launcherInitialPlacementDone = false
+        if (specs.isNotEmpty()) {
+            StreamWindowRegistry.closeAll(act)
+        }
+
+        savedCustomLayouts.clear()
+        savedLauncherCustomPoseNormalized = null
+        savedLauncherCustomScale = null
+        synchronized(focusOrderKeys) { focusOrderKeys.clear() }
+        disposeAllGroupShields()
+        groupPlacements.clear()
+        activeGroupShieldGesture = null
+        activeGroupSurfaceGesture = null
+        activeManipulationTokens.clear()
+        lastManipulationHeartbeatUptimeMs = 0L
+        activePanelManipulationCount = 0
+        suppressAutoOpenAfterFullSpaceExit = false
+        headPoseWaitRetries = 0
+        proxyFocusSuppressKey = null
+        proxyFocusSuppressUntilMs = 0L
+        lastRecommendedPose = null
+        lastRecommendedScale = null
+        workspaceAnchorPose = null
+        workspaceViewerRefPose = null
+        workspaceScale = DEFAULT_FULL_SPACE_SCALE
+        userRequestedHomeSpace = false
+        pendingFullSpaceEntryRequest = true
+
+        mainHandler.removeCallbacks(entryWatchdogRunnable)
+        mainHandler.removeCallbacks(exitWatchdogRunnable)
+        mainHandler.postDelayed(entryWatchdogRunnable, ENTRY_WATCHDOG_MS)
+
+        val existingSession = xrSession
+        if (existingSession != null) {
+            try {
+                existingSession.scene.requestFullSpace()
+            } catch (t: Throwable) {
+                Log.w(TAG, "requestFullSpace failed on existing session: ${t.message}")
+                entryWatchdogRunnable.run()
+            }
+            return
+        }
+
+        sessionInitInFlight = true
+        val owner = FullSpaceSessionLifecycleOwner(act)
+        sessionLifecycleOwner = owner
+        act.lifecycleScope.launch {
+            try {
+                // Fetch missing host topologies quickly so every host has its DisplayCanvasView layout.
+                val missingHosts = specs
+                    .filter { initialTopoMap[it.hostKey].isNullOrEmpty() && it.ip.isNotEmpty() && it.token.isNotEmpty() }
+                    .distinctBy { it.hostKey }
+                if (missingHosts.isNotEmpty()) {
+                    val merged = HashMap<String, List<MonitorItem>>(initialTopoMap)
+                    for (ms in missingHosts) {
+                        val fetched = withTimeoutOrNull(TOPOLOGY_FETCH_TIMEOUT_MS) {
+                            withContext(Dispatchers.IO) {
+                                runCatching { Desk2XRProtocol.fetchSources(ms.ip, ms.port, ms.token).monitors }
+                                    .getOrNull()
+                            }
+                        }
+                        if (!fetched.isNullOrEmpty()) {
+                            merged[ms.hostKey] = fetched
+                        }
+                    }
+                    pendingMoveToFullSpaceTopology = merged
+                }
+
+                val result = Session.create(
+                    context = act,
+                    coroutineContext = Dispatchers.Main.immediate,
+                    lifecycleOwner = owner,
+                )
+                if (launcherRef?.get() !== act || act.isFinishing || act.isDestroyed || sessionLifecycleOwner !== owner) {
+                    owner.destroySession()
+                    return@launch
+                }
+                if (result is SessionCreateSuccess) {
+                    val session = result.session
+                    xrSession = session
+                    ensureHeadTrackingConfiguredIfPermitted(act, session)
+                    try {
+                        session.scene.setSpaceChangedListener(act.mainExecutor) { ev ->
+                            val scaleCandidate = ev.recommendedScale.takeIf { it.isFinite() && it in 0.35f..5.0f }
+                            val poseValid = isFinitePose(ev.recommendedPose)
+                            if (poseValid) {
+                                lastRecommendedPose = ev.recommendedPose
+                            }
+                            if (scaleCandidate != null) {
+                                lastRecommendedScale = scaleCandidate
+                                workspaceScale = scaleCandidate
+                            }
+                            val appliedScale = workspaceScale
+                            mainHandler.post {
+                                if (xrSession !== session) return@post
+                                if (isFullSpaceActive) {
+                                    if (pendingFullSpaceInitialBatch) {
+                                        completePendingFullSpaceSpawnAndLayout(session)
+                                    } else if (!launcherInitialPlacementDone) {
+                                        try {
+                                            val lp = activeLauncherPanelEntity(session)
+                                            if (poseValid) {
+                                                lp.setPose(ev.recommendedPose, Space.ACTIVITY)
+                                            }
+                                            lp.setScale(appliedScale, Space.ACTIVITY)
+                                            launcherInitialPlacementDone = true
+                                        } catch (_: Throwable) {
+                                        }
+                                    }
+                                }
+                            }
+                            Log.i(
+                                TAG,
+                                "SpaceChanged pose=${ev.recommendedPose.translation} recScale=${ev.recommendedScale} appliedScale=$appliedScale initialBatch=$pendingFullSpaceInitialBatch"
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        Log.i(TAG, "setSpaceChangedListener unavailable: ${t.message}")
+                    }
+                    val listener = Consumer<Set<SpatialCapability>> { caps ->
+                        mainHandler.post { onSpatialCapabilitiesChanged(session, caps) }
+                    }
+                    spatialCapsListener = listener
+                    session.scene.addSpatialCapabilitiesChangedListener(act.mainExecutor, listener)
+                    val initialCaps = session.scene.spatialCapabilities
+                    onSpatialCapabilitiesChanged(session, initialCaps)
+                    if (!isFullSpaceActive && pendingFullSpaceEntryRequest) {
+                        try {
+                            session.scene.requestFullSpace()
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "requestFullSpace failed: ${t.message}")
+                            mainHandler.removeCallbacks(entryWatchdogRunnable)
+                            entryWatchdogRunnable.run()
+                        }
+                    }
+                    Log.i(TAG, "Lazy Jetpack XR Session initialized (fullSpace=$isFullSpaceActive, scale=$workspaceScale)")
+                } else {
+                    Log.i(TAG, "Jetpack XR Session unavailable: $result")
+                    Toast.makeText(act, "Full Space requires an Android XR runtime", Toast.LENGTH_SHORT).show()
+                    owner.destroySession()
+                    if (sessionLifecycleOwner === owner) sessionLifecycleOwner = null
+                    mainHandler.removeCallbacks(entryWatchdogRunnable)
+                    pendingFullSpaceEntryRequest = false
+                    pendingFullSpaceInitialBatch = false
+                    val toRestore = pendingMoveToFullSpaceSpecs
+                    pendingMoveToFullSpaceSpecs = emptyList()
+                    pendingMoveToFullSpaceTopology = emptyMap()
+                    restoreHomeSpaceStreamsIfAny(toRestore)
+                }
+            } catch (t: Throwable) {
+                Log.i(TAG, "Jetpack XR Session init skipped: ${t.message}")
+                owner.destroySession()
+                if (sessionLifecycleOwner === owner) sessionLifecycleOwner = null
+                xrSession = null
+                mainHandler.removeCallbacks(entryWatchdogRunnable)
+                pendingFullSpaceEntryRequest = false
+                pendingFullSpaceInitialBatch = false
+                val toRestore = pendingMoveToFullSpaceSpecs
+                pendingMoveToFullSpaceSpecs = emptyList()
+                pendingMoveToFullSpaceTopology = emptyMap()
+                restoreHomeSpaceStreamsIfAny(toRestore)
+            } finally {
+                sessionInitInFlight = false
+            }
+        }
+    }
+
+    private fun snapshotSpecsWithLiveBounds(): List<FullSpaceStreamSpec> {
+        val raw = StreamWindowRegistry.snapshotOpenStreamSpecs()
+        return raw.map { spec ->
+            val entry = panels[spec.uriStr]
+            if (entry != null) {
+                val sz = try { entry.entity.size } catch (_: Throwable) { null }
+                val topoJson = entry.currentTopology.takeIf { it.isNotEmpty() }
+                    ?.let { encodeMonitorsTopologyJson(it) }
+                    ?: spec.overlayMonitorsJson
+                if (sz != null && sz.width > 0.05f && sz.height > 0.05f) {
+                    val estW = (sz.width * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_W)
+                    val estH = (sz.height * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_H)
+                    savedHomeBoundsByUri[spec.uriStr] = estW to estH
+                    spec.copy(
+                        homeWindowWidthPx = estW,
+                        homeWindowHeightPx = estH,
+                        overlayMonitorsJson = topoJson,
+                    )
+                } else {
+                    spec.copy(overlayMonitorsJson = topoJson)
+                }
+            } else {
+                spec
+            }
+        }
+    }
+
+    private fun saveCurrentWorkspacePoses() {
+        val anchor = workspaceAnchorPose ?: Pose.Identity
+        val wsScale = workspaceScale.coerceAtLeast(0.35f)
+        for ((uri, entry) in panels.entries) {
+            try {
+                val curPose = entry.entity.getPose(Space.ACTIVITY)
+                val curScale = try {
+                    entry.entity.getScale(Space.ACTIVITY).takeIf { it.isFinite() && it in 0.35f..5.5f }
+                } catch (_: Throwable) {
+                    null
+                } ?: entry.panelScale
+                val rel = anchor.inverse.compose(curPose)
+                val normRel = Pose(
+                    Vector3(rel.translation.x / wsScale, rel.translation.y / wsScale, rel.translation.z / wsScale),
+                    rel.rotation,
+                )
+                savedCustomLayouts[uri] = SavedPanelLayout(
+                    relPoseNormalized = normRel,
+                    sizeMeters = entry.entity.size,
+                    scaleFactor = curScale,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        val mainPanel = try { xrSession?.let { activeLauncherPanelEntity(it) } } catch (_: Throwable) { null }
+        if (mainPanel != null) {
+            try {
+                val curPose = mainPanel.getPose(Space.ACTIVITY)
+                val curScale = try {
+                    mainPanel.getScale(Space.ACTIVITY).takeIf { it.isFinite() && it in 0.35f..5.5f }
+                } catch (_: Throwable) {
+                    null
+                } ?: wsScale
+                val rel = anchor.inverse.compose(curPose)
+                savedLauncherCustomPoseNormalized = Pose(
+                    Vector3(rel.translation.x / wsScale, rel.translation.y / wsScale, rel.translation.z / wsScale),
+                    rel.rotation,
+                )
+                savedLauncherCustomScale = curScale
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun recordUserMovedPose(targetKey: String, newPose: Pose, newScale: Float? = null) {
+        val anchor = workspaceAnchorPose ?: Pose.Identity
+        val wsScale = workspaceScale.coerceAtLeast(0.35f)
+        val rel = anchor.inverse.compose(newPose)
+        val normRel = Pose(
+            Vector3(rel.translation.x / wsScale, rel.translation.y / wsScale, rel.translation.z / wsScale),
+            rel.rotation,
+        )
+        if (targetKey == LAUNCHER_TARGET_KEY) {
+            savedLauncherCustomPoseNormalized = normRel
+            if (newScale != null && newScale.isFinite() && newScale in 0.35f..5.5f) {
+                savedLauncherCustomScale = newScale
+            }
+        } else {
+            val entry = panels[targetKey] ?: return
+            entry.hasCustomPose = true
+            val resolvedScale = newScale?.takeIf { it.isFinite() && it in 0.35f..5.5f }
+                ?: try {
+                    entry.entity.getScale(Space.ACTIVITY).takeIf { it.isFinite() && it in 0.35f..5.5f }
+                } catch (_: Throwable) {
+                    null
+                }
+                ?: entry.panelScale
+            entry.panelScale = resolvedScale
+            savedCustomLayouts[targetKey] = SavedPanelLayout(
+                relPoseNormalized = normRel,
+                sizeMeters = try { entry.entity.size } catch (_: Throwable) { FloatSize2d(0.75f, 0.42f) },
+                scaleFactor = resolvedScale,
+            )
+        }
+        val session = xrSession ?: return
+        if (targetKey != LAUNCHER_TARGET_KEY) {
+            panels[targetKey]?.let { entry ->
+                if (!groupPlacements.containsKey(entry.spec.hostKey)) {
+                    separateCoplanarOverlapIfNeeded(session, targetKey)
+                    persistHostSpatialAutosave(entry.spec.hostKey)
+                }
+            }
+        } else {
+            separateCoplanarOverlapIfNeeded(session, LAUNCHER_TARGET_KEY)
+        }
+        applySceneAlphaIfNeeded(session)
+        if (followedTargets.containsKey(targetKey)) {
+            val headPose = queryHeadYawPitchPoseInActivitySpace(session)
+            if (headPose != null) {
+                followedTargets[targetKey] = FollowState(headPose.inverse.compose(newPose))
+            } else {
+                followedTargets.remove(targetKey)
+            }
+        }
+    }
+
+    fun switchToHomeSpace() {
+        val session = xrSession
+        if (!isFullSpaceActive) {
+            if (session != null || sessionLifecycleOwner != null) {
+                mainHandler.removeCallbacks(entryWatchdogRunnable)
+                pendingFullSpaceEntryRequest = false
+                pendingFullSpaceInitialBatch = false
+                teardownSessionOnly()
+                notifySpaceListeners(false)
+            }
+            return
+        }
+        if (session == null || userRequestedHomeSpace || recyclingToHomeSpace) return
+        userRequestedHomeSpace = true
+        mainHandler.removeCallbacks(poseWaitFallbackRunnable)
+        stopFollowLoop()
+        stopMotionAlphaLoop()
+        followedTargets.clear()
+        persistAllHostsSpatialAutosave()
+        disposeAllGroupShields()
+        groupPlacements.clear()
+        activeGroupShieldGesture = null
+        activeGroupSurfaceGesture = null
+        savedCustomLayouts.clear()
+        savedLauncherCustomPoseNormalized = null
+        savedLauncherCustomScale = null
+        synchronized(focusOrderKeys) { focusOrderKeys.clear() }
+        pendingReturnToHomeSpecs = emptyList()
+        suppressAutoOpenAfterFullSpaceExit = true
+        (currentLauncher() ?: launcherRef?.get())?.let { act ->
+            try { StreamWindowRegistry.closeAll(act) } catch (_: Throwable) {}
+        }
+        val snapBeforeExit = runCatching { (currentLauncher() ?: launcherRef?.get())?.captureRecycleSnapshot() }.getOrNull()
+        if (snapBeforeExit != null) {
+            recycledLauncherSnapshot = snapBeforeExit
+        }
+        cleanupAllPanels()
+        detachLauncherChrome()
+        try {
+            session.scene.mainPanelEntity.setEnabled(true)
+        } catch (_: Throwable) {
+        }
+        mainHandler.removeCallbacks(exitWatchdogRunnable)
+        mainHandler.postDelayed(exitWatchdogRunnable, EXIT_WATCHDOG_MS)
+        try {
+            session.scene.requestHomeSpace()
+        } catch (t: Throwable) {
+            Log.w(TAG, "requestHomeSpace failed: ${t.message}")
+            mainHandler.removeCallbacks(exitWatchdogRunnable)
+            pendingReturnToHomeSpecs = emptyList()
+            finalizeExitToCleanHomeSpace(emptyList())
+        }
+    }
+
+    private fun syncPanelCornerRadius(panel: PanelEntity, density: Float) {
+        try {
+            val pxW = try { panel.sizeInPixels.width } catch (_: Throwable) { 0 }
+            val mW = try { panel.size.width } catch (_: Throwable) { 0f }
+            val mpp = if (pxW > 0 && mW > 0.05f) (mW / pxW.toFloat()) else (1f / PIXELS_PER_METER)
+            panel.cornerRadius = 32f * density * mpp
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun syncReformBounds(
+        movable: MovableComponent?,
+        resizable: ResizableComponent?,
+        widthM: Float,
+        heightM: Float,
+    ) {
+        val sz = FloatSize3d(widthM, heightM, 0.01f)
+        try { movable?.size = sz } catch (_: Throwable) {}
+        try { resizable?.affordanceSize = sz } catch (_: Throwable) {}
+    }
+
+    private fun createMoveListenerForTarget(targetKey: String, panelEntity: PanelEntity): EntityMoveListener {
+        return object : EntityMoveListener {
+            override fun onMoveStart(
+                entity: Entity,
+                inputRay: Ray,
+                initialPose: Pose,
+                initialScale: Float,
+                initialParent: Entity,
+            ) {
+                setManipulationToken("move:$targetKey", true)
+                notifyPointerRayOrigin(inputRay.origin)
+                if (targetKey == LAUNCHER_TARGET_KEY) {
+                    onLauncherFocused()
+                } else {
+                    onPanelFocused(targetKey, allowCoplanarTieBreak = false)
+                }
+            }
+
+            override fun onMoveUpdate(
+                entity: Entity,
+                currentInputRay: Ray,
+                currentPose: Pose,
+                currentScale: Float,
+            ) {
+                lastManipulationHeartbeatUptimeMs = SystemClock.uptimeMillis()
+                notifyPointerRayOrigin(currentInputRay.origin)
+                val entry = panels[targetKey] ?: return
+                val state = groupPlacements[entry.spec.hostKey] ?: return
+                val localOff = state.localOffsets[targetKey] ?: return
+                val livePose = runCatching { panelEntity.getPose(Space.ACTIVITY) }.getOrDefault(currentPose)
+                val rawPivot = livePose.compose(localOff.inverse)
+                val leveled = Pose(rawPivot.translation, extractHorizontalYaw(rawPivot.rotation))
+                moveGroupToNewPivot(entry.spec.hostKey, leveled, skipUri = targetKey)
+            }
+
+            override fun onMoveEnd(
+                entity: Entity,
+                initialInputRay: Ray,
+                finalPose: Pose,
+                finalScale: Float,
+                updatedParent: Entity?,
+            ) {
+                setManipulationToken("move:$targetKey", false)
+                val livePose = runCatching { panelEntity.getPose(Space.ACTIVITY) }.getOrDefault(finalPose)
+                val liveScale = runCatching { panelEntity.getScale(Space.ACTIVITY) }.getOrDefault(finalScale)
+                recordUserMovedPose(targetKey, livePose, liveScale)
+                if (targetKey == LAUNCHER_TARGET_KEY) {
+                    onLauncherFocused()
+                } else {
+                    onPanelFocused(targetKey, allowCoplanarTieBreak = true)
+                }
+            }
+        }
+    }
+
+    fun notifyPointerRay(origin: Vector3, direction: Vector3? = null) {
+        val now = SystemClock.uptimeMillis()
+        if (origin.x.isFinite() && origin.y.isFinite() && origin.z.isFinite()) {
+            lastPointerOriginAct = origin
+            lastPointerOriginUptimeMs = now
+        }
+        if (direction != null) {
+            normalizeVec(direction)?.let { norm ->
+                lastPointerDirAct = norm
+                lastPointerDirUptimeMs = now
+            }
+        }
+    }
+
+    fun notifyPointerRayOrigin(origin: Vector3) {
+        notifyPointerRay(origin, null)
+    }
+
+    private fun resolveBestPointerRayOrigin(session: Session, ev: MotionEvent? = null): Vector3 {
+        val isMouse = ev != null && (
+            ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+            )
+        if (!isMouse) {
+            val cached = lastPointerOriginAct
+            val age = SystemClock.uptimeMillis() - lastPointerOriginUptimeMs
+            if (cached != null && age in 0L..4000L) {
+                return cached
+            }
+        }
+        queryLiveHeadPoseInActivitySpace(session)?.let {
+            return it.translation
+        }
+        return resolveViewerEyePositionInActivitySpace(session)
+    }
+
+    fun isFocusSuppressedForProxy(targetKey: String): Boolean {
+        if (isForwardingSpatialInput) return true
+        val sk = proxyFocusSuppressKey ?: return false
+        return sk == targetKey && SystemClock.uptimeMillis() < proxyFocusSuppressUntilMs
+    }
+
+    fun shouldSuppressAutoWindowFocus(targetKey: String): Boolean =
+        isFocusSuppressedForProxy(targetKey) || SystemClock.uptimeMillis() < suppressAutoWindowFocusUntilUptimeMs
+
+    private fun ensureAllTargetsInFocusOrder(session: Session) {
+        val activeKeys = LinkedHashSet<String>()
+        if (runCatching { activeLauncherPanelEntity(session).isEnabled() }.getOrDefault(false)) {
+            activeKeys.add(LAUNCHER_TARGET_KEY)
+        }
+        for ((uri, entry) in panels.entries) {
+            if (runCatching { entry.entity.isEnabled() }.getOrDefault(false)) {
+                activeKeys.add(uri)
+            }
+        }
+        synchronized(focusOrderKeys) {
+            focusOrderKeys.retainAll(activeKeys)
+            for (k in activeKeys) {
+                if (k !in focusOrderKeys) {
+                    focusOrderKeys.add(k)
+                }
+            }
+        }
+    }
+
+    private fun entityForTargetKey(session: Session, targetKey: String): PanelEntity? =
+        if (targetKey == LAUNCHER_TARGET_KEY) activeLauncherPanelEntity(session) else panels[targetKey]?.entity
+
+    private fun chromeForTargetKey(targetKey: String): FullSpaceWindowChrome? =
+        if (targetKey == LAUNCHER_TARGET_KEY) launcherChrome else panels[targetKey]?.chrome
+
+    private fun normalizeVec(v: Vector3): Vector3? {
+        val len = v.length
+        if (!len.isFinite() || len < 1e-5f) return null
+        return Vector3(v.x / len, v.y / len, v.z / len)
+    }
+
+    private fun yawFacingPoint(panelPos: Vector3, viewerPos: Vector3, fallback: Quaternion): Quaternion {
+        val dx = viewerPos.x - panelPos.x
+        val dz = viewerPos.z - panelPos.z
+        if (!dx.isFinite() || !dz.isFinite() || (dx * dx + dz * dz) < 1e-4f) return fallback
+        val yawDeg = Math.toDegrees(atan2(dx.toDouble(), dz.toDouble())).toFloat()
+        return Quaternion.fromEulerAngles(0f, yawDeg, 0f)
+    }
+
+    fun onLauncherFocused() {
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        updateSpatialOverlapAlpha(session)
+    }
+
+    fun onPanelFocused(targetKey: String, allowCoplanarTieBreak: Boolean = true) {
+        if (targetKey.isEmpty()) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onPanelFocused(targetKey, allowCoplanarTieBreak) }
+            return
+        }
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        updateSpatialOverlapAlpha(session)
+    }
+
+    private data class OverlapPanelSnap(
+        val key: String,
+        val entity: PanelEntity,
+        val pose: Pose,
+        val scale: Float,
+        val halfW: Float,
+        val halfH: Float,
+        val dist: Float,
+        val isGroupMember: Boolean,
+    )
+
+    private fun panelsOverlapAngularly(viewerEye: Vector3, a: OverlapPanelSnap, b: OverlapPanelSnap): Boolean {
+        val dirB = normalizeVec(b.pose.translation - viewerEye) ?: return false
+        val upRef = Vector3(0f, 1f, 0f)
+        val rightRaw = crossVec(dirB, upRef)
+        val right = normalizeVec(rightRaw) ?: Vector3(1f, 0f, 0f)
+        val up = crossVec(right, dirB)
+
+        fun projBounds(s: OverlapPanelSnap): FloatArray? {
+            val pRight = s.pose.rotation * Vector3(1f, 0f, 0f)
+            val pUp = s.pose.rotation * Vector3(0f, 1f, 0f)
+            var minU = Float.POSITIVE_INFINITY
+            var maxU = Float.NEGATIVE_INFINITY
+            var minV = Float.POSITIVE_INFINITY
+            var maxV = Float.NEGATIVE_INFINITY
+            for (sx in floatArrayOf(-1f, 1f)) {
+                for (sy in floatArrayOf(-1f, 1f)) {
+                    val corner = s.pose.translation + (pRight * (sx * s.halfW)) + (pUp * (sy * s.halfH))
+                    val rel = corner - viewerEye
+                    val depth = dotVec(rel, dirB)
+                    if (depth <= 0.15f) return null
+                    val u = dotVec(rel, right) / depth
+                    val v = dotVec(rel, up) / depth
+                    if (u < minU) minU = u
+                    if (u > maxU) maxU = u
+                    if (v < minV) minV = v
+                    if (v > maxV) maxV = v
+                }
+            }
+            return floatArrayOf(minU, maxU, minV, maxV)
+        }
+
+        val ba = projBounds(a) ?: return false
+        val bb = projBounds(b) ?: return false
+        return ba[0] < bb[1] && ba[1] > bb[0] && ba[2] < bb[3] && ba[3] > bb[2]
+    }
+
+    private fun rayDepthAtDir(viewerEye: Vector3, rayDir: Vector3, s: OverlapPanelSnap): Float {
+        val n = s.pose.rotation * Vector3(0f, 0f, 1f)
+        val denom = dotVec(n, rayDir)
+        if (abs(denom) < 1e-4f) return s.dist
+        val d = dotVec(s.pose.translation - viewerEye, n) / denom
+        return if (d.isFinite() && d > 0.10f) d else s.dist
+    }
+
+    private fun collectOverlapPanelSnaps(session: Session, viewerEye: Vector3): List<OverlapPanelSnap> {
+        val snaps = ArrayList<OverlapPanelSnap>(panels.size + 1)
+        val launcherEnt = activeLauncherPanelEntity(session)
+        if (runCatching { launcherEnt.isEnabled() }.getOrDefault(false)) {
+            val pose = runCatching { launcherEnt.getPose(Space.ACTIVITY) }.getOrNull()
+            val sc = runCatching { launcherEnt.getScale(Space.ACTIVITY).coerceAtLeast(0.35f) }.getOrDefault(workspaceScale)
+            val sz = runCatching { launcherEnt.size }.getOrNull()
+            if (pose != null && sz != null) {
+                snaps.add(
+                    OverlapPanelSnap(
+                        LAUNCHER_TARGET_KEY,
+                        launcherEnt,
+                        pose,
+                        sc,
+                        sz.width * 0.5f * sc,
+                        sz.height * 0.5f * sc,
+                        (pose.translation - viewerEye).length,
+                        false,
+                    )
+                )
+            }
+        }
+        for ((k, entry) in panels.entries) {
+            if (!runCatching { entry.entity.isEnabled() }.getOrDefault(false)) continue
+            val pose = runCatching { entry.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: continue
+            val sc = runCatching { entry.entity.getScale(Space.ACTIVITY).coerceAtLeast(0.35f) }.getOrDefault(workspaceScale)
+            val sz = runCatching { entry.entity.size }.getOrNull() ?: continue
+            val inGroup = groupPlacements.containsKey(entry.spec.hostKey)
+            snaps.add(
+                OverlapPanelSnap(
+                    k,
+                    entry.entity,
+                    pose,
+                    sc,
+                    sz.width * 0.5f * sc,
+                    sz.height * 0.5f * sc,
+                    (pose.translation - viewerEye).length,
+                    inGroup,
+                )
+            )
+        }
+        return snaps
+    }
+
+    private fun separateCoplanarOverlapIfNeeded(session: Session, movedKey: String) {
+        val viewerEye = resolveViewerEyePositionInActivitySpace(session)
+        val snaps = collectOverlapPanelSnaps(session, viewerEye)
+        val moved = snaps.firstOrNull { it.key == movedKey } ?: return
+        if (moved.isGroupMember || snaps.size < 2) return
+        val dirM = normalizeVec(moved.pose.translation - viewerEye) ?: return
+        var nudgeM = 0f
+        for (other in snaps) {
+            if (other.key == movedKey || other.isGroupMember) continue
+            if (!panelsOverlapAngularly(viewerEye, moved, other)) continue
+            val midDir = normalizeVec(((moved.pose.translation - viewerEye) + (other.pose.translation - viewerEye))) ?: dirM
+            val dMoved = rayDepthAtDir(viewerEye, midDir, moved)
+            val dOther = rayDepthAtDir(viewerEye, midDir, other)
+            if (abs(dMoved - dOther) < 0.007f) {
+                nudgeM = maxOf(nudgeM, 0.009f)
+            }
+        }
+        if (nudgeM > 0.001f) {
+            val nextPos = moved.pose.translation - Vector3(dirM.x * nudgeM, dirM.y * nudgeM, dirM.z * nudgeM)
+            runCatching { moved.entity.setPose(Pose(nextPos, moved.pose.rotation), Space.ACTIVITY) }
+        }
+    }
+
+    private fun setEntityAlphaIfChanged(key: String, entity: PanelEntity, desired: Float) {
+        val clamped = desired.coerceIn(0f, 1f)
+        val prev = lastAppliedEntityAlpha[key]
+        if (prev != null && abs(prev - clamped) < 0.005f) return
+        lastAppliedEntityAlpha[key] = clamped
+        runCatching { entity.setAlpha(clamped) }
+    }
+
+    private fun applySceneAlphaIfNeeded(session: Session) {
+        val motionAlpha = currentSceneMotionAlpha.coerceIn(0.5f, 1.0f)
+        val launcherEnt = activeLauncherPanelEntity(session)
+        if (runCatching { launcherEnt.isEnabled() }.getOrDefault(false)) {
+            setEntityAlphaIfChanged(LAUNCHER_TARGET_KEY, launcherEnt, motionAlpha)
+        }
+        for ((key, entry) in panels.entries) {
+            if (!runCatching { entry.entity.isEnabled() }.getOrDefault(false)) continue
+            val groupBase = if (groupPlacements.containsKey(entry.spec.hostKey)) GROUP_PLACEMENT_ALPHA else 1.0f
+            val desired = minOf(groupBase, motionAlpha)
+            setEntityAlphaIfChanged(key, entry.entity, desired)
+        }
+    }
+
+    private fun updateSpatialOverlapAlpha(session: Session) {
+        applySceneAlphaIfNeeded(session)
+    }
+
+    private fun updateFocusOverlapTranslucency(session: Session, allowCoplanarTieBreak: Boolean = false) {
+        applySceneAlphaIfNeeded(session)
+    }
+
+    private fun dotVec(a: Vector3, b: Vector3): Float = a.x * b.x + a.y * b.y + a.z * b.z
+
+    private fun crossVec(a: Vector3, b: Vector3): Vector3 = Vector3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+
+    // ---- Per-host Semi-Transparent Group Placement Mode ----
+
+    fun isGroupPlacementActive(hostKey: String): Boolean =
+        hostKey.isNotEmpty() && groupPlacements.containsKey(hostKey)
+
+    fun isGroupPlacementActiveForUri(uriStr: String): Boolean {
+        val entry = panels[uriStr] ?: return false
+        return groupPlacements.containsKey(entry.spec.hostKey)
+    }
+
+    fun toggleGroupPlacementMode(hostKey: String): Boolean {
+        if (hostKey.isEmpty() || !isFullSpaceActive) return false
+        return if (groupPlacements.containsKey(hostKey)) {
+            finishGroupPlacementMode(hostKey, showToast = true)
+        } else {
+            startGroupPlacementMode(hostKey)
+        }
+    }
+
+    private fun computeHostGroupPivot(hostEntries: List<PanelEntry>): Pose {
+        var sx = 0f
+        var sy = 0f
+        var sz = 0f
+        var fx = 0f
+        var fz = 0f
+        var count = 0
+        for (e in hostEntries) {
+            val p = try { e.entity.getPose(Space.ACTIVITY) } catch (_: Throwable) { continue }
+            sx += p.translation.x
+            sy += p.translation.y
+            sz += p.translation.z
+            val fwd = extractHorizontalYaw(p.rotation) * Vector3(0f, 0f, -1f)
+            fx += fwd.x
+            fz += fwd.z
+            count++
+        }
+        if (count == 0) return workspaceAnchorPose ?: Pose.Identity
+        val meanPos = Vector3(sx / count, sy / count, sz / count)
+        val yaw = if (fx * fx + fz * fz > 1e-5f) {
+            Quaternion.fromEulerAngles(0f, Math.toDegrees(atan2(-fx.toDouble(), -fz.toDouble())).toFloat(), 0f)
+        } else {
+            Quaternion.Identity
+        }
+        return Pose(meanPos, yaw)
+    }
+
+    private fun disposeGroupShields(state: GroupPlacementState) {
+        val entries = state.shieldsByUri.values.toList()
+        state.shieldsByUri.clear()
+        for ((shield, interactable) in entries) {
+            runCatching { shield.removeComponent(interactable) }
+            runCatching { shield.parent = null }
+            @Suppress("DEPRECATION")
+            runCatching { shield.dispose() }
+        }
+    }
+
+    private fun disposeAllGroupShields() {
+        for (state in groupPlacements.values) {
+            disposeGroupShields(state)
+        }
+    }
+
+    fun startGroupPlacementMode(hostKey: String): Boolean {
+        val act = launcherRef?.get() ?: return false
+        val session = xrSession ?: return false
+        if (hostKey.isEmpty() || !isFullSpaceActive) return false
+        val hostEntries = panels.values.filter { it.spec.hostKey == hostKey }
+        if (hostEntries.isEmpty()) return false
+        groupPlacements.remove(hostKey)?.let { prev -> disposeGroupShields(prev) }
+        val pivot = computeHostGroupPivot(hostEntries)
+        val state = GroupPlacementState(hostKey = hostKey, pivotPose = pivot)
+        for (e in hostEntries) {
+            val p = runCatching { e.entity.getPose(Space.ACTIVITY) }.getOrDefault(pivot)
+            state.localOffsets[e.spec.uriStr] = pivot.inverse.compose(p)
+            try { e.chrome.closeMenu() } catch (_: Throwable) {}
+            clearManipulationTokensForTarget(e.spec.uriStr)
+            setEntityAlphaIfChanged(e.spec.uriStr, e.entity, GROUP_PLACEMENT_ALPHA)
+            // Detach BOTH movable and resizable so native reform_controller never fights rigid group drag.
+            try { e.entity.removeComponent(e.movable) } catch (_: Throwable) {}
+            try { e.entity.removeComponent(e.resizable) } catch (_: Throwable) {}
+            runCatching {
+                val sz = e.entity.size
+                val shieldView = View(act).apply {
+                    setBackgroundColor(Color.TRANSPARENT)
+                    pointerIcon = PointerIcon.getSystemIcon(act, PointerIcon.TYPE_ALL_SCROLL)
+                }
+                val shield = PanelEntity.create(
+                    session = session,
+                    view = shieldView,
+                    pixelDimensions = IntSize2d(64, 64),
+                    name = "group_shield:${e.spec.hostKey}:${e.spec.id}",
+                    pose = Pose(Vector3(0f, 0f, 0.008f), Quaternion.Identity),
+                    parent = e.entity,
+                )
+                shield.size = FloatSize2d(
+                    (sz.width + HALO_OUTER_M * 2f).coerceAtMost(MAX_PANEL_M_W + 0.12f),
+                    (sz.height + HALO_OUTER_M * 2f).coerceAtMost(MAX_PANEL_M_H + 0.12f),
+                )
+                shield.cornerRadius = 0f
+                val shieldInteractable = InteractableComponent.create(
+                    session = session,
+                    executor = act.mainExecutor,
+                    inputEventListener = { xrEv ->
+                        handleGroupShieldInputEvent(hostKey, e.spec.uriStr, xrEv)
+                    },
+                )
+                if (shield.addComponent(shieldInteractable)) {
+                    state.shieldsByUri[e.spec.uriStr] = shield to shieldInteractable
+                } else {
+                    shield.parent = null
+                    @Suppress("DEPRECATION")
+                    shield.dispose()
+                }
+            }.onFailure { t ->
+                Log.w(TAG, "group_shield attach failed for ${e.spec.uriStr}: ${t.message}")
+            }
+            StreamWindowRegistry.getActivity(Uri.parse(e.spec.uriStr))?.setGroupPlacementVisualMode(true)
+        }
+        groupPlacements[hostKey] = state
+        // Bring all panels of this host to the front (preserving their relative focus order).
+        val orderedHostKeys = synchronized(focusOrderKeys) {
+            val idxMap = focusOrderKeys.withIndex().associate { (i, k) -> k to i }
+            hostEntries.map { it.spec.uriStr }.sortedByDescending { idxMap[it] ?: Int.MAX_VALUE }
+        }
+        for (uri in orderedHostKeys) {
+            onPanelFocused(uri)
+        }
+        mainHandler.post { launcherRef?.get()?.onGroupPlacementStateChanged() }
+        return true
+    }
+
+    fun finishGroupPlacementMode(hostKey: String, showToast: Boolean = false): Boolean {
+        val state = groupPlacements.remove(hostKey) ?: return false
+        if (activeGroupShieldGesture?.hostKey == hostKey) {
+            activeGroupShieldGesture = null
+        }
+        if (activeGroupSurfaceGesture?.hostKey == hostKey) {
+            activeGroupSurfaceGesture = null
+        }
+        disposeGroupShields(state)
+        val hostEntries = panels.values.filter { it.spec.hostKey == hostKey }
+        for (e in hostEntries) {
+            try { e.entity.addComponent(e.movable) } catch (_: Throwable) {}
+            try { e.entity.addComponent(e.resizable) } catch (_: Throwable) {}
+            try {
+                val sz = e.entity.size
+                syncReformBounds(e.movable, e.resizable, sz.width, sz.height)
+            } catch (_: Throwable) {}
+            setEntityAlphaIfChanged(e.spec.uriStr, e.entity, currentSceneMotionAlpha)
+            StreamWindowRegistry.getActivity(Uri.parse(e.spec.uriStr))?.setGroupPlacementVisualMode(false)
+        }
+        persistHostSpatialAutosave(hostKey)
+        xrSession?.let { applySceneAlphaIfNeeded(it) }
+        if (showToast) {
+            launcherRef?.get()?.let { act ->
+                Toast.makeText(act, AppI18n.s(act).groupMoveLockedToast, Toast.LENGTH_SHORT).show()
+            }
+        }
+        mainHandler.post { launcherRef?.get()?.onGroupPlacementStateChanged() }
+        Log.i(TAG, "Locked group placement for host=$hostKey (panels=${state.localOffsets.size})")
+        return true
+    }
+
+    private fun moveGroupToNewPivot(hostKey: String, newPivot: Pose, skipUri: String? = null) {
+        val state = groupPlacements[hostKey] ?: return
+        state.pivotPose = newPivot
+        for (e in panels.values) {
+            if (e.spec.hostKey != hostKey) continue
+            if (e.spec.uriStr == skipUri) continue
+            val localOff = state.localOffsets[e.spec.uriStr] ?: continue
+            val nextPose = newPivot.compose(localOff)
+            try {
+                e.entity.setPose(nextPose, Space.ACTIVITY)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handleGroupShieldInputEvent(hostKey: String, uriStr: String, xrEv: InputEvent) {
+        notifyPointerRay(xrEv.origin, xrEv.direction)
+        val state = groupPlacements[hostKey] ?: return
+        val entry = panels[uriStr] ?: return
+        when (xrEv.action) {
+            InputEvent.Action.DOWN -> {
+                val dir0 = normalizeVec(xrEv.direction) ?: return
+                val panelPose = runCatching { entry.entity.getPose(Space.ACTIVITY) }.getOrDefault(state.pivotPose)
+                val normal = panelPose.rotation * Vector3(0f, 0f, 1f)
+                val denom = dotVec(normal, dir0)
+                val grabDistM = if (abs(denom) > 1e-4f) {
+                    val t = dotVec(panelPose.translation - xrEv.origin, normal) / denom
+                    if (t.isFinite() && t > 0.25f) t.coerceIn(0.45f, 6.5f)
+                    else (panelPose.translation - xrEv.origin).length.coerceIn(0.45f, 6.5f)
+                } else {
+                    (panelPose.translation - xrEv.origin).length.coerceIn(0.45f, 6.5f)
+                }
+                val downAnchorWorld = xrEv.origin + Vector3(dir0.x * grabDistM, dir0.y * grabDistM, dir0.z * grabDistM)
+                activeGroupShieldGesture = GroupShieldGesture(
+                    hostKey = hostKey,
+                    uriStr = uriStr,
+                    downUptimeMs = SystemClock.uptimeMillis(),
+                    downOrigin = xrEv.origin,
+                    downDir = dir0,
+                    downAnchorWorld = downAnchorWorld,
+                    downPivot = state.pivotPose,
+                    grabDistM = grabDistM,
+                    exceededSlop = false,
+                )
+            }
+            InputEvent.Action.MOVE -> {
+                val g = activeGroupShieldGesture ?: return
+                if (g.hostKey != hostKey || g.uriStr != uriStr) return
+                val dir = normalizeVec(xrEv.direction) ?: return
+                val curAnchorWorld = xrEv.origin + Vector3(dir.x * g.grabDistM, dir.y * g.grabDistM, dir.z * g.grabDistM)
+                if (!g.exceededSlop) {
+                    if ((curAnchorWorld - g.downAnchorWorld).length < GROUP_TAP_SLOP_M) return
+                    g.exceededSlop = true
+                }
+                val horiz0 = g.downDir.x * g.downDir.x + g.downDir.z * g.downDir.z
+                val horiz1 = dir.x * dir.x + dir.z * dir.z
+                val deltaYawDeg = if (horiz0 > 1e-4f && horiz1 > 1e-4f) {
+                    val yaw0 = atan2(-g.downDir.x.toDouble(), -g.downDir.z.toDouble())
+                    val yaw1 = atan2(-dir.x.toDouble(), -dir.z.toDouble())
+                    (((Math.toDegrees(yaw1 - yaw0)) + 540.0) % 360.0 - 180.0).toFloat()
+                } else {
+                    0f
+                }
+                val deltaQ = Quaternion.fromEulerAngles(0f, deltaYawDeg, 0f)
+                val nextPivotPos = curAnchorWorld + (deltaQ * (g.downPivot.translation - g.downAnchorWorld))
+                val nextPivotRot = extractHorizontalYaw(deltaQ * g.downPivot.rotation)
+                moveGroupToNewPivot(hostKey, Pose(nextPivotPos, nextPivotRot), skipUri = null)
+            }
+            InputEvent.Action.UP, InputEvent.Action.CANCEL -> {
+                val g = activeGroupShieldGesture ?: return
+                if (g.hostKey != hostKey || g.uriStr != uriStr) return
+                activeGroupShieldGesture = null
+                val elapsed = SystemClock.uptimeMillis() - g.downUptimeMs
+                if (xrEv.action == InputEvent.Action.UP && !g.exceededSlop && elapsed <= GROUP_TAP_MAX_MS) {
+                    finishGroupPlacementMode(hostKey, showToast = true)
+                }
+            }
+            else -> {}
+        }
+    }
+
+    fun onGroupPlacementSurfaceTouch(uriStr: String, viewW: Int, viewH: Int, ev: MotionEvent): Boolean {
+        val entry = panels[uriStr] ?: return false
+        val hostKey = entry.spec.hostKey
+        if (!groupPlacements.containsKey(hostKey)) return false
+        val tapSlopPx = 20f * (launcherRef?.get()?.resources?.displayMetrics?.density ?: 1f)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activeGroupSurfaceGesture = GroupSurfaceGesture(
+                    hostKey = hostKey,
+                    uriStr = uriStr,
+                    downUptimeMs = SystemClock.uptimeMillis(),
+                    downX = ev.x,
+                    downY = ev.y,
+                    exceededSlop = false,
+                )
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val g = activeGroupSurfaceGesture ?: return true
+                if (g.hostKey != hostKey || g.uriStr != uriStr) return true
+                val dx = ev.x - g.downX
+                val dy = ev.y - g.downY
+                if (dx * dx + dy * dy > tapSlopPx * tapSlopPx) {
+                    g.exceededSlop = true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val g = activeGroupSurfaceGesture ?: return true
+                if (g.hostKey != hostKey || g.uriStr != uriStr) return true
+                activeGroupSurfaceGesture = null
+                val elapsed = SystemClock.uptimeMillis() - g.downUptimeMs
+                if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                    !g.exceededSlop &&
+                    elapsed <= GROUP_TAP_MAX_MS &&
+                    activeGroupShieldGesture == null
+                ) {
+                    finishGroupPlacementMode(hostKey, showToast = true)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun captureFreshViewerReferencePose(session: Session): Pose {
+        queryHeadYawPoseInActivitySpace(session)?.let { return it }
+        val ref = lastRecommendedPose?.takeIf { isFinitePose(it) }
+            ?: workspaceAnchorPose?.takeIf { isFinitePose(it) }
+            ?: runCatching { activeLauncherPanelEntity(session).getPose(Space.ACTIVITY) }
+                .getOrNull()?.takeIf { isFinitePose(it) }
+        if (ref != null) {
+            val yaw = extractHorizontalYaw(ref.rotation)
+            val dist = BASE_ARC_RADIUS_UNIT * workspaceScale
+            val eyePos = ref.translation - (yaw * Vector3(0f, 0f, -dist))
+            return Pose(eyePos, yaw)
+        }
+        return Pose.Identity
+    }
+
+    private fun resolveWorkspaceViewerRefPose(session: Session, forceRefresh: Boolean = false): Pose {
+        if (forceRefresh || workspaceViewerRefPose == null) {
+            workspaceViewerRefPose = captureFreshViewerReferencePose(session)
+        }
+        return workspaceViewerRefPose!!
+    }
+
+    // ---- Per-host Spatial Preset Capture, Autosave, & Apply ----
+
+    fun captureHostSpatialPoses(hostKey: String): Pair<List<SavedSpatialPanelPose>, Float>? {
+        val session = xrSession ?: return null
+        val hostEntries = panels.values.filter { it.spec.hostKey == hostKey && it.spec.type == "monitor" }
+        if (hostEntries.isEmpty()) return null
+        val wsScale = workspaceScale.coerceAtLeast(0.35f)
+        val viewerRef = resolveWorkspaceViewerRefPose(session, forceRefresh = false)
+
+        val saved = ArrayList<SavedSpatialPanelPose>(hostEntries.size)
+        for (e in hostEntries.sortedBy { it.spec.id }) {
+            val p = try { e.entity.getPose(Space.ACTIVITY) } catch (_: Throwable) { continue }
+            val sz = try { e.entity.size } catch (_: Throwable) { continue }
+            val sc = try { e.entity.getScale(Space.ACTIVITY).coerceAtLeast(0.35f) } catch (_: Throwable) { e.panelScale }
+            val rel = viewerRef.inverse.compose(p)
+            saved.add(
+                SavedSpatialPanelPose(
+                    monitorId = e.spec.id,
+                    relX = rel.translation.x / wsScale,
+                    relY = rel.translation.y / wsScale,
+                    relZ = rel.translation.z / wsScale,
+                    qx = rel.rotation.x,
+                    qy = rel.rotation.y,
+                    qz = rel.rotation.z,
+                    qw = rel.rotation.w,
+                    widthMeters = sz.width,
+                    heightMeters = sz.height,
+                    scaleRatio = (sc / wsScale).coerceIn(0.35f, 3.0f),
+                )
+            )
+        }
+        return if (saved.isNotEmpty()) saved to 0f else null
+    }
+
+    fun persistHostSpatialAutosave(hostKey: String) {
+        val act = launcherRef?.get() ?: return
+        if (!isFullSpaceActive || hostKey.isEmpty()) return
+        val captured = captureHostSpatialPoses(hostKey) ?: return
+        val (poses, yawOff) = captured
+        val topo = panels.values.firstOrNull { it.spec.hostKey == hostKey && it.currentTopology.isNotEmpty() }
+            ?.currentTopology
+            ?: act.getKnownMonitorsByHost()[hostKey].orEmpty()
+        val arOnly = act.currentDisplayStateForHost(hostKey)?.arOnlyMode ?: false
+        val configId = HostDisplayProfileStore.resolveActiveConfigId(
+            context = act,
+            hostKey = hostKey,
+            arOnlyMode = arOnly,
+            monitors = topo,
+            preferredConfigId = activeConfigIdByHost[hostKey],
+        )
+        HostDisplayProfileStore.saveSpatialLayoutPreset(
+            context = act,
+            hostKey = hostKey,
+            configId = configId,
+            asAutosave = true,
+            panels = poses,
+            groupYawOffsetDeg = yawOff,
+            viewerRelative = true,
+        )
+    }
+
+    fun persistAllHostsSpatialAutosave() {
+        val hosts = panels.values.map { it.spec.hostKey }.distinct()
+        for (h in hosts) {
+            persistHostSpatialAutosave(h)
+        }
+    }
+
+    fun saveManualSpatialPresetForHost(
+        hostKey: String,
+        configId: String,
+        customName: String = "",
+        overwriteLayoutId: String? = null,
+    ): SpatialLayoutPreset? {
+        val act = launcherRef?.get() ?: return null
+        if (!isFullSpaceActive || hostKey.isEmpty()) return null
+        val captured = captureHostSpatialPoses(hostKey) ?: return null
+        val (poses, yawOff) = captured
+        return HostDisplayProfileStore.saveSpatialLayoutPreset(
+            context = act,
+            hostKey = hostKey,
+            configId = configId,
+            asAutosave = false,
+            customName = customName,
+            panels = poses,
+            groupYawOffsetDeg = yawOff,
+            overwriteLayoutId = overwriteLayoutId,
+            viewerRelative = true,
+        )
+    }
+
+    private fun applySavedSpatialPosesToHost(
+        hostEntries: List<PanelEntry>,
+        layout: SpatialLayoutPreset,
+        pivotPose: Pose,
+        density: Float,
+    ): Set<String> {
+        val wsScale = workspaceScale.coerceAtLeast(0.35f)
+        val byId = layout.panels.associateBy { it.monitorId }
+        val applied = HashSet<String>()
+        for (e in hostEntries) {
+            val sp = byId[e.spec.id] ?: continue
+            val localRel = Pose(
+                Vector3(sp.relX * wsScale, sp.relY * wsScale, sp.relZ * wsScale),
+                Quaternion(sp.qx, sp.qy, sp.qz, sp.qw),
+            )
+            val targetPose = pivotPose.compose(localRel)
+            val targetScale = (sp.scaleRatio * wsScale).coerceIn(0.35f, 5.5f)
+            val wm = sp.widthMeters.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+            val hm = sp.heightMeters.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+            e.panelScale = targetScale
+            try {
+                e.entity.size = FloatSize2d(wm, hm)
+                e.entity.setScale(targetScale, Space.ACTIVITY)
+                e.entity.setPose(targetPose, Space.ACTIVITY)
+                syncPanelCornerRadius(e.entity, density)
+                syncReformBounds(e.movable, e.resizable, wm, hm)
+                e.chrome.updateForParentSize(wm, hm)
+                applied.add(e.spec.uriStr)
+            } catch (_: Throwable) {
+            }
+        }
+        return applied
+    }
+
+    fun applySpatialLayoutPresetAndStartGroupMove(
+        hostKey: String,
+        configId: String,
+        layout: SpatialLayoutPreset?,
+        specsToOpen: List<FullSpaceStreamSpec>,
+        hostTopology: List<MonitorItem>,
+    ): Boolean {
+        val act = launcherRef?.get() ?: return false
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive || hostKey.isEmpty()) return false
+        activeConfigIdByHost[hostKey] = configId
+        groupPlacements.remove(hostKey)?.let { prev -> disposeGroupShields(prev) }
+
+        val wantUris = specsToOpen.map { it.uriStr }.toSet()
+        val wasEmpty = panels.isEmpty()
+        if (wasEmpty) {
+            resolveWorkspaceViewerRefPose(session, forceRefresh = true)
+        }
+        for (existing in panels.values.filter { it.spec.hostKey == hostKey }) {
+            if (existing.spec.uriStr !in wantUris) {
+                StreamWindowRegistry.close(act, Uri.parse(existing.spec.uriStr))
+            }
+        }
+        for (spec in specsToOpen) {
+            openStreamPanel(spec = spec, hostTopology = hostTopology, deferLayout = true)
+        }
+
+        val hostEntries = panels.values.filter { it.spec.hostKey == hostKey && it.spec.uriStr in wantUris }
+        if (hostEntries.isEmpty()) return false
+        val anchor = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = true)
+        val viewerRef = resolveWorkspaceViewerRefPose(session, forceRefresh = false)
+        val density = act.resources.displayMetrics.density
+        val arcPoses = computeDeterministicTidyArcPoses(hostEntries, listOf(hostKey), anchor)
+        val appliedUris = if (layout != null && layout.panels.isNotEmpty()) {
+            val refPose = if (layout.viewerRelative) {
+                viewerRef
+            } else {
+                Pose(
+                    anchor.translation,
+                    extractHorizontalYaw(anchor.rotation) * Quaternion.fromEulerAngles(0f, layout.groupYawOffsetDeg, 0f),
+                )
+            }
+            applySavedSpatialPosesToHost(hostEntries, layout, refPose, density)
+        } else {
+            emptySet()
+        }
+        for (e in hostEntries) {
+            if (e.spec.uriStr in appliedUris) continue
+            val pose = arcPoses[e.spec.uriStr] ?: anchor
+            e.panelScale = workspaceScale
+            try {
+                e.entity.setScale(workspaceScale, Space.ACTIVITY)
+                e.entity.setPose(pose, Space.ACTIVITY)
+            } catch (_: Throwable) {
+            }
+        }
+        return startGroupPlacementMode(hostKey)
+    }
+
+    fun openStreamBatchInFullSpace(
+        specs: List<FullSpaceStreamSpec>,
+        hostTopology: List<MonitorItem>,
+    ): Boolean {
+        val act = launcherRef?.get() ?: return false
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive || specs.isEmpty()) return false
+        val wasEmpty = panels.isEmpty()
+        val viewerRef = resolveWorkspaceViewerRefPose(session, forceRefresh = wasEmpty)
+        val anchor = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = wasEmpty)
+        workspaceAnchorPose = anchor
+        val density = act.resources.displayMetrics.density
+
+        for (spec in specs) {
+            openStreamPanel(spec = spec, hostTopology = hostTopology, deferLayout = true)
+        }
+        val byHost = specs.groupBy { it.hostKey }
+        for ((hostKey, hSpecs) in byHost) {
+            val wantUris = hSpecs.map { it.uriStr }.toSet()
+            val hostEntries = panels.values.filter { it.spec.hostKey == hostKey && it.spec.uriStr in wantUris }
+            if (hostEntries.isEmpty()) continue
+            val openIds = hostEntries.filter { it.spec.type == "monitor" }.map { it.spec.id }
+            val savedAuto = HostDisplayProfileStore.findLatestAutosaveSpatialLayout(act, hostKey, openIds)
+            val arcPoses = computeDeterministicTidyArcPoses(hostEntries, listOf(hostKey), anchor)
+            val appliedUris = if (savedAuto != null && savedAuto.panels.isNotEmpty()) {
+                val refPose = if (savedAuto.viewerRelative) {
+                    viewerRef
+                } else {
+                    Pose(
+                        anchor.translation,
+                        extractHorizontalYaw(anchor.rotation) * Quaternion.fromEulerAngles(0f, savedAuto.groupYawOffsetDeg, 0f),
+                    )
+                }
+                applySavedSpatialPosesToHost(hostEntries, savedAuto, refPose, density)
+            } else {
+                emptySet()
+            }
+            for (e in hostEntries) {
+                if (e.spec.uriStr in appliedUris) continue
+                val pose = arcPoses[e.spec.uriStr] ?: anchor
+                e.panelScale = workspaceScale
+                runCatching {
+                    e.entity.setScale(workspaceScale, Space.ACTIVITY)
+                    e.entity.setPose(pose, Space.ACTIVITY)
+                }
+            }
+        }
+        if (wasEmpty && !followedTargets.containsKey(LAUNCHER_TARGET_KEY)) {
+            positionLauncherForMonitors(session, hasOpenMonitors = true, keepCurrentIfClear = true)
+        }
+        applySceneAlphaIfNeeded(session)
+        return true
+    }
+
+    private fun setupLauncherInFullSpace(session: Session) {
+        val hostAct = launcherRef?.get() ?: return
+        if (launcherChromeAttached) return
+        try {
+            val density = hostAct.resources.displayMetrics.density
+            panelDepthTestDisabled = !runCatching {
+                session.scene.panelClippingConfig = PanelClippingConfig(isDepthTestEnabled = true)
+                true
+            }.getOrDefault(false)
+
+            val mainPanel = session.scene.mainPanelEntity
+            val initSizeM = runCatching { mainPanel.size }.getOrNull()
+                ?.takeIf { it.width >= 0.30f && it.height >= 0.20f }
+                ?: FloatSize2d(0.535f, 0.334f)
+            mainPanel.setEnabled(true)
+            syncPanelCornerRadius(mainPanel, density)
+            try {
+                mainPanel.setScale(workspaceScale, Space.ACTIVITY)
+            } catch (_: Throwable) {
+            }
+
+            val movable = MovableComponent.createSystemMovable(session, scaleInZ = false)
+            val moveListener = createMoveListenerForTarget(LAUNCHER_TARGET_KEY, mainPanel)
+            runCatching { movable.addMoveListener(hostAct.mainExecutor, moveListener) }
+            mainPanel.addComponent(movable)
+            launcherMovable = movable
+            launcherMoveListener = moveListener
+
+            var lastMainResizeMs = 0L
+            val resizable = ResizableComponent.create(
+                session = session,
+                minimumSize = FloatSize3d(0.42f, 0.30f, 0.01f),
+                maximumSize = FloatSize3d(1.30f, 0.90f, 0.01f),
+                executor = hostAct.mainExecutor,
+                resizeEventListener = Consumer { ev ->
+                    if (ev.resizeState == ResizeEvent.ResizeState.START) {
+                        setManipulationToken("resize:$LAUNCHER_TARGET_KEY", true)
+                        lastMainResizeMs = 0L
+                        onLauncherFocused()
+                    }
+                    if (ev.resizeState == ResizeEvent.ResizeState.ONGOING || ev.resizeState == ResizeEvent.ResizeState.END) {
+                        lastManipulationHeartbeatUptimeMs = SystemClock.uptimeMillis()
+                        val nw = ev.newSize.width.coerceIn(0.42f, 1.30f)
+                        val nh = ev.newSize.height.coerceIn(0.30f, 0.90f)
+                        val nowMs = SystemClock.uptimeMillis()
+                        if (ev.resizeState == ResizeEvent.ResizeState.END || (nowMs - lastMainResizeMs) >= MAIN_RESIZE_THROTTLE_MS) {
+                            lastMainResizeMs = nowMs
+                            try {
+                                mainPanel.size = FloatSize2d(nw, nh)
+                            } catch (_: Throwable) {
+                            }
+                            syncPanelCornerRadius(mainPanel, density)
+                        }
+                        syncReformBounds(launcherMovable, launcherResizable, nw, nh)
+                        launcherChrome?.updateForParentSize(nw, nh)
+                        if (ev.resizeState == ResizeEvent.ResizeState.END) {
+                            setManipulationToken("resize:$LAUNCHER_TARGET_KEY", false)
+                            runCatching {
+                                recordUserMovedPose(
+                                    LAUNCHER_TARGET_KEY,
+                                    mainPanel.getPose(Space.ACTIVITY),
+                                    mainPanel.getScale(Space.ACTIVITY),
+                                )
+                            }
+                        }
+                    }
+                }
+            )
+            mainPanel.addComponent(resizable)
+            launcherResizable = resizable
+
+            val rayTracker = runCatching {
+                InteractableComponent.create(
+                    session = session,
+                    executor = hostAct.mainExecutor,
+                    inputEventListener = { xrEv -> notifyPointerRay(xrEv.origin, xrEv.direction) },
+                )
+            }.getOrNull()
+            if (rayTracker != null && runCatching { mainPanel.addComponent(rayTracker) }.getOrDefault(false)) {
+                launcherRayTracker = rayTracker
+            }
+            syncReformBounds(movable, resizable, initSizeM.width, initSizeM.height)
+
+            val chrome = FullSpaceWindowChrome(
+                context = hostAct,
+                session = session,
+                parentPanel = mainPanel,
+                name = "launcher",
+                isLauncher = true,
+                isFollowEnabled = { followedTargets.containsKey(LAUNCHER_TARGET_KEY) },
+                onToggleFollowClick = { toggleFollowMode(LAUNCHER_TARGET_KEY) },
+                onMinimizeClick = { hideLauncherPanel() },
+                onCloseClick = { switchToHomeSpace() },
+                onInfoOrSettingsClick = {
+                    currentLauncher()?.let { uiAct -> uiAct.runOnUiThread { uiAct.openAppSettingsFromChrome() } }
+                },
+                isSpatialAudioEnabled = { isSpatialAudioEnabled(hostAct) },
+                onToggleSpatialAudioClick = { setSpatialAudioEnabled(!isSpatialAudioEnabled(hostAct)) },
+                onTidyUpClick = { recenterAllPanels() },
+                onHomeSpaceClick = { switchToHomeSpace() },
+                onMenuCloseClick = { switchToHomeSpace() },
+                onPresentMenuOverlay = { view, open ->
+                    currentLauncher()?.presentFullSpaceChromeMenu(view, open) ?: 0
+                },
+                onParentPoseDragged = { pose, finished ->
+                    if (finished) {
+                        recordUserMovedPose(LAUNCHER_TARGET_KEY, pose)
+                    }
+                },
+                onChromeInteracted = { onLauncherFocused() },
+                onManipulationActiveChanged = { active -> setManipulationToken("chrome:$LAUNCHER_TARGET_KEY", active) },
+            )
+            chrome.attach()
+            launcherChrome = chrome
+            launcherChromeAttached = true
+            setEntityAlphaIfChanged(LAUNCHER_TARGET_KEY, mainPanel, currentSceneMotionAlpha)
+            Log.i(TAG, "Attached MovableComponent + ResizableComponent + Chrome directly to mainPanelEntity (depthTestEnabled=${!panelDepthTestDisabled})")
+        } catch (t: Throwable) {
+            Log.w(TAG, "setupLauncherInFullSpace failed: ${t.message}")
+        }
+    }
+
+    private fun applyTidyWorkspaceLayout(session: Session, respectSavedCustom: Boolean) {
+        val anchor = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = !respectSavedCustom)
+        val viewerRef = resolveWorkspaceViewerRefPose(session, forceRefresh = !respectSavedCustom)
+        workspaceAnchorPose = anchor
+        val entries = panels.values.toList()
+        if (entries.isNotEmpty()) {
+            val act = launcherRef?.get()
+            val density = act?.resources?.displayMetrics?.density ?: 1f
+            val activeHost = act?.currentHostKey().orEmpty()
+            val countByHost = entries.groupingBy { it.spec.hostKey }.eachCount()
+            val hostsOrder = entries.map { it.spec.hostKey }.distinct().sortedWith(
+                compareByDescending<String> { countByHost[it] ?: 0 }
+                    .thenBy { if (activeHost.isNotEmpty() && it == activeHost) 0 else 1 }
+                    .thenBy { it }
+            )
+            val arcPosesByUri = computeDeterministicTidyArcPoses(entries, hostsOrder, anchor)
+            val restoredPanelUris = HashSet<String>()
+            if (respectSavedCustom && act != null) {
+                for (hostKey in hostsOrder) {
+                    val hostEntries = entries.filter { it.spec.hostKey == hostKey }
+                    val openIds = hostEntries.filter { it.spec.type == "monitor" }.map { it.spec.id }
+                    val savedAuto = HostDisplayProfileStore.findLatestAutosaveSpatialLayout(act, hostKey, openIds)
+                    if (savedAuto != null && savedAuto.panels.isNotEmpty()) {
+                        val refPose = if (savedAuto.viewerRelative) {
+                            viewerRef
+                        } else {
+                            Pose(
+                                anchor.translation,
+                                extractHorizontalYaw(anchor.rotation) * Quaternion.fromEulerAngles(0f, savedAuto.groupYawOffsetDeg, 0f),
+                            )
+                        }
+                        val appliedUris = applySavedSpatialPosesToHost(hostEntries, savedAuto, refPose, density)
+                        if (appliedUris.isNotEmpty()) {
+                            restoredPanelUris.addAll(appliedUris)
+                            Log.i(TAG, "Restored Full Space autosave for host=$hostKey (${appliedUris.size}/${hostEntries.size} panels, viewerRel=${savedAuto.viewerRelative})")
+                        }
+                    }
+                }
+            }
+            for (entry in entries) {
+                val autoPose = arcPosesByUri[entry.spec.uriStr] ?: anchor
+                entry.autoArcPose = autoPose
+                if (entry.spec.uriStr in restoredPanelUris) continue
+                if (followedTargets.containsKey(entry.spec.uriStr)) continue
+                val saved = if (respectSavedCustom) savedCustomLayouts[entry.spec.uriStr] else null
+                val targetPose: Pose
+                val targetScale: Float
+                if (saved != null) {
+                    entry.hasCustomPose = true
+                    targetPose = denormalizeFromAnchor(saved.relPoseNormalized, anchor, workspaceScale)
+                    targetScale = saved.scaleFactor.coerceIn(0.35f, 5.5f)
+                } else {
+                    targetPose = autoPose
+                    targetScale = workspaceScale
+                }
+                entry.panelScale = targetScale
+                try {
+                    entry.entity.setScale(targetScale, Space.ACTIVITY)
+                    entry.entity.setPose(targetPose, Space.ACTIVITY)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (!followedTargets.containsKey(LAUNCHER_TARGET_KEY)) {
+            positionLauncherForMonitors(
+                session = session,
+                hasOpenMonitors = entries.isNotEmpty(),
+                keepCurrentIfClear = respectSavedCustom,
+            )
+        }
+        suppressAutoWindowFocusUntilUptimeMs = SystemClock.uptimeMillis() + 1100L
+        updateSpatialOverlapAlpha(session)
+    }
+
+    private fun denormalizeFromAnchor(normRel: Pose, anchor: Pose, scale: Float): Pose = anchor.compose(
+        Pose(
+            Vector3(normRel.translation.x * scale, normRel.translation.y * scale, normRel.translation.z * scale),
+            normRel.rotation,
+        )
+    )
+
+    private fun collectOccupiedStreamBoxesOnly(): List<OccupiedBox> {
+        val boxes = ArrayList<OccupiedBox>(panels.size)
+        for (entry in panels.values) {
+            try {
+                if (!entry.entity.isEnabled()) continue
+                val p = entry.entity.getPose(Space.ACTIVITY)
+                val sc = entry.entity.getScale(Space.ACTIVITY).coerceAtLeast(0.35f)
+                val sz = entry.entity.size
+                boxes.add(OccupiedBox(p, sz.width * 0.5f * sc, sz.height * 0.5f * sc))
+            } catch (_: Throwable) {
+            }
+        }
+        return boxes
+    }
+
+    private fun positionLauncherForMonitors(
+        session: Session,
+        hasOpenMonitors: Boolean,
+        keepCurrentIfClear: Boolean = false,
+    ) {
+        try {
+            val mainPanel = activeLauncherPanelEntity(session)
+            val anchor = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
+            workspaceAnchorPose = anchor
+            val savedLauncher = savedLauncherCustomPoseNormalized
+            val scale = savedLauncherCustomScale?.coerceIn(0.35f, 5.5f) ?: workspaceScale
+            val mpSize = try { mainPanel.size } catch (_: Throwable) { FloatSize2d(0.55f, 0.38f) }
+            val occupiedStreams = if (hasOpenMonitors) collectOccupiedStreamBoxesOnly() else emptyList()
+            val curPose = try { mainPanel.getPose(Space.ACTIVITY) } catch (_: Throwable) { null }
+            val canKeepCurrent = keepCurrentIfClear &&
+                curPose != null &&
+                isFinitePose(curPose) &&
+                abs(curPose.translation.y - anchor.translation.y) <= 0.55f * scale &&
+                run {
+                    val curFwd = extractHorizontalYaw(curPose.rotation) * Vector3(0f, 0f, -1f)
+                    val anchorFwd = extractHorizontalYaw(anchor.rotation) * Vector3(0f, 0f, -1f)
+                    (curFwd.x * anchorFwd.x + curFwd.z * anchorFwd.z) >= 0.5f
+                } &&
+                !overlapsAnyBox(
+                    candPose = curPose,
+                    candHalfW = mpSize.width * 0.5f * scale,
+                    candHalfH = mpSize.height * 0.5f * scale,
+                    gap = MONITOR_GAP_UNIT * scale,
+                    occupied = occupiedStreams,
+                )
+            val pose = when {
+                savedLauncher != null -> denormalizeFromAnchor(savedLauncher, anchor, workspaceScale)
+                canKeepCurrent -> curPose!!
+                hasOpenMonitors -> {
+                    val r = maxOf(0.80f * scale, 1.34f)
+                    val candHW = mpSize.width * 0.5f * scale
+                    val candHH = mpSize.height * 0.5f * scale
+                    val gap = MONITOR_GAP_UNIT * scale
+                    val tilt = Quaternion.fromEulerAngles(-10f, 0f, 0f)
+                    val deskSlots = listOf(
+                        (-0.18f * scale) to (-0.38f * scale),
+                        (0.18f * scale) to (-0.38f * scale),
+                        (-0.95f * scale) to (-0.36f * scale),
+                        (0.95f * scale) to (-0.36f * scale),
+                        (-1.45f * scale) to (-0.36f * scale),
+                        (1.45f * scale) to (-0.36f * scale),
+                        (-1.95f * scale) to (-0.32f * scale),
+                        (1.95f * scale) to (-0.32f * scale),
+                    )
+                    var chosen: Pose? = null
+                    for ((dx, dy) in deskSlots) {
+                        val safeY = dy.coerceAtLeast(-0.55f * scale)
+                        val base = stepAlongForwardArc(anchor, r, dx, safeY)
+                        val tilted = Pose(base.translation, base.rotation * tilt)
+                        if (!overlapsAnyBox(tilted, candHW, candHH, gap, occupiedStreams)) {
+                            chosen = tilted
+                            break
+                        }
+                    }
+                    chosen ?: run {
+                        val fallback = stepAlongForwardArc(anchor, r, -0.95f * scale, -0.50f * scale)
+                        Pose(fallback.translation, fallback.rotation * tilt)
+                    }
+                }
+                else -> anchor
+            }
+            mainPanel.setScale(scale, Space.ACTIVITY)
+            mainPanel.setPose(pose, Space.ACTIVITY)
+            syncReformBounds(launcherMovable, launcherResizable, mpSize.width, mpSize.height)
+            launcherChrome?.updateForParentSize(mpSize.width, mpSize.height)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun detachLauncherChrome() {
+        clearManipulationTokensForTarget(LAUNCHER_TARGET_KEY)
+        launcherChrome?.dispose()
+        launcherChrome = null
+        val targetPanel = try { xrSession?.scene?.mainPanelEntity } catch (_: Throwable) { null }
+        launcherMovable?.let { m ->
+            launcherMoveListener?.let { l ->
+                try { m.removeMoveListener(l) } catch (_: Throwable) {}
+            }
+            try { targetPanel?.removeComponent(m) } catch (_: Throwable) {}
+        }
+        launcherMoveListener = null
+        launcherMovable = null
+        launcherResizable?.let { r ->
+            try { targetPanel?.removeComponent(r) } catch (_: Throwable) {}
+        }
+        launcherResizable = null
+        launcherRayTracker?.let { rt ->
+            try { targetPanel?.removeComponent(rt) } catch (_: Throwable) {}
+        }
+        launcherRayTracker = null
+        launcherChromeAttached = false
+    }
+
+    fun hideLauncherPanel() {
+        val act = currentLauncher() ?: return
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        if (panels.isEmpty()) {
+            Toast.makeText(act, "Open a monitor first, or switch back to Home Space", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            activeLauncherPanelEntity(session).setEnabled(false)
+            updateSpatialOverlapAlpha(session)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun showAndRecenterLauncherPanel() {
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        try {
+            val mainPanel = activeLauncherPanelEntity(session)
+            mainPanel.setEnabled(true)
+            savedLauncherCustomPoseNormalized = null
+            savedLauncherCustomScale = null
+            positionLauncherForMonitors(session, hasOpenMonitors = panels.isNotEmpty())
+            updateSpatialOverlapAlpha(session)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun recenterAllPanels() {
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        savedCustomLayouts.clear()
+        savedLauncherCustomPoseNormalized = null
+        savedLauncherCustomScale = null
+        synchronized(focusOrderKeys) { focusOrderKeys.clear() }
+        disposeAllGroupShields()
+        groupPlacements.clear()
+        activeGroupShieldGesture = null
+        activeGroupSurfaceGesture = null
+        for (entry in panels.values) {
+            entry.hasCustomPose = false
+            setEntityAlphaIfChanged(entry.spec.uriStr, entry.entity, currentSceneMotionAlpha)
+            runCatching {
+                val sz = entry.entity.size
+                syncReformBounds(entry.movable, entry.resizable, sz.width, sz.height)
+            }
+            StreamWindowRegistry.getActivity(Uri.parse(entry.spec.uriStr))?.setGroupPlacementVisualMode(false)
+        }
+        mainHandler.post { launcherRef?.get()?.onGroupPlacementStateChanged() }
+        workspaceAnchorPose = null
+        workspaceAnchorPose = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = true)
+        workspaceViewerRefPose = captureFreshViewerReferencePose(session)
+        stopFollowLoop()
+        followedTargets.clear()
+        applyTidyWorkspaceLayout(session, respectSavedCustom = false)
+        launcherInitialPlacementDone = true
+        try {
+            activeLauncherPanelEntity(session).setEnabled(true)
+        } catch (_: Throwable) {
+        }
+        launcherChrome?.refreshDynamicStates()
+        for (entry in panels.values) {
+            entry.chrome.refreshDynamicStates()
+        }
+    }
+
+    private fun toggleFollowMode(targetKey: String) {
+        val act = launcherRef?.get() ?: return
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        if (followedTargets.containsKey(targetKey)) {
+            followedTargets.remove(targetKey)
+            if (followedTargets.isEmpty()) stopFollowLoop()
+            launcherChrome?.refreshDynamicStates()
+            panels[targetKey]?.chrome?.refreshDynamicStates()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) != PackageManager.PERMISSION_GRANTED) {
+            pendingFollowTargetKey = targetKey
+            ActivityCompat.requestPermissions(act, arrayOf(PERM_HEAD_TRACKING), REQ_HEAD_TRACKING_FOLLOW)
+            return
+        }
+        ensureHeadTrackingConfiguredIfPermitted(act, session)
+        val entity: PanelEntity = if (targetKey == LAUNCHER_TARGET_KEY) {
+            activeLauncherPanelEntity(session)
+        } else {
+            panels[targetKey]?.entity ?: return
+        }
+        val headPose = queryHeadYawPitchPoseInActivitySpace(session) ?: run {
+            Toast.makeText(act, "Head tracking pose is not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val localOffset = try {
+            headPose.inverse.compose(entity.getPose(Space.ACTIVITY))
+        } catch (_: Throwable) {
+            Pose(Vector3(0f, 0f, -BASE_ARC_RADIUS_UNIT * workspaceScale))
+        }
+        followedTargets[targetKey] = FollowState(localOffset)
+        startFollowLoop()
+        launcherChrome?.refreshDynamicStates()
+        panels[targetKey]?.chrome?.refreshDynamicStates()
+    }
+
+    private fun startFollowLoop() {
+        mainHandler.removeCallbacks(followTickRunnable)
+        mainHandler.postDelayed(followTickRunnable, FOLLOW_TICK_MS)
+    }
+
+    private fun stopFollowLoop() {
+        mainHandler.removeCallbacks(followTickRunnable)
+    }
+
+    private fun resolveInitialPanelSizeMeters(
+        session: Session,
+        spec: FullSpaceStreamSpec,
+        boundW: Int,
+        boundH: Int,
+    ): FloatSize2d {
+        val ppm = resolveRuntimePixelsPerMeter(session)
+        savedCustomLayouts[spec.uriStr]?.let { saved ->
+            val sw = saved.sizeMeters.width.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+            val sh = saved.sizeMeters.height.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+            return FloatSize2d(sw, sh)
+        }
+        val hw = spec.homeWindowWidthPx.takeIf { it >= 480 } ?: (savedHomeBoundsByUri[spec.uriStr]?.first ?: 0)
+        val hh = spec.homeWindowHeightPx.takeIf { it >= 270 } ?: (savedHomeBoundsByUri[spec.uriStr]?.second ?: 0)
+        if (hw >= 480 && hh >= 270) {
+            return FloatSize2d(
+                (hw / ppm).coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W),
+                (hh / ppm).coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H),
+            )
+        }
+        val baseW = boundW / ppm
+        val baseH = boundH / ppm
+        return FloatSize2d(
+            baseW.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W),
+            baseH.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H),
+        )
+    }
+
+    private fun collectOccupiedBoxes(session: Session): List<OccupiedBox> {
+        val boxes = collectOccupiedStreamBoxesOnly().toMutableList()
+        try {
+            val mp = activeLauncherPanelEntity(session)
+            if (mp.isEnabled()) {
+                val p = mp.getPose(Space.ACTIVITY)
+                val sc = mp.getScale(Space.ACTIVITY).coerceAtLeast(0.35f)
+                val sz = mp.size
+                boxes.add(OccupiedBox(p, sz.width * 0.5f * sc, sz.height * 0.5f * sc))
+            }
+        } catch (_: Throwable) {
+        }
+        return boxes
+    }
+
+    private fun overlapsAnyBox(
+        candPose: Pose,
+        candHalfW: Float,
+        candHalfH: Float,
+        gap: Float,
+        occupied: List<OccupiedBox>,
+    ): Boolean {
+        val candYaw = extractHorizontalYaw(candPose.rotation)
+        val invYaw = candYaw.inverse
+        val candRight = candYaw * Vector3(1f, 0f, 0f)
+        for (o in occupied) {
+            val local = invYaw * (o.pose.translation - candPose.translation)
+            if (abs(local.z) > 0.55f) continue
+            val otherRight = extractHorizontalYaw(o.pose.rotation) * Vector3(1f, 0f, 0f)
+            val cosAlign = abs(candRight.x * otherRight.x + candRight.z * otherRight.z).coerceAtLeast(0.25f)
+            val effOtherHW = o.halfW * cosAlign
+            if (abs(local.x) < (candHalfW + effOtherHW + gap) &&
+                abs(local.y) < (candHalfH + o.halfH + gap)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun stepAlongForwardArc(
+        refPose: Pose,
+        radius: Float,
+        dx: Float,
+        dy: Float,
+    ): Pose {
+        val refYaw = extractHorizontalYaw(refPose.rotation)
+        val r = radius.coerceAtLeast(1.55f)
+        val arcCenter = refPose.translation + (refYaw * Vector3(0f, 0f, r))
+        val maxCurveRad = 0.95f // ~54 deg
+        val rawTheta = dx / r
+        if (abs(rawTheta) <= maxCurveRad) {
+            val localPos = Vector3(
+                (r * sin(rawTheta.toDouble())).toFloat(),
+                dy,
+                -(r * cos(rawTheta.toDouble())).toFloat(),
+            )
+            val relYawDeg = -Math.toDegrees(rawTheta.toDouble()).toFloat()
+            return Pose(arcCenter + (refYaw * localPos), refYaw * Quaternion.fromEulerAngles(0f, relYawDeg, 0f))
+        }
+        val sign = if (rawTheta >= 0f) 1f else -1f
+        val edgeTheta = maxCurveRad * sign
+        val edgeRot = refYaw * Quaternion.fromEulerAngles(0f, -Math.toDegrees(edgeTheta.toDouble()).toFloat(), 0f)
+        val edgePos = arcCenter + (refYaw * Vector3(
+            (r * sin(edgeTheta.toDouble())).toFloat(),
+            dy,
+            -(r * cos(edgeTheta.toDouble())).toFloat(),
+        ))
+        val overflow = abs(dx) - (r * maxCurveRad)
+        val tangentShift = edgeRot * Vector3(sign * overflow, 0f, 0f)
+        return Pose(edgePos + tangentShift, edgeRot)
+    }
+
+    private fun nudgePoseClearOfExistingPanels(
+        candidate: Pose,
+        refPose: Pose,
+        radius: Float,
+        candHalfW: Float,
+        candHalfH: Float,
+        gap: Float,
+        occupied: List<OccupiedBox>,
+    ): Pose {
+        if (!overlapsAnyBox(candidate, candHalfW, candHalfH, gap, occupied)) {
+            return candidate
+        }
+        val candYaw = extractHorizontalYaw(candidate.rotation)
+        val stepX = (candHalfW * 1.15f + gap).coerceAtLeast(0.22f)
+        val stepY = (candHalfH * 1.15f + gap).coerceAtLeast(0.18f)
+        val refYaw = extractHorizontalYaw(refPose.rotation)
+        val relFromRef = refYaw.inverse * (candidate.translation - refPose.translation)
+        for (ring in 1..8) {
+            val offsets = listOf(
+                0f to -(ring * stepY),
+                -(ring * stepX) to -(ring * stepY),
+                (ring * stepX) to -(ring * stepY),
+                -(ring * stepX) to 0f,
+                (ring * stepX) to 0f,
+                0f to (ring * stepY),
+                -(ring * stepX) to (ring * stepY),
+                (ring * stepX) to (ring * stepY),
+            )
+            for ((ox, oy) in offsets) {
+                val p = stepAlongForwardArc(refPose, radius, relFromRef.x + ox, relFromRef.y + oy)
+                if (!overlapsAnyBox(p, candHalfW, candHalfH, gap, occupied)) {
+                    return p
+                }
+            }
+        }
+        val fallbackRight = candYaw * Vector3(candHalfW * 2f + gap, 0f, 0f)
+        return Pose(candidate.translation + fallbackRight, candidate.rotation)
+    }
+
+    private fun findNearestFreeArcSlot(
+        baseAnchor: Pose,
+        radius: Float,
+        candHalfW: Float,
+        candHalfH: Float,
+        gap: Float,
+        occupied: List<OccupiedBox>,
+    ): Pose {
+        val angleStepDeg = 22f
+        val rowOffsets = floatArrayOf(0f, (candHalfH * 2f + gap), -(candHalfH * 2f + gap))
+        val angleCandidatesDeg = floatArrayOf(0f, 22f, -22f, 44f, -44f, 56f, -56f)
+        val r = radius.coerceAtLeast(1.55f)
+        for (rowY in rowOffsets) {
+            for (deg in angleCandidatesDeg) {
+                val rad = Math.toRadians(deg.toDouble()).toFloat()
+                val cand = stepAlongForwardArc(baseAnchor, r, r * rad, rowY)
+                if (!overlapsAnyBox(cand, candHalfW, candHalfH, gap, occupied)) {
+                    return cand
+                }
+            }
+            for (k in 1..5) {
+                val rad = Math.toRadians((k * angleStepDeg * 0.6f).coerceAtMost(56f).toDouble()).toFloat()
+                val pRight = stepAlongForwardArc(baseAnchor, r, r * rad, rowY)
+                if (!overlapsAnyBox(pRight, candHalfW, candHalfH, gap, occupied)) return pRight
+                val pLeft = stepAlongForwardArc(baseAnchor, r, -r * rad, rowY)
+                if (!overlapsAnyBox(pLeft, candHalfW, candHalfH, gap, occupied)) return pLeft
+            }
+        }
+        return stepAlongForwardArc(baseAnchor, r, candHalfW * 2f + gap, 0f)
+    }
+
+    private fun rectEdgeGapScore(a: MonitorItem, b: MonitorItem): Float {
+        val aR = a.x + a.width
+        val aB = a.y + a.height
+        val bR = b.x + b.width
+        val bB = b.y + b.height
+        val gapX = maxOf(0, maxOf(a.x, b.x) - minOf(aR, bR)).toFloat()
+        val gapY = maxOf(0, maxOf(a.y, b.y) - minOf(aB, bB)).toFloat()
+        val edgeGapSq = gapX * gapX + gapY * gapY
+        val sharedX = maxOf(0, minOf(aR, bR) - maxOf(a.x, b.x)).toFloat()
+        val sharedY = maxOf(0, minOf(aB, bB) - maxOf(a.y, b.y)).toFloat()
+        return edgeGapSq * 1000f - maxOf(sharedX, sharedY)
+    }
+
+    private fun computeIncrementalNewPanelPlacement(
+        session: Session,
+        spec: FullSpaceStreamSpec,
+        hostTopology: List<MonitorItem>,
+        panelWm: Float,
+        panelHm: Float,
+    ): Pair<Pose, Float> {
+        val anchor = workspaceAnchorPose ?: resolveBestAnchor(session).also { workspaceAnchorPose = it }
+        val occupied = collectOccupiedBoxes(session)
+
+        savedCustomLayouts[spec.uriStr]?.let { saved ->
+            val sc = saved.scaleFactor.coerceIn(0.35f, 5.5f)
+            val gap = MONITOR_GAP_UNIT * sc
+            val cand = denormalizeFromAnchor(saved.relPoseNormalized, anchor, workspaceScale)
+            val r = maxOf(BASE_ARC_RADIUS_UNIT * sc, 1.55f)
+            val clearPose = nudgePoseClearOfExistingPanels(
+                candidate = cand,
+                refPose = anchor,
+                radius = r,
+                candHalfW = panelWm * 0.5f * sc,
+                candHalfH = panelHm * 0.5f * sc,
+                gap = gap,
+                occupied = occupied,
+            )
+            return clearPose to sc
+        }
+
+        val sameHostEntries = panels.values.filter { it.spec.hostKey == spec.hostKey }
+        if (sameHostEntries.isNotEmpty()) {
+            val effectiveTopo = hostTopology.ifEmpty {
+                sameHostEntries.firstOrNull { it.currentTopology.isNotEmpty() }?.currentTopology.orEmpty()
+            }
+            val newBox = if (spec.type == "monitor") {
+                effectiveTopo.firstOrNull { it.id == spec.id }
+            } else {
+                null
+            }
+            val refEntry = if (newBox != null) {
+                sameHostEntries.minByOrNull { e ->
+                    val b = if (e.spec.type == "monitor") effectiveTopo.firstOrNull { it.id == e.spec.id } else null
+                    if (b == null) {
+                        Float.MAX_VALUE
+                    } else {
+                        rectEdgeGapScore(b, newBox)
+                    }
+                } ?: sameHostEntries.first()
+            } else {
+                sameHostEntries.first()
+            }
+
+            val refPose = runCatching { refEntry.entity.getPose(Space.ACTIVITY) }.getOrDefault(anchor)
+            val refScale = runCatching {
+                refEntry.entity.getScale(Space.ACTIVITY).takeIf { it.isFinite() && it in 0.35f..5.5f }
+            }.getOrNull() ?: refEntry.panelScale
+            val refSize = runCatching { refEntry.entity.size }.getOrDefault(FloatSize2d(0.75f, 0.42f))
+            val gap = MONITOR_GAP_UNIT * refScale
+            val r = maxOf(BASE_ARC_RADIUS_UNIT * refScale, 1.55f)
+            val candHW = panelWm * 0.5f * refScale
+            val candHH = panelHm * 0.5f * refScale
+
+            val refBox = if (newBox != null && refEntry.spec.type == "monitor") {
+                effectiveTopo.firstOrNull { it.id == refEntry.spec.id }
+            } else {
+                null
+            }
+            if (refBox != null && newBox != null && refBox.width > 0 && refBox.height > 0) {
+                val nx = ((newBox.x + newBox.width * 0.5f) - (refBox.x + refBox.width * 0.5f)) /
+                    ((refBox.width + newBox.width) * 0.5f).coerceAtLeast(1f)
+                val ny = -((newBox.y + newBox.height * 0.5f) - (refBox.y + refBox.height * 0.5f)) /
+                    ((refBox.height + newBox.height) * 0.5f).coerceAtLeast(1f)
+                val dx = nx * ((refSize.width + panelWm) * 0.5f * refScale + gap)
+                val dy = ny * ((refSize.height + panelHm) * 0.5f * refScale + gap)
+                val candPose = stepAlongForwardArc(refPose, r, dx, dy)
+                val clearPose = nudgePoseClearOfExistingPanels(candPose, refPose, r, candHW, candHH, gap, occupied)
+                return clearPose to refScale
+            }
+
+            val freeSlot = findNearestFreeArcSlot(refPose, r, candHW, candHH, gap, occupied)
+            return freeSlot to refScale
+        }
+
+        val basePose = if (panels.isEmpty()) {
+            runCatching { levelPose(activeLauncherPanelEntity(session).getPose(Space.ACTIVITY)) }.getOrNull() ?: anchor
+        } else {
+            anchor
+        }
+        val sc = workspaceScale.coerceAtLeast(0.35f)
+        val gap = MONITOR_GAP_UNIT * sc
+        val r = maxOf(BASE_ARC_RADIUS_UNIT * sc, 1.55f)
+        val freeSlot = findNearestFreeArcSlot(basePose, r, panelWm * 0.5f * sc, panelHm * 0.5f * sc, gap, occupied)
+        return freeSlot to sc
+    }
+
+    fun openStreamPanel(
+        spec: FullSpaceStreamSpec,
+        hostTopology: List<MonitorItem> = emptyList(),
+        deferLayout: Boolean = false,
+    ): Boolean {
+        val act = launcherRef?.get() ?: return false
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        if (panels.containsKey(spec.uriStr)) return true
+
+        val resolvedTopology = hostTopology.ifEmpty {
+            decodeMonitorsTopologyJson(spec.overlayMonitorsJson)
+        }
+        val density = act.resources.displayMetrics.density
+        if (panels.isEmpty() && workspaceAnchorPose == null) {
+            workspaceAnchorPose = resolveBestAnchor(session)
+        }
+
+        val (boundW, boundH) = clampPanelPixels(spec.srcWidth, spec.srcHeight)
+        val initPanelSize = resolveInitialPanelSizeMeters(session, spec, boundW, boundH)
+        val panelWm = initPanelSize.width.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+        val panelHm = initPanelSize.height.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+
+        val (initialPose, initialScale) = if (deferLayout) {
+            (workspaceAnchorPose ?: resolveBestAnchor(session)) to workspaceScale
+        } else {
+            computeComfortableGazeCenterPlacement(
+                session = session,
+                panelWm = panelWm,
+                panelHm = panelHm,
+            )
+        }
+
+        val seq = StreamWindowRegistry.markLaunching(Uri.parse(spec.uriStr))
+        var streamSessionRef: StreamPanelSession? = null
+        return try {
+            val streamSession = StreamPanelSession(
+                hostActivity = act,
+                isFullSpacePanel = true,
+                params = StreamLaunchParams.fromFullSpaceSpec(spec, seq, resolvedTopology),
+            )
+            streamSessionRef = streamSession
+            if (!streamSession.start()) {
+                return false
+            }
+
+            val panelEntity = PanelEntity.create(
+                session = session,
+                view = streamSession.rootView,
+                pixelDimensions = IntSize2d(boundW, boundH),
+                name = "stream:${spec.hostKey}:${spec.type}:${spec.id}",
+                pose = initialPose,
+                parent = session.scene.activitySpace,
+            )
+            panelEntity.size = FloatSize2d(panelWm, panelHm)
+            syncPanelCornerRadius(panelEntity, density)
+            try {
+                panelEntity.setScale(initialScale, Space.ACTIVITY)
+            } catch (_: Throwable) {
+            }
+
+            val movable = MovableComponent.createSystemMovable(session, scaleInZ = false)
+            val moveListener = createMoveListenerForTarget(spec.uriStr, panelEntity)
+            runCatching { movable.addMoveListener(act.mainExecutor, moveListener) }
+            panelEntity.addComponent(movable)
+
+            val locked = MonitorControlPrefs.isAspectLocked(act, spec.type, spec.id, spec.hostKey)
+            var chromeRef: FullSpaceWindowChrome? = null
+            var resizableRef: ResizableComponent? = null
+            var lastStreamResizeMs = 0L
+            val resizable = ResizableComponent.create(
+                session = session,
+                minimumSize = FloatSize3d(MIN_PANEL_M_W, MIN_PANEL_M_H, 0.01f),
+                maximumSize = FloatSize3d(MAX_PANEL_M_W, MAX_PANEL_M_H, 0.01f),
+                executor = act.mainExecutor,
+                resizeEventListener = Consumer { ev ->
+                    if (ev.resizeState == ResizeEvent.ResizeState.START) {
+                        setManipulationToken("resize:${spec.uriStr}", true)
+                        lastStreamResizeMs = 0L
+                        onPanelFocused(spec.uriStr)
+                    }
+                    val nw = ev.newSize.width.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+                    val nh = ev.newSize.height.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+                    when (ev.resizeState) {
+                        ResizeEvent.ResizeState.ONGOING -> {
+                            lastManipulationHeartbeatUptimeMs = SystemClock.uptimeMillis()
+                            val nowMs = SystemClock.uptimeMillis()
+                            if (nowMs - lastStreamResizeMs >= STREAM_RESIZE_THROTTLE_MS) {
+                                lastStreamResizeMs = nowMs
+                                try {
+                                    panelEntity.size = FloatSize2d(nw, nh)
+                                } catch (_: Throwable) {
+                                }
+                                syncPanelCornerRadius(panelEntity, density)
+                            }
+                            syncReformBounds(movable, resizableRef, nw, nh)
+                            chromeRef?.updateForParentSize(nw, nh)
+                        }
+                        ResizeEvent.ResizeState.END -> {
+                            setManipulationToken("resize:${spec.uriStr}", false)
+                            try {
+                                panelEntity.size = FloatSize2d(nw, nh)
+                                val aspectLockedNow = MonitorControlPrefs.isAspectLocked(act, spec.type, spec.id, spec.hostKey)
+                                if (!aspectLockedNow) {
+                                    val newPxW = (nw * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_W)
+                                    val newPxH = (nh * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_H)
+                                    panelEntity.sizeInPixels = IntSize2d(newPxW, newPxH)
+                                }
+                                savedHomeBoundsByUri[spec.uriStr] =
+                                    (nw * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_W) to
+                                        (nh * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_H)
+                                recordUserMovedPose(
+                                    spec.uriStr,
+                                    panelEntity.getPose(Space.ACTIVITY),
+                                    panelEntity.getScale(Space.ACTIVITY),
+                                )
+                            } catch (_: Throwable) {
+                            }
+                            syncReformBounds(movable, resizableRef, nw, nh)
+                            syncPanelCornerRadius(panelEntity, density)
+                            chromeRef?.updateForParentSize(nw, nh)
+                        }
+                        else -> {}
+                    }
+                }
+            )
+            resizableRef = resizable
+            resizable.isFixedAspectRatioEnabled = locked
+            panelEntity.addComponent(resizable)
+            syncReformBounds(movable, resizable, panelWm, panelHm)
+
+            val chrome = FullSpaceWindowChrome(
+                context = act,
+                session = session,
+                parentPanel = panelEntity,
+                name = "${spec.hostKey}:${spec.id}",
+                isLauncher = false,
+                isFollowEnabled = { followedTargets.containsKey(spec.uriStr) },
+                onToggleFollowClick = { toggleFollowMode(spec.uriStr) },
+                onMinimizeClick = {
+                    StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
+                },
+                onCloseClick = {
+                    StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
+                },
+                onInfoOrSettingsClick = {
+                    streamSession.openMonitorSettingsFromChrome()
+                },
+                isSpatialAudioEnabled = { isSpatialAudioEnabled(act) },
+                onToggleSpatialAudioClick = { setSpatialAudioEnabled(!isSpatialAudioEnabled(act)) },
+                onTidyUpClick = { recenterAllPanels() },
+                onHomeSpaceClick = { switchToHomeSpace() },
+                onMenuCloseClick = {
+                    StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
+                },
+                onPresentMenuOverlay = { view, open ->
+                    streamSession.presentFullSpaceChromeMenu(view, open)
+                },
+                onParentPoseDragged = { pose, finished ->
+                    val state = groupPlacements[spec.hostKey]
+                    if (state != null) {
+                        val localOff = state.localOffsets[spec.uriStr]
+                        if (localOff != null) {
+                            val rawPivot = pose.compose(localOff.inverse)
+                            val leveled = Pose(rawPivot.translation, extractHorizontalYaw(rawPivot.rotation))
+                            moveGroupToNewPivot(spec.hostKey, leveled, skipUri = spec.uriStr)
+                        }
+                    } else if (finished) {
+                        recordUserMovedPose(spec.uriStr, pose)
+                    }
+                },
+                onChromeInteracted = { onPanelFocused(spec.uriStr) },
+                onManipulationActiveChanged = { active -> setManipulationToken("chrome:${spec.uriStr}", active) },
+            )
+            chromeRef = chrome
+            chrome.attach()
+
+            val rayTracker = runCatching {
+                InteractableComponent.create(
+                    session = session,
+                    executor = act.mainExecutor,
+                    inputEventListener = { xrEv ->
+                        notifyPointerRay(xrEv.origin, xrEv.direction)
+                        if (groupPlacements.containsKey(spec.hostKey) &&
+                            (activeGroupShieldGesture == null || activeGroupShieldGesture?.uriStr == spec.uriStr)
+                        ) {
+                            handleGroupShieldInputEvent(spec.hostKey, spec.uriStr, xrEv)
+                        }
+                    },
+                )
+            }.getOrNull()
+            val attachedRayTracker = if (rayTracker != null && runCatching { panelEntity.addComponent(rayTracker) }.getOrDefault(false)) {
+                rayTracker
+            } else {
+                null
+            }
+
+            val entry = PanelEntry(
+                spec = spec,
+                entity = panelEntity,
+                streamSession = streamSession,
+                movable = movable,
+                moveListener = moveListener,
+                resizable = resizable,
+                chrome = chrome,
+                currentTopology = resolvedTopology,
+                autoArcPose = initialPose,
+                panelScale = initialScale,
+                hasCustomPose = savedCustomLayouts.containsKey(spec.uriStr),
+                rayTrackerInteractable = attachedRayTracker,
+            )
+            panels[spec.uriStr] = entry
+            setEntityAlphaIfChanged(spec.uriStr, panelEntity, currentSceneMotionAlpha)
+            AudioBridge.onFullSpaceRoutingChanged()
+            Log.i(
+                TAG,
+                "Opened Full Space PanelEntity ${spec.uriStr} (${boundW}x${boundH}px, ${panelWm}x${panelHm}m, scale=$initialScale, topo=${resolvedTopology.size}, pose=${initialPose.translation})"
+            )
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "openStreamPanel failed for ${spec.uriStr}: ${t.message}")
+            runCatching { streamSessionRef?.dispose() }
+            disposePanelOnly(spec.uriStr)
+            false
+        }
+    }
+
+    fun onEmbeddedStreamSizeOrAspectChanged(
+        uriStr: String,
+        rawW: Int,
+        rawH: Int,
+        locked: Boolean,
+        snapSize: Boolean,
+    ) {
+        val entry = panels[uriStr] ?: return
+        val density = launcherRef?.get()?.resources?.displayMetrics?.density ?: 1f
+        mainHandler.post {
+            try {
+                entry.resizable.isFixedAspectRatioEnabled = locked
+                if (snapSize && rawW > 0 && rawH > 0) {
+                    val (bw, bh) = clampPanelPixels(rawW, rawH)
+                    val curSize = entry.entity.size
+                    val area = (curSize.width * curSize.height).coerceIn(0.10f, 3.2f)
+                    val ratio = bw.toFloat() / bh.toFloat().coerceAtLeast(1f)
+                    val newH = sqrt(area / ratio).coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+                    val newW = (newH * ratio).coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+                    entry.entity.sizeInPixels = IntSize2d(bw, bh)
+                    entry.entity.size = FloatSize2d(newW, newH)
+                    syncReformBounds(entry.movable, entry.resizable, newW, newH)
+                    syncPanelCornerRadius(entry.entity, density)
+                    entry.chrome.updateForParentSize(newW, newH)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "onEmbeddedStreamSizeOrAspectChanged failed for $uriStr: ${t.message}")
+            }
+        }
+    }
+
+    fun disposePanelOnly(uriStr: String) {
+        if (uriStr.isEmpty()) return
+        followedTargets.remove(uriStr)
+        savedCustomLayouts.remove(uriStr)
+        synchronized(focusOrderKeys) { focusOrderKeys.remove(uriStr) }
+        if (followedTargets.isEmpty()) stopFollowLoop()
+        val entry = panels.remove(uriStr) ?: return
+        val gState = groupPlacements[entry.spec.hostKey]
+        if (gState != null) {
+            gState.localOffsets.remove(uriStr)
+            gState.shieldsByUri.remove(uriStr)?.let { (shield, interactable) ->
+                runCatching { shield.removeComponent(interactable) }
+                runCatching { shield.parent = null }
+                @Suppress("DEPRECATION")
+                runCatching { shield.dispose() }
+            }
+            if (activeGroupShieldGesture?.uriStr == uriStr) {
+                activeGroupShieldGesture = null
+            }
+            if (gState.localOffsets.isEmpty()) {
+                groupPlacements.remove(entry.spec.hostKey)
+                mainHandler.post { launcherRef?.get()?.onGroupPlacementStateChanged() }
+            }
+        }
+        lastAppliedEntityAlpha.remove(uriStr)
+        clearManipulationTokensForTarget(uriStr)
+        mainHandler.post {
+            try { entry.streamSession.dispose() } catch (_: Throwable) {}
+            try { entry.chrome.dispose() } catch (_: Throwable) {}
+            try { entry.movable.removeMoveListener(entry.moveListener) } catch (_: Throwable) {}
+            try { entry.entity.removeComponent(entry.movable) } catch (_: Throwable) {}
+            try { entry.entity.removeComponent(entry.resizable) } catch (_: Throwable) {}
+            entry.rayTrackerInteractable?.let { rt ->
+                try { entry.entity.removeComponent(rt) } catch (_: Throwable) {}
+            }
+            try {
+                entry.entity.setEnabled(false)
+                entry.entity.parent = null
+            } catch (_: Throwable) {}
+            @Suppress("DEPRECATION")
+            try { entry.entity.dispose() } catch (_: Throwable) {}
+            AudioBridge.onFullSpaceRoutingChanged()
+            xrSession?.let { applySceneAlphaIfNeeded(it) }
+            if (panels.isEmpty() && isFullSpaceActive && !userRequestedHomeSpace && !recyclingToHomeSpace) {
+                showAndRecenterLauncherPanel()
+            }
+        }
+    }
+
+    private fun cleanupAllPanels() {
+        disposeAllGroupShields()
+        val snapshot = panels.values.toList()
+        panels.clear()
+        for (entry in snapshot) {
+            followedTargets.remove(entry.spec.uriStr)
+            lastAppliedEntityAlpha.remove(entry.spec.uriStr)
+            clearManipulationTokensForTarget(entry.spec.uriStr)
+            try { entry.streamSession.dispose() } catch (_: Throwable) {}
+            try { entry.chrome.dispose() } catch (_: Throwable) {}
+            try { entry.movable.removeMoveListener(entry.moveListener) } catch (_: Throwable) {}
+            try { entry.entity.removeComponent(entry.movable) } catch (_: Throwable) {}
+            try { entry.entity.removeComponent(entry.resizable) } catch (_: Throwable) {}
+            entry.rayTrackerInteractable?.let { rt ->
+                try { entry.entity.removeComponent(rt) } catch (_: Throwable) {}
+            }
+            try {
+                entry.entity.setEnabled(false)
+                entry.entity.parent = null
+            } catch (_: Throwable) {}
+            @Suppress("DEPRECATION")
+            try { entry.entity.dispose() } catch (_: Throwable) {}
+        }
+        AudioBridge.onFullSpaceRoutingChanged()
+        if (followedTargets.isEmpty()) stopFollowLoop()
+    }
+
+    fun configureSpatialAudioIfAvailable(
+        hostKey: String,
+        primaryMonitorId: String,
+        builder: AudioTrack.Builder,
+    ): Boolean {
+        if (!isSpatialAudioEnabled()) return false
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        return try {
+            if (!session.scene.spatialCapabilities.contains(SpatialCapability.SPATIAL_AUDIO)) {
+                return false
+            }
+            val hostPanels = panels.values.filter { it.spec.hostKey == hostKey }
+            if (hostPanels.isEmpty()) return false
+            val target = hostPanels.firstOrNull { it.spec.id == primaryMonitorId }
+                ?: hostPanels.firstOrNull { it.spec.isPrimary }
+                ?: hostPanels.first()
+            SpatialAudioTrackBuilder.setPointSourceParams(
+                session,
+                builder,
+                PointSourceParams(),
+                target.entity
+            )
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "SpatialAudioTrackBuilder failed for $hostKey: ${t.message}")
+            false
+        }
+    }
+
+    fun driveChromeForTest(target: String, action: String): Boolean {
+        val chrome = when (target) {
+            "launcher" -> launcherChrome
+            "first_stream" -> panels.values
+                .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+                .firstOrNull()?.chrome
+            "second_stream" -> panels.values
+                .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+                .getOrNull(1)?.chrome
+            else -> panels[target]?.chrome
+        } ?: return false
+        chrome.driveForTest(action)
+        return true
+    }
+
+    fun nudgeFirstPanelForTest(dx: Float, dy: Float, dz: Float): Boolean {
+        val entry = panels.values
+            .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+            .firstOrNull() ?: return false
+        return try {
+            val cur = entry.entity.getPose(Space.ACTIVITY)
+            val next = Pose(cur.translation + Vector3(dx, dy, dz), cur.rotation)
+            entry.entity.setPose(next, Space.ACTIVITY)
+            recordUserMovedPose(entry.spec.uriStr, next, entry.entity.getScale(Space.ACTIVITY))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun overlapFirstTwoPanelsForTest(): Boolean {
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        val sorted = panels.values
+            .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+        if (sorted.size < 2) return false
+        val p0 = sorted[0]
+        val p1 = sorted[1]
+        val anchor = workspaceAnchorPose ?: resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
+        val rot = extractHorizontalYaw(anchor.rotation)
+        val right = rot * Vector3(1f, 0f, 0f)
+        val sc = workspaceScale.coerceAtLeast(0.35f)
+        val basePos = anchor.translation
+        val pos0 = basePos + Vector3(-right.x * 0.14f * sc, 0f, -right.z * 0.14f * sc)
+        val pos1 = basePos + Vector3(right.x * 0.14f * sc, 0f, right.z * 0.14f * sc)
+        return try {
+            p0.entity.setPose(Pose(pos0, rot), Space.ACTIVITY)
+            p1.entity.setPose(Pose(pos1, rot), Space.ACTIVITY)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun focusPanelByIndexForTest(index: Int): Boolean {
+        if (index == -1) {
+            onLauncherFocused()
+            return true
+        }
+        val sorted = panels.values
+            .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+        val entry = sorted.getOrNull(index) ?: return false
+        onPanelFocused(entry.spec.uriStr)
+        return true
+    }
+
+    fun runOverlapAlphaSelfTest(): Boolean {
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        val sorted = panels.values
+            .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+        if (sorted.size < 2) {
+            overlapAlphaDiag = "err:need_2_panels(${sorted.size})"
+            return false
+        }
+        val mainPanel = activeLauncherPanelEntity(session)
+        val p0 = sorted[0]
+        val p1 = sorted[1]
+        val saved0 = runCatching { p0.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: return false
+        val saved1 = runCatching { p1.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: return false
+        val savedTokens = HashSet(activeManipulationTokens)
+        val savedHeadDim = headMotionDimUntilUptimeMs
+        return try {
+            val viewerEye = resolveViewerEyePositionInActivitySpace(session)
+            val anchor = workspaceAnchorPose ?: resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
+            val rot = extractHorizontalYaw(anchor.rotation)
+            val right = rot * Vector3(1f, 0f, 0f)
+            val fwd = normalizeVec(anchor.translation - viewerEye) ?: (rot * Vector3(0f, 0f, -1f))
+            val sc = workspaceScale.coerceAtLeast(0.35f)
+
+            // 1) Stationary overlapping panels MUST remain 1.00 / 1.00 (no static overlap dimming)
+            val p0Near = anchor.translation + Vector3(-right.x * 0.14f * sc, 0f, -right.z * 0.14f * sc) - Vector3(fwd.x * 0.22f, fwd.y * 0.22f, fwd.z * 0.22f)
+            val p1Far = anchor.translation + Vector3(right.x * 0.14f * sc, 0f, right.z * 0.14f * sc)
+            p0.entity.setPose(Pose(p0Near, rot), Space.ACTIVITY)
+            p1.entity.setPose(Pose(p1Far, rot), Space.ACTIVITY)
+            activeManipulationTokens.clear()
+            activePanelManipulationCount = 0
+            headMotionDimUntilUptimeMs = 0L
+            currentSceneMotionAlpha = 1.0f
+            applySceneAlphaIfNeeded(session)
+            val a0Stat = runCatching { p0.entity.getAlpha() }.getOrDefault(-1f)
+            val a1Stat = runCatching { p1.entity.getAlpha() }.getOrDefault(-1f)
+            val aMainStat = runCatching { mainPanel.getAlpha() }.getOrDefault(-1f)
+
+            // 2) Active manipulation dims ALL panels (including grabbed panel and mainPanel) to 0.75
+            setManipulationToken("selftest", true)
+            val a0Manip = runCatching { p0.entity.getAlpha() }.getOrDefault(-1f)
+            val a1Manip = runCatching { p1.entity.getAlpha() }.getOrDefault(-1f)
+            val aMainManip = runCatching { mainPanel.getAlpha() }.getOrDefault(-1f)
+
+            // 3) Release -> restore ALL panels to 1.00
+            setManipulationToken("selftest", false)
+            activeManipulationTokens.clear()
+            activeManipulationTokens.addAll(savedTokens)
+            activePanelManipulationCount = activeManipulationTokens.size
+            headMotionDimUntilUptimeMs = savedHeadDim
+            currentSceneMotionAlpha = if (activePanelManipulationCount > 0) MOTION_DIM_ALPHA else 1.0f
+            applySceneAlphaIfNeeded(session)
+            val a0Rest = runCatching { p0.entity.getAlpha() }.getOrDefault(-1f)
+            val a1Rest = runCatching { p1.entity.getAlpha() }.getOrDefault(-1f)
+            val aMainRest = runCatching { mainPanel.getAlpha() }.getOrDefault(-1f)
+
+            p0.entity.setPose(saved0, Space.ACTIVITY)
+            p1.entity.setPose(saved1, Space.ACTIVITY)
+
+            val ok = abs(a0Stat - 1.0f) < 0.02f &&
+                abs(a1Stat - 1.0f) < 0.02f &&
+                abs(aMainStat - 1.0f) < 0.02f &&
+                abs(a0Manip - MOTION_DIM_ALPHA) < 0.02f &&
+                abs(a1Manip - MOTION_DIM_ALPHA) < 0.02f &&
+                abs(aMainManip - MOTION_DIM_ALPHA) < 0.02f &&
+                abs(a0Rest - 1.0f) < 0.02f &&
+                abs(a1Rest - 1.0f) < 0.02f &&
+                abs(aMainRest - 1.0f) < 0.02f
+            overlapAlphaDiag = "ok=$ok stationary=${"%.2f".format(a0Stat)}/${"%.2f".format(a1Stat)}/main=${"%.2f".format(aMainStat)} manipulating=${"%.2f".format(a0Manip)}/${"%.2f".format(a1Manip)}/main=${"%.2f".format(aMainManip)} restored=${"%.2f".format(a0Rest)}/${"%.2f".format(a1Rest)}/main=${"%.2f".format(aMainRest)}"
+            Log.i(TAG, "runOverlapAlphaSelfTest: $overlapAlphaDiag")
+            ok
+        } catch (t: Throwable) {
+            activeManipulationTokens.clear()
+            activeManipulationTokens.addAll(savedTokens)
+            activePanelManipulationCount = activeManipulationTokens.size
+            headMotionDimUntilUptimeMs = savedHeadDim
+            currentSceneMotionAlpha = if (activePanelManipulationCount > 0) MOTION_DIM_ALPHA else 1.0f
+            runCatching { p0.entity.setPose(saved0, Space.ACTIVITY) }
+            runCatching { p1.entity.setPose(saved1, Space.ACTIVITY) }
+            applySceneAlphaIfNeeded(session)
+            overlapAlphaDiag = "err:${t.javaClass.simpleName}:${t.message}"
+            false
+        }
+    }
+
+    fun runViewerRelPresetSelfTest(): Boolean {
+        val session = xrSession ?: return false
+        val act = launcherRef?.get() ?: return false
+        if (!isFullSpaceActive) return false
+        val targetEntry = panels.values
+            .filter { it.spec.type == "monitor" }
+            .sortedBy { it.spec.id }
+            .firstOrNull() ?: run {
+            viewerRelPresetDiag = "err:no_monitor_panel"
+            return false
+        }
+        val hostKey = targetEntry.spec.hostKey
+        val hostEntries = panels.values.filter { it.spec.hostKey == hostKey && it.spec.type == "monitor" }
+        val savedPoses = hostEntries.associate { it.spec.uriStr to runCatching { it.entity.getPose(Space.ACTIVITY) }.getOrNull() }
+        val savedRef = workspaceViewerRefPose
+        val savedAnchor = workspaceAnchorPose
+        val savedAutoBefore = HostDisplayProfileStore.findLatestAutosaveSpatialLayout(act, hostKey, hostEntries.map { it.spec.id })
+        return try {
+            val baseRef = resolveWorkspaceViewerRefPose(session, forceRefresh = false)
+            val wsScale = workspaceScale.coerceAtLeast(0.35f)
+            val distM = 1.65f
+            val localPos30 = Quaternion.fromEulerAngles(0f, -30f, 0f) * Vector3(0f, 0f, -distM)
+            val localRot30 = Quaternion.fromEulerAngles(0f, -30f, 0f)
+            val placedPose = baseRef.compose(Pose(localPos30, localRot30))
+            targetEntry.entity.setPose(placedPose, Space.ACTIVITY)
+            persistHostSpatialAutosave(hostKey)
+
+            // Rotate viewer reference +50 deg (simulate entering Full Space facing a different wall)
+            val rotRef = Pose(baseRef.translation, extractHorizontalYaw(baseRef.rotation) * Quaternion.fromEulerAngles(0f, 50f, 0f))
+            workspaceViewerRefPose = rotRef
+            workspaceAnchorPose = rotRef.compose(Pose(Vector3(0f, 0f, -BASE_ARC_RADIUS_UNIT * wsScale), Quaternion.Identity))
+
+            // Restore via applyTidyWorkspaceLayout(respectSavedCustom = true)
+            applyTidyWorkspaceLayout(session, respectSavedCustom = true)
+            val restoredPose = targetEntry.entity.getPose(Space.ACTIVITY)
+            val expectedPose = rotRef.compose(Pose(localPos30, localRot30))
+            val posErrM = (restoredPose.translation - expectedPose.translation).length
+            val fRes = restoredPose.rotation * Vector3(0f, 0f, -1f)
+            val fExp = expectedPose.rotation * Vector3(0f, 0f, -1f)
+            val yawRes = Math.toDegrees(atan2(-fRes.x.toDouble(), -fRes.z.toDouble()))
+            val yawExp = Math.toDegrees(atan2(-fExp.x.toDouble(), -fExp.z.toDouble()))
+            val yawErrDeg = abs((((yawRes - yawExp) + 540.0) % 360.0) - 180.0)
+            val restoredLocal = rotRef.inverse.compose(restoredPose)
+
+            // Restore original poses and autosave
+            workspaceViewerRefPose = savedRef
+            workspaceAnchorPose = savedAnchor
+            for (e in hostEntries) {
+                savedPoses[e.spec.uriStr]?.let { p -> runCatching { e.entity.setPose(p, Space.ACTIVITY) } }
+            }
+            if (savedAutoBefore != null) {
+                val arOnly = act.currentDisplayStateForHost(hostKey)?.arOnlyMode ?: false
+                val cfgId = HostDisplayProfileStore.resolveActiveConfigId(act, hostKey, arOnly, targetEntry.currentTopology, activeConfigIdByHost[hostKey])
+                HostDisplayProfileStore.saveSpatialLayoutPreset(
+                    context = act,
+                    hostKey = hostKey,
+                    configId = cfgId,
+                    asAutosave = true,
+                    panels = savedAutoBefore.panels,
+                    groupYawOffsetDeg = savedAutoBefore.groupYawOffsetDeg,
+                    viewerRelative = savedAutoBefore.viewerRelative,
+                )
+            }
+            updateSpatialOverlapAlpha(session)
+
+            val ok = restoredLocal.translation.x > 0.35f && posErrM < 0.02f && yawErrDeg < 1.5
+            viewerRelPresetDiag = "ok=$ok id=${targetEntry.spec.id} localX=${"%.3f".format(restoredLocal.translation.x)} posErrM=${"%.4f".format(posErrM)} yawErrDeg=${"%.2f".format(yawErrDeg)}"
+            Log.i(TAG, "runViewerRelPresetSelfTest: $viewerRelPresetDiag")
+            ok
+        } catch (t: Throwable) {
+            workspaceViewerRefPose = savedRef
+            workspaceAnchorPose = savedAnchor
+            for (e in hostEntries) {
+                savedPoses[e.spec.uriStr]?.let { p -> runCatching { e.entity.setPose(p, Space.ACTIVITY) } }
+            }
+            viewerRelPresetDiag = "err:${t.javaClass.simpleName}:${t.message}"
+            false
+        }
+    }
+
+    fun runHaloProxySelfTest(): Boolean = runNativeHaloDepthSelfTest()
+
+    fun runNativeHaloDepthSelfTest(): Boolean {
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        val sorted = panels.values
+            .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+        if (sorted.isEmpty()) {
+            lastHaloProxyDiag = "err:need_1_panel(0)"
+            return false
+        }
+        val mainPanel = activeLauncherPanelEntity(session)
+        val mainNotActivity = mainPanel !is androidx.xr.scenecore.ActivityPanelEntity
+        val streamsNotActivity = sorted.all { it.entity !is androidx.xr.scenecore.ActivityPanelEntity }
+        val mainReformAttached = launcherMovable != null && launcherResizable != null
+        val reformSynced = sorted.all { e ->
+            val sz = runCatching { e.entity.size }.getOrNull() ?: return@all false
+            val mv = runCatching { e.movable.size }.getOrNull() ?: return@all false
+            val rz = runCatching { e.resizable.affordanceSize }.getOrNull() ?: return@all false
+            abs(mv.width - sz.width) < 0.01f && abs(mv.height - sz.height) < 0.01f &&
+                abs(rz.width - sz.width) < 0.01f && abs(rz.height - sz.height) < 0.01f
+        }
+        val target = sorted.first()
+        val chromeIconsOk = target.chrome.runInterruptCollapseSelfTest()
+        target.chrome.driveForTest("collapse")
+
+        // Verify 2-axis yaw+pitch follow extractor keeps yaw+pitch and drops roll
+        val testHead = Quaternion.fromEulerAngles(0f, 35f, 0f) *
+            Quaternion.fromEulerAngles(-24f, 0f, 0f) *
+            Quaternion.fromEulerAngles(0f, 0f, 18f)
+        val yp = extractHeadYawPitch(testHead)
+        val fOrig = testHead * Vector3(0f, 0f, -1f)
+        val fYp = yp * Vector3(0f, 0f, -1f)
+        val followDot = dotVec(normalizeVec(fOrig) ?: Vector3(0f, 0f, -1f), normalizeVec(fYp) ?: Vector3(0f, 0f, -1f))
+        val rightYp = yp * Vector3(1f, 0f, 0f)
+        val followOk = followDot > 0.998f && abs(rightYp.y) < 0.005f
+
+        val ok = !panelDepthTestDisabled && mainNotActivity && streamsNotActivity &&
+            mainReformAttached && reformSynced && chromeIconsOk && followOk
+        lastHaloProxyDiag = "ok=$ok depthTestEnabled=${!panelDepthTestDisabled} mainNotActivity=$mainNotActivity streamsNotActivity=$streamsNotActivity mainReform=$mainReformAttached reformSynced=$reformSynced chromeIcons=$chromeIconsOk follow=$followOk(dot=${"%.4f".format(followDot)},rollY=${"%.4f".format(rightYp.y)}) panels=${sorted.size}"
+        Log.i(TAG, "runNativeHaloDepthSelfTest: $lastHaloProxyDiag")
+        return ok
+    }
+
+    fun runFocusNoMoveSelfTest(): Boolean {
+        val sorted = panels.values
+            .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+        if (sorted.size < 2) {
+            focusNoMoveDiag = "err:need_2_panels(${sorted.size})"
+            return false
+        }
+        val p0 = sorted[0]
+        val p1 = sorted[1]
+        val pos0Before = p0.entity.getPose(Space.ACTIVITY).translation
+        val pos1Before = p1.entity.getPose(Space.ACTIVITY).translation
+        onPanelFocused(p0.spec.uriStr)
+        val after0P0 = p0.entity.getPose(Space.ACTIVITY).translation
+        val after0P1 = p1.entity.getPose(Space.ACTIVITY).translation
+        onPanelFocused(p1.spec.uriStr)
+        val after1P0 = p0.entity.getPose(Space.ACTIVITY).translation
+        val after1P1 = p1.entity.getPose(Space.ACTIVITY).translation
+        onPanelFocused(p0.spec.uriStr)
+        val after2P0 = p0.entity.getPose(Space.ACTIVITY).translation
+        val after2P1 = p1.entity.getPose(Space.ACTIVITY).translation
+        val maxDrift = listOf(
+            (after0P0 - pos0Before).length,
+            (after0P1 - pos1Before).length,
+            (after1P0 - pos0Before).length,
+            (after1P1 - pos1Before).length,
+            (after2P0 - pos0Before).length,
+            (after2P1 - pos1Before).length,
+        ).maxOrNull() ?: 0f
+        val topFocus = synchronized(focusOrderKeys) { focusOrderKeys.firstOrNull().orEmpty() }
+        focusNoMoveDiag = "depthTestDisabled=$panelDepthTestDisabled maxDriftM=${"%.6f".format(maxDrift)} topFocus=${topFocus.substringAfterLast('/')}"
+        Log.i(TAG, "runFocusNoMoveSelfTest: $focusNoMoveDiag")
+        return maxDrift < 0.0005f
+    }
+
+    fun runGroupDragAndTapLockSelfTest(): Boolean {
+        val session = xrSession ?: return false
+        val act = launcherRef?.get() ?: return false
+        val targetHost = act.currentHostKey().ifEmpty {
+            panels.values.firstOrNull()?.spec?.hostKey.orEmpty()
+        }
+        val hostEntries = panels.values.filter { it.spec.hostKey == targetHost }
+        if (hostEntries.size < 2) {
+            lastGroupMoveDiag = "err:need_2_host_panels(${hostEntries.size},host=$targetHost)"
+            return false
+        }
+        val otherEntries = panels.values.filter { it.spec.hostKey != targetHost }
+        if (!startGroupPlacementMode(targetHost)) {
+            lastGroupMoveDiag = "err:start_failed"
+            return false
+        }
+        val dragEntry = hostEntries.first()
+        val beforeByUri = hostEntries.associate { it.spec.uriStr to it.entity.getPose(Space.ACTIVITY).translation }
+        val otherBefore = otherEntries.associate { it.spec.uriStr to it.entity.getPose(Space.ACTIVITY).translation }
+        val alphaDuring = try { dragEntry.entity.getAlpha() } catch (_: Throwable) { 1f }
+        val distBefore = (beforeByUri.getValue(hostEntries[0].spec.uriStr) - beforeByUri.getValue(hostEntries[1].spec.uriStr)).length
+
+        val rayOrigin = resolveBestPointerRayOrigin(session)
+        val dragPos = beforeByUri.getValue(dragEntry.spec.uriStr)
+        val dir0 = normalizeVec(dragPos - rayOrigin) ?: Vector3(0f, 0f, -1f)
+        val shieldCount = groupPlacements[targetHost]?.shieldsByUri?.size ?: 0
+
+        handleGroupShieldInputEvent(
+            targetHost,
+            dragEntry.spec.uriStr,
+            InputEvent(
+                source = InputEvent.Source.CONTROLLER,
+                pointerType = InputEvent.Pointer.RIGHT,
+                timestamp = SystemClock.uptimeMillis(),
+                origin = rayOrigin,
+                direction = dir0,
+                action = InputEvent.Action.DOWN,
+            ),
+        )
+        var maxStepJump = 0f
+        var prevPos = dragPos
+        var curDir = dir0
+        for (step in 1..10) {
+            val yawStep = Quaternion.fromEulerAngles(0f, step * 1.4f, 0f)
+            val elevStep = Vector3(0f, step * 0.008f, 0f)
+            curDir = normalizeVec((yawStep * dir0) + elevStep) ?: dir0
+            handleGroupShieldInputEvent(
+                targetHost,
+                dragEntry.spec.uriStr,
+                InputEvent(
+                    source = InputEvent.Source.CONTROLLER,
+                    pointerType = InputEvent.Pointer.RIGHT,
+                    timestamp = SystemClock.uptimeMillis(),
+                    origin = rayOrigin,
+                    direction = curDir,
+                    action = InputEvent.Action.MOVE,
+                ),
+            )
+            val nowPos = dragEntry.entity.getPose(Space.ACTIVITY).translation
+            val jump = (nowPos - prevPos).length
+            if (jump > maxStepJump) maxStepJump = jump
+            prevPos = nowPos
+        }
+        handleGroupShieldInputEvent(
+            targetHost,
+            dragEntry.spec.uriStr,
+            InputEvent(
+                source = InputEvent.Source.CONTROLLER,
+                pointerType = InputEvent.Pointer.RIGHT,
+                timestamp = SystemClock.uptimeMillis(),
+                origin = rayOrigin,
+                direction = curDir,
+                action = InputEvent.Action.UP,
+            ),
+        )
+
+        val afterDrag = hostEntries.associate { it.spec.uriStr to it.entity.getPose(Space.ACTIVITY).translation }
+        val movedDeltas = hostEntries.map { (afterDrag.getValue(it.spec.uriStr) - beforeByUri.getValue(it.spec.uriStr)).length }
+        val distAfter = (afterDrag.getValue(hostEntries[0].spec.uriStr) - afterDrag.getValue(hostEntries[1].spec.uriStr)).length
+        val relDrift = abs(distAfter - distBefore)
+        val otherDrift = otherEntries.maxOfOrNull {
+            (it.entity.getPose(Space.ACTIVITY).translation - otherBefore.getValue(it.spec.uriStr)).length
+        } ?: 0f
+
+        // Single-tap on shield to lock
+        val tapDir = normalizeVec(afterDrag.getValue(dragEntry.spec.uriStr) - rayOrigin) ?: curDir
+        handleGroupShieldInputEvent(
+            targetHost,
+            dragEntry.spec.uriStr,
+            InputEvent(
+                source = InputEvent.Source.CONTROLLER,
+                pointerType = InputEvent.Pointer.RIGHT,
+                timestamp = SystemClock.uptimeMillis(),
+                origin = rayOrigin,
+                direction = tapDir,
+                action = InputEvent.Action.DOWN,
+            ),
+        )
+        handleGroupShieldInputEvent(
+            targetHost,
+            dragEntry.spec.uriStr,
+            InputEvent(
+                source = InputEvent.Source.CONTROLLER,
+                pointerType = InputEvent.Pointer.RIGHT,
+                timestamp = SystemClock.uptimeMillis(),
+                origin = rayOrigin,
+                direction = tapDir,
+                action = InputEvent.Action.UP,
+            ),
+        )
+
+        val locked = !isGroupPlacementActive(targetHost)
+        val alphaAfter = try { dragEntry.entity.getAlpha() } catch (_: Throwable) { 0f }
+        lastGroupMoveDiag = "host=${targetHost.take(6)} shields=$shieldCount alphaDuring=${"%.2f".format(alphaDuring)} alphaAfter=${"%.2f".format(alphaAfter)} moved=${movedDeltas.joinToString(",") { "%.4f".format(it) }} maxStepJump=${"%.4f".format(maxStepJump)} relDrift=${"%.4f".format(relDrift)} otherDrift=${"%.4f".format(otherDrift)} locked=$locked"
+        Log.i(TAG, "runGroupDragAndTapLockSelfTest: $lastGroupMoveDiag")
+        return movedDeltas.all { it > 0.15f } && maxStepJump < 0.08f && relDrift < 0.002f && otherDrift < 0.001f && locked
+    }
+
+    private fun poseToJson(p: Pose?): JSONObject? {
+        if (p == null) return null
+        return JSONObject().apply {
+            put("x", p.translation.x.toDouble())
+            put("y", p.translation.y.toDouble())
+            put("z", p.translation.z.toDouble())
+            put("qx", p.rotation.x.toDouble())
+            put("qy", p.rotation.y.toDouble())
+            put("qz", p.rotation.z.toDouble())
+            put("qw", p.rotation.w.toDouble())
+        }
+    }
+
+    fun buildTestTelemetryJson(act: LauncherActivity): JSONObject {
+        val session = xrSession
+        val capsArr = JSONArray()
+        if (session != null) {
+            try {
+                for (c in session.scene.spatialCapabilities) {
+                    capsArr.put(c.toString())
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val mainPanelJson = JSONObject().apply {
+            val mp = try { session?.let { activeLauncherPanelEntity(it) } } catch (_: Throwable) { null }
+            put("enabled", try { mp?.isEnabled() ?: false } catch (_: Throwable) { false })
+            put("hostMainPanelEnabled", try { session?.scene?.mainPanelEntity?.isEnabled() ?: false } catch (_: Throwable) { false })
+            put("isActivityPanel", try { mp is androidx.xr.scenecore.ActivityPanelEntity } catch (_: Throwable) { false })
+            put("panelClass", try { mp?.javaClass?.simpleName ?: "" } catch (_: Throwable) { "" })
+            put("scale", try { mp?.getScale(Space.ACTIVITY)?.toDouble() ?: 0.0 } catch (_: Throwable) { 0.0 })
+            put("poseActivity", try { poseToJson(mp?.getPose(Space.ACTIVITY)) } catch (_: Throwable) { null })
+            put("sizeMeters", try {
+                mp?.size?.let { JSONArray().put(it.width.toDouble()).put(it.height.toDouble()) }
+            } catch (_: Throwable) { null })
+            put("sizePixels", try {
+                mp?.sizeInPixels?.let { JSONArray().put(it.width).put(it.height) }
+            } catch (_: Throwable) { null })
+            put("nativeReformAttached", launcherMovable != null && launcherResizable != null)
+            put("cornerRadius", try { mp?.cornerRadius?.toDouble() ?: 0.0 } catch (_: Throwable) { 0.0 })
+            put("alpha", try { mp?.getAlpha()?.toDouble() ?: 1.0 } catch (_: Throwable) { 1.0 })
+            put("chrome", launcherChrome?.buildTelemetryJson())
+        }
+        val panelsArr = JSONArray()
+        for ((uri, entry) in panels.entries.sortedBy { it.value.spec.id }) {
+            panelsArr.put(JSONObject().apply {
+                put("uri", uri)
+                put("id", entry.spec.id)
+                put("hostKey", entry.spec.hostKey)
+                put("topologySize", entry.currentTopology.size)
+                put("enabled", try { entry.entity.isEnabled() } catch (_: Throwable) { false })
+                put("scale", try { entry.entity.getScale(Space.ACTIVITY).toDouble() } catch (_: Throwable) { 0.0 })
+                put("hasCustomPose", entry.hasCustomPose)
+                put("poseActivity", try { poseToJson(entry.entity.getPose(Space.ACTIVITY)) } catch (_: Throwable) { null })
+                put("sizeMeters", try {
+                    entry.entity.size.let { JSONArray().put(it.width.toDouble()).put(it.height.toDouble()) }
+                } catch (_: Throwable) { null })
+                put("sizePixels", try {
+                    entry.entity.sizeInPixels.let { JSONArray().put(it.width).put(it.height) }
+                } catch (_: Throwable) { null })
+                put("nativeReformAttached", true)
+                put("fixedAspectRatio", try { entry.resizable.isFixedAspectRatioEnabled } catch (_: Throwable) { false })
+                put("cornerRadius", try { entry.entity.cornerRadius.toDouble() } catch (_: Throwable) { 0.0 })
+                put("alpha", try { entry.entity.getAlpha().toDouble() } catch (_: Throwable) { 1.0 })
+                put("isActivityPanel", entry.entity is androidx.xr.scenecore.ActivityPanelEntity)
+                put("panelClass", entry.entity.javaClass.simpleName)
+                put("followed", followedTargets.containsKey(uri))
+                put("chrome", entry.chrome.buildTelemetryJson())
+            })
+        }
+        val actsArr = JSONArray()
+        for (sa in StreamWindowRegistry.listActiveActivities()) {
+            actsArr.put(sa.buildTestTelemetryJson())
+        }
+        val focusArr = JSONArray()
+        synchronized(focusOrderKeys) {
+            for (k in focusOrderKeys) focusArr.put(k)
+        }
+        val stageOriginJson = session?.let { poseToJson(queryStageOriginInActivitySpace(it)) }
+        val headYawJson = session?.let { poseToJson(queryHeadYawPoseInActivitySpace(it)) }
+        val groupArr = JSONArray()
+        for (hk in groupPlacements.keys.sorted()) groupArr.put(hk)
+        return JSONObject().apply {
+            put("timestampMs", System.currentTimeMillis())
+            put("isFullSpaceActive", isFullSpaceActive)
+            put("hasXrSession", session != null)
+            put("pendingFullSpaceEntryRequest", pendingFullSpaceEntryRequest)
+            put("pendingFullSpaceInitialBatch", pendingFullSpaceInitialBatch)
+            put("recyclingToHomeSpace", recyclingToHomeSpace)
+            put("headTrackingGranted", ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) == PackageManager.PERMISSION_GRANTED)
+            put("panelDepthTestDisabled", panelDepthTestDisabled)
+            put("groupPlacementHosts", groupArr)
+            put("activeNativeReformCount", activePanelManipulationCount)
+            put("activePanelManipulationCount", activePanelManipulationCount)
+            put("currentSceneMotionAlpha", currentSceneMotionAlpha.toDouble())
+            put("spatialAudioEnabled", isSpatialAudioEnabled(act))
+            put("audioBridge", AudioBridge.buildDiagnosticsJson())
+            put("audioSelfTestDiag", AudioBridge.lastSelfTestDiag)
+            put("lastGroupMoveDiag", lastGroupMoveDiag)
+            put("focusNoMoveDiag", focusNoMoveDiag)
+            put("overlapAlphaDiag", overlapAlphaDiag)
+            put("viewerRelPresetDiag", viewerRelPresetDiag)
+            put("spatialCapabilities", capsArr)
+            put("lastHaloProxyDiag", lastHaloProxyDiag)
+            put("workspaceViewerRefPose", poseToJson(workspaceViewerRefPose))
+            put("focusOrder", focusArr)
+            put("stageOriginInActivitySpace", stageOriginJson)
+            put("headYawInActivitySpace", headYawJson)
+            put("lastRecommendedPose", poseToJson(lastRecommendedPose))
+            put("lastRecommendedScale", lastRecommendedScale?.toDouble())
+            put("workspaceAnchorPose", poseToJson(workspaceAnchorPose))
+            put("workspaceScale", workspaceScale.toDouble())
+            put("savedCustomLayoutsCount", savedCustomLayouts.size)
+            put("mainPanel", mainPanelJson)
+            put("fullSpacePanels", panelsArr)
+            put("activeStreamActivities", actsArr)
+        }
+    }
+
+    private fun queryStageOriginInActivitySpace(session: Session): Pose? {
+        return try {
+            val pose = session.scene.perceptionSpace
+                .getScenePoseFromPerceptionPose(Pose.Identity)
+                .transformPoseTo(Pose.Identity, session.scene.activitySpace)
+            if (isFinitePose(pose)) pose else null
+        } catch (t: Throwable) {
+            Log.i(TAG, "queryStageOriginInActivitySpace unavailable: ${t.message}")
+            null
+        }
+    }
+
+    private fun resolveViewerEyePositionInActivitySpace(session: Session): Vector3 {
+        queryHeadYawPoseInActivitySpace(session)?.let { return it.translation }
+        val anchor = workspaceAnchorPose ?: lastRecommendedPose?.let { levelPose(it) }
+        if (anchor != null) {
+            val fwd = extractHorizontalYaw(anchor.rotation) * Vector3(0f, 0f, -1f)
+            val dist = BASE_ARC_RADIUS_UNIT * workspaceScale
+            return anchor.translation - Vector3(fwd.x * dist, fwd.y * dist, fwd.z * dist)
+        }
+        return Vector3.Zero
+    }
+
+    private fun resolveDeskWorkspaceAnchor(session: Session, preferLiveHeadYaw: Boolean): Pose {
+        val headYaw = queryHeadYawPoseInActivitySpace(session)
+        if (headYaw != null) {
+            val stageOrigin = queryStageOriginInActivitySpace(session)
+            val originY = if (stageOrigin != null) {
+                headYaw.translation.y.coerceIn(
+                    stageOrigin.translation.y - 0.55f,
+                    stageOrigin.translation.y + 0.55f,
+                )
+            } else {
+                headYaw.translation.y.coerceIn(-0.45f, 0.55f)
+            }
+            val origin = Vector3(headYaw.translation.x, originY, headYaw.translation.z)
+            val forward = headYaw.rotation * Vector3(0f, 0f, -BASE_ARC_RADIUS_UNIT * workspaceScale)
+            return Pose(origin + forward, headYaw.rotation)
+        }
+        if (!preferLiveHeadYaw) {
+            workspaceAnchorPose?.let { return it }
+            lastRecommendedPose?.let { return levelPose(it) }
+        }
+        try {
+            return levelPose(activeLauncherPanelEntity(session).getPose(Space.ACTIVITY))
+        } catch (_: Throwable) {
+        }
+        return Pose.Identity
+    }
+
+    private fun resolveBestAnchor(session: Session): Pose =
+        resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
+
+    private fun queryLiveHeadPoseInActivitySpace(session: Session): Pose? {
+        val act = launcherRef?.get() ?: return null
+        if (ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) != PackageManager.PERMISSION_GRANTED) {
+            return null
+        }
+        if (!ensureHeadTrackingConfiguredIfPermitted(act, session)) {
+            return null
+        }
+        return try {
+            val dev = arDevice ?: return null
+            val percHead = dev.state.value.devicePose
+            if (percHead.translation.length < 1e-4f && abs(percHead.rotation.w - 1f) < 1e-5f) {
+                return null
+            }
+            session.scene.perceptionSpace
+                .getScenePoseFromPerceptionPose(percHead)
+                .transformPoseTo(Pose.Identity, session.scene.activitySpace)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun computeComfortableGazeCenterPlacement(
+        session: Session,
+        panelWm: Float,
+        panelHm: Float,
+    ): Pair<Pose, Float> {
+        val sc = workspaceScale.coerceAtLeast(0.35f)
+        val physW = panelWm * sc
+        val physH = panelHm * sc
+        val distM = maxOf(0.92f * sc, maxOf(physW * 0.72f, physH * 0.92f)).coerceIn(1.30f, 2.15f)
+        val headAct = queryLiveHeadPoseInActivitySpace(session)
+        if (headAct != null) {
+            val rawFwd = normalizeVec(headAct.rotation * Vector3(0f, 0f, -1f)) ?: Vector3(0f, 0f, -1f)
+            val clampedY = rawFwd.y.coerceIn(-0.42f, 0.48f)
+            val gazeDir = normalizeVec(Vector3(rawFwd.x, clampedY, rawFwd.z)) ?: Vector3(0f, 0f, -1f)
+            var centerPos = headAct.translation + Vector3(gazeDir.x * distM, gazeDir.y * distM, gazeDir.z * distM)
+            val rot = yawFacingPoint(centerPos, headAct.translation, extractHorizontalYaw(headAct.rotation))
+            val existingPositions = panels.values.mapNotNull { runCatching { it.entity.getPose(Space.ACTIVITY).translation }.getOrNull() }
+            var cascade = 0
+            while (cascade < 6 && existingPositions.any { (it - centerPos).length < 0.06f }) {
+                cascade++
+                centerPos = headAct.translation +
+                    Vector3(gazeDir.x * distM, gazeDir.y * distM, gazeDir.z * distM) +
+                    (rot * Vector3(0.08f * cascade, -0.06f * cascade, 0f))
+            }
+            return Pose(centerPos, rot) to sc
+        }
+        val base = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = true)
+        return base to sc
+    }
+
+    private fun queryHeadYawPitchPoseInActivitySpace(session: Session): Pose? {
+        val headAct = queryLiveHeadPoseInActivitySpace(session) ?: return null
+        return Pose(headAct.translation, extractHeadYawPitch(headAct.rotation))
+    }
+
+    private fun extractHeadYawPitch(q: Quaternion): Quaternion {
+        val fwd = normalizeVec(q * Vector3(0f, 0f, -1f)) ?: return Quaternion.Identity
+        val horiz = sqrt((fwd.x * fwd.x + fwd.z * fwd.z).toDouble()).toFloat()
+        if (horiz < 1e-4f) return Quaternion.Identity
+        val yawDeg = Math.toDegrees(atan2(-fwd.x.toDouble(), -fwd.z.toDouble())).toFloat()
+        val pitchDeg = Math.toDegrees(atan2(fwd.y.toDouble(), horiz.toDouble())).toFloat().coerceIn(-65f, 65f)
+        return Quaternion.fromEulerAngles(0f, yawDeg, 0f) * Quaternion.fromEulerAngles(pitchDeg, 0f, 0f)
+    }
+
+    private fun queryHeadYawPoseInActivitySpace(session: Session): Pose? {
+        val headAct = queryLiveHeadPoseInActivitySpace(session) ?: return null
+        return Pose(headAct.translation, extractHorizontalYaw(headAct.rotation))
+    }
+
+    private fun queryHeadFrontAnchor(session: Session): Pose? {
+        val headYaw = queryHeadYawPoseInActivitySpace(session) ?: return null
+        val safeOrigin = Vector3(
+            headYaw.translation.x,
+            headYaw.translation.y.coerceIn(-0.35f, 0.45f),
+            headYaw.translation.z,
+        )
+        val forward = headYaw.rotation * Vector3(0f, 0f, -BASE_ARC_RADIUS_UNIT * workspaceScale)
+        return Pose(safeOrigin + forward, headYaw.rotation)
+    }
+
+    private fun levelPose(p: Pose): Pose = Pose(p.translation, extractHorizontalYaw(p.rotation))
+
+    private fun extractHorizontalYaw(q: Quaternion): Quaternion {
+        val fwd = q * Vector3(0f, 0f, -1f)
+        val fx = fwd.x
+        val fz = fwd.z
+        if (fx * fx + fz * fz < 1e-5f) {
+            return Quaternion.Identity
+        }
+        val yawRad = atan2(-fx.toDouble(), -fz.toDouble())
+        val yawDeg = Math.toDegrees(yawRad).toFloat()
+        return Quaternion.fromEulerAngles(0f, yawDeg, 0f)
+    }
+
+    private fun lerpVec(a: Vector3, b: Vector3, t: Float): Vector3 = Vector3(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+    )
+
+    private fun slerpQuat(a: Quaternion, b: Quaternion, t: Float): Quaternion {
+        var bx = b.x
+        var by = b.y
+        var bz = b.z
+        var bw = b.w
+        var dot = a.x * bx + a.y * by + a.z * bz + a.w * bw
+        if (dot < 0f) {
+            dot = -dot
+            bx = -bx
+            by = -by
+            bz = -bz
+            bw = -bw
+        }
+        val x = a.x + (bx - a.x) * t
+        val y = a.y + (by - a.y) * t
+        val z = a.z + (bz - a.z) * t
+        val w = a.w + (bw - a.w) * t
+        val len = sqrt((x * x + y * y + z * z + w * w).toDouble()).toFloat().coerceAtLeast(1e-6f)
+        return Quaternion(x / len, y / len, z / len, w / len)
+    }
+
+    private fun clampPanelPixels(rawW: Int, rawH: Int): Pair<Int, Int> {
+        var w = rawW.coerceAtLeast(MIN_PIXEL_DIM)
+        var h = rawH.coerceAtLeast(MIN_PIXEL_DIM)
+        val maxW = if (w >= h * 2) MAX_PIXEL_W else 3408
+        if (w > maxW || h > MAX_PIXEL_H) {
+            val scale = minOf(maxW.toFloat() / w.toFloat(), MAX_PIXEL_H.toFloat() / h.toFloat())
+            w = (w * scale).roundToInt().coerceAtLeast(MIN_PIXEL_DIM)
+            h = (h * scale).roundToInt().coerceAtLeast(MIN_PIXEL_DIM)
+        }
+        return w to h
+    }
+
+    private fun computeDeterministicTidyArcPoses(
+        entries: List<PanelEntry>,
+        hostsOrder: List<String>,
+        anchor: Pose,
+    ): Map<String, Pose> {
+        val result = HashMap<String, Pose>()
+        val scale = workspaceScale.coerceAtLeast(0.35f)
+        val anchorYaw = extractHorizontalYaw(anchor.rotation)
+        val gap = MONITOR_GAP_UNIT * scale
+        val hostGap = HOST_GROUP_GAP_UNIT * scale
+        val byHost = entries.groupBy { it.spec.hostKey }
+
+        data class PlacedNode(
+            val entry: PanelEntry,
+            val wAct: Float,
+            val hAct: Float,
+            var cx: Float,
+            var cy: Float,
+            val isAnchor: Boolean,
+        )
+
+        data class HostGroupLayout(
+            val hostKey: String,
+            val nodes: List<PlacedNode>,
+            val minX: Float,
+            val maxX: Float,
+        )
+
+        fun sizeActOf(e: PanelEntry): Pair<Float, Float> {
+            val sz = try { e.entity.size } catch (_: Throwable) { FloatSize2d(0.75f, 0.42f) }
+            val wAct = (sz.width * scale).coerceAtLeast(MIN_PANEL_M_W * scale)
+            val hAct = (sz.height * scale).coerceAtLeast(MIN_PANEL_M_H * scale)
+            return wAct to hAct
+        }
+
+        val hostLayouts = ArrayList<HostGroupLayout>(hostsOrder.size)
+        for (hostKey in hostsOrder) {
+            val hostEntries = byHost[hostKey].orEmpty()
+            if (hostEntries.isEmpty()) continue
+            val topology = hostEntries.firstOrNull { it.currentTopology.isNotEmpty() }?.currentTopology.orEmpty()
+            val boxById = topology.associateBy { it.id }
+
+            val monitorEntries = hostEntries.filter { it.spec.type == "monitor" && boxById.containsKey(it.spec.id) }
+            val extraEntries = hostEntries
+                .filterNot { it.spec.type == "monitor" && boxById.containsKey(it.spec.id) }
+                .sortedWith(compareBy<PanelEntry> { it.spec.type != "monitor" }.thenBy { it.spec.id })
+
+            val allHostNodes = ArrayList<PlacedNode>(hostEntries.size)
+
+            if (monitorEntries.isNotEmpty()) {
+                val rootEntry = monitorEntries.firstOrNull { boxById[it.spec.id]?.isPrimary == true }
+                    ?: monitorEntries.minByOrNull { e ->
+                        val b = boxById.getValue(e.spec.id)
+                        abs(b.x) + abs(b.y)
+                    }!!
+                val (rootW, rootH) = sizeActOf(rootEntry)
+                val placedMonitorNodes = ArrayList<PlacedNode>(monitorEntries.size)
+                placedMonitorNodes.add(PlacedNode(rootEntry, rootW, rootH, 0f, 0f, isAnchor = true))
+
+                val unplaced = monitorEntries.filter { it !== rootEntry }.toMutableList()
+                while (unplaced.isNotEmpty()) {
+                    var bestParent = placedMonitorNodes[0]
+                    var bestChildIdx = 0
+                    var bestDistSq = Float.MAX_VALUE
+                    for (pNode in placedMonitorNodes) {
+                        val pBox = boxById.getValue(pNode.entry.spec.id)
+                        for ((ci, cEntry) in unplaced.withIndex()) {
+                            val cBox = boxById.getValue(cEntry.spec.id)
+                            val score = rectEdgeGapScore(pBox, cBox)
+                            if (score < bestDistSq) {
+                                bestDistSq = score
+                                bestParent = pNode
+                                bestChildIdx = ci
+                            }
+                        }
+                    }
+                    val childEntry = unplaced.removeAt(bestChildIdx)
+                    val pBox = boxById.getValue(bestParent.entry.spec.id)
+                    val cBox = boxById.getValue(childEntry.spec.id)
+                    val (cW, cH) = sizeActOf(childEntry)
+                    val dPxX = (cBox.x + cBox.width * 0.5f) - (pBox.x + pBox.width * 0.5f)
+                    val dPxY = -((cBox.y + cBox.height * 0.5f) - (pBox.y + pBox.height * 0.5f))
+                    val nx = dPxX / ((pBox.width + cBox.width) * 0.5f).coerceAtLeast(1f)
+                    val ny = dPxY / ((pBox.height + cBox.height) * 0.5f).coerceAtLeast(1f)
+                    val childCx = bestParent.cx + nx * ((bestParent.wAct + cW) * 0.5f + gap)
+                    val childCy = bestParent.cy + ny * ((bestParent.hAct + cH) * 0.5f + gap)
+                    placedMonitorNodes.add(PlacedNode(childEntry, cW, cH, childCx, childCy, isAnchor = false))
+                }
+
+                // Iterative push-apart keeping the Primary root anchor locked at (0, 0).
+                for (iter in 0 until 8) {
+                    var adjusted = false
+                    for (i in 0 until placedMonitorNodes.size) {
+                        for (j in i + 1 until placedMonitorNodes.size) {
+                            val a = placedMonitorNodes[i]
+                            val b = placedMonitorNodes[j]
+                            val dx = b.cx - a.cx
+                            val dy = b.cy - a.cy
+                            val reqX = (a.wAct + b.wAct) * 0.5f + gap
+                            val reqY = (a.hAct + b.hAct) * 0.5f + gap
+                            if (abs(dx) < reqX && abs(dy) < reqY) {
+                                val normX = abs(dx) / reqX.coerceAtLeast(1e-3f)
+                                val normY = abs(dy) / reqY.coerceAtLeast(1e-3f)
+                                if (normX >= normY) {
+                                    val sign = if (dx >= 0f) 1f else -1f
+                                    val push = reqX - abs(dx)
+                                    when {
+                                        a.isAnchor -> b.cx += sign * push
+                                        b.isAnchor -> a.cx -= sign * push
+                                        else -> {
+                                            a.cx -= sign * push * 0.5f
+                                            b.cx += sign * push * 0.5f
+                                        }
+                                    }
+                                } else {
+                                    val sign = if (dy >= 0f) 1f else -1f
+                                    val push = reqY - abs(dy)
+                                    when {
+                                        a.isAnchor -> b.cy += sign * push
+                                        b.isAnchor -> a.cy -= sign * push
+                                        else -> {
+                                            a.cy -= sign * push * 0.5f
+                                            b.cy += sign * push * 0.5f
+                                        }
+                                    }
+                                }
+                                adjusted = true
+                            }
+                        }
+                    }
+                    if (!adjusted) break
+                }
+
+                // Ergonomic vertical lift when a host has stacked monitors below Primary.
+                if (placedMonitorNodes.minOf { it.cy - it.hAct * 0.5f } < -0.60f * scale) {
+                    for (pNode in placedMonitorNodes) {
+                        pNode.cy += 0.22f * scale
+                    }
+                }
+
+                allHostNodes.addAll(placedMonitorNodes)
+                var monRight = placedMonitorNodes.maxOf { it.cx + it.wAct * 0.5f }
+                var monLeft = placedMonitorNodes.minOf { it.cx - it.wAct * 0.5f }
+                for ((ei, ex) in extraEntries.withIndex()) {
+                    val (eW, eH) = sizeActOf(ex)
+                    val cx = if (ei % 2 == 0) {
+                        val c = monRight + gap + eW * 0.5f
+                        monRight = c + eW * 0.5f
+                        c
+                    } else {
+                        val c = monLeft - gap - eW * 0.5f
+                        monLeft = c - eW * 0.5f
+                        c
+                    }
+                    allHostNodes.add(PlacedNode(ex, eW, eH, cx, 0f, isAnchor = false))
+                }
+            } else {
+                var rightEdge = 0f
+                var leftEdge = 0f
+                for ((ei, ex) in extraEntries.withIndex()) {
+                    val (eW, eH) = sizeActOf(ex)
+                    val cx = when {
+                        ei == 0 -> {
+                            leftEdge = -eW * 0.5f
+                            rightEdge = eW * 0.5f
+                            0f
+                        }
+                        ei % 2 == 1 -> {
+                            val c = rightEdge + gap + eW * 0.5f
+                            rightEdge = c + eW * 0.5f
+                            c
+                        }
+                        else -> {
+                            val c = leftEdge - gap - eW * 0.5f
+                            leftEdge = c - eW * 0.5f
+                            c
+                        }
+                    }
+                    allHostNodes.add(PlacedNode(ex, eW, eH, cx, 0f, isAnchor = (ei == 0)))
+                }
+            }
+
+            val minX = allHostNodes.minOf { it.cx - it.wAct * 0.5f }
+            val maxX = allHostNodes.maxOf { it.cx + it.wAct * 0.5f }
+            hostLayouts.add(HostGroupLayout(hostKey, allHostNodes, minX, maxX))
+        }
+
+        if (hostLayouts.isEmpty()) return result
+
+        // Keep Primary monitor dead-center at cx = 0; pack secondary hosts onto the shorter side.
+        val allPacked = ArrayList<PlacedNode>()
+        var rightEdge = 0f
+        var leftEdge = 0f
+        for ((idx, group) in hostLayouts.withIndex()) {
+            val width = group.maxX - group.minX
+            val shiftX = when {
+                idx == 0 -> {
+                    leftEdge = group.minX
+                    rightEdge = group.maxX
+                    0f
+                }
+                abs(leftEdge) <= abs(rightEdge) -> {
+                    val targetMaxX = leftEdge - hostGap
+                    val s = targetMaxX - group.maxX
+                    leftEdge = targetMaxX - width
+                    s
+                }
+                else -> {
+                    val targetMinX = rightEdge + hostGap
+                    val s = targetMinX - group.minX
+                    rightEdge = targetMinX + width
+                    s
+                }
+            }
+            for (n in group.nodes) {
+                n.cx += shiftX
+                allPacked.add(n)
+            }
+        }
+
+        // C0-continuous Stadium-Hinge Cockpit Curve: Primary flat at 0 deg, side monitors wrap smoothly.
+        val primaryHalfW = hostLayouts.first().nodes.firstOrNull { it.isAnchor }?.let { it.wAct * 0.5f }
+            ?: (0.55f * scale)
+        val rFront = (0.96f * scale).coerceAtLeast(1.55f)
+        val rSide = sqrt(rFront * rFront + primaryHalfW * primaryHalfW)
+        val phi0 = atan2(primaryHalfW.toDouble(), rFront.toDouble()).toFloat()
+        val viewerCenter = anchor.translation + (anchorYaw * Vector3(0f, 0f, rFront))
+
+        for (n in allPacked) {
+            val clampedY = n.cy.coerceIn(-1.45f * scale, 1.45f * scale)
+            val pitchDeg = if (clampedY < -0.35f * scale) 10f else 0f
+            val localPos: Vector3
+            val relYawDeg: Float
+            if (abs(n.cx) <= primaryHalfW + 1e-3f) {
+                localPos = Vector3(n.cx, clampedY, -rFront)
+                relYawDeg = 0f
+            } else {
+                val sign = if (n.cx >= 0f) 1f else -1f
+                val s = abs(n.cx) - primaryHalfW
+                val theta = sign * (phi0 + (s / rSide)).coerceAtMost(1.48f)
+                localPos = Vector3(
+                    (rSide * sin(theta.toDouble())).toFloat(),
+                    clampedY,
+                    -(rSide * cos(theta.toDouble())).toFloat(),
+                )
+                relYawDeg = -Math.toDegrees(theta.toDouble()).toFloat()
+            }
+            val worldPos = viewerCenter + (anchorYaw * localPos)
+            val worldRot = anchorYaw * Quaternion.fromEulerAngles(pitchDeg, relYawDeg, 0f)
+            result[n.entry.spec.uriStr] = Pose(worldPos, worldRot)
+        }
+        return result
+    }
+}

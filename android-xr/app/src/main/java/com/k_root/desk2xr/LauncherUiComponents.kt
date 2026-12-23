@@ -1052,6 +1052,9 @@ internal fun createBrowserTabView(
     isActive: Boolean,
     isClickableTab: Boolean,
     onDisconnect: (() -> Unit)? = null,
+    onGroupMove: (() -> Unit)? = null,
+    isGroupMoveActive: Boolean = false,
+    groupMoveDesc: String = "",
     onClick: () -> Unit
 ): View {
     val flarePx = context.dpPx(6).toFloat()
@@ -1179,7 +1182,7 @@ internal fun createBrowserTabView(
         minimumHeight = context.dpPx(38)
         val topPad = context.dpPx(if (isActive) 8 else 10)
         val botPad = context.dpPx(if (isActive) 8 else 7)
-        val rightPad = if (onDisconnect != null) context.dpPx(10) else context.dpPx(15)
+        val rightPad = if (onDisconnect != null || onGroupMove != null) context.dpPx(10) else context.dpPx(15)
         setPadding(context.dpPx(15), topPad, rightPad, botPad)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1207,6 +1210,81 @@ internal fun createBrowserTabView(
         )
         maxLines = 1
     })
+
+    if (onGroupMove != null) {
+        val accentInt = try { Color.parseColor(iconColorHex) } catch (_: Exception) { Color.parseColor("#9ECAFF") }
+        var moveHovered = false
+        val moveBtn = object : View(context) {
+            private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 1.6f, resources.displayMetrics)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) return
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val r = minOf(w, h) * 0.44f
+                when {
+                    isGroupMoveActive -> {
+                        bgPaint.color = accentInt
+                        canvas.drawRoundRect(RectF(cx - r, cy - r, cx + r, cy + r), r * 0.55f, r * 0.55f, bgPaint)
+                        arrowPaint.color = Color.parseColor("#0B0D12")
+                    }
+                    moveHovered -> {
+                        bgPaint.color = Color.parseColor("#389ECAFF")
+                        canvas.drawRoundRect(RectF(cx - r, cy - r, cx + r, cy + r), r * 0.55f, r * 0.55f, bgPaint)
+                        arrowPaint.color = Color.WHITE
+                    }
+                    else -> {
+                        bgPaint.color = Color.parseColor("#22FFFFFF")
+                        canvas.drawRoundRect(RectF(cx - r, cy - r, cx + r, cy + r), r * 0.55f, r * 0.55f, bgPaint)
+                        arrowPaint.color = Color.parseColor(if (isActive) "#E2E8F0" else "#94A3B8")
+                    }
+                }
+                val arm = minOf(w, h) * 0.28f
+                val head = arm * 0.38f
+                // Horizontal + vertical cross
+                canvas.drawLine(cx - arm, cy, cx + arm, cy, arrowPaint)
+                canvas.drawLine(cx, cy - arm, cx, cy + arm, arrowPaint)
+                // Arrowheads
+                canvas.drawLine(cx - arm + head, cy - head, cx - arm, cy, arrowPaint)
+                canvas.drawLine(cx - arm + head, cy + head, cx - arm, cy, arrowPaint)
+                canvas.drawLine(cx + arm - head, cy - head, cx + arm, cy, arrowPaint)
+                canvas.drawLine(cx + arm - head, cy + head, cx + arm, cy, arrowPaint)
+                canvas.drawLine(cx - head, cy - arm + head, cx, cy - arm, arrowPaint)
+                canvas.drawLine(cx + head, cy - arm + head, cx, cy - arm, arrowPaint)
+                canvas.drawLine(cx - head, cy + arm - head, cx, cy + arm, arrowPaint)
+                canvas.drawLine(cx + head, cy + arm - head, cx, cy + arm, arrowPaint)
+            }
+        }.apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = groupMoveDesc.ifEmpty { "Move all monitors" }
+            layoutParams = LinearLayout.LayoutParams(context.dpPx(24), context.dpPx(24)).apply {
+                leftMargin = context.dpPx(6)
+            }
+            setOnHoverListener { _, ev ->
+                val over = ev.actionMasked == MotionEvent.ACTION_HOVER_ENTER || ev.actionMasked == MotionEvent.ACTION_HOVER_MOVE
+                if (over != moveHovered) {
+                    moveHovered = over
+                    invalidate()
+                }
+                false
+            }
+            setOnClickListener {
+                onGroupMove.invoke()
+            }
+        }
+        container.addView(moveBtn)
+    }
 
     if (onDisconnect != null) {
         val closeBtn = object : View(context) {
