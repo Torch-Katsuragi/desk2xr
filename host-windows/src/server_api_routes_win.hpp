@@ -272,7 +272,7 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
                 if (IsWindow(cand)) {
                     DWORD pid = 0;
                     GetWindowThreadProcessId(cand, &pid);
-                    if (pid != 0 && pid != GetCurrentProcessId()) return cand;
+                    if (pid != 0 && (pid != GetCurrentProcessId() || is_xr_view_preview_hwnd(cand))) return cand;
                 }
             }
         }

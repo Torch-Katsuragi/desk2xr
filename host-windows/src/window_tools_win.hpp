@@ -1028,7 +1028,7 @@ inline bool resize_app_window(
     if (rejectSelfProcess) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        if (pid == GetCurrentProcessId()) {
+        if (pid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(hwnd)) {
             outErr = "invalid_window";
             return false;
         }
@@ -1222,7 +1222,7 @@ inline bool is_benign_nonblocking_system_overlay(HWND candRoot) {
     if (!candRoot || !IsWindow(candRoot)) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(candRoot, &pid);
-    if (pid == GetCurrentProcessId()) return true;
+    if (pid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(candRoot)) return true;
     wchar_t clsBuf[64]{};
     if (GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
         if (_wcsicmp(clsBuf, L"IME") == 0 ||

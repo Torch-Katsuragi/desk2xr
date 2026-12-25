@@ -160,10 +160,10 @@ final class DisplayManager: @unchecked Sendable {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
             if layer != 0 { continue }
             let pid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
-            if pid == myPid { continue }
             guard let wid = info[kCGWindowNumber as String] as? UInt32 else { continue }
             let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
             let name = (info[kCGWindowName as String] as? String) ?? ""
+            if pid == myPid && !name.contains("AURA") { continue }
             if owner == "Window Server" || owner == "Dock" || owner == "Control Center" { continue }
             guard let bDict = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
@@ -797,8 +797,8 @@ final class DisplayManager: @unchecked Sendable {
             _ = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sv)
         }
         let after = windowBounds(windowID: win.windowID)
-        let appW = Int((after?.size.width ?? Double(win.width)).rounded())
-        let appH = Int((after?.size.height ?? Double(win.height)).rounded())
+        let appW = after.map { Int($0.size.width.rounded()) } ?? win.width
+        let appH = after.map { Int($0.size.height.rounded()) } ?? win.height
         let changed = (appW != win.width || appH != win.height)
         return (true, appW, appH, changed, true, "")
     }

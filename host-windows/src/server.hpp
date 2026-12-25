@@ -841,6 +841,21 @@ private:
             return;
         }
 
+        struct XrViewAppCaptureGuard {
+            HWND hwnd = nullptr;
+            explicit XrViewAppCaptureGuard(HWND h) {
+                if (h && is_xr_view_preview_hwnd(h)) {
+                    hwnd = h;
+                    XrViewWindow::acquire_app_window_capture(h);
+                }
+            }
+            ~XrViewAppCaptureGuard() {
+                if (hwnd) {
+                    XrViewWindow::release_app_window_capture(hwnd);
+                }
+            }
+        } xrViewCapGuard{ isWindow ? targetHwnd : nullptr };
+
         bool initialRawSecure = !isWindow &&
             (isTemporarySecureStream || SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default());
 

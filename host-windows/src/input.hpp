@@ -824,7 +824,9 @@ inline bool is_foreground_on_stream_target(bool isWindow, HMONITOR targetHmon, H
     if (!fg || !IsWindow(fg)) return false;
     DWORD fgPid = 0;
     GetWindowThreadProcessId(fg, &fgPid);
-    if (fgPid == 0 || fgPid == GetCurrentProcessId()) return false;
+    HWND fgRootForSelf = GetAncestor(fg, GA_ROOT);
+    if (!fgRootForSelf) fgRootForSelf = fg;
+    if (fgPid == 0 || (fgPid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(fgRootForSelf))) return false;
     wchar_t cls[64]{};
     if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) > 0) {
         if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||

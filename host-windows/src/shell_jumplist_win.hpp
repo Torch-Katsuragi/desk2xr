@@ -347,7 +347,7 @@ inline bool close_app_window_hwnd(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    if (pid == 0 || (pid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(hwnd))) return false;
     BOOL ok = PostMessageW(hwnd, WM_CLOSE, 0, 0);
     if (!ok) {
         ok = PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);

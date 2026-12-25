@@ -462,6 +462,13 @@ inline bool should_merge_owned_secondary_window_into_owner(
     return true;
 }
 
+inline bool is_xr_view_preview_hwnd(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t clsBuf[64]{};
+    if (GetClassNameW(hwnd, clsBuf, ARRAYSIZE(clsBuf)) <= 0) return false;
+    return _wcsicmp(clsBuf, L"Desk2XR_XrViewWindowClass") == 0;
+}
+
 inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentProcessId()) {
     std::vector<WindowSource> list;
     struct Ctx {
@@ -477,7 +484,7 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
 
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        if (c->selfPid != 0 && pid == c->selfPid) return TRUE;
+        if (c->selfPid != 0 && pid == c->selfPid && !is_xr_view_preview_hwnd(hwnd)) return TRUE;
 
         LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return TRUE;

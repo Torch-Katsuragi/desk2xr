@@ -3204,6 +3204,72 @@ inline int run_self_test() {
                     secSupported ? 1 : 0, sampledBgra);
     }
 
+    // Regression: AURA View (Desk2XR_XrViewWindowClass) allowed as App Window with auto WDA suspension
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestNonXrSelf";
+        RegisterClassW(&wc);
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 120;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 120;
+        HWND dummySelf = CreateWindowExW(WS_EX_LAYERED, wc.lpszClassName, L"DummySelf", WS_OVERLAPPEDWINDOW,
+                                         ox, oy, 300, 240, nullptr, nullptr, wc.hInstance, nullptr);
+        if (dummySelf) {
+            SetLayeredWindowAttributes(dummySelf, 0, 1, LWA_ALPHA);
+            ShowWindow(dummySelf, SW_SHOWNOACTIVATE);
+        }
+
+        XrViewWindow xrAppTest;
+        const bool started = xrAppTest.start([]() {}, true, "", true, false, false, nullptr, nullptr, {}, "en");
+        HWND xrHwnd = started ? xrAppTest.preview_hwnd() : nullptr;
+
+        bool enumOk = false;
+        bool wdaSuspendOk = false;
+        bool wdaRestoreOk = false;
+        bool resizeSelfOk = false;
+        DWORD affInit = 0, affAcq = 0, affRel = 0;
+
+        if (xrHwnd && IsWindow(xrHwnd)) {
+            auto wins = enumerate_windows();
+            bool foundXr = false;
+            bool foundDummy = false;
+            for (const auto& w : wins) {
+                if (w.hwnd == xrHwnd) foundXr = true;
+                if (w.hwnd == dummySelf) foundDummy = true;
+            }
+            enumOk = foundXr && !foundDummy;
+
+            GetWindowDisplayAffinity(xrHwnd, &affInit);
+            XrViewWindow::acquire_app_window_capture(xrHwnd);
+            GetWindowDisplayAffinity(xrHwnd, &affAcq);
+            wdaSuspendOk = (affInit != XrViewWindow::kWdaNone) && (affAcq == XrViewWindow::kWdaNone);
+
+            int outW = 0, outH = 0;
+            bool chg = false, resz = false;
+            std::string rErr;
+            resizeSelfOk = resize_app_window(xrHwnd, 720, 480, outW, outH, chg, resz, rErr, true);
+
+            XrViewWindow::release_app_window_capture(xrHwnd);
+            GetWindowDisplayAffinity(xrHwnd, &affRel);
+            wdaRestoreOk = (affRel != XrViewWindow::kWdaNone);
+        }
+
+        xrAppTest.stop();
+        if (dummySelf) DestroyWindow(dummySelf);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!started || !enumOk || !wdaSuspendOk || !resizeSelfOk || !wdaRestoreOk) {
+            std::fprintf(stderr, "FAIL [XrViewAppWindowCapture]: started=%d enum=%d suspend=%d(init=0x%lX acq=0x%lX) resize=%d restore=%d(rel=0x%lX)\n",
+                         started ? 1 : 0, enumOk ? 1 : 0, wdaSuspendOk ? 1 : 0,
+                         static_cast<unsigned long>(affInit), static_cast<unsigned long>(affAcq),
+                         resizeSelfOk ? 1 : 0, wdaRestoreOk ? 1 : 0, static_cast<unsigned long>(affRel));
+            return 102;
+        }
+        std::printf("PASS [XrViewAppWindowCapture]: enum(xr=1,otherSelf=0), WDA suspend(0x%lX->0->0x%lX), & self-resize verified\n",
+                    static_cast<unsigned long>(affInit), static_cast<unsigned long>(affRel));
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

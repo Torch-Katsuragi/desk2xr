@@ -32,6 +32,7 @@
 #include "text_json_win.hpp"
 #include "i18n_win.hpp"
 #include "logger_win.hpp"
+#include "sources.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1451,6 +1452,10 @@ public:
         if (m_uiThread.joinable()) {
             m_uiThread.join();
         }
+        if (hwnd) {
+            HWND exp = hwnd;
+            live_preview_hwnd_slot().compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
+        }
         {
             std::lock_guard<std::mutex> lk(m_initMtx);
             m_videoHwnd = nullptr;
@@ -1631,6 +1636,44 @@ public:
         return m_toolbarBtnCount.load();
     }
 
+    HWND preview_hwnd() const {
+        std::lock_guard<std::mutex> lk(m_initMtx);
+        return m_hwnd;
+    }
+
+    static std::atomic<int>& app_window_capture_refs() {
+        static std::atomic<int> s_refs{ 0 };
+        return s_refs;
+    }
+
+    static std::atomic<HWND>& live_preview_hwnd_slot() {
+        static std::atomic<HWND> s_hwnd{ nullptr };
+        return s_hwnd;
+    }
+
+    static void acquire_app_window_capture(HWND targetHwnd) {
+        if (!targetHwnd || !is_xr_view_preview_hwnd(targetHwnd)) return;
+        app_window_capture_refs().fetch_add(1, std::memory_order_acq_rel);
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(targetHwnd, WM_APP_SET_AFFINITY, 0, 0,
+                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &res);
+    }
+
+    static void release_app_window_capture(HWND targetHwnd) {
+        if (!targetHwnd) return;
+        const int rem = app_window_capture_refs().fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem < 0) {
+            app_window_capture_refs().store(0, std::memory_order_release);
+        }
+        HWND live = live_preview_hwnd_slot().load(std::memory_order_acquire);
+        HWND notifyHwnd = (IsWindow(targetHwnd) && is_xr_view_preview_hwnd(targetHwnd)) ? targetHwnd : live;
+        if (notifyHwnd && IsWindow(notifyHwnd)) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(notifyHwnd, WM_APP_SET_AFFINITY, 0, 0,
+                                SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &res);
+        }
+    }
+
 private:
     static constexpr UINT WM_APP_CLOSE_SELF      = WM_APP + 10;
     static constexpr UINT WM_APP_UPDATE_TITLE    = WM_APP + 11;
@@ -1756,8 +1799,9 @@ private:
 
     void apply_display_affinity(HWND hwnd, bool exclude) {
         if (!hwnd || !IsWindow(hwnd)) return;
-        const DWORD target = exclude ? kWdaExcludeFromCapture : kWdaNone;
-        if (!SetWindowDisplayAffinity(hwnd, target) && exclude) {
+        const bool effectiveExclude = exclude && (app_window_capture_refs().load(std::memory_order_acquire) <= 0);
+        const DWORD target = effectiveExclude ? kWdaExcludeFromCapture : kWdaNone;
+        if (!SetWindowDisplayAffinity(hwnd, target) && effectiveExclude) {
             // Fallback for older builds without WDA_EXCLUDEFROMCAPTURE
             SetWindowDisplayAffinity(hwnd, 0x00000001u /* WDA_MONITOR */);
         }
@@ -1891,6 +1935,9 @@ private:
             m_initOk = (hwnd != nullptr && videoHwnd != nullptr);
             m_initDone = true;
         }
+        if (hwnd) {
+            live_preview_hwnd_slot().store(hwnd, std::memory_order_release);
+        }
         if (!hwnd || !videoHwnd) {
             if (hwnd) DestroyWindow(hwnd);
             m_initCv.notify_all();
@@ -1928,6 +1975,10 @@ private:
             DispatchMessageW(&msg);
         }
         release_d3d11();
+        if (hwnd) {
+            HWND exp = hwnd;
+            live_preview_hwnd_slot().compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
+        }
     }
 
     void execute_command(HWND hwnd, UINT cmd) {
@@ -2350,7 +2401,7 @@ private:
                 return 0;
             }
             case WM_APP_SET_AFFINITY:
-                self->apply_display_affinity(hwnd, wp != 0);
+                self->apply_display_affinity(hwnd, self->m_excludeCaptureRequested.load());
                 self->invalidate_toolbar(hwnd);
                 return 0;
             case WM_APP_UPDATE_TITLE:
