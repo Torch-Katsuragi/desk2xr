@@ -1,5 +1,5 @@
 #import "XrMediaCoreBridge.h"
-#include "../../../host-windows/src/media_core.hpp"
+#include "../../../host-common/media_core.hpp"
 #include <vector>
 
 @implementation D2XMediaCoreBridge {

@@ -9,6 +9,8 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
 #include <algorithm>
 #include <cmath>
 #include <set>
