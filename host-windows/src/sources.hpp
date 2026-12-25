@@ -17,6 +17,7 @@
 #include <iomanip>
 #include <cstdint>
 #include <mutex>
+#include <atomic>
 #include <chrono>
 
 namespace desk2xr {
@@ -117,6 +118,8 @@ struct WindowSource {
     RECT rect{};
     int width = 0;
     int height = 0;
+    bool is_minimized = false;
+    bool is_resizable = true;
 };
 
 inline int extract_display_num(const std::string& devName) {
@@ -361,6 +364,13 @@ inline std::string get_process_basename(HWND hwnd) {
     return wide_to_utf8(base);
 }
 
+inline std::string format_hwnd_hex_id(HWND hwnd) {
+    if (!hwnd) return {};
+    std::ostringstream idOss;
+    idOss << "0x" << std::hex << reinterpret_cast<uintptr_t>(hwnd);
+    return idOss.str();
+}
+
 inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentProcessId()) {
     std::vector<WindowSource> list;
     struct Ctx {
@@ -370,11 +380,12 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
 
     EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lparam);
-        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        bool iconic = (IsIconic(hwnd) != FALSE);
 
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        if (pid == c->selfPid) return TRUE;
+        if (c->selfPid != 0 && pid == c->selfPid) return TRUE;
 
         LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return TRUE;
@@ -392,23 +403,31 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
         titleW.resize(copied);
 
         RECT rc{};
-        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-            if (!GetWindowRect(hwnd, &rc)) return TRUE;
+        if (iconic) {
+            WINDOWPLACEMENT wp{};
+            wp.length = sizeof(wp);
+            if (!GetWindowPlacement(hwnd, &wp)) return TRUE;
+            rc = wp.rcNormalPosition;
+        } else {
+            if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+                if (!GetWindowRect(hwnd, &rc)) return TRUE;
+            }
         }
         int w = rc.right - rc.left;
         int h = rc.bottom - rc.top;
         if (w < 120 || h < 80) return TRUE;
 
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         WindowSource ws;
-        std::ostringstream idOss;
-        idOss << "0x" << std::hex << reinterpret_cast<uintptr_t>(hwnd);
-        ws.id = idOss.str();
+        ws.id = format_hwnd_hex_id(hwnd);
         ws.title = wide_to_utf8(titleW);
         ws.process_name = get_process_basename(hwnd);
         ws.hwnd = hwnd;
         ws.rect = rc;
         ws.width = w;
         ws.height = h;
+        ws.is_minimized = iconic;
+        ws.is_resizable = (style & WS_THICKFRAME) != 0;
         c->out->push_back(std::move(ws));
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
@@ -416,7 +435,97 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
     return list;
 }
 
-inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const std::vector<WindowSource>& wins) {
+inline std::string compute_windows_epoch_signature(const std::vector<WindowSource>& wins) {
+    std::vector<std::pair<std::string, bool>> sorted;
+    sorted.reserve(wins.size());
+    for (const auto& w : wins) {
+        if (!w.id.empty()) {
+            sorted.emplace_back(w.id, w.is_minimized);
+        }
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+    std::string sig;
+    sig.reserve(sorted.size() * 14u);
+    for (const auto& entry : sorted) {
+        sig += entry.first;
+        sig.push_back(entry.second ? 'm' : 'v');
+        sig.push_back(';');
+    }
+    return sig;
+}
+
+struct TopLevelWindowsEpochTracker {
+    std::mutex mtx;
+    std::string lastSignature;
+    std::chrono::steady_clock::time_point lastCheckedAt{};
+    std::atomic<bool> invalidated{ true };
+    std::atomic<bool> seeded{ false };
+    std::atomic<uint32_t> epoch{ 1u };
+
+    uint32_t observe_signature_locked(const std::string& sig, std::chrono::steady_clock::time_point now) {
+        lastCheckedAt = now;
+        invalidated.store(false, std::memory_order_release);
+        if (!seeded.load(std::memory_order_acquire)) {
+            lastSignature = sig;
+            seeded.store(true, std::memory_order_release);
+            return epoch.load(std::memory_order_acquire);
+        }
+        if (sig != lastSignature) {
+            lastSignature = sig;
+            uint32_t next = epoch.load(std::memory_order_relaxed) + 1u;
+            if (next == 0u) next = 1u;
+            epoch.store(next, std::memory_order_release);
+        }
+        return epoch.load(std::memory_order_acquire);
+    }
+
+    uint32_t observe(const std::vector<WindowSource>& wins) {
+        const std::string sig = compute_windows_epoch_signature(wins);
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(mtx);
+        return observe_signature_locked(sig, now);
+    }
+
+    void invalidate() {
+        invalidated.store(true, std::memory_order_release);
+    }
+
+    uint32_t poll_cached(uint32_t maxAgeMs = 160) {
+        const auto now = std::chrono::steady_clock::now();
+        if (seeded.load(std::memory_order_acquire) && !invalidated.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (lastCheckedAt.time_since_epoch().count() > 0 &&
+                (now - lastCheckedAt) < std::chrono::milliseconds(maxAgeMs)) {
+                return epoch.load(std::memory_order_acquire);
+            }
+        }
+        auto wins = enumerate_windows();
+        return observe(wins);
+    }
+};
+
+inline TopLevelWindowsEpochTracker& top_level_windows_epoch_tracker() {
+    static TopLevelWindowsEpochTracker tracker;
+    return tracker;
+}
+
+inline void invalidate_top_level_windows_epoch_cache() {
+    top_level_windows_epoch_tracker().invalidate();
+}
+
+inline uint32_t observe_enumerated_windows_for_epoch(const std::vector<WindowSource>& wins) {
+    return top_level_windows_epoch_tracker().observe(wins);
+}
+
+inline uint32_t poll_top_level_windows_epoch_cached(uint32_t maxAgeMs = 160) {
+    return top_level_windows_epoch_tracker().poll_cached(maxAgeMs);
+}
+
+inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const std::vector<WindowSource>& wins,
+                                  const std::string& extraJsonFields = "") {
     std::ostringstream oss;
     oss << "{\"monitors\":[";
     for (size_t i = 0; i < mons.size(); ++i) {
@@ -447,10 +556,12 @@ inline std::string sources_to_json(const std::vector<MonitorSource>& mons, const
             << "\"x\":" << w.rect.left << ","
             << "\"y\":" << w.rect.top << ","
             << "\"width\":" << w.width << ","
-            << "\"height\":" << w.height
+            << "\"height\":" << w.height << ","
+            << "\"minimized\":" << (w.is_minimized ? "true" : "false") << ","
+            << "\"resizable\":" << (w.is_resizable ? "true" : "false")
             << "}";
     }
-    oss << "]}";
+    oss << "]" << extraJsonFields << "}";
     return oss.str();
 }
 

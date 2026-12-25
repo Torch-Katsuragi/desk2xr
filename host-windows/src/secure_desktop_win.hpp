@@ -43,40 +43,23 @@ inline bool is_input_desktop_non_default() {
 
 inline bool is_host_currently_locked() {
     if (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default()) return true;
-    HWND fg = GetForegroundWindow();
-    if (fg) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(fg, &pid);
-        if (pid != 0) {
-            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (hProc) {
-                wchar_t exePath[MAX_PATH * 2]{};
-                DWORD cch = ARRAYSIZE(exePath);
-                bool lockProc = false;
-                if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
-                    const wchar_t* base = std::wcsrchr(exePath, L'\\');
-                    base = base ? (base + 1) : exePath;
-                    lockProc = (_wcsicmp(base, L"LockApp.exe") == 0 ||
-                                _wcsicmp(base, L"LogonUI.exe") == 0);
-                }
-                CloseHandle(hProc);
-                if (lockProc) return true;
-            }
-        }
-    }
-    return false;
+    return detail::is_lock_cover_active_on_current_thread_desktop();
 }
 
 // Per-session GPU device + staging textures that must be released together whenever the D3D11 device is replaced.
 struct StreamGpuResources {
     D3DContext d3d;
     winrt::com_ptr<ID3D11Texture2D> frameCopy;
+    winrt::com_ptr<ID3D11Texture2D> shellMaskedTex;
+    winrt::com_ptr<ID3D11RenderTargetView> shellMaskedRtv;
     GpuThumbResources streamThumbRes;
     GpuNonBlackProbe nonBlackProbe;
 
     void adopt_fresh_device(D3DContext&& fresh, VideoEncoder& enc) {
         enc.shutdown();
         frameCopy = nullptr;
+        shellMaskedRtv = nullptr;
+        shellMaskedTex = nullptr;
         streamThumbRes.reset();
         nonBlackProbe.reset();
         d3d = std::move(fresh);
@@ -141,14 +124,42 @@ struct SecureDesktopTransition {
             return true;
         }
         auto interval = (wasRawSecure || pendingSecureExitRebind || has_pending_post_unlock_verify())
-            ? std::chrono::milliseconds(50)
-            : std::chrono::milliseconds(250);
+            ? std::chrono::milliseconds(25)
+            : std::chrono::milliseconds(45);
         if ((now - lastRawDesktopProbe) >= interval) {
             lastRawDesktopProbe = now;
             cachedFallbackNonDefaultDesk = probeNonDefault();
         }
         return cachedFallbackNonDefaultDesk;
     }
+
+    struct HostSecureProbeCache {
+        std::chrono::steady_clock::time_point lastProbe{};
+        bool cachedNonDefault = false;
+        bool initialized = false;
+
+        template <typename FnProbeNonDefault>
+        bool poll(
+            bool sysBridgeRawSecure,
+            std::chrono::steady_clock::time_point now,
+            FnProbeNonDefault&& probeNonDefault
+        ) {
+            if (sysBridgeRawSecure) {
+                cachedNonDefault = true;
+                initialized = true;
+                return true;
+            }
+            const auto interval = cachedNonDefault
+                ? std::chrono::milliseconds(25)
+                : std::chrono::milliseconds(45);
+            if (!initialized || (now - lastProbe) >= interval) {
+                initialized = true;
+                lastProbe = now;
+                cachedNonDefault = probeNonDefault();
+            }
+            return cachedNonDefault;
+        }
+    };
 
     void on_enter_secure() {
         wasRawSecure = true;
@@ -254,11 +265,11 @@ inline bool test_secure_desktop_transition_self_test() {
     bool nonDef = false;
     auto probe = [&]() { return nonDef; };
 
-    // Idle polling caches for 250ms, then picks up non-default desktop.
+    // Idle polling caches for 45ms, then picks up non-default desktop.
     if (st.poll_is_secure(false, sysRaw, t0, probe)) return false;
     nonDef = true;
-    if (st.poll_is_secure(false, sysRaw, t0 + std::chrono::milliseconds(100), probe)) return false;
-    if (!st.poll_is_secure(false, sysRaw, t0 + std::chrono::milliseconds(260), probe)) return false;
+    if (st.poll_is_secure(false, sysRaw, t0 + std::chrono::milliseconds(20), probe)) return false;
+    if (!st.poll_is_secure(false, sysRaw, t0 + std::chrono::milliseconds(50), probe)) return false;
 
     st.on_enter_secure();
     if (!st.wasRawSecure || st.pendingSecureExitRebind || st.postSecureVerifyRetriesLeft != 0) return false;

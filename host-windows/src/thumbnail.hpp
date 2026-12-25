@@ -116,7 +116,7 @@ struct GpuThumbResources {
 
 inline bool ensure_thumb_gpu_resources(ID3D11Device* dev, uint32_t srcW, uint32_t srcH, GpuThumbResources& res) {
     if (!dev || srcW == 0 || srcH == 0) return false;
-    UINT mipLevel = (srcW >= 1280) ? 3u : 2u;
+    UINT mipLevel = (srcW >= 2200) ? 3u : ((srcW >= 1000) ? 2u : 1u);
     uint32_t dstW = std::max(1u, srcW >> mipLevel);
     uint32_t dstH = std::max(1u, srcH >> mipLevel);
     if (res.mipTex && res.mipSrv && res.stagingTex &&
@@ -205,14 +205,19 @@ public:
 
     void stop() {
         std::lock_guard<std::mutex> lock(m_samplerMutex);
+        std::lock_guard<std::mutex> wLock(m_winSamplerMutex);
         m_d3dPhys = D3DContext{};
         m_d3dVirt = D3DContext{};
+        m_d3dWin = D3DContext{};
         m_physReady = false;
         m_virtReady = false;
+        m_winReady = false;
         m_physGpuRes.reset();
         m_virtGpuRes.reset();
+        m_winGpuRes.reset();
         m_physFrameCopy = nullptr;
         m_virtFrameCopy = nullptr;
+        m_winFrameCopy = nullptr;
     }
 
     bool recently_requested() const {
@@ -257,6 +262,7 @@ public:
                     entry.rawW = static_cast<int>(streamThumbRes.dstW);
                     entry.rawH = static_cast<int>(streamThumbRes.dstH);
                     entry.updatedAt = std::chrono::steady_clock::now();
+                    prune_cache_if_needed_locked();
                 }
             }
             streamThumbRes.readbackPending = false;
@@ -421,6 +427,98 @@ public:
             entry.jpeg = outJpeg;
             entry.rawBgra.clear();
             entry.updatedAt = std::chrono::steady_clock::now();
+            prune_cache_if_needed_locked();
+        }
+        return true;
+    }
+
+    bool get_window_thumbnail_jpeg(const std::string& winId, HWND hwnd, ULONG quality, std::vector<uint8_t>& outJpeg) {
+        outJpeg.clear();
+        if (winId.empty() || !hwnd || !IsWindow(hwnd)) return false;
+
+        const std::string cacheKey = "win:" + winId;
+        auto now = std::chrono::steady_clock::now();
+        m_lastClientThumbReqMs.store(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()
+        );
+
+        auto tryMaterializeCached = [&](bool allowStale) -> bool {
+            std::vector<uint8_t> stagedRaw;
+            int stagedW = 0;
+            int stagedH = 0;
+            std::chrono::steady_clock::time_point stagedAt{};
+            {
+                std::lock_guard<std::mutex> lock(m_cacheMutex);
+                auto it = m_cache.find(cacheKey);
+                if (it == m_cache.end()) return false;
+                if (!allowStale && (now - it->second.updatedAt) >= std::chrono::milliseconds(2500)) {
+                    return false;
+                }
+                if (!it->second.jpeg.empty()) {
+                    outJpeg = it->second.jpeg;
+                    return true;
+                }
+                if (!it->second.rawBgra.empty() && it->second.rawW > 0 && it->second.rawH > 0) {
+                    stagedRaw = it->second.rawBgra;
+                    stagedW = it->second.rawW;
+                    stagedH = it->second.rawH;
+                    stagedAt = it->second.updatedAt;
+                }
+            }
+            if (!stagedRaw.empty() &&
+                encode_bgra_buffer_to_jpeg(stagedRaw.data(), stagedW, stagedH, stagedW * 4, quality, outJpeg)) {
+                std::lock_guard<std::mutex> lock(m_cacheMutex);
+                auto it = m_cache.find(cacheKey);
+                if (it != m_cache.end() && it->second.updatedAt == stagedAt) {
+                    it->second.jpeg = outJpeg;
+                    it->second.rawBgra.clear();
+                }
+                return true;
+            }
+            return false;
+        };
+
+        if (tryMaterializeCached(false)) {
+            return true;
+        }
+        if (IsIconic(hwnd) || SysBridgeClient::instance().is_raw_secure_desktop_active()) {
+            return tryMaterializeCached(true);
+        }
+
+        std::lock_guard<std::mutex> wLock(m_winSamplerMutex);
+        if (!m_winReady) {
+            m_winReady = create_d3d_context(m_d3dWin);
+        }
+        if (!m_d3dWin.device) {
+            return tryMaterializeCached(true);
+        }
+
+        WgcCapture cap;
+        if (!cap.start_window(m_d3dWin, hwnd) || !cap.wait_first_frame(160)) {
+            cap.stop();
+            return tryMaterializeCached(true);
+        }
+
+        uint32_t w = 0, h = 0;
+        uint64_t seq = 0;
+        bool copied = cap.copy_latest_frame(m_d3dWin.device.get(), m_d3dWin.context.get(), m_winFrameCopy, w, h, seq);
+        cap.stop();
+        if (!copied || !m_winFrameCopy || w == 0 || h == 0) {
+            return tryMaterializeCached(true);
+        }
+
+        if (!downscale_texture_to_jpeg(m_d3dWin.device.get(), m_d3dWin.context.get(),
+                                       m_winFrameCopy.get(), w, h, m_winGpuRes, quality, outJpeg)) {
+            return tryMaterializeCached(true);
+        }
+
+        {
+            std::lock_guard<std::mutex> cLock(m_cacheMutex);
+            auto& entry = m_cache[cacheKey];
+            entry.jpeg = outJpeg;
+            entry.rawBgra.clear();
+            entry.updatedAt = std::chrono::steady_clock::now();
+            prune_cache_if_needed_locked();
         }
         return true;
     }
@@ -433,6 +531,18 @@ private:
         int rawH = 0;
         std::chrono::steady_clock::time_point updatedAt{};
     };
+
+    void prune_cache_if_needed_locked() {
+        while (m_cache.size() > 64) {
+            auto oldestIt = m_cache.begin();
+            for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
+                if (it->second.updatedAt < oldestIt->second.updatedAt) {
+                    oldestIt = it;
+                }
+            }
+            m_cache.erase(oldestIt);
+        }
+    }
 
     D3DContext& m_virtD3d(HMONITOR hmon) {
         if (!m_virtReady) {
@@ -460,6 +570,12 @@ private:
     winrt::com_ptr<ID3D11Texture2D> m_virtFrameCopy;
     GpuThumbResources m_physGpuRes;
     GpuThumbResources m_virtGpuRes;
+
+    std::mutex m_winSamplerMutex;
+    D3DContext m_d3dWin;
+    bool m_winReady = false;
+    winrt::com_ptr<ID3D11Texture2D> m_winFrameCopy;
+    GpuThumbResources m_winGpuRes;
 
     std::atomic<int64_t> m_lastClientThumbReqMs{ 0 };
 };

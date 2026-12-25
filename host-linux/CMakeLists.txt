@@ -38,7 +38,7 @@ add_executable(desk2xr-host
     src/self_test.cpp
 )
 
-target_include_directories(desk2xr-host PRIVATE src ${JPEG_INCLUDE_DIRS})
+target_include_directories(desk2xr-host PRIVATE src ../host-common ${JPEG_INCLUDE_DIRS})
 target_compile_options(desk2xr-host PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 
 target_link_libraries(desk2xr-host PRIVATE

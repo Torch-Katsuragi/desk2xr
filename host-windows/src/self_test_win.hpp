@@ -30,6 +30,8 @@
 #include "display_ctrl.hpp"
 #include "vdd_config_win.hpp"
 #include "clipboard_win.hpp"
+#include "window_tools_win.hpp"
+#include "shell_taskbar_win.hpp"
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
 #include "kb_bridge_win.hpp"
@@ -259,10 +261,17 @@ inline int run_self_test() {
         std::printf("PASS [GpuNonBlackProbe]: black=0 twoPx=0 taskbar=1 nonblack=1\n");
     }
 
-    if (!wins.empty()) {
-        if (!test_target("AppWindow", true, nullptr, wins[0].hwnd)) return 4;
+    HWND testAppHwnd = nullptr;
+    for (const auto& w : wins) {
+        if (!w.is_minimized && !IsIconic(w.hwnd)) {
+            testAppHwnd = w.hwnd;
+            break;
+        }
+    }
+    if (testAppHwnd) {
+        if (!test_target("AppWindow", true, nullptr, testAppHwnd)) return 4;
     } else {
-        std::printf("WARN: no eligible app windows visible for window test\n");
+        std::printf("WARN: no non-minimized app windows visible for window test\n");
     }
 
     QrMatrix qr;
@@ -1746,7 +1755,7 @@ inline int run_self_test() {
             return 59;
         }
 
-        // 4. Operational SysBridge streaming non-black UAC stays alive; stalled SysBridge rescues in 3.5s
+        // 4. Operational SysBridge streaming non-black UAC stays alive; stalled SysBridge rescues in 5.5s
         ev.reset();
         DisplayStreamHealthSnapshot secHealthy{};
         secHealthy.healthy_monitor_streams = 1;
@@ -1761,11 +1770,11 @@ inline int run_self_test() {
         DisplayStreamHealthSnapshot secStalled = secHealthy;
         secStalled.healthy_secure_monitor_streams = 0;
         if (ev.evaluate(true, secStalled, 21000) != nullptr ||
-            ev.evaluate(true, secStalled, 24400) != nullptr) {
-            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: premature trip on stalled secure stream (<3.5s)\n");
+            ev.evaluate(true, secStalled, 26400) != nullptr) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: premature trip on stalled secure stream (<5.5s)\n");
             return 61;
         }
-        const char* rSecStall = ev.evaluate(true, secStalled, 24500);
+        const char* rSecStall = ev.evaluate(true, secStalled, 26500);
         if (!rSecStall || std::strcmp(rSecStall, "secure_desktop_stream_stalled") != 0) {
             std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: expected secure_desktop_stream_stalled\n");
             return 62;
@@ -2105,6 +2114,831 @@ inline int run_self_test() {
             return 87;
         }
         std::printf("PASS [PairingQrIps]: QR LAN+Tailscale IP selection verified\n");
+    }
+
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRWindowToolsSelfTest";
+        wc.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+        RegisterClassW(&wc);
+        HWND hw = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            wc.lpszClassName,
+            L"Desk2XR WindowTools Test",
+            WS_OVERLAPPEDWINDOW,
+            -4000, -4000, 500, 400,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        if (!hw) {
+            UnregisterClassW(wc.lpszClassName, wc.hInstance);
+            std::fprintf(stderr, "FAIL [WindowTools]: CreateWindowExW failed\n");
+            return 88;
+        }
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+        std::vector<uint8_t> iconPng;
+        bool iconOk = extract_window_icon_png(hw, 64, iconPng) && is_png_signature(iconPng.data(), iconPng.size());
+        int outW = 0, outH = 0;
+        bool changed = false, resizable = false;
+        std::string rErr;
+        bool resizeOk = resize_app_window(hw, 640, 480, outW, outH, changed, resizable, rErr, false) &&
+                        resizable &&
+                        std::abs(outW - 640) <= 4 &&
+                        std::abs(outH - 480) <= 4;
+        ShowWindow(hw, SW_SHOWMINNOACTIVE);
+        Sleep(20);
+        auto wins = enumerate_windows(0);
+        bool minFound = false;
+        for (const auto& w : wins) {
+            if (w.hwnd == hw) {
+                minFound = w.is_minimized && w.is_resizable && w.width >= 320 && w.height >= 240;
+                break;
+            }
+        }
+        DestroyWindow(hw);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        std::vector<uint8_t> uwpPng;
+        bool uwpAttempted = window_tools_detail::extract_shell_parsing_name_icon_png(
+            L"shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            64,
+            uwpPng);
+        bool uwpOk = !uwpAttempted || (is_png_signature(uwpPng.data(), uwpPng.size()) && uwpPng.size() > 1400);
+        if (!iconOk || !resizeOk || !minFound || !uwpOk) {
+            std::fprintf(stderr, "FAIL [WindowTools]: iconOk=%d(sz=%zu) uwpOk=%d(tried=%d,sz=%zu) resizeOk=%d(%dx%d,res=%d,err=%s) minFound=%d\n",
+                         iconOk ? 1 : 0, iconPng.size(),
+                         uwpOk ? 1 : 0, uwpAttempted ? 1 : 0, uwpPng.size(),
+                         resizeOk ? 1 : 0, outW, outH, resizable ? 1 : 0, rErr.c_str(),
+                         minFound ? 1 : 0);
+            return 89;
+        }
+        std::printf("PASS [WindowTools]: icon PNG (%zu bytes), UWP PNG (%zu bytes), DWM resize (%dx%d), and minimized preservation verified\n",
+                    iconPng.size(), uwpPng.size(), outW, outH);
+    }
+
+    {
+        const uint16_t existingFlags = static_cast<uint16_t>(
+            1u | 2u | 4u | 8u |
+            KDV_FLAG_HOST_SHUTDOWN |
+            KDV_FLAG_HOST_SHUTDOWN_CANCELLED |
+            KDV_FLAG_XRVIEW_EXCL_CAPTURE |
+            KDV_FLAG_XRVIEW_EXCL_VALID |
+            KDV_FLAG_AV1 |
+            KDV_FLAG_CURSOR_LOCKED |
+            KDV_FLAG_XRVIEW_AUDIO_PCM |
+            KDV_FLAG_XRVIEW_LANG_UTF8);
+        const bool flagOk = (KDV_FLAG_SECURE_DESKTOP_BLOCKED == 0x1000u) &&
+                            ((KDV_FLAG_SECURE_DESKTOP_BLOCKED & existingFlags) == 0u);
+        const bool guardOk =
+            is_ar_only_allowed_on_current_desktop(false, false, false) &&
+            !is_ar_only_allowed_on_current_desktop(true, true, false) &&
+            !is_ar_only_allowed_on_current_desktop(true, false, true) &&
+            is_ar_only_allowed_on_current_desktop(true, true, true);
+        const bool darkPromptOk = test_secure_shm_seqlock_and_dark_prompt_guard();
+        if (!flagOk || !guardOk || !darkPromptOk) {
+            std::fprintf(stderr, "FAIL [SecureDesktopGuard]: flagOk=%d guardOk=%d darkPromptOk=%d\n",
+                         flagOk ? 1 : 0, guardOk ? 1 : 0, darkPromptOk ? 1 : 0);
+            return 90;
+        }
+        std::printf("PASS [SecureDesktopGuard]: KDV_FLAG_SECURE_DESKTOP_BLOCKED, AR-Only guard, & dark prompt guard verified\n");
+    }
+
+    {
+        const bool policyOk =
+            should_lock_on_display_safety_fallback("monitor_stream_lost_or_stalled", true) &&
+            should_lock_on_display_safety_fallback("initial_monitor_stream_timeout", true) &&
+            should_lock_on_display_safety_fallback("secure_desktop_stream_stalled", true) &&
+            !should_lock_on_display_safety_fallback("secure_desktop_uncontrollable_in_xr", true) &&
+            !should_lock_on_display_safety_fallback("monitor_stream_lost_or_stalled", false);
+        bool deckOk = false;
+        {
+            ScopedSuppressWorkstationLockForSelfTest suppress;
+            std::vector<std::pair<uint16_t, bool>> evs;
+            DeckModifierController deck([&](uint16_t vk, bool down) { evs.emplace_back(vk, down); });
+            auto t0 = std::chrono::steady_clock::now();
+            deck.apply_state(static_cast<uint8_t>(D2X_MOD_CTRL | D2X_MOD_SHIFT), 0, t0);
+            evs.clear();
+            deck.execute_action(D2X_ACT_LOCK_PC, 0, 0, t0);
+            deckOk = (workstation_lock_dry_run_count() == 1u) &&
+                     (deck.held_mask() == 0u) &&
+                     (evs.size() == 2u);
+        }
+        if (!policyOk || !deckOk) {
+            std::fprintf(stderr, "FAIL [WorkstationLockGuard]: policyOk=%d deckOk=%d\n",
+                         policyOk ? 1 : 0, deckOk ? 1 : 0);
+            return 91;
+        }
+        std::printf("PASS [WorkstationLockGuard]: fallback auto-lock policy & D2X_ACT_LOCK_PC dry-run verified\n");
+    }
+
+    {
+        auto mons = enumerate_monitors();
+        auto wins = enumerate_windows(0);
+        MonitorSource shellMon{};
+        RECT trayRc{};
+        const bool findOk = find_shell_taskbar_monitor_and_tray(mons, shellMon, trayRc) &&
+                            shellMon.width > 0 && shellMon.height > 0 &&
+                            trayRc.bottom > trayRc.top && trayRc.right > trayRc.left;
+        const RECT sysRc = query_systray_notify_rect(shellMon, trayRc);
+        const LONG trayW = trayRc.right - trayRc.left;
+        const LONG sysW = sysRc.right - sysRc.left;
+        const bool sysOk = (sysW >= 60 && sysW < trayW && sysRc.bottom > sysRc.top);
+        const bool urlDecOk = (url_decode_query_value(url_encode_utf8("Claude_pzs8sxrjxfjjc!Claude")) == "Claude_pzs8sxrjxfjjc!Claude") &&
+                              (url_decode_query_value("a+b%20c%21d") == "a b c!d");
+        const auto navItems = enumerate_shell_taskbar_items_cached(shellMon, trayRc, wins, 0);
+        bool hasStartItem = false;
+        size_t appItemCount = 0;
+        size_t appIconOkCount = 0;
+        std::string missingIcons;
+        for (const auto& it : navItems) {
+            if (it.kind == "start") hasStartItem = true;
+            if (it.kind == "app") {
+                appItemCount++;
+                std::vector<uint8_t> tbPng;
+                if (extract_taskbar_app_icon_png(it.app_id, it.name, 64, tbPng) &&
+                    is_png_signature(tbPng.data(), tbPng.size())) {
+                    appIconOkCount++;
+                } else {
+                    if (!missingIcons.empty()) missingIcons += ",";
+                    missingIcons += it.app_id;
+                }
+            }
+        }
+        const std::string jsonOut = sources_to_json(mons, wins, build_shell_taskbar_json_fields(mons, wins));
+        const bool jsonOk = jsonOut.find("\"foreground_window_id\"") != std::string::npos &&
+                            jsonOut.find("\"shell_taskbar\"") != std::string::npos &&
+                            jsonOut.find("\"systray_left\"") != std::string::npos &&
+                            jsonOut.find("\"flyout_left\"") != std::string::npos &&
+                            jsonOut.find("\"pinned\":") != std::string::npos &&
+                            jsonOut.find("\"items\":[") != std::string::npos;
+
+        // Verify UTF-16LE even/odd byte-offset pinned AUMID matcher for Taskband Favorites blobs
+        const std::wstring sampleAumid = L"Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        std::vector<uint8_t> evenBlob(2, 0x00), oddBlob(3, 0x00);
+        for (wchar_t ch : sampleAumid) {
+            uint16_t u = static_cast<uint16_t>(ch);
+            evenBlob.push_back(static_cast<uint8_t>(u & 0xFFu));
+            evenBlob.push_back(static_cast<uint8_t>((u >> 8u) & 0xFFu));
+            oddBlob.push_back(static_cast<uint8_t>(u & 0xFFu));
+            oddBlob.push_back(static_cast<uint8_t>((u >> 8u) & 0xFFu));
+        }
+        const std::wstring needleLower = window_tools_detail::to_lower_wide(sampleAumid);
+        const bool pinnedMatchOk =
+            shell_taskbar_detail::bytes_contain_utf16le_ci(evenBlob, needleLower) &&
+            shell_taskbar_detail::bytes_contain_utf16le_ci(oddBlob, needleLower) &&
+            !shell_taskbar_detail::bytes_contain_utf16le_ci(evenBlob, L"nonexistent.app!id");
+        if (!pinnedMatchOk) {
+            std::fprintf(stderr, "FAIL [ShellTaskbarPinnedMatch]\n");
+            return 92;
+        }
+
+        const uint16_t flagBit = KDV_FLAG_SHELL_FLYOUT_OPEN;
+        const bool flagOk = (flagBit == 0x2000u) && ((flagBit & KDV_FLAG_SECURE_DESKTOP_BLOCKED) == 0u) &&
+                            (sizeof(D2xShellViewportPayload) == 20u);
+
+        bool maskOk = false;
+        const uint32_t mw = 320u, mh = 200u;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = mw;
+        td.Height = mh;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        std::vector<uint32_t> srcPx(mw * mh, 0xFF3366CCu);
+        D3D11_SUBRESOURCE_DATA sub{ srcPx.data(), mw * 4u, 0u };
+        winrt::com_ptr<ID3D11Texture2D> srcTex, maskedTex, stageTex;
+        winrt::com_ptr<ID3D11RenderTargetView> maskedRtv;
+        if (SUCCEEDED(d3d.device->CreateTexture2D(&td, &sub, srcTex.put()))) {
+            RECT monRc{ 0, 0, static_cast<LONG>(mw), static_cast<LONG>(mh) };
+            RECT synTray{ 0, 176, static_cast<LONG>(mw), static_cast<LONG>(mh) };
+            std::vector<RECT> synFly{ RECT{ 80, 40, 240, 176 } };
+            if (apply_shell_taskbar_gpu_mask(d3d.device.get(), d3d.context.get(),
+                                             srcTex.get(), mw, mh, monRc, synTray, synFly,
+                                             maskedTex, maskedRtv)) {
+                D3D11_TEXTURE2D_DESC sd = td;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(d3d.device->CreateTexture2D(&sd, nullptr, stageTex.put()))) {
+                    d3d.context->CopyResource(stageTex.get(), maskedTex.get());
+                    D3D11_MAPPED_SUBRESOURCE map{};
+                    if (SUCCEEDED(d3d.context->Map(stageTex.get(), 0, D3D11_MAP_READ, 0, &map))) {
+                        auto pxAt = [&](uint32_t x, uint32_t y) -> uint32_t {
+                            const uint8_t* p = static_cast<const uint8_t*>(map.pData) + y * map.RowPitch + x * 4u;
+                            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                   (static_cast<uint32_t>(p[2]) << 16);
+                        };
+                        const uint32_t bgVoid = pxAt(10, 10);
+                        const uint32_t inFly = pxAt(160, 100);
+                        const uint32_t inTray = pxAt(160, 190);
+                        d3d.context->Unmap(stageTex.get(), 0);
+                        const bool hitVoid = hit_test_shell_taskbar_point(10.0f / mw, 10.0f / mh, monRc, synTray, synFly);
+                        const bool hitFly = hit_test_shell_taskbar_point(160.0f / mw, 100.0f / mh, monRc, synTray, synFly);
+                        const bool hitTray = hit_test_shell_taskbar_point(160.0f / mw, 190.0f / mh, monRc, synTray, synFly);
+                        maskOk = (bgVoid == 0u) && (inFly != 0u) && (inTray != 0u) &&
+                                 !hitVoid && hitFly && hitTray;
+                    }
+                }
+            }
+        }
+        const bool itemsOk = hasStartItem && appItemCount > 0 && appIconOkCount == appItemCount;
+        if (!findOk || !sysOk || !jsonOk || !flagOk || !maskOk || !urlDecOk || !itemsOk) {
+            std::fprintf(stderr, "FAIL [ShellTaskbar]: findOk=%d sysOk=%d(w=%ld/%ld) jsonOk=%d flagOk=%d maskOk=%d urlDecOk=%d start=%d apps=%zu iconsOk=%zu missing=[%s]\n",
+                         findOk ? 1 : 0, sysOk ? 1 : 0, sysW, trayW, jsonOk ? 1 : 0, flagOk ? 1 : 0, maskOk ? 1 : 0,
+                         urlDecOk ? 1 : 0, hasStartItem ? 1 : 0, appItemCount, appIconOkCount, missingIcons.c_str());
+            return 92;
+        }
+        std::printf("PASS [ShellTaskbar]: tray(%s %ldx%ld) systray(%ldx%ld) items(start=%d apps=%zu iconsOk=%zu/%zu) urlDec+viewport(20B)+mask+JSON verified\n",
+                    shellMon.id.c_str(), trayW, trayRc.bottom - trayRc.top,
+                    sysW, sysRc.bottom - sysRc.top,
+                    hasStartItem ? 1 : 0, appItemCount, appIconOkCount, appItemCount);
+    }
+
+    // Regression: lightweight window thumbnail JPEG snapshot + cache hit
+    {
+        WgcThumbnailManager winThumbMgr;
+        auto testWins = enumerate_windows();
+        bool captured = false;
+        size_t jpegBytes = 0;
+        bool cacheHitOk = false;
+        std::string sampledWin;
+        for (const auto& tw : testWins) {
+            if (!tw.hwnd || !IsWindow(tw.hwnd) || IsIconic(tw.hwnd)) continue;
+            std::vector<uint8_t> j1, j2;
+            if (winThumbMgr.get_window_thumbnail_jpeg(tw.id, tw.hwnd, 68, j1) &&
+                j1.size() > 200 && j1[0] == 0xFFu && j1[1] == 0xD8u) {
+                captured = true;
+                jpegBytes = j1.size();
+                sampledWin = tw.id;
+                cacheHitOk = winThumbMgr.get_window_thumbnail_jpeg(tw.id, tw.hwnd, 68, j2) &&
+                             j2.size() == j1.size();
+                break;
+            }
+        }
+        winThumbMgr.stop();
+        if (!captured || !cacheHitOk) {
+            std::fprintf(stderr, "FAIL [WindowThumbnail]: captured=%d cacheHit=%d bytes=%zu\n",
+                         captured ? 1 : 0, cacheHitOk ? 1 : 0, jpegBytes);
+            return 99;
+        }
+        std::printf("PASS [WindowThumbnail]: id=%s jpeg=%zuB cacheHit=1\n", sampledWin.c_str(), jpegBytes);
+    }
+
+    // Regression: proportional aspect-preserving resize, flyout crop, App-Window-Only UAC watchdog grace, secure_desktop_active JSON
+    {
+        auto approxRatio = [](int w, int h, double targetRatio, double maxErr = 0.01) -> bool {
+            if (w <= 0 || h <= 0 || targetRatio <= 0.0) return false;
+            const double r = static_cast<double>(w) / static_cast<double>(h);
+            return std::abs(std::log(r / targetRatio)) <= maxErr;
+        };
+        int tw = 0, th = 0;
+        // 1. Tall Home Space portrait (2158x2396) on 2560x1540 work area -> 1388x1540
+        compute_proportional_window_target_size(2158, 2396, 660, 320, 2560, 1540, tw, th);
+        const bool case1 = (th == 1540) && (tw >= 1384 && tw <= 1392) && approxRatio(tw, th, 2158.0 / 2396.0);
+        // 2. Small portrait (420x520) with minVisW=660 -> scales UP proportionally to 660x818
+        compute_proportional_window_target_size(420, 520, 660, 320, 2560, 1540, tw, th);
+        const bool case2 = (tw == 660) && (th >= 814 && th <= 822) && approxRatio(tw, th, 420.0 / 520.0);
+        // 3. Ultrawide (3200x900) on 2560x1540 -> 2560x720
+        compute_proportional_window_target_size(3200, 900, 660, 320, 2560, 1540, tw, th);
+        const bool case3 = (tw == 2560) && (th == 720) && approxRatio(tw, th, 3200.0 / 900.0);
+        // 4. Impossible ultra-narrow (300x1500) -> clamps cleanly to 660x1540
+        compute_proportional_window_target_size(300, 1500, 660, 320, 2560, 1540, tw, th);
+        const bool case4 = (tw == 660) && (th == 1540);
+        if (!case1 || !case2 || !case3 || !case4) {
+            std::fprintf(stderr, "FAIL [ProportionalWindowResize]: c1=%d c2=%d c3=%d c4=%d\n",
+                         case1 ? 1 : 0, case2 ? 1 : 0, case3 ? 1 : 0, case4 ? 1 : 0);
+            return 93;
+        }
+
+        // Flyout crop helper (even-aligned, >=144x96 to eliminate black bars on compact menus)
+        RECT monRc{ 0, 0, 2880, 1920 };
+        RECT flyRc{ 1000, 960, 1780, 1800 };
+        RECT outScr{};
+        D3D11_BOX outBox{};
+        uint32_t cw = 0, ch = 0;
+        const bool crop1 = compute_shell_flyout_crop_rect(monRc, flyRc, 2880u, 1920u, outScr, outBox, cw, ch) &&
+                           cw == 780u && ch == 840u && (cw % 2u == 0u) && (ch % 2u == 0u) &&
+                           outScr.left >= monRc.left && outScr.right <= monRc.right &&
+                           outScr.top >= monRc.top && outScr.bottom <= monRc.bottom;
+        RECT tinyFly{ 2500, 1780, 2600, 1860 };
+        const bool crop2 = compute_shell_flyout_crop_rect(monRc, tinyFly, 2880u, 1920u, outScr, outBox, cw, ch) &&
+                           cw >= 144u && ch >= 96u && (cw % 2u == 0u) && (ch % 2u == 0u);
+        bool enc144Ok = false;
+        {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 144u;
+            td.Height = 96u;
+            td.MipLevels = 1u;
+            td.ArraySize = 1u;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::vector<uint32_t> px(144u * 96u, 0xFF284868u);
+            D3D11_SUBRESOURCE_DATA initData{ px.data(), 144u * 4u, 0u };
+            winrt::com_ptr<ID3D11Texture2D> tinyTex;
+            if (SUCCEEDED(d3d.device->CreateTexture2D(&td, &initData, tinyTex.put()))) {
+                VideoEncoder encTiny;
+                EncodedFrame efTiny;
+                if (encTiny.init(d3d.device.get(), d3d.context.get(), 144u, 96u, 30u, 800000u,
+                                 VideoCodecPref::H264, d3d.hasAdapterLuid ? &d3d.adapterLuid : nullptr, 0)) {
+                    enc144Ok = encTiny.encode_bgra(tinyTex.get(), 144u, 96u, 0ULL, efTiny) && !efTiny.data.empty();
+                    encTiny.shutdown();
+                }
+            }
+        }
+        if (!crop1 || !crop2 || !enc144Ok) {
+            std::fprintf(stderr, "FAIL [FlyoutCrop]: crop1=%d crop2=%d enc144Ok=%d (cw=%u ch=%u)\n",
+                         crop1 ? 1 : 0, crop2 ? 1 : 0, enc144Ok ? 1 : 0, cw, ch);
+            return 94;
+        }
+
+        // App-Window-Only AR-Only watchdog + 5.5s secure desktop grace
+        DisplayVisibilitySafetyEvaluator ev;
+        DisplayStreamHealthSnapshot appOnlySnap{};
+        appOnlySnap.healthy_monitor_streams = 0;
+        appOnlySnap.healthy_app_or_shell_streams = 1;
+        appOnlySnap.raw_secure_desktop = false;
+        const bool appOnlyOk = (ev.evaluate(true, appOnlySnap, 0) == nullptr) &&
+                               (ev.evaluate(true, appOnlySnap, 35000) == nullptr);
+        DisplayStreamHealthSnapshot secWaitSnap{};
+        secWaitSnap.healthy_app_or_shell_streams = 1;
+        secWaitSnap.raw_secure_desktop = true;
+        secWaitSnap.secure_control_operational = true;
+        secWaitSnap.healthy_secure_monitor_streams = 0;
+        const bool secGraceOk = (ev.evaluate(true, secWaitSnap, 36000) == nullptr) &&
+                                (ev.evaluate(true, secWaitSnap, 40000) == nullptr);
+        DisplayStreamHealthSnapshot secLiveSnap = secWaitSnap;
+        secLiveSnap.healthy_secure_monitor_streams = 1;
+        const bool secLiveOk = (ev.evaluate(true, secLiveSnap, 40500) == nullptr);
+        const char* stalledReason = ev.evaluate(true, secWaitSnap, 41000);
+        const char* stalledAfterLimit = ev.evaluate(true, secWaitSnap, 46600);
+        const bool secStallOk = (stalledReason == nullptr) &&
+                                (stalledAfterLimit != nullptr) &&
+                                (std::string(stalledAfterLimit) == "secure_desktop_stream_stalled");
+        if (!appOnlyOk || !secGraceOk || !secLiveOk || !secStallOk) {
+            std::fprintf(stderr, "FAIL [AppOnlyUacWatchdog]: appOnly=%d secGrace=%d secLive=%d secStall=%d\n",
+                         appOnlyOk ? 1 : 0, secGraceOk ? 1 : 0, secLiveOk ? 1 : 0, secStallOk ? 1 : 0);
+            return 95;
+        }
+
+        // 0 open video streams + active /api/ping heartbeat must NOT trip failsafe;
+        // disconnect (>12s idle) and stalled open video stream MUST still trip failsafe.
+        DisplayVisibilitySafetyEvaluator evPing;
+        DisplayStreamHealthSnapshot idleAliveSnap{};
+        idleAliveSnap.total_open_video_streams = 0;
+        idleAliveSnap.ms_since_client_activity = 3000;
+        const bool zeroAliveOk = (evPing.evaluate(true, idleAliveSnap, 1000) == nullptr) &&
+                                 (evPing.evaluate(true, idleAliveSnap, 15000) == nullptr) &&
+                                 (evPing.evaluate(true, idleAliveSnap, 30000) == nullptr);
+        DisplayStreamHealthSnapshot zeroAnchorSnap{};
+        zeroAnchorSnap.total_open_video_streams = 0;
+        zeroAnchorSnap.ms_since_client_activity = 0;
+        const bool zeroAnchorOk = (evPing.evaluate(true, zeroAnchorSnap, 30000) == nullptr);
+        DisplayStreamHealthSnapshot zeroDiscSnap{};
+        zeroDiscSnap.total_open_video_streams = 0;
+        zeroDiscSnap.ms_since_client_activity = 12500;
+        const char* zeroDiscReason = evPing.evaluate(true, zeroDiscSnap, 42500);
+        const bool zeroDiscOk = (zeroDiscReason != nullptr) &&
+                                (std::string(zeroDiscReason) == "monitor_stream_lost_or_stalled");
+
+        DisplayVisibilitySafetyEvaluator evStall;
+        DisplayStreamHealthSnapshot healthySnap{};
+        healthySnap.total_open_video_streams = 1;
+        healthySnap.healthy_monitor_streams = 1;
+        healthySnap.ms_since_client_activity = 0;
+        DisplayStreamHealthSnapshot stalledSnap{};
+        stalledSnap.total_open_video_streams = 1;
+        stalledSnap.healthy_monitor_streams = 0;
+        stalledSnap.healthy_app_or_shell_streams = 0;
+        stalledSnap.ms_since_client_activity = 500;
+        const bool stalledStartOk = (evStall.evaluate(true, healthySnap, 1000) == nullptr) &&
+                                    (evStall.evaluate(true, healthySnap, 20000) == nullptr);
+        const char* stalledStreamReason = evStall.evaluate(true, stalledSnap, 32500);
+        const bool stalledStreamOk = stalledStartOk && (stalledStreamReason != nullptr) &&
+                                     (std::string(stalledStreamReason) == "monitor_stream_lost_or_stalled");
+        if (!zeroAliveOk || !zeroAnchorOk || !zeroDiscOk || !stalledStreamOk) {
+            std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: zeroAlive=%d zeroAnchor=%d zeroDisc=%d stalledStream=%d\n",
+                         zeroAliveOk ? 1 : 0, zeroAnchorOk ? 1 : 0, zeroDiscOk ? 1 : 0, stalledStreamOk ? 1 : 0);
+            return 95;
+        }
+
+        // secure_desktop_active JSON serialization + KDV flag sanity
+        auto testMons = enumerate_monitors();
+        const std::string jFalse = build_shell_taskbar_json_fields(testMons, {}, false);
+        const std::string jTrue = build_shell_taskbar_json_fields(testMons, {}, true);
+        const bool secJsonOk = (jFalse.find("\"secure_desktop_active\":false") != std::string::npos) &&
+                               (jTrue.find("\"secure_desktop_active\":true") != std::string::npos) &&
+                               (KDV_FLAG_SECURE_DESKTOP_ACTIVE == 0x4000u) &&
+                               (KDV_FLAG_EPHEMERAL_STREAM_CLOSE == 0x8000u);
+        if (!secJsonOk) {
+            std::fprintf(stderr, "FAIL [SecureDesktopJsonAndFlags]\n");
+            return 96;
+        }
+        // Regression: SysBridgeDesktopPollState keeps secureDesktopActive=true across transient OpenInputDesktop failures
+        {
+            detail::SysBridgeDesktopPollState poll;
+            std::wstring dname;
+            bool ok1 = !poll.step(true, ERROR_SUCCESS, false, L"Default", dname);
+            bool ok2 = poll.step(true, ERROR_SUCCESS, true, L"Winlogon", dname) && dname == L"Winlogon";
+            // Simulate transient OpenInputDesktop failure (e.g. DXGI reset 0x80070057 / null handle) while locked
+            bool ok3 = poll.step(false, ERROR_INVALID_PARAMETER, false, L"", dname) && dname == L"Winlogon";
+            bool ok4 = poll.step(false, ERROR_ACCESS_DENIED, false, L"", dname) && dname == L"Winlogon";
+            // Single Default tick must debounce and stay active
+            bool ok5 = poll.step(true, ERROR_SUCCESS, false, L"Default", dname) && dname == L"Winlogon";
+            // Transient failure resets Default debounce counter
+            bool ok6 = poll.step(false, ERROR_INVALID_PARAMETER, false, L"", dname) && dname == L"Winlogon";
+            bool ok7 = poll.step(true, ERROR_SUCCESS, false, L"Default", dname) && dname == L"Winlogon";
+            // Two consecutive confirmed Default ticks exit cleanly
+            bool ok8 = !poll.step(true, ERROR_SUCCESS, false, L"Default", dname) && dname.empty();
+            // ERROR_ACCESS_DENIED fallback from idle enters Winlogon on 2nd consecutive denied tick
+            bool ok9 = !poll.step(false, ERROR_ACCESS_DENIED, false, L"", dname);
+            bool ok10 = poll.step(false, ERROR_ACCESS_DENIED, false, L"", dname) && dname == L"Winlogon";
+            // Seamless handoff: Default:LockApp -> transient failure -> Winlogon stays active continuously -> 2x Default exits
+            detail::SysBridgeDesktopPollState handoff;
+            std::wstring hname;
+            bool h1 = handoff.step(true, ERROR_SUCCESS, true, L"Default:LockApp", hname) && hname == L"Default:LockApp";
+            bool h2 = handoff.step(false, ERROR_INVALID_PARAMETER, false, L"", hname) && hname == L"Default:LockApp";
+            bool h3 = handoff.step(true, ERROR_SUCCESS, true, L"Winlogon", hname) && hname == L"Winlogon";
+            bool h4 = handoff.step(true, ERROR_SUCCESS, false, L"Default", hname) && hname == L"Winlogon";
+            bool h5 = !handoff.step(true, ERROR_SUCCESS, false, L"Default", hname) && hname.empty();
+            // LockApp/LogonUI basename matching + unlocked desktop must not false-trigger on cloaked LockApp.exe
+            bool exeOk = detail::is_exe_basename_lock_cover(L"C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe") &&
+                         detail::is_exe_basename_lock_cover(L"C:/Windows/System32/logonui.exe") &&
+                         !detail::is_exe_basename_lock_cover(L"C:\\Windows\\explorer.exe") &&
+                         !detail::is_exe_basename_lock_cover(L"C:\\Windows\\System32\\LockAppHelper.exe") &&
+                         !detail::is_exe_basename_lock_cover(nullptr);
+            bool liveUnlockedOk = !detail::is_lock_cover_active_on_current_thread_desktop();
+            if (!(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 &&
+                  h1 && h2 && h3 && h4 && h5 && exeOk && liveUnlockedOk)) {
+                std::fprintf(stderr, "FAIL [SysBridgeDesktopPollState]: %d%d%d%d%d%d%d%d%d%d handoff=%d%d%d%d%d exe=%d unlocked=%d\n",
+                             ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10,
+                             h1, h2, h3, h4, h5, exeOk, liveUnlockedOk);
+                return 97;
+            }
+        }
+        // Regression: D2X_TYPE_CTRL_SECURE_DESKTOP (5 bytes) round-trips over V2SessionCiphers H2C D2X_CHAN_CONTROL
+        {
+            V2SessionCiphers h2cEnc, h2cDec;
+            if (!h2cEnc.init("sec_ctrl_tok", "0f0e0d0c0b0a09080706050403020100", D2X_DIR_H2C) ||
+                !h2cDec.init("sec_ctrl_tok", "0f0e0d0c0b0a09080706050403020100", D2X_DIR_H2C)) {
+                std::fprintf(stderr, "FAIL [SecureCtrlV2]: init failed\n");
+                return 98;
+            }
+            D2xSecureDesktopPayload secIn{ 1u, 2560u, 1600u };
+            std::vector<uint8_t> secFrame, secOut;
+            auto* encCtrl = h2cEnc.channel(D2X_CHAN_CONTROL);
+            auto* decCtrl = h2cDec.channel(D2X_CHAN_CONTROL);
+            Kde2Header k2h{};
+            bool encOk = encCtrl && decCtrl &&
+                         D2X_TYPE_CTRL_SECURE_DESKTOP == 4u &&
+                         sizeof(D2xSecureDesktopPayload) == 5u &&
+                         encCtrl->encrypt_kde2(D2X_TYPE_CTRL_SECURE_DESKTOP, 0, 1,
+                                               reinterpret_cast<const uint8_t*>(&secIn), sizeof(secIn), secFrame);
+            bool decOk = false;
+            if (encOk) {
+                std::memcpy(&k2h, secFrame.data(), sizeof(k2h));
+                decOk = (k2h.type == D2X_TYPE_CTRL_SECURE_DESKTOP) &&
+                        decCtrl->decrypt_kde2(k2h, secFrame.data() + sizeof(k2h),
+                                              secFrame.data() + sizeof(k2h) + k2h.payload_len, secOut) &&
+                        secOut.size() == sizeof(secIn) &&
+                        std::memcmp(secOut.data(), &secIn, sizeof(secIn)) == 0;
+            }
+            if (!encOk || !decOk) {
+                std::fprintf(stderr, "FAIL [SecureCtrlV2]: encOk=%d decOk=%d\n", encOk ? 1 : 0, decOk ? 1 : 0);
+                return 98;
+            }
+        }
+        // Regression: D2X_TYPE_CTRL_WINDOWS_EPOCH (4 bytes) round-trips & window epoch signature ignores Z-order swaps
+        {
+            V2SessionCiphers h2cEnc, h2cDec;
+            if (!h2cEnc.init("win_ep_tok", "0102030405060708090a0b0c0d0e0f10", D2X_DIR_H2C) ||
+                !h2cDec.init("win_ep_tok", "0102030405060708090a0b0c0d0e0f10", D2X_DIR_H2C)) {
+                std::fprintf(stderr, "FAIL [WindowsEpochCtrlV2]: init failed\n");
+                return 99;
+            }
+            D2xWindowsEpochPayload epIn{ 42u };
+            std::vector<uint8_t> epFrame, epOut;
+            auto* encCtrl = h2cEnc.channel(D2X_CHAN_CONTROL);
+            auto* decCtrl = h2cDec.channel(D2X_CHAN_CONTROL);
+            Kde2Header k2h{};
+            bool encOk = encCtrl && decCtrl &&
+                         D2X_TYPE_CTRL_WINDOWS_EPOCH == 5u &&
+                         sizeof(D2xWindowsEpochPayload) == 4u &&
+                         encCtrl->encrypt_kde2(D2X_TYPE_CTRL_WINDOWS_EPOCH, 0, 1,
+                                               reinterpret_cast<const uint8_t*>(&epIn), sizeof(epIn), epFrame);
+            bool decOk = false;
+            if (encOk) {
+                std::memcpy(&k2h, epFrame.data(), sizeof(k2h));
+                decOk = (k2h.type == D2X_TYPE_CTRL_WINDOWS_EPOCH) &&
+                        decCtrl->decrypt_kde2(k2h, epFrame.data() + sizeof(k2h),
+                                              epFrame.data() + sizeof(k2h) + k2h.payload_len, epOut) &&
+                        epOut.size() == sizeof(epIn) &&
+                        std::memcmp(epOut.data(), &epIn, sizeof(epIn)) == 0;
+            }
+            WindowSource wA, wB, wC, wAmin;
+            wA.id = "0x100"; wA.is_minimized = false;
+            wB.id = "0x200"; wB.is_minimized = false;
+            wC.id = "0x300"; wC.is_minimized = false;
+            wAmin.id = "0x100"; wAmin.is_minimized = true;
+            const std::string sAB = compute_windows_epoch_signature({ wA, wB });
+            const std::string sBA = compute_windows_epoch_signature({ wB, wA });
+            const std::string sABC = compute_windows_epoch_signature({ wA, wB, wC });
+            const std::string sAminB = compute_windows_epoch_signature({ wAmin, wB });
+            if (!encOk || !decOk || sAB != sBA || sAB == sABC || sAB == sAminB) {
+                std::fprintf(stderr, "FAIL [WindowsEpochCtrlV2]: enc=%d dec=%d eq=%d diffAdd=%d diffMin=%d\n",
+                             encOk ? 1 : 0, decOk ? 1 : 0, sAB == sBA ? 1 : 0, sAB != sABC ? 1 : 0, sAB != sAminB ? 1 : 0);
+                return 99;
+            }
+            std::printf("PASS [WindowsEpochCtrlV2]: round-trip + Z-order invariant signature + add/min transitions\n");
+        }
+        // Regression: JumpList CRC-64/MS hash, mnemonic stripping, and live menu JSON structure
+        {
+            const std::string hChrome = compute_jumplist_appid_crc64_hex(L"Chrome");
+            const std::string hExplorer = compute_jumplist_appid_crc64_hex(L"Microsoft.Windows.Explorer");
+            const std::wstring strippedJa = jumplist_detail::strip_jumplist_mnemonic_w(L"新しいウィンドウ(N)");
+            const std::wstring strippedEn = jumplist_detail::strip_jumplist_mnemonic_w(L"New &window");
+            const std::wstring strippedAmp = jumplist_detail::strip_jumplist_mnemonic_w(L"Close window (&C)");
+            const std::string liveMenu = build_shell_taskbar_menu_json("Chrome", "Google Chrome", nullptr, {}, true, {});
+            const bool okHash = (hChrome == "5d696d521de238c3") && (hExplorer == "f01b4d95cf55d32a");
+            const bool okStrip = (strippedJa == L"新しいウィンドウ") && (strippedEn == L"New &window") && (strippedAmp == L"Close window");
+            const bool okJson = (liveMenu.find("\"ok\":true") != std::string::npos) &&
+                                (liveMenu.find("\"sections\":[") != std::string::npos);
+            if (!okHash || !okStrip || !okJson) {
+                std::fprintf(stderr, "FAIL [JumpListCrc64AndMenu]: chrome=%s explorer=%s okStrip=%d okJson=%d\n",
+                             hChrome.c_str(), hExplorer.c_str(), okStrip ? 1 : 0, okJson ? 1 : 0);
+                return 100;
+            }
+            std::printf("PASS [JumpListCrc64AndMenu]: chrome=%s explorer=%s menuBytes=%zu\n",
+                        hChrome.c_str(), hExplorer.c_str(), liveMenu.size());
+        }
+        std::printf("PASS [AppWindowUX]: proportional resize + flyout crop(>=256) + App-Only UAC grace(5.5s) + secure_desktop_active JSON/flags + SysBridge debounce + SecureCtrlV2 verified\n");
+    }
+
+    // Regression: shell:flyout empty-tray hit-test & taskbar Jump List action selection by window title/HWND fallback
+    {
+        RECT cropMon{ 1160, 976, 1504, 1232 }; // 344x256 padded Jump List capture
+        RECT emptyTray{ 0, 0, 0, 0 };
+        std::vector<RECT> jumpCard{ RECT{ 1174, 1107, 1492, 1232 } }; // 318x125 Jump List inside bottom half
+        const bool hitCard = hit_test_shell_taskbar_point(0.50f, 0.75f, cropMon, emptyTray, jumpCard, 8);
+        const bool missPad = !hit_test_shell_taskbar_point(0.50f, 0.15f, cropMon, emptyTray, jumpCard, 8);
+        const bool missOrigin = !hit_test_shell_taskbar_point(0.0f, 0.0f, cropMon, emptyTray, jumpCard, 8);
+        const bool flyHitOk = hitCard && missPad && missOrigin;
+
+        std::vector<ShellTaskbarNavItem> synItems;
+        ShellTaskbarNavItem chromeBtn;
+        chromeBtn.kind = "app";
+        chromeBtn.app_id = "Chrome";
+        chromeBtn.name = "Google Chrome";
+        chromeBtn.raw_name = "Google Chrome - 1 実行中のウィンドウ";
+        chromeBtn.rect = RECT{ 500, 1232, 548, 1280 };
+        chromeBtn.is_running = true;
+        synItems.push_back(chromeBtn);
+
+        ShellTaskbarNavItem settingsBtn;
+        settingsBtn.kind = "app";
+        settingsBtn.app_id = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        settingsBtn.name = "設定";
+        settingsBtn.raw_name = "設定 - 1 実行中のウィンドウ";
+        settingsBtn.rect = RECT{ 700, 1232, 748, 1280 };
+        settingsBtn.is_running = true;
+        synItems.push_back(settingsBtn);
+
+        ShellTaskbarNavItem matched{};
+        const bool titleMatchOk = select_taskbar_nav_item_for_action(
+            synItems, "app", "", nullptr, "UnknownWrapper.exe", "設定", matched) &&
+            matched.app_id == settingsBtn.app_id;
+        const bool exactMatchOk = select_taskbar_nav_item_for_action(
+            synItems, "app", "chrome", nullptr, "", "", matched) &&
+            matched.app_id == "Chrome";
+        const bool hwndMatchOk = [&]() {
+            auto liveMons = enumerate_monitors();
+            MonitorSource sMon{};
+            RECT sTray{};
+            if (!find_shell_taskbar_monitor_and_tray(liveMons, sMon, sTray)) return true;
+            auto liveWins = enumerate_windows();
+            auto liveItems = enumerate_shell_taskbar_items_cached(sMon, sTray, liveWins, 0);
+            for (const auto& it : liveItems) {
+                if (it.kind != "app" || it.window_ids.empty()) continue;
+                for (const auto& w : liveWins) {
+                    if (w.id != it.window_ids[0]) continue;
+                    POINT outPt{};
+                    if (resolve_shell_taskbar_action_point(sMon, sTray, "app", "", 0, 0, outPt, w.hwnd)) {
+                        return outPt.x >= sMon.rect.left && outPt.x <= sMon.rect.right &&
+                               outPt.y >= sMon.rect.top && outPt.y <= sMon.rect.bottom;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }();
+        RECT qsMon{ 0, 0, 2560, 1600 };
+        RECT qsTray{ 0, 1540, 2560, 1600 };
+        RECT qsHwnd{ 2080, 0, 2560, 1540 };
+        // 1. Wi-Fi Quick Settings @ 125% DPI with outer shadow wrapper + inner card
+        std::vector<RECT> qsCards{
+            RECT{ 2080, 998, 2560, 1540 },  // outer shadow/animation wrapper
+            RECT{ 2095, 1025, 2545, 1525 }  // tight 360dp x 400dp white card
+        };
+        std::vector<RECT> qsControls{ RECT{ 2100, 1043, 2540, 1508 } };
+        RECT qsOut{};
+        const bool qsTightOk = shell_taskbar_detail::finalize_tight_flyout_bounds(
+            qsControls, qsCards, qsHwnd, qsMon, qsTray, 125, qsOut) &&
+            qsOut.left == 2095 && qsOut.top == 1025 && qsOut.right == 2545 && qsOut.bottom == 1525;
+
+        // 2. Wi-Fi Quick Settings @ 125% DPI without inner card peer (only outer wrapper)
+        std::vector<RECT> qsOuterOnly{ RECT{ 2080, 998, 2560, 1540 } };
+        RECT qsFbOut{};
+        const bool qsFbOk = shell_taskbar_detail::finalize_tight_flyout_bounds(
+            qsControls, qsOuterOnly, qsHwnd, qsMon, qsTray, 125, qsFbOut) &&
+            qsFbOut.left == 2095 && qsFbOut.right == 2545 && qsFbOut.bottom == 1525 &&
+            qsFbOut.top >= 1020 && qsFbOut.top <= 1032;
+
+        // 3. Quick Settings + Media card
+        std::vector<RECT> qsMediaCards{
+            RECT{ 2080, 0, 2560, 860 },
+            RECT{ 2095, 876, 2545, 1012 },
+            RECT{ 2095, 1025, 2545, 1525 }
+        };
+        std::vector<RECT> qsMediaControls{
+            RECT{ 2112, 896, 2528, 994 },
+            RECT{ 2100, 1043, 2540, 1508 }
+        };
+        RECT qsMediaOut{};
+        const bool qsMediaOk = shell_taskbar_detail::finalize_tight_flyout_bounds(
+            qsMediaControls, qsMediaCards, qsHwnd, qsMon, qsTray, 125, qsMediaOut) &&
+            qsMediaOut.top >= 870 && qsMediaOut.top <= 880 &&
+            qsMediaOut.bottom == 1525 &&
+            qsMediaOut.left == 2095 && qsMediaOut.right == 2545;
+
+        // 4. Populated Notification Center (real top notifications preserved)
+        std::vector<RECT> notifControls{ RECT{ 2112, 48, 2528, 1504 } };
+        RECT notifOut{};
+        const bool notifFullOk = shell_taskbar_detail::finalize_tight_flyout_bounds(
+            notifControls, {}, qsHwnd, qsMon, qsTray, 125, notifOut) &&
+            notifOut.top <= 48 &&
+            (notifOut.bottom - notifOut.top) > 1400;
+
+        HWND liveTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        HWND consoleHwnd = GetConsoleWindow();
+        const bool fgShellGuardOk =
+            (!liveTray || shell_taskbar_detail::is_shell_or_flyout_foreground_window(liveTray)) &&
+            !shell_taskbar_detail::is_shell_or_flyout_foreground_window(nullptr) &&
+            (!consoleHwnd || !shell_taskbar_detail::is_shell_or_flyout_foreground_window(consoleHwnd));
+        const bool fgNoDesktopGuardOk =
+            (!liveTray || shell_taskbar_detail::is_shell_or_flyout_foreground_window_excluding_desktop(liveTray)) &&
+            !shell_taskbar_detail::is_shell_or_flyout_foreground_window_excluding_desktop(nullptr) &&
+            (!consoleHwnd || !shell_taskbar_detail::is_shell_or_flyout_foreground_window_excluding_desktop(consoleHwnd));
+
+        // Tooltip & transient hover-chip rejection tests
+        RECT tipBounds{};
+        const std::vector<RECT> tipTextRect{ RECT{ 2120, 1490, 2360, 1528 } }; // 240x38 @ 125% DPI
+        const RECT tipHwnd{ 2112, 1482, 2368, 1536 };
+        const bool rejectExplicitTipOk =
+            shell_taskbar_detail::classify_uia_flyout_probe(
+                true, true, 0, tipTextRect, {}, tipHwnd, qsMon, qsTray, 125, tipBounds) ==
+            shell_taskbar_detail::UiaFlyoutProbeResult::RejectNonFlyout;
+        const bool rejectTextOnlyChipOk =
+            shell_taskbar_detail::classify_uia_flyout_probe(
+                false, true, 0, tipTextRect, {}, tipHwnd, qsMon, qsTray, 125, tipBounds) ==
+            shell_taskbar_detail::UiaFlyoutProbeResult::RejectNonFlyout;
+        RECT qsProbeOut{};
+        const bool acceptQsProbeOk =
+            shell_taskbar_detail::classify_uia_flyout_probe(
+                false, false, 6, qsControls, qsCards, qsHwnd, qsMon, qsTray, 125, qsProbeOut) ==
+            shell_taskbar_detail::UiaFlyoutProbeResult::TightFlyout &&
+            qsProbeOut.left == 2095 && qsProbeOut.top == 1025 &&
+            qsProbeOut.right == 2545 && qsProbeOut.bottom == 1525;
+        RECT jlProbeOut{};
+        const RECT jlHwnd{ 1160, 976, 1504, 1232 };
+        const std::vector<RECT> jlItems{
+            RECT{ 1180, 1115, 1484, 1150 },
+            RECT{ 1180, 1154, 1484, 1188 },
+            RECT{ 1180, 1192, 1484, 1226 }
+        };
+        const bool acceptJumpListOk =
+            shell_taskbar_detail::classify_uia_flyout_probe(
+                false, true, 3, jlItems, {}, jlHwnd, qsMon, qsTray, 125, jlProbeOut) ==
+            shell_taskbar_detail::UiaFlyoutProbeResult::TightFlyout;
+
+        // Regression: SearchHost.exe typing state (top XAML SearchTextBox only while bottom 90% is WebView2)
+        const RECT shHwnd{ 0, 0, 2560, 1540 };
+        const std::vector<RECT> shTopSearchBox{ RECT{ 820, 475, 1740, 535 } };
+        const std::vector<RECT> shCard{ RECT{ 795, 445, 1765, 1525 } };
+        RECT shOut{};
+        const bool searchTypingCardOk =
+            shell_taskbar_detail::classify_uia_flyout_probe(
+                false, false, 1, shTopSearchBox, shCard, shHwnd, qsMon, qsTray, 125, shOut, true) ==
+            shell_taskbar_detail::UiaFlyoutProbeResult::TightFlyout &&
+            shOut.left == 795 && shOut.top == 445 && shOut.right == 1765 && shOut.bottom == 1525 &&
+            (shOut.bottom - shOut.top) >= 650;
+        RECT shFbOut{};
+        const bool searchTypingFallbackOk =
+            shell_taskbar_detail::classify_uia_flyout_probe(
+                false, false, 1, shTopSearchBox, {}, shHwnd, qsMon, qsTray, 125, shFbOut, true) ==
+            shell_taskbar_detail::UiaFlyoutProbeResult::TightFlyout &&
+            (shFbOut.bottom - shFbOut.top) >= 650 &&
+            shFbOut.bottom <= qsTray.top;
+
+        shell_taskbar_detail::clear_shell_flyout_fast_poll_window();
+        shell_taskbar_detail::arm_shell_flyout_fast_poll_window(500);
+        const bool fastPollArmedOk = shell_taskbar_detail::is_shell_flyout_fast_poll_active();
+        shell_taskbar_detail::clear_shell_flyout_fast_poll_window();
+        const bool fastPollClearedOk = !shell_taskbar_detail::is_shell_flyout_fast_poll_active();
+
+        shell_taskbar_detail::clear_shell_flyout_dismiss_suppression();
+        shell_taskbar_detail::arm_shell_flyout_dismiss_suppression(500);
+        const bool suppressArmedOk = shell_taskbar_detail::is_shell_flyout_dismiss_suppressed();
+        shell_taskbar_detail::clear_shell_flyout_dismiss_suppression();
+        const bool suppressClearedOk = !shell_taskbar_detail::is_shell_flyout_dismiss_suppressed();
+
+        if (!flyHitOk || !titleMatchOk || !exactMatchOk || !hwndMatchOk ||
+            !qsTightOk || !qsFbOk || !qsMediaOk || !notifFullOk || !fgShellGuardOk ||
+            !fgNoDesktopGuardOk || !rejectExplicitTipOk || !rejectTextOnlyChipOk ||
+            !acceptQsProbeOk || !acceptJumpListOk || !searchTypingCardOk || !searchTypingFallbackOk ||
+            !fastPollArmedOk || !fastPollClearedOk ||
+            !suppressArmedOk || !suppressClearedOk) {
+            std::fprintf(stderr, "FAIL [ShellFlyoutHitTestAndAction]: flyHitOk=%d(card=%d,pad=%d,org=%d) titleOk=%d exactOk=%d hwndOk=%d qsTightOk=%d(%ld,%ld,%ld,%ld) qsFbOk=%d(%ld,%ld,%ld,%ld) qsMediaOk=%d(%ld,%ld,%ld,%ld) notifOk=%d(t=%ld,b=%ld) fgGuard=%d fgNoDesk=%d rejTip=%d rejChip=%d accQs=%d accJl=%d shCard=%d(%ld,%ld,%ld,%ld) shFb=%d(%ld,%ld,%ld,%ld) fpArm=%d fpClr=%d supArm=%d supClr=%d\n",
+                         flyHitOk ? 1 : 0, hitCard ? 1 : 0, missPad ? 1 : 0, missOrigin ? 1 : 0,
+                         titleMatchOk ? 1 : 0, exactMatchOk ? 1 : 0, hwndMatchOk ? 1 : 0,
+                         qsTightOk ? 1 : 0, qsOut.left, qsOut.top, qsOut.right, qsOut.bottom,
+                         qsFbOk ? 1 : 0, qsFbOut.left, qsFbOut.top, qsFbOut.right, qsFbOut.bottom,
+                         qsMediaOk ? 1 : 0, qsMediaOut.left, qsMediaOut.top, qsMediaOut.right, qsMediaOut.bottom,
+                         notifFullOk ? 1 : 0, notifOut.top, notifOut.bottom,
+                         fgShellGuardOk ? 1 : 0, fgNoDesktopGuardOk ? 1 : 0,
+                         rejectExplicitTipOk ? 1 : 0, rejectTextOnlyChipOk ? 1 : 0,
+                         acceptQsProbeOk ? 1 : 0, acceptJumpListOk ? 1 : 0,
+                         searchTypingCardOk ? 1 : 0, shOut.left, shOut.top, shOut.right, shOut.bottom,
+                         searchTypingFallbackOk ? 1 : 0, shFbOut.left, shFbOut.top, shFbOut.right, shFbOut.bottom,
+                         fastPollArmedOk ? 1 : 0, fastPollClearedOk ? 1 : 0,
+                         suppressArmedOk ? 1 : 0, suppressClearedOk ? 1 : 0);
+            return 97;
+        }
+        std::printf("PASS [ShellFlyoutHitTestAndAction]: empty-tray Jump List hit-test + title/app_id/HWND taskbar resolution + Quick Settings zero-margin UIA bounds + tooltip rejection + SearchHost typing card preservation + fast-poll + shell dismiss fg guard verified\n");
+    }
+
+    // Regression: App Window Z-order promotion & same-PID multi-window ownership separation
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestAppWin";
+        RegisterClassW(&wc);
+
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 40;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 40;
+        const DWORD exStyles = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        HWND hwndA = CreateWindowExW(exStyles, wc.lpszClassName, L"A", WS_OVERLAPPEDWINDOW,
+                                     ox, oy, 140, 140, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND hwndB = CreateWindowExW(exStyles, wc.lpszClassName, L"B", WS_OVERLAPPEDWINDOW,
+                                     ox, oy, 140, 140, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND hwndPopupA = hwndA ? CreateWindowExW(exStyles, wc.lpszClassName, L"PopA", WS_POPUP,
+                                                  ox + 10, oy + 10, 40, 40, hwndA, nullptr, wc.hInstance, nullptr) : nullptr;
+        bool ownOk = false;
+        bool zOrderOk = false;
+        if (hwndA && hwndB && hwndPopupA) {
+            SetLayeredWindowAttributes(hwndA, 0, 1, LWA_ALPHA);
+            SetLayeredWindowAttributes(hwndB, 0, 1, LWA_ALPHA);
+            SetLayeredWindowAttributes(hwndPopupA, 0, 1, LWA_ALPHA);
+            ShowWindow(hwndA, SW_SHOWNOACTIVATE);
+            ShowWindow(hwndB, SW_SHOWNOACTIVATE);
+            ShowWindow(hwndPopupA, SW_SHOWNOACTIVATE);
+
+            ownOk = is_hwnd_belonging_to_target_window(hwndA, hwndA) &&
+                    is_hwnd_belonging_to_target_window(hwndPopupA, hwndA) &&
+                    !is_hwnd_belonging_to_target_window(hwndB, hwndA);
+
+            SetWindowPos(hwndA, HWND_TOP, ox, oy, 140, 140, SWP_NOACTIVATE);
+            SetWindowPos(hwndB, HWND_TOP, ox, oy, 140, 140, SWP_NOACTIVATE);
+            SetWindowPos(hwndPopupA, hwndB, ox + 10, oy + 10, 40, 40, SWP_NOACTIVATE);
+
+            POINT overlapPt{ ox + 70, oy + 70 };
+            force_app_window_foreground_and_z_top(hwndA, &overlapPt, nullptr, /*ignoreSelfProcessOverlay=*/false);
+
+            bool bIsAboveA = false;
+            for (HWND prev = GetWindow(hwndA, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
+                if (prev == hwndB) {
+                    bIsAboveA = true;
+                    break;
+                }
+            }
+            HWND hitAfter = WindowFromPoint(overlapPt);
+            zOrderOk = !bIsAboveA && (hitAfter == hwndA || hitAfter == hwndPopupA);
+        }
+        if (hwndPopupA) DestroyWindow(hwndPopupA);
+        if (hwndB) DestroyWindow(hwndB);
+        if (hwndA) DestroyWindow(hwndA);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!ownOk || !zOrderOk) {
+            std::fprintf(stderr, "FAIL [AppWindowFocusZOrder]: ownOk=%d zOrderOk=%d\n",
+                         ownOk ? 1 : 0, zOrderOk ? 1 : 0);
+            return 97;
+        }
+        std::printf("PASS [AppWindowFocusZOrder]: same-PID ownership separation & Z-order promotion verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

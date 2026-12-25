@@ -11,10 +11,12 @@
 #endif
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <wtsapi32.h>
 #include <userenv.h>
 #include <sddl.h>
 
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
 #include <d3d11.h>
@@ -411,13 +413,46 @@ public:
         std::lock_guard<std::mutex> lk(m_mtx);
         ensure_shm_locked();
         if (!m_shmHdr || m_shmHdr->magic != SYS_SHM_MAGIC) return false;
-        if (m_shmHdr->secureDesktopActive.load(std::memory_order_acquire) == 0) return false;
+        if (m_shmHdr->secureDesktopActive.load(std::memory_order_acquire) == 0) {
+            reset_cached_secure_frame_locked();
+            return false;
+        }
+
+        const uint64_t curSeq = m_shmHdr->frameSeq.load(std::memory_order_acquire);
+        if (curSeq == 0) {
+            reset_cached_secure_frame_locked();
+            return false;
+        }
+        if ((curSeq & 1ULL) == 0 && curSeq == m_cachedShmSeq &&
+            !m_scratchSrc.empty() && m_cachedCapW > 0 && m_cachedCapH > 0) {
+            outBgra.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4ull);
+            if (!letterbox_bgra_frame(m_scratchSrc.data(), m_cachedCapW, m_cachedCapH,
+                                      static_cast<int>(m_cachedStride),
+                                      outBgra.data(), dstW, dstH, outViewport)) {
+                return false;
+            }
+            outSeq = m_cachedShmSeq;
+            outCapRect = { m_cachedCapLeft, m_cachedCapTop,
+                           m_cachedCapLeft + m_cachedCapW, m_cachedCapTop + m_cachedCapH };
+            return true;
+        }
 
         const uint8_t* shmPixels = reinterpret_cast<const uint8_t*>(m_shmHdr) + sizeof(SysDesktopShmHeader);
-        for (int attempt = 0; attempt < 4; ++attempt) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
             uint64_t seq1 = m_shmHdr->frameSeq.load(std::memory_order_acquire);
-            if ((seq1 & 1ULL) != 0 || seq1 == 0) {
-                std::this_thread::yield();
+            if (seq1 == 0) {
+                reset_cached_secure_frame_locked();
+                return false;
+            }
+            if ((seq1 & 1ULL) != 0) {
+                if (m_cachedShmSeq > 0 && !m_scratchSrc.empty() && attempt >= 2) {
+                    break;
+                }
+                if (attempt < 2) {
+                    SwitchToThread();
+                } else {
+                    Sleep(1);
+                }
                 continue;
             }
             int cw = m_shmHdr->capWidth;
@@ -427,24 +462,43 @@ public:
             uint32_t stride = m_shmHdr->strideBytes;
             if (cw <= 0 || ch <= 0 || cw > static_cast<int>(SYS_MAX_FRAME_W) ||
                 ch > static_cast<int>(SYS_MAX_FRAME_H) || stride < static_cast<uint32_t>(cw) * 4u) {
-                return false;
+                break;
             }
             size_t copyBytes = static_cast<size_t>(stride) * static_cast<size_t>(ch);
-            if (copyBytes > SYS_MAX_FRAME_BYTES) return false;
+            if (copyBytes > SYS_MAX_FRAME_BYTES) break;
 
-            m_scratchSrc.resize(copyBytes);
-            std::memcpy(m_scratchSrc.data(), shmPixels, copyBytes);
+            m_tempReadBuf.resize(copyBytes);
+            std::memcpy(m_tempReadBuf.data(), shmPixels, copyBytes);
             std::atomic_thread_fence(std::memory_order_acquire);
             uint64_t seq2 = m_shmHdr->frameSeq.load(std::memory_order_acquire);
-            if (seq1 != seq2) continue;
+            if (seq1 != seq2) {
+                if (m_cachedShmSeq > 0 && !m_scratchSrc.empty()) {
+                    break;
+                }
+                Sleep(1);
+                continue;
+            }
 
+            m_scratchSrc.swap(m_tempReadBuf);
+            m_cachedShmSeq = seq1;
+            m_cachedCapLeft = cl;
+            m_cachedCapTop = ct;
+            m_cachedCapW = cw;
+            m_cachedCapH = ch;
+            m_cachedStride = stride;
+            break;
+        }
+
+        if (m_cachedShmSeq > 0 && !m_scratchSrc.empty() && m_cachedCapW > 0 && m_cachedCapH > 0) {
             outBgra.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4ull);
-            if (!letterbox_bgra_frame(m_scratchSrc.data(), cw, ch, static_cast<int>(stride),
+            if (!letterbox_bgra_frame(m_scratchSrc.data(), m_cachedCapW, m_cachedCapH,
+                                      static_cast<int>(m_cachedStride),
                                       outBgra.data(), dstW, dstH, outViewport)) {
                 return false;
             }
-            outSeq = seq1;
-            outCapRect = { cl, ct, cl + cw, ct + ch };
+            outSeq = m_cachedShmSeq;
+            outCapRect = { m_cachedCapLeft, m_cachedCapTop,
+                           m_cachedCapLeft + m_cachedCapW, m_cachedCapTop + m_cachedCapH };
             return true;
         }
         return false;
@@ -494,9 +548,19 @@ private:
         return true;
     }
 
+    void reset_cached_secure_frame_locked() {
+        m_cachedShmSeq = 0;
+        m_cachedCapLeft = 0;
+        m_cachedCapTop = 0;
+        m_cachedCapW = 0;
+        m_cachedCapH = 0;
+        m_cachedStride = 0;
+    }
+
     void close_shm_locked() {
         m_fastShmHdr.store(nullptr, std::memory_order_release);
         m_fastNextShmTryMs.store(0, std::memory_order_release);
+        reset_cached_secure_frame_locked();
         if (m_shmHdr) {
             UnmapViewOfFile(m_shmHdr);
             m_shmHdr = nullptr;
@@ -575,6 +639,13 @@ private:
     int64_t m_lastShmTryMs = -2000;
     int64_t m_lastPipeTryMs = -2000;
     std::vector<uint8_t> m_scratchSrc;
+    std::vector<uint8_t> m_tempReadBuf;
+    uint64_t m_cachedShmSeq = 0;
+    int m_cachedCapLeft = 0;
+    int m_cachedCapTop = 0;
+    int m_cachedCapW = 0;
+    int m_cachedCapH = 0;
+    uint32_t m_cachedStride = 0;
 };
 
 namespace detail {
@@ -594,21 +665,137 @@ inline bool attach_thread_to_input_desktop(std::wstring* outDeskName = nullptr) 
     return ok != FALSE;
 }
 
-inline bool query_current_input_desktop_name(std::wstring& outName, bool& outIsSecure) {
+inline bool query_current_input_desktop_name(std::wstring& outName, bool& outIsSecure, DWORD* outErr = nullptr) {
     outName.clear();
     outIsSecure = false;
+    if (outErr) *outErr = ERROR_SUCCESS;
     HDESK hd = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
     if (!hd) hd = OpenInputDesktop(0, FALSE, GENERIC_READ);
-    if (!hd) return false;
+    if (!hd) {
+        if (outErr) *outErr = GetLastError();
+        return false;
+    }
     wchar_t deskName[128]{};
     DWORD needed = 0;
     bool ok = GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed) != FALSE;
+    DWORD infoErr = ok ? ERROR_SUCCESS : GetLastError();
     CloseDesktop(hd);
-    if (!ok) return false;
+    if (!ok) {
+        if (outErr) *outErr = infoErr;
+        return false;
+    }
     outName = deskName;
     outIsSecure = (_wcsicmp(deskName, L"Default") != 0);
     return true;
 }
+
+inline bool is_exe_basename_lock_cover(const wchar_t* path) {
+    if (!path || !*path) return false;
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            base = p + 1;
+        }
+    }
+    return (_wcsicmp(base, L"LockApp.exe") == 0 ||
+            _wcsicmp(base, L"LogonUI.exe") == 0);
+}
+
+inline bool is_hwnd_uncloaked_lock_cover(HWND hw) {
+    if (!hw || !IsWindow(hw) || !IsWindowVisible(hw) || IsIconic(hw)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    RECT rc{};
+    if (!GetWindowRect(hw, &rc) || (rc.right - rc.left) < 400 || (rc.bottom - rc.top) < 300) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD cch = ARRAYSIZE(exePath);
+    bool match = false;
+    if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
+        match = is_exe_basename_lock_cover(exePath);
+    }
+    CloseHandle(hProc);
+    return match;
+}
+
+inline bool is_lock_cover_active_on_current_thread_desktop() {
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        if (is_hwnd_uncloaked_lock_cover(fg)) return true;
+        HWND root = GetAncestor(fg, GA_ROOT);
+        if (root && root != fg && is_hwnd_uncloaked_lock_cover(root)) return true;
+    }
+    // Fallback for transient null foreground while lock/wake focus settles.
+    const wchar_t* kClasses[] = { L"Windows.UI.Core.CoreWindow", L"ApplicationFrameWindow" };
+    for (const wchar_t* cls : kClasses) {
+        HWND cur = nullptr;
+        for (int i = 0; i < 32; ++i) {
+            cur = FindWindowExW(nullptr, cur, cls, nullptr);
+            if (!cur) break;
+            if (is_hwnd_uncloaked_lock_cover(cur)) return true;
+        }
+    }
+    return false;
+}
+
+struct SysBridgeDesktopPollState {
+    bool isActive = false;
+    int consecutiveDefaultTicks = 0;
+    int consecutiveFailTicks = 0;
+
+    bool step(
+        bool queryOk,
+        DWORD err,
+        bool queriedIsSecure,
+        const std::wstring& queriedName,
+        std::wstring& ioActiveDeskName
+    ) {
+        if (queryOk && queriedIsSecure) {
+            consecutiveDefaultTicks = 0;
+            consecutiveFailTicks = 0;
+            ioActiveDeskName = queriedName.empty() ? L"Winlogon" : queriedName;
+            isActive = true;
+            return true;
+        }
+        if (queryOk && !queriedIsSecure) {
+            consecutiveFailTicks = 0;
+            if (isActive) {
+                ++consecutiveDefaultTicks;
+                if (consecutiveDefaultTicks >= 2) {
+                    isActive = false;
+                    consecutiveDefaultTicks = 0;
+                    ioActiveDeskName.clear();
+                }
+            }
+            return isActive;
+        }
+        // !queryOk: OpenInputDesktop transiently returned NULL (e.g., during DXGI / LockWorkStation transition).
+        consecutiveDefaultTicks = 0;
+        ++consecutiveFailTicks;
+        if (isActive) {
+            if (err != ERROR_ACCESS_DENIED && consecutiveFailTicks > 160) {
+                isActive = false;
+                consecutiveFailTicks = 0;
+                ioActiveDeskName.clear();
+            }
+            return isActive;
+        }
+        if (err == ERROR_ACCESS_DENIED && consecutiveFailTicks >= 2) {
+            isActive = true;
+            ioActiveDeskName = L"Winlogon";
+            return true;
+        }
+        return false;
+    }
+};
 
 inline bool verify_and_open_pipe_client(HANDLE hPipe, HANDLE& outClientProc, ULONG* outClientPid = nullptr) {
     outClientProc = nullptr;
@@ -832,7 +1019,35 @@ private:
                 } else if (req.cmd == 2 && req.hwndVal != 0) {
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
                     if (IsWindow(hw)) {
-                        okAck = (SetForegroundWindow(hw) != FALSE);
+                        if (IsIconic(hw)) {
+                            ShowWindow(hw, SW_RESTORE);
+                        }
+                        HWND fg = GetForegroundWindow();
+                        const DWORD myTid = GetCurrentThreadId();
+                        const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+                        const DWORD hwTid = GetWindowThreadProcessId(hw, nullptr);
+                        const bool attFg = (fgTid != 0 && fgTid != myTid) && (AttachThreadInput(myTid, fgTid, TRUE) != FALSE);
+                        const bool attHw = (hwTid != 0 && hwTid != myTid && hwTid != fgTid) && (AttachThreadInput(myTid, hwTid, TRUE) != FALSE);
+                        AllowSetForegroundWindow(ASFW_ANY);
+                        BringWindowToTop(hw);
+                        SetWindowPos(hw, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                        SetForegroundWindow(hw);
+                        SetActiveWindow(hw);
+                        HWND curFg = GetForegroundWindow();
+                        if (curFg != hw && GetAncestor(curFg, GA_ROOT) != hw) {
+                            INPUT unlockInp{};
+                            unlockInp.type = INPUT_MOUSE;
+                            unlockInp.mi.dwFlags = MOUSEEVENTF_MOVE;
+                            SendInput(1, &unlockInp, sizeof(INPUT));
+                            BringWindowToTop(hw);
+                            SetWindowPos(hw, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                            SetForegroundWindow(hw);
+                            SetActiveWindow(hw);
+                        }
+                        if (attHw) AttachThreadInput(myTid, hwTid, FALSE);
+                        if (attFg) AttachThreadInput(myTid, fgTid, FALSE);
+                        curFg = GetForegroundWindow();
+                        okAck = (curFg == hw) || (GetAncestor(curFg, GA_ROOT) == hw);
                     }
                 }
             }
@@ -900,6 +1115,26 @@ public:
             const uint8_t* row = bgra + static_cast<size_t>(y) * strideBytes;
             for (int rx = 0; rx < cols; ++rx) {
                 int x = (rx * w + w / 2) / cols;
+                x = std::clamp(x, 0, w - 1);
+                const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+                if (px[0] > 4 || px[1] > 4 || px[2] > 4) {
+                    if (++litCount >= 3) return true;
+                }
+            }
+        }
+        // Fallback: densely sample the center credential area so dark password prompts on black wallpapers pass.
+        const int cx0 = (w * 30) / 100;
+        const int cxSpan = std::max(1, (w * 40) / 100);
+        const int cy0 = (h * 25) / 100;
+        const int cySpan = std::max(1, (h * 50) / 100);
+        const int cCols = 16;
+        const int cRows = 16;
+        for (int ry = 0; ry < cRows; ++ry) {
+            int y = cy0 + (ry * cySpan + cRows / 2) / cRows;
+            y = std::clamp(y, 0, h - 1);
+            const uint8_t* row = bgra + static_cast<size_t>(y) * strideBytes;
+            for (int rx = 0; rx < cCols; ++rx) {
+                int x = cx0 + (rx * cxSpan + cCols / 2) / cCols;
                 x = std::clamp(x, 0, w - 1);
                 const uint8_t* px = row + static_cast<size_t>(x) * 4u;
                 if (px[0] > 4 || px[1] > 4 || px[2] > 4) {
@@ -1372,6 +1607,34 @@ inline void handle_sys_pipe_client(HANDLE hPipe, HANDLE hShmMap, DesktopInputDis
 
 } // namespace detail
 
+inline bool test_secure_shm_seqlock_and_dark_prompt_guard() {
+    const int w = 640;
+    const int h = 360;
+    const size_t stride = static_cast<size_t>(w) * 4u;
+    std::vector<uint8_t> buf(stride * static_cast<size_t>(h), 0u);
+    if (detail::WinlogonCapturer::is_bgra_mostly_nonblack(buf.data(), w, h, stride)) {
+        return false;
+    }
+    // Simulate a dark password prompt box (80x28) centered on a solid black background.
+    for (int y = 166; y < 194; ++y) {
+        for (int x = 280; x < 360; ++x) {
+            uint8_t* px = buf.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4u;
+            px[0] = 0x1Eu;
+            px[1] = 0x1Eu;
+            px[2] = 0x1Eu;
+            px[3] = 0xFFu;
+        }
+    }
+    for (int y = 172; y < 188; ++y) {
+        uint8_t* px = buf.data() + static_cast<size_t>(y) * stride + static_cast<size_t>(300) * 4u;
+        px[0] = 0xDCu;
+        px[1] = 0xDCu;
+        px[2] = 0xDCu;
+        px[3] = 0xFFu;
+    }
+    return detail::WinlogonCapturer::is_bgra_mostly_nonblack(buf.data(), w, h, stride);
+}
+
 inline bool test_winlogon_capturer_dxgi_once(
     int& outW,
     int& outH,
@@ -1392,7 +1655,7 @@ inline bool test_winlogon_capturer_dxgi_once(
         if (cap.capture_primary_bgra(buf, outW, outH, cl, ct, &cached) && !buf.empty()) {
             outNonBlack = detail::WinlogonCapturer::is_bgra_mostly_nonblack(
                 buf.data(), outW, outH, static_cast<size_t>(outW) * 4u);
-            break;
+            if (outNonBlack) break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
@@ -1469,18 +1732,23 @@ inline int run_system_agent() {
     std::atomic<bool> capStop{ false };
     std::thread capThread;
     std::wstring capDeskName;
-    auto stopCapThread = [&]() {
+    auto stopCapThread = [&](bool clearShmActive = true) {
         bool wasActive = capThread.joinable();
+        std::wstring oldDesk = capDeskName;
         capStop.store(true);
         if (capThread.joinable()) capThread.join();
         capStop.store(false);
-        if (wasActive && !capDeskName.empty()) {
-            DESK2XR_LOG_INFO("[sys_bridge] Secure desktop EXIT (was \"%s\") -> Default",
-                             wide_to_utf8(capDeskName).c_str());
+        if (clearShmActive) {
+            if (wasActive && !oldDesk.empty()) {
+                DESK2XR_LOG_INFO("[sys_bridge] Secure desktop EXIT (was \"%s\") -> Default",
+                                 wide_to_utf8(oldDesk).c_str());
+            }
+            capDeskName.clear();
+            hdr->secureDesktopActive.store(0, std::memory_order_release);
+            hdr->frameSeq.store(0, std::memory_order_release);
+        } else if (wasActive && !oldDesk.empty()) {
+            capDeskName.clear();
         }
-        capDeskName.clear();
-        hdr->secureDesktopActive.store(0, std::memory_order_release);
-        hdr->frameSeq.store(0, std::memory_order_release);
     };
 
     auto isUserHostAliveFast = []() -> bool {
@@ -1524,6 +1792,9 @@ inline int run_system_agent() {
         triggerOrphanHookAsync(true);
     }
 
+    detail::SysBridgeDesktopPollState deskPollState;
+    std::wstring debouncedDeskName;
+    bool pollAttachedDefault = false;
     uint32_t tick = 1;
     while (running.load()) {
         if (hStop && WaitForSingleObject(hStop, 0) == WAIT_OBJECT_0) {
@@ -1539,24 +1810,46 @@ inline int run_system_agent() {
         prevUserHostAlive = nowUserHostAlive;
 
         std::wstring activeDesk;
-        bool isSecure = false;
-        detail::query_current_input_desktop_name(activeDesk, isSecure);
+        bool isSecureQueried = false;
+        DWORD deskErr = ERROR_SUCCESS;
+        bool queryOk = detail::query_current_input_desktop_name(activeDesk, isSecureQueried, &deskErr);
+        if (queryOk && !isSecureQueried) {
+            if (!pollAttachedDefault) {
+                std::wstring td;
+                if (detail::attach_thread_to_input_desktop(&td) && _wcsicmp(td.c_str(), L"Default") == 0) {
+                    pollAttachedDefault = true;
+                }
+            }
+            if (pollAttachedDefault && detail::is_lock_cover_active_on_current_thread_desktop()) {
+                isSecureQueried = true;
+                activeDesk = L"Default:LockApp";
+            }
+        }
+        bool isSecure = deskPollState.step(queryOk, deskErr, isSecureQueried, activeDesk, debouncedDeskName);
 
         if (!isSecure) {
             if (capThread.joinable()) {
-                stopCapThread();
+                stopCapThread(true);
             } else {
                 hdr->secureDesktopActive.store(0, std::memory_order_release);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
 
-        if (!capThread.joinable() || _wcsicmp(activeDesk.c_str(), capDeskName.c_str()) != 0) {
-            stopCapThread();
-            capDeskName = activeDesk;
-            DESK2XR_LOG_INFO("[sys_bridge] Secure desktop ENTER: \"%s\"",
-                             wide_to_utf8(activeDesk).c_str());
+        const std::wstring targetDesk = debouncedDeskName.empty() ? L"Winlogon" : debouncedDeskName;
+        if (!capThread.joinable() || _wcsicmp(targetDesk.c_str(), capDeskName.c_str()) != 0) {
+            const std::wstring prevDesk = capDeskName;
+            const bool isHandoff = capThread.joinable() && !prevDesk.empty();
+            stopCapThread(/*clearShmActive=*/false);
+            capDeskName = targetDesk;
+            if (isHandoff) {
+                DESK2XR_LOG_INFO("[sys_bridge] Secure desktop HANDOFF: \"%s\" -> \"%s\"",
+                                 wide_to_utf8(prevDesk).c_str(), wide_to_utf8(targetDesk).c_str());
+            } else {
+                DESK2XR_LOG_INFO("[sys_bridge] Secure desktop ENTER: \"%s\"",
+                                 wide_to_utf8(targetDesk).c_str());
+            }
             hdr->secureDesktopActive.store(1, std::memory_order_release);
             capThread = std::thread([&]() {
                 detail::attach_thread_to_input_desktop();
@@ -1581,11 +1874,11 @@ inline int run_system_agent() {
                 }
             });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 
     running.store(false);
-    stopCapThread();
+    stopCapThread(true);
     if (orphanWorker.joinable()) orphanWorker.join();
     inputDispatcher.stop();
     // Wake ConnectNamedPipe by briefly touching the pipe if waiting
@@ -2017,6 +2310,55 @@ inline bool uninstall_system_service() {
     CloseServiceHandle(hSvc);
     CloseServiceHandle(hScm);
     return del != FALSE;
+}
+
+namespace detail {
+inline std::atomic<bool> g_suppressLockWorkstationForSelfTest{ false };
+inline std::atomic<uint32_t> g_workstationLockDryRunCount{ 0 };
+} // namespace detail
+
+struct ScopedSuppressWorkstationLockForSelfTest {
+    ScopedSuppressWorkstationLockForSelfTest() noexcept {
+        detail::g_workstationLockDryRunCount.store(0, std::memory_order_relaxed);
+        detail::g_suppressLockWorkstationForSelfTest.store(true, std::memory_order_release);
+    }
+    ~ScopedSuppressWorkstationLockForSelfTest() noexcept {
+        detail::g_suppressLockWorkstationForSelfTest.store(false, std::memory_order_release);
+    }
+};
+
+inline uint32_t workstation_lock_dry_run_count() noexcept {
+    return detail::g_workstationLockDryRunCount.load(std::memory_order_relaxed);
+}
+
+inline bool should_lock_on_display_safety_fallback(
+    const char* fbReason,
+    bool wasPhysicalHidden
+) noexcept {
+    if (!wasPhysicalHidden || !fbReason || fbReason[0] == '\0') return false;
+    // Do NOT lock when rescuing an interactive UAC prompt that SysBridge cannot stream;
+    // the user needs to see and click the UAC prompt on the physical display.
+    if (std::strcmp(fbReason, "secure_desktop_uncontrollable_in_xr") == 0) return false;
+    return true;
+}
+
+inline bool lock_local_workstation(const char* reason, HANDLE impersonateUserTok = nullptr) noexcept {
+    if (detail::g_suppressLockWorkstationForSelfTest.load(std::memory_order_acquire)) {
+        detail::g_workstationLockDryRunCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    bool impActive = false;
+    if (impersonateUserTok != nullptr) {
+        impActive = (ImpersonateLoggedOnUser(impersonateUserTok) != FALSE);
+    }
+    BOOL ok = LockWorkStation();
+    DWORD err = ok ? 0 : GetLastError();
+    if (impActive) {
+        RevertToSelf();
+    }
+    DESK2XR_LOG_INFO("[security] LockWorkStation triggered (reason=%s ok=%d err=%lu)",
+                     reason ? reason : "unspecified", ok ? 1 : 0, static_cast<unsigned long>(err));
+    return ok != FALSE;
 }
 
 } // namespace desk2xr

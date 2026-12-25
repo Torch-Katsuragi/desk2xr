@@ -281,6 +281,33 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/window/icon" {
+            let id = queryParam(target, "id")
+            let sz = Int(queryParam(target, "size")) ?? 64
+            if let png = DisplayManager.shared.captureWindowIconPng(id: id, sizePx: sz), !png.isEmpty {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(png.count)\r\nConnection: close\r\n\r\n"
+                _ = sendAll(fd: fd, data: Data(hdr.utf8))
+                _ = sendAll(fd: fd, data: png)
+            } else {
+                sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"icon_unavailable\"}")
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/window/resize" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let id = (obj["id"] as? String) ?? ""
+            let w = (obj["width"] as? Int) ?? 0
+            let h = (obj["height"] as? Int) ?? 0
+            let res = DisplayManager.shared.resizeWindow(id: id, width: w, height: h)
+            if res.ok {
+                sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":true,\"applied_width\":\(res.appliedW),\"applied_height\":\(res.appliedH),\"changed\":\(res.changed ? "true" : "false"),\"resizable\":\(res.resizable ? "true" : "false")}")
+            } else {
+                sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"\(res.error)\"}")
+            }
+            return
+        }
+
         if method == "GET" && path == "/api/display/state" {
             sendHttpJson(fd: fd, status: 200, reason: "OK", json: DisplayManager.shared.stateJson())
             return
@@ -336,6 +363,12 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             } else {
                 sendHttpJson(fd: fd, status: 500, reason: "Internal Server Error", json: "{\"ok\":false,\"error\":\"\(jsonEscape(res.error ?? "mode_failed"))\"}")
             }
+            return
+        }
+
+        if method == "POST" && path == "/api/system/lock" {
+            let ok = DisplayManager.shared.lockWorkstation()
+            sendHttpJson(fd: fd, status: 200, reason: "OK", json: ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"lock_failed\"}")
             return
         }
 
@@ -1169,7 +1202,30 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         discovery?.unregisterUdpTarget(key: udpKey)
         sessionsLock.lock()
         activeStopClosures.removeValue(forKey: sessionId)
+        let remaining = activeStopClosures.count
+        let serverStillRunning = running
         sessionsLock.unlock()
+        if remaining == 0 && serverStillRunning {
+            let dm = DisplayManager.shared
+            if dm.isArOnlyMode || dm.isBlackoutEnabled {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                    guard let self = self, self.running, self.activeSessionCount == 0 else { return }
+                    let mgr = DisplayManager.shared
+                    let wasBlackout = mgr.isBlackoutEnabled
+                    let wasArOnly = mgr.isArOnlyMode
+                    guard wasBlackout || wasArOnly else { return }
+                    if wasBlackout {
+                        _ = mgr.lockWorkstation()
+                        usleep(60_000)
+                        mgr.restoreOnExit()
+                    } else {
+                        mgr.restoreOnExit()
+                        _ = mgr.lockWorkstation()
+                    }
+                    HostLogger.shared.info("[security] Safety fallback restored displays and locked macOS session")
+                }
+            }
+        }
         HostLogger.shared.info("[stream] END target=\(streamLabel) (\(clientIp))")
     }
 

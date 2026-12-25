@@ -751,6 +751,64 @@ bool MutterDisplayManager::isScreenLocked() const {
     return active != FALSE;
 }
 
+bool MutterDisplayManager::lockWorkstation() {
+    ensureEnvVars();
+    GDBusConnection* conn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+    }
+    auto tryDbusLock = [&](GDBusConnection* c, const char* busName, const char* objPath, const char* iface) -> bool {
+        if (!c) return false;
+        GError* err = nullptr;
+        GVariant* r = g_dbus_connection_call_sync(
+            c, busName, objPath, iface, "Lock",
+            nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &err
+        );
+        if (r) {
+            g_variant_unref(r);
+            return true;
+        }
+        if (err) g_error_free(err);
+        return false;
+    };
+    GDBusConnection* tempConn = nullptr;
+    if (!conn) {
+        GError* err = nullptr;
+        tempConn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+        if (err) g_error_free(err);
+        conn = tempConn;
+    }
+    bool ok = tryDbusLock(conn, "org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver");
+    if (!ok) {
+        ok = tryDbusLock(conn, "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver");
+    }
+    if (tempConn) {
+        g_object_unref(tempConn);
+    }
+    if (!ok) {
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            int devnull = ::open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) ::close(devnull);
+            }
+            ::execlp("loginctl", "loginctl", "lock-session", nullptr);
+            _exit(127);
+        }
+        if (pid > 0) {
+            int st = 0;
+            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        }
+    }
+    HostLogger::shared().info(ok ? "[security] Locked Linux session" : "[security] Failed to lock Linux session");
+    return ok;
+}
+
 bool MutterDisplayManager::init() {
     std::lock_guard<std::mutex> lk(mu_);
     return initLocked();

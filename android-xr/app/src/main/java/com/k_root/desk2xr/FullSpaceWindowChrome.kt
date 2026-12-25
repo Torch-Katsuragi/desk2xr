@@ -61,6 +61,7 @@ class FullSpaceWindowChrome(
     private val parentPanel: PanelEntity,
     private val name: String,
     private val isLauncher: Boolean,
+    private val isAppWindow: Boolean = false,
     private val isFollowEnabled: () -> Boolean,
     private val onToggleFollowClick: () -> Unit,
     private val onMinimizeClick: () -> Unit,
@@ -672,7 +673,11 @@ class FullSpaceWindowChrome(
 
         val (infoRow, _, infoTv) = buildMenuRow(
             iconView = MenuIconView(ChromeGlyph.INFO),
-            label = if (isLauncher) s.xrChromeAppSettings else s.xrChromeMonitorSettings,
+            label = when {
+                isLauncher -> s.xrChromeAppSettings
+                isAppWindow -> s.xrChromeWindowSettings
+                else -> s.xrChromeMonitorSettings
+            },
         ) {
             closeMenu()
             setExpanded(false)
@@ -789,7 +794,11 @@ class FullSpaceWindowChrome(
     private fun refreshMenuLabels() {
         val s = AppI18n.s(context)
         val spatialOn = isSpatialAudioEnabled()
-        infoRowLabel?.text = if (isLauncher) s.xrChromeAppSettings else s.xrChromeMonitorSettings
+        infoRowLabel?.text = when {
+            isLauncher -> s.xrChromeAppSettings
+            isAppWindow -> s.xrChromeWindowSettings
+            else -> s.xrChromeMonitorSettings
+        }
         spatialAudioRowLabel?.text = if (spatialOn) s.xrChromeDisableSpatialAudio else s.xrChromeEnableSpatialAudio
         spatialAudioRowIcon?.apply {
             glyph = if (spatialOn) ChromeGlyph.SPATIAL_AUDIO_ON else ChromeGlyph.SPATIAL_AUDIO_OFF

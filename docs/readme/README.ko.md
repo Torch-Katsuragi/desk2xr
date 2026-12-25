@@ -69,6 +69,9 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 - **드라이버 없는 양방향 오디오**: Windows 11 Process Loopback으로 별도 가상 오디오 드라이버 없이 XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크 전송
 - **실시간 `AURA 화면→PC` 역송출 · 가상 카메라 · 3채널 오디오 믹서**: 개발자 모드 없이 표준 OS `MediaProjection` 대화상자로 전체 화면 또는 단일 앱을 선택해 전용 Windows GPU 미리보기 창으로 전송. 무손실 MP4 + AAC 녹화(`F9` → `Videos\Desk2XR`), OBS / Discord / Zoom / Chrome / YouTube Studio에서 바로 선택하는 Windows 11 가상 카메라(`Desk2XR AURA Camera`), 전용 `Desk2XR Broadcast Mic`, `Spout2` 출력, 실시간 VU 미터가 포함된 3채널 오디오 믹서(수신 PC 에코 없는 타 PC/Mac 합류 `AURA 앱`, `AURA 마이크`, `PC 사운드`) 및 송출 AURA 언어 설정 자동 동기화 지원
 - **XR에서 원탭 PC 호스트 업데이트 & 35개 언어**: XR 홈 화면에서 Windows 호스트 업데이트를 감지해 SHA-256 검증 후 원탭 업데이트·자동 재연결 지원. 모노크롬 2단 Android 설정 UI 및 다국어 피드백 폼 내장
+- **선택형 Full Space 공간 콕핏(`v0.4.0`)**: 기본 Home Space 공존 모드를 유지하면서, 원할 때 2계층 모니터/공간 배치 프리셋·6DoF 그룹 이동·추종 모드·이동 시 투명화·포커스 연동 PC 탭 전환을 갖춘 Full Space 모드로 전환할 수 있습니다
+- **App Window 모드·통합 작업 표시줄·점프 목록(`v0.4.0`)**: 고정된 작업 표시줄 앱과 실행 중인 창을 호버 툴팁이 있는 아이콘 그리드에 통합 표시합니다. 길게 누르거나 우클릭하면 Windows 기본 점프 목록이 자동 닫힘 플라이아웃으로 열리며, 시작/검색/빠른 설정, 비율 유지 리사이즈, 모니터 창 미표시 시 UAC/잠금 화면 임시 창을 지원합니다
+- **3OS 원격 `Lock PC` 및 연결 끊김 자동 잠금(`v0.4.0`)**: XR 제어 허브에서 Windows·macOS·Ubuntu Linux를 즉시 잠글 수 있으며, AR 전용/블랙아웃 중 예기치 않은 연결 끊김으로 물리 화면을 복구할 때 자동으로 화면을 잠급니다
 
 ## 구성 예시: 멀티 PC 공간 KVM
 

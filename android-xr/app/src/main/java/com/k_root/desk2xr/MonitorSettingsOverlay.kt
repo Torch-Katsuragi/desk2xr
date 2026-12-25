@@ -50,6 +50,9 @@ object MonitorSettingsCoordinator {
     var onRequestOpenDisplay: ((MonitorItem) -> Unit)? = null
 
     @Volatile
+    var onRequestOpenWindow: ((String) -> Unit)? = null
+
+    @Volatile
     var onRequestDeleteVirtual: ((String) -> Unit)? = null
 
     @Volatile
@@ -296,15 +299,22 @@ class MonitorSettingsPageController(
         liveAct: StreamPanelSession?,
         isOpen: Boolean,
         hostName: String = "",
+        sourceType: String = liveAct?.sourceTypeForRegistry() ?: "monitor",
     ) {
         val s = AppI18n.s(activity)
-        val baseSub = "${monitor.width}x${monitor.height} @ ${monitor.refreshHz}Hz"
+        val isWindow = (sourceType == "window")
+        val baseSub = if (isWindow) {
+            "${monitor.width}×${monitor.height}"
+        } else {
+            "${monitor.width}x${monitor.height} @ ${monitor.refreshHz}Hz"
+        }
         val sub = when {
             liveAct != null -> "$baseSub  •  ${liveAct.latestStatsLine}"
             isOpen -> "$baseSub  •  ${s.gearStarting}"
             else -> baseSub
         }
-        val titleText = if (hostName.isNotEmpty()) "$hostName • ${monitor.id}" else monitor.id
+        val itemLabel = if (isWindow) monitor.name.ifEmpty { monitor.id } else monitor.id
+        val titleText = if (hostName.isNotEmpty()) "$hostName • $itemLabel" else itemLabel
         pageView.setHeader(titleText, sub)
     }
 
@@ -313,6 +323,7 @@ class MonitorSettingsPageController(
         liveAct: StreamPanelSession?,
         resetScroll: Boolean = true,
         explicitSession: MonitorSettingsCoordinator.SessionSnapshot? = null,
+        sourceType: String = liveAct?.sourceTypeForRegistry() ?: "monitor",
     ) {
         val snap = explicitSession ?: liveAct?.buildHostSessionSnapshot(monitor) ?: MonitorSettingsCoordinator.snapshot
         val ip = snap.ip
@@ -320,16 +331,17 @@ class MonitorSettingsPageController(
         val token = snap.token
         val hostKey = snap.hostKey.ifEmpty { ip }
         val hostName = snap.hostName
-        val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", monitor.id)
+        val isWindow = (sourceType == "window")
+        val uri = StreamWindowRegistry.buildUri(hostKey, sourceType, monitor.id)
         val activeStreamAct = liveAct ?: StreamWindowRegistry.getActivity(uri)
         val isOpen = activeStreamAct != null || StreamWindowRegistry.isOpen(activity, uri)
         val s = AppI18n.s(activity)
 
-        updateHeaderStatsOnly(monitor, activeStreamAct, isOpen, hostName)
+        updateHeaderStatsOnly(monitor, activeStreamAct, isOpen, hostName, sourceType)
 
-        val touchOn = activeStreamAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(activity, "monitor", monitor.id, hostKey)
-        val preferTouch = activeStreamAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(activity, "monitor", monitor.id, hostKey)
-        val aspectLocked = activeStreamAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(activity, "monitor", monitor.id, hostKey)
+        val touchOn = activeStreamAct?.isTouchEnabled() ?: MonitorControlPrefs.isTouchEnabled(activity, sourceType, monitor.id, hostKey)
+        val preferTouch = activeStreamAct?.isPreferTouchModeNow() ?: MonitorControlPrefs.isPreferTouchMode(activity, sourceType, monitor.id, hostKey)
+        val aspectLocked = activeStreamAct?.isAspectLockedNow() ?: MonitorControlPrefs.isAspectLocked(activity, sourceType, monitor.id, hostKey)
         val rightArmed = activeStreamAct?.isRightClickArmedNow() ?: false
 
         val categories = ArrayList<SettingsTwoPaneView.CategorySpec>(3)
@@ -340,19 +352,29 @@ class MonitorSettingsPageController(
                 id = "display",
                 icon = SettingsIcon.DISPLAY,
                 title = s.monitorCatDisplay,
-                summary = "${monitor.width}x${monitor.height} • ${monitor.dpiPercent}%"
+                summary = if (isWindow) {
+                    "${monitor.width}×${monitor.height}"
+                } else {
+                    "${monitor.width}x${monitor.height} • ${monitor.dpiPercent}%"
+                }
             ) { pane ->
-                pane.addMasterSwitchBar(s.monitorMasterSwitchTitle, isOpen) { targetOpen ->
-                    if (!targetOpen && isOpen) {
-                        onRequestClose()
-                        StreamWindowRegistry.close(activity, uri)
-                    } else if (targetOpen && !isOpen && ip.isNotEmpty()) {
-                        onRequestClose()
-                        MonitorSettingsCoordinator.onRequestOpenDisplay?.invoke(monitor)
+                if (!isWindow || isOpen || MonitorSettingsCoordinator.onRequestOpenWindow != null) {
+                    pane.addMasterSwitchBar(s.monitorMasterSwitchTitle, isOpen) { targetOpen ->
+                        if (!targetOpen && isOpen) {
+                            onRequestClose()
+                            StreamWindowRegistry.close(activity, uri)
+                        } else if (targetOpen && !isOpen && ip.isNotEmpty()) {
+                            onRequestClose()
+                            if (isWindow) {
+                                MonitorSettingsCoordinator.onRequestOpenWindow?.invoke(monitor.id)
+                            } else {
+                                MonitorSettingsCoordinator.onRequestOpenDisplay?.invoke(monitor)
+                            }
+                        }
                     }
                 }
                 pane.addSection(s.monitorSecDisplayConfig) {
-                    if (monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
+                    if (!isWindow && monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
                         addVirtualDisplayModeControls(
                             s = s,
                             curW = monitor.width,
@@ -369,7 +391,7 @@ class MonitorSettingsPageController(
                                     height = newH,
                                     refreshHz = newHz
                                 )
-                                bind(nextMonitor, liveAct, resetScroll = false, explicitSession = snap)
+                                bind(nextMonitor, liveAct, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                                 applyVirtualResolution(
                                     ip, port, token, hostKey, monitor,
                                     DisplayModeOption(newW, newH, newHz, "${newW}x${newH}@${newHz}Hz", keepDpi),
@@ -378,7 +400,7 @@ class MonitorSettingsPageController(
                             },
                             onApplyDpi = { newDpi ->
                                 val nextMonitor = monitor.copy(dpiPercent = newDpi)
-                                bind(nextMonitor, liveAct, resetScroll = false, explicitSession = snap)
+                                bind(nextMonitor, liveAct, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                                 applyVirtualDpi(ip, port, token, hostKey, monitor, newDpi, liveAct, snap)
                             }
                         )
@@ -388,12 +410,12 @@ class MonitorSettingsPageController(
                         summary = s.monitorAspectLockSummary,
                         checked = aspectLocked
                     ) { next ->
-                        MonitorControlPrefs.setAspectLocked(activity, "monitor", monitor.id, next, hostKey)
-                        if (monitor.isVirtual) {
+                        MonitorControlPrefs.setAspectLocked(activity, sourceType, monitor.id, next, hostKey)
+                        if (!isWindow && monitor.isVirtual) {
                             HostDisplayProfileStore.updateVirtualMonitorInputPrefs(activity, hostKey, monitor.id)
                         }
                         (liveAct ?: StreamWindowRegistry.getActivity(uri))?.setAspectLockedFromControl(next)
-                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap)
+                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                     }
                     addActionRow(
                         title = s.native1To1Size,
@@ -408,7 +430,7 @@ class MonitorSettingsPageController(
                         }
                     }
                 }
-                if (monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
+                if (!isWindow && monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
                     val cannotDeleteLast = snap.arOnlyMode && snap.virtualCount <= 1
                     pane.addSection(s.monitorCatManage) {
                         addActionRow(
@@ -449,12 +471,12 @@ class MonitorSettingsPageController(
                         summary = s.monitorTouchEnableSummary,
                         checked = touchOn
                     ) { next ->
-                        MonitorControlPrefs.setTouchEnabled(activity, "monitor", monitor.id, next, hostKey)
-                        if (monitor.isVirtual) {
+                        MonitorControlPrefs.setTouchEnabled(activity, sourceType, monitor.id, next, hostKey)
+                        if (!isWindow && monitor.isVirtual) {
                             HostDisplayProfileStore.updateVirtualMonitorInputPrefs(activity, hostKey, monitor.id)
                         }
                         (liveAct ?: StreamWindowRegistry.getActivity(uri))?.setTouchEnabledFromControl(next)
-                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap)
+                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                     }
                     addExpandableChoiceRow(
                         id = "input_mode",
@@ -465,23 +487,23 @@ class MonitorSettingsPageController(
                                 title = s.monitorInputModeTouchLabel,
                                 selected = preferTouch
                             ) {
-                                MonitorControlPrefs.setPreferTouchMode(activity, "monitor", monitor.id, true, hostKey)
-                                if (monitor.isVirtual) {
+                                MonitorControlPrefs.setPreferTouchMode(activity, sourceType, monitor.id, true, hostKey)
+                                if (!isWindow && monitor.isVirtual) {
                                     HostDisplayProfileStore.updateVirtualMonitorInputPrefs(activity, hostKey, monitor.id)
                                 }
                                 (liveAct ?: StreamWindowRegistry.getActivity(uri))?.setPreferTouchModeFromControl(true)
-                                    ?: bind(monitor, null, resetScroll = false, explicitSession = snap)
+                                    ?: bind(monitor, null, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                             },
                             ExpandableChoiceItem(
                                 title = s.monitorInputModeMouseLabel,
                                 selected = !preferTouch
                             ) {
-                                MonitorControlPrefs.setPreferTouchMode(activity, "monitor", monitor.id, false, hostKey)
-                                if (monitor.isVirtual) {
+                                MonitorControlPrefs.setPreferTouchMode(activity, sourceType, monitor.id, false, hostKey)
+                                if (!isWindow && monitor.isVirtual) {
                                     HostDisplayProfileStore.updateVirtualMonitorInputPrefs(activity, hostKey, monitor.id)
                                 }
                                 (liveAct ?: StreamWindowRegistry.getActivity(uri))?.setPreferTouchModeFromControl(false)
-                                    ?: bind(monitor, null, resetScroll = false, explicitSession = snap)
+                                    ?: bind(monitor, null, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                             }
                         )
                     )
@@ -496,7 +518,7 @@ class MonitorSettingsPageController(
                             Toast.makeText(activity, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                         } else {
                             streamAct.setRightClickArmedFromControl(next)
-                            bind(monitor, liveAct, resetScroll = false, explicitSession = snap)
+                            bind(monitor, liveAct, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                         }
                     }
                     if (PcKeyboardBridge.isRunning || XrDeveloperModeHelper.isDeveloperOptionsEnabled(activity)) {
@@ -525,17 +547,17 @@ class MonitorSettingsPageController(
                     }
                 }
                 pane.addSection(s.monitorSecKeyboard) {
-                    val quickDeckOn = MonitorControlPrefs.isQuickDeckEnabled(activity, "monitor", monitor.id, hostKey)
+                    val quickDeckOn = MonitorControlPrefs.isQuickDeckEnabled(activity, sourceType, monitor.id, hostKey)
                     addSwitchRow(
                         title = s.monitorQuickDeckTitle,
                         summary = s.monitorQuickDeckSummary,
                         checked = quickDeckOn,
                         enabled = activeStreamAct != null
                     ) { next ->
-                        MonitorControlPrefs.setQuickDeckEnabled(activity, "monitor", monitor.id, next, hostKey)
+                        MonitorControlPrefs.setQuickDeckEnabled(activity, sourceType, monitor.id, next, hostKey)
                         val streamAct = liveAct ?: StreamWindowRegistry.getActivity(uri)
                         streamAct?.setQuickDeckEnabledFromControl(next)
-                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap)
+                            ?: bind(monitor, null, resetScroll = false, explicitSession = snap, sourceType = sourceType)
                     }
                     addActionRow(
                         title = s.softKbBtn,
@@ -560,10 +582,10 @@ class MonitorSettingsPageController(
                 id = "tools",
                 icon = SettingsIcon.TOOLS,
                 title = s.monitorCatTools,
-                summary = s.fitOverflowWindowsBtn
+                summary = if (isWindow) s.resyncBtn else s.fitOverflowWindowsBtn
             ) { pane ->
                 pane.addSection(s.monitorSecUtilities) {
-                    if (ip.isNotEmpty() && token.isNotEmpty()) {
+                    if (!isWindow && ip.isNotEmpty() && token.isNotEmpty()) {
                         addActionRow(
                             title = s.fitOverflowWindowsBtn,
                             summary = s.monitorFitWindowsSummary
@@ -581,6 +603,27 @@ class MonitorSettingsPageController(
                             Toast.makeText(activity, s.turnDisplayOnFirstToast, Toast.LENGTH_SHORT).show()
                         } else {
                             streamAct.requestIdrFromControl()
+                        }
+                    }
+                    if (ip.isNotEmpty() && token.isNotEmpty()) {
+                        addActionRow(
+                            title = s.monitorLockPcTitle,
+                            summary = s.monitorLockPcSummary,
+                            enabled = true
+                        ) {
+                            val targetName = hostName.ifEmpty { ip }
+                            Thread {
+                                val res = Desk2XRProtocol.lockHostWorkstation(ip, port, token)
+                                activity.runOnUiThread {
+                                    val st = AppI18n.s(activity)
+                                    val msg = when (res) {
+                                        Desk2XRProtocol.LockPcResult.OK -> AppI18n.fmt(st.pcLockedToastFmt, targetName)
+                                        Desk2XRProtocol.LockPcResult.UNSUPPORTED_HOST -> st.pcLockNeedHostUpdateToast
+                                        Desk2XRProtocol.LockPcResult.FAILED -> AppI18n.fmt(st.pcLockFailedToastFmt, targetName)
+                                    }
+                                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }.start()
                         }
                     }
                 }

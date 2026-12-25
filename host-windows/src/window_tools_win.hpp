@@ -1,0 +1,1336 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <knownfolders.h>
+#include <propsys.h>
+#include <shobjidl.h>
+#include <winrt/base.h>
+
+#include "clipboard_win.hpp"
+#include "text_json_win.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cwctype>
+#include <functional>
+#include <list>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace desk2xr {
+
+namespace window_tools_detail {
+
+inline std::wstring to_lower_wide(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return s;
+}
+
+inline std::wstring query_process_image_path_w(DWORD pid) {
+    if (pid == 0) return {};
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD size = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    std::wstring full;
+    if (QueryFullProcessImageNameW(hProc, 0, buf, &size)) {
+        full.assign(buf, size);
+    }
+    CloseHandle(hProc);
+    return full;
+}
+
+inline std::wstring wide_basename(const std::wstring& full) {
+    size_t pos = full.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? full : full.substr(pos + 1);
+}
+
+inline std::wstring resolve_window_exe_path_w(HWND hwnd, DWORD& outEffectivePid) {
+    DWORD ownerPid = 0;
+    GetWindowThreadProcessId(hwnd, &ownerPid);
+    outEffectivePid = ownerPid;
+    std::wstring exePath = query_process_image_path_w(ownerPid);
+    if (to_lower_wide(wide_basename(exePath)) == L"applicationframehost.exe") {
+        struct ChildSearchCtx {
+            DWORD hostPid = 0;
+            DWORD foundPid = 0;
+            std::wstring foundPath;
+        } ctx{ ownerPid, 0, {} };
+        EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<ChildSearchCtx*>(lp);
+            DWORD cpid = 0;
+            GetWindowThreadProcessId(child, &cpid);
+            if (cpid != 0 && cpid != c->hostPid) {
+                std::wstring p = query_process_image_path_w(cpid);
+                if (!p.empty() && to_lower_wide(wide_basename(p)) != L"applicationframehost.exe") {
+                    c->foundPid = cpid;
+                    c->foundPath = std::move(p);
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        if (!ctx.foundPath.empty()) {
+            outEffectivePid = ctx.foundPid;
+            exePath = std::move(ctx.foundPath);
+        }
+    }
+    return exePath;
+}
+
+inline std::wstring query_hwnd_aumid_prop_w(HWND hwnd) {
+    if (!hwnd) return {};
+    using FnSHGetPropertyStoreForWindow = HRESULT(WINAPI*)(HWND, REFIID, void**);
+    static FnSHGetPropertyStoreForWindow fn = reinterpret_cast<FnSHGetPropertyStoreForWindow>(
+        GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetPropertyStoreForWindow"));
+    if (!fn) return {};
+    winrt::com_ptr<IPropertyStore> pps;
+    if (FAILED(fn(hwnd, IID_PPV_ARGS(pps.put()))) || !pps) return {};
+    static const PROPERTYKEY kPkeyAppUserModelId = {
+        {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        5
+    };
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    std::wstring out;
+    if (SUCCEEDED(pps->GetValue(kPkeyAppUserModelId, &pv))) {
+        if ((pv.vt == VT_LPWSTR || pv.vt == VT_BSTR) && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+            out = pv.pwszVal;
+        }
+    }
+    PropVariantClear(&pv);
+    return out;
+}
+
+inline std::wstring query_process_aumid_w(DWORD pid) {
+    if (pid == 0) return {};
+    using FnGetApplicationUserModelId = LONG(WINAPI*)(HANDLE, UINT32*, PWSTR);
+    static FnGetApplicationUserModelId fn = reinterpret_cast<FnGetApplicationUserModelId>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId"));
+    if (!fn) return {};
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    UINT32 len = 0;
+    LONG rc = fn(hProc, &len, nullptr);
+    std::wstring out;
+    if (rc == ERROR_INSUFFICIENT_BUFFER && len > 1 && len <= 1024) {
+        std::wstring buf(len, L'\0');
+        if (fn(hProc, &len, buf.data()) == ERROR_SUCCESS) {
+            size_t nul = buf.find(L'\0');
+            if (nul != std::wstring::npos) buf.resize(nul);
+            out = std::move(buf);
+        }
+    }
+    CloseHandle(hProc);
+    return out;
+}
+
+inline std::wstring resolve_window_aumid_w(HWND hwnd, DWORD effectivePid) {
+    std::wstring aumid = query_hwnd_aumid_prop_w(hwnd);
+    if (!aumid.empty()) return aumid;
+
+    struct ChildAumidCtx {
+        std::wstring found;
+    } ctx{};
+    EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<ChildAumidCtx*>(lp);
+        std::wstring a = query_hwnd_aumid_prop_w(child);
+        if (!a.empty()) {
+            c->found = std::move(a);
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.found.empty()) return ctx.found;
+
+    if (effectivePid != 0) {
+        aumid = query_process_aumid_w(effectivePid);
+        if (!aumid.empty()) return aumid;
+    }
+    DWORD ownerPid = 0;
+    GetWindowThreadProcessId(hwnd, &ownerPid);
+    if (ownerPid != 0 && ownerPid != effectivePid) {
+        aumid = query_process_aumid_w(ownerPid);
+        if (!aumid.empty()) return aumid;
+    }
+    return {};
+}
+
+inline bool render_hbitmap_to_topdown_bgra(HBITMAP hbm, int targetPx, std::vector<uint8_t>& outBgra) {
+    outBgra.clear();
+    if (!hbm || targetPx <= 0) return false;
+    BITMAP bm{};
+    if (GetObjectW(hbm, sizeof(bm), &bm) <= 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        return false;
+    }
+    const int srcW = static_cast<int>(bm.bmWidth);
+    const int srcH = static_cast<int>(std::abs(bm.bmHeight));
+    if (srcW <= 0 || srcH <= 0 || srcW > 4096 || srcH > 4096) return false;
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = srcW;
+    bmi.bmiHeader.biHeight = -srcH; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    const size_t srcBytes = static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 4u;
+    std::vector<uint8_t> srcBgra(srcBytes, 0u);
+    int lines = GetDIBits(screenDc, hbm, 0, static_cast<UINT>(srcH), srcBgra.data(), &bmi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, screenDc);
+    if (lines != srcH) return false;
+
+    bool anyAlpha = false;
+    bool anyRgb = false;
+    for (size_t i = 0; i < srcBytes; i += 4u) {
+        if (srcBgra[i + 3] != 0) {
+            anyAlpha = true;
+            break;
+        }
+        if (srcBgra[i] != 0 || srcBgra[i + 1] != 0 || srcBgra[i + 2] != 0) {
+            anyRgb = true;
+        }
+    }
+    if (!anyAlpha) {
+        if (!anyRgb) return false;
+        for (size_t i = 0; i < srcBytes; i += 4u) {
+            if (srcBgra[i] != 0 || srcBgra[i + 1] != 0 || srcBgra[i + 2] != 0) {
+                srcBgra[i + 3] = 255u;
+            }
+        }
+    }
+
+    if (srcW == targetPx && srcH == targetPx) {
+        outBgra = std::move(srcBgra);
+        return true;
+    }
+
+    const size_t dstBytes = static_cast<size_t>(targetPx) * static_cast<size_t>(targetPx) * 4u;
+    outBgra.assign(dstBytes, 0u);
+    Gdiplus::Bitmap srcBmp(srcW, srcH, srcW * 4, PixelFormat32bppARGB, srcBgra.data());
+    Gdiplus::Bitmap dstBmp(targetPx, targetPx, targetPx * 4, PixelFormat32bppARGB, outBgra.data());
+    if (srcBmp.GetLastStatus() != Gdiplus::Ok || dstBmp.GetLastStatus() != Gdiplus::Ok) {
+        outBgra.clear();
+        return false;
+    }
+    Gdiplus::Graphics g(&dstBmp);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+    const double scale = std::min(
+        static_cast<double>(targetPx) / static_cast<double>(srcW),
+        static_cast<double>(targetPx) / static_cast<double>(srcH));
+    const int drawW = std::max(1, static_cast<int>(std::lround(static_cast<double>(srcW) * scale)));
+    const int drawH = std::max(1, static_cast<int>(std::lround(static_cast<double>(srcH) * scale)));
+    const int drawX = (targetPx - drawW) / 2;
+    const int drawY = (targetPx - drawH) / 2;
+    g.DrawImage(&srcBmp, drawX, drawY, drawW, drawH);
+
+    bool ok = false;
+    for (size_t i = 0; i < dstBytes; i += 4u) {
+        if (outBgra[i + 3] != 0) {
+            ok = true;
+            break;
+        }
+    }
+    if (!ok) outBgra.clear();
+    return ok;
+}
+
+inline bool extract_shell_parsing_name_icon_png(
+    const std::wstring& parsingName,
+    int targetPx,
+    std::vector<uint8_t>& outPng
+) {
+    outPng.clear();
+    if (parsingName.empty() || targetPx <= 0) return false;
+
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+    struct CoGuard {
+        bool active;
+        ~CoGuard() {
+            if (active) CoUninitialize();
+        }
+    } guard{ needUninit };
+
+    winrt::com_ptr<IShellItemImageFactory> factory;
+    if (FAILED(SHCreateItemFromParsingName(parsingName.c_str(), nullptr, IID_PPV_ARGS(factory.put()))) || !factory) {
+        return false;
+    }
+
+    HBITMAP hbm = nullptr;
+    SIZE sz{ targetPx, targetPx };
+    HRESULT hr = factory->GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_ICONONLY, &hbm);
+    if (FAILED(hr) || !hbm) {
+        hbm = nullptr;
+        hr = factory->GetImage(sz, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY, &hbm);
+    }
+    if (FAILED(hr) || !hbm) {
+        if (hbm) DeleteObject(hbm);
+        return false;
+    }
+
+    std::vector<uint8_t> bgra;
+    bool bgraOk = render_hbitmap_to_topdown_bgra(hbm, targetPx, bgra);
+    DeleteObject(hbm);
+    if (!bgraOk) return false;
+    return encode_bgra_to_png_bytes(targetPx, targetPx, bgra.data(), true, outPng);
+}
+
+inline bool render_hicon_to_topdown_bgra(HICON hIcon, int targetPx, std::vector<uint8_t>& outBgra) {
+    outBgra.clear();
+    if (!hIcon || targetPx <= 0) return false;
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return false;
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc) {
+        ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = targetPx;
+    bmi.bmiHeader.biHeight = -targetPx; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hDib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hDib || !bits) {
+        if (hDib) DeleteObject(hDib);
+        DeleteDC(memDc);
+        ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    const size_t totalBytes = static_cast<size_t>(targetPx) * static_cast<size_t>(targetPx) * 4u;
+    std::memset(bits, 0, totalBytes);
+    HGDIOBJ oldObj = SelectObject(memDc, hDib);
+    BOOL drawn = DrawIconEx(memDc, 0, 0, hIcon, targetPx, targetPx, 0, nullptr, DI_NORMAL);
+    GdiFlush();
+
+    bool ok = false;
+    if (drawn) {
+        outBgra.resize(totalBytes);
+        std::memcpy(outBgra.data(), bits, totalBytes);
+
+        bool anyAlpha = false;
+        bool anyRgb = false;
+        for (size_t i = 0; i < totalBytes; i += 4u) {
+            if (outBgra[i + 3] != 0) {
+                anyAlpha = true;
+                break;
+            }
+            if (outBgra[i] != 0 || outBgra[i + 1] != 0 || outBgra[i + 2] != 0) {
+                anyRgb = true;
+            }
+        }
+        if (!anyAlpha && anyRgb) {
+            ICONINFO ii{};
+            bool maskApplied = false;
+            if (GetIconInfo(hIcon, &ii)) {
+                if (ii.hbmMask) {
+                    BITMAP bmMask{};
+                    if (GetObjectW(ii.hbmMask, sizeof(bmMask), &bmMask) > 0 && bmMask.bmWidth > 0 && bmMask.bmHeight > 0) {
+                        const int mW = targetPx;
+                        const int mH = targetPx;
+                        HDC maskDc = CreateCompatibleDC(screenDc);
+                        if (maskDc) {
+                            void* maskBits = nullptr;
+                            HBITMAP hMaskDib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &maskBits, nullptr, 0);
+                            if (hMaskDib && maskBits) {
+                                std::memset(maskBits, 0xFF, totalBytes);
+                                HGDIOBJ oldMask = SelectObject(maskDc, hMaskDib);
+                                if (DrawIconEx(maskDc, 0, 0, hIcon, mW, mH, 0, nullptr, DI_MASK)) {
+                                    GdiFlush();
+                                    const auto* mpx = static_cast<const uint8_t*>(maskBits);
+                                    for (size_t i = 0; i < totalBytes; i += 4u) {
+                                        const bool transparent = (mpx[i] != 0 && mpx[i + 1] != 0 && mpx[i + 2] != 0);
+                                        outBgra[i + 3] = transparent ? 0u : 255u;
+                                    }
+                                    maskApplied = true;
+                                }
+                                SelectObject(maskDc, oldMask);
+                                DeleteObject(hMaskDib);
+                            }
+                            DeleteDC(maskDc);
+                        }
+                    }
+                }
+                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            }
+            if (!maskApplied) {
+                for (size_t i = 0; i < totalBytes; i += 4u) {
+                    if (outBgra[i] != 0 || outBgra[i + 1] != 0 || outBgra[i + 2] != 0) {
+                        outBgra[i + 3] = 255u;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < totalBytes; i += 4u) {
+            if (outBgra[i + 3] != 0) {
+                ok = true;
+                break;
+            }
+        }
+    }
+
+    SelectObject(memDc, oldObj);
+    DeleteObject(hDib);
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+    if (!ok) outBgra.clear();
+    return ok;
+}
+
+class WindowIconPngCache {
+public:
+    static constexpr size_t kMaxEntries = 128u;
+
+    bool get(const std::string& key, std::vector<uint8_t>& outPng) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        auto it = m_map.find(key);
+        if (it == m_map.end()) return false;
+        m_lru.splice(m_lru.begin(), m_lru, it->second.lruIt);
+        outPng = it->second.png;
+        return !outPng.empty();
+    }
+
+    void put(const std::string& key, const std::vector<uint8_t>& png) {
+        if (key.empty() || png.empty()) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        auto it = m_map.find(key);
+        if (it != m_map.end()) {
+            it->second.png = png;
+            m_lru.splice(m_lru.begin(), m_lru, it->second.lruIt);
+            return;
+        }
+        if (m_lru.size() >= kMaxEntries) {
+            const std::string evictKey = m_lru.back();
+            m_lru.pop_back();
+            m_map.erase(evictKey);
+        }
+        m_lru.push_front(key);
+        m_map.emplace(key, Entry{ png, m_lru.begin() });
+    }
+
+private:
+    struct Entry {
+        std::vector<uint8_t> png;
+        std::list<std::string>::iterator lruIt;
+    };
+    std::mutex m_mtx;
+    std::list<std::string> m_lru;
+    std::unordered_map<std::string, Entry> m_map;
+};
+
+inline WindowIconPngCache& icon_png_cache() {
+    static WindowIconPngCache cache;
+    return cache;
+}
+
+inline RECT query_visible_window_rect(HWND hwnd) {
+    RECT rc{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+        GetWindowRect(hwnd, &rc);
+    }
+    return rc;
+}
+
+} // namespace window_tools_detail
+
+inline bool extract_window_icon_png(HWND hwnd, int targetPx, std::vector<uint8_t>& outPng) {
+    outPng.clear();
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    targetPx = std::clamp(targetPx, 32, 128);
+
+    DWORD effectivePid = 0;
+    const std::wstring exePathW = window_tools_detail::resolve_window_exe_path_w(hwnd, effectivePid);
+    const std::wstring aumidW = window_tools_detail::resolve_window_aumid_w(hwnd, effectivePid);
+
+    HICON hPerWindowIcon = nullptr;
+    DWORD_PTR msgRes = 0;
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 35, &msgRes) && msgRes != 0) {
+        hPerWindowIcon = reinterpret_cast<HICON>(msgRes);
+    }
+
+    std::string cacheKey;
+    if (hPerWindowIcon) {
+        cacheKey = "hicon:" + std::to_string(reinterpret_cast<uintptr_t>(hPerWindowIcon)) +
+                   "|" + std::to_string(targetPx);
+    } else if (!aumidW.empty()) {
+        cacheKey = "aumid:" + wide_to_utf8(window_tools_detail::to_lower_wide(aumidW)) +
+                   "|" + std::to_string(targetPx);
+    } else if (!exePathW.empty()) {
+        cacheKey = "exe:" + wide_to_utf8(window_tools_detail::to_lower_wide(exePathW)) +
+                   "|" + std::to_string(targetPx);
+    }
+    if (!cacheKey.empty() && window_tools_detail::icon_png_cache().get(cacheKey, outPng)) {
+        return true;
+    }
+
+    auto tryRender = [&](HICON hIcon, bool ownsIcon) -> bool {
+        if (!hIcon) return false;
+        std::vector<uint8_t> bgra;
+        bool ok = window_tools_detail::render_hicon_to_topdown_bgra(hIcon, targetPx, bgra);
+        if (ownsIcon) DestroyIcon(hIcon);
+        if (!ok) return false;
+        return encode_bgra_to_png_bytes(targetPx, targetPx, bgra.data(), true, outPng);
+    };
+
+    bool ok = false;
+    // 1. Per-window ICON_BIG
+    if (hPerWindowIcon) {
+        ok = tryRender(hPerWindowIcon, false);
+    }
+    // 2. UWP / MSIX / Store app high-res icon via shell:AppsFolder\<AUMID>
+    if (!ok && !aumidW.empty()) {
+        ok = window_tools_detail::extract_shell_parsing_name_icon_png(
+            L"shell:AppsFolder\\" + aumidW, targetPx, outPng);
+    }
+    // 3. Native targetPx icon from EXE resources (crisp 64x64+)
+    if (!ok && !exePathW.empty()) {
+        HICON hExtracted = nullptr;
+        UINT iconId = 0;
+        UINT extracted = PrivateExtractIconsW(exePathW.c_str(), 0, targetPx, targetPx, &hExtracted, &iconId, 1, LR_DEFAULTCOLOR);
+        if (extracted >= 1 && hExtracted) {
+            ok = tryRender(hExtracted, true);
+        }
+    }
+    // 4. Window class large icon
+    if (!ok) {
+        HICON hCls = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICON));
+        if (hCls) ok = tryRender(hCls, false);
+    }
+    // 5. Shell item / file icon fallback
+    if (!ok && !exePathW.empty()) {
+        ok = window_tools_detail::extract_shell_parsing_name_icon_png(exePathW, targetPx, outPng);
+    }
+    if (!ok && !exePathW.empty()) {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(exePathW.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+            ok = tryRender(sfi.hIcon, true);
+        }
+    }
+    // 6. Small icon fallbacks
+    if (!ok) {
+        DWORD_PTR smRes = 0;
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 35, &smRes) && smRes != 0) {
+            ok = tryRender(reinterpret_cast<HICON>(smRes), false);
+        }
+    }
+    if (!ok) {
+        DWORD_PTR smRes = 0;
+        if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 35, &smRes) && smRes != 0) {
+            ok = tryRender(reinterpret_cast<HICON>(smRes), false);
+        }
+    }
+    if (!ok) {
+        HICON hClsSm = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd, GCLP_HICONSM));
+        if (hClsSm) ok = tryRender(hClsSm, false);
+    }
+
+    if (ok && !cacheKey.empty()) {
+        window_tools_detail::icon_png_cache().put(cacheKey, outPng);
+    }
+    return ok;
+}
+
+namespace window_tools_detail {
+
+inline std::wstring utf8_to_wide_local(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+inline std::wstring strip_pinned_and_running_suffix_w(std::wstring raw) {
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t' || raw.back() == L'\r' || raw.back() == L'\n')) {
+        raw.pop_back();
+    }
+    static const wchar_t* kTrailingTokens[] = {
+        L" 固定済み",
+        L" - 固定済み",
+        L", 固定済み",
+        L" - Pinned",
+        L", Pinned",
+        L", pinned",
+        L" - pinned",
+        L" Pinned"
+    };
+    for (const wchar_t* tok : kTrailingTokens) {
+        std::wstring t(tok);
+        if (raw.size() > t.size() && raw.compare(raw.size() - t.size(), t.size(), t) == 0) {
+            raw.resize(raw.size() - t.size());
+            break;
+        }
+    }
+    size_t dashPos = raw.find(L" - ");
+    if (dashPos != std::wstring::npos && dashPos > 0) {
+        raw.resize(dashPos);
+    }
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) {
+        raw.pop_back();
+    }
+    return raw;
+}
+
+inline std::wstring resolve_taskbar_appid_exe_or_target_w(const std::wstring& appIdW) {
+    if (appIdW.empty()) return {};
+    if (appIdW.size() >= 38 && appIdW[0] == L'{') {
+        size_t closeBrace = appIdW.find(L'}');
+        if (closeBrace == 37) {
+            std::wstring guidStr = appIdW.substr(0, 38);
+            KNOWNFOLDERID kfid{};
+            if (SUCCEEDED(IIDFromString(guidStr.c_str(), &kfid))) {
+                PWSTR baseDir = nullptr;
+                if (SUCCEEDED(SHGetKnownFolderPath(kfid, 0, nullptr, &baseDir)) && baseDir) {
+                    std::wstring full(baseDir);
+                    CoTaskMemFree(baseDir);
+                    if (closeBrace + 1 < appIdW.size()) {
+                        std::wstring rest = appIdW.substr(closeBrace + 1);
+                        if (!full.empty() && full.back() != L'\\' && !rest.empty() && rest[0] != L'\\') {
+                            full.push_back(L'\\');
+                        }
+                        full += rest;
+                    }
+                    if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        return full;
+                    }
+                }
+            }
+        }
+    }
+    if (appIdW.size() >= 3 && std::iswalpha(appIdW[0]) && appIdW[1] == L':' && (appIdW[2] == L'\\' || appIdW[2] == L'/')) {
+        if (GetFileAttributesW(appIdW.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return appIdW;
+        }
+    }
+    return {};
+}
+
+inline std::wstring query_parsing_name_aumid_w(const std::wstring& parsingPathW) {
+    if (parsingPathW.empty()) return {};
+    winrt::com_ptr<IPropertyStore> pps;
+    if (FAILED(SHGetPropertyStoreFromParsingName(parsingPathW.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(pps.put()))) || !pps) {
+        return {};
+    }
+    static const PROPERTYKEY kPkeyAppUserModelId = {
+        {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        5
+    };
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    std::wstring out;
+    if (SUCCEEDED(pps->GetValue(kPkeyAppUserModelId, &pv))) {
+        if ((pv.vt == VT_LPWSTR || pv.vt == VT_BSTR) && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+            out = pv.pwszVal;
+        }
+    }
+    PropVariantClear(&pv);
+    return out;
+}
+
+inline std::wstring find_pinned_taskbar_lnk_for_app_w(
+    const std::wstring& appIdW,
+    const std::wstring& fallbackNameW,
+    std::wstring& outStemName
+) {
+    outStemName.clear();
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+    struct CoGuard {
+        bool active;
+        ~CoGuard() { if (active) CoUninitialize(); }
+    } guard{ needUninit };
+
+    PWSTR roaming = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming)) || !roaming) {
+        return {};
+    }
+    std::wstring dir(roaming);
+    CoTaskMemFree(roaming);
+    dir += L"\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*.lnk").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return {};
+
+    const std::wstring targetAppLower = to_lower_wide(appIdW);
+    const std::wstring cleanNameLower = to_lower_wide(strip_pinned_and_running_suffix_w(fallbackNameW));
+    std::wstring fallbackMatchPath;
+    std::wstring fallbackMatchStem;
+    std::wstring exactMatchPath;
+    std::wstring exactMatchStem;
+
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring fname(fd.cFileName);
+        if (fname.size() <= 4) continue;
+        std::wstring stem = fname.substr(0, fname.size() - 4);
+        std::wstring fullPath = dir + L"\\" + fname;
+
+        if (!targetAppLower.empty()) {
+            std::wstring lnkAumid = to_lower_wide(query_parsing_name_aumid_w(fullPath));
+            if (!lnkAumid.empty() && lnkAumid == targetAppLower) {
+                exactMatchPath = fullPath;
+                exactMatchStem = stem;
+                break;
+            }
+        }
+        std::wstring stemLower = to_lower_wide(stem);
+        if (fallbackMatchPath.empty() && !cleanNameLower.empty() &&
+            (stemLower == cleanNameLower ||
+             (cleanNameLower.size() >= 3 && stemLower.find(cleanNameLower) != std::wstring::npos) ||
+             (stemLower.size() >= 3 && cleanNameLower.find(stemLower) != std::wstring::npos))) {
+            fallbackMatchPath = fullPath;
+            fallbackMatchStem = stem;
+        }
+    } while (FindNextFileW(hFind, &fd));
+
+    FindClose(hFind);
+    if (!exactMatchPath.empty()) {
+        outStemName = exactMatchStem;
+        return exactMatchPath;
+    }
+    if (!fallbackMatchPath.empty()) {
+        outStemName = fallbackMatchStem;
+        return fallbackMatchPath;
+    }
+    return {};
+}
+
+inline std::wstring query_shell_display_name_w(const std::wstring& parsingNameW) {
+    if (parsingNameW.empty()) return {};
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+    struct CoGuard {
+        bool active;
+        ~CoGuard() { if (active) CoUninitialize(); }
+    } guard{ needUninit };
+
+    winrt::com_ptr<IShellItem> item;
+    if (FAILED(SHCreateItemFromParsingName(parsingNameW.c_str(), nullptr, IID_PPV_ARGS(item.put()))) || !item) {
+        return {};
+    }
+    PWSTR name = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) || !name) {
+        return {};
+    }
+    std::wstring out(name);
+    CoTaskMemFree(name);
+    return out;
+}
+
+inline std::wstring normalize_alnum_lower_w(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (std::iswalnum(ch)) {
+            out.push_back(static_cast<wchar_t>(std::towlower(ch)));
+        }
+    }
+    return out;
+}
+
+} // namespace window_tools_detail
+
+inline bool does_window_match_taskbar_appid(
+    HWND hwnd,
+    const std::string& winProcName,
+    const std::string& appIdUtf8
+) {
+    if (appIdUtf8.empty()) return false;
+    const std::wstring appIdW = window_tools_detail::utf8_to_wide_local(appIdUtf8);
+    const std::wstring appIdLower = window_tools_detail::to_lower_wide(appIdW);
+    const std::string procLower = ascii_lower_copy(winProcName);
+
+    if (hwnd && IsWindow(hwnd)) {
+        DWORD effPid = 0;
+        window_tools_detail::resolve_window_exe_path_w(hwnd, effPid);
+        std::wstring winAumid = window_tools_detail::to_lower_wide(
+            window_tools_detail::resolve_window_aumid_w(hwnd, effPid));
+        if (!winAumid.empty() && winAumid == appIdLower) {
+            return true;
+        }
+        if (appIdLower == L"microsoft.windows.explorer") {
+            wchar_t cls[64]{};
+            GetClassNameW(hwnd, cls, 64);
+            if (_wcsicmp(cls, L"CabinetWClass") == 0 && procLower == "explorer.exe") {
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if (procLower.empty()) return false;
+    std::string procStem = procLower;
+    if (procStem.size() > 4 && procStem.compare(procStem.size() - 4, 4, ".exe") == 0) {
+        procStem.resize(procStem.size() - 4);
+    }
+
+    std::wstring expanded = window_tools_detail::resolve_taskbar_appid_exe_or_target_w(appIdW);
+    if (!expanded.empty()) {
+        std::string expBase = ascii_lower_copy(wide_to_utf8(window_tools_detail::wide_basename(expanded)));
+        if (expBase == procLower) return true;
+    }
+
+    // Check common appId shapes: "Chrome", "electron.app.Obsidian", "...\Foo.exe"
+    std::string appIdLowerUtf8 = ascii_lower_copy(appIdUtf8);
+    if (appIdLowerUtf8 == procStem || appIdLowerUtf8 == procLower) return true;
+    if (appIdLowerUtf8 == "chrome" && procLower == "chrome.exe") return true;
+    if (appIdLowerUtf8 == "mse" && procLower == "msedge.exe") return true;
+    size_t lastSlash = appIdLowerUtf8.find_last_of("\\/");
+    if (lastSlash != std::string::npos && appIdLowerUtf8.substr(lastSlash + 1) == procLower) {
+        return true;
+    }
+    const std::string electronPrefix = "electron.app.";
+    if (appIdLowerUtf8.rfind(electronPrefix, 0) == 0) {
+        std::string tail = appIdLowerUtf8.substr(electronPrefix.size());
+        if (tail == procStem) return true;
+    }
+    return false;
+}
+
+inline std::string resolve_clean_taskbar_app_name(
+    const std::string& appIdUtf8,
+    const std::string& rawUiaNameUtf8
+) {
+    static std::mutex cacheMtx;
+    static std::unordered_map<std::string, std::string> nameCache;
+    const std::string cacheKey = appIdUtf8 + "\x1f" + rawUiaNameUtf8;
+    {
+        std::lock_guard<std::mutex> lock(cacheMtx);
+        auto it = nameCache.find(cacheKey);
+        if (it != nameCache.end()) return it->second;
+    }
+
+    const std::wstring appIdW = window_tools_detail::utf8_to_wide_local(appIdUtf8);
+    const std::wstring rawNameW = window_tools_detail::utf8_to_wide_local(rawUiaNameUtf8);
+    std::wstring resolvedW;
+
+    if (!appIdW.empty()) {
+        resolvedW = window_tools_detail::query_shell_display_name_w(L"shell:AppsFolder\\" + appIdW);
+        if (resolvedW.empty()) {
+            std::wstring exePath = window_tools_detail::resolve_taskbar_appid_exe_or_target_w(appIdW);
+            if (!exePath.empty()) {
+                std::wstring base = window_tools_detail::wide_basename(exePath);
+                if (base.size() > 4 && _wcsicmp(base.c_str() + base.size() - 4, L".exe") == 0) {
+                    base.resize(base.size() - 4);
+                }
+                resolvedW = base;
+            }
+        }
+    }
+    if (resolvedW.empty()) {
+        std::wstring lnkStem;
+        if (!window_tools_detail::find_pinned_taskbar_lnk_for_app_w(appIdW, rawNameW, lnkStem).empty() && !lnkStem.empty()) {
+            resolvedW = lnkStem;
+        }
+    }
+    if (resolvedW.empty()) {
+        resolvedW = window_tools_detail::strip_pinned_and_running_suffix_w(rawNameW);
+    }
+    if (resolvedW.empty()) {
+        resolvedW = rawNameW;
+    }
+
+    std::string result = wide_to_utf8(resolvedW);
+    if (!result.empty()) {
+        std::lock_guard<std::mutex> lock(cacheMtx);
+        if (nameCache.size() >= 128u) nameCache.clear();
+        nameCache[cacheKey] = result;
+    }
+    return result;
+}
+
+inline bool extract_taskbar_app_icon_png(
+    const std::string& appIdUtf8,
+    const std::string& fallbackNameUtf8,
+    int targetPx,
+    std::vector<uint8_t>& outPng
+) {
+    outPng.clear();
+    if (appIdUtf8.empty() && fallbackNameUtf8.empty()) return false;
+    targetPx = std::clamp(targetPx, 24, 128);
+
+    const std::string cacheKey = "taskbar:" + ascii_lower_copy(appIdUtf8) + ":" + std::to_string(targetPx);
+    if (window_tools_detail::icon_png_cache().get(cacheKey, outPng)) {
+        return true;
+    }
+
+    const std::wstring appIdW = window_tools_detail::utf8_to_wide_local(appIdUtf8);
+    const std::wstring fallbackNameW = window_tools_detail::utf8_to_wide_local(fallbackNameUtf8);
+    bool ok = false;
+
+    // 1. shell:AppsFolder\<app_id>
+    if (!ok && !appIdW.empty()) {
+        ok = window_tools_detail::extract_shell_parsing_name_icon_png(L"shell:AppsFolder\\" + appIdW, targetPx, outPng);
+    }
+
+    // 2. Expanded {KNOWNFOLDER_GUID}\subpath or direct file path
+    if (!ok && !appIdW.empty()) {
+        std::wstring expanded = window_tools_detail::resolve_taskbar_appid_exe_or_target_w(appIdW);
+        if (!expanded.empty()) {
+            HICON hExtracted = nullptr;
+            UINT iconId = 0;
+            if (PrivateExtractIconsW(expanded.c_str(), 0, targetPx, targetPx, &hExtracted, &iconId, 1, LR_DEFAULTCOLOR) >= 1 && hExtracted) {
+                std::vector<uint8_t> bgra;
+                if (window_tools_detail::render_hicon_to_topdown_bgra(hExtracted, targetPx, bgra)) {
+                    ok = encode_bgra_to_png_bytes(targetPx, targetPx, bgra.data(), true, outPng);
+                }
+                DestroyIcon(hExtracted);
+            }
+            if (!ok) {
+                ok = window_tools_detail::extract_shell_parsing_name_icon_png(expanded, targetPx, outPng);
+            }
+        }
+    }
+
+    // 3. User Pinned TaskBar *.lnk matched by PKEY_AppUserModel_ID or filename stem
+    if (!ok) {
+        std::wstring lnkStem;
+        std::wstring lnkPath = window_tools_detail::find_pinned_taskbar_lnk_for_app_w(appIdW, fallbackNameW, lnkStem);
+        if (!lnkPath.empty()) {
+            ok = window_tools_detail::extract_shell_parsing_name_icon_png(lnkPath, targetPx, outPng);
+            if (!ok) {
+                SHFILEINFOW sfi{};
+                if (SHGetFileInfoW(lnkPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+                    std::vector<uint8_t> bgra;
+                    if (window_tools_detail::render_hicon_to_topdown_bgra(sfi.hIcon, targetPx, bgra)) {
+                        ok = encode_bgra_to_png_bytes(targetPx, targetPx, bgra.data(), true, outPng);
+                    }
+                    DestroyIcon(sfi.hIcon);
+                }
+            }
+        }
+    }
+
+    // 4. Running top-level window matching app_id
+    if (!ok && !appIdUtf8.empty()) {
+        struct MatchCtx {
+            std::string appId;
+            HWND found = nullptr;
+        } ctx{ appIdUtf8, nullptr };
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<MatchCtx*>(lp);
+            if (!IsWindowVisible(hwnd)) return TRUE;
+            std::string proc = get_process_basename(hwnd);
+            if (does_window_match_taskbar_appid(hwnd, proc, c->appId)) {
+                c->found = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        if (ctx.found) {
+            ok = extract_window_icon_png(ctx.found, targetPx, outPng);
+        }
+    }
+
+    if (ok && !outPng.empty()) {
+        window_tools_detail::icon_png_cache().put(cacheKey, outPng);
+    }
+    return ok;
+}
+
+inline void compute_proportional_window_target_size(
+    int reqW,
+    int reqH,
+    int minVisW,
+    int minVisH,
+    int maxVisW,
+    int maxVisH,
+    int& outTargetW,
+    int& outTargetH
+) {
+    const int safeMinW = std::clamp(minVisW, 160, 3840);
+    const int safeMinH = std::clamp(minVisH, 120, 2160);
+    const int safeMaxW = std::max(safeMinW, std::min(maxVisW, 3840));
+    const int safeMaxH = std::max(safeMinH, std::min(maxVisH, 2160));
+
+    double w = static_cast<double>(std::max(1, reqW));
+    double h = static_cast<double>(std::max(1, reqH));
+
+    // 1. Scale down proportionally when exceeding monitor/MAXTRACK bounds.
+    if (w > safeMaxW || h > safeMaxH) {
+        const double down = std::min(static_cast<double>(safeMaxW) / w, static_cast<double>(safeMaxH) / h);
+        w *= down;
+        h *= down;
+    }
+    // 2. Scale up proportionally when below MINTRACK bounds (preserving user aspect ratio if it fits).
+    if (w < safeMinW || h < safeMinH) {
+        const double up = std::max(static_cast<double>(safeMinW) / w, static_cast<double>(safeMinH) / h);
+        if (w * up <= safeMaxW + 0.5 && h * up <= safeMaxH + 0.5) {
+            w *= up;
+            h *= up;
+        } else {
+            const double partialUp = std::max(1.0, std::min(static_cast<double>(safeMaxW) / w, static_cast<double>(safeMaxH) / h));
+            w = std::clamp(w * partialUp, static_cast<double>(safeMinW), static_cast<double>(safeMaxW));
+            h = std::clamp(h * partialUp, static_cast<double>(safeMinH), static_cast<double>(safeMaxH));
+        }
+    }
+
+    int rw = (static_cast<int>(std::lround(w)) + 1) & ~1;
+    int rh = (static_cast<int>(std::lround(h)) + 1) & ~1;
+    const int evenMinW = (safeMinW + 1) & ~1;
+    const int evenMinH = (safeMinH + 1) & ~1;
+    const int evenMaxW = std::max(evenMinW, safeMaxW & ~1);
+    const int evenMaxH = std::max(evenMinH, safeMaxH & ~1);
+    outTargetW = std::clamp(rw, evenMinW, evenMaxW);
+    outTargetH = std::clamp(rh, evenMinH, evenMaxH);
+}
+
+inline bool resize_app_window(
+    HWND hwnd,
+    int reqW,
+    int reqH,
+    int& outW,
+    int& outH,
+    bool& outChanged,
+    bool& outResizable,
+    std::string& outErr,
+    bool rejectSelfProcess = true
+) {
+    outW = 0;
+    outH = 0;
+    outChanged = false;
+    outResizable = false;
+    outErr.clear();
+
+    if (!hwnd || !IsWindow(hwnd)) {
+        outErr = "invalid_window";
+        return false;
+    }
+    if (rejectSelfProcess) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId()) {
+            outErr = "invalid_window";
+            return false;
+        }
+    }
+
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    outResizable = (style & WS_THICKFRAME) != 0;
+
+    RECT visBefore = window_tools_detail::query_visible_window_rect(hwnd);
+    const int beforeW = visBefore.right - visBefore.left;
+    const int beforeH = visBefore.bottom - visBefore.top;
+    if (!outResizable) {
+        outW = beforeW;
+        outH = beforeH;
+        outChanged = false;
+        return true;
+    }
+
+    if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+        Sleep(15);
+        visBefore = window_tools_detail::query_visible_window_rect(hwnd);
+    }
+
+    RECT outerRc{};
+    GetWindowRect(hwnd, &outerRc);
+    RECT visRc = window_tools_detail::query_visible_window_rect(hwnd);
+    const int curVisW = visRc.right - visRc.left;
+    const int curVisH = visRc.bottom - visRc.top;
+    const int padW = std::clamp<int>((outerRc.right - outerRc.left) - curVisW, 0, 64);
+    const int padH = std::clamp<int>((outerRc.bottom - outerRc.top) - curVisH, 0, 64);
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    const bool haveMonInfo = (hmon != nullptr) && GetMonitorInfoW(hmon, &mi) &&
+        (mi.rcWork.right > mi.rcWork.left) && (mi.rcWork.bottom > mi.rcWork.top);
+    const int workW = haveMonInfo ? static_cast<int>(mi.rcWork.right - mi.rcWork.left) : 3840;
+    const int workH = haveMonInfo ? static_cast<int>(mi.rcWork.bottom - mi.rcWork.top) : 2160;
+
+    MINMAXINFO mmi{};
+    mmi.ptMinTrackSize.x = std::max<LONG>(240, GetSystemMetrics(SM_CXMINTRACK));
+    mmi.ptMinTrackSize.y = std::max<LONG>(180, GetSystemMetrics(SM_CYMINTRACK));
+    mmi.ptMaxTrackSize.x = std::max<LONG>(workW + padW, GetSystemMetrics(SM_CXMAXTRACK));
+    mmi.ptMaxTrackSize.y = std::max<LONG>(workH + padH, GetSystemMetrics(SM_CYMAXTRACK));
+    DWORD_PTR mmiResult = 0;
+    SendMessageTimeoutW(
+        hwnd,
+        WM_GETMINMAXINFO,
+        0,
+        reinterpret_cast<LPARAM>(&mmi),
+        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+        80,
+        &mmiResult
+    );
+
+    const int minVisW = std::clamp<int>(static_cast<int>(mmi.ptMinTrackSize.x) - padW, 240, std::max(240, workW));
+    const int minVisH = std::clamp<int>(static_cast<int>(mmi.ptMinTrackSize.y) - padH, 180, std::max(180, workH));
+    const int maxVisW = std::clamp<int>(std::min<int>(static_cast<int>(mmi.ptMaxTrackSize.x) - padW, workW), minVisW, 3840);
+    const int maxVisH = std::clamp<int>(std::min<int>(static_cast<int>(mmi.ptMaxTrackSize.y) - padH, workH), minVisH, 2160);
+
+    int targetW = 0;
+    int targetH = 0;
+    compute_proportional_window_target_size(reqW, reqH, minVisW, minVisH, maxVisW, maxVisH, targetW, targetH);
+
+    bool needMove = false;
+    int newOuterX = outerRc.left;
+    int newOuterY = outerRc.top;
+    if (haveMonInfo &&
+        (visRc.left < mi.rcWork.left ||
+         visRc.top < mi.rcWork.top ||
+         visRc.left + targetW > mi.rcWork.right ||
+         visRc.top + targetH > mi.rcWork.bottom)) {
+        const int maxVisX = std::max<int>(static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - targetW);
+        const int maxVisY = std::max<int>(static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - targetH);
+        const int newVisX = std::clamp<int>(static_cast<int>(visRc.left), static_cast<int>(mi.rcWork.left), maxVisX);
+        const int newVisY = std::clamp<int>(static_cast<int>(visRc.top), static_cast<int>(mi.rcWork.top), maxVisY);
+        const int dxLeft = outerRc.left - visRc.left;
+        const int dyTop = outerRc.top - visRc.top;
+        newOuterX = newVisX + dxLeft;
+        newOuterY = newVisY + dyTop;
+        needMove = (newOuterX != outerRc.left || newOuterY != outerRc.top);
+    }
+
+    if (!needMove && std::abs(curVisW - targetW) <= 4 && std::abs(curVisH - targetH) <= 4) {
+        outW = curVisW;
+        outH = curVisH;
+        outChanged = false;
+        return true;
+    }
+
+    UINT swpFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if (!needMove) {
+        swpFlags |= SWP_NOMOVE;
+    }
+    const BOOL swpOk = SetWindowPos(
+        hwnd,
+        nullptr,
+        needMove ? newOuterX : 0,
+        needMove ? newOuterY : 0,
+        targetW + padW,
+        targetH + padH,
+        swpFlags
+    );
+    if (!swpOk) {
+        outErr = "set_window_pos_failed";
+        return false;
+    }
+
+    RECT visAfter = visRc;
+    int prevAw = curVisW;
+    int prevAh = curVisH;
+    int stableAfterChangeCount = 0;
+    for (int i = 0; i < 10; ++i) {
+        Sleep(15);
+        visAfter = window_tools_detail::query_visible_window_rect(hwnd);
+        const int aw = visAfter.right - visAfter.left;
+        const int ah = visAfter.bottom - visAfter.top;
+        if (std::abs(aw - targetW) <= 4 && std::abs(ah - targetH) <= 4) break;
+        if (aw != curVisW || ah != curVisH) {
+            if (aw == prevAw && ah == prevAh) {
+                if (++stableAfterChangeCount >= 1) break;
+            } else {
+                stableAfterChangeCount = 0;
+            }
+        }
+        prevAw = aw;
+        prevAh = ah;
+    }
+    outW = visAfter.right - visAfter.left;
+    outH = visAfter.bottom - visAfter.top;
+    outChanged = (outW != beforeW || outH != beforeH);
+    return true;
+}
+
+inline bool is_hwnd_belonging_to_target_window(HWND cand, HWND targetHwnd) {
+    if (!cand || !targetHwnd || !IsWindow(cand) || !IsWindow(targetHwnd)) return false;
+    if (cand == targetHwnd) return true;
+
+    HWND candRoot = GetAncestor(cand, GA_ROOT);
+    if (!candRoot) candRoot = cand;
+    if (candRoot == targetHwnd) return true;
+
+    HWND cur = candRoot;
+    for (int d = 0; d < 8 && cur; ++d) {
+        HWND owner = GetWindow(cur, GW_OWNER);
+        if (!owner) break;
+        HWND ownerRoot = GetAncestor(owner, GA_ROOT);
+        if (!ownerRoot) ownerRoot = owner;
+        if (owner == targetHwnd || ownerRoot == targetHwnd) return true;
+        if (ownerRoot != targetHwnd) return false;
+        cur = owner;
+    }
+
+    if (GetAncestor(candRoot, GA_ROOTOWNER) == targetHwnd) return true;
+
+    DWORD candPid = 0;
+    DWORD targetPid = 0;
+    GetWindowThreadProcessId(candRoot, &candPid);
+    GetWindowThreadProcessId(targetHwnd, &targetPid);
+    if (candPid != 0 && candPid == targetPid) {
+        wchar_t clsBuf[96]{};
+        if (GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+            if (_wcsicmp(clsBuf, L"#32768") == 0 ||
+                _wcsicmp(clsBuf, L"ComboLBox") == 0 ||
+                _wcsicmp(clsBuf, L"Auto-Suggest Dropdown") == 0 ||
+                _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
+                _wcsicmp(clsBuf, L"Xaml_WindowedPopupClass") == 0 ||
+                _wcsicmp(clsBuf, L"PopupHost") == 0 ||
+                _wcsicmp(clsBuf, L"Microsoft.UI.Content.PopupWindowSiteBridge") == 0) {
+                return true;
+            }
+        }
+        const LONG_PTR style = GetWindowLongPtrW(candRoot, GWL_STYLE);
+        const LONG_PTR exStyle = GetWindowLongPtrW(candRoot, GWL_EXSTYLE);
+        if (((style & WS_POPUP) != 0) &&
+            ((style & WS_THICKFRAME) == 0) &&
+            ((style & WS_CAPTION) == 0) &&
+            ((exStyle & WS_EX_APPWINDOW) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool is_benign_nonblocking_system_overlay(HWND candRoot) {
+    if (!candRoot || !IsWindow(candRoot)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(candRoot, &pid);
+    if (pid == GetCurrentProcessId()) return true;
+    wchar_t clsBuf[64]{};
+    if (GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+        if (_wcsicmp(clsBuf, L"IME") == 0 ||
+            _wcsicmp(clsBuf, L"MSCTFIME UI") == 0 ||
+            _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
+            _wcsicmp(clsBuf, L"CursorWindow") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool is_windows_shell_surface_window(HWND hw) {
+    if (!hw || !IsWindow(hw)) return false;
+    wchar_t clsBuf[96]{};
+    if (GetClassNameW(hw, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+        if (_wcsicmp(clsBuf, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(clsBuf, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(clsBuf, L"Progman") == 0 ||
+            _wcsicmp(clsBuf, L"WorkerW") == 0 ||
+            _wcsicmp(clsBuf, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(clsBuf, L"XamlExplorerHostIslandWindow") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool force_app_window_foreground_and_z_top(
+    HWND targetHwnd,
+    const POINT* optHitPt,
+    const std::function<bool(HWND)>& sysBridgeFocusFn,
+    bool ignoreSelfProcessOverlay = true
+) {
+    if (!targetHwnd || !IsWindow(targetHwnd)) return false;
+    if (IsIconic(targetHwnd)) {
+        ShowWindow(targetHwnd, SW_RESTORE);
+    }
+
+    POINT testPt{};
+    if (optHitPt) {
+        testPt = *optHitPt;
+    } else {
+        RECT visRc = window_tools_detail::query_visible_window_rect(targetHwnd);
+        testPt.x = (visRc.left + visRc.right) / 2;
+        testPt.y = (visRc.top + visRc.bottom) / 2;
+    }
+
+    auto checkTopAndFg = [&](bool& outFgOk, bool& outZOk, HWND& outHitRoot) -> bool {
+        HWND fg = GetForegroundWindow();
+        outFgOk = is_hwnd_belonging_to_target_window(fg, targetHwnd);
+        HWND hit = WindowFromPoint(testPt);
+        outHitRoot = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+        if (!outHitRoot) outHitRoot = hit;
+        const bool benign = outHitRoot && (
+            ignoreSelfProcessOverlay
+                ? is_benign_nonblocking_system_overlay(outHitRoot)
+                : false
+        );
+        outZOk = (!outHitRoot) || is_hwnd_belonging_to_target_window(hit, targetHwnd) || benign;
+        return outFgOk && outZOk;
+    };
+
+    bool fgOk = false;
+    bool zOk = false;
+    HWND hitRoot = nullptr;
+    if (checkTopAndFg(fgOk, zOk, hitRoot)) {
+        return true;
+    }
+
+    // Step A: Local Win32 promotion (fast path when ForegroundLock / UIPI allows it)
+    BringWindowToTop(targetHwnd);
+    SetWindowPos(targetHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(targetHwnd);
+    if (!checkTopAndFg(fgOk, zOk, hitRoot)) {
+        HWND fg = GetForegroundWindow();
+        const DWORD curTid = GetCurrentThreadId();
+        const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD targetTid = GetWindowThreadProcessId(targetHwnd, nullptr);
+        const bool attFg = (fgTid != 0 && fgTid != curTid) && (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+        const bool attTarget = (targetTid != 0 && targetTid != curTid && targetTid != fgTid) &&
+                               (AttachThreadInput(curTid, targetTid, TRUE) != FALSE);
+        BringWindowToTop(targetHwnd);
+        SetWindowPos(targetHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(targetHwnd);
+        SetActiveWindow(targetHwnd);
+        if (attTarget) AttachThreadInput(curTid, targetTid, FALSE);
+        if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
+    }
+
+    // Step B: SysBridge Session-1 SYSTEM fallback for ANY window (elevated or non-elevated)
+    if (!checkTopAndFg(fgOk, zOk, hitRoot) && sysBridgeFocusFn) {
+        sysBridgeFocusFn(targetHwnd);
+    }
+
+    // Step C: If a non-shell WS_EX_TOPMOST overlapping app window still occludes testPt, demote it
+    if (!checkTopAndFg(fgOk, zOk, hitRoot) && !zOk && hitRoot && IsWindow(hitRoot) &&
+        !is_hwnd_belonging_to_target_window(hitRoot, targetHwnd) &&
+        !(ignoreSelfProcessOverlay && is_benign_nonblocking_system_overlay(hitRoot)) &&
+        !is_windows_shell_surface_window(hitRoot)) {
+        const LONG_PTR hitEx = GetWindowLongPtrW(hitRoot, GWL_EXSTYLE);
+        const LONG_PTR tgtEx = GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE);
+        if ((hitEx & WS_EX_TOPMOST) != 0 && (tgtEx & WS_EX_TOPMOST) == 0) {
+            SetWindowPos(hitRoot, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(targetHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            if (!checkTopAndFg(fgOk, zOk, hitRoot) && sysBridgeFocusFn) {
+                sysBridgeFocusFn(targetHwnd);
+            }
+        }
+    }
+
+    return checkTopAndFg(fgOk, zOk, hitRoot) || fgOk;
+}
+
+} // namespace desk2xr

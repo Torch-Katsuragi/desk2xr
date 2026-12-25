@@ -37,6 +37,9 @@ inline constexpr uint16_t D2X_TYPE_GAMEPAD_STATE       = 1u;
 inline constexpr uint16_t D2X_TYPE_GAMEPAD_FEEDBACK    = 2u;
 inline constexpr uint16_t D2X_TYPE_CTRL_SET_WIN_H_HOOK = 1u;
 inline constexpr uint16_t D2X_TYPE_CTRL_OPEN_AURA_VOICE = 2u;
+inline constexpr uint16_t D2X_TYPE_CTRL_SHELL_VIEWPORT = 3u;
+inline constexpr uint16_t D2X_TYPE_CTRL_SECURE_DESKTOP = 4u;
+inline constexpr uint16_t D2X_TYPE_CTRL_WINDOWS_EPOCH  = 5u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_OK            = 0u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_VIGEM_MISSING = 1u;
 inline constexpr uint8_t  D2X_MOD_CTRL  = 0x01u;
@@ -58,6 +61,7 @@ inline constexpr uint8_t  D2X_ACT_TASK_VIEW    = 12u;
 inline constexpr uint8_t  D2X_ACT_ENTER        = 13u;
 inline constexpr uint8_t  D2X_ACT_BACKSPACE    = 14u;
 inline constexpr uint8_t  D2X_ACT_VOICE_TYPING = 15u;
+inline constexpr uint8_t  D2X_ACT_LOCK_PC      = 16u;
 inline constexpr size_t   D2X_V2_MAX_PAYLOAD = 256u;
 
 #pragma pack(push, 1)
@@ -146,6 +150,32 @@ struct D2xGamepadFeedbackPayload {
     uint8_t reserved[3];
 };
 static_assert(sizeof(D2xGamepadFeedbackPayload) == 8, "D2xGamepadFeedbackPayload must be 8 bytes");
+
+struct D2xShellViewportPayload {
+    uint16_t mon_w;
+    uint16_t mon_h;
+    uint16_t systray_l;
+    uint16_t systray_t;
+    uint16_t systray_r;
+    uint16_t systray_b;
+    uint16_t flyout_l;
+    uint16_t flyout_t;
+    uint16_t flyout_r;
+    uint16_t flyout_b;
+};
+static_assert(sizeof(D2xShellViewportPayload) == 20, "D2xShellViewportPayload must be 20 bytes");
+
+struct D2xSecureDesktopPayload {
+    uint8_t  active;
+    uint16_t primary_w;
+    uint16_t primary_h;
+};
+static_assert(sizeof(D2xSecureDesktopPayload) == 5, "D2xSecureDesktopPayload must be 5 bytes");
+
+struct D2xWindowsEpochPayload {
+    uint32_t epoch;
+};
+static_assert(sizeof(D2xWindowsEpochPayload) == 4, "D2xWindowsEpochPayload must be 4 bytes");
 #pragma pack(pop)
 
 inline bool hmac_sha256_bcrypt(

@@ -66,5 +66,18 @@ inline constexpr uint16_t KDV_FLAG_XRVIEW_EXCL_VALID       = 0x0080u;
 inline constexpr uint16_t KDV_FLAG_XRVIEW_AUDIO_PCM        = 0x0400u;
 // Control packet on /xr_view?mode=push: UTF-8 language code (e.g. "en", "ja", "zh-CN")
 inline constexpr uint16_t KDV_FLAG_XRVIEW_LANG_UTF8        = 0x0800u;
+// Set on /stream KDV1/KDV2 placeholder keepalive frames when Windows is on a
+// secure desktop (Winlogon / UAC) that SysBridge cannot currently capture.
+inline constexpr uint16_t KDV_FLAG_SECURE_DESKTOP_BLOCKED  = 0x1000u;
+// Set on /stream?type=shell&id=taskbar frames while Start Menu, Search,
+// Quick Settings, Notification Center, Jump List, or Tray popup is uncloaked.
+inline constexpr uint16_t KDV_FLAG_SHELL_FLYOUT_OPEN       = 0x2000u;
+// Set immediately on /stream KDV1/KDV2 frames whenever Windows is on a
+// secure desktop (Winlogon / UAC / Lock screen), regardless of whether
+// SysBridge is capturing it or the stream is a window/shell placeholder.
+inline constexpr uint16_t KDV_FLAG_SECURE_DESKTOP_ACTIVE   = 0x4000u;
+// Control packet (payload_len == 0) telling the client that an ephemeral
+// stream (shell:flyout or secure:desktop) has completed and must close now.
+inline constexpr uint16_t KDV_FLAG_EPHEMERAL_STREAM_CLOSE  = 0x8000u;
 
 } // namespace desk2xr

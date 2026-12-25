@@ -753,6 +753,13 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
         return;
     }
 
+    if (method == "POST" && path == "/api/system/lock") {
+        MutterDisplayManager::shared().releaseAllInputs();
+        bool ok = MutterDisplayManager::shared().lockWorkstation();
+        sendHttpJson(fd, 200, "OK", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"lock_failed\"}");
+        return;
+    }
+
     if (method == "POST" && path == "/api/display/add_virtual") {
         int w = jsonGetInt(bodyStr, "width", 1920);
         int h = jsonGetInt(bodyStr, "height", 1080);
@@ -1456,9 +1463,34 @@ void Desk2XRHttpServer::handleStreamSession(
     MutterDisplayManager::shared().cancelTouchSession(sid);
     MutterDisplayManager::shared().releaseAllInputs();
     if (discovery_) discovery_->unregisterUdpTarget(udpKey);
+    size_t remaining = 0;
     {
         std::lock_guard<std::mutex> lk(sessionsMu_);
         activeStops_.erase(sid);
+        remaining = activeStops_.size();
+    }
+    if (remaining == 0 && running_.load()) {
+        auto& mgr = MutterDisplayManager::shared();
+        if (mgr.isArOnlyMode() || mgr.isBlackoutEnabled()) {
+            std::thread([this]() {
+                std::this_thread::sleep_for(std::chrono::seconds(6));
+                if (!running_.load()) return;
+                if (activeSessionCount() > 0) return;
+                auto& dm = MutterDisplayManager::shared();
+                const bool wasBlackout = dm.isBlackoutEnabled();
+                const bool wasArOnly = dm.isArOnlyMode();
+                if (!wasBlackout && !wasArOnly) return;
+                if (wasBlackout) {
+                    dm.lockWorkstation();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                    dm.restoreOnExit();
+                } else {
+                    dm.restoreOnExit();
+                    dm.lockWorkstation();
+                }
+                HostLogger::shared().info("[security] Safety fallback restored displays and locked Linux session");
+            }).detach();
+        }
     }
     HostLogger::shared().info("[stream] END target=" + monitorId + " (" + clientIp + ")");
 }

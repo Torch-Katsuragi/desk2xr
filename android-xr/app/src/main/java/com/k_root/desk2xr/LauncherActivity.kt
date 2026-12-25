@@ -63,56 +63,65 @@ import kotlin.math.roundToInt
 open class LauncherActivity : AppCompatActivity() {
 
     companion object {
-        private const val FEEDBACK_FORM_JA_URL =
+        internal const val FEEDBACK_FORM_JA_URL =
             "https://docs.google.com/forms/d/e/1FAIpQLSeJwLOff_Mw5_TTG3bTZ2vJkb1cBo5um5NVtz4UeZhSwDbzmg/viewform"
-        private const val FEEDBACK_JA_ENTRY_VERSION = "entry.79499372"
-        private const val FEEDBACK_JA_ENTRY_DEVICE = "entry.521696023"
+        internal const val FEEDBACK_JA_ENTRY_VERSION = "entry.79499372"
+        internal const val FEEDBACK_JA_ENTRY_DEVICE = "entry.521696023"
 
-        private const val FEEDBACK_FORM_EN_URL =
+        internal const val FEEDBACK_FORM_EN_URL =
             "https://docs.google.com/forms/d/e/1FAIpQLSfGSQEjYxlTLvzw17uX5Wx_HCnBXY7O8FDvBhTRwJTWnrAsNw/viewform"
-        private const val FEEDBACK_EN_ENTRY_VERSION = "entry.279621763"
-        private const val FEEDBACK_EN_ENTRY_DEVICE = "entry.1021052179"
+        internal const val FEEDBACK_EN_ENTRY_VERSION = "entry.279621763"
+        internal const val FEEDBACK_EN_ENTRY_DEVICE = "entry.1021052179"
 
-        private const val GITHUB_ISSUES_URL = "https://github.com/Torch-Katsuragi/desk2xr/issues"
+        internal const val GITHUB_ISSUES_URL = "https://github.com/Torch-Katsuragi/desk2xr/issues"
         internal val INTERNAL_SUMMON_TOKEN: String = java.util.UUID.randomUUID().toString()
         internal const val EXTRA_INTERNAL_SUMMON_TOKEN = "internal_summon_token"
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var prefs: android.content.SharedPreferences
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    internal lateinit var prefs: android.content.SharedPreferences
 
-    private lateinit var hostTabsScroll: HorizontalScrollView
-    private var outerFrameView: FrameLayout? = null
-    private var fullSpaceChromeMenuHost: FrameLayout? = null
-    private lateinit var hostTabsRow: LinearLayout
-    private lateinit var appSettingsBtn: View
-    private lateinit var statusText: TextView
-    private lateinit var displayStageFrame: FrameLayout
-    private lateinit var displayCanvas: DisplayCanvasView
-    private lateinit var onboardingCard: LinearLayout
-    private lateinit var appSettingsPage: SettingsTwoPaneView
-    private lateinit var monitorSettingsOverlay: FrameLayout
-    private lateinit var monitorPreviewImage: ImageView
-    private lateinit var monitorSettingsCtrl: MonitorSettingsPageController
-    private lateinit var appWindowsToggleBtn: Button
-    private lateinit var appWindowsScroll: ScrollView
-    private lateinit var sourcesContainer: LinearLayout
-    private lateinit var btnAllMons: Button
-    private lateinit var modeBtn: Button
-    private lateinit var fullSpaceBtn: Button
-    private lateinit var addVirtMonBtn: Button
-    private lateinit var blackoutBtn: Button
-    private lateinit var presetsBtn: Button
-    private lateinit var xrViewBtn: Button
-    private lateinit var spkBtn: AudioIconButtonView
-    private lateinit var micBtn: AudioIconButtonView
-    private lateinit var pcKbDivider: View
-    private lateinit var pcKbBtn: Button
-    private lateinit var quickAdjustHud: QuickAdjustHudOverlay
-    private lateinit var initialSetupOverlay: InitialSetupOverlayView
-    private var devModeObserver: ContentObserver? = null
-    private var wirelessPairWatcherCleanup: (() -> Unit)? = null
-    private val fullSpaceListener: (Boolean) -> Unit = { _ ->
+    internal lateinit var hostTabsScroll: HorizontalScrollView
+    internal var outerFrameView: FrameLayout? = null
+    internal var fullSpaceChromeMenuHost: FrameLayout? = null
+    internal lateinit var hostTabsRow: LinearLayout
+    internal lateinit var appSettingsBtn: View
+    internal lateinit var statusText: TextView
+    internal lateinit var displayStageFrame: FrameLayout
+    internal lateinit var displayCanvas: DisplayCanvasView
+    internal lateinit var stageHeaderBar: LinearLayout
+    internal lateinit var stageTabMonitorsBtn: Button
+    internal lateinit var stageTabAppsBtn: Button
+    internal lateinit var appGridHoverInfoView: TextView
+    internal lateinit var stageHeaderFlexSpacer: View
+    internal lateinit var appGridRefreshBtn: Button
+    internal lateinit var appIconGrid: AppWindowIconGridView
+    internal lateinit var embeddedTaskbarDock: EmbeddedTaskbarDockView
+    internal lateinit var onboardingCard: LinearLayout
+    internal lateinit var appSettingsPage: SettingsTwoPaneView
+    internal lateinit var monitorSettingsOverlay: FrameLayout
+    internal lateinit var monitorPreviewImage: ImageView
+    internal lateinit var monitorSettingsCtrl: MonitorSettingsPageController
+    internal lateinit var btnAllMons: Button
+    internal lateinit var modeBtn: Button
+    internal lateinit var modeBtnSpacer: View
+    internal lateinit var fullSpaceBtn: Button
+    internal lateinit var addVirtMonBtn: Button
+    internal lateinit var addVirtMonBtnSpacer: View
+    internal lateinit var blackoutBtn: Button
+    internal lateinit var blackoutBtnSpacer: View
+    internal lateinit var lockPcBtn: Button
+    internal lateinit var presetsBtn: Button
+    internal lateinit var xrViewBtn: Button
+    internal lateinit var spkBtn: AudioIconButtonView
+    internal lateinit var micBtn: AudioIconButtonView
+    internal lateinit var pcKbDivider: View
+    internal lateinit var pcKbBtn: Button
+    internal lateinit var quickAdjustHud: QuickAdjustHudOverlay
+    internal lateinit var initialSetupOverlay: InitialSetupOverlayView
+    internal var devModeObserver: ContentObserver? = null
+    internal var wirelessPairWatcherCleanup: (() -> Unit)? = null
+    internal val fullSpaceListener: (Boolean) -> Unit = { _ ->
         updateFullSpaceControlUi()
         onGroupPlacementStateChanged()
     }
@@ -125,52 +134,64 @@ open class LauncherActivity : AppCompatActivity() {
 
     internal fun currentDisplayStateForHost(hostKey: String): DisplayState? =
         if (hostKey.isNotEmpty() && hostKey == currentHostKey()) lastDisplayState else null
-    private lateinit var hostUpdateBanner: LinearLayout
-    private lateinit var hostUpdateBannerText: TextView
-    private lateinit var hostUpdateActionBtn: Button
-    private lateinit var hostSetupBanner: LinearLayout
-    private lateinit var hostSetupBannerText: TextView
-    private lateinit var hostSetupActionBtn: Button
-    private var currentHostSetupAction: String = ""
-    private val dismissedHostSetupIssues = HashSet<String>()
-    private lateinit var appUpdateBanner: LinearLayout
-    private lateinit var appUpdateBannerText: TextView
-    private lateinit var appUpdateActionBtn: Button
-    private var dismissedAppUpdateVer: String = ""
-    private var dismissedPlayUpdateVersionCode: Int = -1
-    private var appUpdateManager: AppUpdateManager? = null
-    private var playAvailableUpdateInfo: AppUpdateInfo? = null
+    internal lateinit var hostUpdateBanner: LinearLayout
+    internal lateinit var hostUpdateBannerText: TextView
+    internal lateinit var hostUpdateActionBtn: Button
+    internal lateinit var hostSetupBanner: LinearLayout
+    internal lateinit var hostSetupBannerText: TextView
+    internal lateinit var hostSetupActionBtn: Button
+    internal var currentHostSetupAction: String = ""
+    internal val dismissedHostSetupIssues = HashSet<String>()
+    internal lateinit var appUpdateBanner: LinearLayout
+    internal lateinit var appUpdateBannerText: TextView
+    internal lateinit var appUpdateActionBtn: Button
+    internal var dismissedAppUpdateVer: String = ""
+    internal var dismissedPlayUpdateVersionCode: Int = -1
+    internal var appUpdateManager: AppUpdateManager? = null
+    internal var playAvailableUpdateInfo: AppUpdateInfo? = null
     @Volatile
-    private var githubLatestReleaseVer: String = ""
-    private var lastGithubReleaseCheckMs: Long = 0L
+    internal var githubLatestReleaseVer: String = ""
+    internal var lastGithubReleaseCheckMs: Long = 0L
 
-    private var selectedBitrateMbps = 50
-    private var selectedFps = 72
-    private var selectedCodec = "hevc10"
-    private var lastMonitors: List<MonitorItem> = emptyList()
-    private val knownMonitorsByHost = java.util.concurrent.ConcurrentHashMap<String, List<MonitorItem>>()
-    private var lastSources: SourcesResult? = null
-    private var currentHost: DiscoveredHost? = null
-    private var discoveredHosts: List<DiscoveredHost> = emptyList()
-    private var lastConnectedIp: String = ""
-    private var lastDisplayState: DisplayState? = null
-    private var hostUpdateStatus: HostUpdateStatus = HostUpdateStatus()
-    private var isHostUpdatePolling = false
-    private var userInitiatedUpdateHostKey: String = ""
-    private val autoHostUpdateCheckMs = HashMap<String, Long>()
-    private var isBusyTopology = false
-    private var isAppWindowsExpanded = false
-    private var lastRenderedWindowsSig: String = ""
-    private var lastRenderedTabsSig: String = ""
-    private var isActivityVisible = false
-    private var isAppSettingsOpen = false
-    private var suppressStartupAutoOpenFromFullSpaceExit = false
-    private var proxySoftKbEditText: EditText? = null
-    private var proxySoftKbTarget: StreamPanelSession? = null
-    private var isResettingProxyIme = false
-    private var liveStreamTelemetryView: TextView? = null
-    private val telemetryRefreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val telemetryRefreshRunnable: Runnable = object : Runnable {
+    internal var selectedBitrateMbps = 50
+    internal var selectedFps = 72
+    internal var selectedCodec = "hevc10"
+    internal var lastMonitors: List<MonitorItem> = emptyList()
+    internal val knownMonitorsByHost = java.util.concurrent.ConcurrentHashMap<String, List<MonitorItem>>()
+    internal var lastSources: SourcesResult? = null
+    internal var currentHost: DiscoveredHost? = null
+    internal var discoveredHosts: List<DiscoveredHost> = emptyList()
+    internal var lastConnectedIp: String = ""
+    internal var lastDisplayState: DisplayState? = null
+    internal var hostUpdateStatus: HostUpdateStatus = HostUpdateStatus()
+    internal var isHostUpdatePolling = false
+    internal var userInitiatedUpdateHostKey: String = ""
+    internal val autoHostUpdateCheckMs = HashMap<String, Long>()
+    internal data class PreAppsDisplaySnapshot(
+        val wasArOnly: Boolean,
+        val virtualCount: Int,
+        val wasBlackout: Boolean,
+    )
+
+    internal var isBusyTopology = false
+    internal var stageMode: String = "monitors"
+    internal val stageModeByHost = HashMap<String, String>()
+    internal val preAppsSnapshotByHost = HashMap<String, PreAppsDisplaySnapshot>()
+    internal var isAppWindowsExpanded = false
+    internal var lastRenderedWindowsSig: String = ""
+    internal var lastRenderedTabsSig: String = ""
+    internal var isActivityVisible = false
+    internal var isAppSettingsOpen = false
+    internal var suppressStartupAutoOpenFromFullSpaceExit = false
+    internal var proxySoftKbEditText: EditText? = null
+    internal var proxySoftKbTarget: StreamPanelSession? = null
+    private var launcherSoloMetaDown = false
+    internal val explicitPhysicalLitHosts = HashSet<String>()
+    internal val autoBlackoutInitializedHosts = HashSet<String>()
+    internal var isResettingProxyIme = false
+    internal var liveStreamTelemetryView: TextView? = null
+    internal val telemetryRefreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    internal val telemetryRefreshRunnable: Runnable = object : Runnable {
         override fun run() {
             if (!isAppSettingsOpen || !isActivityVisible || isFinishing || isDestroyed) return
             liveStreamTelemetryView?.text =
@@ -178,50 +199,67 @@ open class LauncherActivity : AppCompatActivity() {
             telemetryRefreshHandler.postDelayed(this, 1000L)
         }
     }
-    private var savedAppSettingsCatId: String = "display"
-    private var savedAppSettingsSubPageId: String? = null
-    private var openStageMonitorId: String? = null
-    private var isOnboardingShown = false
-    private var isInitialSetupOpen = false
-    private var savedInitialSetupPage = 0
-    private var pendingImePickerOnResume = false
-    private val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val pendingOnlineRescan = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var lastSourcesSyncMs = 0L
-    private val restoringHostKeys = HashSet<String>()
-    private val autoKbAttemptedTransportIsUsb = HashMap<String, Boolean>()
-    private val autoKbRestoringKeys = HashSet<String>()
-    private var isCurrentHostConnected = false
-    private var isInitialHostSearching = true
-    private val tabOrderKeys = ArrayList<String>()
-    private val activatedSessionHostKeys = LinkedHashSet<String>()
-    private var isManuallyDisconnectedStandby = false
+    internal var savedAppSettingsCatId: String = "display"
+    internal var savedAppSettingsSubPageId: String? = null
+    internal var openStageMonitorId: String? = null
+    internal var isOnboardingShown = false
+    internal var isInitialSetupOpen = false
+    internal var savedInitialSetupPage = 0
+    internal var pendingImePickerOnResume = false
+    internal val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val pendingOnlineRescan = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal var lastSourcesSyncMs = 0L
+    internal val restoringHostKeys = HashSet<String>()
+    internal val autoKbAttemptedTransportIsUsb = HashMap<String, Boolean>()
+    internal val autoKbRestoringKeys = HashSet<String>()
+    internal var isCurrentHostConnected = false
+    internal var connectHostGeneration: Long = 0L
+    internal var isInitialHostSearching = true
+    internal val tabOrderKeys = ArrayList<String>()
+    internal val activatedSessionHostKeys = LinkedHashSet<String>()
+    internal var isManuallyDisconnectedStandby = false
+    internal var shellAutoOpenJob: Job? = null
+    internal var shellAutoOpenHostKey: String = ""
+    internal var shellAutoOpenDeadlineMs: Long = 0L
+    internal var shellAutoOpenAllowWithMonitor: Boolean = false
+    internal var shellAutoOpenTargetAppId: String = ""
+    internal var flyoutRemoteCloseJob: Job? = null
+    internal var lastRenderedFlyoutOpenHostKey: String = ""
+    internal var lastRenderedFlyoutOpenState: Boolean = false
+    internal var shellBaselineMinById: Map<String, Boolean> = emptyMap()
+    internal var shellBaselineFgId: String = ""
+    internal var shellAutoOpenedWinId: String = ""
+    internal val shellAutoOpenedTriedIds = HashSet<String>()
+    internal val pendingPostUnlockSetupHosts = HashSet<String>()
+    internal var postUnlockSetupInFlightHostKey: String = ""
+    internal val knownAppWindowStatesByHost = HashMap<String, Map<String, Boolean>>()
+    internal var suppressAppsAutoPopDepth: Int = 0
 
-    private val registryListener: () -> Unit = {
+    internal val registryListener: () -> Unit = {
         refreshToggleStates()
         updateHostTabsUi()
     }
-    private val loadedHostVolumes = HashSet<String>()
-    private val loadedHostMicGains = HashSet<String>()
-    private val audioListener: () -> Unit = {
+    internal val loadedHostVolumes = HashSet<String>()
+    internal val loadedHostMicGains = HashSet<String>()
+    internal val audioListener: () -> Unit = {
         updateAudioControlUi()
         updateHostTabsUi()
     }
-    private val pcKbListener: () -> Unit = {
+    internal val pcKbListener: () -> Unit = {
         updatePcKbControlUi()
         updateHostTabsUi()
     }
-    private val xrViewListener: () -> Unit = {
+    internal val xrViewListener: () -> Unit = {
         updateXrViewControlUi()
         updateHostTabsUi()
     }
-    private val xrViewNotifPermLauncher = registerForActivityResult(
+    internal val xrViewNotifPermLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { _ ->
         proceedStartXrViewForCurrentHost()
     }
-    private val xrViewMediaProjLauncher = registerForActivityResult(
+    internal val xrViewMediaProjLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
         XrViewShareController.onMediaProjectionResult(this, result.resultCode, result.data)
@@ -229,6 +267,7 @@ open class LauncherActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
         AppI18n.init(this)
         ClipboardSyncCoordinator.init(this)
@@ -291,7 +330,34 @@ open class LauncherActivity : AppCompatActivity() {
             updateHostTabsUi()
             if (invalidatedKey.isEmpty() || invalidatedKey == currentHostKey()) {
                 syncSourcesQuietly()
+                scope.launch {
+                    delay(650L)
+                    if (invalidatedKey.isEmpty() || invalidatedKey == currentHostKey()) {
+                        syncSourcesQuietly()
+                    }
+                }
             }
+        }
+        StreamWindowRegistry.onHostStreamFocused = { focusedHostKey ->
+            handleFocusedStreamHostSwitch(focusedHostKey)
+        }
+        StreamWindowRegistry.onSecureDesktopWindowClosed = { closedHostKey ->
+            maybeRunDeferredPostUnlockSetup(closedHostKey)
+        }
+        StreamWindowRegistry.onRemoteWindowsEpochChanged = { changedHostKey, _ ->
+            if (changedHostKey.isNotEmpty() && changedHostKey == currentHostKey() &&
+                isCurrentHostConnected && !isBusyTopology
+            ) {
+                syncSourcesQuietly()
+            }
+        }
+        StreamWindowRegistry.onShellUserLaunchInteraction = { interactedHostKey ->
+            val flyoutOpenNow = interactedHostKey.isNotEmpty() &&
+                StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(interactedHostKey, "shell", "flyout"))
+            armShellAppAutoOpenWatch(
+                hostKey = interactedHostKey,
+                forceOpenEvenWithMonitor = (stageMode == "apps" || flyoutOpenNow),
+            )
         }
         MonitorSettingsCoordinator.onActiveMonitorChanged = { mid ->
             if (::displayCanvas.isInitialized) {
@@ -340,7 +406,7 @@ open class LauncherActivity : AppCompatActivity() {
         handlePublicLauncherIntent(intent)
     }
 
-    private fun handlePublicLauncherIntent(inIntent: Intent?) {
+    internal fun handlePublicLauncherIntent(inIntent: Intent?) {
         if (inIntent == null) return
         if (inIntent.getBooleanExtra("summon_launcher", false) &&
             inIntent.getStringExtra(EXTRA_INTERNAL_SUMMON_TOKEN) == INTERNAL_SUMMON_TOKEN
@@ -505,6 +571,10 @@ open class LauncherActivity : AppCompatActivity() {
                 displayStageFrame.postDelayed({ openIdxAction() }, 1500L)
             }
         }
+        val setStageModeArg = ctrlIntent?.getStringExtra("set_stage_mode")
+        if (setStageModeArg == "monitors" || setStageModeArg == "apps") {
+            setStageMode(setStageModeArg)
+        }
         val openWinIdx = ctrlIntent?.getIntExtra("open_app_window_index", -1) ?: -1
         if (openWinIdx >= 0) {
             val openWinAction = {
@@ -512,7 +582,15 @@ open class LauncherActivity : AppCompatActivity() {
                 val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
                 val w = lastSources?.windows?.getOrNull(openWinIdx)
                 if (ip.isNotEmpty() && w != null) {
-                    openStreamWindow(ip, "window", w.id, w.title, w.width.coerceAtLeast(800), w.height.coerceAtLeast(600))
+                    openStreamWindow(
+                        ip,
+                        "window",
+                        w.id,
+                        w.title,
+                        w.width.coerceAtLeast(360),
+                        w.height.coerceAtLeast(240),
+                        isResizable = w.resizable,
+                    )
                     refreshToggleStates()
                     true
                 } else {
@@ -571,6 +649,7 @@ open class LauncherActivity : AppCompatActivity() {
         super.onStart()
         isActivityVisible = true
         StreamWindowRegistry.setLauncherStarted(true, this)
+        syncEmbeddedTaskbarDockState()
     }
 
     override fun onResume() {
@@ -625,8 +704,17 @@ open class LauncherActivity : AppCompatActivity() {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val handled = super.dispatchTouchEvent(ev)
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val inDock = ::embeddedTaskbarDock.isInitialized &&
+                embeddedTaskbarDock.visibility == View.VISIBLE &&
+                embeddedTaskbarDock.isTouchInsideView(ev.rawX, ev.rawY)
+            val isFlyoutProxyIme = (proxySoftKbTarget?.isEphemeralFlyoutStream == true && currentFocus === proxySoftKbEditText)
+            if (!inDock && !isFlyoutProxyIme) {
+                StreamWindowRegistry.dismissOpenShellFlyoutsOnUserInteraction(this, respectTaskbarTriggerGrace = false)
+            }
             val f = currentFocus
             if (f is EditText && f !== proxySoftKbEditText) {
+                StreamWindowRegistry.notifyNonStreamWindowFocused()
+            } else if (StreamWindowRegistry.isEmbeddedShellKeyboardActive && !inDock) {
                 StreamWindowRegistry.notifyNonStreamWindowFocused()
             }
         }
@@ -720,10 +808,69 @@ open class LauncherActivity : AppCompatActivity() {
         isActivityVisible = false
         telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
         StreamWindowRegistry.setLauncherStarted(false, this)
+        if (::embeddedTaskbarDock.isInitialized) {
+            embeddedTaskbarDock.stopSession()
+        }
+    }
+
+    private var lastHsmMinSizeClampUptimeMs: Long = 0L
+    private val hsmMinSizeClampRunnable = Runnable {
+        enforceHomeSpaceMinWindowSizeIfNeeded()
+    }
+
+    private fun enforceHomeSpaceMinWindowSizeIfNeeded() {
+        if (isFinishing || isDestroyed || !isActivityVisible ||
+            FullSpaceSessionController.isFullSpaceActive ||
+            FullSpaceSessionController.isSpaceTransitionInProgress()
+        ) {
+            return
+        }
+        val rootV = outerFrameView ?: return
+        val curW = rootV.width
+        val curH = rootV.height
+        if (curW <= 0 || curH <= 0) return
+        val minW = dp(540)
+        val minH = dp(460)
+        if (curW >= minW && curH >= minH) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastHsmMinSizeClampUptimeMs < 600L) return
+        lastHsmMinSizeClampUptimeMs = now
+        val targetW = maxOf(curW, minW).coerceAtMost(3408)
+        val targetH = maxOf(curH, minH).coerceAtMost(2396)
+        try {
+            val extClass = try {
+                Class.forName("android.extensions.xr.XrExtensions")
+            } catch (_: Throwable) {
+                Class.forName("com.android.extensions.xr.XrExtensions")
+            }
+            val ext = extClass.getDeclaredConstructor().newInstance()
+            val setMethod = extClass.methods.firstOrNull {
+                it.name == "setMainWindowSize" && it.parameterTypes.size == 5
+            } ?: return
+            val consumerIface = setMethod.parameterTypes[4]
+            val consumerProxy = java.lang.reflect.Proxy.newProxyInstance(
+                consumerIface.classLoader,
+                arrayOf(consumerIface)
+            ) { _, method, args ->
+                if (method.name == "accept") {
+                    android.util.Log.i("Desk2XR", "Launcher min-size clamp setMainWindowSize($targetW x $targetH) -> ${args?.firstOrNull()}")
+                }
+                null
+            }
+            setMethod.invoke(ext, this, targetW, targetH, mainExecutor, consumerProxy)
+        } catch (t: Throwable) {
+            android.util.Log.w("Desk2XR", "Launcher XrExtensions.setMainWindowSize unavailable: ${t.message}")
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        telemetryRefreshHandler.removeCallbacks(hsmMinSizeClampRunnable)
+        shellAutoOpenJob?.cancel()
+        shellAutoOpenJob = null
+        if (::embeddedTaskbarDock.isInitialized) {
+            embeddedTaskbarDock.stopSession()
+        }
         proxySoftKbTarget = null
         StreamWindowRegistry.setLauncherStarted(false, this)
         MonitorSettingsCoordinator.onActiveMonitorChanged = null
@@ -731,6 +878,10 @@ open class LauncherActivity : AppCompatActivity() {
         MonitorSettingsCoordinator.onRequestDeleteVirtual = null
         MonitorSettingsCoordinator.onStatusMessage = null
         StreamWindowRegistry.onSourceInvalidated = null
+        StreamWindowRegistry.onHostStreamFocused = null
+        StreamWindowRegistry.onShellUserLaunchInteraction = null
+        StreamWindowRegistry.onSecureDesktopWindowClosed = null
+        StreamWindowRegistry.onRemoteWindowsEpochChanged = null
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
@@ -744,14 +895,28 @@ open class LauncherActivity : AppCompatActivity() {
         scope.cancel()
     }
 
-    private fun dp(v: Int): Int = dpPx(v)
+    internal fun dp(v: Int): Int = dpPx(v)
 
-    private fun buildUi() {
+    internal fun buildUi() {
         val s = AppI18n.s(this)
         val outerFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE))
         }
         outerFrameView = outerFrame
+        outerFrame.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            val w = r - l
+            val h = b - t
+            val ow = oldR - oldL
+            val oh = oldB - oldT
+            if (w != ow || h != oh) {
+                telemetryRefreshHandler.removeCallbacks(hsmMinSizeClampRunnable)
+                if (!FullSpaceSessionController.isFullSpaceActive &&
+                    ((w in 1 until dp(540)) || (h in 1 until dp(460)))
+                ) {
+                    telemetryRefreshHandler.postDelayed(hsmMinSizeClampRunnable, 240L)
+                }
+            }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PAGE_OPAQUE))
@@ -1170,6 +1335,9 @@ open class LauncherActivity : AppCompatActivity() {
         blackoutBtn = makeSidebarBtn(s.sidebarBlackoutOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             togglePhysicalBlackout()
         }
+        lockPcBtn = makeSidebarBtn(s.sidebarLockPcBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            lockCurrentHostPc()
+        }
         presetsBtn = makeSidebarBtn(s.sidebarPresetsBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             showLayoutPresetsDialog()
         }
@@ -1208,14 +1376,19 @@ open class LauncherActivity : AppCompatActivity() {
         audioIconRow.addView(micBtn)
 
         sidebarCol.addView(modeBtn)
-        sidebarCol.addView(sidebarVSpace(7))
+        modeBtnSpacer = sidebarVSpace(7)
+        sidebarCol.addView(modeBtnSpacer)
         sidebarCol.addView(fullSpaceBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(addVirtMonBtn)
-        sidebarCol.addView(sidebarVSpace(7))
+        addVirtMonBtnSpacer = sidebarVSpace(7)
+        sidebarCol.addView(addVirtMonBtnSpacer)
         sidebarCol.addView(btnAllMons)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(blackoutBtn)
+        blackoutBtnSpacer = sidebarVSpace(7)
+        sidebarCol.addView(blackoutBtnSpacer)
+        sidebarCol.addView(lockPcBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(presetsBtn)
         sidebarCol.addView(sidebarVSpace(7))
@@ -1249,7 +1422,105 @@ open class LauncherActivity : AppCompatActivity() {
             )
         }
 
-        // Main Centerpiece: 2D Spatial Display Topology Canvas + Onboarding Card
+        // Stage Mode Switcher bar (Monitors / Apps)
+        stageHeaderBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#181A20"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            visibility = if (isOnboardingShown) View.GONE else View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        stageTabMonitorsBtn = makeButton(
+            AppI18n.fmt(s.stageTabMonitorsFmt, 0),
+            MonochromeTokens.ACCENT_LIGHT,
+            Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+            cornerDp = 16,
+        ) {
+            setStageMode("monitors")
+        }.apply {
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+            isSingleLine = true
+            minimumWidth = 0
+            minWidth = 0
+            minimumHeight = dp(34)
+            minHeight = dp(34)
+            textSize = 12.5f
+        }
+        stageTabAppsBtn = makeButton(
+            AppI18n.fmt(s.stageTabAppsFmt, 0),
+            MonochromeTokens.SURFACE_CONTAINER_HIGH,
+            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+            cornerDp = 16,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE,
+        ) {
+            setStageMode("apps")
+        }.apply {
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+            isSingleLine = true
+            minimumWidth = 0
+            minWidth = 0
+            minimumHeight = dp(34)
+            minHeight = dp(34)
+            textSize = 12.5f
+        }
+        appGridHoverInfoView = TextView(this).apply {
+            text = s.appGridHint
+            textSize = 12.5f
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(8), 0)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        stageHeaderFlexSpacer = View(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        appGridRefreshBtn = makeButton(
+            "↻",
+            MonochromeTokens.SURFACE_CONTAINER_HIGH,
+            Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+            cornerDp = 16,
+            strokeHex = MonochromeTokens.BORDER_SUBTLE,
+        ) {
+            refreshAppWindowsNow()
+        }.apply {
+            contentDescription = s.appGridRefreshDesc
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            minimumWidth = dp(34)
+            minWidth = dp(34)
+            minimumHeight = dp(34)
+            minHeight = dp(34)
+            textSize = 17f
+            visibility = View.GONE
+        }
+        stageHeaderBar.addView(stageTabMonitorsBtn)
+        stageHeaderBar.addView(spacer(6))
+        stageHeaderBar.addView(stageTabAppsBtn)
+        stageHeaderBar.addView(appGridHoverInfoView)
+        stageHeaderBar.addView(stageHeaderFlexSpacer)
+        stageHeaderBar.addView(appGridRefreshBtn)
+        stageHeaderBar.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+            if ((r - l) != (oldR - oldL)) {
+                syncStageHeaderResponsiveUi()
+            }
+        }
+        rightStageCol.addView(stageHeaderBar)
+        rightStageCol.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#282C35"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            )
+        })
+
+        // Main Centerpiece: 2D Spatial Display Topology Canvas + App Window Icon Grid + Onboarding Card
         displayStageFrame = FrameLayout(this).apply {
             minimumHeight = dp(240)
             layoutParams = LinearLayout.LayoutParams(
@@ -1279,6 +1550,94 @@ open class LauncherActivity : AppCompatActivity() {
             }
         }
         displayStageFrame.addView(displayCanvas)
+
+        appIconGrid = AppWindowIconGridView(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            onWindowTap = { w ->
+                val ip = currentHost?.ip ?: lastConnectedIp
+                if (ip.isNotEmpty()) {
+                    toggleStreamWindow(
+                        ip,
+                        "window",
+                        w.id,
+                        w.title,
+                        w.width.coerceAtLeast(360),
+                        w.height.coerceAtLeast(240),
+                        isResizable = w.resizable,
+                    )
+                }
+            }
+            onCloseWindow = { w ->
+                closeAppWindowFromGrid(w)
+            }
+            onPinnedTaskbarAppTap = { item ->
+                triggerPinnedTaskbarAppFromGrid(item, "left")
+            }
+            onContextMenuAction = { req ->
+                handleAppGridContextMenuAction(req)
+            }
+            onHoverWindowChanged = { _ ->
+                appGridHoverInfoView.text = AppI18n.s(this@LauncherActivity).appGridHint
+            }
+        }
+        displayStageFrame.addView(appIconGrid)
+
+        embeddedTaskbarDock = EmbeddedTaskbarDockView(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(EmbeddedTaskbarDockView.DOCK_BAR_HEIGHT_DP),
+                Gravity.BOTTOM
+            )
+            onRequestPopOut = {
+                val tb = lastSources?.shellTaskbar
+                val ip = currentHost?.ip ?: lastConnectedIp
+                if (tb != null && tb.available && ip.isNotEmpty()) {
+                    openStreamWindow(
+                        ip = ip,
+                        type = "shell",
+                        id = "taskbar",
+                        label = AppI18n.s(this@LauncherActivity).shellTaskbarTitle,
+                        srcW = tb.width,
+                        srcH = tb.height,
+                        isResizable = true,
+                    )
+                    refreshToggleStates()
+                    syncEmbeddedTaskbarDockState()
+                }
+            }
+            onRequestDockBack = {
+                val hKey = currentHostKey()
+                if (hKey.isNotEmpty()) {
+                    StreamWindowRegistry.close(this@LauncherActivity, StreamWindowRegistry.buildUri(hKey, "shell", "taskbar"))
+                    refreshToggleStates()
+                    syncEmbeddedTaskbarDockState()
+                }
+            }
+            onFlyoutOpenStateChanged = { open, fw, fh ->
+                lastSources?.let { cur ->
+                    val curTb = cur.shellTaskbar
+                    if (curTb != null && curTb.flyoutOpen != open) {
+                        lastSources = cur.copy(shellTaskbar = curTb.copy(flyoutOpen = open))
+                    }
+                }
+                lastRenderedFlyoutOpenState = open
+                openOrSyncShellFlyoutWindow(open, fw, fh)
+            }
+            onSecureDesktopStateChanged = { secureActive ->
+                lastSources?.let { cur ->
+                    if (cur.secureDesktopActive != secureActive) {
+                        lastSources = cur.copy(secureDesktopActive = secureActive)
+                    }
+                }
+                notifyLauncherHostSecureDesktopState(secureActive, lastSources?.monitors.orEmpty(), fromLivePush = true)
+            }
+        }
+        displayStageFrame.addView(embeddedTaskbarDock)
 
         onboardingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1350,57 +1709,6 @@ open class LauncherActivity : AppCompatActivity() {
         displayStageFrame.addView(onboardingCard)
 
         rightStageCol.addView(displayStageFrame)
-
-        rightStageCol.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#282C35"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(1)
-            )
-        })
-
-        // Collapsible bottom drawer bar for individual App Windows
-        appWindowsToggleBtn = makeButton(
-            AppI18n.fmt(s.appWindowsToggleFmt, 0, "▾"),
-            "#181A20",
-            Color.parseColor(MonochromeTokens.TEXT_SECONDARY),
-            cornerDp = 0,
-            strokeHex = null
-        ) {
-            val st = AppI18n.s(this)
-            isAppWindowsExpanded = !isAppWindowsExpanded
-            appWindowsScroll.visibility = if (isAppWindowsExpanded) View.VISIBLE else View.GONE
-            val cnt = lastSources?.windows?.size ?: 0
-            appWindowsToggleBtn.text = AppI18n.fmt(st.appWindowsToggleFmt, cnt, if (isAppWindowsExpanded) "▴" else "▾")
-            if (isAppWindowsExpanded) {
-                lastSources?.let { renderSources(currentHost?.ip ?: lastConnectedIp, it) }
-            }
-        }.apply {
-            setBackgroundColor(Color.parseColor("#181A20"))
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(9), dp(14), dp(9))
-            minimumHeight = dp(38)
-            minHeight = dp(38)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        rightStageCol.addView(appWindowsToggleBtn)
-
-        appWindowsScroll = ScrollView(this).apply {
-            visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#15171D"))
-            setPadding(dp(10), dp(6), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(156)
-            )
-        }
-        sourcesContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        appWindowsScroll.addView(sourcesContainer)
-        rightStageCol.addView(appWindowsScroll)
         workspaceRow.addView(rightStageCol)
         tabContentDeck.addView(workspaceRow)
         root.addView(tabContentDeck)
@@ -1561,7 +1869,7 @@ open class LauncherActivity : AppCompatActivity() {
         setContentView(outerFrame)
     }
 
-    private fun applyHostVolumePercent(pct: Int, persist: Boolean) {
+    internal fun applyHostVolumePercent(pct: Int, persist: Boolean) {
         val clamped = pct.coerceIn(0, 200)
         val hKey = currentHostKey()
         if (hKey.isNotEmpty()) loadedHostVolumes.add(hKey)
@@ -1576,7 +1884,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyHostMicGainPercent(pct: Int, persist: Boolean) {
+    internal fun applyHostMicGainPercent(pct: Int, persist: Boolean) {
         val clamped = pct.coerceIn(0, 200)
         val hKey = currentHostKey()
         if (hKey.isNotEmpty()) loadedHostMicGains.add(hKey)
@@ -1591,7 +1899,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun stylePillButton(
+    internal fun stylePillButton(
         btn: Button,
         bgHex: String,
         fgColor: Int,
@@ -1599,7 +1907,7 @@ open class LauncherActivity : AppCompatActivity() {
         strokeHex: String? = null
     ) = applyPillButtonStyle(btn, bgHex, fgColor, cornerDp, strokeHex)
 
-    private fun makeButton(
+    internal fun makeButton(
         label: String,
         bgHex: String,
         fgColor: Int = Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
@@ -1608,9 +1916,45 @@ open class LauncherActivity : AppCompatActivity() {
         onClick: () -> Unit
     ): Button = buildPillButton(label, bgHex, fgColor, cornerDp, strokeHex, onClick)
 
-    private fun spacer(widthDp: Int): View = buildHorizontalSpacer(widthDp)
+    internal fun spacer(widthDp: Int): View = buildHorizontalSpacer(widthDp)
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_META_LEFT || event.keyCode == KeyEvent.KEYCODE_META_RIGHT) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) {
+                    launcherSoloMetaDown = !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed
+                    StreamWindowRegistry.markShellFlyoutTriggerInteraction()
+                }
+                return true
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                val shouldToggleStart = launcherSoloMetaDown
+                launcherSoloMetaDown = false
+                if (shouldToggleStart && isCurrentHostConnected) {
+                    val h = currentHost
+                    val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
+                    val port = h?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+                    val tok = currentToken().orEmpty()
+                    if (ip.isNotEmpty() && tok.isNotEmpty()) {
+                        StreamWindowRegistry.markShellFlyoutTriggerInteraction()
+                        scope.launch(Dispatchers.IO) {
+                            Desk2XRProtocol.triggerShellTaskbarAction(
+                                ip = ip,
+                                port = port,
+                                token = tok,
+                                kind = "start",
+                                appId = "start",
+                                cx = 0,
+                                cy = 0,
+                                button = "left",
+                            )
+                        }
+                    }
+                }
+                return true
+            }
+        } else if (event.action == KeyEvent.ACTION_DOWN && launcherSoloMetaDown) {
+            launcherSoloMetaDown = false
+        }
         if (GamepadRouter.handleKeyEvent(this, event)) {
             return true
         }
@@ -1653,1828 +1997,51 @@ open class LauncherActivity : AppCompatActivity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
-    private fun openAppSettings(initialCategoryId: String? = null) {
-        closeAllMonitorSettings()
-        isAppSettingsOpen = true
-        rebuildAppSettingsPage(preserveNavigation = false, initialCategoryId = initialCategoryId)
-        appSettingsPage.rootLayout.visibility = View.VISIBLE
-        appSettingsPage.rootLayout.bringToFront()
-        telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
-        telemetryRefreshHandler.postDelayed(telemetryRefreshRunnable, 1000L)
-    }
-
-    private fun closeAppSettings() {
-        isAppSettingsOpen = false
-        telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
-        liveStreamTelemetryView = null
-        savedAppSettingsSubPageId = null
-        if (::appSettingsPage.isInitialized) {
-            appSettingsPage.rootLayout.visibility = View.GONE
-        }
-    }
-
-    private fun getAppVersionPair(): Pair<String, Long> {
-        return try {
-            val pi = packageManager.getPackageInfo(packageName, 0)
-            val vName = pi.versionName ?: "0.3.0"
-            val vCode = pi.longVersionCode
-            vName to vCode
-        } catch (_: Exception) {
-            "0.3.0" to 12L
-        }
-    }
-
-    private fun getAppVersionFull(): String {
-        val (vName, vCode) = getAppVersionPair()
-        return "$vName+$vCode"
-    }
-
-    private fun buildFeedbackDeviceInfo(): String {
-        val mfr = Build.MANUFACTURER.orEmpty().trim()
-        val mdl = Build.MODEL.orEmpty().trim()
-        val deviceName = when {
-            mfr.isEmpty() -> mdl
-            mdl.startsWith(mfr, ignoreCase = true) -> mdl
-            else -> "$mfr $mdl"
-        }.ifEmpty { "Android Device" }
-        val langCode = AppI18n.resolvedCode(this)
-        val osStr = "Android ${Build.VERSION.RELEASE ?: "?"} (SDK ${Build.VERSION.SDK_INT})"
-        val host = currentHost
-        val st = lastDisplayState
-        val connState = if (host != null && lastConnectedIp.isNotEmpty()) {
-            val transport = when {
-                host.isUsbWired || lastConnectedIp == "127.0.0.1" -> "USB"
-                lastConnectedIp.startsWith("100.") -> "Tailscale"
-                else -> "Wi-Fi/LAN"
-            }
-            val modeTxt = if (st?.arOnlyMode == true) "AR-Only" else "Normal"
-            val virtCnt = st?.virtualCount ?: lastMonitors.count { it.isVirtual }
-            "$transport ($modeTxt, virt=$virtCnt, ${selectedCodec.uppercase()} ${selectedBitrateMbps}Mbps)"
-        } else {
-            "Disconnected (${selectedCodec.uppercase()} ${selectedBitrateMbps}Mbps)"
-        }
-        return "$deviceName | $osStr | lang=$langCode | $connState"
-    }
-
-    private fun buildFeedbackFormUri(): Uri {
-        val langCode = AppI18n.resolvedCode(this)
-        val googleHl = if (langCode == "nb") "no" else langCode
-        val isJa = (langCode == "ja")
-        val baseUrl = if (isJa) FEEDBACK_FORM_JA_URL else FEEDBACK_FORM_EN_URL
-        val verEntry = if (isJa) FEEDBACK_JA_ENTRY_VERSION else FEEDBACK_EN_ENTRY_VERSION
-        val devEntry = if (isJa) FEEDBACK_JA_ENTRY_DEVICE else FEEDBACK_EN_ENTRY_DEVICE
-        return Uri.parse(baseUrl).buildUpon()
-            .appendQueryParameter("hl", googleHl)
-            .appendQueryParameter("usp", "pp_url")
-            .appendQueryParameter(verEntry, getAppVersionFull())
-            .appendQueryParameter(devEntry, buildFeedbackDeviceInfo())
-            .build()
-    }
-
-    private fun openExternalBrowserUrl(uri: Uri) {
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            Toast.makeText(this, AppI18n.s(this).browserOpenFailedToast, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun rebuildAppSettingsPage(
-        preserveNavigation: Boolean = true,
-        initialCategoryId: String? = null,
-    ) {
-        if (!::appSettingsPage.isInitialized) return
-        val s = AppI18n.s(this)
-        appSettingsPage.setHeader(s.appSettingsTitle, "Desk2XR")
-
-        val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
-        val defPresetLabel = VirtualResolutionMatrix.formatPresetSummary(defPreset, s)
-
-        val hostSummary = currentHost?.let { h ->
-            "${h.name} (${AppI18n.localizeVia(s, h.via)})"
-        } ?: s.connectedPcNotConnected
-        val curPref = AppI18n.getSavedLangPref(this)
-        val langSummary = if (curPref == "auto") {
-            "${s.langAutoSystem} (${AppI18n.currentAutonym(this)})"
-        } else {
-            AppI18n.autonymFor(curPref)
-        }
-
-        val categories = listOf(
-            SettingsTwoPaneView.CategorySpec(
-                id = "display",
-                icon = SettingsIcon.DISPLAY,
-                title = s.appSettingsCatDisplay,
-                summary = "${formatBitrateLabel(selectedBitrateMbps)} • ${selectedCodec.uppercase()}"
-            ) { pane ->
-                pane.addSection(s.appSettingsSecStreaming) {
-                    addSliderRow(
-                        title = s.streamBitrateTitle,
-                        value = selectedBitrateMbps.coerceIn(10, 200),
-                        minValue = 10,
-                        maxValue = 200,
-                        stepValue = 5,
-                        referenceValue = 50,
-                        wheelCommitDelayMs = 450L,
-                        formatValue = { formatBitrateLabel(it) },
-                    ) { nextRate, persist ->
-                        selectedBitrateMbps = nextRate
-                        if (persist) {
-                            prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
-                            syncSettingsCoordinatorSnapshot()
-                            StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
-                        }
-                    }
-                    val codecs = listOf("av1", "hevc10", "hevc", "h264")
-                    addExpandableChoiceRow(
-                        id = "codec",
-                        title = s.streamCodecTitle,
-                        summary = formatCodecLabel(selectedCodec),
-                        choices = codecs.map { codec ->
-                            ExpandableChoiceItem(
-                                title = formatCodecLabel(codec),
-                                selected = (codec == selectedCodec)
-                            ) {
-                                selectedCodec = codec
-                                saveCodecPreference(currentHostKey(), selectedCodec)
-                                syncSettingsCoordinatorSnapshot()
-                                StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
-                                rebuildAppSettingsPage(preserveNavigation = true)
-                            }
-                        }
-                    )
-                    liveStreamTelemetryView = addInfoRow(
-                        s.activeStreamStatusTitle,
-                        StreamWindowRegistry.activeStreamsTelemetrySummary() ?: s.activeStreamNoneMsg
-                    )
-                }
-                pane.addSection(s.appSettingsSecVirtual) {
-                    addNavRow(
-                        title = s.defaultVirtSettingsTitle,
-                        summary = defPresetLabel
-                    ) {
-                        openDefaultVirtualPresetSettings()
-                    }
-                }
-            },
-            buildXrViewSettingsCategory(s),
-            SettingsTwoPaneView.CategorySpec(
-                id = "audio_input",
-                icon = SettingsIcon.AUDIO,
-                title = s.appSettingsCatAudioInput,
-                summary = "${currentHostVolumePercent()}%"
-            ) { pane ->
-                pane.addSection(s.appSettingsSecAudio) {
-                    addSliderRow(
-                        title = s.spkVolumeShortTitle,
-                        summary = s.pcAudioBoostTitle,
-                        value = currentHostVolumePercent(),
-                        minValue = 0,
-                        maxValue = 200,
-                        stepValue = 5,
-                        referenceValue = 100,
-                        meterLevelProvider = { AudioBridge.getSpeakerMeterLevel(currentHostKey()) },
-                    ) { nextPct, persist ->
-                        applyHostVolumePercent(nextPct, persist)
-                    }
-                    addSliderRow(
-                        title = s.micSensitivityTitle,
-                        value = currentHostMicGainPercent(),
-                        minValue = 0,
-                        maxValue = 200,
-                        stepValue = 5,
-                        referenceValue = 100,
-                        meterLevelProvider = { AudioBridge.getMicMeterLevel(currentHostKey()) },
-                    ) { nextPct, persist ->
-                        applyHostMicGainPercent(nextPct, persist)
-                    }
-                    addSwitchRow(
-                        title = s.autoNormalizeAudioTitle,
-                        summary = s.autoNormalizeAudioSummary,
-                        checked = AudioBridge.autoNormalizeOn
-                    ) { next ->
-                        prefs.edit().putBoolean("audio_auto_normalize_on", next).apply()
-                        AudioBridge.setAutoNormalizePref(next)
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                    addSwitchRow(
-                        title = s.mutePcWhenPlayingTitle,
-                        summary = s.mutePcWhenPlayingSummary,
-                        checked = AudioBridge.mutePcOn
-                    ) { next ->
-                        prefs.edit().putBoolean("mute_pc_on", next).apply()
-                        AudioBridge.setMutePcPref(next)
-                        val hKey = currentHostKey()
-                        if (AudioBridge.isSpeakerOn(hKey) || AudioBridge.isMicOn(hKey)) {
-                            applyAudioToggle(AudioBridge.isSpeakerOn(hKey), AudioBridge.isMicOn(hKey), next)
-                        }
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                    addSwitchRow(
-                        title = s.interceptWinHWithAuraTitle,
-                        summary = s.interceptWinHWithAuraSummary,
-                        checked = AuraVoiceTypingController.isInterceptWinHEnabled(this@LauncherActivity)
-                    ) { next ->
-                        AuraVoiceTypingController.setInterceptWinHEnabled(this@LauncherActivity, next)
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                }
-                pane.addSection(s.appSettingsSecKeyboard) {
-                    val devUnlocked = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this@LauncherActivity)
-                    val dbgEnabled = XrDeveloperModeHelper.isAnyDebuggingEnabled(this@LauncherActivity)
-                    val devSummary = when {
-                        dbgEnabled -> s.devModeStatusEnabled
-                        devUnlocked -> s.devModeStatusUnlockedNeedDebug
-                        else -> s.devModeStatusDisabled
-                    }
-                    addActionRow(
-                        title = s.devModeStatusTitle,
-                        summary = devSummary
-                    ) {
-                        if (devUnlocked) {
-                            XrDeveloperModeHelper.openDeveloperOptionsSettings(this@LauncherActivity)
-                        } else {
-                            XrDeveloperModeHelper.openDeviceInfoSettings(this@LauncherActivity)
-                        }
-                    }
-                    val curMousePct = PcKeyboardBridge.getMouseSpeedPct(this@LauncherActivity)
-                    val curWheelPct = PcKeyboardBridge.getWheelSpeedPct(this@LauncherActivity)
-                    addSliderRow(
-                        title = s.pcKbMouseSpeedTitle,
-                        value = curMousePct,
-                        minValue = 25,
-                        maxValue = 300,
-                        stepValue = 5,
-                        referenceValue = 100,
-                    ) { pct, persist ->
-                        val liveWheel = PcKeyboardBridge.getWheelSpeedPct(this@LauncherActivity)
-                        PcKeyboardBridge.setSensitivityPrefs(this@LauncherActivity, pct, liveWheel, persist = persist)
-                    }
-                    addSliderRow(
-                        title = s.pcKbWheelSpeedTitle,
-                        value = curWheelPct,
-                        minValue = 25,
-                        maxValue = 250,
-                        stepValue = 5,
-                        referenceValue = 100,
-                    ) { pct, persist ->
-                        val liveMouse = PcKeyboardBridge.getMouseSpeedPct(this@LauncherActivity)
-                        PcKeyboardBridge.setSensitivityPrefs(this@LauncherActivity, liveMouse, pct, persist = persist)
-                    }
-                    val imeEnabled = PcKeyboardBridge.isImeEnabled(this@LauncherActivity)
-                    addSubPageRow(
-                        id = "pc_kb_setup",
-                        title = s.pcKbSettingsTitle,
-                        summary = if (imeEnabled) s.imeStatusEnabled else s.pcKbSettingsSummary
-                    ) { sub ->
-                        val nowEnabled = PcKeyboardBridge.isImeEnabled(this@LauncherActivity)
-                        sub.addDescription(s.pcKbSetupMsg)
-                        sub.addSection(s.appSettingsSecKeyboard) {
-                            addInfoRow(
-                                title = "Desk2XR PC Keyboard",
-                                value = if (nowEnabled) s.imeStatusEnabled else s.imeStatusDisabled
-                            )
-                            addActionRow(
-                                title = s.pcKbOpenSettingsBtn,
-                                summary = s.imeOpenAndroidSettingsSummary
-                            ) {
-                                try {
-                                    startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                                } catch (_: Exception) {
-                                }
-                            }
-                            addActionRow(
-                                title = s.imePickMethodBtn,
-                                summary = s.imePickMethodSummary,
-                                enabled = nowEnabled
-                            ) {
-                                if (nowEnabled) {
-                                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-                                    imm?.showInputMethodPicker()
-                                }
-                            }
-                        }
-                    }
-                }
-                pane.addSection(s.appSettingsSecClipboard) {
-                    val hasPerm = ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)
-                    val autoSyncPref = ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this@LauncherActivity)
-                    addSwitchRow(
-                        title = s.xrScreenshotSyncTitle,
-                        summary = if (hasPerm) s.xrScreenshotSyncSummaryOn else s.xrScreenshotSyncSummaryNeedPerm,
-                        checked = autoSyncPref && hasPerm
-                    ) { next ->
-                        prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, next).apply()
-                        if (next) {
-                            if (!ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)) {
-                                requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
-                            } else {
-                                ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this@LauncherActivity)
-                            }
-                        }
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                }
-            },
-            SettingsTwoPaneView.CategorySpec(
-                id = "connection",
-                icon = SettingsIcon.CONNECTION,
-                title = s.appSettingsCatConnection,
-                summary = hostSummary
-            ) { pane ->
-                pane.addSection(s.appSettingsSecPcs) {
-                    if (discoveredHosts.isEmpty()) {
-                        addActionRow(
-                            title = s.connectedPcNotConnected,
-                            summary = s.noHostFoundMsg,
-                            enabled = false
-                        ) {}
-                    } else {
-                        for (h in discoveredHosts) {
-                            val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
-                            val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip && isCurrentHostConnected
-                            val locVia = AppI18n.localizeVia(s, h.via)
-                            val badge = when {
-                                isCur -> AppI18n.fmt(s.badgeConnectedFmt, locVia)
-                                paired -> AppI18n.fmt(s.badgePairedFmt, locVia)
-                                else -> AppI18n.fmt(s.badgeUnpairedFmt, locVia)
-                            }
-                            addRadioRow(
-                                title = h.name,
-                                summary = badge,
-                                selected = isCur
-                            ) {
-                                connectToHost(h)
-                                rebuildAppSettingsPage(preserveNavigation = true)
-                            }
-                        }
-                    }
-                }
-                pane.addSection(s.appSettingsSecConnActions) {
-                    addActionRow(
-                        title = s.rescanBtn,
-                        summary = s.rescanPcsSummary
-                    ) {
-                        statusText.text = s.rescanningPcs
-                        scope.launch {
-                            val allSaved = HostStore.loadAll(prefs)
-                            val found = HostDiscovery.discoverAll(
-                                this@LauncherActivity,
-                                allSaved,
-                                includeSubnetSweepFallback = true
-                            )
-                            syncDiscoveredAddressesToSavedHosts(found)
-                            discoveredHosts = found
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                    addActionRow(
-                        title = s.manualIpBtn,
-                        summary = s.manualIpSummary
-                    ) {
-                        promptManualIpDialog()
-                    }
-                    addActionRow(
-                        title = s.qrPairMenuBtn,
-                        summary = s.qrPairMenuSummary
-                    ) {
-                        closeAppSettings()
-                        launchQrScanner()
-                    }
-                    val curVerStr = hostUpdateStatus.version.ifEmpty { currentHost?.version ?: "" }
-                    val curVerDisplay = if (curVerStr.isNotEmpty()) "v$curVerStr" else s.notConnectedHint
-                    if (hostUpdateStatus.updateAvailable && !isHostUpdatePolling) {
-                        addActionRow(
-                            title = AppI18n.fmt(
-                                s.hostUpdateBannerFmt,
-                                hostUpdateStatus.latestVersion,
-                                curVerStr.ifEmpty { "?" }
-                            ),
-                            summary = s.hostUpdateNowBtn
-                        ) {
-                            closeAppSettings()
-                            startRemoteHostUpdate()
-                        }
-                    }
-                    addActionRow(
-                        title = s.hostUpdateCheckRowTitle,
-                        summary = AppI18n.fmt(s.hostUpdateCheckRowSummaryFmt, curVerDisplay),
-                        enabled = (currentHost != null && !isHostUpdatePolling)
-                    ) {
-                        checkHostUpdateFromSettings()
-                    }
-                    addSwitchRow(
-                        title = s.multiPcColorBorderTitle,
-                        summary = s.multiPcColorBorderSummary,
-                        checked = HostColorStore.isMultiPcBorderEnabled(this@LauncherActivity)
-                    ) { next ->
-                        HostColorStore.setMultiPcBorderEnabled(this@LauncherActivity, next)
-                        updateHostTabsUi()
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                }
-                if (currentHost != null || lastConnectedIp.isNotEmpty()) {
-                    val hKey = currentHostKey()
-                    val hName = currentHost?.name ?: hKey
-                    val savedProf = HostDisplayProfileStore.load(this@LauncherActivity, hKey)
-                    val savedKbOn = HostDisplayProfileStore.isSavedKbShareEnabled(this@LauncherActivity, hKey)
-                    val autoRestoreOn = HostDisplayProfileStore.isAutoRestoreEnabled(this@LauncherActivity, hKey)
-                    val profSummary = if (savedProf == null) {
-                        if (savedKbOn) "${s.pcKbShareShortBtn}: ON" else s.autoRestoreProfileNone
-                    } else {
-                        val modeShort = if (savedProf.arOnlyMode) s.modeShortArOnly else s.modeShortNormal
-                        val resDetail = if (savedProf.virtualMonitors.isEmpty()) {
-                            ""
-                        } else {
-                            " (" + savedProf.virtualMonitors.joinToString(", ") { "${it.width}×${it.height}" } + ")"
-                        }
-                        val base = AppI18n.fmt(s.autoRestoreProfileSavedFmt, modeShort, savedProf.virtualMonitors.size, resDetail)
-                        if (savedKbOn) "$base • ${s.pcKbShareShortBtn}: ON" else base
-                    }
-                    pane.addSection(s.appSettingsSecHostProfile) {
-                        addSwitchRow(
-                            title = s.autoRestoreProfileTitle,
-                            summary = profSummary,
-                            checked = autoRestoreOn
-                        ) { next ->
-                            HostDisplayProfileStore.setAutoRestoreEnabled(this@LauncherActivity, hKey, next)
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                        addActionRow(
-                            title = s.saveCurrentProfileNowBtn,
-                            summary = s.saveCurrentProfileNowSummary,
-                            enabled = lastMonitors.isNotEmpty()
-                        ) {
-                            val liveKbHere = PcKeyboardBridge.isRunning &&
-                                !PcKeyboardBridge.clipboardOnly &&
-                                PcKeyboardBridge.isActiveForHost(hKey)
-                            HostDisplayProfileStore.saveFromLiveState(
-                                this@LauncherActivity,
-                                hKey,
-                                lastDisplayState?.arOnlyMode ?: false,
-                                lastMonitors,
-                                explicitKbShare = liveKbHere
-                            )
-                            Toast.makeText(
-                                this@LauncherActivity,
-                                AppI18n.fmt(s.profileSavedToastFmt, hName),
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                        addActionRow(
-                            title = s.restoreSavedProfileNowBtn,
-                            summary = profSummary,
-                            enabled = (((savedProf != null && lastDisplayState?.vddAvailable == true) || savedKbOn) && !isBusyTopology)
-                        ) {
-                            closeAppSettings()
-                            applySavedProfileForCurrentHost()
-                        }
-                        addActionRow(
-                            title = s.clearSavedProfileBtn,
-                            summary = hName,
-                            destructive = true,
-                            enabled = (savedProf != null || savedKbOn)
-                        ) {
-                            HostDisplayProfileStore.clear(this@LauncherActivity, hKey)
-                            Toast.makeText(
-                                this@LauncherActivity,
-                                AppI18n.fmt(s.profileClearedToastFmt, hName),
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                }
-                pane.addSection(s.appSettingsSecClipboard) {
-                    val hasPerm = ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)
-                    val autoSyncPref = ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this@LauncherActivity)
-                    addSwitchRow(
-                        title = s.xrScreenshotSyncTitle,
-                        summary = if (hasPerm) s.xrScreenshotSyncSummaryOn else s.xrScreenshotSyncSummaryNeedPerm,
-                        checked = autoSyncPref && hasPerm
-                    ) { next ->
-                        prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, next).apply()
-                        if (next) {
-                            if (!ClipboardSyncCoordinator.hasMediaImagePermission(this@LauncherActivity)) {
-                                requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
-                            } else {
-                                ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this@LauncherActivity)
-                            }
-                        }
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                }
-            },
-            SettingsTwoPaneView.CategorySpec(
-                id = "feedback",
-                icon = SettingsIcon.FEEDBACK,
-                title = s.appSettingsCatFeedback,
-                summary = s.appSettingsCatFeedbackSummary
-            ) { pane ->
-                val verFull = getAppVersionFull()
-                val devInfo = buildFeedbackDeviceInfo()
-                pane.addDescription(s.feedbackIntroDesc)
-                pane.addSection(s.feedbackSecSend) {
-                    addActionRow(
-                        title = s.feedbackOpenFormBtn,
-                        summary = s.feedbackOpenFormSummary
-                    ) {
-                        openExternalBrowserUrl(buildFeedbackFormUri())
-                    }
-                    addActionRow(
-                        title = s.feedbackGithubIssuesBtn,
-                        summary = s.feedbackGithubIssuesSummary
-                    ) {
-                        openExternalBrowserUrl(Uri.parse(GITHUB_ISSUES_URL))
-                    }
-                }
-                pane.addSection(s.feedbackSecTypes) {
-                    addStaticRow(s.feedbackTypeFeature, s.feedbackTypeFeatureDesc)
-                    addStaticRow(s.feedbackTypeBug, s.feedbackTypeBugDesc)
-                    addStaticRow(s.feedbackTypeOther, s.feedbackTypeOtherDesc)
-                }
-                pane.addSection(s.feedbackSecDiag) {
-                    addInfoRow(s.versionTitle, verFull)
-                    addStaticRow(s.feedbackDeviceInfoTitle, devInfo)
-                    addActionRow(
-                        title = s.feedbackCopyDiagBtn,
-                        summary = s.feedbackCopyDiagSummary
-                    ) {
-                        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR", "Desk2XR $verFull\n$devInfo"))
-                        Toast.makeText(this@LauncherActivity, s.feedbackDiagCopiedToast, Toast.LENGTH_SHORT).show()
-                    }
-                }
-            },
-            SettingsTwoPaneView.CategorySpec(
-                id = "about",
-                icon = SettingsIcon.LANGUAGE,
-                title = s.appSettingsCatAbout,
-                summary = langSummary
-            ) { pane ->
-                pane.addSection(s.languageTitle) {
-                    addSubPageRow(
-                        id = "language",
-                        title = s.languageTitle,
-                        summary = langSummary
-                    ) { sub ->
-                        val sysCode = AppI18n.detectSystemLangCode(this@LauncherActivity)
-                        val sysAutoLabel = "${s.langAutoSystem} (${AppI18n.autonymFor(sysCode)})"
-                        val currentSaved = AppI18n.getSavedLangPref(this@LauncherActivity)
-                        sub.addSection(s.selectLanguageTitle) {
-                            addRadioRow(
-                                title = sysAutoLabel,
-                                selected = (currentSaved == "auto")
-                            ) {
-                                appSettingsPage.popSubPage()
-                                savedAppSettingsCatId = appSettingsPage.selectedCategoryId
-                                savedAppSettingsSubPageId = null
-                                AppI18n.setSavedLangPref(this@LauncherActivity, "auto")
-                                applyLanguageInPlace()
-                            }
-                            for (opt in AppI18n.supportedLanguages) {
-                                addRadioRow(
-                                    title = opt.autonym,
-                                    summary = opt.code,
-                                    selected = (currentSaved == opt.code)
-                                ) {
-                                    appSettingsPage.popSubPage()
-                                    savedAppSettingsCatId = appSettingsPage.selectedCategoryId
-                                    savedAppSettingsSubPageId = null
-                                    AppI18n.setSavedLangPref(this@LauncherActivity, opt.code)
-                                    applyLanguageInPlace()
-                                }
-                            }
-                        }
-                    }
-                }
-                pane.addSection(s.appSettingsSecAbout) {
-                    val (vName, vCode) = getAppVersionPair()
-                    addInfoRow(s.versionTitle, "Desk2XR $vName ($vCode)")
-                    addInfoRow(s.connectedPcTitle, hostSummary)
-                    addActionRow(
-                        title = s.openInitialSetupBtn,
-                        summary = s.openInitialSetupSummary
-                    ) {
-                        closeAppSettings()
-                        openInitialSetupWizard(0)
-                    }
-                }
-            }
-        )
-
-        appSettingsPage.setCategories(
-            list = categories,
-            initialCategoryId = initialCategoryId ?: savedAppSettingsCatId,
-            preserveNavigation = preserveNavigation
-        )
-    }
-
-    private fun applyLanguageInPlace() {
-        val reopenAppSettings = isAppSettingsOpen
-        if (reopenAppSettings && ::appSettingsPage.isInitialized) {
-            savedAppSettingsCatId = appSettingsPage.selectedCategoryId
-            savedAppSettingsSubPageId = appSettingsPage.currentSubPageId
-        }
-        closeAllMonitorSettings()
-        buildUi()
-        updateFullSpaceControlUi()
-        devModeObserver = XrDeveloperModeHelper.registerSettingsObserver(this) {
-            if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) {
-                if (PcKeyboardBridge.isRunning) {
-                    PcKeyboardBridge.stop(restoreKeyboard = true, context = this)
-                } else {
-                    PcKeyboardBridge.ensureRestoredIfInactive(this)
-                }
-            }
-            updatePcKbControlUi()
-            if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
-                initialSetupOverlay.refreshState(advanceIfPageCompleted = true)
-            }
-            if (isAppSettingsOpen) {
-                rebuildAppSettingsPage(preserveNavigation = true)
-            }
-        }
-        if (!prefs.getBoolean("initial_setup_v1_completed", false)) {
-            openInitialSetupWizard(0)
-        }
-        updateAudioControlUi()
-        updatePcKbControlUi()
-        updateXrViewControlUi()
-        refreshAppUpdateAvailability()
-        if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
-            initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
-        }
-        lastDisplayState?.let { updateDisplayControlUi(it) }
-        val connected = lastConnectedIp.isNotEmpty() && currentHost != null
-        updateHostSelectorUi(connected)
-        val s = AppI18n.s(this)
-        val src = lastSources
-        if (src != null && lastConnectedIp.isNotEmpty()) {
-            renderSources(lastConnectedIp, src)
-            updateBulkMonitorButton()
-            val h = currentHost
-            val st = lastDisplayState
-            val modeStr = if (st?.arOnlyMode == true) s.modeShortArOnly else s.modeShortNormal
-            if (h != null) {
-                statusText.text = AppI18n.fmt(
-                    s.connectedSummaryFmt,
-                    h.name,
-                    AppI18n.localizeVia(s, h.via),
-                    modeStr,
-                    src.monitors.size,
-                    src.windows.size
-                )
-            }
-        } else {
-            statusText.text = if (isOnboardingShown) s.notConnectedHint else s.searchingHosts
-        }
-        displayCanvas.invalidate()
-        if (reopenAppSettings) {
-            isAppSettingsOpen = true
-            appSettingsPage.rootLayout.visibility = View.VISIBLE
-            appSettingsPage.rootLayout.bringToFront()
-        }
-        if (isInitialSetupOpen && ::initialSetupOverlay.isInitialized) {
-            initialSetupOverlay.showWizard(savedInitialSetupPage)
-        }
-    }
-
-    private fun updateHostSelectorUi(connected: Boolean) {
-        isCurrentHostConnected = connected
-        if (connected) {
-            isInitialHostSearching = false
-        }
-        updateHostTabsUi()
-    }
-
-    private fun upsertOnlineHost(host: DiscoveredHost) {
-        val list = discoveredHosts.toMutableList()
-        val idx = list.indexOfFirst { it.hostId == host.hostId }
-        if (idx >= 0) {
-            list[idx] = host
-        } else {
-            list.add(host)
-        }
-        discoveredHosts = list
-        isInitialHostSearching = false
-        updateHostTabsUi()
-    }
-
-    private fun pickFallbackOnlinePairedHost(excludeHostId: String = ""): DiscoveredHost? {
-        val candidates = discoveredHosts.filter {
-            it.hostId.isNotEmpty() &&
-                it.hostId != excludeHostId &&
-                !HostStore.findToken(prefs, it).isNullOrEmpty()
-        }
-        if (candidates.isEmpty()) return null
-        return candidates.firstOrNull {
-            StreamWindowRegistry.openCountForHost(it.hostId) > 0 ||
-                AudioBridge.isActiveForHost(it.hostId)
-        } ?: candidates.first()
-    }
-
-    private fun syncDiscoveredAddressesToSavedHosts(found: List<DiscoveredHost>) {
-        if (found.isEmpty()) return
-        val savedById = HostStore.loadAll(prefs).associateBy { it.hostId }
-        for (disc in found) {
-            val sh = savedById[disc.hostId] ?: continue
-            val tok = sh.token
-            if (tok.isNullOrEmpty()) continue
-            val hasNewAddr = disc.addresses.any { it !in sh.addresses } ||
-                (disc.ip.isNotEmpty() && disc.ip !in sh.addresses && !HostStore.isLoopbackAddress(disc.ip))
-            if (hasNewAddr) {
-                HostStore.upsertHost(prefs, disc, tok, setAsLast = false)
-            }
-        }
-    }
-
-    private fun refreshOnlineHostsQuietly(
-        includeSubnetSweep: Boolean = false,
-        unicastSavedOnly: Boolean = false,
-    ) {
-        if (!onlineScanInFlight.compareAndSet(false, true)) {
-            pendingOnlineRescan.set(true)
-            return
-        }
-        scope.launch {
-            try {
-                val allSaved = HostStore.loadAll(prefs)
-                val found = if (unicastSavedOnly && allSaved.isNotEmpty()) {
-                    HostDiscovery.probeSavedHostsOnly(allSaved)
-                } else {
-                    HostDiscovery.discoverAll(
-                        this@LauncherActivity,
-                        allSaved,
-                        includeSubnetSweepFallback = includeSubnetSweep
-                    )
-                }
-                syncDiscoveredAddressesToSavedHosts(found)
-                discoveredHosts = found
-                isInitialHostSearching = false
-                updateHostTabsUi()
-                if (!isManuallyDisconnectedStandby && !isCurrentHostConnected) {
-                    val autoNext = pickFallbackOnlinePairedHost()
-                    if (autoNext != null) {
-                        connectToHost(autoNext)
-                    }
-                }
-                if (isAppSettingsOpen) {
-                    rebuildAppSettingsPage(preserveNavigation = true)
-                }
-            } catch (_: Exception) {
-            } finally {
-                onlineScanInFlight.set(false)
-                if (pendingOnlineRescan.compareAndSet(true, false)) {
-                    refreshOnlineHostsQuietly(
-                        includeSubnetSweep = false,
-                        unicastSavedOnly = StreamWindowRegistry.activeHostKeys().isNotEmpty() || isCurrentHostConnected
-                    )
-                }
-            }
-        }
-    }
-
-    private fun updateHostTabsUi() {
-        if (!::hostTabsScroll.isInitialized || !::hostTabsRow.isInitialized) return
-        val s = AppI18n.s(this)
-        val onlineMap = LinkedHashMap<String, DiscoveredHost>()
-        for (d in discoveredHosts) {
-            onlineMap[d.hostId] = d
-        }
-        val curH = currentHost
-        val curKey = currentHostKey()
-        if (curH != null && curKey.isNotEmpty() && isCurrentHostConnected) {
-            onlineMap[curKey] = curH
-        }
-        for (k in onlineMap.keys) {
-            if (k !in tabOrderKeys) tabOrderKeys.add(k)
-        }
-        val orderedHosts = tabOrderKeys.mapNotNull { onlineMap[it] }
-
-        val tabModels = orderedHosts.map { disc ->
-            val key = disc.hostId
-            val paired = !HostStore.findToken(prefs, disc).isNullOrEmpty()
-            val isCur = (curKey == key && isCurrentHostConnected)
-            val openCnt = StreamWindowRegistry.openCountForHost(key)
-            val hasMediaOrInput = AudioBridge.isActiveForHost(key) ||
-                (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) ||
-                XrViewShareController.isActiveForHost(key)
-            val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
-            val labelText = buildString {
-                append(disc.name)
-                if (!paired) append(" [${s.tabUnpairedSuffix}]")
-                if (openCnt > 0) append(" ($openCnt)")
-                if (hasMediaOrInput) append(" •")
-            }
-            val iconColorHex = when {
-                isCur || openCnt > 0 || paired -> HostColorStore.colorHexForHost(this, key)
-                else -> "#94A3B8"
-            }
-            val transportKind = if (disc.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
-            Triple(disc, labelText, Triple(iconColorHex, transportKind, Pair(isCur, isSessionActivated)))
-        }
-
-        val tabsSig = buildString {
-            append(isInitialHostSearching).append('|').append(curKey).append('|').append(isCurrentHostConnected)
-                .append('|').append(FullSpaceSessionController.isFullSpaceActive).append('|')
-            for ((disc, labelText, meta) in tabModels) {
-                val (iconColorHex, transportKind, flags) = meta
-                val grpActive = FullSpaceSessionController.isGroupPlacementActive(disc.hostId)
-                append(disc.hostId).append(':').append(labelText).append(':').append(iconColorHex)
-                    .append(':').append(transportKind.name).append(':').append(flags.first)
-                    .append(':').append(flags.second).append(':').append(grpActive).append(';')
-            }
-        }
-        hostTabsScroll.visibility = View.VISIBLE
-        if (tabsSig == lastRenderedTabsSig && hostTabsRow.childCount > 0) {
-            return
-        }
-        lastRenderedTabsSig = tabsSig
-        hostTabsRow.removeAllViews()
-
-        if (tabModels.isEmpty()) {
-            val emptyLabel = if (isInitialHostSearching) s.pcSearchingBtn else s.noOnlinePcTab
-            hostTabsRow.addView(
-                createBrowserTabView(
-                    context = this,
-                    labelText = emptyLabel,
-                    transportKind = TabTransportKind.NONE,
-                    iconColorHex = "#94A3B8",
-                    isActive = false,
-                    isClickableTab = false
-                ) {}
-            )
-        } else {
-            for ((disc, labelText, meta) in tabModels) {
-                val (iconColorHex, transportKind, flags) = meta
-                val (isCur, isSessionActivated) = flags
-                val openCnt = StreamWindowRegistry.openCountForHost(disc.hostId)
-                val showGroupMove = FullSpaceSessionController.isFullSpaceActive && openCnt > 0
-                val isGroupMoving = FullSpaceSessionController.isGroupPlacementActive(disc.hostId)
-                hostTabsRow.addView(
-                    createBrowserTabView(
-                        context = this,
-                        labelText = labelText,
-                        transportKind = transportKind,
-                        iconColorHex = iconColorHex,
-                        isActive = isCur,
-                        isClickableTab = !isCur,
-                        onDisconnect = if (isSessionActivated) ({ disconnectHostTab(disc) }) else null,
-                        onGroupMove = if (showGroupMove) ({ FullSpaceSessionController.toggleGroupPlacementMode(disc.hostId) }) else null,
-                        isGroupMoveActive = isGroupMoving,
-                        groupMoveDesc = s.groupMoveTabDesc,
-                    ) {
-                        connectToHost(disc)
-                    }
-                )
-            }
-        }
-
-        if (::displayCanvas.isInitialized && curKey.isNotEmpty()) {
-            displayCanvas.setHostAccentColor(HostColorStore.colorIntForHost(this, curKey))
-        }
-
-        hostTabsRow.addView(
-            createPlusTabButton(
-                context = this,
-                desc = s.qrPairBtn,
-                onTap = { launchQrScanner() },
-                onLongPress = { showHostPickerDialog() }
-            )
-        )
-    }
-
-    private fun maybeAutoCheckOlderHostUpdate() {
-        if (isHostUpdatePolling || hostUpdateStatus.updateAvailable) return
-        if (hostUpdateStatus.state == "checking" ||
-            hostUpdateStatus.state == "downloading" ||
-            hostUpdateStatus.state == "verifying" ||
-            hostUpdateStatus.state == "installing"
-        ) return
-        val h = currentHost ?: return
-        val tok = currentToken() ?: return
-        val hostVer = hostUpdateStatus.version.ifEmpty { h.version }
-        val appVer = installedAppVersionName()
-        if (hostVer.isEmpty() || appVer.isEmpty()) return
-        if (!Desk2XRProtocol.isNewerSemver(hostVer, appVer)) return
-
-        val key = h.hostId.ifEmpty { h.ip }
-        if (key.isEmpty()) return
-        val now = System.currentTimeMillis()
-        val lastMs = autoHostUpdateCheckMs[key] ?: 0L
-        if (now - lastMs < 60_000L) return
-        autoHostUpdateCheckMs[key] = now
-
-        val snapIp = h.ip
-        val snapPort = h.port
-        scope.launch {
-            try {
-                val u = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.checkHostUpdate(snapIp, snapPort, tok)
-                }
-                val cur = currentHost
-                val curKey = cur?.hostId?.ifEmpty { cur.ip } ?: ""
-                if (!isHostUpdatePolling && curKey == key) {
-                    applyLiveHostUpdateStatus(u, key)
-                    updateHostUpdateBannerUi()
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun applyLiveHostUpdateStatus(u: HostUpdateStatus, targetKey: String = currentHostKey()) {
-        val curKey = currentHostKey()
-        if (targetKey.isNotEmpty() && curKey.isNotEmpty() && targetKey != curKey) return
-        hostUpdateStatus = u
-        currentHost?.let { cur ->
-            val ck = cur.hostId.ifEmpty { cur.ip }
-            if (targetKey.isEmpty() || ck == targetKey) {
-                val synced = cur.copy(
-                    version = u.version.ifEmpty { cur.version },
-                    updateStatus = u,
-                )
-                currentHost = synced
-                upsertOnlineHost(synced)
-            }
-        }
-    }
-
-    private fun updateHostUpdateBannerUi() {
-        if (!::hostUpdateBanner.isInitialized) return
-        maybeAutoCheckOlderHostUpdate()
-        val s = AppI18n.s(this)
-        val u = hostUpdateStatus
-        val curHk = currentHostKey()
-        val inProg = isHostUpdatePolling ||
-            u.state == "downloading" || u.state == "verifying" || u.state == "installing"
-        val showExplicitError = (u.state == "error" && u.error.isNotEmpty() && userInitiatedUpdateHostKey == curHk && curHk.isNotEmpty())
-        val show = u.updateAvailable || inProg || showExplicitError
-        if (!show) {
-            hostUpdateBanner.visibility = View.GONE
-        } else {
-            hostUpdateBanner.visibility = View.VISIBLE
-            val targetVer = u.latestVersion.ifEmpty { "?" }
-            val curVer = u.version.ifEmpty { currentHost?.version ?: "?" }
-            if (u.manualUpdateRequired && !inProg && u.state != "error") {
-                hostUpdateBannerText.text = AppI18n.fmt(s.hostManualUpdateBannerFmt, targetVer, curVer)
-                hostUpdateActionBtn.text = s.hostOpenOnPcBtn
-                hostUpdateActionBtn.visibility = View.VISIBLE
-                hostUpdateActionBtn.isEnabled = true
-            } else {
-                hostUpdateBannerText.text = when (u.state) {
-                    "downloading" -> AppI18n.fmt(s.hostUpdateDownloadingFmt, targetVer, u.progress)
-                    "verifying", "installing" -> s.hostUpdateInstallingMsg
-                    "error" -> AppI18n.fmt(s.hostUpdateFailedFmt, u.error)
-                    else -> AppI18n.fmt(s.hostUpdateBannerFmt, targetVer, curVer)
-                }
-                val canClick = u.updateAvailable && !inProg
-                hostUpdateActionBtn.text = s.hostUpdateNowBtn
-                hostUpdateActionBtn.visibility = if (canClick) View.VISIBLE else View.GONE
-                hostUpdateActionBtn.isEnabled = canClick
-            }
-        }
-        updateHostSetupBannerUi()
-        updateAppUpdateBannerUi()
-    }
-
-    private fun updateHostSetupBannerUi() {
-        if (!::hostSetupBanner.isInitialized) return
-        val s = AppI18n.s(this)
-        val u = hostUpdateStatus
-        val hk = currentHostKey()
-        val inProg = isHostUpdatePolling ||
-            u.state == "downloading" || u.state == "verifying" || u.state == "installing"
-        val issue = u.setupIssue
-        if (currentHost == null ||
-            isManuallyDisconnectedStandby ||
-            hk.isEmpty() ||
-            inProg ||
-            issue.isEmpty() ||
-            dismissedHostSetupIssues.contains("$hk:$issue")
-        ) {
-            currentHostSetupAction = ""
-            hostSetupBanner.visibility = View.GONE
-            return
-        }
-        when (issue) {
-            "arm64_emulated" -> {
-                hostSetupBannerText.text = s.hostSetupArm64Banner
-                hostSetupActionBtn.text = s.hostSetupInstallArm64Btn
-                currentHostSetupAction = "reinstall_setup"
-            }
-            "vdd_missing" -> {
-                hostSetupBannerText.text = s.hostSetupVddMissingBanner
-                hostSetupActionBtn.text = s.hostSetupInstallVddBtn
-                currentHostSetupAction = "install_vdd"
-            }
-            "vdd_outdated" -> {
-                val reqVer = u.requiredVddVersion.ifEmpty { "26.12.3" }
-                val curVdd = u.vddVersion.ifEmpty { "?" }
-                hostSetupBannerText.text = AppI18n.fmt(s.hostSetupVddOutdatedBannerFmt, reqVer, curVdd)
-                hostSetupActionBtn.text = s.hostSetupInstallVddBtn
-                currentHostSetupAction = "install_vdd"
-            }
-            "sys_service_mismatch" -> {
-                hostSetupBannerText.text = s.hostSetupSysServiceBanner
-                hostSetupActionBtn.text = s.hostSetupRepairServiceBtn
-                currentHostSetupAction = "repair_service"
-            }
-            "adb_missing" -> {
-                hostSetupBannerText.text = s.hostSetupAdbMissingBanner
-                hostSetupActionBtn.text = s.hostOpenOnPcBtn
-                currentHostSetupAction = "open_release_page"
-            }
-            else -> {
-                currentHostSetupAction = ""
-                hostSetupBanner.visibility = View.GONE
-                return
-            }
-        }
-        hostSetupBanner.visibility = View.VISIBLE
-        hostSetupActionBtn.isEnabled = true
-    }
-
-    private fun isConnectedHostArm64(): Boolean =
-        hostUpdateStatus.hostArch.equals("arm64", ignoreCase = true)
-
-    private fun resurfaceVddSetupBanner() {
-        val hk = currentHostKey()
-        if (hk.isNotEmpty()) {
-            dismissedHostSetupIssues.remove("$hk:vdd_missing")
-            dismissedHostSetupIssues.remove("$hk:vdd_outdated")
-        }
-        updateHostSetupBannerUi()
-    }
-
-    private fun showVddRequiredToast(updateStatusBar: Boolean = false) {
-        val s = AppI18n.s(this)
-        val arm64 = isConnectedHostArm64()
-        if (!arm64) {
-            resurfaceVddSetupBanner()
-        }
-        val msg = if (arm64) s.vddArm64UnsupportedToast else s.vddRequiredForModeToast
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        if (updateStatusBar) {
-            statusText.text = msg
-        }
-    }
-
-    private fun showArOnlyVddFallbackDialog() {
-        val s = AppI18n.s(this)
-        val arm64 = isConnectedHostArm64()
-        val cur = lastDisplayState
-        if (!arm64) {
-            resurfaceVddSetupBanner()
-        }
-        statusText.text = if (arm64) s.vddArm64UnsupportedToast else s.vddRequiredForModeToast
-        val builder = MaterialAlertDialogBuilder(this)
-            .setTitle(s.arOnlyFallbackDimDialogTitle)
-            .setMessage(if (arm64) s.arOnlyFallbackDimArm64Body else s.arOnlyFallbackDimX64Body)
-            .setNegativeButton(s.closeBtn, null)
-        if (cur != null && cur.physicalActiveCount > 0 && !cur.physicalBlackout) {
-            builder.setPositiveButton(s.arOnlyFallbackEnableDimBtn) { _, _ ->
-                togglePhysicalBlackout()
-            }
-        }
-        if (!arm64) {
-            builder.setNeutralButton(s.hostSetupInstallVddBtn) { _, _ ->
-                runRemoteHostSetupAction("install_vdd")
-            }
-        }
-        builder.show()
-    }
-
-    private fun runRemoteHostSetupAction(action: String) {
-        if (action == "reinstall_setup") {
-            startRemoteHostUpdate(forceReinstallSetup = true)
-            return
-        }
-        val h = currentHost ?: return
-        val tok = currentToken() ?: return
-        if (::hostSetupActionBtn.isInitialized) {
-            hostSetupActionBtn.isEnabled = false
-        }
-        scope.launch {
-            val uiS = AppI18n.s(this@LauncherActivity)
-            try {
-                val res = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.triggerHostSetupAction(h.ip, h.port, tok, action)
-                }
-                if (res.ok) {
-                    Toast.makeText(this@LauncherActivity, uiS.hostSetupActionStartedToast, Toast.LENGTH_LONG).show()
-                    if (action == "install_vdd" || action == "repair_service") {
-                        delay(4000L)
-                        val refreshed = withContext(Dispatchers.IO) {
-                            Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 1200, h.via)
-                        }
-                        if (refreshed != null && currentHost?.hostId == h.hostId) {
-                            hostUpdateStatus = refreshed.updateStatus
-                            updateHostUpdateBannerUi()
-                        }
-                    }
-                } else {
-                    Toast.makeText(
-                        this@LauncherActivity,
-                        AppI18n.fmt(uiS.hostSetupActionFailedFmt, res.error),
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            } catch (e: Exception) {
-                Toast.makeText(
-                    this@LauncherActivity,
-                    AppI18n.fmt(uiS.hostSetupActionFailedFmt, e.message ?: ""),
-                    Toast.LENGTH_LONG
-                ).show()
-            } finally {
-                if (::hostSetupActionBtn.isInitialized) {
-                    hostSetupActionBtn.isEnabled = true
-                }
-            }
-        }
-    }
-
-    private fun installedAppVersionName(): String {
-        return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun isInstalledFromGooglePlay(): Boolean {
-        return try {
-            val src = packageManager.getInstallSourceInfo(packageName)
-            src.installingPackageName == "com.android.vending" ||
-                src.initiatingPackageName == "com.android.vending"
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun resolveNewestKnownReleaseVer(): String {
-        val candidates = listOf(
-            hostUpdateStatus.latestVersion,
-            hostUpdateStatus.version,
-            currentHost?.version ?: "",
-            githubLatestReleaseVer
-        )
-        var best = ""
-        for (c in candidates) {
-            if (Desk2XRProtocol.parseSemverTriple(c) == null) continue
-            if (best.isEmpty() || Desk2XRProtocol.isNewerSemver(best, c)) {
-                best = c.trim().removePrefix("v").removePrefix("V")
-            }
-        }
-        return best
-    }
-
-    private fun refreshAppUpdateAvailability() {
-        if (isInstalledFromGooglePlay()) {
-            try {
-                val mgr = appUpdateManager ?: AppUpdateManagerFactory.create(this).also {
-                    appUpdateManager = it
-                }
-                mgr.appUpdateInfo.addOnSuccessListener { info ->
-                    val avail = info.updateAvailability()
-                    playAvailableUpdateInfo = if (
-                        avail == UpdateAvailability.UPDATE_AVAILABLE ||
-                        avail == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS
-                    ) {
-                        info
-                    } else {
-                        null
-                    }
-                    runOnUiThread { updateAppUpdateBannerUi() }
-                }.addOnFailureListener {
-                    playAvailableUpdateInfo = null
-                    runOnUiThread { updateAppUpdateBannerUi() }
-                }
-            } catch (_: Throwable) {
-                playAvailableUpdateInfo = null
-                updateAppUpdateBannerUi()
-            }
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        if (now - lastGithubReleaseCheckMs > 30L * 60_000L) {
-            lastGithubReleaseCheckMs = now
-            scope.launch {
-                val fetched = withContext(Dispatchers.IO) {
-                    fetchGithubLatestReleaseVersion()
-                }
-                if (fetched.isNotEmpty()) {
-                    githubLatestReleaseVer = fetched
-                    updateAppUpdateBannerUi()
-                }
-            }
-        }
-    }
-
-    private fun fetchGithubLatestReleaseVersion(): String {
-        var conn: java.net.HttpURLConnection? = null
-        return try {
-            val url = java.net.URL("https://api.github.com/repos/Torch-Katsuragi/desk2xr/releases/latest")
-            conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 4000
-                readTimeout = 4000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "Desk2XR-AndroidXR")
-            }
-            if (conn.responseCode != 200) return ""
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val match = Regex("\"tag_name\"\\s*:\\s*\"([^\"]+)\"").find(body) ?: return ""
-            val raw = match.groupValues[1].trim().removePrefix("v").removePrefix("V")
-            if (Desk2XRProtocol.parseSemverTriple(raw) != null) raw else ""
-        } catch (_: Throwable) {
-            ""
-        } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun openPlayStoreForAppUpdate() {
-        val pkg = packageName
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")))
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg")))
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun openGithubReleasesForAppUpdate() {
-        try {
-            startActivity(
-                Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://github.com/Torch-Katsuragi/desk2xr/releases/latest")
-                )
-            )
-        } catch (_: Exception) {
-            Toast.makeText(this, AppI18n.s(this).browserOpenFailedToast, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun onAppUpdateActionClicked() {
-        if (isInstalledFromGooglePlay()) {
-            val mgr = appUpdateManager
-            val info = playAvailableUpdateInfo
-            if (mgr != null && info != null && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) {
-                try {
-                    mgr.startUpdateFlowForResult(
-                        info,
-                        this,
-                        AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE),
-                        1009
-                    )
-                    return
-                } catch (_: Throwable) {
-                }
-            }
-            openPlayStoreForAppUpdate()
-        } else {
-            openGithubReleasesForAppUpdate()
-        }
-    }
-
-    private fun onAppUpdateDismissClicked() {
-        if (isInstalledFromGooglePlay()) {
-            dismissedPlayUpdateVersionCode = playAvailableUpdateInfo?.availableVersionCode() ?: -1
-        } else {
-            dismissedAppUpdateVer = resolveNewestKnownReleaseVer()
-        }
-        updateAppUpdateBannerUi()
-    }
-
-    private fun updateAppUpdateBannerUi() {
-        if (!::appUpdateBanner.isInitialized) return
-        val s = AppI18n.s(this)
-        val myVer = installedAppVersionName()
-        if (isInstalledFromGooglePlay()) {
-            val info = playAvailableUpdateInfo
-            val show = info != null && info.availableVersionCode() != dismissedPlayUpdateVersionCode
-            if (!show) {
-                appUpdateBanner.visibility = View.GONE
-                return
-            }
-            appUpdateBanner.visibility = View.VISIBLE
-            appUpdateBannerText.text = AppI18n.fmt(s.appUpdatePlayBannerFmt, myVer.ifEmpty { "?" })
-            appUpdateActionBtn.text = s.appUpdateOpenPlayBtn
-            return
-        }
-        val newest = resolveNewestKnownReleaseVer()
-        val show = myVer.isNotEmpty() &&
-            newest.isNotEmpty() &&
-            newest != dismissedAppUpdateVer &&
-            Desk2XRProtocol.isNewerSemver(myVer, newest)
-        if (!show) {
-            appUpdateBanner.visibility = View.GONE
-            return
-        }
-        appUpdateBanner.visibility = View.VISIBLE
-        appUpdateBannerText.text = AppI18n.fmt(s.appUpdateBannerFmt, newest, myVer)
-        appUpdateActionBtn.text = s.appUpdateOpenGithubBtn
-    }
-
-    private fun checkHostUpdateFromSettings() {
-        val h = currentHost ?: return
-        val tok = currentToken() ?: return
-        scope.launch {
-            val uiS = AppI18n.s(this@LauncherActivity)
-            try {
-                val u = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.checkHostUpdate(h.ip, h.port, tok)
-                }
-                hostUpdateStatus = u
-                updateHostUpdateBannerUi()
-                if (isAppSettingsOpen) {
-                    rebuildAppSettingsPage(preserveNavigation = true)
-                }
-                val verStr = if (u.version.isNotEmpty()) "v${u.version}" else "?"
-                val msg = when {
-                    u.updateAvailable -> AppI18n.fmt(uiS.hostUpdateBannerFmt, u.latestVersion, u.version)
-                    u.state == "error" -> AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error)
-                    else -> AppI18n.fmt(uiS.hostUpdateUpToDateToastFmt, verStr)
-                }
-                Toast.makeText(this@LauncherActivity, msg, Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(
-                    this@LauncherActivity,
-                    AppI18n.fmt(uiS.hostUpdateFailedFmt, e.message ?: ""),
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-    }
-
-    private fun startRemoteHostUpdate(forceReinstallSetup: Boolean = false) {
-        val h = currentHost ?: return
-        val tok = currentToken() ?: return
-        if (isHostUpdatePolling) return
-        val targetHostKey = currentHostKey()
-        val targetVer = hostUpdateStatus.latestVersion
-        isHostUpdatePolling = true
-        userInitiatedUpdateHostKey = targetHostKey
-        applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "downloading", progress = 0, error = ""), targetHostKey)
-        updateHostUpdateBannerUi()
-
-        scope.launch {
-            val uiS = AppI18n.s(this@LauncherActivity)
-            try {
-                val initRes = withContext(Dispatchers.IO) {
-                    if (forceReinstallSetup) {
-                        val actionRes = Desk2XRProtocol.triggerHostSetupAction(h.ip, h.port, tok, "reinstall_setup")
-                        if (actionRes.ok) {
-                            actionRes.updateStatus
-                        } else {
-                            actionRes.updateStatus.copy(
-                                state = "error",
-                                error = actionRes.error.ifEmpty { "reinstall_failed" }
-                            )
-                        }
-                    } else {
-                        Desk2XRProtocol.applyHostUpdate(h.ip, h.port, tok)
-                    }
-                }
-                if (currentHostKey() != targetHostKey) return@launch
-                applyLiveHostUpdateStatus(initRes, targetHostKey)
-                updateHostUpdateBannerUi()
-                if (initRes.state == "error") {
-                    Toast.makeText(
-                        this@LauncherActivity,
-                        AppI18n.fmt(uiS.hostUpdateFailedFmt, initRes.error),
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
-
-                var sawDrop = false
-                var consecutiveDrops = 0
-                var completedInfo: DiscoveredHost? = null
-                val deadline = System.currentTimeMillis() + 90_000L
-                while (isActive && System.currentTimeMillis() < deadline) {
-                    delay(700L)
-                    if (currentHostKey() != targetHostKey) return@launch
-                    val info = withContext(Dispatchers.IO) {
-                        Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 2500, h.via)
-                    }
-                    if (currentHostKey() != targetHostKey) return@launch
-                    if (info == null) {
-                        consecutiveDrops++
-                        if (consecutiveDrops >= 2) {
-                            sawDrop = true
-                            applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "installing"), targetHostKey)
-                            updateHostUpdateBannerUi()
-                        }
-                        continue
-                    }
-                    consecutiveDrops = 0
-                    val u = info.updateStatus
-                    if (!forceReinstallSetup && targetVer.isNotEmpty() && info.version == targetVer) {
-                        completedInfo = info
-                        break
-                    }
-                    if (sawDrop && u.state == "idle" && (forceReinstallSetup || !u.updateAvailable)) {
-                        completedInfo = info
-                        break
-                    }
-                    applyLiveHostUpdateStatus(u, targetHostKey)
-                    updateHostUpdateBannerUi()
-                    if (u.state == "available" && u.error == "uac_cancelled") {
-                        userInitiatedUpdateHostKey = ""
-                        updateHostUpdateBannerUi()
-                        return@launch
-                    }
-                    if (u.state == "error") {
-                        Toast.makeText(
-                            this@LauncherActivity,
-                            AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error),
-                            Toast.LENGTH_LONG
-                        ).show()
-                        return@launch
-                    }
-                }
-
-                if (completedInfo != null && currentHostKey() == targetHostKey) {
-                    userInitiatedUpdateHostKey = ""
-                    applyLiveHostUpdateStatus(completedInfo.updateStatus, targetHostKey)
-                    updateHostUpdateBannerUi()
-                    Toast.makeText(
-                        this@LauncherActivity,
-                        AppI18n.fmt(
-                            AppI18n.s(this@LauncherActivity).hostUpdateDoneToastFmt,
-                            completedInfo.version.ifEmpty { targetVer }
-                        ),
-                        Toast.LENGTH_LONG
-                    ).show()
-                    connectToHost(completedInfo)
-                } else if (currentHostKey() == targetHostKey) {
-                    updateHostUpdateBannerUi()
-                }
-            } catch (e: Exception) {
-                if (currentHostKey() == targetHostKey) {
-                    applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "error", error = e.message ?: ""), targetHostKey)
-                    updateHostUpdateBannerUi()
-                }
-            } finally {
-                if (currentHostKey() == targetHostKey) {
-                    isHostUpdatePolling = false
-                    updateHostUpdateBannerUi()
-                }
-            }
-        }
-    }
-
-    private fun refreshOrAutoConnect() {
-        val h = currentHost
-        if (h != null) {
-            connectToHost(h)
-            refreshOnlineHostsQuietly(includeSubnetSweep = true)
-        } else {
-            autoDiscoverAndLoad()
-        }
-    }
-
-    private fun autoDiscoverAndLoad() {
-        val s = AppI18n.s(this)
-        HostStore.migrateLegacyPrefs(prefs)
-        isInitialHostSearching = true
-        updateHostTabsUi()
-        statusText.text = s.searchingHosts
-        scope.launch {
-            val lastSaved = HostStore.getLastHost(prefs)
-            if (lastSaved != null && !lastSaved.token.isNullOrEmpty()) {
-                val fastHost = HostDiscovery.probeSavedHostFast(lastSaved, 650)
-                if (fastHost != null) {
-                    HostStore.upsertHost(prefs, fastHost, lastSaved.token, setAsLast = true)
-                    upsertOnlineHost(fastHost)
-                    connectToHost(fastHost)
-                    refreshOnlineHostsQuietly(includeSubnetSweep = false)
-                    return@launch
-                }
-            }
-
-            val allSaved = HostStore.loadAll(prefs)
-            val found = HostDiscovery.discoverAll(this@LauncherActivity, allSaved, includeSubnetSweepFallback = true)
-            syncDiscoveredAddressesToSavedHosts(found)
-            discoveredHosts = found
-            isInitialHostSearching = false
-
-            val st = AppI18n.s(this@LauncherActivity)
-            if (found.isEmpty()) {
-                updateHostSelectorUi(connected = false)
-                showOnboardingCard(true)
-                statusText.text = st.notConnectedHint
-                return@launch
-            }
-
-            val pairedMatch = found.firstOrNull { !HostStore.findToken(prefs, it).isNullOrEmpty() }
-            if (pairedMatch != null) {
-                connectToHost(pairedMatch)
-                return@launch
-            }
-
-            updateHostSelectorUi(connected = false)
-            showOnboardingCard(true)
-            if (found.size == 1) {
-                val only = found.first()
-                currentHost = only
-                statusText.text = AppI18n.fmt(st.unpairedSingleFmt, only.name)
-            } else {
-                statusText.text = AppI18n.fmt(st.unpairedMultiFmt, found.size)
-            }
-        }
-    }
-
-    private fun disconnectHostTab(disc: DiscoveredHost) {
-        val key = disc.hostId.ifEmpty { disc.ip }
-        val wasCurrent = (currentHostKey() == key && isCurrentHostConnected)
-        val tok = HostStore.findToken(prefs, disc) ?: (if (wasCurrent) currentToken() else null)
-        val targetIp = (if (wasCurrent) currentHost?.ip else null)?.ifEmpty { disc.ip } ?: disc.ip
-
-        activatedSessionHostKeys.remove(key)
-        autoKbAttemptedTransportIsUsb.remove(key)
-        if (wasCurrent) {
-            closeAllMonitorSettings()
-        }
-        StreamWindowRegistry.closeAllForHost(this, key)
-        AudioBridge.updatePrimaryMonitorForHost(key, null)
-        if (AudioBridge.isActiveForHost(key)) {
-            prefs.edit().putBoolean("speaker_on_$key", false).putBoolean("speaker_on", false).apply()
-            AudioBridge.stopHost(key)
-        }
-        if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) {
-            PcKeyboardBridge.stop(restoreKeyboard = true)
-        }
-        if (XrViewShareController.isActiveForHost(key)) {
-            XrViewShareController.stop(this)
-        }
-
-        if (wasCurrent) {
-            isManuallyDisconnectedStandby = true
-            isCurrentHostConnected = false
-            currentHost = null
-            lastConnectedIp = ""
-            lastMonitors = emptyList()
-            lastSources = null
-            lastDisplayState = null
-            hostUpdateStatus = HostUpdateStatus()
-            isHostUpdatePolling = false
-            userInitiatedUpdateHostKey = ""
-            updateHostUpdateBannerUi()
-            displayCanvas.clearThumbnails()
-            displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
-            sourcesContainer.removeAllViews()
-            lastRenderedWindowsSig = ""
-            val s = AppI18n.s(this)
-            appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, 0, if (isAppWindowsExpanded) "▴" else "▾")
-            updateDisplayControlUi(
-                DisplayState(vddAvailable = false, arOnlyMode = false, virtualCount = 0, physicalActiveCount = 1)
-            )
-            updateBulkMonitorButton()
-            updateAudioControlUi()
-            updatePcKbControlUi()
-            updateXrViewControlUi()
-            val isJa = AppI18n.resolvedCode(this) == "ja"
-            statusText.text = if (isJa) {
-                "${disc.name} との接続を終了しました — 上のPCタブを選択すると接続します"
-            } else {
-                "Disconnected from ${disc.name} — select a PC tab above to connect"
-            }
-        }
-        updateHostTabsUi()
-
-        if (!tok.isNullOrEmpty() && targetIp.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) {
-                try {
-                    Desk2XRProtocol.disconnectHostSession(targetIp, disc.port, tok)
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
-    private fun connectToHost(host: DiscoveredHost) {
-        isManuallyDisconnectedStandby = false
-        val prevConnectedHost = if (isCurrentHostConnected) currentHost else null
-        val prevHostKey = currentHostKey()
-        currentHost = host
-        val nextKey = host.hostId.ifEmpty { host.ip }
-        if (nextKey != prevHostKey) {
-            isHostUpdatePolling = false
-            userInitiatedUpdateHostKey = ""
-            hostUpdateStatus = host.updateStatus
-            updateHostUpdateBannerUi()
-        }
-        val token = HostStore.findToken(prefs, host)
-        if (token.isNullOrEmpty()) {
-            updateHostSelectorUi(connected = false)
-            promptForPin(host)
-            return
-        }
-
-        statusText.text = AppI18n.fmt(AppI18n.s(this).connectingToFmt, host.name)
-        scope.launch {
-            try {
-                var activeHost = host
-                var activeToken = token
-                val (res, st, pingUpd) = withContext(Dispatchers.IO) {
-                    try {
-                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
-                        val d = try {
-                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeToken)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        val u = try {
-                            Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, activeToken)
-                        } catch (_: Exception) {
-                            activeHost.updateStatus
-                        }
-                        Triple(s, d, u)
-                    } catch (firstErr: Exception) {
-                        val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
-                        val altHost = if (saved != null) HostDiscovery.probeSavedHostFast(saved, 900) else null
-                        if (altHost != null) {
-                            val altTok = HostStore.findTokenByIdOrIp(prefs, altHost.hostId, altHost.ip, saved?.addresses ?: emptyList()) ?: activeToken
-                            activeHost = altHost
-                            activeToken = altTok
-                            val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
-                            val d = try {
-                                Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeToken)
-                            } catch (_: Exception) {
-                                null
-                            }
-                            val u = try {
-                                Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, activeToken)
-                            } catch (_: Exception) {
-                                activeHost.updateStatus
-                            }
-                            Triple(s, d, u)
-                        } else {
-                            throw firstErr
-                        }
-                    }
-                }
-                val activeHostKey = activeHost.hostId.ifEmpty { activeHost.ip }
-                selectedCodec = resolveCodecForHost(activeHostKey, activeHost.recommendedCodec)
-                var finalRes = res
-                var finalSt = st
-                var didAutoRestore = false
-                if (finalSt != null && finalSt.vddAvailable && !isBusyTopology &&
-                    activeHostKey !in restoringHostKeys &&
-                    HostDisplayProfileStore.isAutoRestoreEnabled(this@LauncherActivity, activeHostKey)
-                ) {
-                    val prof = HostDisplayProfileStore.load(this@LauncherActivity, activeHostKey)
-                    if (prof != null && HostDisplayProfileStore.needsRestore(prof, finalSt, finalRes.monitors)) {
-                        restoringHostKeys.add(activeHostKey)
-                        isBusyTopology = true
-                        statusText.text = AppI18n.fmt(AppI18n.s(this@LauncherActivity).restoringSavedProfileFmt, activeHost.name)
-                        try {
-                            val (rRes, rSt) = withContext(Dispatchers.IO) {
-                                HostDisplayProfileStore.applyProfileToHost(
-                                    this@LauncherActivity,
-                                    activeHost.ip,
-                                    activeHost.port,
-                                    activeToken ?: "",
-                                    prof,
-                                    finalSt!!,
-                                    finalRes.monitors
-                                )
-                            }
-                            finalRes = rRes
-                            finalSt = rSt
-                            didAutoRestore = true
-                        } catch (_: Exception) {
-                        } finally {
-                            isBusyTopology = false
-                            restoringHostKeys.remove(activeHostKey)
-                        }
-                    }
-                }
-
-                currentHost = activeHost
-                activatedSessionHostKeys.add(activeHostKey)
-                HostStore.upsertHost(prefs, activeHost, activeToken, setAsLast = true)
-                upsertOnlineHost(activeHost)
-                lastMonitors = finalRes.monitors
-                recordHostMonitors(activeHostKey, finalRes.monitors)
-                lastSources = finalRes
-                lastConnectedIp = activeHost.ip
-                lastSourcesSyncMs = System.currentTimeMillis()
-                AudioBridge.updatePrimaryMonitorForHost(
-                    activeHostKey,
-                    finalRes.monitors.firstOrNull { it.isPrimary }?.id
-                )
-                currentHostVolumePercent(activeHostKey)
-                val activeOtherAudio = AudioBridge.isActiveForOtherHost(activeHostKey)
-                val savedHostSpk = if (prefs.contains("speaker_on_$activeHostKey")) {
-                    prefs.getBoolean("speaker_on_$activeHostKey", false)
-                } else {
-                    !activeOtherAudio && prefs.getBoolean("speaker_on", false)
-                }
-                val wantSpk = AudioBridge.isSpeakerOn(activeHostKey) || savedHostSpk || (finalSt?.arOnlyMode == true)
-                val curMic = AudioBridge.isMicOn(activeHostKey)
-                if (wantSpk) {
-                    prefs.edit().putBoolean("speaker_on_$activeHostKey", true).putBoolean("speaker_on", true).apply()
-                }
-                if (wantSpk || curMic) {
-                    AudioBridge.updateConfig(
-                        activeHost.ip, activeHost.port, activeToken ?: "",
-                        wantSpk, curMic, AudioBridge.mutePcOn,
-                        context = this@LauncherActivity, hostId = activeHostKey,
-                        hostName = activeHost.name
-                    )
-                }
-                if (!activeToken.isNullOrEmpty()) {
-                    maybeAutoRestorePcKbForHost(activeHost, activeToken)
-                }
-                showOnboardingCard(false)
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), finalRes)
-                if (!suppressStartupAutoOpenFromFullSpaceExit && didAutoRestore && finalSt?.arOnlyMode == true && StreamWindowRegistry.openMonitorCountForHost(activeHostKey) == 0) {
-                    openMonitorBatch(activeHost.ip, activeHostKey, finalRes.monitors.filter { it.isVirtual }, finalRes.monitors)
-                }
-                if (finalSt != null) {
-                    lastDisplayState = finalSt
-                    updateDisplayControlUi(finalSt)
-                }
-                syncSettingsCoordinatorSnapshot()
-                if (!isHostUpdatePolling && currentHostKey() == activeHostKey &&
-                    (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable)
-                ) {
-                    applyLiveHostUpdateStatus(pingUpd, activeHostKey)
-                    updateHostUpdateBannerUi()
-                }
-                if (activeHostKey != prevHostKey) {
-                    displayCanvas.clearThumbnails()
-                }
-                renderSources(activeHost.ip, finalRes)
-                updateBulkMonitorButton()
-                updateHostSelectorUi(connected = true)
-                updateAudioControlUi()
-                updatePcKbControlUi()
-                updateXrViewControlUi()
-                refreshToggleStates()
-                refreshThumbnailsNow()
-                val uiStr = AppI18n.s(this@LauncherActivity)
-                val modeStr = if (finalSt?.arOnlyMode == true) uiStr.modeShortArOnly else uiStr.modeShortNormal
-                statusText.text = AppI18n.fmt(
-                    uiStr.connectedSummaryFmt,
-                    activeHost.name,
-                    AppI18n.localizeVia(uiStr, activeHost.via),
-                    modeStr,
-                    finalRes.monitors.size,
-                    finalRes.windows.size
-                )
-            } catch (_: SecurityException) {
-                HostStore.clearToken(prefs, host)
-                updateHostSelectorUi(connected = false)
-                promptForPin(host)
-            } catch (e: Exception) {
-                discoveredHosts = discoveredHosts.filterNot { it.hostId == host.hostId }
-                val fallback = if (
-                    prevConnectedHost != null &&
-                    prevConnectedHost.hostId != host.hostId &&
-                    discoveredHosts.any { it.hostId == prevConnectedHost.hostId }
-                ) {
-                    prevConnectedHost
-                } else {
-                    pickFallbackOnlinePairedHost(host.hostId)
-                }
-                val errMsg = AppI18n.fmt(AppI18n.s(this@LauncherActivity).connectErrorFmt, host.name, e.message ?: "")
-                if (!isManuallyDisconnectedStandby && fallback != null) {
-                    Toast.makeText(this@LauncherActivity, errMsg, Toast.LENGTH_SHORT).show()
-                    connectToHost(fallback)
-                } else {
-                    lastMonitors = emptyList()
-                    lastSources = null
-                    displayCanvas.clearThumbnails()
-                    displayCanvas.setState(emptyList(), emptySet(), Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
-                    sourcesContainer.removeAllViews()
-                    lastRenderedWindowsSig = ""
-                    updateHostSelectorUi(connected = false)
-                    refreshOnlineHostsQuietly(includeSubnetSweep = false)
-                    showOnboardingCard(true)
-                    statusText.text = errMsg
-                }
-            }
-        }
-    }
-
-    private fun showHostPickerDialog() {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    internal fun showHostPickerDialog() {
         HostPickerDialog(
             activity = this,
             prefs = prefs,
@@ -3493,7 +2060,7 @@ open class LauncherActivity : AppCompatActivity() {
         ).show()
     }
 
-    private fun promptManualIpDialog() {
+    internal fun promptManualIpDialog() {
         val s = AppI18n.s(this)
         val ipInput = EditText(this).apply {
             hint = s.manualIpHint
@@ -3527,7 +2094,7 @@ open class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun promptForPin(host: DiscoveredHost) {
+    internal fun promptForPin(host: DiscoveredHost) {
         val s = AppI18n.s(this)
         val pinInput = EditText(this).apply {
             hint = s.pinHint
@@ -3617,14 +2184,14 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun openInitialSetupWizard(startPage: Int = 0) {
+    internal fun openInitialSetupWizard(startPage: Int = 0) {
         if (!::initialSetupOverlay.isInitialized) return
         savedInitialSetupPage = startPage
         isInitialSetupOpen = true
         initialSetupOverlay.showWizard(startPage)
     }
 
-    private fun completeInitialSetupWizard(launchQr: Boolean) {
+    internal fun completeInitialSetupWizard(launchQr: Boolean) {
         isInitialSetupOpen = false
         prefs.edit()
             .putBoolean("initial_setup_v1_completed", true)
@@ -3639,7 +2206,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun maybePromptScreenshotSyncPermission() {
+    internal fun maybePromptScreenshotSyncPermission() {
         if (isFinishing || isDestroyed || isOnboardingShown || isInitialSetupOpen) return
         if (!prefs.getBoolean("initial_setup_v1_completed", false)) return
         if (!ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this)) return
@@ -3657,14 +2224,28 @@ open class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showOnboardingCard(show: Boolean) {
+    internal fun showOnboardingCard(show: Boolean) {
         isOnboardingShown = show
         if (::onboardingCard.isInitialized) {
             onboardingCard.visibility = if (show) View.VISIBLE else View.GONE
         }
+        if (::stageHeaderBar.isInitialized) {
+            stageHeaderBar.visibility = if (show) View.GONE else View.VISIBLE
+        }
+        updateStageModeUi()
     }
 
-    private fun retrySavedHostFromPicker(sh: SavedHost) {
+
+
+
+
+
+
+
+
+
+
+    internal fun retrySavedHostFromPicker(sh: SavedHost) {
         val s = AppI18n.s(this)
         if (!isCurrentHostConnected) {
             statusText.text = AppI18n.fmt(s.tryingConnectFmt, sh.name)
@@ -3686,7 +2267,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchQrScanner() {
+    internal fun launchQrScanner() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1002)
             return
@@ -3696,7 +2277,7 @@ open class LauncherActivity : AppCompatActivity() {
         }.show()
     }
 
-    private fun pairWithQrPayload(payload: QrPairPayload) {
+    internal fun pairWithQrPayload(payload: QrPairPayload) {
         if (payload.recommendedCodec in listOf("av1", "hevc10", "hevc", "h264")) {
             selectedCodec = payload.recommendedCodec!!
             saveCodecPreference(payload.hostId, selectedCodec)
@@ -3800,7 +2381,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun applySavedProfileForCurrentHost() {
+    internal fun applySavedProfileForCurrentHost() {
         val h = currentHost ?: return
         val ip = h.ip.ifEmpty { lastConnectedIp }
         val token = currentToken()
@@ -3846,7 +2427,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateAudioControlUi() {
+    internal fun updateAudioControlUi() {
         if (!::spkBtn.isInitialized) return
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
@@ -3867,7 +2448,7 @@ open class LauncherActivity : AppCompatActivity() {
         micBtn.contentDescription = if (micOnHere) s.micQuickOn else s.micQuickOff
     }
 
-    private fun onSpkButtonClicked() {
+    internal fun onSpkButtonClicked() {
         val curKey = currentHostKey()
         val nextSpk = !AudioBridge.isSpeakerOn(curKey)
         if (nextSpk && currentHostVolumePercent(curKey) == 0) {
@@ -3876,7 +2457,7 @@ open class LauncherActivity : AppCompatActivity() {
         applyAudioToggle(nextSpk, AudioBridge.isMicOn(curKey), AudioBridge.mutePcOn)
     }
 
-    private fun onMicButtonClicked() {
+    internal fun onMicButtonClicked() {
         val curKey = currentHostKey()
         val micOnHere = AudioBridge.isMicOn(curKey)
         if (!micOnHere && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -3889,7 +2470,7 @@ open class LauncherActivity : AppCompatActivity() {
         applyAudioToggle(AudioBridge.isSpeakerOn(curKey), !micOnHere, AudioBridge.mutePcOn)
     }
 
-    private fun updatePcKbControlUi() {
+    internal fun updatePcKbControlUi() {
         if (!::pcKbBtn.isInitialized) return
         val devEnabled = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)
         val showBtn = devEnabled || PcKeyboardBridge.isRunning
@@ -3915,7 +2496,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun startPcKbCapture(clipOnly: Boolean, adbPort: Int = 0) {
+    internal fun startPcKbCapture(clipOnly: Boolean, adbPort: Int = 0) {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -3932,7 +2513,7 @@ open class LauncherActivity : AppCompatActivity() {
         Toast.makeText(this, s.pcKbStartedToast, Toast.LENGTH_SHORT).show()
     }
 
-    private fun onPcKbButtonClicked() {
+    internal fun onPcKbButtonClicked() {
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
         if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForOtherHost(curKey)) {
@@ -3972,7 +2553,7 @@ open class LauncherActivity : AppCompatActivity() {
         activatePcKbForCurrentHost()
     }
 
-    private fun updateXrViewControlUi() {
+    internal fun updateXrViewControlUi() {
         if (!::xrViewBtn.isInitialized) return
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
@@ -4009,7 +2590,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildXrViewSettingsCategory(s: AppStrings): SettingsTwoPaneView.CategorySpec {
+    internal fun buildXrViewSettingsCategory(s: AppStrings): SettingsTwoPaneView.CategorySpec {
         val xs = AppI18n.xrViewSettings(this)
         val metrics = XrViewShareController.resolveDeviceCaptureMetrics(this)
         val excl = XrViewShareController.getExcludeFromPcCapture(this)
@@ -4072,11 +2653,11 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildXrViewProjectionIntent(
+    internal fun buildXrViewProjectionIntent(
         mpm: android.media.projection.MediaProjectionManager,
     ): Intent = mpm.createScreenCaptureIntent()
 
-    private fun startXrViewForCurrentHost() {
+    internal fun startXrViewForCurrentHost() {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -4097,7 +2678,7 @@ open class LauncherActivity : AppCompatActivity() {
         proceedStartXrViewForCurrentHost()
     }
 
-    private fun proceedStartXrViewForCurrentHost() {
+    internal fun proceedStartXrViewForCurrentHost() {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -4126,7 +2707,7 @@ open class LauncherActivity : AppCompatActivity() {
         )
     }
 
-    private fun onXrViewButtonClicked() {
+    internal fun onXrViewButtonClicked() {
         val s = AppI18n.s(this)
         val curKey = currentHostKey()
         if (XrViewShareController.isActiveForOtherHost(curKey)) {
@@ -4156,7 +2737,7 @@ open class LauncherActivity : AppCompatActivity() {
         startXrViewForCurrentHost()
     }
 
-    private fun maybeAutoRestorePcKbForHost(
+    internal fun maybeAutoRestorePcKbForHost(
         host: DiscoveredHost,
         token: String,
         forceRetry: Boolean = false,
@@ -4249,7 +2830,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun activatePcKbForCurrentHost() {
+    internal fun activatePcKbForCurrentHost() {
         val s = AppI18n.s(this)
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -4354,7 +2935,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun showWirelessAdbPairingDialog(hostIp: String, hostPort: Int, token: String) {
+    internal fun showWirelessAdbPairingDialog(hostIp: String, hostPort: Int, token: String) {
         WirelessAdbPairingDialog(
             activity = this,
             scope = scope,
@@ -4377,7 +2958,7 @@ open class LauncherActivity : AppCompatActivity() {
         return currentHost?.ip?.ifEmpty { lastConnectedIp } ?: lastConnectedIp
     }
 
-    private fun currentToken(): String? {
+    internal fun currentToken(): String? {
         val h = currentHost
         if (h != null) {
             return HostStore.findToken(prefs, h)
@@ -4388,7 +2969,7 @@ open class LauncherActivity : AppCompatActivity() {
         return null
     }
 
-    private fun currentHostVolumePercent(hostKey: String = currentHostKey()): Int {
+    internal fun currentHostVolumePercent(hostKey: String = currentHostKey()): Int {
         if (hostKey.isNotEmpty() && loadedHostVolumes.add(hostKey)) {
             val prefKey = "audio_volume_pct_$hostKey"
             if (prefs.contains(prefKey)) {
@@ -4402,7 +2983,7 @@ open class LauncherActivity : AppCompatActivity() {
         return AudioBridge.getVolumePercent(hostKey)
     }
 
-    private fun currentHostMicGainPercent(hostKey: String = currentHostKey()): Int {
+    internal fun currentHostMicGainPercent(hostKey: String = currentHostKey()): Int {
         if (hostKey.isNotEmpty() && loadedHostMicGains.add(hostKey)) {
             val prefKey = "audio_mic_gain_pct_$hostKey"
             if (prefs.contains(prefKey)) {
@@ -4416,7 +2997,7 @@ open class LauncherActivity : AppCompatActivity() {
         return AudioBridge.getMicGainPercent(hostKey)
     }
 
-    private fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
+    internal fun applyAudioToggle(spk: Boolean, mic: Boolean, mutePc: Boolean) {
         val hKey = currentHostKey()
         prefs.edit().apply {
             if (hKey.isNotEmpty()) putBoolean("speaker_on_$hKey", spk)
@@ -4432,7 +3013,7 @@ open class LauncherActivity : AppCompatActivity() {
         )
     }
 
-    private fun syncSettingsCoordinatorSnapshot() {
+    internal fun syncSettingsCoordinatorSnapshot() {
         val ip = currentHost?.ip ?: lastConnectedIp
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         val token = currentToken() ?: ""
@@ -4456,216 +3037,14 @@ open class LauncherActivity : AppCompatActivity() {
         )
     }
 
-    private fun syncSourcesQuietly() {
-        if (isManuallyDisconnectedStandby && currentHost == null) return
-        if (!quietSyncInFlight.compareAndSet(false, true)) return
-        scope.launch {
-            try {
-                var host = currentHost
-                if (host == null) {
-                    val saved = HostStore.getLastHost(prefs)
-                    if (saved != null && !saved.token.isNullOrEmpty()) {
-                        host = withContext(Dispatchers.IO) { HostDiscovery.probeSavedHostFast(saved, 900) }
-                    }
-                }
-                val initialHost = host ?: return@launch
-                val tok = HostStore.findToken(prefs, initialHost) ?: currentToken() ?: return@launch
-                var activeHost = initialHost
-                var activeTok = tok
-                val (res, st) = withContext(Dispatchers.IO) {
-                    try {
-                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
-                        val d = try {
-                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        s to d
-                    } catch (_: Exception) {
-                        val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
-                            ?: return@withContext (null to null)
-                        val alt = HostDiscovery.probeSavedHostFast(saved, 900) ?: return@withContext (null to null)
-                        val altTok = HostStore.findTokenByIdOrIp(prefs, alt.hostId, alt.ip, saved.addresses) ?: activeTok
-                        activeHost = alt
-                        activeTok = altTok
-                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
-                        val d = try {
-                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        s to d
-                    }
-                }
-                if (res == null) return@launch
-                val prevIp = lastConnectedIp
-                val geomChanged = lastMonitors.size != res.monitors.size ||
-                    lastMonitors.zip(res.monitors).any { (a, b) ->
-                        a.id != b.id || a.width != b.width || a.height != b.height || a.x != b.x || a.y != b.y
-                    }
-                currentHost = activeHost
-                activatedSessionHostKeys.add(activeHost.hostId.ifEmpty { activeHost.ip })
-                HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
-                upsertOnlineHost(activeHost)
-                lastMonitors = res.monitors
-                recordHostMonitors(activeHost.hostId.ifEmpty { activeHost.ip }, res.monitors)
-                lastSources = res
-                lastConnectedIp = activeHost.ip
-                lastSourcesSyncMs = System.currentTimeMillis()
-                maybeAutoRestorePcKbForHost(activeHost, activeTok)
-                showOnboardingCard(false)
-                if (prevIp != activeHost.ip) {
-                    StreamWindowRegistry.notifyTransportChanged(currentHostKey(), activeHost.ip, activeTok, activeHost.isUsbWired)
-                }
-                StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, currentHostKey(), res)
-                StreamWindowRegistry.notifyHostMonitorLayoutUpdated(currentHostKey(), res.monitors)
-                if (st != null) {
-                    lastDisplayState = st
-                    updateDisplayControlUi(st)
-                }
-                syncSettingsCoordinatorSnapshot()
-                if (!isHostUpdatePolling && activeHost !== initialHost && activeHost.version.isNotEmpty()) {
-                    applyLiveHostUpdateStatus(activeHost.updateStatus, activeHost.hostId.ifEmpty { activeHost.ip })
-                    updateHostUpdateBannerUi()
-                }
-                renderSources(activeHost.ip, res)
-                updateBulkMonitorButton()
-                updateHostSelectorUi(connected = true)
-                refreshToggleStates()
-                if (geomChanged && isActivityVisible) {
-                    refreshThumbnailsNow()
-                }
-            } catch (_: Exception) {
-            } finally {
-                quietSyncInFlight.set(false)
-            }
-        }
-    }
 
-    private fun startHeartbeatLoop() {
-        scope.launch {
-            var heartTick = 0
-            while (isActive) {
-                delay(4000)
-                heartTick++
-                val curKey = currentHostKey()
-                val hasActiveStream = StreamWindowRegistry.activeHostKeys().isNotEmpty()
-                val shouldRefreshOnline = if (hasActiveStream) (heartTick % 9 == 0) else (heartTick % 3 == 0)
-                if (shouldRefreshOnline && isActivityVisible) {
-                    refreshOnlineHostsQuietly(
-                        includeSubnetSweep = false,
-                        unicastSavedOnly = hasActiveStream || isCurrentHostConnected
-                    )
-                }
-                if (heartTick % 3 == 0) {
-                    val bgKeys = StreamWindowRegistry.activeHostKeys().filter { it.isNotEmpty() && it != curKey }
-                    if (bgKeys.isNotEmpty()) {
-                        val allSaved = HostStore.loadAll(prefs)
-                        withContext(Dispatchers.IO) {
-                            for (bgKey in bgKeys) {
-                                val sh = allSaved.firstOrNull { it.hostId == bgKey } ?: continue
-                                val tok = sh.token ?: continue
-                                for (addr in sh.addresses) {
-                                    try {
-                                        Desk2XRProtocol.pingHost(addr, sh.port, tok)
-                                        break
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                val h = currentHost
-                val ip = h?.ip ?: lastConnectedIp
-                val token = currentToken()
-                if (ip.isEmpty() || token.isNullOrEmpty()) {
-                    if (!isManuallyDisconnectedStandby && HostStore.getLastHost(prefs)?.token != null) {
-                        syncSourcesQuietly()
-                    }
-                    continue
-                }
 
-                if (h != null && !h.isUsbWired) {
-                    val wired = withContext(Dispatchers.IO) {
-                        HostDiscovery.probeUsbFast(h.hostId, h.port)
-                    }
-                    if (wired != null) {
-                        HostStore.upsertHost(prefs, wired, token, setAsLast = true)
-                        currentHost = wired
-                        lastConnectedIp = wired.ip
-                        StreamWindowRegistry.notifyTransportChanged(currentHostKey(), wired.ip, token, wired.isUsbWired)
-                        if (AudioBridge.isActiveForHost(wired.hostId)) {
-                            AudioBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
-                        }
-                        PcKeyboardBridge.notifyTransportSwitched(wired.ip, token, this@LauncherActivity, wired.hostId)
-                        maybeAutoRestorePcKbForHost(wired, token)
-                        updateHostSelectorUi(connected = true)
-                        val uiS = AppI18n.s(this@LauncherActivity)
-                        statusText.text = AppI18n.fmt(uiS.switchedToUsbFmt, wired.name, AppI18n.localizeVia(uiS, wired.via))
-                        syncSourcesQuietly()
-                        continue
-                    }
-                }
-
-                val pingKey = currentHostKey()
-                val pingUpd = withContext(Dispatchers.IO) {
-                    try {
-                        Desk2XRProtocol.pingHost(ip, h?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token)
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
-                if (pingUpd != null && !isHostUpdatePolling && pingKey.isNotEmpty() && currentHostKey() == pingKey &&
-                    (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable || hostUpdateStatus.state != "idle")
-                ) {
-                    if (pingUpd != hostUpdateStatus) {
-                        applyLiveHostUpdateStatus(pingUpd, pingKey)
-                        updateHostUpdateBannerUi()
-                    }
-                }
-                val pingOk = (pingUpd != null)
-                if (!pingOk && h != null) {
-                    val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == h.hostId }
-                    val fallback = if (saved != null) {
-                        withContext(Dispatchers.IO) {
-                            HostDiscovery.probeSavedHostFast(saved, 900)
-                        }
-                    } else {
-                        null
-                    }
-                    if (fallback != null && fallback.ip != ip) {
-                        HostStore.upsertHost(prefs, fallback, token, setAsLast = true)
-                        currentHost = fallback
-                        lastConnectedIp = fallback.ip
-                        StreamWindowRegistry.notifyTransportChanged(currentHostKey(), fallback.ip, token, fallback.isUsbWired)
-                        if (AudioBridge.isActiveForHost(fallback.hostId)) {
-                            AudioBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
-                        }
-                        PcKeyboardBridge.notifyTransportSwitched(fallback.ip, token, this@LauncherActivity, fallback.hostId)
-                        updateHostSelectorUi(connected = true)
-                        val uiS = AppI18n.s(this@LauncherActivity)
-                        statusText.text = AppI18n.fmt(uiS.switchedRouteFmt, fallback.name, AppI18n.localizeVia(uiS, fallback.via))
-                        syncSourcesQuietly()
-                    } else if (fallback == null && !isManuallyDisconnectedStandby) {
-                        discoveredHosts = discoveredHosts.filterNot { it.hostId == h.hostId }
-                        updateHostSelectorUi(connected = false)
-                        val nextHost = pickFallbackOnlinePairedHost(h.hostId)
-                        if (nextHost != null) {
-                            connectToHost(nextHost)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun formatBitrateLabel(mbps: Int): String {
+    internal fun formatBitrateLabel(mbps: Int): String {
         val s = AppI18n.s(this)
         return if (mbps >= 150) AppI18n.fmt(s.bitrateUsbFmt, mbps) else AppI18n.fmt(s.bitrateFmt, mbps)
     }
 
-    private fun resolveCodecForHost(hostKey: String, recommended: String? = null): String {
+    internal fun resolveCodecForHost(hostKey: String, recommended: String? = null): String {
         val valid = listOf("av1", "hevc10", "hevc", "h264")
         if (hostKey.isNotEmpty()) {
             val perHost = prefs.getString("selected_codec_$hostKey", null)
@@ -4681,7 +3060,7 @@ open class LauncherActivity : AppCompatActivity() {
         return if (global in valid) global!! else "hevc10"
     }
 
-    private fun saveCodecPreference(hostKey: String, codec: String) {
+    internal fun saveCodecPreference(hostKey: String, codec: String) {
         val ed = prefs.edit().putString("selected_codec", codec)
         if (hostKey.isNotEmpty()) {
             ed.putString("selected_codec_$hostKey", codec)
@@ -4689,7 +3068,7 @@ open class LauncherActivity : AppCompatActivity() {
         ed.apply()
     }
 
-    private fun formatCodecLabel(codec: String): String {
+    internal fun formatCodecLabel(codec: String): String {
         val s = AppI18n.s(this)
         return when (codec) {
             "av1" -> s.codecAv1
@@ -4699,7 +3078,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateDisplayControlUi(st: DisplayState) {
+    internal fun updateDisplayControlUi(st: DisplayState) {
         val s = AppI18n.s(this)
         if (st.arOnlyMode) {
             modeBtn.text = s.modeQuickArOnlyBtn
@@ -4722,23 +3101,25 @@ open class LauncherActivity : AppCompatActivity() {
         }
 
         if (::blackoutBtn.isInitialized) {
-            val canBlackout = (currentHost != null && isCurrentHostConnected && !st.arOnlyMode && st.physicalActiveCount > 0)
-            if (st.physicalBlackout && canBlackout) {
+            val canTogglePhysicalLit = (currentHost != null && isCurrentHostConnected && !st.arOnlyMode && st.physicalActiveCount > 0)
+            val isPhysicalLitOn = canTogglePhysicalLit && !st.physicalBlackout
+            if (isPhysicalLitOn) {
                 blackoutBtn.text = s.sidebarBlackoutOnBtn
                 stylePillButton(blackoutBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
             } else {
                 blackoutBtn.text = s.sidebarBlackoutOffBtn
                 stylePillButton(
                     blackoutBtn,
-                    if (canBlackout) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A",
-                    Color.parseColor(if (canBlackout) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED),
+                    if (canTogglePhysicalLit) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A",
+                    Color.parseColor(if (canTogglePhysicalLit) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED),
                     cornerDp = 10,
                     strokeHex = MonochromeTokens.BORDER_SUBTLE
                 )
             }
         }
+        updateLockPcButtonUi()
         if (::presetsBtn.isInitialized) {
-            val canPresets = (currentHost != null && isCurrentHostConnected && st.vddAvailable)
+            val canPresets = (currentHost != null && isCurrentHostConnected && (stageMode == "apps" || st.vddAvailable))
             presetsBtn.text = s.sidebarPresetsBtn
             stylePillButton(
                 presetsBtn,
@@ -4748,9 +3129,10 @@ open class LauncherActivity : AppCompatActivity() {
                 strokeHex = MonochromeTokens.BORDER_SUBTLE
             )
         }
+        syncSidebarAppsModeVisibility()
     }
 
-    private fun togglePhysicalBlackout() {
+    internal fun togglePhysicalBlackout() {
         val ip = currentHost?.ip ?: lastConnectedIp
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         val token = currentToken()
@@ -4768,14 +3150,29 @@ open class LauncherActivity : AppCompatActivity() {
             ).show()
             return
         }
-        val nextEnable = !(stNow?.physicalBlackout ?: false)
+        val curBlackout = stNow?.physicalBlackout ?: true
+        val nextEnableBlackout = !curBlackout
         scope.launch {
             try {
                 val resSt = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.setPhysicalBlackout(ip, port, token, nextEnable)
+                    Desk2XRProtocol.setPhysicalBlackout(ip, port, token, nextEnableBlackout)
                 }
                 lastDisplayState = resSt
+                val hKeyNow = currentHostKey()
+                if (hKeyNow.isNotEmpty()) {
+                    autoBlackoutInitializedHosts.add(hKeyNow)
+                    if (!resSt.physicalBlackout) {
+                        explicitPhysicalLitHosts.add(hKeyNow)
+                    } else {
+                        explicitPhysicalLitHosts.remove(hKeyNow)
+                    }
+                }
                 updateDisplayControlUi(resSt)
+                if (stageMode == "apps" && hKeyNow.isNotEmpty()) {
+                    loadPreAppsDisplaySnapshot(hKeyNow)?.let { prev ->
+                        savePreAppsDisplaySnapshot(hKeyNow, prev.copy(wasBlackout = resSt.physicalBlackout))
+                    }
+                }
                 val uiS = AppI18n.s(this@LauncherActivity)
                 if (resSt.physicalBlackout) {
                     statusText.text = AppI18n.fmt(uiS.blackoutActiveStatusFmt, currentHost?.name ?: ip)
@@ -4800,7 +3197,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun showLayoutPresetsDialog() {
+    internal fun showLayoutPresetsDialog() {
         val h = currentHost
         val ip = h?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -4810,6 +3207,16 @@ open class LauncherActivity : AppCompatActivity() {
             return
         }
         val hKey = currentHostKey()
+        if (stageMode == "apps") {
+            AppLayoutPresetsDialog(
+                activity = this,
+                getLastSources = { lastSources },
+                onApplyPreset = { preset, spatialLayout, enterGroupMove ->
+                    applyAppWorkspacePreset(h, hKey, ip, token, preset, spatialLayout, enterGroupMove)
+                },
+            ).show(h, hKey)
+            return
+        }
         ArLayoutPresetsDialog(
             activity = this,
             scope = scope,
@@ -4822,7 +3229,16 @@ open class LauncherActivity : AppCompatActivity() {
             setStatusText = { statusText.text = it },
             onShowVddRequiredToast = { showVddRequiredToast(updateStatusBar = false) },
             onApplyTopologyRefreshResult = { targetIp, rSt, rRes -> applyTopologyRefreshResult(targetIp, rSt, rRes) },
-            onOpenMonitorBatch = { targetIp, targetKey, vms, allMons -> openMonitorBatch(targetIp, targetKey, vms, allMons) },
+            onOpenMonitorBatch = { targetIp, targetKey, vms, allMons ->
+                if (stageMode == "apps" && targetKey == currentHostKey()) {
+                    saveStageModeForHost(targetKey, "monitors")
+                    clearPreAppsDisplaySnapshot(targetKey)
+                    stageMode = "monitors"
+                    StreamWindowRegistry.closeAppAndShellWindowsForHost(this, targetKey)
+                    updateStageModeUi()
+                }
+                openMonitorBatch(targetIp, targetKey, vms, allMons)
+            },
             onBuildFullSpaceSpecs = { targetIp, targetHost, targetKey, targetTok, targetMons, allMons ->
                 buildFullSpaceSpecsForMonitors(targetIp, targetHost, targetKey, targetTok, targetMons, allMons)
             },
@@ -4831,7 +3247,7 @@ open class LauncherActivity : AppCompatActivity() {
         ).show(h, hKey, ip, token)
     }
 
-    private fun toggleDisplayMode() {
+    internal fun toggleDisplayMode() {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
@@ -4851,11 +3267,12 @@ open class LauncherActivity : AppCompatActivity() {
         val hadVirtualBefore = prevVirtualIds.isNotEmpty() || (cur?.virtualCount ?: 0) > 0
         scope.launch {
             try {
+                val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
                 val oldPhysicalIds = lastMonitors.filter { !it.isVirtual }.map { it.id }
-                val st = withContext(Dispatchers.IO) {
+                var st = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.setDisplayMode(
                         ip,
-                        Desk2XRProtocol.DEFAULT_TCP_PORT,
+                        port,
                         token,
                         targetArOnly,
                         targetVirtCount,
@@ -4864,6 +3281,14 @@ open class LauncherActivity : AppCompatActivity() {
                         defPreset.hz,
                         defPreset.dpi
                     )
+                }
+                val modeHostKey = currentHostKey()
+                if (!st.arOnlyMode && st.physicalActiveCount > 0 && !st.physicalBlackout && modeHostKey !in explicitPhysicalLitHosts) {
+                    st = runCatching {
+                        withContext(Dispatchers.IO) {
+                            Desk2XRProtocol.setPhysicalBlackout(ip, port, token, true)
+                        }
+                    }.getOrDefault(st)
                 }
                 lastDisplayState = st
                 updateDisplayControlUi(st)
@@ -4901,8 +3326,18 @@ open class LauncherActivity : AppCompatActivity() {
                 lastSources = res
                 lastConnectedIp = ip
                 HostDisplayProfileStore.saveFromLiveState(this@LauncherActivity, hKey, st.arOnlyMode, res.monitors)
+                if (stageMode == "apps" && hKey.isNotEmpty()) {
+                    savePreAppsDisplaySnapshot(
+                        hKey,
+                        PreAppsDisplaySnapshot(
+                            wasArOnly = st.arOnlyMode,
+                            virtualCount = st.virtualCount,
+                            wasBlackout = st.physicalBlackout,
+                        )
+                    )
+                }
                 StreamWindowRegistry.reconcileWithSources(this@LauncherActivity, hKey, res)
-        if (targetArOnly) {
+                if (targetArOnly && stageMode != "apps") {
                     openMonitorBatch(ip, currentHostKey(), res.monitors.filter { it.isVirtual }, res.monitors)
                 }
                 syncSettingsCoordinatorSnapshot()
@@ -4923,7 +3358,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun formatModeSwitchError(rawMsg: String): String {
+    internal fun formatModeSwitchError(rawMsg: String): String {
         if (rawMsg.contains("secure_desktop_active") || rawMsg.contains("_failed_5")) {
             val isJa = AppI18n.resolvedCode(this) == "ja"
             return if (isJa) {
@@ -4935,7 +3370,7 @@ open class LauncherActivity : AppCompatActivity() {
         return AppI18n.fmt(AppI18n.s(this).modeSwitchErrorFmt, rawMsg)
     }
 
-    private fun applyTopologyRefreshResult(ip: String, st: DisplayState, res: SourcesResult) {
+    internal fun applyTopologyRefreshResult(ip: String, st: DisplayState, res: SourcesResult) {
         lastDisplayState = st
         updateDisplayControlUi(st)
         lastMonitors = res.monitors
@@ -4964,7 +3399,7 @@ open class LauncherActivity : AppCompatActivity() {
         )
     }
 
-    private fun addVirtualMonitor() {
+    internal fun addVirtualMonitor() {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -5016,7 +3451,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun deleteVirtualMonitor(monitorId: String) {
+    internal fun deleteVirtualMonitor(monitorId: String) {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
         val token = currentToken()
@@ -5052,7 +3487,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyMonitorLayoutFromCanvas(specs: List<MonitorPositionSpec>) {
+    internal fun applyMonitorLayoutFromCanvas(specs: List<MonitorPositionSpec>) {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
         if (ip.isEmpty()) return
@@ -5109,72 +3544,9 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshThumbnailsNow() {
-        if (!isActivityVisible) return
-        val ip = lastConnectedIp
-        val mons = lastMonitors
-        val token = currentToken()
-        if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) return
-        scope.launch {
-            val fetched = withContext(Dispatchers.IO) {
-                val map = HashMap<String, Bitmap>()
-                for (m in mons) {
-                    val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
-                    ) ?: continue
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null) {
-                        map[m.id] = bmp
-                    }
-                }
-                map
-            }
-            if (fetched.isNotEmpty() && isActivityVisible) {
-                displayCanvas.updateThumbnails(fetched)
-            }
-        }
-    }
 
-    private fun startThumbnailLoop() {
-        scope.launch {
-            var tick = 0
-            while (isActive) {
-                delay(3000)
-                if (!isActivityVisible) continue
-                tick++
-                if (tick % 2 == 0 && !isBusyTopology && currentHost != null && !isManuallyDisconnectedStandby) {
-                    syncSourcesQuietly()
-                }
-                val ip = lastConnectedIp
-                val mons = lastMonitors
-                val token = currentToken()
-                if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) continue
 
-                val fetched = withContext(Dispatchers.IO) {
-                    val map = HashMap<String, Bitmap>()
-                    for (m in mons) {
-                        val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
-                        ) ?: continue
-                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        if (bmp != null) {
-                            map[m.id] = bmp
-                        }
-                    }
-                    map
-                }
-                if (fetched.isNotEmpty() && isActivityVisible) {
-                    displayCanvas.updateThumbnails(fetched)
-                    val curStageId = openStageMonitorId
-                    if (curStageId != null && fetched.containsKey(curStageId)) {
-                        monitorPreviewImage.setImageBitmap(fetched[curStageId])
-                    }
-                }
-            }
-        }
-    }
-
-    private fun toggleMonitorSettings(monitor: MonitorItem) {
+    internal fun toggleMonitorSettings(monitor: MonitorItem) {
         if (MonitorSettingsCoordinator.activeMonitorId == monitor.id) {
             closeAllMonitorSettings()
         } else {
@@ -5182,7 +3554,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun openDefaultVirtualPresetSettings() {
+    internal fun openDefaultVirtualPresetSettings() {
         StreamWindowRegistry.closeAllSettingsOverlays()
         openStageMonitorId = MonitorSettingsPageController.PRESET_STAGE_ID
         monitorPreviewImage.setImageDrawable(null)
@@ -5195,7 +3567,7 @@ open class LauncherActivity : AppCompatActivity() {
         monitorSettingsOverlay.bringToFront()
     }
 
-    private fun openMonitorSettings(monitor: MonitorItem) {
+    internal fun openMonitorSettings(monitor: MonitorItem) {
         syncSettingsCoordinatorSnapshot()
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), "monitor", monitor.id)
         val liveAct = StreamWindowRegistry.getActivity(uri)
@@ -5235,7 +3607,7 @@ open class LauncherActivity : AppCompatActivity() {
         MonitorSettingsCoordinator.setActiveMonitor(monitor.id)
     }
 
-    private fun closeStageSettingsOverlay(clearCoordinator: Boolean = true) {
+    internal fun closeStageSettingsOverlay(clearCoordinator: Boolean = true) {
         val prevId = openStageMonitorId
         openStageMonitorId = null
         if (::monitorSettingsOverlay.isInitialized) {
@@ -5253,12 +3625,12 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun closeAllMonitorSettings() {
+    internal fun closeAllMonitorSettings() {
         closeStageSettingsOverlay(clearCoordinator = false)
         MonitorSettingsCoordinator.closeEverywhere()
     }
 
-    private fun showAppWindowSettingsDialog(w: WindowItem) {
+    internal fun showAppWindowSettingsDialog(w: WindowItem) {
         val s = AppI18n.s(this)
         val hKey = currentHostKey()
         val uri = StreamWindowRegistry.buildUri(hKey, "window", w.id)
@@ -5296,11 +3668,11 @@ open class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun refreshToggleStates() {
+    internal fun refreshToggleStates() {
         val src = lastSources ?: return
         if (lastConnectedIp.isEmpty()) return
         syncSettingsCoordinatorSnapshot()
-        renderSources(lastConnectedIp, src)
+        renderSources(lastConnectedIp, src, isFreshSnapshot = false)
         updateBulkMonitorButton()
         val stageId = openStageMonitorId
         if (stageId != null && stageId != MonitorSettingsPageController.PRESET_STAGE_ID) {
@@ -5325,7 +3697,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderSources(ip: String, res: SourcesResult) {
+    internal fun renderSources(ip: String, res: SourcesResult, isFreshSnapshot: Boolean = true) {
         val hostKey = currentHostKey()
         recordHostMonitors(hostKey, res.monitors)
         AudioBridge.updatePrimaryMonitorForHost(
@@ -5340,56 +3712,57 @@ open class LauncherActivity : AppCompatActivity() {
         displayCanvas.setState(res.monitors, openMonIds, accentColor)
 
         val s = AppI18n.s(this)
-        appWindowsToggleBtn.text = AppI18n.fmt(s.appWindowsToggleFmt, res.windows.size, if (isAppWindowsExpanded) "▴" else "▾")
+        stageTabMonitorsBtn.text = AppI18n.fmt(s.stageTabMonitorsFmt, res.monitors.size)
+        stageTabAppsBtn.text = AppI18n.fmt(s.stageTabAppsFmt, res.windows.size)
 
-        if (!isAppWindowsExpanded) {
-            if (sourcesContainer.childCount > 0) {
-                sourcesContainer.removeAllViews()
-                lastRenderedWindowsSig = ""
+        val openWinIds = res.windows
+            .filter { StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "window", it.id)) }
+            .map { it.id }
+            .toSet()
+        val tok = currentToken().orEmpty()
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+        appIconGrid.setState(
+            hostKey = hostKey,
+            ip = ip,
+            port = port,
+            token = tok,
+            windows = res.windows,
+            openWindowIds = openWinIds,
+            accentColor = accentColor,
+            taskbarItems = res.shellTaskbar?.items.orEmpty(),
+        )
+        stageTabAppsBtn.text = AppI18n.fmt(s.stageTabAppsFmt, appIconGrid.totalEntriesCount())
+        syncEmbeddedTaskbarDockState()
+        if (isFreshSnapshot) {
+            notifyLauncherHostSecureDesktopState(res.secureDesktopActive, res.monitors, fromLivePush = false)
+            val flyHostKey = currentHostKey().ifEmpty { ip }
+            val flyOpenNow = !res.secureDesktopActive && res.shellTaskbar?.flyoutOpen == true
+            val wasOpenOnSameHost = (lastRenderedFlyoutOpenHostKey == flyHostKey && lastRenderedFlyoutOpenState)
+            val flyoutUri = StreamWindowRegistry.buildUri(flyHostKey, "shell", "flyout")
+            val nowUp = android.os.SystemClock.uptimeMillis()
+            val flyProtected = (nowUp - StreamWindowRegistry.lastShellFlyoutTriggerUptimeMs) < 1800L ||
+                StreamWindowRegistry.isRecentlyCreatedEphemeral(flyoutUri, 1800L)
+            lastRenderedFlyoutOpenHostKey = flyHostKey
+            lastRenderedFlyoutOpenState = flyOpenNow
+            if (!flyOpenNow) {
+                if (!flyProtected) {
+                    openOrSyncShellFlyoutWindow(false, 0, 0)
+                }
+            } else if (!wasOpenOnSameHost && stageMode == "apps" && !StreamWindowRegistry.isFlyoutAutoOpenSuppressed()) {
+                val tb = res.shellTaskbar
+                val fw = (tb?.flyoutRight ?: 0) - (tb?.flyoutLeft ?: 0)
+                val fh = (tb?.flyoutBottom ?: 0) - (tb?.flyoutTop ?: 0)
+                openOrSyncShellFlyoutWindow(true, if (fw >= 80) fw else 680, if (fh >= 80) fh else 760)
             }
-            return
-        }
-        val winSig = buildString {
-            append(hostKey).append('|').append(ip).append('|')
-            for (w in res.windows) {
-                val uri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)
-                val isOpen = StreamWindowRegistry.isOpen(this@LauncherActivity, uri)
-                append(w.id).append(':').append(w.title).append(':').append(w.process)
-                    .append(':').append(if (isOpen) '1' else '0').append(';')
-            }
-        }
-        if (winSig == lastRenderedWindowsSig && sourcesContainer.childCount == res.windows.size) {
-            return
-        }
-        lastRenderedWindowsSig = winSig
-        sourcesContainer.removeAllViews()
-        for (w in res.windows) {
-            val uri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)
-            val isOpen = StreamWindowRegistry.isOpen(this, uri)
-            addSourceCard(
-                title = w.title,
-                sub = w.process,
-                isOpen = isOpen,
-                extraBtnLabel = s.settingsBtn,
-                onExtraClick = { showAppWindowSettingsDialog(w) }
-            ) {
-                toggleStreamWindow(ip, "window", w.id, w.title, w.width, w.height)
-            }
+            handleAppsModeNewWindowsAutoPop(hostKey, ip, res)
         }
     }
 
-    private fun addSectionTitle(textStr: String) {
-        val tv = TextView(this).apply {
-            text = textStr
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(10), 0, dp(6))
-        }
-        sourcesContainer.addView(tv)
+    internal fun addSectionTitle(textStr: String) {
+        // Legacy helper kept as no-op for minimal diff.
     }
 
-    private fun addSourceCard(
+    internal fun addSourceCard(
         title: String,
         sub: String,
         isOpen: Boolean,
@@ -5444,10 +3817,9 @@ open class LauncherActivity : AppCompatActivity() {
         }
         card.addView(spacer(8))
         card.addView(btnToggle)
-        sourcesContainer.addView(card)
     }
 
-    private fun areAllMonitorsOpen(ip: String): Boolean {
+    internal fun areAllMonitorsOpen(ip: String): Boolean {
         if (lastMonitors.isEmpty() || ip.isEmpty()) return false
         val hostKey = currentHostKey()
         return lastMonitors.all { m ->
@@ -5455,8 +3827,20 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateBulkMonitorButton() {
+    internal fun updateBulkMonitorButton() {
         val s = AppI18n.s(this)
+        if (stageMode == "apps") {
+            val openApps = StreamWindowRegistry.openAppWindowCountForHost(currentHostKey())
+            btnAllMons.text = s.sidebarCloseAllBtn
+            btnAllMons.isEnabled = openApps > 0
+            if (openApps > 0) {
+                stylePillButton(btnAllMons, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
+            } else {
+                stylePillButton(btnAllMons, "#16171A", Color.parseColor(MonochromeTokens.TEXT_DISABLED), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
+            }
+            return
+        }
+        btnAllMons.isEnabled = true
         val ip = currentHost?.ip ?: lastConnectedIp
         if (areAllMonitorsOpen(ip)) {
             btnAllMons.text = s.sidebarCloseAllBtn
@@ -5467,7 +3851,15 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun toggleAllMonitors() {
+    internal fun toggleAllMonitors() {
+        if (stageMode == "apps") {
+            val hostKey = currentHostKey()
+            if (hostKey.isNotEmpty()) {
+                StreamWindowRegistry.closeAppAndShellWindowsForHost(this, hostKey)
+                refreshToggleStates()
+            }
+            return
+        }
         val ip = currentHost?.ip ?: lastConnectedIp
         if (lastMonitors.isEmpty() || ip.isEmpty()) {
             Toast.makeText(this, AppI18n.s(this).connectHostFirstToast, Toast.LENGTH_SHORT).show()
@@ -5484,18 +3876,18 @@ open class LauncherActivity : AppCompatActivity() {
         refreshToggleStates()
     }
 
-    private fun toggleStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int) {
+    internal fun toggleStreamWindow(ip: String, type: String, id: String, label: String, srcW: Int, srcH: Int, isResizable: Boolean = true) {
         val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
         val uri = StreamWindowRegistry.buildUri(currentHostKey(), type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) {
             StreamWindowRegistry.close(this, uri)
         } else {
-            openStreamWindow(liveIp, type, id, label, srcW, srcH)
+            openStreamWindow(liveIp, type, id, label, srcW, srcH, isResizable = isResizable)
         }
         refreshToggleStates()
     }
 
-    private fun clampNativeBounds(srcW: Int, srcH: Int): Pair<Int, Int> {
+    internal fun clampNativeBounds(srcW: Int, srcH: Int): Pair<Int, Int> {
         var w = srcW.coerceAtLeast(480)
         var h = srcH.coerceAtLeast(480)
         val minEdge = 480
@@ -5514,7 +3906,7 @@ open class LauncherActivity : AppCompatActivity() {
         return w to h
     }
 
-    private fun encodeOverlayMonitorsJson(monitors: List<MonitorItem>): String =
+    internal fun encodeOverlayMonitorsJson(monitors: List<MonitorItem>): String =
         FullSpaceSessionController.encodeMonitorsTopologyJson(monitors)
 
     internal fun buildFullSpaceSpecsForMonitors(
@@ -5552,7 +3944,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun openMonitorBatch(
+    internal fun openMonitorBatch(
         ip: String,
         hostKey: String,
         targetsToOpen: List<MonitorItem>,
@@ -5588,7 +3980,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun writeTestStateDump() {
+    internal fun writeTestStateDump() {
         try {
             val outDir = getExternalFilesDir(null) ?: filesDir
             val outFile = java.io.File(outDir, "desk2xr_test_state.json")
@@ -5627,6 +4019,9 @@ open class LauncherActivity : AppCompatActivity() {
                 put("discoveredHosts", hostsArr)
                 put("knownMonitorsCount", lastMonitors.size)
                 put("knownHostsCount", knownMonitorsByHost.size)
+                put("stageMode", stageMode)
+                put("appWindowsCount", lastSources?.windows?.size ?: 0)
+                put("loadedAppIconsCount", if (::appIconGrid.isInitialized) appIconGrid.loadedIconsCountForCurrentHost() else 0)
                 put("appTasks", tasksArr)
                 put("outerFrameSizePx", outerFrameView?.let {
                     org.json.JSONArray().put(it.width).put(it.height)
@@ -5674,7 +4069,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateFullSpaceControlUi() {
+    internal fun updateFullSpaceControlUi() {
         if (!::fullSpaceBtn.isInitialized) return
         val s = AppI18n.s(this)
         val inFull = FullSpaceSessionController.isFullSpaceActive
@@ -5708,7 +4103,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
-    private fun recordHostMonitors(hostKey: String, monitors: List<MonitorItem>) {
+    internal fun recordHostMonitors(hostKey: String, monitors: List<MonitorItem>) {
         if (hostKey.isNotEmpty() && monitors.isNotEmpty()) {
             knownMonitorsByHost[hostKey] = monitors
         }
@@ -5732,7 +4127,7 @@ open class LauncherActivity : AppCompatActivity() {
         knownMonitorsByHost = getKnownMonitorsByHost(),
     )
 
-    private fun applyRecycleSnapshotIfPresent(snap: LauncherRecycleSnapshot) {
+    internal fun applyRecycleSnapshotIfPresent(snap: LauncherRecycleSnapshot) {
         knownMonitorsByHost.clear()
         knownMonitorsByHost.putAll(snap.knownMonitorsByHost)
         if (snap.currentHost != null) {
@@ -5810,13 +4205,18 @@ open class LauncherActivity : AppCompatActivity() {
                 launchBounds = android.graphics.Rect(0, 0, boundW, boundH)
             }
             try {
-                startActivity(intent, opts.toBundle())
+                val launchCtx: android.content.Context = if (isActivityVisible) {
+            this
+        } else {
+            StreamWindowRegistry.topVisibleActivityForLaunch() ?: this
+        }
+        launchCtx.startActivity(intent, opts.toBundle())
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun openStreamWindow(
+    internal fun openStreamWindow(
         ip: String,
         type: String,
         id: String,
@@ -5825,7 +4225,10 @@ open class LauncherActivity : AppCompatActivity() {
         srcH: Int,
         batchResultingMonitorCount: Int? = null,
         overlayMonitors: List<MonitorItem> = lastMonitors,
+        isResizable: Boolean = true,
+        codecOverride: String? = null,
     ) {
+        val effCodec = codecOverride?.takeIf { it.isNotEmpty() } ?: selectedCodec
         val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
         val token = currentToken() ?: return
         val hKey = currentHostKey()
@@ -5849,12 +4252,13 @@ open class LauncherActivity : AppCompatActivity() {
                 label = label,
                 fps = selectedFps,
                 bitrate = selectedBitrateMbps * 1_000_000,
-                codec = selectedCodec,
+                codec = effCodec,
                 srcWidth = srcW,
                 srcHeight = srcH,
                 isPrimary = type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true,
                 showPlacementOverlay = showPlacementOverlay,
                 overlayMonitorsJson = if (overlayMonitors.isNotEmpty()) encodeOverlayMonitorsJson(overlayMonitors) else null,
+                isResizable = isResizable,
             )
             if (FullSpaceSessionController.openStreamPanel(spec, overlayMonitors)) {
                 return
@@ -5877,10 +4281,11 @@ open class LauncherActivity : AppCompatActivity() {
             putExtra("label", label)
             putExtra("fps", selectedFps)
             putExtra("bitrate", selectedBitrateMbps * 1_000_000)
-            putExtra("codec", selectedCodec)
+            putExtra("codec", effCodec)
             putExtra("srcWidth", srcW)
             putExtra("srcHeight", srcH)
             putExtra("is_primary", type == "monitor" && overlayMonitors.firstOrNull { it.id == id }?.isPrimary == true)
+            putExtra("isResizable", isResizable)
             putExtra("showPlacementOverlay", showPlacementOverlay)
             if (overlayMonitors.isNotEmpty()) {
                 putExtra("hostTopologyJson", encodeOverlayMonitorsJson(overlayMonitors))
@@ -5891,7 +4296,41 @@ open class LauncherActivity : AppCompatActivity() {
         }
         val opts = android.app.ActivityOptions.makeBasic().apply {
             launchBounds = android.graphics.Rect(0, 0, boundW, boundH)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    setSplashScreenStyle(android.window.SplashScreen.SPLASH_SCREEN_STYLE_SOLID_COLOR)
+                } catch (_: Throwable) {}
+            }
         }
-        startActivity(intent, opts.toBundle())
+        val launchCtx: android.content.Context = if (isActivityVisible) {
+            this
+        } else {
+            StreamWindowRegistry.topVisibleActivityForLaunch() ?: this
+        }
+        launchCtx.startActivity(intent, opts.toBundle())
     }
+
+    // Backing-field checks exposed to split extension files
+    internal fun isAppIconGridInitialized(): Boolean = ::appIconGrid.isInitialized
+    internal fun isAppSettingsPageInitialized(): Boolean = ::appSettingsPage.isInitialized
+    internal fun isAppUpdateBannerInitialized(): Boolean = ::appUpdateBanner.isInitialized
+    internal fun isDisplayCanvasInitialized(): Boolean = ::displayCanvas.isInitialized
+    internal fun isEmbeddedTaskbarDockInitialized(): Boolean = ::embeddedTaskbarDock.isInitialized
+    internal fun isHostSetupActionBtnInitialized(): Boolean = ::hostSetupActionBtn.isInitialized
+    internal fun isHostSetupBannerInitialized(): Boolean = ::hostSetupBanner.isInitialized
+    internal fun isHostTabsRowInitialized(): Boolean = ::hostTabsRow.isInitialized
+    internal fun isHostTabsScrollInitialized(): Boolean = ::hostTabsScroll.isInitialized
+    internal fun isHostUpdateBannerInitialized(): Boolean = ::hostUpdateBanner.isInitialized
+    internal fun isInitialSetupOverlayInitialized(): Boolean = ::initialSetupOverlay.isInitialized
+    internal fun isAddVirtMonBtnInitialized(): Boolean = ::addVirtMonBtn.isInitialized
+    internal fun isAddVirtMonBtnSpacerInitialized(): Boolean = ::addVirtMonBtnSpacer.isInitialized
+    internal fun isBlackoutBtnInitialized(): Boolean = ::blackoutBtn.isInitialized
+    internal fun isBlackoutBtnSpacerInitialized(): Boolean = ::blackoutBtnSpacer.isInitialized
+    internal fun isPresetsBtnInitialized(): Boolean = ::presetsBtn.isInitialized
+    internal fun isLockPcBtnInitialized(): Boolean = ::lockPcBtn.isInitialized
+    internal fun isModeBtnInitialized(): Boolean = ::modeBtn.isInitialized
+    internal fun isModeBtnSpacerInitialized(): Boolean = ::modeBtnSpacer.isInitialized
+    internal fun isStageHeaderBarInitialized(): Boolean = ::stageHeaderBar.isInitialized
+    internal fun isStageHeaderFlexSpacerInitialized(): Boolean = ::stageHeaderFlexSpacer.isInitialized
+    internal fun isStageTabMonitorsBtnInitialized(): Boolean = ::stageTabMonitorsBtn.isInitialized
 }

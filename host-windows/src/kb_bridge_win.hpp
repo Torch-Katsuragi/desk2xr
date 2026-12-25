@@ -599,6 +599,22 @@ public:
         sync_standalone_win_h_watcher(false);
     }
 
+    static void set_local_win_key_callback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(local_win_key_mtx());
+        local_win_key_cb() = std::move(cb);
+    }
+
+    static void dispatch_local_win_key_triggered() {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(local_win_key_mtx());
+            cb = local_win_key_cb();
+        }
+        if (cb) {
+            cb();
+        }
+    }
+
     static bool is_global_win_h_intercept_enabled() {
         return global_win_h_enabled().load(std::memory_order_acquire);
     }
@@ -704,6 +720,14 @@ private:
         return m;
     }
     static std::function<void()>& global_win_h_cb() {
+        static std::function<void()> fn;
+        return fn;
+    }
+    static std::mutex& local_win_key_mtx() {
+        static std::mutex m;
+        return m;
+    }
+    static std::function<void()>& local_win_key_cb() {
         static std::function<void()> fn;
         return fn;
     }
@@ -1124,6 +1148,11 @@ private:
                         if (ctx->hwnd) PostMessageW(ctx->hwnd, WM_OPEN_AURA_VOICE, 0, 0);
                         return 1;
                     }
+                    if (kb->vkCode == 'L' && ctrl && alt && shift && !win &&
+                        ctx->isStreamFocusedFn && ctx->isStreamFocusedFn()) {
+                        lock_local_workstation("kb_bridge_local_ctrl_alt_shift_l");
+                        return 1;
+                    }
                 }
                 if (isUp && kb->vkCode == 'H' && ctx->suppressWinUpUntilMs > 0 &&
                     now_ms() <= ctx->suppressWinUpUntilMs) {
@@ -1143,6 +1172,10 @@ private:
                     dummy[1].ki.dwFlags = KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY;
                     SendInput(2, dummy, sizeof(INPUT));
                     return 1;
+                }
+
+                if ((isDown || isUp) && (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN)) {
+                    dispatch_local_win_key_triggered();
                 }
 
                 bool streamFocused = (ctx->isStreamFocusedFn && ctx->isStreamFocusedFn());

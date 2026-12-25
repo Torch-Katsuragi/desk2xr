@@ -79,7 +79,7 @@ object MonitorControlPrefs {
     }
 
     fun isAspectLocked(context: Context, type: String, id: String, hostKey: String = ""): Boolean =
-        readScopedBool(context, "aspect_lock", type, id, hostKey, { it.aspectLocked }) { true }
+        readScopedBool(context, "aspect_lock", type, id, hostKey, { it.aspectLocked }) { type != "window" }
 
     fun setAspectLocked(context: Context, type: String, id: String, locked: Boolean, hostKey: String = "") =
         writeScopedBool(context, "aspect_lock", type, id, hostKey, locked)

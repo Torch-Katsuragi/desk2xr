@@ -59,6 +59,7 @@ public:
     bool isArOnlyMode() const;
     bool isBlackoutEnabled() const;
     bool isScreenLocked() const;
+    bool lockWorkstation();
 
     std::vector<std::string> currentMutterMimeTypes() const;
     bool isMutterClipboardOwner() const;

@@ -36,6 +36,9 @@ data class HostUpdateStatus(
     val clipHash: String = "",
     val clipFilesBytes: Long = 0L,
     val clipFilesCount: Int = 0,
+    val physicalBlackout: Boolean? = null,
+    val secureDesktopActive: Boolean? = null,
+    val windowsEpoch: Long? = null,
 )
 
 data class HostSetupActionResult(
@@ -137,11 +140,76 @@ data class WindowItem(
     val process: String,
     val width: Int,
     val height: Int,
+    val minimized: Boolean = false,
+    val resizable: Boolean = true,
+)
+
+data class WindowResizeResult(
+    val appliedWidth: Int,
+    val appliedHeight: Int,
+    val changed: Boolean,
+    val resizable: Boolean,
+)
+
+data class ShellTaskbarItem(
+    val kind: String,       // "start" | "search" | "app"
+    val appId: String,
+    val name: String,
+    val cx: Int,
+    val cy: Int,
+    val running: Boolean,
+    val windowIds: List<String> = emptyList(),
+    val pinned: Boolean = false,
+)
+
+data class ShellTaskbarInfo(
+    val available: Boolean,
+    val monitorId: String,
+    val width: Int,
+    val height: Int,
+    val trayLeft: Int,
+    val trayTop: Int,
+    val trayRight: Int,
+    val trayBottom: Int,
+    val flyoutOpen: Boolean,
+    val systrayLeft: Int = trayLeft,
+    val systrayTop: Int = trayTop,
+    val systrayRight: Int = trayRight,
+    val systrayBottom: Int = trayBottom,
+    val flyoutLeft: Int = 0,
+    val flyoutTop: Int = 0,
+    val flyoutRight: Int = 0,
+    val flyoutBottom: Int = 0,
+    val items: List<ShellTaskbarItem> = emptyList(),
+)
+
+data class TaskbarJumpListItem(
+    val title: String,
+    val token: String,
+)
+
+data class TaskbarJumpListSection(
+    val kind: String, // "pinned" | "recent" | "custom" | "tasks"
+    val title: String,
+    val items: List<TaskbarJumpListItem>,
+)
+
+data class ShellTaskbarMenuResult(
+    val ok: Boolean,
+    val appId: String,
+    val appName: String,
+    val pinned: Boolean,
+    val canPin: Boolean,
+    val windowIds: List<String>,
+    val sections: List<TaskbarJumpListSection>,
 )
 
 data class SourcesResult(
     val monitors: List<MonitorItem>,
     val windows: List<WindowItem>,
+    val foregroundWindowId: String = "",
+    val shellTaskbar: ShellTaskbarInfo? = null,
+    val secureDesktopActive: Boolean = false,
 )
 
 object Desk2XRProtocol {
@@ -171,6 +239,9 @@ object Desk2XRProtocol {
     const val TYPE_GAMEPAD_FEEDBACK = 2
     const val TYPE_CTRL_SET_WIN_H_HOOK = 1
     const val TYPE_CTRL_OPEN_AURA_VOICE = 2
+    const val TYPE_CTRL_SHELL_VIEWPORT = 3
+    const val TYPE_CTRL_SECURE_DESKTOP = 4
+    const val TYPE_CTRL_WINDOWS_EPOCH = 5
     const val GAMEPAD_STATUS_OK = 0
     const val GAMEPAD_STATUS_VIGEM_MISSING = 1
     const val XUSB_DPAD_UP = 0x0001
@@ -214,6 +285,7 @@ object Desk2XRProtocol {
     const val ACT_ENTER = 13
     const val ACT_BACKSPACE = 14
     const val ACT_VOICE_TYPING = 15
+    const val ACT_LOCK_PC = 16
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2
@@ -223,6 +295,10 @@ object Desk2XRProtocol {
     const val FLAG_HOST_SHUTDOWN_CANCELLED = 32
     const val FLAG_AV1 = 256
     const val FLAG_CURSOR_LOCKED = 512
+    const val FLAG_SECURE_DESKTOP_BLOCKED = 0x1000
+    const val FLAG_SHELL_FLYOUT_OPEN = 0x2000
+    const val FLAG_SECURE_DESKTOP_ACTIVE = 0x4000
+    const val FLAG_EPHEMERAL_STREAM_CLOSE = 0x8000
 
     const val CMD_REQUEST_IDR: Short = 1
     const val CMD_MOUSE_MOVE: Short = 2
@@ -543,10 +619,73 @@ object Desk2XRProtocol {
                         process = o.optString("process", ""),
                         width = o.getInt("width"),
                         height = o.getInt("height"),
+                        minimized = o.optBoolean("minimized", false),
+                        resizable = o.optBoolean("resizable", true),
                     )
                 )
             }
-            return SourcesResult(mons, wins)
+            val fgWinId = root.optString("foreground_window_id", "")
+            val secureDesktopActive = root.optBoolean("secure_desktop_active", false)
+            val tbObj = root.optJSONObject("shell_taskbar")
+            val shellTaskbar = if (tbObj != null && tbObj.optBoolean("available", false)) {
+                val tbW = tbObj.optInt("width", 0)
+                val tbH = tbObj.optInt("height", 0)
+                if (tbW > 0 && tbH > 0) {
+                    val trayL = tbObj.optInt("tray_left", 0)
+                    val trayT = tbObj.optInt("tray_top", (tbH - 48).coerceAtLeast(0))
+                    val trayR = tbObj.optInt("tray_right", tbW)
+                    val trayB = tbObj.optInt("tray_bottom", tbH)
+                    val itemsList = mutableListOf<ShellTaskbarItem>()
+                    val iArr = tbObj.optJSONArray("items")
+                    if (iArr != null) {
+                        for (idx in 0 until iArr.length()) {
+                            val io = iArr.optJSONObject(idx) ?: continue
+                            val wIds = mutableListOf<String>()
+                            val wiArr = io.optJSONArray("window_ids")
+                            if (wiArr != null) {
+                                for (j in 0 until wiArr.length()) {
+                                    val wid = wiArr.optString(j, "")
+                                    if (wid.isNotEmpty()) wIds.add(wid)
+                                }
+                            }
+                            val isRunning = io.optBoolean("running", false)
+                            itemsList.add(
+                                ShellTaskbarItem(
+                                    kind = io.optString("kind", "app"),
+                                    appId = io.optString("app_id", ""),
+                                    name = io.optString("name", ""),
+                                    cx = io.optInt("cx", 0),
+                                    cy = io.optInt("cy", 0),
+                                    running = isRunning,
+                                    windowIds = wIds,
+                                    pinned = io.optBoolean("pinned", !isRunning),
+                                )
+                            )
+                        }
+                    }
+                    ShellTaskbarInfo(
+                        available = true,
+                        monitorId = tbObj.optString("monitor_id", ""),
+                        width = tbW,
+                        height = tbH,
+                        trayLeft = trayL,
+                        trayTop = trayT,
+                        trayRight = trayR,
+                        trayBottom = trayB,
+                        flyoutOpen = tbObj.optBoolean("flyout_open", false),
+                        systrayLeft = tbObj.optInt("systray_left", trayL),
+                        systrayTop = tbObj.optInt("systray_top", trayT),
+                        systrayRight = tbObj.optInt("systray_right", trayR),
+                        systrayBottom = tbObj.optInt("systray_bottom", trayB),
+                        flyoutLeft = tbObj.optInt("flyout_left", 0),
+                        flyoutTop = tbObj.optInt("flyout_top", 0),
+                        flyoutRight = tbObj.optInt("flyout_right", 0),
+                        flyoutBottom = tbObj.optInt("flyout_bottom", 0),
+                        items = itemsList,
+                    )
+                } else null
+            } else null
+            return SourcesResult(mons, wins, fgWinId, shellTaskbar, secureDesktopActive)
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}
         }
@@ -581,6 +720,9 @@ object Desk2XRProtocol {
         clipHash = json.optString("clip_hash", ""),
         clipFilesBytes = json.optLong("clip_files_bytes", 0L),
         clipFilesCount = json.optInt("clip_files_count", 0),
+        physicalBlackout = if (json.has("physical_blackout")) json.optBoolean("physical_blackout", false) else null,
+        secureDesktopActive = if (json.has("secure_desktop_active")) json.optBoolean("secure_desktop_active", false) else null,
+        windowsEpoch = if (json.has("windows_epoch")) json.optLong("windows_epoch", 0L).takeIf { it > 0L } else null,
     )
 
     fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
@@ -835,6 +977,349 @@ object Desk2XRProtocol {
             null
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    enum class LockPcResult {
+        OK,
+        UNSUPPORTED_HOST,
+        FAILED,
+    }
+
+    fun lockHostWorkstation(ip: String, port: Int, token: String): LockPcResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("http://$ip:$port/api/system/lock")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2000
+                readTimeout = 2000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Connection", "close")
+            }
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            when (conn.responseCode) {
+                in 200..299 -> LockPcResult.OK
+                404 -> LockPcResult.UNSUPPORTED_HOST
+                else -> LockPcResult.FAILED
+            }
+        } catch (_: Exception) {
+            LockPcResult.FAILED
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun closeAppWindows(ip: String, port: Int, token: String, ids: List<String>): Boolean {
+        if (ids.isEmpty()) return false
+        var conn: HttpURLConnection? = null
+        return try {
+            val arr = org.json.JSONArray()
+            for (id in ids) {
+                if (id.isNotEmpty()) arr.put(id)
+            }
+            val body = JSONObject().put("ids", arr)
+            val url = URL("http://$ip:$port/api/window/close")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2500
+                readTimeout = 3000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Connection", "close")
+            }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun fetchShellTaskbarMenu(
+        ip: String,
+        port: Int,
+        token: String,
+        appId: String,
+        windowId: String = "",
+        appName: String = "",
+    ): ShellTaskbarMenuResult? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val qApp = java.net.URLEncoder.encode(appId, "UTF-8")
+            val qWin = java.net.URLEncoder.encode(windowId, "UTF-8")
+            val qName = java.net.URLEncoder.encode(appName, "UTF-8")
+            val url = URL("http://$ip:$port/api/shell/taskbar/menu?app_id=$qApp&window_id=$qWin&name=$qName")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2500
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Connection", "close")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val o = JSONObject(text)
+            if (!o.optBoolean("ok", false)) return null
+            val winIds = mutableListOf<String>()
+            val wArr = o.optJSONArray("window_ids")
+            if (wArr != null) {
+                for (i in 0 until wArr.length()) {
+                    val s = wArr.optString(i, "")
+                    if (s.isNotEmpty()) winIds.add(s)
+                }
+            }
+            val secs = mutableListOf<TaskbarJumpListSection>()
+            val sArr = o.optJSONArray("sections")
+            if (sArr != null) {
+                for (i in 0 until sArr.length()) {
+                    val so = sArr.optJSONObject(i) ?: continue
+                    val items = mutableListOf<TaskbarJumpListItem>()
+                    val iArr = so.optJSONArray("items")
+                    if (iArr != null) {
+                        for (j in 0 until iArr.length()) {
+                            val io = iArr.optJSONObject(j) ?: continue
+                            val title = io.optString("title", "").trim()
+                            val tok = io.optString("token", "").trim()
+                            if (title.isNotEmpty() && tok.isNotEmpty()) {
+                                items.add(TaskbarJumpListItem(title, tok))
+                            }
+                        }
+                    }
+                    if (items.isNotEmpty()) {
+                        secs.add(
+                            TaskbarJumpListSection(
+                                kind = so.optString("kind", "custom"),
+                                title = so.optString("title", ""),
+                                items = items,
+                            )
+                        )
+                    }
+                }
+            }
+            ShellTaskbarMenuResult(
+                ok = true,
+                appId = o.optString("app_id", appId),
+                appName = o.optString("app_name", appName),
+                pinned = o.optBoolean("pinned", false),
+                canPin = o.optBoolean("can_pin", true),
+                windowIds = winIds,
+                sections = secs,
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun invokeShellTaskbarMenuAction(
+        ip: String,
+        port: Int,
+        token: String,
+        action: String,
+        appId: String = "",
+        windowId: String = "",
+        appName: String = "",
+        itemToken: String = "",
+        cx: Int = 0,
+        cy: Int = 0,
+    ): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val body = JSONObject().apply {
+                put("action", action)
+                if (appId.isNotEmpty()) put("app_id", appId)
+                if (windowId.isNotEmpty()) put("window_id", windowId)
+                if (appName.isNotEmpty()) put("name", appName)
+                if (itemToken.isNotEmpty()) put("token", itemToken)
+                if (cx > 0) put("cx", cx)
+                if (cy > 0) put("cy", cy)
+            }
+            val url = URL("http://$ip:$port/api/shell/taskbar/menu/invoke")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2500
+                readTimeout = 4000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Connection", "close")
+            }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun fetchWindowIcon(ip: String, port: Int, token: String, id: String, sizePx: Int = 64): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encId = java.net.URLEncoder.encode(id, "UTF-8")
+            val url = URL("http://$ip:$port/api/window/icon?id=$encId&size=$sizePx")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2000
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Connection", "close")
+            }
+            if (conn.responseCode == 200) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun fetchWindowThumbnail(ip: String, port: Int, token: String, id: String): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encId = java.net.URLEncoder.encode(id, "UTF-8")
+            val url = URL("http://$ip:$port/api/window/thumbnail?id=$encId")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1800
+                readTimeout = 2000
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Connection", "close")
+            }
+            if (conn.responseCode == 200) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun fetchShellTaskbarIcon(
+        ip: String,
+        port: Int,
+        token: String,
+        appId: String,
+        name: String = "",
+        sizePx: Int = 64,
+    ): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encAppId = java.net.URLEncoder.encode(appId, "UTF-8")
+            val encName = java.net.URLEncoder.encode(name, "UTF-8")
+            val url = URL("http://$ip:$port/api/shell/taskbar/icon?app_id=$encAppId&name=$encName&size=$sizePx")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2500
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Connection", "close")
+            }
+            if (conn.responseCode == 200) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun triggerShellTaskbarAction(
+        ip: String,
+        port: Int,
+        token: String,
+        kind: String,
+        appId: String,
+        cx: Int,
+        cy: Int,
+        button: String = "left",
+        windowId: String = "",
+    ): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val body = JSONObject().apply {
+                put("kind", kind)
+                put("app_id", appId)
+                put("cx", cx)
+                put("cy", cy)
+                put("button", button)
+                if (windowId.isNotEmpty()) {
+                    put("window_id", windowId)
+                }
+            }
+            val url = URL("http://$ip:$port/api/shell/taskbar/action")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 2500
+                readTimeout = 3000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Connection", "close")
+            }
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun resizeAppWindow(
+        ip: String,
+        port: Int,
+        token: String,
+        id: String,
+        width: Int,
+        height: Int,
+    ): WindowResizeResult {
+        val body = JSONObject().apply {
+            put("id", id)
+            put("width", width)
+            put("height", height)
+        }
+        val url = URL("http://$ip:$port/api/window/resize")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 3000
+            readTimeout = 5000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code == 401) throw SecurityException("Unauthorized")
+            if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+            val o = JSONObject(text)
+            return WindowResizeResult(
+                appliedWidth = o.optInt("applied_width", width),
+                appliedHeight = o.optInt("applied_height", height),
+                changed = o.optBoolean("changed", false),
+                resizable = o.optBoolean("resizable", true),
+            )
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
         }
     }
 

@@ -172,6 +172,30 @@ public:
         });
     }
 
+    bool is_ctrl_held() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::any_of(m_held.begin(), m_held.end(), [](const Entry& e) {
+            return e.vk == VK_CONTROL || e.vk == VK_LCONTROL || e.vk == VK_RCONTROL ||
+                   (e.useScanCode && e.scanCode == 0x1Du);
+        });
+    }
+
+    bool is_alt_held() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::any_of(m_held.begin(), m_held.end(), [](const Entry& e) {
+            return e.vk == VK_MENU || e.vk == VK_LMENU || e.vk == VK_RMENU ||
+                   (e.useScanCode && e.scanCode == 0x38u);
+        });
+    }
+
+    bool is_shift_held() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        return std::any_of(m_held.begin(), m_held.end(), [](const Entry& e) {
+            return e.vk == VK_SHIFT || e.vk == VK_LSHIFT || e.vk == VK_RSHIFT ||
+                   (e.useScanCode && (e.scanCode == 0x2Au || e.scanCode == 0x36u));
+        });
+    }
+
     bool pop_key_id(uint32_t id, bool& outSentViaSys) {
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = std::find_if(m_held.begin(), m_held.end(), [id](const Entry& e) { return e.id == id; });
@@ -288,6 +312,14 @@ public:
         if (m_altTabHeld && (actionId == D2X_ACT_ENTER || actionId == D2X_ACT_ESC)) {
             tap_vk_locked(actionId == D2X_ACT_ENTER ? VK_RETURN : VK_ESCAPE);
             sync_target_mods_locked(m_heldMask, false);
+            return;
+        }
+
+        if (actionId == D2X_ACT_LOCK_PC) {
+            sync_target_mods_locked(0, false);
+            m_heldMask = 0;
+            m_lockedMask = 0;
+            lock_local_workstation("quick_deck_lock_action");
             return;
         }
 

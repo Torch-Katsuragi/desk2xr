@@ -1,0 +1,1353 @@
+package com.k_root.desk2xr
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
+import android.text.TextUtils
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.play.core.appupdate.AppUpdateInfo
+import com.google.android.play.core.appupdate.AppUpdateManager
+import com.google.android.play.core.appupdate.AppUpdateManagerFactory
+import com.google.android.play.core.appupdate.AppUpdateOptions
+import com.google.android.play.core.install.model.AppUpdateType
+import com.google.android.play.core.install.model.UpdateAvailability
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+import android.content.Context.CLIPBOARD_SERVICE
+import android.content.Context.INPUT_METHOD_SERVICE
+import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_FORM_JA_URL
+import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_JA_ENTRY_VERSION
+import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_JA_ENTRY_DEVICE
+import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_FORM_EN_URL
+import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_EN_ENTRY_VERSION
+import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_EN_ENTRY_DEVICE
+import com.k_root.desk2xr.LauncherActivity.Companion.GITHUB_ISSUES_URL
+
+internal fun LauncherActivity.openAppSettings(initialCategoryId: String? = null) {
+    closeAllMonitorSettings()
+    isAppSettingsOpen = true
+    syncEmbeddedTaskbarDockState()
+    rebuildAppSettingsPage(preserveNavigation = false, initialCategoryId = initialCategoryId)
+    appSettingsPage.rootLayout.visibility = View.VISIBLE
+    appSettingsPage.rootLayout.bringToFront()
+    telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
+    telemetryRefreshHandler.postDelayed(telemetryRefreshRunnable, 1000L)
+}
+
+internal fun LauncherActivity.closeAppSettings() {
+    isAppSettingsOpen = false
+    telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
+    liveStreamTelemetryView = null
+    savedAppSettingsSubPageId = null
+    if (isAppSettingsPageInitialized()) {
+        appSettingsPage.rootLayout.visibility = View.GONE
+    }
+    syncEmbeddedTaskbarDockState()
+}
+
+internal fun LauncherActivity.getAppVersionPair(): Pair<String, Long> {
+    return try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        val vName = pi.versionName ?: "0.3.0"
+        val vCode = pi.longVersionCode
+        vName to vCode
+    } catch (_: Exception) {
+        "0.3.0" to 12L
+    }
+}
+
+internal fun LauncherActivity.getAppVersionFull(): String {
+    val (vName, vCode) = getAppVersionPair()
+    return "$vName+$vCode"
+}
+
+internal fun LauncherActivity.buildFeedbackDeviceInfo(): String {
+    val mfr = Build.MANUFACTURER.orEmpty().trim()
+    val mdl = Build.MODEL.orEmpty().trim()
+    val deviceName = when {
+        mfr.isEmpty() -> mdl
+        mdl.startsWith(mfr, ignoreCase = true) -> mdl
+        else -> "$mfr $mdl"
+    }.ifEmpty { "Android Device" }
+    val langCode = AppI18n.resolvedCode(this)
+    val osStr = "Android ${Build.VERSION.RELEASE ?: "?"} (SDK ${Build.VERSION.SDK_INT})"
+    val host = currentHost
+    val st = lastDisplayState
+    val connState = if (host != null && lastConnectedIp.isNotEmpty()) {
+        val transport = when {
+            host.isUsbWired || lastConnectedIp == "127.0.0.1" -> "USB"
+            lastConnectedIp.startsWith("100.") -> "Tailscale"
+            else -> "Wi-Fi/LAN"
+        }
+        val modeTxt = if (st?.arOnlyMode == true) "AR-Only" else "Normal"
+        val virtCnt = st?.virtualCount ?: lastMonitors.count { it.isVirtual }
+        "$transport ($modeTxt, virt=$virtCnt, ${selectedCodec.uppercase()} ${selectedBitrateMbps}Mbps)"
+    } else {
+        "Disconnected (${selectedCodec.uppercase()} ${selectedBitrateMbps}Mbps)"
+    }
+    return "$deviceName | $osStr | lang=$langCode | $connState"
+}
+
+internal fun LauncherActivity.buildFeedbackFormUri(): Uri {
+    val langCode = AppI18n.resolvedCode(this)
+    val googleHl = if (langCode == "nb") "no" else langCode
+    val isJa = (langCode == "ja")
+    val baseUrl = if (isJa) FEEDBACK_FORM_JA_URL else FEEDBACK_FORM_EN_URL
+    val verEntry = if (isJa) FEEDBACK_JA_ENTRY_VERSION else FEEDBACK_EN_ENTRY_VERSION
+    val devEntry = if (isJa) FEEDBACK_JA_ENTRY_DEVICE else FEEDBACK_EN_ENTRY_DEVICE
+    return Uri.parse(baseUrl).buildUpon()
+        .appendQueryParameter("hl", googleHl)
+        .appendQueryParameter("usp", "pp_url")
+        .appendQueryParameter(verEntry, getAppVersionFull())
+        .appendQueryParameter(devEntry, buildFeedbackDeviceInfo())
+        .build()
+}
+
+internal fun LauncherActivity.openExternalBrowserUrl(uri: Uri) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(this, AppI18n.s(this).browserOpenFailedToast, Toast.LENGTH_SHORT).show()
+    }
+}
+
+internal fun LauncherActivity.rebuildAppSettingsPage(
+    preserveNavigation: Boolean = true,
+    initialCategoryId: String? = null,
+) {
+    if (!isAppSettingsPageInitialized()) return
+    val s = AppI18n.s(this)
+    appSettingsPage.setHeader(s.appSettingsTitle, "Desk2XR")
+
+    val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
+    val defPresetLabel = VirtualResolutionMatrix.formatPresetSummary(defPreset, s)
+
+    val hostSummary = currentHost?.let { h ->
+        "${h.name} (${AppI18n.localizeVia(s, h.via)})"
+    } ?: s.connectedPcNotConnected
+    val curPref = AppI18n.getSavedLangPref(this)
+    val langSummary = if (curPref == "auto") {
+        "${s.langAutoSystem} (${AppI18n.currentAutonym(this)})"
+    } else {
+        AppI18n.autonymFor(curPref)
+    }
+
+    val categories = listOf(
+        SettingsTwoPaneView.CategorySpec(
+            id = "display",
+            icon = SettingsIcon.DISPLAY,
+            title = s.appSettingsCatDisplay,
+            summary = "${formatBitrateLabel(selectedBitrateMbps)} • ${selectedCodec.uppercase()}"
+        ) { pane ->
+            pane.addSection(s.appSettingsSecStreaming) {
+                addSliderRow(
+                    title = s.streamBitrateTitle,
+                    value = selectedBitrateMbps.coerceIn(10, 200),
+                    minValue = 10,
+                    maxValue = 200,
+                    stepValue = 5,
+                    referenceValue = 50,
+                    wheelCommitDelayMs = 450L,
+                    formatValue = { formatBitrateLabel(it) },
+                ) { nextRate, persist ->
+                    selectedBitrateMbps = nextRate
+                    if (persist) {
+                        prefs.edit().putInt("selected_bitrate_mbps", selectedBitrateMbps).apply()
+                        syncSettingsCoordinatorSnapshot()
+                        StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
+                    }
+                }
+                val codecs = listOf("av1", "hevc10", "hevc", "h264")
+                addExpandableChoiceRow(
+                    id = "codec",
+                    title = s.streamCodecTitle,
+                    summary = formatCodecLabel(selectedCodec),
+                    choices = codecs.map { codec ->
+                        ExpandableChoiceItem(
+                            title = formatCodecLabel(codec),
+                            selected = (codec == selectedCodec)
+                        ) {
+                            selectedCodec = codec
+                            saveCodecPreference(currentHostKey(), selectedCodec)
+                            syncSettingsCoordinatorSnapshot()
+                            StreamWindowRegistry.notifyStreamSettingsChanged(currentHostKey(), selectedCodec, selectedBitrateMbps)
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                )
+                liveStreamTelemetryView = addInfoRow(
+                    s.activeStreamStatusTitle,
+                    StreamWindowRegistry.activeStreamsTelemetrySummary() ?: s.activeStreamNoneMsg
+                )
+            }
+            pane.addSection(s.appSettingsSecVirtual) {
+                addNavRow(
+                    title = s.defaultVirtSettingsTitle,
+                    summary = defPresetLabel
+                ) {
+                    openDefaultVirtualPresetSettings()
+                }
+            }
+        },
+        buildXrViewSettingsCategory(s),
+        SettingsTwoPaneView.CategorySpec(
+            id = "audio_input",
+            icon = SettingsIcon.AUDIO,
+            title = s.appSettingsCatAudioInput,
+            summary = "${currentHostVolumePercent()}%"
+        ) { pane ->
+            pane.addSection(s.appSettingsSecAudio) {
+                addSliderRow(
+                    title = s.spkVolumeShortTitle,
+                    summary = s.pcAudioBoostTitle,
+                    value = currentHostVolumePercent(),
+                    minValue = 0,
+                    maxValue = 200,
+                    stepValue = 5,
+                    referenceValue = 100,
+                    meterLevelProvider = { AudioBridge.getSpeakerMeterLevel(currentHostKey()) },
+                ) { nextPct, persist ->
+                    applyHostVolumePercent(nextPct, persist)
+                }
+                addSliderRow(
+                    title = s.micSensitivityTitle,
+                    value = currentHostMicGainPercent(),
+                    minValue = 0,
+                    maxValue = 200,
+                    stepValue = 5,
+                    referenceValue = 100,
+                    meterLevelProvider = { AudioBridge.getMicMeterLevel(currentHostKey()) },
+                ) { nextPct, persist ->
+                    applyHostMicGainPercent(nextPct, persist)
+                }
+                addSwitchRow(
+                    title = s.autoNormalizeAudioTitle,
+                    summary = s.autoNormalizeAudioSummary,
+                    checked = AudioBridge.autoNormalizeOn
+                ) { next ->
+                    prefs.edit().putBoolean("audio_auto_normalize_on", next).apply()
+                    AudioBridge.setAutoNormalizePref(next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                addSwitchRow(
+                    title = s.mutePcWhenPlayingTitle,
+                    summary = s.mutePcWhenPlayingSummary,
+                    checked = AudioBridge.mutePcOn
+                ) { next ->
+                    prefs.edit().putBoolean("mute_pc_on", next).apply()
+                    AudioBridge.setMutePcPref(next)
+                    val hKey = currentHostKey()
+                    if (AudioBridge.isSpeakerOn(hKey) || AudioBridge.isMicOn(hKey)) {
+                        applyAudioToggle(AudioBridge.isSpeakerOn(hKey), AudioBridge.isMicOn(hKey), next)
+                    }
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                addSwitchRow(
+                    title = s.interceptWinHWithAuraTitle,
+                    summary = s.interceptWinHWithAuraSummary,
+                    checked = AuraVoiceTypingController.isInterceptWinHEnabled(this@rebuildAppSettingsPage)
+                ) { next ->
+                    AuraVoiceTypingController.setInterceptWinHEnabled(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
+            pane.addSection(s.appSettingsSecKeyboard) {
+                val devUnlocked = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this@rebuildAppSettingsPage)
+                val dbgEnabled = XrDeveloperModeHelper.isAnyDebuggingEnabled(this@rebuildAppSettingsPage)
+                val devSummary = when {
+                    dbgEnabled -> s.devModeStatusEnabled
+                    devUnlocked -> s.devModeStatusUnlockedNeedDebug
+                    else -> s.devModeStatusDisabled
+                }
+                addActionRow(
+                    title = s.devModeStatusTitle,
+                    summary = devSummary
+                ) {
+                    if (devUnlocked) {
+                        XrDeveloperModeHelper.openDeveloperOptionsSettings(this@rebuildAppSettingsPage)
+                    } else {
+                        XrDeveloperModeHelper.openDeviceInfoSettings(this@rebuildAppSettingsPage)
+                    }
+                }
+                val curMousePct = PcKeyboardBridge.getMouseSpeedPct(this@rebuildAppSettingsPage)
+                val curWheelPct = PcKeyboardBridge.getWheelSpeedPct(this@rebuildAppSettingsPage)
+                addSliderRow(
+                    title = s.pcKbMouseSpeedTitle,
+                    value = curMousePct,
+                    minValue = 25,
+                    maxValue = 300,
+                    stepValue = 5,
+                    referenceValue = 100,
+                ) { pct, persist ->
+                    val liveWheel = PcKeyboardBridge.getWheelSpeedPct(this@rebuildAppSettingsPage)
+                    PcKeyboardBridge.setSensitivityPrefs(this@rebuildAppSettingsPage, pct, liveWheel, persist = persist)
+                }
+                addSliderRow(
+                    title = s.pcKbWheelSpeedTitle,
+                    value = curWheelPct,
+                    minValue = 25,
+                    maxValue = 250,
+                    stepValue = 5,
+                    referenceValue = 100,
+                ) { pct, persist ->
+                    val liveMouse = PcKeyboardBridge.getMouseSpeedPct(this@rebuildAppSettingsPage)
+                    PcKeyboardBridge.setSensitivityPrefs(this@rebuildAppSettingsPage, liveMouse, pct, persist = persist)
+                }
+                val imeEnabled = PcKeyboardBridge.isImeEnabled(this@rebuildAppSettingsPage)
+                addSubPageRow(
+                    id = "pc_kb_setup",
+                    title = s.pcKbSettingsTitle,
+                    summary = if (imeEnabled) s.imeStatusEnabled else s.pcKbSettingsSummary
+                ) { sub ->
+                    val nowEnabled = PcKeyboardBridge.isImeEnabled(this@rebuildAppSettingsPage)
+                    sub.addDescription(s.pcKbSetupMsg)
+                    sub.addSection(s.appSettingsSecKeyboard) {
+                        addInfoRow(
+                            title = "Desk2XR PC Keyboard",
+                            value = if (nowEnabled) s.imeStatusEnabled else s.imeStatusDisabled
+                        )
+                        addActionRow(
+                            title = s.pcKbOpenSettingsBtn,
+                            summary = s.imeOpenAndroidSettingsSummary
+                        ) {
+                            try {
+                                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        addActionRow(
+                            title = s.imePickMethodBtn,
+                            summary = s.imePickMethodSummary,
+                            enabled = nowEnabled
+                        ) {
+                            if (nowEnabled) {
+                                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showInputMethodPicker()
+                            }
+                        }
+                    }
+                }
+            }
+            pane.addSection(s.appSettingsSecClipboard) {
+                val hasPerm = ClipboardSyncCoordinator.hasMediaImagePermission(this@rebuildAppSettingsPage)
+                val autoSyncPref = ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this@rebuildAppSettingsPage)
+                addSwitchRow(
+                    title = s.xrScreenshotSyncTitle,
+                    summary = if (hasPerm) s.xrScreenshotSyncSummaryOn else s.xrScreenshotSyncSummaryNeedPerm,
+                    checked = autoSyncPref && hasPerm
+                ) { next ->
+                    prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, next).apply()
+                    if (next) {
+                        if (!ClipboardSyncCoordinator.hasMediaImagePermission(this@rebuildAppSettingsPage)) {
+                            requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
+                        } else {
+                            ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this@rebuildAppSettingsPage)
+                        }
+                    }
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
+        },
+        SettingsTwoPaneView.CategorySpec(
+            id = "connection",
+            icon = SettingsIcon.CONNECTION,
+            title = s.appSettingsCatConnection,
+            summary = hostSummary
+        ) { pane ->
+            pane.addSection(s.appSettingsSecPcs) {
+                if (discoveredHosts.isEmpty()) {
+                    addActionRow(
+                        title = s.connectedPcNotConnected,
+                        summary = s.noHostFoundMsg,
+                        enabled = false
+                    ) {}
+                } else {
+                    for (h in discoveredHosts) {
+                        val paired = !HostStore.findToken(prefs, h).isNullOrEmpty()
+                        val isCur = currentHost?.hostId == h.hostId && lastConnectedIp == h.ip && isCurrentHostConnected
+                        val locVia = AppI18n.localizeVia(s, h.via)
+                        val badge = when {
+                            isCur -> AppI18n.fmt(s.badgeConnectedFmt, locVia)
+                            paired -> AppI18n.fmt(s.badgePairedFmt, locVia)
+                            else -> AppI18n.fmt(s.badgeUnpairedFmt, locVia)
+                        }
+                        addRadioRow(
+                            title = h.name,
+                            summary = badge,
+                            selected = isCur
+                        ) {
+                            connectToHost(h)
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                }
+            }
+            pane.addSection(s.appSettingsSecConnActions) {
+                addActionRow(
+                    title = s.rescanBtn,
+                    summary = s.rescanPcsSummary
+                ) {
+                    statusText.text = s.rescanningPcs
+                    scope.launch {
+                        val allSaved = HostStore.loadAll(prefs)
+                        val found = HostDiscovery.discoverAll(
+                            this@rebuildAppSettingsPage,
+                            allSaved,
+                            includeSubnetSweepFallback = true
+                        )
+                        syncDiscoveredAddressesToSavedHosts(found)
+                        discoveredHosts = found
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                }
+                addActionRow(
+                    title = s.manualIpBtn,
+                    summary = s.manualIpSummary
+                ) {
+                    promptManualIpDialog()
+                }
+                addActionRow(
+                    title = s.qrPairMenuBtn,
+                    summary = s.qrPairMenuSummary
+                ) {
+                    closeAppSettings()
+                    launchQrScanner()
+                }
+                val curVerStr = hostUpdateStatus.version.ifEmpty { currentHost?.version ?: "" }
+                val curVerDisplay = if (curVerStr.isNotEmpty()) "v$curVerStr" else s.notConnectedHint
+                if (hostUpdateStatus.updateAvailable && !isHostUpdatePolling) {
+                    addActionRow(
+                        title = AppI18n.fmt(
+                            s.hostUpdateBannerFmt,
+                            hostUpdateStatus.latestVersion,
+                            curVerStr.ifEmpty { "?" }
+                        ),
+                        summary = s.hostUpdateNowBtn
+                    ) {
+                        closeAppSettings()
+                        startRemoteHostUpdate()
+                    }
+                }
+                addActionRow(
+                    title = s.hostUpdateCheckRowTitle,
+                    summary = AppI18n.fmt(s.hostUpdateCheckRowSummaryFmt, curVerDisplay),
+                    enabled = (currentHost != null && !isHostUpdatePolling)
+                ) {
+                    checkHostUpdateFromSettings()
+                }
+                addSwitchRow(
+                    title = s.multiPcColorBorderTitle,
+                    summary = s.multiPcColorBorderSummary,
+                    checked = HostColorStore.isMultiPcBorderEnabled(this@rebuildAppSettingsPage)
+                ) { next ->
+                    HostColorStore.setMultiPcBorderEnabled(this@rebuildAppSettingsPage, next)
+                    updateHostTabsUi()
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
+            if (currentHost != null || lastConnectedIp.isNotEmpty()) {
+                val hKey = currentHostKey()
+                val hName = currentHost?.name ?: hKey
+                val savedProf = HostDisplayProfileStore.load(this@rebuildAppSettingsPage, hKey)
+                val savedKbOn = HostDisplayProfileStore.isSavedKbShareEnabled(this@rebuildAppSettingsPage, hKey)
+                val autoRestoreOn = HostDisplayProfileStore.isAutoRestoreEnabled(this@rebuildAppSettingsPage, hKey)
+                val profSummary = if (savedProf == null) {
+                    if (savedKbOn) "${s.pcKbShareShortBtn}: ON" else s.autoRestoreProfileNone
+                } else {
+                    val modeShort = if (savedProf.arOnlyMode) s.modeShortArOnly else s.modeShortNormal
+                    val resDetail = if (savedProf.virtualMonitors.isEmpty()) {
+                        ""
+                    } else {
+                        " (" + savedProf.virtualMonitors.joinToString(", ") { "${it.width}×${it.height}" } + ")"
+                    }
+                    val base = AppI18n.fmt(s.autoRestoreProfileSavedFmt, modeShort, savedProf.virtualMonitors.size, resDetail)
+                    if (savedKbOn) "$base • ${s.pcKbShareShortBtn}: ON" else base
+                }
+                pane.addSection(s.appSettingsSecHostProfile) {
+                    addSwitchRow(
+                        title = s.autoRestoreProfileTitle,
+                        summary = profSummary,
+                        checked = autoRestoreOn
+                    ) { next ->
+                        HostDisplayProfileStore.setAutoRestoreEnabled(this@rebuildAppSettingsPage, hKey, next)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    addActionRow(
+                        title = s.saveCurrentProfileNowBtn,
+                        summary = s.saveCurrentProfileNowSummary,
+                        enabled = lastMonitors.isNotEmpty()
+                    ) {
+                        val liveKbHere = PcKeyboardBridge.isRunning &&
+                            !PcKeyboardBridge.clipboardOnly &&
+                            PcKeyboardBridge.isActiveForHost(hKey)
+                        HostDisplayProfileStore.saveFromLiveState(
+                            this@rebuildAppSettingsPage,
+                            hKey,
+                            lastDisplayState?.arOnlyMode ?: false,
+                            lastMonitors,
+                            explicitKbShare = liveKbHere
+                        )
+                        Toast.makeText(
+                            this@rebuildAppSettingsPage,
+                            AppI18n.fmt(s.profileSavedToastFmt, hName),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    addActionRow(
+                        title = s.restoreSavedProfileNowBtn,
+                        summary = profSummary,
+                        enabled = (((savedProf != null && lastDisplayState?.vddAvailable == true) || savedKbOn) && !isBusyTopology)
+                    ) {
+                        closeAppSettings()
+                        applySavedProfileForCurrentHost()
+                    }
+                    addActionRow(
+                        title = s.clearSavedProfileBtn,
+                        summary = hName,
+                        destructive = true,
+                        enabled = (savedProf != null || savedKbOn)
+                    ) {
+                        HostDisplayProfileStore.clear(this@rebuildAppSettingsPage, hKey)
+                        Toast.makeText(
+                            this@rebuildAppSettingsPage,
+                            AppI18n.fmt(s.profileClearedToastFmt, hName),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                }
+            }
+            pane.addSection(s.appSettingsSecClipboard) {
+                val hasPerm = ClipboardSyncCoordinator.hasMediaImagePermission(this@rebuildAppSettingsPage)
+                val autoSyncPref = ClipboardSyncCoordinator.isAutoScreenshotSyncEnabled(this@rebuildAppSettingsPage)
+                addSwitchRow(
+                    title = s.xrScreenshotSyncTitle,
+                    summary = if (hasPerm) s.xrScreenshotSyncSummaryOn else s.xrScreenshotSyncSummaryNeedPerm,
+                    checked = autoSyncPref && hasPerm
+                ) { next ->
+                    prefs.edit().putBoolean(ClipboardSyncCoordinator.PREF_AUTO_SYNC_SCREENSHOTS, next).apply()
+                    if (next) {
+                        if (!ClipboardSyncCoordinator.hasMediaImagePermission(this@rebuildAppSettingsPage)) {
+                            requestPermissions(arrayOf(ClipboardSyncCoordinator.mediaPermissionName()), 1003)
+                        } else {
+                            ClipboardSyncCoordinator.ensureScreenshotObserverRegistered(this@rebuildAppSettingsPage)
+                        }
+                    }
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
+        },
+        SettingsTwoPaneView.CategorySpec(
+            id = "feedback",
+            icon = SettingsIcon.FEEDBACK,
+            title = s.appSettingsCatFeedback,
+            summary = s.appSettingsCatFeedbackSummary
+        ) { pane ->
+            val verFull = getAppVersionFull()
+            val devInfo = buildFeedbackDeviceInfo()
+            pane.addDescription(s.feedbackIntroDesc)
+            pane.addSection(s.feedbackSecSend) {
+                addActionRow(
+                    title = s.feedbackOpenFormBtn,
+                    summary = s.feedbackOpenFormSummary
+                ) {
+                    openExternalBrowserUrl(buildFeedbackFormUri())
+                }
+                addActionRow(
+                    title = s.feedbackGithubIssuesBtn,
+                    summary = s.feedbackGithubIssuesSummary
+                ) {
+                    openExternalBrowserUrl(Uri.parse(GITHUB_ISSUES_URL))
+                }
+            }
+            pane.addSection(s.feedbackSecTypes) {
+                addStaticRow(s.feedbackTypeFeature, s.feedbackTypeFeatureDesc)
+                addStaticRow(s.feedbackTypeBug, s.feedbackTypeBugDesc)
+                addStaticRow(s.feedbackTypeOther, s.feedbackTypeOtherDesc)
+            }
+            pane.addSection(s.feedbackSecDiag) {
+                addInfoRow(s.versionTitle, verFull)
+                addStaticRow(s.feedbackDeviceInfoTitle, devInfo)
+                addActionRow(
+                    title = s.feedbackCopyDiagBtn,
+                    summary = s.feedbackCopyDiagSummary
+                ) {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Desk2XR", "Desk2XR $verFull\n$devInfo"))
+                    Toast.makeText(this@rebuildAppSettingsPage, s.feedbackDiagCopiedToast, Toast.LENGTH_SHORT).show()
+                }
+            }
+        },
+        SettingsTwoPaneView.CategorySpec(
+            id = "about",
+            icon = SettingsIcon.LANGUAGE,
+            title = s.appSettingsCatAbout,
+            summary = langSummary
+        ) { pane ->
+            pane.addSection(s.languageTitle) {
+                addSubPageRow(
+                    id = "language",
+                    title = s.languageTitle,
+                    summary = langSummary
+                ) { sub ->
+                    val sysCode = AppI18n.detectSystemLangCode(this@rebuildAppSettingsPage)
+                    val sysAutoLabel = "${s.langAutoSystem} (${AppI18n.autonymFor(sysCode)})"
+                    val currentSaved = AppI18n.getSavedLangPref(this@rebuildAppSettingsPage)
+                    sub.addSection(s.selectLanguageTitle) {
+                        addRadioRow(
+                            title = sysAutoLabel,
+                            selected = (currentSaved == "auto")
+                        ) {
+                            appSettingsPage.popSubPage()
+                            savedAppSettingsCatId = appSettingsPage.selectedCategoryId
+                            savedAppSettingsSubPageId = null
+                            AppI18n.setSavedLangPref(this@rebuildAppSettingsPage, "auto")
+                            applyLanguageInPlace()
+                        }
+                        for (opt in AppI18n.supportedLanguages) {
+                            addRadioRow(
+                                title = opt.autonym,
+                                summary = opt.code,
+                                selected = (currentSaved == opt.code)
+                            ) {
+                                appSettingsPage.popSubPage()
+                                savedAppSettingsCatId = appSettingsPage.selectedCategoryId
+                                savedAppSettingsSubPageId = null
+                                AppI18n.setSavedLangPref(this@rebuildAppSettingsPage, opt.code)
+                                applyLanguageInPlace()
+                            }
+                        }
+                    }
+                }
+            }
+            pane.addSection(s.appSettingsSecAbout) {
+                val (vName, vCode) = getAppVersionPair()
+                addInfoRow(s.versionTitle, "Desk2XR $vName ($vCode)")
+                addInfoRow(s.connectedPcTitle, hostSummary)
+                addActionRow(
+                    title = s.openInitialSetupBtn,
+                    summary = s.openInitialSetupSummary
+                ) {
+                    closeAppSettings()
+                    openInitialSetupWizard(0)
+                }
+            }
+        }
+    )
+
+    appSettingsPage.setCategories(
+        list = categories,
+        initialCategoryId = initialCategoryId ?: savedAppSettingsCatId,
+        preserveNavigation = preserveNavigation
+    )
+}
+
+internal fun LauncherActivity.applyLanguageInPlace() {
+    val reopenAppSettings = isAppSettingsOpen
+    if (reopenAppSettings && isAppSettingsPageInitialized()) {
+        savedAppSettingsCatId = appSettingsPage.selectedCategoryId
+        savedAppSettingsSubPageId = appSettingsPage.currentSubPageId
+    }
+    closeAllMonitorSettings()
+    buildUi()
+    updateFullSpaceControlUi()
+    devModeObserver = XrDeveloperModeHelper.registerSettingsObserver(this) {
+        if (!XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)) {
+            if (PcKeyboardBridge.isRunning) {
+                PcKeyboardBridge.stop(restoreKeyboard = true, context = this)
+            } else {
+                PcKeyboardBridge.ensureRestoredIfInactive(this)
+            }
+        }
+        updatePcKbControlUi()
+        if (isInitialSetupOverlayInitialized() && initialSetupOverlay.visibility == View.VISIBLE) {
+            initialSetupOverlay.refreshState(advanceIfPageCompleted = true)
+        }
+        if (isAppSettingsOpen) {
+            rebuildAppSettingsPage(preserveNavigation = true)
+        }
+    }
+    if (!prefs.getBoolean("initial_setup_v1_completed", false)) {
+        openInitialSetupWizard(0)
+    }
+    updateAudioControlUi()
+    updatePcKbControlUi()
+    updateXrViewControlUi()
+    refreshAppUpdateAvailability()
+    if (isInitialSetupOverlayInitialized() && initialSetupOverlay.visibility == View.VISIBLE) {
+        initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
+    }
+    lastDisplayState?.let { updateDisplayControlUi(it) }
+    val connected = lastConnectedIp.isNotEmpty() && currentHost != null
+    updateHostSelectorUi(connected)
+    val s = AppI18n.s(this)
+    val src = lastSources
+    if (src != null && lastConnectedIp.isNotEmpty()) {
+        renderSources(lastConnectedIp, src, isFreshSnapshot = false)
+        updateBulkMonitorButton()
+        val h = currentHost
+        val st = lastDisplayState
+        val modeStr = if (st?.arOnlyMode == true) s.modeShortArOnly else s.modeShortNormal
+        if (h != null) {
+            statusText.text = AppI18n.fmt(
+                s.connectedSummaryFmt,
+                h.name,
+                AppI18n.localizeVia(s, h.via),
+                modeStr,
+                src.monitors.size,
+                src.windows.size
+            )
+        }
+    } else {
+        statusText.text = if (isOnboardingShown) s.notConnectedHint else s.searchingHosts
+    }
+    displayCanvas.invalidate()
+    if (reopenAppSettings) {
+        isAppSettingsOpen = true
+        appSettingsPage.rootLayout.visibility = View.VISIBLE
+        appSettingsPage.rootLayout.bringToFront()
+    }
+    if (isInitialSetupOpen && isInitialSetupOverlayInitialized()) {
+        initialSetupOverlay.showWizard(savedInitialSetupPage)
+    }
+}
+
+internal fun LauncherActivity.maybeAutoCheckOlderHostUpdate() {
+    if (isHostUpdatePolling || hostUpdateStatus.updateAvailable) return
+    if (hostUpdateStatus.state == "checking" ||
+        hostUpdateStatus.state == "downloading" ||
+        hostUpdateStatus.state == "verifying" ||
+        hostUpdateStatus.state == "installing"
+    ) return
+    val h = currentHost ?: return
+    val tok = currentToken() ?: return
+    val hostVer = hostUpdateStatus.version.ifEmpty { h.version }
+    val appVer = installedAppVersionName()
+    if (hostVer.isEmpty() || appVer.isEmpty()) return
+    if (!Desk2XRProtocol.isNewerSemver(hostVer, appVer)) return
+
+    val key = h.hostId.ifEmpty { h.ip }
+    if (key.isEmpty()) return
+    val now = System.currentTimeMillis()
+    val lastMs = autoHostUpdateCheckMs[key] ?: 0L
+    if (now - lastMs < 60_000L) return
+    autoHostUpdateCheckMs[key] = now
+
+    val snapIp = h.ip
+    val snapPort = h.port
+    scope.launch {
+        try {
+            val u = withContext(Dispatchers.IO) {
+                Desk2XRProtocol.checkHostUpdate(snapIp, snapPort, tok)
+            }
+            val cur = currentHost
+            val curKey = cur?.hostId?.ifEmpty { cur.ip } ?: ""
+            if (!isHostUpdatePolling && curKey == key) {
+                applyLiveHostUpdateStatus(u, key)
+                updateHostUpdateBannerUi()
+            }
+        } catch (_: Exception) {
+        }
+    }
+}
+
+internal fun LauncherActivity.applyLiveHostUpdateStatus(u: HostUpdateStatus, targetKey: String = currentHostKey()) {
+    val curKey = currentHostKey()
+    if (targetKey.isNotEmpty() && curKey.isNotEmpty() && targetKey != curKey) return
+    hostUpdateStatus = u
+    currentHost?.let { cur ->
+        val ck = cur.hostId.ifEmpty { cur.ip }
+        if (targetKey.isEmpty() || ck == targetKey) {
+            val synced = cur.copy(
+                version = u.version.ifEmpty { cur.version },
+                updateStatus = u,
+            )
+            currentHost = synced
+            upsertOnlineHost(synced)
+        }
+    }
+}
+
+internal fun LauncherActivity.updateHostUpdateBannerUi() {
+    if (!isHostUpdateBannerInitialized()) return
+    maybeAutoCheckOlderHostUpdate()
+    val s = AppI18n.s(this)
+    val u = hostUpdateStatus
+    val curHk = currentHostKey()
+    val inProg = isHostUpdatePolling ||
+        u.state == "downloading" || u.state == "verifying" || u.state == "installing"
+    val showExplicitError = (u.state == "error" && u.error.isNotEmpty() && userInitiatedUpdateHostKey == curHk && curHk.isNotEmpty())
+    val show = u.updateAvailable || inProg || showExplicitError
+    if (!show) {
+        hostUpdateBanner.visibility = View.GONE
+    } else {
+        hostUpdateBanner.visibility = View.VISIBLE
+        val targetVer = u.latestVersion.ifEmpty { "?" }
+        val curVer = u.version.ifEmpty { currentHost?.version ?: "?" }
+        if (u.manualUpdateRequired && !inProg && u.state != "error") {
+            hostUpdateBannerText.text = AppI18n.fmt(s.hostManualUpdateBannerFmt, targetVer, curVer)
+            hostUpdateActionBtn.text = s.hostOpenOnPcBtn
+            hostUpdateActionBtn.visibility = View.VISIBLE
+            hostUpdateActionBtn.isEnabled = true
+        } else {
+            hostUpdateBannerText.text = when (u.state) {
+                "downloading" -> AppI18n.fmt(s.hostUpdateDownloadingFmt, targetVer, u.progress)
+                "verifying", "installing" -> s.hostUpdateInstallingMsg
+                "error" -> AppI18n.fmt(s.hostUpdateFailedFmt, u.error)
+                else -> AppI18n.fmt(s.hostUpdateBannerFmt, targetVer, curVer)
+            }
+            val canClick = u.updateAvailable && !inProg
+            hostUpdateActionBtn.text = s.hostUpdateNowBtn
+            hostUpdateActionBtn.visibility = if (canClick) View.VISIBLE else View.GONE
+            hostUpdateActionBtn.isEnabled = canClick
+        }
+    }
+    updateHostSetupBannerUi()
+    updateAppUpdateBannerUi()
+}
+
+internal fun LauncherActivity.updateHostSetupBannerUi() {
+    if (!isHostSetupBannerInitialized()) return
+    val s = AppI18n.s(this)
+    val u = hostUpdateStatus
+    val hk = currentHostKey()
+    val inProg = isHostUpdatePolling ||
+        u.state == "downloading" || u.state == "verifying" || u.state == "installing"
+    val issue = u.setupIssue
+    if (currentHost == null ||
+        isManuallyDisconnectedStandby ||
+        hk.isEmpty() ||
+        inProg ||
+        issue.isEmpty() ||
+        dismissedHostSetupIssues.contains("$hk:$issue")
+    ) {
+        currentHostSetupAction = ""
+        hostSetupBanner.visibility = View.GONE
+        return
+    }
+    when (issue) {
+        "arm64_emulated" -> {
+            hostSetupBannerText.text = s.hostSetupArm64Banner
+            hostSetupActionBtn.text = s.hostSetupInstallArm64Btn
+            currentHostSetupAction = "reinstall_setup"
+        }
+        "vdd_missing" -> {
+            hostSetupBannerText.text = s.hostSetupVddMissingBanner
+            hostSetupActionBtn.text = s.hostSetupInstallVddBtn
+            currentHostSetupAction = "install_vdd"
+        }
+        "vdd_outdated" -> {
+            val reqVer = u.requiredVddVersion.ifEmpty { "26.12.3" }
+            val curVdd = u.vddVersion.ifEmpty { "?" }
+            hostSetupBannerText.text = AppI18n.fmt(s.hostSetupVddOutdatedBannerFmt, reqVer, curVdd)
+            hostSetupActionBtn.text = s.hostSetupInstallVddBtn
+            currentHostSetupAction = "install_vdd"
+        }
+        "sys_service_mismatch" -> {
+            hostSetupBannerText.text = s.hostSetupSysServiceBanner
+            hostSetupActionBtn.text = s.hostSetupRepairServiceBtn
+            currentHostSetupAction = "repair_service"
+        }
+        "adb_missing" -> {
+            hostSetupBannerText.text = s.hostSetupAdbMissingBanner
+            hostSetupActionBtn.text = s.hostOpenOnPcBtn
+            currentHostSetupAction = "open_release_page"
+        }
+        else -> {
+            currentHostSetupAction = ""
+            hostSetupBanner.visibility = View.GONE
+            return
+        }
+    }
+    hostSetupBanner.visibility = View.VISIBLE
+    hostSetupActionBtn.isEnabled = true
+}
+
+internal fun LauncherActivity.isConnectedHostArm64(): Boolean =
+    hostUpdateStatus.hostArch.equals("arm64", ignoreCase = true)
+
+internal fun LauncherActivity.resurfaceVddSetupBanner() {
+    val hk = currentHostKey()
+    if (hk.isNotEmpty()) {
+        dismissedHostSetupIssues.remove("$hk:vdd_missing")
+        dismissedHostSetupIssues.remove("$hk:vdd_outdated")
+    }
+    updateHostSetupBannerUi()
+}
+
+internal fun LauncherActivity.showVddRequiredToast(updateStatusBar: Boolean = false) {
+    val s = AppI18n.s(this)
+    val arm64 = isConnectedHostArm64()
+    if (!arm64) {
+        resurfaceVddSetupBanner()
+    }
+    val msg = if (arm64) s.vddArm64UnsupportedToast else s.vddRequiredForModeToast
+    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    if (updateStatusBar) {
+        statusText.text = msg
+    }
+}
+
+internal fun LauncherActivity.showArOnlyVddFallbackDialog() {
+    val s = AppI18n.s(this)
+    val arm64 = isConnectedHostArm64()
+    val cur = lastDisplayState
+    if (!arm64) {
+        resurfaceVddSetupBanner()
+    }
+    statusText.text = if (arm64) s.vddArm64UnsupportedToast else s.vddRequiredForModeToast
+    val builder = MaterialAlertDialogBuilder(this)
+        .setTitle(s.arOnlyFallbackDimDialogTitle)
+        .setMessage(if (arm64) s.arOnlyFallbackDimArm64Body else s.arOnlyFallbackDimX64Body)
+        .setNegativeButton(s.closeBtn, null)
+    if (cur != null && cur.physicalActiveCount > 0 && !cur.physicalBlackout) {
+        builder.setPositiveButton(s.arOnlyFallbackEnableDimBtn) { _, _ ->
+            togglePhysicalBlackout()
+        }
+    }
+    if (!arm64) {
+        builder.setNeutralButton(s.hostSetupInstallVddBtn) { _, _ ->
+            runRemoteHostSetupAction("install_vdd")
+        }
+    }
+    builder.show()
+}
+
+internal fun LauncherActivity.runRemoteHostSetupAction(action: String) {
+    if (action == "reinstall_setup") {
+        startRemoteHostUpdate(forceReinstallSetup = true)
+        return
+    }
+    val h = currentHost ?: return
+    val tok = currentToken() ?: return
+    if (isHostSetupActionBtnInitialized()) {
+        hostSetupActionBtn.isEnabled = false
+    }
+    scope.launch {
+        val uiS = AppI18n.s(this@runRemoteHostSetupAction)
+        try {
+            val res = withContext(Dispatchers.IO) {
+                Desk2XRProtocol.triggerHostSetupAction(h.ip, h.port, tok, action)
+            }
+            if (res.ok) {
+                Toast.makeText(this@runRemoteHostSetupAction, uiS.hostSetupActionStartedToast, Toast.LENGTH_LONG).show()
+                if (action == "install_vdd" || action == "repair_service") {
+                    delay(4000L)
+                    val refreshed = withContext(Dispatchers.IO) {
+                        Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 1200, h.via)
+                    }
+                    if (refreshed != null && currentHost?.hostId == h.hostId) {
+                        hostUpdateStatus = refreshed.updateStatus
+                        updateHostUpdateBannerUi()
+                    }
+                }
+            } else {
+                Toast.makeText(
+                    this@runRemoteHostSetupAction,
+                    AppI18n.fmt(uiS.hostSetupActionFailedFmt, res.error),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(
+                this@runRemoteHostSetupAction,
+                AppI18n.fmt(uiS.hostSetupActionFailedFmt, e.message ?: ""),
+                Toast.LENGTH_LONG
+            ).show()
+        } finally {
+            if (isHostSetupActionBtnInitialized()) {
+                hostSetupActionBtn.isEnabled = true
+            }
+        }
+    }
+}
+
+internal fun LauncherActivity.installedAppVersionName(): String {
+    return try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+    } catch (_: Exception) {
+        ""
+    }
+}
+
+internal fun LauncherActivity.isInstalledFromGooglePlay(): Boolean {
+    return try {
+        val src = packageManager.getInstallSourceInfo(packageName)
+        src.installingPackageName == "com.android.vending" ||
+            src.initiatingPackageName == "com.android.vending"
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+internal fun LauncherActivity.resolveNewestKnownReleaseVer(): String {
+    val candidates = listOf(
+        hostUpdateStatus.latestVersion,
+        hostUpdateStatus.version,
+        currentHost?.version ?: "",
+        githubLatestReleaseVer
+    )
+    var best = ""
+    for (c in candidates) {
+        if (Desk2XRProtocol.parseSemverTriple(c) == null) continue
+        if (best.isEmpty() || Desk2XRProtocol.isNewerSemver(best, c)) {
+            best = c.trim().removePrefix("v").removePrefix("V")
+        }
+    }
+    return best
+}
+
+internal fun LauncherActivity.refreshAppUpdateAvailability() {
+    if (isInstalledFromGooglePlay()) {
+        try {
+            val mgr = appUpdateManager ?: AppUpdateManagerFactory.create(this).also {
+                appUpdateManager = it
+            }
+            mgr.appUpdateInfo.addOnSuccessListener { info ->
+                val avail = info.updateAvailability()
+                playAvailableUpdateInfo = if (
+                    avail == UpdateAvailability.UPDATE_AVAILABLE ||
+                    avail == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS
+                ) {
+                    info
+                } else {
+                    null
+                }
+                runOnUiThread { updateAppUpdateBannerUi() }
+            }.addOnFailureListener {
+                playAvailableUpdateInfo = null
+                runOnUiThread { updateAppUpdateBannerUi() }
+            }
+        } catch (_: Throwable) {
+            playAvailableUpdateInfo = null
+            updateAppUpdateBannerUi()
+        }
+        return
+    }
+
+    val now = System.currentTimeMillis()
+    if (now - lastGithubReleaseCheckMs > 30L * 60_000L) {
+        lastGithubReleaseCheckMs = now
+        scope.launch {
+            val fetched = withContext(Dispatchers.IO) {
+                fetchGithubLatestReleaseVersion()
+            }
+            if (fetched.isNotEmpty()) {
+                githubLatestReleaseVer = fetched
+                updateAppUpdateBannerUi()
+            }
+        }
+    }
+}
+
+internal fun LauncherActivity.fetchGithubLatestReleaseVersion(): String {
+    var conn: java.net.HttpURLConnection? = null
+    return try {
+        val url = java.net.URL("https://api.github.com/repos/Torch-Katsuragi/desk2xr/releases/latest")
+        conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "Desk2XR-AndroidXR")
+        }
+        if (conn.responseCode != 200) return ""
+        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val match = Regex("\"tag_name\"\\s*:\\s*\"([^\"]+)\"").find(body) ?: return ""
+        val raw = match.groupValues[1].trim().removePrefix("v").removePrefix("V")
+        if (Desk2XRProtocol.parseSemverTriple(raw) != null) raw else ""
+    } catch (_: Throwable) {
+        ""
+    } finally {
+        try {
+            conn?.disconnect()
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+internal fun LauncherActivity.openPlayStoreForAppUpdate() {
+    val pkg = packageName
+    try {
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")))
+    } catch (_: Exception) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg")))
+        } catch (_: Exception) {
+        }
+    }
+}
+
+internal fun LauncherActivity.openGithubReleasesForAppUpdate() {
+    try {
+        startActivity(
+            Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://github.com/Torch-Katsuragi/desk2xr/releases/latest")
+            )
+        )
+    } catch (_: Exception) {
+        Toast.makeText(this, AppI18n.s(this).browserOpenFailedToast, Toast.LENGTH_SHORT).show()
+    }
+}
+
+internal fun LauncherActivity.onAppUpdateActionClicked() {
+    if (isInstalledFromGooglePlay()) {
+        val mgr = appUpdateManager
+        val info = playAvailableUpdateInfo
+        if (mgr != null && info != null && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)) {
+            try {
+                mgr.startUpdateFlowForResult(
+                    info,
+                    this,
+                    AppUpdateOptions.defaultOptions(AppUpdateType.IMMEDIATE),
+                    1009
+                )
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        openPlayStoreForAppUpdate()
+    } else {
+        openGithubReleasesForAppUpdate()
+    }
+}
+
+internal fun LauncherActivity.onAppUpdateDismissClicked() {
+    if (isInstalledFromGooglePlay()) {
+        dismissedPlayUpdateVersionCode = playAvailableUpdateInfo?.availableVersionCode() ?: -1
+    } else {
+        dismissedAppUpdateVer = resolveNewestKnownReleaseVer()
+    }
+    updateAppUpdateBannerUi()
+}
+
+internal fun LauncherActivity.updateAppUpdateBannerUi() {
+    if (!isAppUpdateBannerInitialized()) return
+    val s = AppI18n.s(this)
+    val myVer = installedAppVersionName()
+    if (isInstalledFromGooglePlay()) {
+        val info = playAvailableUpdateInfo
+        val show = info != null && info.availableVersionCode() != dismissedPlayUpdateVersionCode
+        if (!show) {
+            appUpdateBanner.visibility = View.GONE
+            return
+        }
+        appUpdateBanner.visibility = View.VISIBLE
+        appUpdateBannerText.text = AppI18n.fmt(s.appUpdatePlayBannerFmt, myVer.ifEmpty { "?" })
+        appUpdateActionBtn.text = s.appUpdateOpenPlayBtn
+        return
+    }
+    val newest = resolveNewestKnownReleaseVer()
+    val show = myVer.isNotEmpty() &&
+        newest.isNotEmpty() &&
+        newest != dismissedAppUpdateVer &&
+        Desk2XRProtocol.isNewerSemver(myVer, newest)
+    if (!show) {
+        appUpdateBanner.visibility = View.GONE
+        return
+    }
+    appUpdateBanner.visibility = View.VISIBLE
+    appUpdateBannerText.text = AppI18n.fmt(s.appUpdateBannerFmt, newest, myVer)
+    appUpdateActionBtn.text = s.appUpdateOpenGithubBtn
+}
+
+internal fun LauncherActivity.checkHostUpdateFromSettings() {
+    val h = currentHost ?: return
+    val tok = currentToken() ?: return
+    scope.launch {
+        val uiS = AppI18n.s(this@checkHostUpdateFromSettings)
+        try {
+            val u = withContext(Dispatchers.IO) {
+                Desk2XRProtocol.checkHostUpdate(h.ip, h.port, tok)
+            }
+            hostUpdateStatus = u
+            updateHostUpdateBannerUi()
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
+            val verStr = if (u.version.isNotEmpty()) "v${u.version}" else "?"
+            val msg = when {
+                u.updateAvailable -> AppI18n.fmt(uiS.hostUpdateBannerFmt, u.latestVersion, u.version)
+                u.state == "error" -> AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error)
+                else -> AppI18n.fmt(uiS.hostUpdateUpToDateToastFmt, verStr)
+            }
+            Toast.makeText(this@checkHostUpdateFromSettings, msg, Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(
+                this@checkHostUpdateFromSettings,
+                AppI18n.fmt(uiS.hostUpdateFailedFmt, e.message ?: ""),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+}
+
+internal fun LauncherActivity.startRemoteHostUpdate(forceReinstallSetup: Boolean = false) {
+    val h = currentHost ?: return
+    val tok = currentToken() ?: return
+    if (isHostUpdatePolling) return
+    val targetHostKey = currentHostKey()
+    val targetVer = hostUpdateStatus.latestVersion
+    isHostUpdatePolling = true
+    userInitiatedUpdateHostKey = targetHostKey
+    applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "downloading", progress = 0, error = ""), targetHostKey)
+    updateHostUpdateBannerUi()
+
+    scope.launch {
+        val uiS = AppI18n.s(this@startRemoteHostUpdate)
+        try {
+            val initRes = withContext(Dispatchers.IO) {
+                if (forceReinstallSetup) {
+                    val actionRes = Desk2XRProtocol.triggerHostSetupAction(h.ip, h.port, tok, "reinstall_setup")
+                    if (actionRes.ok) {
+                        actionRes.updateStatus
+                    } else {
+                        actionRes.updateStatus.copy(
+                            state = "error",
+                            error = actionRes.error.ifEmpty { "reinstall_failed" }
+                        )
+                    }
+                } else {
+                    Desk2XRProtocol.applyHostUpdate(h.ip, h.port, tok)
+                }
+            }
+            if (currentHostKey() != targetHostKey) return@launch
+            applyLiveHostUpdateStatus(initRes, targetHostKey)
+            updateHostUpdateBannerUi()
+            if (initRes.state == "error") {
+                Toast.makeText(
+                    this@startRemoteHostUpdate,
+                    AppI18n.fmt(uiS.hostUpdateFailedFmt, initRes.error),
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+
+            var sawDrop = false
+            var consecutiveDrops = 0
+            var completedInfo: DiscoveredHost? = null
+            val deadline = System.currentTimeMillis() + 90_000L
+            while (isActive && System.currentTimeMillis() < deadline) {
+                delay(700L)
+                if (currentHostKey() != targetHostKey) return@launch
+                val info = withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.fetchHostInfo(h.ip, h.port, 2500, h.via)
+                }
+                if (currentHostKey() != targetHostKey) return@launch
+                if (info == null) {
+                    consecutiveDrops++
+                    if (consecutiveDrops >= 2) {
+                        sawDrop = true
+                        applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "installing"), targetHostKey)
+                        updateHostUpdateBannerUi()
+                    }
+                    continue
+                }
+                consecutiveDrops = 0
+                val u = info.updateStatus
+                if (!forceReinstallSetup && targetVer.isNotEmpty() && info.version == targetVer) {
+                    completedInfo = info
+                    break
+                }
+                if (sawDrop && u.state == "idle" && (forceReinstallSetup || !u.updateAvailable)) {
+                    completedInfo = info
+                    break
+                }
+                applyLiveHostUpdateStatus(u, targetHostKey)
+                updateHostUpdateBannerUi()
+                if (u.state == "available" && u.error == "uac_cancelled") {
+                    userInitiatedUpdateHostKey = ""
+                    updateHostUpdateBannerUi()
+                    return@launch
+                }
+                if (u.state == "error") {
+                    Toast.makeText(
+                        this@startRemoteHostUpdate,
+                        AppI18n.fmt(uiS.hostUpdateFailedFmt, u.error),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+            }
+
+            if (completedInfo != null && currentHostKey() == targetHostKey) {
+                userInitiatedUpdateHostKey = ""
+                applyLiveHostUpdateStatus(completedInfo.updateStatus, targetHostKey)
+                updateHostUpdateBannerUi()
+                Toast.makeText(
+                    this@startRemoteHostUpdate,
+                    AppI18n.fmt(
+                        AppI18n.s(this@startRemoteHostUpdate).hostUpdateDoneToastFmt,
+                        completedInfo.version.ifEmpty { targetVer }
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+                connectToHost(completedInfo)
+            } else if (currentHostKey() == targetHostKey) {
+                updateHostUpdateBannerUi()
+            }
+        } catch (e: Exception) {
+            if (currentHostKey() == targetHostKey) {
+                applyLiveHostUpdateStatus(hostUpdateStatus.copy(state = "error", error = e.message ?: ""), targetHostKey)
+                updateHostUpdateBannerUi()
+            }
+        } finally {
+            if (currentHostKey() == targetHostKey) {
+                isHostUpdatePolling = false
+                updateHostUpdateBannerUi()
+            }
+        }
+    }
+}
+

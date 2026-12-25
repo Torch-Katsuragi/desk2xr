@@ -438,10 +438,13 @@ int WatchdogClient::runWatchdogProcess(int readFd, const std::string& statePath)
         runExecWait({"pactl", "unload-module", std::to_string(id)});
     }
     if (savedBrightness >= 0) {
+        runExecWait({"loginctl", "lock-session"});
+        usleep(60000);
         restoreBrightness(savedBrightness);
     }
     if (arOnly) {
         restoreMutterPrimaryPhysical();
+        runExecWait({"loginctl", "lock-session"});
     }
     return 0;
 }

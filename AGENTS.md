@@ -4,9 +4,9 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 
 ## 1. Project Overview & Non-Negotiable Invariants
 
-1. **Android XR Home Space Coexistence Only**:
-   - Every streamed PC monitor or individual app window runs as an independent **Home Space** window (`StreamWindowActivity` with `documentLaunchMode="always"`) so users can place Windows screens side-by-side with YouTube XR, browsers, and other XR apps.
-   - **Never** convert the main streaming flow into an exclusive Full Space lock-in.
+1. **Android XR Home Space Coexistence by Default (Optional Full Space Mode)**:
+   - Every streamed PC monitor or individual app window runs by default as an independent **Home Space** window (`StreamWindowActivity` with `documentLaunchMode="always"`) so users can place Windows screens side-by-side with YouTube XR, browsers, and other XR apps.
+   - An optional user-toggled **Full Space** spatial multi-window cockpit mode (`FullSpaceSessionController.kt`) is also provided using Jetpack XR SceneCore `PanelEntity` windows; **never** remove Home Space coexistence or force Full Space lock-in.
 2. **Zero-Bloat Standalone C++20 Windows Host**:
    - `host-windows/` compiles with MSVC (`host-windows\build.bat`) into a single standalone `desk2xr-host.exe` backed strictly by native OS APIs (Win32, D3D11/DXGI, NVENC, Media Foundation, WinHTTP, BCrypt, Windows 11 Process Loopback, UHID/ADB bridge).
    - Keep external runtime dependencies at zero — do not require third-party runtime DLLs or heavy external frameworks.
@@ -22,9 +22,13 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 
 ## 2. Repository Map
 
+### Shared Host Headers (`host-common/`)
+- `host-common/media_core.hpp`, `fmp4_muxer.hpp`, `mcp_core.hpp` — Cross-platform media hub primitives, 2-track fMP4 muxer, and zero-dependency built-in MCP server shared between Windows and Linux hosts
+
 ### Windows Host (`host-windows/`)
-- `host-windows/src/main.cpp`, `self_test_win.hpp` — Entry point, CLI flags (`--minimized`, `--system-agent`, `--self-test`), self-test suite, orchestration
-- `host-windows/src/server.hpp`, `net_http_io.hpp`, `wire_packets.hpp`, `stream_abr.hpp` — HTTP/REST & binary streaming server, `HostConfig` persistence, packet structs, ABR controller
+- `host-windows/src/main.cpp`, `self_test_win.hpp`, `e2e_test_win.hpp` — Entry point, CLI flags (`--minimized`, `--system-agent`, `--self-test`, `--e2e-test`, `--mcp`), self-test & live socket E2E suites
+- `host-windows/src/server.hpp`, `server_api_routes_win.hpp`, `server_audio_input_win.hpp`, `net_http_io.hpp`, `wire_packets.hpp`, `stream_abr.hpp` — HTTP/REST & binary streaming server, modular API/display/clipboard routes, UDP/audio/input/KB-bridge/XR-view handlers, packet structs, ABR controller
+- `host-windows/src/shell_taskbar_win.hpp`, `shell_jumplist_win.hpp`, `window_tools_win.hpp` — Unified taskbar UIA/icon extraction, cropped Start/Search/Jump List flyout capture & hit-testing, native Jump List parsing/invocation, app-window icon PNG/DWM resize/Z-order promotion
 - `host-windows/src/capture.hpp`, `sources.hpp` — DXGI Desktop Duplication / WGC screen & window capture
 - `host-windows/src/encoder_nvenc.hpp`, `encoder_mf.hpp` — 10-bit HEVC NVENC D3D11 zero-copy & Media Foundation fallback (Intel/AMD)
 - `host-windows/src/qos_win.hpp` — Process priority (`ABOVE_NORMAL_PRIORITY_CLASS`), EcoQoS disable, frame/input QoS
@@ -52,12 +56,15 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `host-linux/packaging/`, `host-linux/package.sh` — systemd user unit (`%t`), udev rules, desktop entry/icon, `.deb` and `.tar.gz` packaging
 
 ### Android XR Client (`android-xr/`)
-- `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt`, `LauncherUiComponents.kt`, `LauncherDialogs.kt` — Control hub, host tab UI components, picker/pairing/preset dialogs, QR pairing, settings host
-- `android-xr/app/src/main/java/com/k_root/desk2xr/StreamWindowActivity.kt`, `StreamWindowService.kt`, `StreamWindowOverlays.kt`, `StreamInputMapper.kt` — Per-monitor spatial window, HEVC `MediaCodec` playback, border/placement overlays, hover stabilizer & VK key mapper
+- `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt`, `LauncherSettingsPage.kt`, `LauncherHostCoordinator.kt`, `LauncherShellAppsController.kt`, `LauncherUiComponents.kt`, `LauncherDialogs.kt` — Control hub, two-pane settings & update banners, host discovery/connection/disconnect cleanup, Apps tab & shell flyout/UAC coordination, tab UI components, dialogs
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AppWindowIconGridView.kt`, `EmbeddedTaskbarDockView.kt` — Unified pinned taskbar & running app icon grid (white-bordered squircles, hover tooltips, taskbar Jump List long-press/right-click) and compact Start/Search/systray dock
+- `android-xr/app/src/main/java/com/k_root/desk2xr/StreamWindowActivity.kt`, `StreamPanelSession.kt`, `StreamPanelInput.kt`, `StreamPanelMediaNet.kt`, `StreamWindowService.kt`, `StreamWindowOverlays.kt`, `StreamInputMapper.kt` — Home Space window wrapper, shared stream session lifecycle & UI, pointer/touch/KB/gamepad input routing, TCP/UDP + `MediaCodec` playback pipeline, overlays & key mapper
+- `android-xr/app/src/main/java/com/k_root/desk2xr/FullSpaceSessionController.kt`, `FullSpaceGeometry.kt`, `FullSpaceWindowChrome.kt` — Optional Full Space spatial cockpit mode, pure 3D geometry/arc/pose math & topology helpers, spatial window chrome
 - `android-xr/app/src/main/java/com/k_root/desk2xr/DisplayCanvasView.kt` — Drag-and-drop monitor arrangement map
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AndroidSettingsUi.kt`, `MonitorSettingsScreen.kt` — Monochrome two-pane settings & virtual monitor matrix
 - `android-xr/app/src/main/java/com/k_root/desk2xr/PcKeyboardImeService.kt`, `PcKeyboardBridge.kt` — Physical PC keyboard / IME crossover bridge
-- `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Protocol.kt`, `StreamWireCodec.kt`, `MonitorControlPrefs.kt`, `HostDisplayProfileStore.kt`, `AppI18n.kt` — Audio playback/mic, dual USB/Wi-Fi probing, protocol & wire codecs, per-monitor/host stores, 35-language UI strings
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Protocol.kt`, `StreamWireCodec.kt`, `MonitorControlPrefs.kt`, `HostDisplayProfileStore.kt`, `HostAppPresetStore.kt` — Audio playback/mic, dual USB/Wi-Fi probing, protocol & wire codecs, per-monitor/host/app-preset stores
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AppI18n.kt`, `AppI18nModels.kt`, `AppI18nTranslations.kt` — 35-language UI strings split cleanly without large `data class` `copy$default` methods (avoiding Android DEX's 255-register limit)
 
 ### Docs, CI & Scripts
 - `README.md` & `docs/readme/README.*.md` — Keep top install quick-links and 3-step onboarding aligned when editing `README.md`

@@ -216,7 +216,8 @@ inline void release_stuck_os_modifiers_safely() {
 inline bool recover_orphaned_host_os_state(
     const std::string& preferredDataDir,
     bool fromSystemAgent,
-    bool ignoreRunningSingleton = false
+    bool ignoreRunningSingleton = false,
+    bool lockIfPhysicalWasHidden = false
 ) {
     bool overallOk = false;
     auto workerFn = [&]() {
@@ -268,12 +269,20 @@ inline bool recover_orphaned_host_os_state(
         } // RevertToSelf() guaranteed here so SendInput & SetDisplayConfig run with full caller/SYSTEM privileges
 
         std::string chosenDir;
+        bool hadHiddenPhysicalOnDisk = false;
         {
             ScopedThreadImpersonation imp(hUserTok);
             for (const auto& d : candidateDirs) {
-                if (wide_file_exists(utf8_to_wide(d) + L"\\ar_only_active.json")) {
-                    chosenDir = d;
-                    break;
+                std::wstring baseW = utf8_to_wide(d);
+                if (wide_file_exists(baseW + L"\\ar_only_active.json")) {
+                    if (chosenDir.empty()) chosenDir = d;
+                    if (!wide_file_exists(baseW + L"\\self_update_preserve_topology.flag")) {
+                        hadHiddenPhysicalOnDisk = true;
+                    }
+                }
+                if (wide_file_exists(baseW + L"\\blackout_active.flag") &&
+                    !wide_file_exists(baseW + L"\\self_update_preserve_topology.flag")) {
+                    hadHiddenPhysicalOnDisk = true;
                 }
             }
         }
@@ -311,10 +320,17 @@ inline bool recover_orphaned_host_os_state(
         // Only delete ar_only_active.json across candidate directories if THIS recovery actually restored displays.
         // If yieldedToSingleton is true, preserve state files on disk so the newly started host waiting on restoreLock can read them.
         if (dispOk && !yieldedToSingleton) {
+            if (lockIfPhysicalWasHidden && hadHiddenPhysicalOnDisk) {
+                if (fromSystemAgent) {
+                    detail::attach_thread_to_input_desktop();
+                }
+                lock_local_workstation("orphan_crash_recovery", hUserTok);
+            }
             ScopedThreadImpersonation imp(hUserTok);
             for (const auto& d : candidateDirs) {
                 std::wstring baseW = utf8_to_wide(d);
                 DeleteFileW((baseW + L"\\ar_only_active.json").c_str());
+                DeleteFileW((baseW + L"\\blackout_active.flag").c_str());
                 DeleteFileW((baseW + L"\\self_update_preserve_topology.flag").c_str());
             }
         }
@@ -580,7 +596,7 @@ private:
 
 inline int run_crash_guard(DWORD hostPid, const std::string& dataDir) {
     if (hostPid == 0) {
-        recover_orphaned_host_os_state(dataDir, /*fromSystemAgent=*/false);
+        recover_orphaned_host_os_state(dataDir, /*fromSystemAgent=*/false, /*ignoreRunningSingleton=*/false, /*lockIfPhysicalWasHidden=*/true);
         return 0;
     }
 
@@ -593,7 +609,7 @@ inline int run_crash_guard(DWORD hostPid, const std::string& dataDir) {
     HANDLE hHost = OpenProcess(SYNCHRONIZE, FALSE, hostPid);
     if (!hHost) {
         if (!is_host_singleton_alive()) {
-            recover_orphaned_host_os_state(dataDir, /*fromSystemAgent=*/false);
+            recover_orphaned_host_os_state(dataDir, /*fromSystemAgent=*/false, /*ignoreRunningSingleton=*/false, /*lockIfPhysicalWasHidden=*/true);
         }
         return 0;
     }
@@ -624,7 +640,7 @@ inline int run_crash_guard(DWORD hostPid, const std::string& dataDir) {
 
     bool preserve = is_self_update_preserve_active_for_dirs(dirs);
     if (wait_debounce_before_orphan_recovery(preserve)) {
-        recover_orphaned_host_os_state(dataDir, /*fromSystemAgent=*/false);
+        recover_orphaned_host_os_state(dataDir, /*fromSystemAgent=*/false, /*ignoreRunningSingleton=*/false, /*lockIfPhysicalWasHidden=*/!preserve);
     }
     return 0;
 }
@@ -637,13 +653,13 @@ inline void system_agent_orphan_recovery_hook(bool initialBoot, HANDLE agentStop
         if (is_self_update_preserve_active_from_system_agent() || is_setup_installer_running()) {
             if (!wait_debounce_before_orphan_recovery(true, agentStopEv)) return;
         }
-        recover_orphaned_host_os_state({}, /*fromSystemAgent=*/true);
+        recover_orphaned_host_os_state({}, /*fromSystemAgent=*/true, /*ignoreRunningSingleton=*/false, /*lockIfPhysicalWasHidden=*/!is_setup_installer_running());
         return;
     }
 
     bool preserve = is_self_update_preserve_active_from_system_agent();
     if (wait_debounce_before_orphan_recovery(preserve, agentStopEv)) {
-        recover_orphaned_host_os_state({}, /*fromSystemAgent=*/true);
+        recover_orphaned_host_os_state({}, /*fromSystemAgent=*/true, /*ignoreRunningSingleton=*/false, /*lockIfPhysicalWasHidden=*/(!preserve && !is_setup_installer_running()));
     }
 }
 

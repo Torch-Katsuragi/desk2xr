@@ -418,6 +418,11 @@ public:
         return m_blackoutEnabled.load(std::memory_order_relaxed);
     }
 
+    void set_data_dir(const std::string& dir) {
+        std::lock_guard<std::mutex> lk(m_dataDirMtx);
+        m_dataDir = dir;
+    }
+
     bool set_blackout(bool enabled, std::string& errOut) {
         errOut.clear();
         if (!enabled) {
@@ -445,11 +450,26 @@ public:
             errOut = m_blackoutApplyErr.empty() ? "blackout_failed" : m_blackoutApplyErr;
             return false;
         }
+        std::wstring flagPath = blackout_flag_path_w();
+        if (!flagPath.empty()) {
+            HANDLE hFlag = CreateFileW(flagPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFlag != INVALID_HANDLE_VALUE) {
+                DWORD bw = 0;
+                const char one = '1';
+                WriteFile(hFlag, &one, 1, &bw, nullptr);
+                CloseHandle(hFlag);
+            }
+        }
         return true;
     }
 
     void clear_blackout() {
         m_blackoutEnabled.store(false, std::memory_order_relaxed);
+        std::wstring flagPath = blackout_flag_path_w();
+        if (!flagPath.empty()) {
+            DeleteFileW(flagPath.c_str());
+        }
         BlackoutCursorManager::instance().set_physical_blackout_active(false);
         BlackoutCursorManager::instance().set_blanked(false);
         if (m_helperStopEv) {
@@ -810,6 +830,14 @@ private:
     bool m_blackoutApplyOk = false;
     std::string m_blackoutApplyErr;
 
+    std::wstring blackout_flag_path_w() const {
+        std::lock_guard<std::mutex> lk(m_dataDirMtx);
+        if (m_dataDir.empty()) return {};
+        return utf8_to_wide(m_dataDir) + L"\\blackout_active.flag";
+    }
+
+    mutable std::mutex m_dataDirMtx;
+    std::string m_dataDir;
     std::atomic<bool> m_blackoutEnabled{ false };
     bool m_usingUiAccessHelper = false;
     bool m_wasSecureDesktop = false;

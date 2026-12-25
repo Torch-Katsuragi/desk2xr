@@ -117,6 +117,9 @@ inline bool consume_self_update_preserve_reg() {
 struct DisplayStreamHealthSnapshot {
     size_t healthy_monitor_streams = 0;
     size_t healthy_secure_monitor_streams = 0;
+    size_t healthy_app_or_shell_streams = 0;
+    size_t total_open_video_streams = 0;
+    int64_t ms_since_client_activity = -1;
     bool raw_secure_desktop = false;
     bool secure_control_operational = false;
 };
@@ -126,7 +129,7 @@ struct DisplayVisibilitySafetyEvaluator {
     static constexpr int64_t kTopologyTransitionGraceMs   = 12000;
     static constexpr int64_t kStreamLossTimeoutMs         = 12000;
     static constexpr int64_t kUncontrollableSecureGraceMs = 1200;
-    static constexpr int64_t kStalledSecureStreamGraceMs  = 3500;
+    static constexpr int64_t kStalledSecureStreamGraceMs  = 5500;
 
     bool activeGuard = false;
     bool hadHealthyStream = false;
@@ -194,10 +197,23 @@ struct DisplayVisibilitySafetyEvaluator {
         }
         secureUnhandledSinceMs = 0;
 
-        // 2. Normal desktop monitor delivery + client decode acknowledgement check
-        if (snap.healthy_monitor_streams > 0) {
+        // 2. Normal desktop stream delivery + client decode acknowledgement check
+        //    (Allow App-Window-Only / Shell-Only AR-Only sessions without requiring a monitor window.)
+        if (snap.healthy_monitor_streams > 0 || snap.healthy_app_or_shell_streams > 0) {
             hadHealthyStream = true;
             lastHealthyMs = nowMs;
+            return nullptr;
+        }
+
+        // 2b. Connected control session with 0 open video windows (e.g. Close All, Monitors tab,
+        //     or focusing a 2nd PC while heartbeating /api/ping every 4s).
+        if (!snap.raw_secure_desktop &&
+            snap.total_open_video_streams == 0 &&
+            snap.ms_since_client_activity >= 0 &&
+            snap.ms_since_client_activity <= 7500) {
+            const int64_t activityMs = std::max<int64_t>(0, nowMs - snap.ms_since_client_activity);
+            hadHealthyStream = true;
+            lastHealthyMs = std::max(lastHealthyMs, activityMs);
             return nullptr;
         }
 
@@ -220,6 +236,28 @@ struct DisplayVisibilitySafetyEvaluator {
         return nullptr;
     }
 };
+
+inline bool is_ar_only_allowed_on_current_desktop(
+    bool rawSecureOrNonDefault,
+    bool secureControlAllowed,
+    bool sysBridgeAvailable
+) noexcept {
+    if (!rawSecureOrNonDefault) return true;
+    return secureControlAllowed && sysBridgeAvailable;
+}
+
+inline bool is_input_desktop_non_default_display_check() {
+    HDESK hd = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (hd) {
+        wchar_t deskName[128]{};
+        DWORD needed = 0;
+        bool nonDefault = GetUserObjectInformationW(hd, UOI_NAME, deskName, sizeof(deskName), &needed) &&
+                          (_wcsicmp(deskName, L"Default") != 0);
+        CloseDesktop(hd);
+        return nonDefault;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
 
 class DisplayTopologyManager {
 public:
@@ -368,6 +406,18 @@ public:
     void touch_activity() {
         std::lock_guard<std::mutex> lock(m_activityMutex);
         m_lastClientActivity = std::chrono::steady_clock::now();
+    }
+
+    int64_t ms_since_last_activity() const {
+        std::chrono::steady_clock::time_point last;
+        {
+            std::lock_guard<std::mutex> lock(m_activityMutex);
+            last = m_lastClientActivity;
+        }
+        auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last
+        ).count();
+        return diff < 0 ? 0 : diff;
     }
 
     bool is_ar_only_mode() const { return m_arOnlyMode.load(); }
@@ -1032,6 +1082,18 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         if (enable) {
             m_shuttingDown.store(false);
+            const bool secureNow = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
+                                   is_input_desktop_non_default_display_check();
+            const bool secureOk = is_ar_only_allowed_on_current_desktop(
+                secureNow,
+                SysBridgeClient::instance().is_secure_desktop_control_allowed(),
+                SysBridgeClient::instance().is_available()
+            );
+            if (!secureOk) {
+                errOut = "secure_desktop_uncontrollable_in_xr";
+                DESK2XR_LOG_WARN("[display] Refusing AR-Only Mode while secure desktop is uncontrollable via SysBridge");
+                return false;
+            }
             auto mons = enumerate_monitors();
             sync_virtual_slots_from_active(mons);
             std::set<int> activeBefore = detect_active_virtual_slots_locked(mons);
@@ -1067,10 +1129,14 @@ public:
 
             std::string ccdErr;
             if (!apply_virtual_only_ccd_locked(ccdErr, false)) {
-                if (curPhys == 0 && curVirt >= 1 && ccdErr == "secure_desktop_active_uac_or_lock") {
-                    DESK2XR_LOG_INFO("[display] Virtual-only topology already active during secure desktop; marking AR-Only active (virtual=%d)", curVirt);
+                if (curPhys == 0 && curVirt >= 1 && ccdErr == "secure_desktop_active_uac_or_lock" &&
+                    is_ar_only_allowed_on_current_desktop(
+                        true,
+                        SysBridgeClient::instance().is_secure_desktop_control_allowed(),
+                        SysBridgeClient::instance().is_available())) {
+                    DESK2XR_LOG_INFO("[display] Virtual-only topology already active during controllable secure desktop; marking AR-Only active (virtual=%d)", curVirt);
                 } else {
-                    errOut = ccdErr;
+                    errOut = (ccdErr == "secure_desktop_active_uac_or_lock") ? "secure_desktop_uncontrollable_in_xr" : ccdErr;
                     return false;
                 }
             }
@@ -2510,12 +2576,33 @@ private:
 
     void watchdog_loop() {
         int idleTick = 0;
+        bool keepingSystemAwake = false;
+        auto lastAwakeRefresh = std::chrono::steady_clock::now() - std::chrono::seconds(30);
+        auto clearAwake = [&]() {
+            if (keepingSystemAwake) {
+                SetThreadExecutionState(ES_CONTINUOUS);
+                keepingSystemAwake = false;
+            }
+        };
         while (!m_stop.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(400));
             if (m_stop.load()) break;
 
             const bool arOnlyNow = m_arOnlyMode.load();
             const bool blackoutNow = ScreenToolsManager::instance().is_blackout_enabled();
+            const bool hasStreamNow = (m_activeStreamsFn && m_activeStreamsFn() > 0);
+            const bool shouldKeepAwake = !m_shuttingDown.load() &&
+                (arOnlyNow || blackoutNow || hasStreamNow || ms_since_last_activity() <= 10000);
+            const auto awakeNow = std::chrono::steady_clock::now();
+            if (shouldKeepAwake) {
+                if (!keepingSystemAwake || (awakeNow - lastAwakeRefresh) >= std::chrono::seconds(15)) {
+                    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+                    keepingSystemAwake = true;
+                    lastAwakeRefresh = awakeNow;
+                }
+            } else {
+                clearAwake();
+            }
             if (!m_shuttingDown.load()) {
                 std::function<DisplayStreamHealthSnapshot()> probeFn;
                 std::function<void(const char*)> fallbackFn;
@@ -2539,10 +2626,23 @@ private:
                         m_safetyEval.sync_grace_until(m_transitionGraceUntilMs.load(std::memory_order_relaxed));
                         const char* fbReason = m_safetyEval.evaluate(true, snap, steady_now_ms());
                         if (fbReason != nullptr) {
-                            DESK2XR_LOG_WARN("[display] Safety failsafe triggered (%s) -> disconnecting XR display lock and restoring physical display(s)",
-                                             fbReason);
+                            const bool needLock = should_lock_on_display_safety_fallback(fbReason, arOnlyNow || blackoutNow);
+                            DESK2XR_LOG_WARN("[display] Safety failsafe triggered (%s, auto_lock=%d) -> disconnecting XR display lock and restoring physical display(s)",
+                                             fbReason, needLock ? 1 : 0);
                             std::string fbErr;
-                            disconnect_to_normal_physical(fbErr);
+                            if (needLock && !arOnlyNow && blackoutNow) {
+                                // Blackout-only: no SetDisplayConfig needed, so lock BEFORE removing black overlay.
+                                lock_local_workstation(fbReason);
+                                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                                disconnect_to_normal_physical(fbErr);
+                            } else {
+                                // AR-Only: run SetDisplayConfig on Default desktop first so CCD succeeds,
+                                // then lock immediately while physical panels are still dark in link training.
+                                disconnect_to_normal_physical(fbErr);
+                                if (needLock) {
+                                    lock_local_workstation(fbReason);
+                                }
+                            }
                             if (fallbackFn) {
                                 fallbackFn(fbReason);
                             }
@@ -2574,7 +2674,9 @@ private:
                                 lastActBlk = m_lastClientActivity;
                             }
                             if ((nowBlk - lastActBlk) > std::chrono::seconds(15)) {
-                                DESK2XR_LOG_INFO("[blackout] Idle timeout (15s without active stream) -> restored physical display visibility");
+                                DESK2XR_LOG_INFO("[blackout] Idle timeout (15s without active stream) -> locking workstation and restoring physical display visibility");
+                                lock_local_workstation("blackout_idle_timeout");
+                                std::this_thread::sleep_for(std::chrono::milliseconds(60));
                                 ScreenToolsManager::instance().clear_blackout();
                             }
                         }
@@ -2641,9 +2743,10 @@ private:
                             lastAct = m_lastClientActivity;
                         }
                         if ((now - lastAct) > std::chrono::seconds(60)) {
-                            DESK2XR_LOG_INFO("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays");
+                            DESK2XR_LOG_INFO("[display] Watchdog: no AURA activity for 60s in AR-Only Mode -> restoring physical displays and locking workstation");
                             std::string err;
                             set_ar_only_mode(false, 0, err);
+                            lock_local_workstation("ar_only_idle_timeout");
                             continue;
                         }
                     }
@@ -2671,6 +2774,7 @@ private:
                 }
             }
         }
+        clearAwake();
     }
 
     void fire_shutdown_callback(bool queryPhase, bool confirmedEnd) {
@@ -2935,7 +3039,7 @@ private:
     std::atomic<int64_t> m_transitionGraceUntilMs{ 0 };
 
     std::mutex m_mutex;
-    std::mutex m_activityMutex;
+    mutable std::mutex m_activityMutex;
     std::chrono::steady_clock::time_point m_lastClientActivity;
 
     std::atomic<bool> m_arOnlyMode{ false };

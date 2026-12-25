@@ -14,4 +14,10 @@
         <item name="colorOnSurfaceVariant">#9AA0A6</item>
         <item name="colorOutline">#2C2E33</item>
     </style>
+
+    <style name="Theme.Desk2XR.StreamWindow" parent="Theme.Desk2XR">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowContentTransitions">false</item>
+    </style>
 </resources>

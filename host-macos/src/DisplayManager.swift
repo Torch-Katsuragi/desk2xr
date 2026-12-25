@@ -8,6 +8,7 @@ import ScreenCaptureKit
 struct MacWindowInfo {
     var id: String
     var windowID: CGWindowID
+    var pid: Int32 = 0
     var title: String
     var processName: String
     var x: Int
@@ -172,6 +173,7 @@ final class DisplayManager: @unchecked Sendable {
             result.append(MacWindowInfo(
                 id: "win_\(wid)",
                 windowID: CGWindowID(wid),
+                pid: pid,
                 title: title,
                 processName: owner,
                 x: Int(rect.origin.x.rounded()),
@@ -275,7 +277,8 @@ final class DisplayManager: @unchecked Sendable {
             "\"id\":\"\(jsonEscape(w.id))\"," +
             "\"title\":\"\(jsonEscape(w.title))\"," +
             "\"process\":\"\(jsonEscape(w.processName))\"," +
-            "\"x\":\(w.x),\"y\":\(w.y),\"width\":\(w.width),\"height\":\(w.height)" +
+            "\"x\":\(w.x),\"y\":\(w.y),\"width\":\(w.width),\"height\":\(w.height)," +
+            "\"minimized\":false,\"resizable\":true" +
             "}"
         }.joined(separator: ",")
         return "{\"monitors\":[\(items)],\"windows\":[\(winItems)]}" 
@@ -624,6 +627,29 @@ final class DisplayManager: @unchecked Sendable {
         updateBlackoutOverlays(show: false)
     }
 
+    func lockWorkstation() -> Bool {
+        typealias LockFn = @convention(c) () -> Void
+        let loginPath = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+        if let handle = dlopen(loginPath, RTLD_LAZY),
+           let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let fn = unsafeBitCast(sym, to: LockFn.self)
+            fn()
+            HostLogger.shared.info("[security] Locked macOS session via SACLockScreenImmediate")
+            return true
+        }
+        let src = CGEventSource(stateID: .combinedSessionState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: 0x0C, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: 0x0C, keyDown: false) {
+            down.flags = [.maskCommand, .maskControl]
+            up.flags = [.maskCommand, .maskControl]
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            HostLogger.shared.info("[security] Sent Ctrl+Cmd+Q lock chord on macOS")
+            return true
+        }
+        return false
+    }
+
     private func physicalScreens() -> [NSScreen] {
         lock.lock()
         let virtualIDs = Set(virtualDisplays.map { $0.displayID })
@@ -692,6 +718,89 @@ final class DisplayManager: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    func captureWindowIconPng(id: String, sizePx: Int) -> Data? {
+        guard let win = resolveWindow(id: id),
+              let app = NSRunningApplication(processIdentifier: win.pid),
+              let icon = app.icon else {
+            return nil
+        }
+        let targetPx = max(32, min(128, sizePx))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetPx,
+            pixelsHigh: targetPx,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        icon.draw(in: NSRect(x: 0, y: 0, width: targetPx, height: targetPx), from: .zero, operation: .sourceOver, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    func resizeWindow(id: String, width: Int, height: Int) -> (ok: Bool, appliedW: Int, appliedH: Int, changed: Bool, resizable: Bool, error: String) {
+        guard let win = resolveWindow(id: id) else {
+            return (false, 0, 0, false, false, "window_not_found")
+        }
+        guard AXIsProcessTrusted() else {
+            return (true, win.width, win.height, false, false, "")
+        }
+        let axApp = AXUIElementCreateApplication(win.pid)
+        var winListRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winListRef) == .success,
+              let axWins = winListRef as? [AXUIElement] else {
+            return (true, win.width, win.height, false, false, "")
+        }
+        let targetW = max(320, min(3840, width))
+        let targetH = max(240, min(2160, height))
+        var bestWin: AXUIElement?
+        var bestScore = Double.greatestFiniteMagnitude
+        for w in axWins {
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &posRef) == .success,
+                  AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                  let pVal = posRef, let sVal = sizeRef,
+                  CFGetTypeID(pVal) == AXValueGetTypeID(),
+                  CFGetTypeID(sVal) == AXValueGetTypeID() else { continue }
+            var pos = CGPoint.zero
+            var sz = CGSize.zero
+            AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
+            AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+            let score = abs(pos.x - Double(win.x)) + abs(pos.y - Double(win.y)) +
+                        abs(sz.width - Double(win.width)) + abs(sz.height - Double(win.height))
+            if score < bestScore {
+                bestScore = score
+                bestWin = w
+            }
+        }
+        guard let axWin = bestWin else {
+            return (true, win.width, win.height, false, false, "")
+        }
+        var settable: DarwinBoolean = false
+        let isResizable = AXUIElementIsAttributeSettable(axWin, kAXSizeAttribute as CFString, &settable) == .success && settable.boolValue
+        if !isResizable {
+            return (true, win.width, win.height, false, false, "")
+        }
+        var newSize = CGSize(width: targetW, height: targetH)
+        if let sv = AXValueCreate(.cgSize, &newSize) {
+            _ = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sv)
+        }
+        let after = windowBounds(windowID: win.windowID)
+        let appW = Int((after?.size.width ?? Double(win.width)).rounded())
+        let appH = Int((after?.size.height ?? Double(win.height)).rounded())
+        let changed = (appW != win.width || appH != win.height)
+        return (true, appW, appH, changed, true, "")
     }
 
     func fitOverflowingWindows(monitorId: String) -> (ok: Bool, moved: Int, resized: Int, error: String) {

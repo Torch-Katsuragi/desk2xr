@@ -69,6 +69,9 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 - **免驅動程式雙向音訊**：透過 Windows 11 Process Loopback 無需額外虛擬音效卡即可於 XR 低延遲播放 PC 音訊（支援軟限幅音量增益與 PC 自動靜音），並將 XR 麥克風回傳給 PC
 - **即時 `AURA畫面→PC` 串流、虛擬攝影機與 3 聲道混音器**：無需開發者模式，直接在標準 `MediaProjection` 視窗中選擇全螢幕或單一應用程式並串流至 Windows 專用 GPU 預覽視窗。支援無重編碼 MP4 + AAC 錄影（`F9` → `Videos\Desk2XR`）、OBS / Discord / Zoom / Chrome / YouTube Studio 直接選用的 Windows 11 虛擬攝影機（`Desk2XR AURA Camera`）、專用 `Desk2XR Broadcast Mic`、`Spout2` 輸出、附即時 VU 錶的 3 聲道視覺化混音器（含防回音合併其他連線 PC/Mac 音訊的 `AURA 應用`、`AURA 麥克風`、`PC 聲音`），並自動同步串流端 AURA 的介面語言
 - **自 XR 端一鍵更新 Windows 主機 & 35 種語言**：可在 XR 主畫面偵測新版並經 SHA-256 驗證後一鍵更新與自動重連；雙欄 Android 風格設定支援 35 種語言與內建意見回饋表單
+- **可選 Full Space 空間座艙（`v0.4.0`）**：預設維持 Home Space 並存體驗，可按需切換至具備雙層顯示器/空間配置預設、6DoF 整體移動、跟隨模式、移動半透明與焦點連動 PC 分頁切換的 Full Space 模式
+- **App Window 模式、整合工作列與跳躍清單（`v0.4.0`）**：將釘選工作列應用程式與執行中視窗整合於附懸停提示的圖示格線；長按或右鍵即會開啟自動關閉的裁切浮窗以操作 Windows 原生跳躍清單，並支援開始/搜尋/快速設定、等比例調整視窗大小與無顯示器視窗時的 UAC/鎖定畫面暫時視窗
+- **三系統遠端鎖定與斷線安全自動鎖定（`v0.4.0`）**：可由 XR 控制中心直接鎖定 Windows / macOS / Ubuntu Linux；在 AR 專用或實體螢幕關閉狀態下意外斷線恢復畫面時會自動鎖定
 
 ## 配置範例：多 PC 空間 KVM
 
