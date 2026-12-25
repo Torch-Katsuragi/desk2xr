@@ -230,6 +230,13 @@ open class StreamWindowActivity : AppCompatActivity() {
         session = null
     }
 
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        session?.suppressRemoteCloseOnFinish = true
+        finishAndRemoveTask()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         session?.onHostWindowFocusChanged(hasFocus)

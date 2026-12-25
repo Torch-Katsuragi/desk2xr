@@ -463,6 +463,9 @@ private:
             m_cursorCaptureEnabled = false;
             try { m_session.IsCursorCaptureEnabled(false); } catch (...) {}
             try { m_session.IsBorderRequired(false); } catch (...) {}
+            if (!m_isMonitor) {
+                try { m_session.IncludeSecondaryWindows(true); } catch (...) {}
+            }
             // Windows 11 24H2+ defaults MinUpdateInterval to ~16.67ms (60Hz), which skips every
             // odd VSync on 72Hz virtual displays and halves capture to 36.0 fps. Request 1ms
             // (10,000 100ns ticks) when supported so WGC delivers every native VSync frame.

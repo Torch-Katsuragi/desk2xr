@@ -928,6 +928,7 @@ object StreamWindowRegistry {
         if (closedRemotely) {
             active[key]?.get()?.ephemeralClosedRemotely = true
         }
+        active[key]?.get()?.suppressRemoteCloseOnFinish = true
         var closed = false
         if (FullSpaceSessionController.hasPanel(key)) {
             FullSpaceSessionController.disposePanelOnly(key)
@@ -992,6 +993,7 @@ object StreamWindowRegistry {
             val launching = uriStr.isNotEmpty() && isPendingLaunch(uriStr, now)
             if (!hasLive && !launching) {
                 try {
+                    active[uriStr]?.get()?.suppressRemoteCloseOnFinish = true
                     task.finishAndRemoveTask()
                     removedAny = true
                 } catch (_: Exception) {
@@ -1131,6 +1133,39 @@ object StreamWindowRegistry {
         }
     }
 
+    fun requestTerminateRemoteAppWindow(
+        hostKey: String,
+        ip: String,
+        port: Int,
+        token: String,
+        windowId: String,
+    ) {
+        if (ip.isEmpty() || token.isEmpty() || windowId.isEmpty()) return
+        Thread {
+            try {
+                Desk2XRProtocol.closeAppWindows(ip, port, token, listOf(windowId))
+            } catch (_: Throwable) {
+            }
+            notifySourceInvalidated(hostKey)
+            mainHandler.postDelayed({ notifySourceInvalidated(hostKey) }, 200L)
+            mainHandler.postDelayed({ notifySourceInvalidated(hostKey) }, 520L)
+        }.apply { isDaemon = true; start() }
+    }
+
+    fun closeAndTerminateRemoteAppWindow(
+        context: Context,
+        uri: Uri,
+        hostKey: String,
+        ip: String,
+        port: Int,
+        token: String,
+        windowId: String,
+    ): Boolean {
+        val closed = close(context, uri)
+        requestTerminateRemoteAppWindow(hostKey, ip, port, token, windowId)
+        return closed
+    }
+
     fun reconcileWithSources(context: Context, currentHostKey: String, res: SourcesResult) {
         purgeZombieTasks(context)
         if (currentHostKey.isEmpty()) return
@@ -1197,6 +1232,7 @@ object StreamWindowRegistry {
                     continue
                 }
                 try {
+                    active[uriStr]?.get()?.suppressRemoteCloseOnFinish = true
                     task.finishAndRemoveTask()
                 } catch (_: Exception) {
                 }
@@ -1296,6 +1332,7 @@ object StreamWindowRegistry {
             }
         }
         for (act in toFinish) {
+            act.suppressRemoteCloseOnFinish = true
             mainHandler.post {
                 try {
                     finishStreamSession(act)
@@ -1336,6 +1373,7 @@ object StreamWindowRegistry {
         active.clear()
         for (act in snapshot) {
             if (isAlive(act)) {
+                act.suppressRemoteCloseOnFinish = true
                 mainHandler.post {
                     try {
                         finishStreamSession(act)

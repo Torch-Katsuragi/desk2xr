@@ -404,6 +404,11 @@ open class LauncherActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handlePublicLauncherIntent(intent)
+        if (FullSpaceSessionController.isFullSpaceActive &&
+            (intent.action == Intent.ACTION_MAIN || intent.hasCategory(Intent.CATEGORY_LAUNCHER))
+        ) {
+            FullSpaceSessionController.showAndRecenterLauncherPanel()
+        }
     }
 
     internal fun handlePublicLauncherIntent(inIntent: Intent?) {

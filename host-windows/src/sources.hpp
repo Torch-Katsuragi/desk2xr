@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 
 #include "text_json_win.hpp"
 #include <algorithm>
@@ -371,12 +372,103 @@ inline std::string format_hwnd_hex_id(HWND hwnd) {
     return idOss.str();
 }
 
+inline bool is_wgc_include_secondary_windows_supported() {
+    static std::atomic<int> s_cached{ -1 };
+    int cur = s_cached.load(std::memory_order_acquire);
+    if (cur >= 0) return cur != 0;
+    try {
+        const bool present = winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+            L"Windows.Graphics.Capture.GraphicsCaptureSession",
+            L"IncludeSecondaryWindows"
+        );
+        s_cached.store(present ? 1 : 0, std::memory_order_release);
+        return present;
+    } catch (winrt::hresult_error const& e) {
+        if (e.code() == CO_E_NOTINITIALIZED) {
+            return false; // Do not permanently cache false if called before WinRT apartment init
+        }
+        s_cached.store(0, std::memory_order_release);
+        return false;
+    } catch (...) {
+        s_cached.store(0, std::memory_order_release);
+        return false;
+    }
+}
+
+inline bool is_valid_merge_owner_app_window(HWND cand, RECT& outRc) {
+    outRc = RECT{};
+    if (!cand || !IsWindow(cand) || !IsWindowVisible(cand) || IsIconic(cand)) return false;
+
+    wchar_t clsBuf[96]{};
+    if (GetClassNameW(cand, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+        if (_wcsicmp(clsBuf, L"Progman") == 0 ||
+            _wcsicmp(clsBuf, L"WorkerW") == 0 ||
+            _wcsicmp(clsBuf, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(clsBuf, L"Shell_SecondaryTrayWnd") == 0) {
+            return false;
+        }
+    }
+
+    const LONG_PTR oEx = GetWindowLongPtrW(cand, GWL_EXSTYLE);
+    if ((oEx & WS_EX_TOOLWINDOW) && !(oEx & WS_EX_APPWINDOW)) return false;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(cand, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    if (GetWindowTextLengthW(cand) <= 0) return false;
+
+    if (FAILED(DwmGetWindowAttribute(cand, DWMWA_EXTENDED_FRAME_BOUNDS, &outRc, sizeof(outRc)))) {
+        if (!GetWindowRect(cand, &outRc)) return false;
+    }
+    return (outRc.right - outRc.left) >= 120 && (outRc.bottom - outRc.top) >= 80;
+}
+
+inline bool should_merge_owned_secondary_window_into_owner(
+    HWND hwnd,
+    bool iconic,
+    LONG_PTR style,
+    LONG_PTR exStyle,
+    int w,
+    int h,
+    bool includeSecondarySupported
+) {
+    if (!includeSecondarySupported || !hwnd || iconic) return false;
+    if ((exStyle & WS_EX_APPWINDOW) != 0) return false;
+    if ((style & WS_POPUP) == 0 && (exStyle & WS_EX_TOOLWINDOW) == 0) return false;
+
+    HWND bestOwner = nullptr;
+    RECT bestOwnerRc{};
+    HWND cur = hwnd;
+    for (int d = 0; d < 8 && cur; ++d) {
+        HWND owner = GetWindow(cur, GW_OWNER);
+        if (!owner) break;
+        HWND ownerRoot = GetAncestor(owner, GA_ROOT);
+        if (!ownerRoot) ownerRoot = owner;
+        if (ownerRoot == hwnd) break;
+        RECT candRc{};
+        if (is_valid_merge_owner_app_window(ownerRoot, candRc)) {
+            bestOwner = ownerRoot;
+            bestOwnerRc = candRc;
+        }
+        cur = ownerRoot;
+    }
+    if (!bestOwner || bestOwner == hwnd) return false;
+
+    const int ownerW = bestOwnerRc.right - bestOwnerRc.left;
+    const int ownerH = bestOwnerRc.bottom - bestOwnerRc.top;
+    if (w > ownerW || h > ownerH) return false;
+    return true;
+}
+
 inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentProcessId()) {
     std::vector<WindowSource> list;
     struct Ctx {
         std::vector<WindowSource>* out;
         DWORD selfPid;
-    } ctx{ &list, selfPid };
+        bool includeSecondary;
+    } ctx{ &list, selfPid, is_wgc_include_secondary_windows_supported() };
 
     EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lparam);
@@ -418,6 +510,9 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
         if (w < 120 || h < 80) return TRUE;
 
         LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (should_merge_owned_secondary_window_into_owner(hwnd, iconic, style, exStyle, w, h, c->includeSecondary)) {
+            return TRUE;
+        }
         WindowSource ws;
         ws.id = format_hwnd_hex_id(hwnd);
         ws.title = wide_to_utf8(titleW);

@@ -1716,6 +1716,8 @@ private:
         bool lastSentSecureCtrl = false;
         uint32_t lastSentWinEpoch = poll_top_level_windows_epoch_cached(160);
         auto lastWinEpochPollTp = tStart;
+        auto lastPopupZSyncTp = tStart;
+        uint64_t lastPopupZSyncWakeSeq = 0;
         SecureDesktopTransition::HostSecureProbeCache hostSecProbeCache;
         auto pushWindowsEpochIfChanged = [&](uint32_t curEpoch) -> bool {
             if (isTemporarySecureStream || isShellFlyoutOnly || !useProtoV2 || !tcpH2C.is_ready()) {
@@ -1940,6 +1942,11 @@ private:
                     (isShellTaskbar || isWindow) &&
                     (loopNowTp - lastWinEpochPollTp) >= std::chrono::milliseconds(150)) {
                     lastWinEpochPollTp = loopNowTp;
+                    if (isWindow && targetHwnd && IsWindow(targetHwnd) && is_wgc_include_secondary_windows_supported()) {
+                        if (clamp_owned_dialog_inside_target_window(targetHwnd)) {
+                            cap.wake();
+                        }
+                    }
                     const uint32_t curWinEpoch = poll_top_level_windows_epoch_cached(150);
                     if (!pushWindowsEpochIfChanged(curWinEpoch)) {
                         sessionAlive.store(false);
@@ -2391,6 +2398,16 @@ private:
             uint64_t curSeq = cap.latest_seq();
             uint64_t curWakeSeq = cap.latest_wake_seq();
             auto now = std::chrono::steady_clock::now();
+            if (isWindow && targetHwnd && IsWindow(targetHwnd) &&
+                is_wgc_include_secondary_windows_supported() &&
+                ((now - lastPopupZSyncTp) >= std::chrono::milliseconds(16) || curWakeSeq != lastPopupZSyncWakeSeq)) {
+                lastPopupZSyncTp = now;
+                lastPopupZSyncWakeSeq = curWakeSeq;
+                if (sync_secondary_popups_z_order_for_wgc(targetHwnd)) {
+                    InvalidateRect(targetHwnd, nullptr, FALSE);
+                    cap.wake();
+                }
+            }
             if ((now - lastTierEval) >= std::chrono::milliseconds(250)) {
                 lastTierEval = now;
                 size_t videoStreams = 0;
@@ -2416,7 +2433,7 @@ private:
                         }
                     }
                     bool cursorHit = GetCursorPos(&pt) && PtInRect(&curLiveRect, pt) &&
-                        (!isWindow || GetForegroundWindow() == targetHwnd);
+                        (!isWindow || is_hwnd_belonging_to_target_window(GetForegroundWindow(), targetHwnd));
                     isFg = clientWindowFocused.load() || (inputAgeMs < 3000) || cursorHit || (fgStreams == 0);
                 } else {
                     int64_t unfocusAt = unfocusedSinceMs.load(std::memory_order_relaxed);

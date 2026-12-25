@@ -2693,10 +2693,11 @@ object FullSpaceSessionController {
         session: Session,
         hasOpenMonitors: Boolean,
         keepCurrentIfClear: Boolean = false,
+        preferLiveHeadYaw: Boolean = false,
     ) {
         try {
             val mainPanel = activeLauncherPanelEntity(session)
-            val anchor = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
+            val anchor = resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = preferLiveHeadYaw)
             workspaceAnchorPose = anchor
             val savedLauncher = savedLauncherCustomPoseNormalized
             val scale = savedLauncherCustomScale?.coerceIn(0.35f, 5.5f) ?: workspaceScale
@@ -2806,11 +2807,24 @@ object FullSpaceSessionController {
         val session = xrSession ?: return
         if (!isFullSpaceActive) return
         try {
+            activeManipulationTokens.clear()
+            lastManipulationHeartbeatUptimeMs = 0L
+            activePanelManipulationCount = 0
+            currentSceneMotionAlpha = 1.0f
+            runCatching { launcherChrome?.closeMenu() }
+            for (entry in panels.values) {
+                runCatching { entry.chrome.closeMenu() }
+            }
             val mainPanel = activeLauncherPanelEntity(session)
             mainPanel.setEnabled(true)
             savedLauncherCustomPoseNormalized = null
             savedLauncherCustomScale = null
-            positionLauncherForMonitors(session, hasOpenMonitors = panels.isNotEmpty())
+            positionLauncherForMonitors(
+                session = session,
+                hasOpenMonitors = panels.isNotEmpty(),
+                keepCurrentIfClear = false,
+                preferLiveHeadYaw = true,
+            )
             updateSpatialOverlapAlpha(session)
         } catch (_: Throwable) {
         }
@@ -3230,6 +3244,21 @@ object FullSpaceSessionController {
             panelEntity.addComponent(resizable)
             syncReformBounds(movable, resizable, panelWm, panelHm)
 
+            val closePanelAction: () -> Unit = {
+                if (spec.type == "window") {
+                    StreamWindowRegistry.closeAndTerminateRemoteAppWindow(
+                        context = act,
+                        uri = Uri.parse(spec.uriStr),
+                        hostKey = spec.hostKey,
+                        ip = spec.ip,
+                        port = spec.port,
+                        token = spec.token,
+                        windowId = spec.id,
+                    )
+                } else {
+                    StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
+                }
+            }
             val chrome = FullSpaceWindowChrome(
                 context = act,
                 session = session,
@@ -3242,9 +3271,7 @@ object FullSpaceSessionController {
                 onMinimizeClick = {
                     StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
                 },
-                onCloseClick = {
-                    StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
-                },
+                onCloseClick = closePanelAction,
                 onInfoOrSettingsClick = {
                     streamSession.openMonitorSettingsFromChrome()
                 },
@@ -3252,9 +3279,7 @@ object FullSpaceSessionController {
                 onToggleSpatialAudioClick = { setSpatialAudioEnabled(!isSpatialAudioEnabled(act)) },
                 onTidyUpClick = { recenterAllPanels() },
                 onHomeSpaceClick = { switchToHomeSpace() },
-                onMenuCloseClick = {
-                    StreamWindowRegistry.close(act, Uri.parse(spec.uriStr))
-                },
+                onMenuCloseClick = closePanelAction,
                 onPresentMenuOverlay = { view, open ->
                     streamSession.presentFullSpaceChromeMenu(view, open)
                 },

@@ -155,6 +155,7 @@ class StreamPanelSession(
         get() = rootFrame
 
     fun closeSelfWindow() {
+        suppressRemoteCloseOnFinish = true
         if (isEmbeddedDockSession) {
             dispose()
         } else if (isFullSpacePanel) {
@@ -224,6 +225,9 @@ class StreamPanelSession(
     internal var isEphemeralSecureStream = false
     @Volatile
     var ephemeralClosedRemotely: Boolean = false
+    @Volatile
+    var suppressRemoteCloseOnFinish: Boolean = false
+    private val remoteCloseDispatched = AtomicBoolean(false)
     internal fun hasHostWindowFocusNow(): Boolean =
         !stopFlag.get() && !isFinishing && !isDestroyed && hasWindowFocus()
     internal fun closeSelfWindowFromRegistry() {
@@ -829,6 +833,7 @@ class StreamPanelSession(
     internal fun checkAndAutoCloseIfEvicted() {
         if (isFullSpacePanel || isActivityStarted || isFinishing || isDestroyed || isChangingConfigurations) return
         if (StreamWindowRegistry.shouldAutoCloseStoppedStream(this)) {
+            suppressRemoteCloseOnFinish = true
             android.util.Log.i("Desk2XR", "Auto-closing evicted/minimized XR stream window: $streamUriStr")
             if (!StreamWindowRegistry.close(applicationContext, android.net.Uri.parse(streamUriStr))) {
                 closeSelfWindow()
@@ -836,8 +841,32 @@ class StreamPanelSession(
         }
     }
 
+    internal fun maybeTerminateRemoteAppOnUserCaptionClose() {
+        if (isFullSpacePanel || isEmbeddedDockSession) return
+        if (srcType != "window") return
+        if (suppressRemoteCloseOnFinish || ephemeralClosedRemotely) return
+        val owner = ownerHomeActivity ?: return
+        if (owner.isChangingConfigurations) return
+        // In Android XR Home Space:
+        // - Caption Minimize ('-') sends TO_BACK (onStop with isFinishing == false, task stays alive for 450ms until checkAndAutoCloseIfEvicted sets suppressRemoteCloseOnFinish = true).
+        // - Caption Close ('x') sends WindowContainerTransaction.removeTask (t=CLOSE), immediately finishing/destroying the Activity while visible or within <420ms of stop.
+        val stoppedAgoMs = if (stoppedAtUptimeMs > 0L) (SystemClock.uptimeMillis() - stoppedAtUptimeMs) else 0L
+        val isExplicitUserClose = owner.isFinishing || stoppedAtUptimeMs == 0L || stoppedAgoMs < 420L
+        if (!isExplicitUserClose) return
+        if (!remoteCloseDispatched.compareAndSet(false, true)) return
+        android.util.Log.i("Desk2XR", "Home Space caption close ('x') on app window [$hostName $srcId] -> closing PC window")
+        StreamWindowRegistry.requestTerminateRemoteAppWindow(
+            hostKey = hostKeyForRegistry(),
+            ip = hostIp,
+            port = hostPort,
+            token = token,
+            windowId = srcId,
+        )
+    }
+
     fun dispose() {
         if (!disposedOnce.compareAndSet(false, true)) return
+        maybeTerminateRemoteAppOnUserCaptionClose()
         if (isEphemeralFlyoutStream && !ephemeralClosedRemotely) {
             StreamWindowRegistry.armFlyoutAutoOpenSuppression(1200L)
             StreamWindowRegistry.requestHostShellFlyoutDismiss(hostIp, hostPort, token)

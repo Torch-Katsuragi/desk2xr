@@ -2941,6 +2941,269 @@ inline int run_self_test() {
         std::printf("PASS [AppWindowFocusZOrder]: same-PID ownership separation & Z-order promotion verified\n");
     }
 
+    // Regression: Hybrid DWM IncludeSecondaryWindows + 2-hop GW_OWNER ownership + merge filter + dialog clamp
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestSecDlg";
+        RegisterClassW(&wc);
+
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 80;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 80;
+        const DWORD exAlpha = WS_EX_LAYERED;
+
+        HWND ownerWin = CreateWindowExW(exAlpha, wc.lpszClassName, L"OwnerApp", WS_OVERLAPPEDWINDOW,
+                                        ox, oy, 500, 400, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND otherWin = CreateWindowExW(exAlpha, wc.lpszClassName, L"OtherApp", WS_OVERLAPPEDWINDOW,
+                                        ox + 20, oy + 20, 500, 400, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND childDlg = ownerWin ? CreateWindowExW(exAlpha, wc.lpszClassName, L"ChildDialog", WS_POPUP | WS_CAPTION,
+                                                   ox + 340, oy + 280, 260, 200, ownerWin, nullptr, wc.hInstance, nullptr) : nullptr;
+        HWND comboPopup = childDlg ? CreateWindowExW(exAlpha, wc.lpszClassName, L"", WS_POPUP,
+                                                     ox + 360, oy + 320, 120, 160, childDlg, nullptr, wc.hInstance, nullptr) : nullptr;
+        HWND bigDlg = ownerWin ? CreateWindowExW(exAlpha, wc.lpszClassName, L"OversizedDialog", WS_POPUP | WS_CAPTION,
+                                                 ox, oy, 620, 460, ownerWin, nullptr, wc.hInstance, nullptr) : nullptr;
+        HWND appWinDlg = ownerWin ? CreateWindowExW(exAlpha | WS_EX_APPWINDOW, wc.lpszClassName, L"TaskbarDialog", WS_POPUP | WS_CAPTION,
+                                                    ox + 10, oy + 10, 260, 200, ownerWin, nullptr, wc.hInstance, nullptr) : nullptr;
+        HWND overlappedSub = ownerWin ? CreateWindowExW(exAlpha, wc.lpszClassName, L"OverlappedSub", WS_OVERLAPPEDWINDOW,
+                                                        ox + 10, oy + 10, 260, 200, ownerWin, nullptr, wc.hInstance, nullptr) : nullptr;
+
+        bool ownership2HopOk = false;
+        bool mergeRulesOk = false;
+        bool enumFilterOk = false;
+        bool clampDlgOk = false;
+        bool comboUntouchedOk = false;
+        const bool secSupported = is_wgc_include_secondary_windows_supported();
+
+        if (ownerWin && otherWin && childDlg && comboPopup && bigDlg && appWinDlg && overlappedSub) {
+            HWND allHwnds[] = { ownerWin, otherWin, childDlg, comboPopup, bigDlg, appWinDlg, overlappedSub };
+            for (HWND h : allHwnds) {
+                SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA);
+            }
+            ShowWindow(ownerWin, SW_SHOWNOACTIVATE);
+            ShowWindow(otherWin, SW_SHOWNOACTIVATE);
+            ShowWindow(childDlg, SW_SHOWNOACTIVATE);
+            ShowWindow(comboPopup, SW_SHOWNOACTIVATE);
+
+            ownership2HopOk = is_hwnd_belonging_to_target_window(comboPopup, ownerWin) &&
+                               is_hwnd_belonging_to_target_window(childDlg, ownerWin) &&
+                               !is_hwnd_belonging_to_target_window(comboPopup, otherWin);
+
+            const LONG_PTR childStyle = GetWindowLongPtrW(childDlg, GWL_STYLE);
+            const LONG_PTR childEx = GetWindowLongPtrW(childDlg, GWL_EXSTYLE);
+            const LONG_PTR bigStyle = GetWindowLongPtrW(bigDlg, GWL_STYLE);
+            const LONG_PTR bigEx = GetWindowLongPtrW(bigDlg, GWL_EXSTYLE);
+            const LONG_PTR appStyle = GetWindowLongPtrW(appWinDlg, GWL_STYLE);
+            const LONG_PTR appEx = GetWindowLongPtrW(appWinDlg, GWL_EXSTYLE);
+            const LONG_PTR ovlStyle = GetWindowLongPtrW(overlappedSub, GWL_STYLE);
+            const LONG_PTR ovlEx = GetWindowLongPtrW(overlappedSub, GWL_EXSTYLE);
+
+            mergeRulesOk =
+                should_merge_owned_secondary_window_into_owner(childDlg, false, childStyle, childEx, 260, 200, true) &&
+                !should_merge_owned_secondary_window_into_owner(childDlg, false, childStyle, childEx, 260, 200, false) &&
+                !should_merge_owned_secondary_window_into_owner(bigDlg, false, bigStyle, bigEx, 620, 460, true) &&
+                !should_merge_owned_secondary_window_into_owner(appWinDlg, false, appStyle, appEx, 260, 200, true) &&
+                !should_merge_owned_secondary_window_into_owner(overlappedSub, false, ovlStyle, ovlEx, 260, 200, true);
+
+            if (secSupported) {
+                auto wins = enumerate_windows(0);
+                bool foundOwner = false;
+                bool foundChild = false;
+                for (const auto& w : wins) {
+                    if (w.hwnd == ownerWin) foundOwner = true;
+                    if (w.hwnd == childDlg) foundChild = true;
+                }
+                enumFilterOk = foundOwner && !foundChild;
+            } else {
+                enumFilterOk = true;
+            }
+
+            // Ensure untitled combo popup is NOT moved by clamping when it is the active popup
+            ShowWindow(comboPopup, SW_SHOWNOACTIVATE);
+            SetActiveWindow(comboPopup);
+            RECT comboBefore{};
+            GetWindowRect(comboPopup, &comboBefore);
+            const bool comboClampRet = clamp_owned_dialog_inside_target_window(ownerWin, true);
+            RECT comboAfter{};
+            GetWindowRect(comboPopup, &comboAfter);
+            comboUntouchedOk = !comboClampRet &&
+                               comboBefore.left == comboAfter.left &&
+                               comboBefore.top == comboAfter.top;
+
+            // Hide combo popup and make childDlg GetLastActivePopup(ownerWin), then clamp protruding childDlg inside ownerWin
+            ShowWindow(comboPopup, SW_HIDE);
+            SetWindowPos(childDlg, nullptr, ox + 340, oy + 280, 260, 200, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetActiveWindow(childDlg);
+            const bool clamped = clamp_owned_dialog_inside_target_window(ownerWin, true);
+            MSG msg{};
+            Sleep(20);
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            RECT tVis = window_tools_detail::query_visible_window_rect(ownerWin);
+            RECT pVis = window_tools_detail::query_visible_window_rect(childDlg);
+            clampDlgOk = clamped &&
+                         pVis.left >= tVis.left - 2 && pVis.top >= tVis.top - 2 &&
+                         pVis.right <= tVis.right + 2 && pVis.bottom <= tVis.bottom + 2;
+        }
+
+        if (overlappedSub) DestroyWindow(overlappedSub);
+        if (appWinDlg) DestroyWindow(appWinDlg);
+        if (bigDlg) DestroyWindow(bigDlg);
+        if (comboPopup) DestroyWindow(comboPopup);
+        if (childDlg) DestroyWindow(childDlg);
+        if (otherWin) DestroyWindow(otherWin);
+        if (ownerWin) DestroyWindow(ownerWin);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!ownership2HopOk || !mergeRulesOk || !enumFilterOk || !comboUntouchedOk || !clampDlgOk) {
+            std::fprintf(stderr, "FAIL [AppWindowSecondaryDialogIntegration]: secSupported=%d 2hop=%d rules=%d enum=%d combo=%d clamp=%d\n",
+                         secSupported ? 1 : 0, ownership2HopOk ? 1 : 0, mergeRulesOk ? 1 : 0,
+                         enumFilterOk ? 1 : 0, comboUntouchedOk ? 1 : 0, clampDlgOk ? 1 : 0);
+            return 100;
+        }
+        std::printf("PASS [AppWindowSecondaryDialogIntegration]: secSupported=%d 2-hop GW_OWNER, merge rules+fallbacks, enum filter, combo guard, & dialog clamp verified\n",
+                    secSupported ? 1 : 0);
+    }
+
+    // Regression: Qt-style unowned WS_EX_TOPMOST | WS_EX_TOOLWINDOW popup demotion & WGC pixel composite
+    {
+        WNDPROC colorWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+            if (m == WM_PAINT) {
+                PAINTSTRUCT ps{};
+                HDC dc = BeginPaint(h, &ps);
+                RECT rc{};
+                GetClientRect(h, &rc);
+                COLORREF c = static_cast<COLORREF>(reinterpret_cast<uintptr_t>(GetPropW(h, L"D2X_CLR")));
+                HBRUSH br = CreateSolidBrush(c);
+                FillRect(dc, &rc, br);
+                DeleteObject(br);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            if (m == WM_ERASEBKGND) return 1;
+            return DefWindowProcW(h, m, w, l);
+        };
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = colorWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestTopmostPop";
+        RegisterClassW(&wc);
+
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 100;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 100;
+        HWND ownerWin = CreateWindowExW(0x00000100, wc.lpszClassName, L"TopPopMain", WS_OVERLAPPEDWINDOW,
+                                        ox, oy, 500, 420, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND childDlg = ownerWin ? CreateWindowExW(0x00000100, wc.lpszClassName, L"TopPopDlg", WS_POPUP | WS_CAPTION,
+                                                   ox + 40, oy + 40, 320, 280, ownerWin, nullptr, wc.hInstance, nullptr) : nullptr;
+        HWND qtComboPop = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"TopPopCombo",
+                                          WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                          ox + 80, oy + 80, 150, 200, nullptr, nullptr, wc.hInstance, nullptr);
+
+        bool demotedOk = false;
+        bool keptAboveOk = false;
+        bool wgcPixelOk = false;
+        uint32_t sampledBgra = 0;
+        const bool secSupported = is_wgc_include_secondary_windows_supported();
+
+        if (ownerWin && childDlg && qtComboPop) {
+            SetPropW(ownerWin, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(0, 0, 255))));
+            SetPropW(childDlg, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(0, 255, 0))));
+            SetPropW(qtComboPop, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(255, 0, 0))));
+
+            ShowWindow(ownerWin, SW_SHOWNOACTIVATE);
+            ShowWindow(childDlg, SW_SHOWNOACTIVATE);
+            ShowWindow(qtComboPop, SW_SHOWNOACTIVATE);
+            SetWindowPos(ownerWin, HWND_TOP, ox, oy, 500, 420, SWP_NOACTIVATE);
+            SetWindowPos(childDlg, HWND_TOP, ox + 40, oy + 40, 320, 280, SWP_NOACTIVATE);
+
+            const bool synced = sync_secondary_popups_z_order_for_wgc(ownerWin, false);
+            demotedOk = synced && ((GetWindowLongPtrW(qtComboPop, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
+
+            POINT ptOnCombo{ ox + 155, oy + 180 };
+            force_app_window_foreground_and_z_top(ownerWin, &ptOnCombo, nullptr, false);
+            bool comboAboveOwnerAndDlg = false;
+            for (HWND cur = GetWindow(qtComboPop, GW_HWNDNEXT); cur; cur = GetWindow(cur, GW_HWNDNEXT)) {
+                if (cur == childDlg || cur == ownerWin) {
+                    comboAboveOwnerAndDlg = true;
+                    break;
+                }
+            }
+            keptAboveOk = comboAboveOwnerAndDlg && (WindowFromPoint(ptOnCombo) == qtComboPop);
+
+            if (secSupported) {
+                D3DContext d3d;
+                if (create_d3d_context(d3d, nullptr)) {
+                    WgcCapture cap;
+                    if (cap.start_window(d3d, ownerWin)) {
+                        winrt::com_ptr<ID3D11Texture2D> frameTex;
+                        uint32_t fw = 0, fh = 0;
+                        uint64_t fseq = 0;
+                        RECT ownerVis = window_tools_detail::query_visible_window_rect(ownerWin);
+                        const int sx = std::max<int>(0, (ox + 155) - static_cast<int>(ownerVis.left));
+                        const int sy = std::max<int>(0, (oy + 180) - static_cast<int>(ownerVis.top));
+                        for (int i = 0; i < 40; ++i) {
+                            InvalidateRect(ownerWin, nullptr, TRUE);
+                            InvalidateRect(childDlg, nullptr, TRUE);
+                            InvalidateRect(qtComboPop, nullptr, TRUE);
+                            MSG msg{};
+                            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                            Sleep(20);
+                            if (cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameTex, fw, fh, fseq) &&
+                                frameTex && fw > 0 && fh > 0 && fseq >= 2) {
+                                D3D11_TEXTURE2D_DESC td{};
+                                frameTex->GetDesc(&td);
+                                td.Usage = D3D11_USAGE_STAGING;
+                                td.BindFlags = 0;
+                                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                                td.MiscFlags = 0;
+                                winrt::com_ptr<ID3D11Texture2D> stg;
+                                if (SUCCEEDED(d3d.device->CreateTexture2D(&td, nullptr, stg.put()))) {
+                                    d3d.context->CopyResource(stg.get(), frameTex.get());
+                                    D3D11_MAPPED_SUBRESOURCE mp{};
+                                    if (SUCCEEDED(d3d.context->Map(stg.get(), 0, D3D11_MAP_READ, 0, &mp)) && mp.pData) {
+                                        const int cx = std::min<int>(sx, static_cast<int>(td.Width) - 1);
+                                        const int cy = std::min<int>(sy, static_cast<int>(td.Height) - 1);
+                                        sampledBgra = *(reinterpret_cast<const uint32_t*>(
+                                            static_cast<const uint8_t*>(mp.pData) + static_cast<size_t>(cy) * mp.RowPitch) + cx);
+                                        d3d.context->Unmap(stg.get(), 0);
+                                        const uint32_t b = sampledBgra & 0xFFu;
+                                        const uint32_t g = (sampledBgra >> 8) & 0xFFu;
+                                        const uint32_t r = (sampledBgra >> 16) & 0xFFu;
+                                        if (r >= 200u && g <= 40u && b <= 40u) {
+                                            wgcPixelOk = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cap.stop();
+                    }
+                }
+            } else {
+                wgcPixelOk = true;
+            }
+        }
+
+        if (qtComboPop) DestroyWindow(qtComboPop);
+        if (childDlg) DestroyWindow(childDlg);
+        if (ownerWin) DestroyWindow(ownerWin);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!demotedOk || !keptAboveOk || !wgcPixelOk) {
+            std::fprintf(stderr, "FAIL [AppWindowTopmostPopupWgcCapture]: secSupported=%d demoted=%d keptAbove=%d wgcPixel=%d bgra=0x%08X\n",
+                         secSupported ? 1 : 0, demotedOk ? 1 : 0, keptAboveOk ? 1 : 0, wgcPixelOk ? 1 : 0, sampledBgra);
+            return 101;
+        }
+        std::printf("PASS [AppWindowTopmostPopupWgcCapture]: secSupported=%d WS_EX_TOPMOST demotion, Z-preservation, & WGC red popup pixel (0x%08X) verified\n",
+                    secSupported ? 1 : 0, sampledBgra);
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }
