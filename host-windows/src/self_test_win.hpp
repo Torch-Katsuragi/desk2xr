@@ -520,7 +520,11 @@ inline int run_self_test() {
         std::fprintf(stderr, "FAIL [audio]: process loopback init failed\n");
         return 13;
     }
-    std::printf("PASS [audio]: process loopback 48kHz stereo capture verified\n");
+    if (!test_audio_float32_pipeline()) {
+        std::fprintf(stderr, "FAIL [audio]: float32 passthrough/resampling/soft-knee self-test failed\n");
+        return 13;
+    }
+    std::printf("PASS [audio]: process loopback 48kHz stereo & float32 pipeline verified\n");
 
     if (!test_updater_self_tests()) {
         std::fprintf(stderr, "FAIL [updater]: semver/SHA-256/JSON parser self-test failed\n");

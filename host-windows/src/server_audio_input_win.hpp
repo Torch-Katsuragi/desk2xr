@@ -301,6 +301,7 @@ inline void Desk2XRHostServer::handle_audio_session(SOCKET s, const std::string&
     bool enableSpk = (get_query_param(target, "spk") != "0");
     bool enableMic = (get_query_param(target, "mic") == "1");
     bool mutePc = (get_query_param(target, "mute_pc") != "0");
+    bool preferFloat = (get_query_param(target, "fmt") == "f32");
 
     const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-audio\r\nCache-Control: no-cache\r\n\r\n";
     if (!send_all(s, okHdr, std::strlen(okHdr))) return;
@@ -349,11 +350,12 @@ inline void Desk2XRHostServer::handle_audio_session(SOCKET s, const std::string&
     {
         std::unique_lock<std::mutex> audioExecLock(m_audioExecMutex);
         if (sessionAlive.load() && !m_stop.load()) {
-            DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d",
-                             clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0);
+            DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d fmt=%s",
+                             clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0,
+                             preferFloat ? "f32" : "s16");
 
             ScopedThreadQoS audioQos(THREAD_PRIORITY_HIGHEST);
-            AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop);
+            AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop, preferFloat);
 
             DESK2XR_LOG_INFO("[audio] Session ended (%s)", clientIp.c_str());
         }

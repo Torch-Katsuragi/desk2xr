@@ -42,10 +42,12 @@ object AudioBridge {
     private const val KDA1_MAGIC = 0x4B444131
     private const val TYPE_SPEAKER = 1
     private const val TYPE_MIC = 2
+    private const val TYPE_SPEAKER_F32 = 3
     private const val SAMPLE_RATE = 48000
     private const val MIC_CHUNK_BYTES = 1920 // 20ms of 48kHz mono PCM16 (960 samples * 2 bytes)
     private const val IDLE_SILENCE_PAUSE_MS = 15_000L
     private const val SILENCE_PEAK_THRESHOLD = 0.00006f // ~ -84 dBFS digital silence floor
+    private const val UNITY_HEADROOM_GAIN = 0.925f // -0.68 dB true-peak headroom matching native XR players
 
     private val sessions = ConcurrentHashMap<String, HostAudioSession>()
     private val volumeByHost = ConcurrentHashMap<String, Int>()
@@ -288,6 +290,10 @@ object AudioBridge {
                 put("boundSig", s.boundSpatialSig)
                 put("perfMode", s.lastTrackPerfMode)
                 put("encoding", s.lastTrackEncoding)
+                put("wireFormat", s.lastWireFormat)
+                put("volumePct", getVolumePercent(k))
+                put("autoNormalizeOn", autoNormalizeOn)
+                put("agcGain", s.currentAgcGain.toDouble())
                 put("idlePaused", s.isIdlePaused)
                 put("bufferFrames", s.lastTrackBufferFrames)
                 put("startThresholdFrames", s.lastTrackStartThresholdFrames)
@@ -538,7 +544,8 @@ object AudioBridge {
             }
             val unitySt = HostAudioDspState()
             repeat(200) {
-                processStereoLoudnessAndLimitToFloat(musicBuf, musicBuf.size, floatWork, 100, true, unitySt, null, peakWork)
+                decodeWireStereoToFloat(TYPE_SPEAKER, musicBuf, musicBuf.size, floatWork)
+                processStereoFloatLoudnessAndLimit(floatWork, 480, 100, true, unitySt, null, peakWork)
             }
             val unityOk = unitySt.agcGain in 1.0f..1.02f
 
@@ -556,7 +563,8 @@ object AudioBridge {
             val quietSt = HostAudioDspState()
             var quietMaxOut = 0f
             repeat(800) {
-                processStereoLoudnessAndLimitToFloat(quietBuf, quietBuf.size, floatWork, 100, true, quietSt, null, peakWork)
+                decodeWireStereoToFloat(TYPE_SPEAKER, quietBuf, quietBuf.size, floatWork)
+                processStereoFloatLoudnessAndLimit(floatWork, 480, 100, true, quietSt, null, peakWork)
                 for (k in 0 until 480 * 2) {
                     val a = abs(floatWork[k])
                     if (a > quietMaxOut) quietMaxOut = a
@@ -575,8 +583,27 @@ object AudioBridge {
                 }
             }
 
-            val ok = wrapOk && shrinkOk && xfadeOk && prefillOk && cubicOk && unityOk && quietOk && rebaseOk
-            lastSelfTestDiag = "ok=$ok wrapDelta=$wrapDelta shrinkOut=$outFrames xfade0=$s0 prefillGuard=$prefillOk cubic=$cubicOk unity=${String.format("%.3f", unitySt.agcGain)} quiet=${String.format("%.3f", quietSt.agcGain)} rebase=$rebaseOk"
+            // 9) Float32 wire decode & +1.06f true-peak linear headroom preservation check
+            val f32Bytes = ByteArray(480 * 8)
+            val f32bb = ByteBuffer.wrap(f32Bytes).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until 480) {
+                val env = if (i % 64 == 0) 1.06f else 0.25f
+                val v = (sin(2.0 * Math.PI * 440.0 * i / SAMPLE_RATE) * env).toFloat()
+                // Force exact +1.06f peak at i==16 to verify pure linear scaling without limiter
+                val lv = if (i == 16) 1.06f else v
+                val rv = if (i == 16) -1.06f else -v
+                f32bb.putFloat(i * 8, lv)
+                f32bb.putFloat(i * 8 + 4, rv)
+            }
+            val f32St = HostAudioDspState()
+            decodeWireStereoToFloat(TYPE_SPEAKER_F32, f32Bytes, f32Bytes.size, floatWork)
+            processStereoFloatLoudnessAndLimit(floatWork, 480, 100, true, f32St, null, peakWork)
+            val expectedPeak = 1.06f * UNITY_HEADROOM_GAIN
+            val peakErr = maxOf(abs(floatWork[16 * 2] - expectedPeak), abs(floatWork[16 * 2 + 1] + expectedPeak))
+            val f32HeadroomOk = f32St.agcGain in 1.0f..1.001f && f32St.limEnv >= 0.9999f && peakErr <= 0.002f
+
+            val ok = wrapOk && shrinkOk && xfadeOk && prefillOk && cubicOk && unityOk && quietOk && rebaseOk && f32HeadroomOk
+            lastSelfTestDiag = "ok=$ok wrapDelta=$wrapDelta shrinkOut=$outFrames xfade0=$s0 prefillGuard=$prefillOk cubic=$cubicOk unity=${String.format("%.3f", unitySt.agcGain)} quiet=${String.format("%.3f", quietSt.agcGain)} rebase=$rebaseOk f32Hdr=$f32HeadroomOk"
             Log.i(TAG, "runLowLatencySelfTest: $lastSelfTestDiag")
             ok
         } catch (t: Throwable) {
@@ -1023,6 +1050,14 @@ object AudioBridge {
             private set
 
         @Volatile
+        var lastWireFormat: String = "none"
+            private set
+
+        @Volatile
+        var currentAgcGain: Float = 1.0f
+            private set
+
+        @Volatile
         var isIdlePaused: Boolean = false
             private set
 
@@ -1175,14 +1210,14 @@ object AudioBridge {
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     encoding
-                ).coerceAtLeast((SAMPLE_RATE * bytesPerFrame * 240) / 1000)
+                ).coerceAtLeast((SAMPLE_RATE * bytesPerFrame * 320) / 1000)
                 val fmt = AudioFormat.Builder()
                     .setEncoding(encoding)
                     .setSampleRate(SAMPLE_RATE)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
                 // Keep default PERFORMANCE_MODE_NONE so Android XR routes through DEEP_BUFFER
-                // (32-bit mixing + Bose/speaker DSP EQ) instead of bypassing DSP via FAST|RAW.
+                // (32-bit mixing + speaker DSP EQ) instead of bypassing DSP via FAST|RAW.
                 val tb = AudioTrack.Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(fmt)
@@ -1216,7 +1251,7 @@ object AudioBridge {
                 lastTrackEncoding = runCatching { track.audioFormat }.getOrDefault(actualEnc)
                 lastTrackPerfMode = runCatching { track.performanceMode }.getOrDefault(-1)
                 lastTrackBufferFrames = runCatching { track.bufferSizeInFrames }.getOrDefault(0)
-                val rawDesiredStartFrames = if (isUsbLoopback) 2048 else 2880
+                val rawDesiredStartFrames = if (isUsbLoopback) 3072 else 3840
                 val desiredStartFrames = if (lastTrackBufferFrames > 0) {
                     rawDesiredStartFrames.coerceIn(1, lastTrackBufferFrames)
                 } else {
@@ -1268,14 +1303,13 @@ object AudioBridge {
 
                 val isUsbLoopback = (curIp == "127.0.0.1" || curIp == "localhost")
                 fun resolveThresholds(): Triple<Long, Long, Long> {
-                    val defaultFloor = if (isUsbLoopback) 2048L else 2880L
+                    val defaultFloor = if (isUsbLoopback) 3072L else 3840L
                     val floorFrames = lastTrackStartThresholdFrames.toLong().coerceAtLeast(defaultFloor)
-                    val tFrames = floorFrames + 720L
-                    val sFrames = tFrames + 2880L // +60ms jitter deadband absorbs 1024-frame HAL pulls
-                    val hFrames = sFrames + 3360L // +70ms before hard drain
+                    val tFrames = floorFrames + 960L // 84ms USB / 100ms Wi-Fi
+                    val sFrames = tFrames + 3360L // +70ms jitter deadband (154ms USB / 170ms Wi-Fi)
+                    val hFrames = sFrames + 4320L // +90ms before hard drain (244ms USB / 260ms Wi-Fi < 320ms ring)
                     return Triple(tFrames, sFrames, hFrames)
                 }
-                val pureSocketHardBytes = (SAMPLE_RATE * 4 * 180) / 1000
 
                 var sock: Socket? = null
                 var track: AudioTrack? = null
@@ -1294,13 +1328,13 @@ object AudioBridge {
 
                     val out = BufferedOutputStream(s.getOutputStream(), 8192)
                     val encTok = URLEncoder.encode(curTok, "UTF-8")
-                    val req = "GET /audio?spk=${if (curSpk) 1 else 0}&mic=${if (curMic) 1 else 0}&mute_pc=${if (curMutePc) 1 else 0}&token=$encTok HTTP/1.1\r\n" +
+                    val req = "GET /audio?spk=${if (curSpk) 1 else 0}&mic=${if (curMic) 1 else 0}&mute_pc=${if (curMutePc) 1 else 0}&fmt=f32&token=$encTok HTTP/1.1\r\n" +
                         "Host: $curIp:$curPort\r\n" +
                         "Connection: keep-alive\r\n\r\n"
                     out.write(req.toByteArray(Charsets.US_ASCII))
                     out.flush()
 
-                    val inStream = BufferedInputStream(s.getInputStream(), 16384)
+                    val inStream = BufferedInputStream(s.getInputStream(), 32768)
                     val statusLine = readAsciiLine(inStream) ?: throw EOFException("Empty HTTP response")
                     if (!statusLine.contains(" 200 ")) {
                         throw IllegalStateException("Audio HTTP status: $statusLine")
@@ -1311,7 +1345,7 @@ object AudioBridge {
                     }
 
                     backoffMs = 400L
-                    Log.i(TAG, "Connected audio stream host=$hostKey ($curIp:$curPort) spk=$curSpk mic=$curMic usb=$isUsbLoopback")
+                    Log.i(TAG, "Connected audio stream host=$hostKey ($curIp:$curPort) spk=$curSpk mic=$curMic usb=$isUsbLoopback reqFmt=f32")
 
                     synchronized(writeLock) {
                         activeOut = if (curMic) out else null
@@ -1323,6 +1357,8 @@ object AudioBridge {
                     var floatPayloadBuf = FloatArray(4096 * 2)
                     var floatResampleBuf = FloatArray(4096 * 2)
                     var workPeakEnv = FloatArray(4096)
+                    var silencePrerollBuf = FloatArray(4096 * 2)
+                    var silencePrerollShorts = ShortArray(4096 * 2)
                     var tapPcm16Buf: ByteArray? = null
                     var fallbackPcm16Shorts: ShortArray? = null
                     var tempSkipBuf: ByteArray? = null
@@ -1374,12 +1410,22 @@ object AudioBridge {
                         return (writtenFrames - monoHead).coerceAtLeast(0L)
                     }
 
-                    fun drainSocketPackets(initialPlen: Int, maxQueuedPlusAvail: Long, drainAll: Boolean): Int {
+                    fun drainSocketPackets(
+                        initialType: Int,
+                        initialPlen: Int,
+                        maxQueuedPlusAvail: Long,
+                        drainAll: Boolean,
+                        countTrimDrop: Boolean
+                    ): Pair<Int, Int> {
+                        var curType = initialType
                         var curPlen = initialPlen
-                        while (running.get() && !reconnectRequested.get() && inStream.available() >= 1928) {
+                        while (running.get() && !reconnectRequested.get()) {
+                            val isF32 = (curType == TYPE_SPEAKER_F32)
+                            val pktBytes = if (isF32) 3848 else 1928
+                            if (inStream.available() < pktBytes) break
                             if (!drainAll) {
                                 val tq = queryTrackQueuedFrames(track)
-                                val availEst = (inStream.available().coerceAtLeast(0).toLong() * 480L) / 1928L
+                                val availEst = (inStream.available().coerceAtLeast(0).toLong() * 480L) / pktBytes.toLong()
                                 if (tq + availEst <= maxQueuedPlusAvail) break
                             }
                             readFully(inStream, hdrBytes, 8)
@@ -1388,14 +1434,19 @@ object AudioBridge {
                             }
                             val nextType = hdrBuf.getShort(4).toInt() and 0xFFFF
                             val nextLen = hdrBuf.getShort(6).toInt() and 0xFFFF
-                            if (nextType == TYPE_SPEAKER && nextLen >= 4) {
+                            val validSpeaker = (nextType == TYPE_SPEAKER && nextLen >= 4) ||
+                                (nextType == TYPE_SPEAKER_F32 && nextLen >= 8 && (nextLen and 7) == 0)
+                            if (validSpeaker) {
                                 if (nextLen > payloadBuf.size) {
                                     payloadBuf = ByteArray(nextLen)
                                 }
                                 readFully(inStream, payloadBuf, nextLen)
+                                curType = nextType
                                 curPlen = nextLen
-                                needCrossfade = true
-                                latencyTrimDrops++
+                                if (countTrimDrop) {
+                                    needCrossfade = true
+                                    latencyTrimDrops++
+                                }
                             } else if (nextLen > 0) {
                                 if (tempSkipBuf == null || tempSkipBuf!!.size < nextLen) {
                                     tempSkipBuf = ByteArray(nextLen)
@@ -1403,7 +1454,44 @@ object AudioBridge {
                                 readFully(inStream, tempSkipBuf!!, nextLen)
                             }
                         }
-                        return curPlen
+                        return curType to curPlen
+                    }
+
+                    fun writeTrackSamples(activeTrack: AudioTrack, samples: FloatArray, frameCount: Int): Int {
+                        val floatCount = frameCount * 2
+                        return if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                            val writtenFloats = activeTrack.write(samples, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
+                            if (writtenFloats > 0) writtenFrames += (writtenFloats / 2).toLong()
+                            writtenFloats
+                        } else {
+                            if (fallbackPcm16Shorts == null || fallbackPcm16Shorts!!.size < floatCount) {
+                                fallbackPcm16Shorts = ShortArray(floatCount)
+                            }
+                            val shorts = fallbackPcm16Shorts!!
+                            for (i in 0 until floatCount) {
+                                shorts[i] = (samples[i] * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
+                            }
+                            val writtenShorts = activeTrack.write(shorts, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
+                            if (writtenShorts > 0) writtenFrames += (writtenShorts / 2).toLong()
+                            writtenShorts
+                        }
+                    }
+
+                    fun prerollSilenceFrames(activeTrack: AudioTrack, silenceFrames: Int) {
+                        var rem = silenceFrames
+                        while (rem > 0) {
+                            val chunkFrames = minOf(rem, silencePrerollBuf.size / 2)
+                            val chunkSamples = chunkFrames * 2
+                            val written = if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                activeTrack.write(silencePrerollBuf, 0, chunkSamples, AudioTrack.WRITE_NON_BLOCKING)
+                            } else {
+                                activeTrack.write(silencePrerollShorts, 0, chunkSamples, AudioTrack.WRITE_NON_BLOCKING)
+                            }
+                            if (written <= 0) break
+                            val wFrames = written / 2
+                            writtenFrames += wFrames.toLong()
+                            rem -= wFrames
+                        }
                     }
 
                     while (running.get() && !reconnectRequested.get() && (speakerOn || micOn)) {
@@ -1445,21 +1533,30 @@ object AudioBridge {
                             }
                             continue
                         }
-                        if (type == TYPE_SPEAKER && speakerOn && plen >= 4) {
+                        val isSpeakerPkt = (type == TYPE_SPEAKER && plen >= 4) ||
+                            (type == TYPE_SPEAKER_F32 && plen >= 8 && (plen and 7) == 0)
+                        if (isSpeakerPkt && speakerOn) {
+                            var activeType = type
                             var activePlen = plen
-                            // 1) Drain socket backlog at whole KDA1 boundaries on pure socket stall (>180ms)
+                            val wireBytesPerFrame = if (activeType == TYPE_SPEAKER_F32) 8 else 4
+                            val wirePacketBytes = if (activeType == TYPE_SPEAKER_F32) 3848 else 1928
+                            val pureSocketHardBytes = (SAMPLE_RATE * wireBytesPerFrame * 220) / 1000
+
+                            // 1) Drain socket backlog at whole KDA1 boundaries on pure socket stall (>220ms)
                             //    or when AudioTrack is actively playing and socket + track exceeds hardMax
                             val (preTargetFrames, _, preHardMaxFrames) = resolveThresholds()
                             val preTrackQueued = queryTrackQueuedFrames(track)
                             val availBytes = inStream.available().coerceAtLeast(0)
-                            val availEstFrames = (availBytes.toLong() * 480L) / 1928L
+                            val availEstFrames = (availBytes.toLong() * 480L) / wirePacketBytes.toLong()
                             val shouldDrainSocket = availBytes > pureSocketHardBytes ||
-                                (!isIdlePaused && isPlayHeadActivelyAdvancing() && preTrackQueued + availEstFrames > preHardMaxFrames && availBytes >= 1928)
-                            if (shouldDrainSocket && availBytes >= 1928) {
-                                activePlen = drainSocketPackets(activePlen, preTargetFrames, drainAll = false)
+                                (!isIdlePaused && isPlayHeadActivelyAdvancing() && preTrackQueued + availEstFrames > preHardMaxFrames && availBytes >= wirePacketBytes)
+                            if (shouldDrainSocket && availBytes >= wirePacketBytes) {
+                                val drained = drainSocketPackets(activeType, activePlen, preTargetFrames, drainAll = false, countTrimDrop = true)
+                                activeType = drained.first
+                                activePlen = drained.second
                             }
 
-                            // 2) Create or rebind AudioTrack, then discard any packets accumulated during Binder init
+                            // 2) Create or rebind AudioTrack, aligning backlog to startThreshold without inflating trimDrops
                             if (track == null || rebindTrackFlag.getAndSet(false)) {
                                 try {
                                     track?.stop()
@@ -1474,12 +1571,23 @@ object AudioBridge {
                                 needCrossfade = false
                                 lastOutL = 0f
                                 lastOutR = 0f
-                                if (inStream.available() >= 1928) {
-                                    activePlen = drainSocketPackets(activePlen, 0L, drainAll = true)
+                                val initPktBytes = if (activeType == TYPE_SPEAKER_F32) 3848 else 1928
+                                if (inStream.available() >= initPktBytes) {
+                                    val drained = drainSocketPackets(
+                                        activeType,
+                                        activePlen,
+                                        lastTrackStartThresholdFrames.toLong(),
+                                        drainAll = false,
+                                        countTrimDrop = false
+                                    )
+                                    activeType = drained.first
+                                    activePlen = drained.second
                                 }
                             }
 
-                            val inFrames = activePlen / 4
+                            val activeBpf = if (activeType == TYPE_SPEAKER_F32) 8 else 4
+                            lastWireFormat = if (activeType == TYPE_SPEAKER_F32) "f32" else "s16"
+                            val inFrames = activePlen / activeBpf
                             if (inFrames <= 0) continue
                             if (floatPayloadBuf.size < inFrames * 2) {
                                 floatPayloadBuf = FloatArray(inFrames * 2)
@@ -1488,51 +1596,59 @@ object AudioBridge {
                                 workPeakEnv = FloatArray(inFrames)
                             }
                             val spkTap = xrViewOtherSpeakerTap
+                            val tapByteLen = inFrames * 4
                             val activeTapBuf = if (spkTap != null) {
-                                if (tapPcm16Buf == null || tapPcm16Buf!!.size < activePlen) {
-                                    tapPcm16Buf = ByteArray(activePlen)
+                                if (tapPcm16Buf == null || tapPcm16Buf!!.size < tapByteLen) {
+                                    tapPcm16Buf = ByteArray(tapByteLen)
                                 }
                                 tapPcm16Buf
                             } else {
                                 null
                             }
 
-                            // 3) Volume / program loudness / backward-lookahead limiter DSP in 32-bit float
+                            // 3) Decode wire payload -> 32-bit float, then run headroom/program-loudness/limiter DSP
+                            decodeWireStereoToFloat(activeType, payloadBuf, activePlen, floatPayloadBuf)
                             val vol = getVolumePercent(hostKey)
-                            val (spkLvl, rawPeak) = processStereoLoudnessAndLimitToFloat(
-                                payloadBuf,
-                                activePlen,
+                            val (spkLvl, rawPeak) = processStereoFloatLoudnessAndLimit(
                                 floatPayloadBuf,
+                                inFrames,
                                 vol,
                                 autoNormalizeOn,
                                 dspState,
                                 activeTapBuf,
                                 workPeakEnv
                             )
+                            currentAgcGain = dspState.agcGain
                             val nowMs = SystemClock.uptimeMillis()
                             liveSpkMeterLevel = spkLvl
                             lastSpkMeterUptimeMs = nowMs
                             if (spkTap != null && activeTapBuf != null) {
                                 try {
-                                    spkTap.onSpeakerPcm(hostKey, curIp, curTok, activeTapBuf, activePlen)
+                                    spkTap.onSpeakerPcm(hostKey, curIp, curTok, activeTapBuf, tapByteLen)
                                 } catch (_: Throwable) {
                                 }
                             }
 
                             val activeTrack = track ?: continue
 
-                            // 3b) Pause & flush idle silent background PCs after 15s of digital silence
+                            // 3b) Pause & flush idle silent background PCs after 15s of digital silence;
+                            //     pre-roll silence frames before play() on wake so AudioOut_25 has 0 underruns.
                             if (rawPeak >= SILENCE_PEAK_THRESHOLD) {
                                 lastAudibleUptimeMs = nowMs
                                 if (isIdlePaused) {
                                     rebasePlayHeadToTrack(activeTrack)
+                                    val prerollFrames = (lastTrackStartThresholdFrames - inFrames).coerceAtLeast(1024)
+                                    prerollSilenceFrames(activeTrack, prerollFrames)
+                                    writeTrackSamples(activeTrack, floatPayloadBuf, inFrames)
                                     runCatching { activeTrack.play() }
                                     isIdlePaused = false
                                     drainingToTarget = false
                                     needCrossfade = false
-                                    lastOutL = 0f
-                                    lastOutR = 0f
-                                    Log.i(TAG, "Resumed AudioTrack host=$hostKey on audio activity")
+                                    val lastOff = (inFrames - 1) * 2
+                                    lastOutL = floatPayloadBuf[lastOff]
+                                    lastOutR = floatPayloadBuf[lastOff + 1]
+                                    Log.i(TAG, "Resumed AudioTrack host=$hostKey preroll=$prerollFrames wire=$lastWireFormat")
+                                    continue
                                 }
                             } else {
                                 if (isIdlePaused) {
@@ -1559,7 +1675,6 @@ object AudioBridge {
                             liveQueuedMs = ((trackQueuedFrames * 1000L) / SAMPLE_RATE).toInt()
                             val headAdvancing = isPlayHeadActivelyAdvancing()
                             if (!headAdvancing) {
-                                // Never drop frames while AudioTrack is pre-filling toward startThresholdInFrames or waking from standby.
                                 drainingToTarget = false
                             } else if (trackQueuedFrames > hardMaxFrames) {
                                 drainingToTarget = true
@@ -1607,31 +1722,10 @@ object AudioBridge {
 
                             // 7) Non-blocking write prevents thread stalls that ratchet queue delay
                             val floatCount = outFrames * 2
-                            if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                val writtenFloats = activeTrack.write(writeFloats, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
-                                if (writtenFloats > 0) {
-                                    writtenFrames += (writtenFloats / 2).toLong()
-                                }
-                                if (writtenFloats < floatCount) {
-                                    needCrossfade = true
-                                    latencyTrimDrops++
-                                }
-                            } else {
-                                if (fallbackPcm16Shorts == null || fallbackPcm16Shorts!!.size < floatCount) {
-                                    fallbackPcm16Shorts = ShortArray(floatCount)
-                                }
-                                val shorts = fallbackPcm16Shorts!!
-                                for (i in 0 until floatCount) {
-                                    shorts[i] = (writeFloats[i] * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
-                                }
-                                val writtenShorts = activeTrack.write(shorts, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
-                                if (writtenShorts > 0) {
-                                    writtenFrames += (writtenShorts / 2).toLong()
-                                }
-                                if (writtenShorts < floatCount) {
-                                    needCrossfade = true
-                                    latencyTrimDrops++
-                                }
+                            val writtenSamples = writeTrackSamples(activeTrack, writeFloats, outFrames)
+                            if (writtenSamples < floatCount) {
+                                needCrossfade = true
+                                latencyTrimDrops++
                             }
                         }
                     }
@@ -1729,37 +1823,70 @@ object AudioBridge {
         return Math.pow(10.0, db / 20.0).toFloat()
     }
 
+    private fun decodeWireStereoToFloat(
+        wireType: Int,
+        src: ByteArray,
+        byteLen: Int,
+        dstFloat: FloatArray
+    ): Int {
+        return if (wireType == TYPE_SPEAKER_F32) {
+            val frames = byteLen / 8
+            for (f in 0 until frames) {
+                val b = f * 8
+                val lBits = (src[b].toInt() and 0xFF) or
+                    ((src[b + 1].toInt() and 0xFF) shl 8) or
+                    ((src[b + 2].toInt() and 0xFF) shl 16) or
+                    ((src[b + 3].toInt() and 0xFF) shl 24)
+                val rBits = (src[b + 4].toInt() and 0xFF) or
+                    ((src[b + 5].toInt() and 0xFF) shl 8) or
+                    ((src[b + 6].toInt() and 0xFF) shl 16) or
+                    ((src[b + 7].toInt() and 0xFF) shl 24)
+                val lv = Float.fromBits(lBits)
+                val rv = Float.fromBits(rBits)
+                val fIdx = f * 2
+                dstFloat[fIdx] = if (lv.isFinite()) lv.coerceIn(-4.0f, 4.0f) else 0f
+                dstFloat[fIdx + 1] = if (rv.isFinite()) rv.coerceIn(-4.0f, 4.0f) else 0f
+            }
+            frames
+        } else {
+            val frames = byteLen / 4
+            for (f in 0 until frames) {
+                val idx = f * 4
+                val fIdx = f * 2
+                dstFloat[fIdx] = ((src[idx + 1].toInt() shl 8) or (src[idx].toInt() and 0xFF)).toFloat() / 32768f
+                dstFloat[fIdx + 1] = ((src[idx + 3].toInt() shl 8) or (src[idx + 2].toInt() and 0xFF)).toFloat() / 32768f
+            }
+            frames
+        }
+    }
+
     /**
-     * Program-level stereo loudness stabilizer in 32-bit float: keeps mastered music at unity
-     * gain (minGain=1.0f, maxGain=4.0f / +12 dB) with slow RMS/peak time constants to avoid
-     * pumping, applies a zero-latency 64-sample backward-lookahead limiter + smooth tanh ceiling
-     * only when scaled peaks approach clipping, and optionally emits post-DSP PCM16LE for taps.
+     * Program-level stereo loudness stabilizer in 32-bit float with -0.68 dB (0.925f) linear
+     * true-peak headroom matching native XR music players: mastered songs with peaks up to
+     * ~1.064f (+0.54 dBFS) pass linearly without limiter/tanh modulation, quiet speech lifts
+     * smoothly (1.0x..4.0x), and excessive boosts are protected by a 64-sample backward-
+     * lookahead limiter + smooth tanh ceiling above 0.985f.
      *
      * Returns Pair(meterLevel, rawBlockPeak).
      */
-    private fun processStereoLoudnessAndLimitToFloat(
-        srcPcm16: ByteArray,
-        byteLen: Int,
+    private fun processStereoFloatLoudnessAndLimit(
         dstFloat: FloatArray,
+        frames: Int,
         volPct: Int,
         autoNorm: Boolean,
         st: HostAudioDspState,
         tapPcm16Out: ByteArray?,
         workPeakEnv: FloatArray
     ): Pair<Float, Float> {
-        val frames = byteLen / 4
         if (frames <= 0) return 0f to 0f
 
-        // Pass 1: Decode PCM16LE -> float & measure raw RMS / peak
+        // Pass 1: Measure raw RMS / true peak
         var rawSumSq = 0.0
         var rawBlockPeak = 0f
         for (f in 0 until frames) {
-            val idx = f * 4
-            val lNorm = ((srcPcm16[idx + 1].toInt() shl 8) or (srcPcm16[idx].toInt() and 0xFF)).toFloat() / 32768f
-            val rNorm = ((srcPcm16[idx + 3].toInt() shl 8) or (srcPcm16[idx + 2].toInt() and 0xFF)).toFloat() / 32768f
             val fIdx = f * 2
-            dstFloat[fIdx] = lNorm
-            dstFloat[fIdx + 1] = rNorm
+            val lNorm = dstFloat[fIdx]
+            val rNorm = dstFloat[fIdx + 1]
             rawSumSq += (lNorm * lNorm + rNorm * rNorm).toDouble()
             val pAbs = maxOf(abs(lNorm), abs(rNorm))
             if (pAbs > rawBlockPeak) rawBlockPeak = pAbs
@@ -1768,7 +1895,7 @@ object AudioBridge {
         if (volPct <= 0) {
             java.util.Arrays.fill(dstFloat, 0, frames * 2, 0f)
             if (tapPcm16Out != null) {
-                java.util.Arrays.fill(tapPcm16Out, 0, byteLen, 0.toByte())
+                java.util.Arrays.fill(tapPcm16Out, 0, frames * 4, 0.toByte())
             }
             st.prevBlockGain = 0f
             st.limEnv = 1.0f
@@ -1776,16 +1903,6 @@ object AudioBridge {
         }
 
         val blockRms = sqrt(rawSumSq / (frames * 2.0)).toFloat()
-
-        // Bit-transparent fast path when unity volume & normalization disabled
-        if (!autoNorm && volPct == 100) {
-            st.prevBlockGain = 1.0f
-            st.limEnv = 1.0f
-            if (tapPcm16Out != null) {
-                System.arraycopy(srcPcm16, 0, tapPcm16Out, 0, byteLen)
-            }
-            return computePerceptualMeterLevel(blockRms, rawBlockPeak) to rawBlockPeak
-        }
 
         // Program-level loudness stabilizer (never attenuates mastered music below 1.0x)
         val gateRms = 0.0018f
@@ -1801,7 +1918,7 @@ object AudioBridge {
                 }
                 st.smoothedPeak = maxOf(rawBlockPeak, st.smoothedPeak * 0.997f) // ~3.3s hold/release
                 val rawDesired = (targetRms / st.smoothedRms.coerceAtLeast(gateRms)).coerceIn(1.0f, maxAgcGain)
-                val peakHeadroomCap = (0.94f / st.smoothedPeak.coerceAtLeast(0.08f)).coerceIn(1.0f, maxAgcGain)
+                val peakHeadroomCap = (0.985f / (st.smoothedPeak * UNITY_HEADROOM_GAIN).coerceAtLeast(0.08f)).coerceIn(1.0f, maxAgcGain)
                 val boundedDesired = minOf(rawDesired, peakHeadroomCap)
                 val alpha = if (boundedDesired < st.agcGain) 0.08f else 0.005f
                 st.agcGain += (boundedDesired - st.agcGain) * alpha
@@ -1815,12 +1932,12 @@ object AudioBridge {
         }
 
         val effAgc = if (autoNorm) st.agcGain else 1.0f
-        val targetTotalGain = (userVolumeToLinearGain(volPct) * effAgc).coerceIn(0f, 16.0f)
+        val targetTotalGain = (userVolumeToLinearGain(volPct) * UNITY_HEADROOM_GAIN * effAgc).coerceIn(0f, 16.0f)
         val startGain = if (st.prevBlockGain >= 0f) st.prevBlockGain else targetTotalGain
         val gainStep = (targetTotalGain - startGain) / frames.toFloat()
         st.prevBlockGain = targetTotalGain
 
-        val needLimiter = maxOf(startGain, targetTotalGain) * rawBlockPeak > 0.94f || st.limEnv < 0.9995f
+        val needLimiter = maxOf(startGain, targetTotalGain) * rawBlockPeak > 0.985f || st.limEnv < 0.9995f
         var outSumSq = 0.0f
         var outPeak = 0f
 
@@ -1869,7 +1986,7 @@ object AudioBridge {
                     val vp = workPeakEnv[j]
                     if (vp > winPeak) winPeak = vp
                 }
-                val desiredLim = if (winPeak > 0.94f) 0.94f / winPeak else 1.0f
+                val desiredLim = if (winPeak > 0.985f) 0.985f / winPeak else 1.0f
                 limEnv = if (desiredLim < limEnv) {
                     limEnv * 0.85f + desiredLim * 0.15f
                 } else {
@@ -1878,16 +1995,16 @@ object AudioBridge {
                 val fIdx = f * 2
                 var lOut = dstFloat[fIdx] * limEnv
                 var rOut = dstFloat[fIdx + 1] * limEnv
-                // Smooth tanh safety ceiling above 0.95f
+                // Smooth tanh safety ceiling above 0.985f
                 val al0 = abs(lOut)
-                if (al0 > 0.95f) {
+                if (al0 > 0.985f) {
                     val sgn = if (lOut >= 0f) 1f else -1f
-                    lOut = sgn * (0.95f + 0.049f * tanh((al0 - 0.95f) / 0.049f))
+                    lOut = sgn * (0.985f + 0.014f * tanh((al0 - 0.985f) / 0.014f))
                 }
                 val ar0 = abs(rOut)
-                if (ar0 > 0.95f) {
+                if (ar0 > 0.985f) {
                     val sgn = if (rOut >= 0f) 1f else -1f
-                    rOut = sgn * (0.95f + 0.049f * tanh((ar0 - 0.95f) / 0.049f))
+                    rOut = sgn * (0.985f + 0.014f * tanh((ar0 - 0.985f) / 0.014f))
                 }
                 lOut = lOut.coerceIn(-0.999f, 0.999f)
                 rOut = rOut.coerceIn(-0.999f, 0.999f)

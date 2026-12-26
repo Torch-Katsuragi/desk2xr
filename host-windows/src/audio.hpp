@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -64,13 +65,180 @@ private:
 #pragma pack(push, 1)
 struct KdaHeader {
     uint32_t magic;       // 0x4B444131 ("KDA1")
-    uint16_t type;        // 1 = Speaker PCM16 48kHz Stereo (PC->AURA), 2 = Mic PCM16 48kHz Mono (AURA->PC)
+    uint16_t type;        // 0 = Heartbeat, 1 = Speaker PCM16 48kHz Stereo, 2 = Mic PCM16 48kHz Mono, 3 = Speaker Float32 48kHz Stereo
     uint16_t payload_len; // bytes following header
 };
 static_assert(sizeof(KdaHeader) == 8, "KdaHeader must be 8 bytes");
 #pragma pack(pop)
 
 constexpr uint32_t KDA1_MAGIC = 0x4B444131u;
+constexpr uint16_t KDA_TYPE_HEARTBEAT = 0u;
+constexpr uint16_t KDA_TYPE_SPEAKER_PCM16 = 1u;
+constexpr uint16_t KDA_TYPE_MIC_PCM16 = 2u;
+constexpr uint16_t KDA_TYPE_SPEAKER_F32 = 3u;
+
+inline float sanitize_audio_float(float v) {
+    return std::isfinite(v) ? std::clamp(v, -4.0f, 4.0f) : 0.0f;
+}
+
+inline float catmull_rom_audio(float p0, float p1, float p2, float p3, float t) {
+    float c0 = p1;
+    float c1 = 0.5f * (p2 - p0);
+    float c2 = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
+    float c3 = 0.5f * (p3 - p0) + 1.5f * (p1 - p2);
+    return sanitize_audio_float(((c3 * t + c2) * t + c1) * t + c0);
+}
+
+inline int16_t float_to_pcm16_soft(float v) {
+    float x = sanitize_audio_float(v);
+    float ax = std::fabs(x);
+    if (ax > 0.96f) {
+        float sgn = (x >= 0.0f) ? 1.0f : -1.0f;
+        x = sgn * (0.96f + 0.0399f * std::tanh((ax - 0.96f) / 0.0399f));
+    }
+    long s = std::lrintf(x * 32767.0f);
+    if (s > 32767L) s = 32767L;
+    if (s < -32768L) s = -32768L;
+    return static_cast<int16_t>(s);
+}
+
+inline void append_float32_frames(
+    const BYTE* pData, UINT32 numFrames, bool silent,
+    uint32_t srcRate, uint16_t srcCh, bool isFloat,
+    std::vector<float>& outFloat
+) {
+    if (numFrames == 0) return;
+    if (silent || !pData || srcCh == 0) {
+        uint32_t outCount = (srcRate == 48000 || srcRate == 0)
+            ? numFrames
+            : static_cast<uint32_t>((static_cast<uint64_t>(numFrames) * 48000ULL) / srcRate);
+        outFloat.insert(outFloat.end(), static_cast<size_t>(outCount) * 2u, 0.0f);
+        return;
+    }
+
+    auto readSample = [&](UINT32 idx, uint16_t ch) -> float {
+        UINT32 cIdx = std::min<UINT32>(idx, numFrames - 1);
+        uint16_t useCh = (ch < srcCh) ? ch : 0;
+        if (isFloat) {
+            const float* fp = reinterpret_cast<const float*>(pData) + static_cast<size_t>(cIdx) * srcCh;
+            return sanitize_audio_float(fp[useCh]);
+        } else {
+            const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + static_cast<size_t>(cIdx) * srcCh;
+            return static_cast<float>(ip[useCh]) / 32768.0f;
+        }
+    };
+
+    if (srcRate == 48000 || srcRate == 0) {
+        outFloat.reserve(outFloat.size() + static_cast<size_t>(numFrames) * 2u);
+        for (UINT32 i = 0; i < numFrames; ++i) {
+            float l = readSample(i, 0);
+            float r = (srcCh > 1) ? readSample(i, 1) : l;
+            outFloat.push_back(l);
+            outFloat.push_back(r);
+        }
+    } else {
+        uint32_t outCount = static_cast<uint32_t>((static_cast<uint64_t>(numFrames) * 48000ULL) / srcRate);
+        outFloat.reserve(outFloat.size() + static_cast<size_t>(outCount) * 2u);
+        double ratio = static_cast<double>(srcRate) / 48000.0;
+        for (uint32_t j = 0; j < outCount; ++j) {
+            double pos = static_cast<double>(j) * ratio;
+            UINT32 i0 = std::min<UINT32>(numFrames - 1, static_cast<UINT32>(pos));
+            float t = static_cast<float>(pos - static_cast<double>(i0));
+            UINT32 im1 = (i0 > 0) ? (i0 - 1) : 0;
+            UINT32 i1 = std::min<UINT32>(numFrames - 1, i0 + 1);
+            UINT32 i2 = std::min<UINT32>(numFrames - 1, i0 + 2);
+            float l = catmull_rom_audio(readSample(im1, 0), readSample(i0, 0), readSample(i1, 0), readSample(i2, 0), t);
+            float r = (srcCh > 1)
+                ? catmull_rom_audio(readSample(im1, 1), readSample(i0, 1), readSample(i1, 1), readSample(i2, 1), t)
+                : l;
+            outFloat.push_back(l);
+            outFloat.push_back(r);
+        }
+    }
+}
+
+inline void append_pcm16_frames_cubic(
+    const BYTE* pData, UINT32 numFrames, bool silent,
+    uint32_t srcRate, uint16_t srcCh, bool isFloat,
+    std::vector<int16_t>& outPcm
+) {
+    if (numFrames == 0) return;
+    if (silent || !pData || srcCh == 0) {
+        uint32_t outCount = (srcRate == 48000 || srcRate == 0)
+            ? numFrames
+            : static_cast<uint32_t>((static_cast<uint64_t>(numFrames) * 48000ULL) / srcRate);
+        outPcm.insert(outPcm.end(), static_cast<size_t>(outCount) * 2u, static_cast<int16_t>(0));
+        return;
+    }
+    if (srcRate == 48000 || srcRate == 0) {
+        outPcm.reserve(outPcm.size() + static_cast<size_t>(numFrames) * 2u);
+        for (UINT32 i = 0; i < numFrames; ++i) {
+            int16_t l = 0, r = 0;
+            if (isFloat) {
+                const float* fp = reinterpret_cast<const float*>(pData) + static_cast<size_t>(i) * srcCh;
+                l = float_to_pcm16_soft(fp[0]);
+                r = float_to_pcm16_soft(srcCh > 1 ? fp[1] : fp[0]);
+            } else {
+                const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + static_cast<size_t>(i) * srcCh;
+                l = ip[0];
+                r = (srcCh > 1) ? ip[1] : ip[0];
+            }
+            outPcm.push_back(l);
+            outPcm.push_back(r);
+        }
+    } else {
+        std::vector<float> tmp;
+        append_float32_frames(pData, numFrames, false, srcRate, srcCh, isFloat, tmp);
+        outPcm.reserve(outPcm.size() + tmp.size());
+        for (float v : tmp) {
+            outPcm.push_back(float_to_pcm16_soft(v));
+        }
+    }
+}
+
+inline bool test_audio_float32_pipeline() {
+    // 1) 48kHz stereo float32 passthrough preserves true peaks (>1.0f) and sanitizes NaN/Inf
+    const float src48[8] = {
+        1.12f, -1.08f,
+        std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+        0.5f, -0.5f,
+        -std::numeric_limits<float>::infinity(), 0.25f
+    };
+    std::vector<float> out48;
+    append_float32_frames(reinterpret_cast<const BYTE*>(src48), 4, false, 48000, 2, true, out48);
+    if (out48.size() != 8) return false;
+    if (std::fabs(out48[0] - 1.12f) > 1e-6f || std::fabs(out48[1] + 1.08f) > 1e-6f) return false;
+    if (out48[2] != 0.0f || out48[3] != 0.0f || out48[6] != 0.0f) return false;
+    if (std::fabs(out48[4] - 0.5f) > 1e-6f || std::fabs(out48[7] - 0.25f) > 1e-6f) return false;
+
+    // 2) 44.1kHz -> 48kHz Catmull-Rom cubic resampling check on 1kHz stereo sine
+    std::vector<float> src44(441 * 2);
+    for (int i = 0; i < 441; ++i) {
+        float s = static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / 44100.0) * 0.8);
+        src44[i * 2] = s;
+        src44[i * 2 + 1] = -s;
+    }
+    std::vector<float> out48r;
+    append_float32_frames(reinterpret_cast<const BYTE*>(src44.data()), 441, false, 44100, 2, true, out48r);
+    if (out48r.size() != 480 * 2) return false;
+    float maxStep = 0.0f;
+    float prev = out48r[0];
+    for (size_t i = 0; i < out48r.size(); i += 2) {
+        if (!std::isfinite(out48r[i]) || !std::isfinite(out48r[i + 1])) return false;
+        maxStep = std::max(maxStep, std::fabs(out48r[i] - prev));
+        prev = out48r[i];
+    }
+    if (maxStep > 0.20f) return false;
+
+    // 3) Legacy PCM16 soft-knee check: linear at 0.5f, soft-limited (no wrap) at +1.15f
+    int16_t sLin = float_to_pcm16_soft(0.5f);
+    int16_t sOver = float_to_pcm16_soft(1.15f);
+    int16_t sNegOver = float_to_pcm16_soft(-1.15f);
+    if (std::abs(static_cast<int>(sLin) - 16384) > 2) return false;
+    if (sOver < 31400 || sOver > 32767) return false;
+    if (sNegOver > -31400 || sNegOver < -32768) return false;
+    return true;
+}
 
 #ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
 #define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
@@ -988,7 +1156,8 @@ inline bool recv_exact_audio(SOCKET s, void* dst, size_t len) {
 class AudioSessionHandler {
 public:
     static void run(SOCKET s, bool enableSpk, bool enableMic, bool mutePc,
-                    std::atomic<bool>& sessionAlive, std::atomic<bool>& serverStop) {
+                    std::atomic<bool>& sessionAlive, std::atomic<bool>& serverStop,
+                    bool preferFloat = false) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             ScopedAudioEndpointSwitch epSwitch(mutePc && enableSpk, enableMic);
@@ -997,9 +1166,9 @@ public:
             std::thread micThread;
 
             if (enableSpk) {
-                spkThread = std::thread([&]() {
+                spkThread = std::thread([&, preferFloat]() {
                     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                    speaker_loopback_loop(s, epSwitch, mutePc, sessionAlive, serverStop);
+                    speaker_loopback_loop(s, epSwitch, mutePc, preferFloat, sessionAlive, serverStop);
                     CoUninitialize();
                 });
             }
@@ -1032,8 +1201,7 @@ public:
 
 private:
     static int16_t float_to_pcm16(float v) {
-        float clamped = std::max(-1.0f, std::min(1.0f, v));
-        return static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
+        return float_to_pcm16_soft(v);
     }
 
     static void append_pcm16_frames(
@@ -1041,44 +1209,7 @@ private:
         uint32_t srcRate, uint16_t srcCh, bool isFloat,
         std::vector<int16_t>& outPcm
     ) {
-        if (numFrames == 0) return;
-        if (srcRate == 48000) {
-            for (UINT32 i = 0; i < numFrames; ++i) {
-                int16_t l = 0, r = 0;
-                if (!silent) {
-                    if (isFloat) {
-                        const float* fp = reinterpret_cast<const float*>(pData) + i * srcCh;
-                        l = float_to_pcm16(fp[0]);
-                        r = float_to_pcm16(srcCh > 1 ? fp[1] : fp[0]);
-                    } else {
-                        const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + i * srcCh;
-                        l = ip[0];
-                        r = (srcCh > 1) ? ip[1] : ip[0];
-                    }
-                }
-                outPcm.push_back(l);
-                outPcm.push_back(r);
-            }
-        } else {
-            uint32_t outCount = static_cast<uint32_t>((static_cast<uint64_t>(numFrames) * 48000ULL) / srcRate);
-            for (uint32_t j = 0; j < outCount; ++j) {
-                uint32_t si = std::min<uint32_t>(numFrames - 1, static_cast<uint32_t>((static_cast<uint64_t>(j) * srcRate) / 48000ULL));
-                int16_t l = 0, r = 0;
-                if (!silent) {
-                    if (isFloat) {
-                        const float* fp = reinterpret_cast<const float*>(pData) + si * srcCh;
-                        l = float_to_pcm16(fp[0]);
-                        r = float_to_pcm16(srcCh > 1 ? fp[1] : fp[0]);
-                    } else {
-                        const int16_t* ip = reinterpret_cast<const int16_t*>(pData) + si * srcCh;
-                        l = ip[0];
-                        r = (srcCh > 1) ? ip[1] : ip[0];
-                    }
-                }
-                outPcm.push_back(l);
-                outPcm.push_back(r);
-            }
-        }
+        append_pcm16_frames_cubic(pData, numFrames, silent, srcRate, srcCh, isFloat, outPcm);
     }
 
     static bool flush_audio_chunks(
@@ -1089,7 +1220,7 @@ private:
         size_t offset = 0;
         while (outPcm.size() - offset >= kChunkSamples) {
             const uint16_t chunkBytes = static_cast<uint16_t>(kChunkSamples * sizeof(int16_t));
-            KdaHeader hdr{ KDA1_MAGIC, 1, chunkBytes };
+            KdaHeader hdr{ KDA1_MAGIC, KDA_TYPE_SPEAKER_PCM16, chunkBytes };
             if (!send_two_buffers_audio(s, &hdr, sizeof(hdr), outPcm.data() + offset, chunkBytes)) {
                 sessionAlive.store(false);
                 return false;
@@ -1103,13 +1234,35 @@ private:
         return true;
     }
 
+    static bool flush_audio_chunks_f32(
+        SOCKET s, std::vector<float>& outFloat, std::atomic<bool>& sessionAlive,
+        std::chrono::steady_clock::time_point& lastPacketSentTime
+    ) {
+        constexpr size_t kChunkSamples = 480 * 2; // 10ms stereo @ 48kHz float32 (3840 bytes)
+        size_t offset = 0;
+        while (outFloat.size() - offset >= kChunkSamples) {
+            const uint16_t chunkBytes = static_cast<uint16_t>(kChunkSamples * sizeof(float));
+            KdaHeader hdr{ KDA1_MAGIC, KDA_TYPE_SPEAKER_F32, chunkBytes };
+            if (!send_two_buffers_audio(s, &hdr, sizeof(hdr), outFloat.data() + offset, chunkBytes)) {
+                sessionAlive.store(false);
+                return false;
+            }
+            lastPacketSentTime = std::chrono::steady_clock::now();
+            offset += kChunkSamples;
+        }
+        if (offset > 0) {
+            outFloat.erase(outFloat.begin(), outFloat.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+        return true;
+    }
+
     static bool maybe_send_audio_heartbeat(
         SOCKET s, std::atomic<bool>& sessionAlive,
         std::chrono::steady_clock::time_point& lastPacketSentTime
     ) {
         auto now = std::chrono::steady_clock::now();
         if ((now - lastPacketSentTime) >= std::chrono::milliseconds(500)) {
-            KdaHeader hb{ KDA1_MAGIC, 0, 0 };
+            KdaHeader hb{ KDA1_MAGIC, KDA_TYPE_HEARTBEAT, 0 };
             if (!send_all_audio(s, &hb, sizeof(hb))) {
                 sessionAlive.store(false);
                 return false;
@@ -1120,9 +1273,10 @@ private:
     }
 
     static void speaker_loopback_loop(
-        SOCKET s, ScopedAudioEndpointSwitch& epSwitch, bool mutePc,
+        SOCKET s, ScopedAudioEndpointSwitch& epSwitch, bool mutePc, bool preferFloat,
         std::atomic<bool>& sessionAlive, std::atomic<bool>& serverStop
     ) {
+        const char* wireTag = preferFloat ? "f32" : "s16";
         // Primary path (Windows 10 20H1+ / Windows 11): pre-volume, pre-mute Process Loopback
         while (sessionAlive.load() && !serverStop.load()) {
             winrt::com_ptr<IAudioClient> procClient;
@@ -1134,7 +1288,7 @@ private:
                 }
                 break; // Fall back to endpoint loopback on older Windows builds
             }
-            DESK2XR_LOG_INFO("[audio] Using Windows Process Loopback (pre-volume/pre-mute 48kHz stereo)");
+            DESK2XR_LOG_INFO("[audio] Using Windows Process Loopback (pre-volume/pre-mute 48kHz stereo, wire=%s)", wireTag);
             if (mutePc) {
                 epSwitch.enable_endpoint_mute_fallback();
             }
@@ -1144,7 +1298,9 @@ private:
             }
 
             std::vector<int16_t> outPcm;
+            std::vector<float> outFloat;
             outPcm.reserve(960 * 2);
+            outFloat.reserve(960 * 2);
             auto lastPacketSentTime = std::chrono::steady_clock::now();
             auto lastEpCheck = lastPacketSentTime;
             bool shouldExit = false;
@@ -1169,10 +1325,18 @@ private:
                         break;
                     }
                     bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !pData;
-                    append_pcm16_frames(pData, numFrames, silent, 48000, 2, true, outPcm);
-                    procCap->ReleaseBuffer(numFrames);
+                    bool flushed = false;
+                    if (preferFloat) {
+                        append_float32_frames(pData, numFrames, silent, 48000, 2, true, outFloat);
+                        procCap->ReleaseBuffer(numFrames);
+                        flushed = flush_audio_chunks_f32(s, outFloat, sessionAlive, lastPacketSentTime);
+                    } else {
+                        append_pcm16_frames(pData, numFrames, silent, 48000, 2, true, outPcm);
+                        procCap->ReleaseBuffer(numFrames);
+                        flushed = flush_audio_chunks(s, outPcm, sessionAlive, lastPacketSentTime);
+                    }
 
-                    if (!flush_audio_chunks(s, outPcm, sessionAlive, lastPacketSentTime)) {
+                    if (!flushed) {
                         shouldExit = true;
                         break;
                     }
@@ -1275,9 +1439,13 @@ private:
             CoTaskMemFree(wf);
 
             capClient->Start();
+            DESK2XR_LOG_INFO("[audio] Using endpoint loopback (%u Hz, %u ch, float=%d, wire=%s)",
+                             srcRate, static_cast<unsigned>(srcCh), isFloat ? 1 : 0, wireTag);
 
             std::vector<int16_t> outPcm;
+            std::vector<float> outFloat;
             outPcm.reserve(960 * 2); // 20ms @ 48kHz stereo
+            outFloat.reserve(960 * 2);
             auto lastEpCheck = std::chrono::steady_clock::now();
             auto lastPacketSentTime = lastEpCheck;
 
@@ -1320,10 +1488,18 @@ private:
                     }
 
                     bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !pData;
-                    append_pcm16_frames(pData, numFrames, silent, srcRate, srcCh, isFloat, outPcm);
-                    capService->ReleaseBuffer(numFrames);
+                    bool flushed = false;
+                    if (preferFloat) {
+                        append_float32_frames(pData, numFrames, silent, srcRate, srcCh, isFloat, outFloat);
+                        capService->ReleaseBuffer(numFrames);
+                        flushed = flush_audio_chunks_f32(s, outFloat, sessionAlive, lastPacketSentTime);
+                    } else {
+                        append_pcm16_frames(pData, numFrames, silent, srcRate, srcCh, isFloat, outPcm);
+                        capService->ReleaseBuffer(numFrames);
+                        flushed = flush_audio_chunks(s, outPcm, sessionAlive, lastPacketSentTime);
+                    }
 
-                    if (!flush_audio_chunks(s, outPcm, sessionAlive, lastPacketSentTime)) break;
+                    if (!flushed) break;
                     if (FAILED(capService->GetNextPacketSize(&pktFrames))) break;
                 }
                 if (!maybe_send_audio_heartbeat(s, sessionAlive, lastPacketSentTime)) break;

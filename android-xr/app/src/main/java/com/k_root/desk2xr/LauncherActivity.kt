@@ -276,7 +276,7 @@ open class LauncherActivity : AppCompatActivity() {
         XrViewShareController.cleanupStaleLeaseFile(this)
         val initVolPct = if (prefs.contains("audio_volume_pct")) {
             prefs.getInt("audio_volume_pct", 100)
-        } else {
+        } else if (prefs.contains("audio_boost_db")) {
             val migrated = when (prefs.getInt("audio_boost_db", 6)) {
                 12 -> 200
                 0 -> 100
@@ -284,6 +284,8 @@ open class LauncherActivity : AppCompatActivity() {
             }
             prefs.edit().putInt("audio_volume_pct", migrated).apply()
             migrated
+        } else {
+            100
         }
         AudioBridge.setVolumePercent(initVolPct)
         AudioBridge.setMicGainPercent(prefs.getInt("audio_mic_gain_pct", 100).coerceIn(0, 200))
