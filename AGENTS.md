@@ -67,6 +67,7 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AppI18n.kt`, `AppI18nModels.kt`, `AppI18nTranslations.kt` — 35-language UI strings split cleanly without large `data class` `copy$default` methods (avoiding Android DEX's 255-register limit)
 
 ### Docs, CI & Scripts
+- `agents/skills/*` & `.agents/skills.json` — Task-specific Agent Skills (`local-host-dev`, `release-and-privacy`); inspect their `SKILL.md` descriptions before local host builds/updates or release packaging
 - `README.md` & `docs/readme/README.*.md` — Keep top install quick-links and 3-step onboarding aligned when editing `README.md`
 - `scripts/Test-PrivacyCheck.ps1` — Mandatory PII/path/commit/binary check
 - `scripts/Package-Release.ps1`, `scripts/Update-VirtualDisplayDriver.ps1` — Release packaging & MttVDD setup helpers
