@@ -111,7 +111,7 @@ Home Space の視界を Windows 11 PC へそのまま配信・共有。OBS / Dis
 
 # 2. Android XR APK のビルド
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. リリース用 ZIP / APK の梱包 (dist/)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

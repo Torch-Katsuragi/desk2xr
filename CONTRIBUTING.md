@@ -19,7 +19,7 @@ Desk2XR へのコントリビュートに関心をお寄せいただきありが
 - Automated or AI-assisted PRs are welcome as long as they are tested and kept focused; see [`AGENTS.md`](AGENTS.md) for architecture invariants, repository layout, and build/test commands.
 - Please make sure your changes compile and pass empirical checks before opening a PR (unverified or non-compiling automated spam will be closed):
   - Windows Host builds cleanly via `.\host-windows\build.bat` and `.\host-windows\build\desk2xr-host.exe --self-test` exits `0` *(when touching `host-windows/`)*
-  - Android XR client builds cleanly via `gradle -p android-xr assembleDebug` *(when touching `android-xr/`)*
+  - Android XR client builds cleanly via `.\android-xr\gradlew.bat -p android-xr assembleDebug` (or `./android-xr/gradlew -p android-xr assembleDebug` on macOS/Linux) *(when touching `android-xr/`)*
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1` passes with zero machine-specific or personal identifiers
 
 ### Review, Re-Implementation & Contributor Credit
@@ -50,7 +50,7 @@ In addition, contributions must **not** include third-party copyleft-only code (
 - コーディング支援ツール・エージェントを併用した PR も歓迎します（構成図と設計規約は [`AGENTS.md`](AGENTS.md) を参照してください）。
 - ただし未検証・ビルド不能なスパム投稿を防ぐため、提出前に以下の実測確認を通過させてください:
   - Windows Host を変更した場合: `.\host-windows\build.bat` が通り、`.\host-windows\build\desk2xr-host.exe --self-test` が終了コード `0` で通過すること
-  - Android XR クライアントを変更した場合: `gradle -p android-xr assembleDebug` が通過すること
+  - Android XR クライアントを変更した場合: `.\android-xr\gradlew.bat -p android-xr assembleDebug`（macOS/Linux は `./android-xr/gradlew -p android-xr assembleDebug`）が通過すること
   - 共通: `pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1` が通過すること（個人情報・端末情報・ローカルパスの混入禁止）
 
 ### レビュー・再実装・クレジット方針

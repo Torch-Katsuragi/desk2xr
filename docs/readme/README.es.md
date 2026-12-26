@@ -108,7 +108,7 @@ Comparte tu vista de Home Space directamente en Windows 11: elige **`Desk2XR AUR
 
 # 2. Compilar el APK de Android XR
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. Empaquetar ZIP / APK en dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

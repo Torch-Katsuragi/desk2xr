@@ -108,7 +108,7 @@
 
 # 2. Сборка Android XR APK
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. Упаковка релиза в dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

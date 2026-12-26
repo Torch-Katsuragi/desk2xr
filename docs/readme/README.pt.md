@@ -108,7 +108,7 @@ Compartilhe sua visão do Home Space direto no Windows 11: escolha **`Desk2XR AU
 
 # 2. Compilar o APK Android XR
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. Empacotar arquivos de release em dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

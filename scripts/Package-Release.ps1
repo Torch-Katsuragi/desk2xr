@@ -98,7 +98,7 @@ if (Test-Path $SignedApk) {
     Copy-Item $SignedApk $OutApk -Force
     Write-Host "PACKAGED: $OutApk ($([Math]::Round((Get-Item $OutApk).Length / 1KB, 1)) KB)"
 } else {
-    Write-Host "NOTE: Signed release APK not found at $SignedApk (run gradle assembleRelease first if needed)."
+    Write-Host "NOTE: Signed release APK not found at $SignedApk (run .\android-xr\gradlew.bat -p android-xr assembleRelease first if needed)."
 }
 
 $SignedAab = Join-Path $RepoRoot "android-xr\app\build\outputs\bundle\release\app-release.aab"
@@ -107,5 +107,5 @@ if (Test-Path $SignedAab) {
     Copy-Item $SignedAab $OutAab -Force
     Write-Host "PACKAGED: $OutAab ($([Math]::Round((Get-Item $OutAab).Length / 1KB, 1)) KB)"
 } else {
-    Write-Host "NOTE: Signed release AAB not found at $SignedAab (run gradle bundleRelease first if needed)."
+    Write-Host "NOTE: Signed release AAB not found at $SignedAab (run .\android-xr\gradlew.bat -p android-xr bundleRelease first if needed)."
 }

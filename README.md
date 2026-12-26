@@ -111,7 +111,7 @@ Stream or demo what you see inside Home Space straight to a Windows 11 PC — se
 
 # 2. Build the Android XR APK
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. Package release ZIP / APK into dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

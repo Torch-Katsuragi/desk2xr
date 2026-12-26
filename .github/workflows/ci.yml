@@ -45,10 +45,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
       - name: Build Android XR Debug APK
-        run: gradle -p android-xr assembleDebug
+        working-directory: android-xr
+        run: ./gradlew assembleDebug
 
   build-macos-host:
     runs-on: macos-latest

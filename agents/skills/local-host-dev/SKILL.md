@@ -49,7 +49,7 @@ Confirm both `UserSessionPids` (`SessionId != 0`) and `Port 49152 Listen : True`
 
 # Android XR Debug APK build
 if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk" }
-gradle -p android-xr assembleDebug
+.\android-xr\gradlew.bat -p android-xr assembleDebug
 
 # Linux Host build + self-test + package (Ubuntu 24.04+)
 ./host-linux/package.sh

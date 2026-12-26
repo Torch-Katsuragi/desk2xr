@@ -84,7 +84,7 @@ Run relevant checks before submitting a PR:
 
 # 2. Android XR Debug APK build (set ANDROID_HOME to %LOCALAPPDATA%\Android\Sdk if unset)
 if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk" }
-gradle -p android-xr assembleDebug
+.\android-xr\gradlew.bat -p android-xr assembleDebug
 
 # 3. Linux Host build + self-test + package (on Ubuntu 24.04+)
 ./host-linux/package.sh

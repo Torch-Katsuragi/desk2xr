@@ -108,7 +108,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 
 # 2. 构建 Android XR APK
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. 打包发布产物到 dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

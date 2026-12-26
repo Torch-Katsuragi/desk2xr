@@ -108,7 +108,7 @@ Partagez ce que vous voyez dans Home Space directement sur Windows 11 : sélecti
 
 # 2. Compiler l'APK Android XR
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. Empaqueter la release dans dist/
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

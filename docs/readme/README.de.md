@@ -108,7 +108,7 @@ Teile deine Home-Space-Ansicht direkt auf einem Windows-11-PC: Wähle **`Desk2XR
 
 # 2. Android XR APK bauen
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. Release-Pakete in dist/ erzeugen
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1

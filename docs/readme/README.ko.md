@@ -108,7 +108,7 @@ Home Space 화면을 Windows 11 PC로 바로 송출하세요. OBS, Discord, Zoom
 
 # 2. Android XR APK 빌드
 cd android-xr
-gradle assembleDebug
+.\gradlew.bat assembleDebug
 
 # 3. 릴리스 ZIP / APK 패키징 (dist/)
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
