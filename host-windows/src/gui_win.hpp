@@ -41,6 +41,7 @@ constexpr UINT ID_TRAY_UPDATE_HOST  = 1007;
 constexpr UINT ID_TRAY_CHECK_UPDATE = 1008;
 constexpr UINT ID_TRAY_OPEN_LOG     = 1009;
 constexpr UINT ID_TRAY_ALLOW_LOCK   = 1010;
+constexpr UINT ID_TRAY_RELAY_NOTIF  = 1013;
 constexpr UINT ID_TRAY_SHOW_XRVIEW  = 1011;
 constexpr UINT ID_TRAY_STOP_XRVIEW  = 1012;
 
@@ -493,6 +494,11 @@ private:
             : L"Allow Lock Screen & UAC Control from XR";
         AppendMenuW(menu, MF_STRING | (m_srv.allow_lock_screen_input() ? MF_CHECKED : 0),
                     ID_TRAY_ALLOW_LOCK, allowLockLbl.c_str());
+        std::wstring relayNotifLbl = isJa
+            ? L"PC\u306E\u901A\u77E5\u3092XR\u3078\u8EE2\u9001"
+            : L"Forward PC Notifications to XR";
+        AppendMenuW(menu, MF_STRING | (m_srv.relay_notifications() ? MF_CHECKED : 0),
+                    ID_TRAY_RELAY_NOTIF, relayNotifLbl.c_str());
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
@@ -1103,6 +1109,10 @@ private:
             }
             case ID_TRAY_ALLOW_LOCK: {
                 m_srv.set_allow_lock_screen_input(!m_srv.allow_lock_screen_input());
+                break;
+            }
+            case ID_TRAY_RELAY_NOTIF: {
+                m_srv.set_relay_notifications(!m_srv.relay_notifications());
                 break;
             }
             case ID_TRAY_EXIT:

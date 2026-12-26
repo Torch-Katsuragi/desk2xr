@@ -7,102 +7,90 @@ import java.nio.FloatBuffer
 import kotlin.math.sqrt
 
 /**
- * Zero-allocation per-hand detector for an index-extended + thumb-middle pinch right-click
- * gesture in Full Space. Reads pose translations directly from [Hand.State.handJointsBuffer]
+ * Zero-allocation per-hand detector for Full Space finger-pinch gestures:
+ * - Index extended + thumb-middle pinch -> right-click
+ * - Index extended + thumb-ring pinch -> toggle native Soft KB
+ * Reads pose translations directly from [Hand.State.handJointsBuffer]
  * (`[qx, qy, qz, qw, tx, ty, tz]` per joint in meters).
  */
 internal class FullSpaceHandGestureDetector {
-    private var hasSeenOpen = false
-    private var latched = false
-    private var consecutiveEngageFrames = 0
-    private var lastFireUptimeMs = 0L
+    enum class GestureAction {
+        NONE,
+        MIDDLE_PINCH_RIGHT_CLICK,
+        RING_PINCH_SOFT_KB,
+    }
+
+    private var hasSeenMiddleOpen = false
+    private var middleLatched = false
+    private var middleConsecutiveFrames = 0
+    private var lastMiddleFireUptimeMs = 0L
+
+    private var hasSeenRingOpen = false
+    private var ringLatched = false
+    private var ringConsecutiveFrames = 0
+    private var lastRingFireUptimeMs = 0L
+
     private var trackingLostSinceUptimeMs = 0L
 
     fun reset() {
-        hasSeenOpen = false
-        latched = false
-        consecutiveEngageFrames = 0
+        hasSeenMiddleOpen = false
+        middleLatched = false
+        middleConsecutiveFrames = 0
+        hasSeenRingOpen = false
+        ringLatched = false
+        ringConsecutiveFrames = 0
         trackingLostSinceUptimeMs = 0L
     }
 
-    fun onHandState(state: Hand.State, nowUptimeMs: Long): Boolean {
+    fun onHandState(state: Hand.State, nowUptimeMs: Long): Boolean =
+        onHandStateAction(state, nowUptimeMs) == GestureAction.MIDDLE_PINCH_RIGHT_CLICK
+
+    fun onHandStateAction(state: Hand.State, nowUptimeMs: Long): GestureAction {
         if (state.trackingState != TrackingState.TRACKING) {
-            consecutiveEngageFrames = 0
+            middleConsecutiveFrames = 0
+            ringConsecutiveFrames = 0
             if (trackingLostSinceUptimeMs == 0L) {
                 trackingLostSinceUptimeMs = nowUptimeMs
             } else if (nowUptimeMs - trackingLostSinceUptimeMs > TRACKING_LOSS_RESET_MS) {
-                latched = false
-                hasSeenOpen = false
+                middleLatched = false
+                hasSeenMiddleOpen = false
+                ringLatched = false
+                hasSeenRingOpen = false
             }
-            return false
+            return GestureAction.NONE
         }
         trackingLostSinceUptimeMs = 0L
 
         val buf = state.handJointsBuffer
         if (buf.limit() < MIN_BUFFER_FLOATS) {
-            consecutiveEngageFrames = 0
-            return false
+            middleConsecutiveFrames = 0
+            ringConsecutiveFrames = 0
+            return GestureAction.NONE
         }
 
-        val wristX: Float
-        val wristY: Float
-        val wristZ: Float
-        val thumbX: Float
-        val thumbY: Float
-        val thumbZ: Float
-        val idxMetaX: Float
-        val idxMetaY: Float
-        val idxMetaZ: Float
-        val idxProxX: Float
-        val idxProxY: Float
-        val idxProxZ: Float
-        val idxInterX: Float
-        val idxInterY: Float
-        val idxInterZ: Float
-        val idxDistX: Float
-        val idxDistY: Float
-        val idxDistZ: Float
-        val idxTipX: Float
-        val idxTipY: Float
-        val idxTipZ: Float
-        val midTipX: Float
-        val midTipY: Float
-        val midTipZ: Float
+        val wristX: Float; val wristY: Float; val wristZ: Float
+        val thumbX: Float; val thumbY: Float; val thumbZ: Float
+        val idxMetaX: Float; val idxMetaY: Float; val idxMetaZ: Float
+        val idxProxX: Float; val idxProxY: Float; val idxProxZ: Float
+        val idxInterX: Float; val idxInterY: Float; val idxInterZ: Float
+        val idxDistX: Float; val idxDistY: Float; val idxDistZ: Float
+        val idxTipX: Float; val idxTipY: Float; val idxTipZ: Float
+        val midTipX: Float; val midTipY: Float; val midTipZ: Float
+        val ringTipX: Float; val ringTipY: Float; val ringTipZ: Float
         try {
-            wristX = readX(buf, OFF_WRIST)
-            wristY = readY(buf, OFF_WRIST)
-            wristZ = readZ(buf, OFF_WRIST)
-
-            thumbX = readX(buf, OFF_THUMB_TIP)
-            thumbY = readY(buf, OFF_THUMB_TIP)
-            thumbZ = readZ(buf, OFF_THUMB_TIP)
-
-            idxMetaX = readX(buf, OFF_INDEX_METACARPAL)
-            idxMetaY = readY(buf, OFF_INDEX_METACARPAL)
-            idxMetaZ = readZ(buf, OFF_INDEX_METACARPAL)
-
-            idxProxX = readX(buf, OFF_INDEX_PROXIMAL)
-            idxProxY = readY(buf, OFF_INDEX_PROXIMAL)
-            idxProxZ = readZ(buf, OFF_INDEX_PROXIMAL)
-
-            idxInterX = readX(buf, OFF_INDEX_INTERMEDIATE)
-            idxInterY = readY(buf, OFF_INDEX_INTERMEDIATE)
-            idxInterZ = readZ(buf, OFF_INDEX_INTERMEDIATE)
-
-            idxDistX = readX(buf, OFF_INDEX_DISTAL)
-            idxDistY = readY(buf, OFF_INDEX_DISTAL)
-            idxDistZ = readZ(buf, OFF_INDEX_DISTAL)
-
-            idxTipX = readX(buf, OFF_INDEX_TIP)
-            idxTipY = readY(buf, OFF_INDEX_TIP)
-            idxTipZ = readZ(buf, OFF_INDEX_TIP)
-
-            midTipX = readX(buf, OFF_MIDDLE_TIP)
-            midTipY = readY(buf, OFF_MIDDLE_TIP)
-            midTipZ = readZ(buf, OFF_MIDDLE_TIP)
+            wristX = readX(buf, OFF_WRIST); wristY = readY(buf, OFF_WRIST); wristZ = readZ(buf, OFF_WRIST)
+            thumbX = readX(buf, OFF_THUMB_TIP); thumbY = readY(buf, OFF_THUMB_TIP); thumbZ = readZ(buf, OFF_THUMB_TIP)
+            idxMetaX = readX(buf, OFF_INDEX_METACARPAL); idxMetaY = readY(buf, OFF_INDEX_METACARPAL); idxMetaZ = readZ(buf, OFF_INDEX_METACARPAL)
+            idxProxX = readX(buf, OFF_INDEX_PROXIMAL); idxProxY = readY(buf, OFF_INDEX_PROXIMAL); idxProxZ = readZ(buf, OFF_INDEX_PROXIMAL)
+            idxInterX = readX(buf, OFF_INDEX_INTERMEDIATE); idxInterY = readY(buf, OFF_INDEX_INTERMEDIATE); idxInterZ = readZ(buf, OFF_INDEX_INTERMEDIATE)
+            idxDistX = readX(buf, OFF_INDEX_DISTAL); idxDistY = readY(buf, OFF_INDEX_DISTAL); idxDistZ = readZ(buf, OFF_INDEX_DISTAL)
+            idxTipX = readX(buf, OFF_INDEX_TIP); idxTipY = readY(buf, OFF_INDEX_TIP); idxTipZ = readZ(buf, OFF_INDEX_TIP)
+            midTipX = readX(buf, OFF_MIDDLE_TIP); midTipY = readY(buf, OFF_MIDDLE_TIP); midTipZ = readZ(buf, OFF_MIDDLE_TIP)
+            ringTipX = readX(buf, OFF_RING_TIP); ringTipY = readY(buf, OFF_RING_TIP); ringTipZ = readZ(buf, OFF_RING_TIP)
         } catch (_: RuntimeException) {
-            consecutiveEngageFrames = 0
-            return false
+            middleConsecutiveFrames = 0
+            ringConsecutiveFrames = 0
+            return GestureAction.NONE
         }
 
         if (!wristX.isFinite() || !wristY.isFinite() || !wristZ.isFinite() ||
@@ -112,10 +100,12 @@ internal class FullSpaceHandGestureDetector {
             !idxInterX.isFinite() || !idxInterY.isFinite() || !idxInterZ.isFinite() ||
             !idxDistX.isFinite() || !idxDistY.isFinite() || !idxDistZ.isFinite() ||
             !idxTipX.isFinite() || !idxTipY.isFinite() || !idxTipZ.isFinite() ||
-            !midTipX.isFinite() || !midTipY.isFinite() || !midTipZ.isFinite()
+            !midTipX.isFinite() || !midTipY.isFinite() || !midTipZ.isFinite() ||
+            !ringTipX.isFinite() || !ringTipY.isFinite() || !ringTipZ.isFinite()
         ) {
-            consecutiveEngageFrames = 0
-            return false
+            middleConsecutiveFrames = 0
+            ringConsecutiveFrames = 0
+            return GestureAction.NONE
         }
 
         val indexBoneLen =
@@ -123,22 +113,24 @@ internal class FullSpaceHandGestureDetector {
                 dist(idxInterX, idxInterY, idxInterZ, idxDistX, idxDistY, idxDistZ) +
                 dist(idxDistX, idxDistY, idxDistZ, idxTipX, idxTipY, idxTipZ)
         if (indexBoneLen !in MIN_INDEX_BONE_LEN_M..MAX_INDEX_BONE_LEN_M) {
-            consecutiveEngageFrames = 0
-            return false
+            middleConsecutiveFrames = 0
+            ringConsecutiveFrames = 0
+            return GestureAction.NONE
         }
 
         val middleThumbDist = dist(midTipX, midTipY, midTipZ, thumbX, thumbY, thumbZ)
+        val ringThumbDist = dist(ringTipX, ringTipY, ringTipZ, thumbX, thumbY, thumbZ)
         val indexThumbDist = dist(idxTipX, idxTipY, idxTipZ, thumbX, thumbY, thumbZ)
 
         if (middleThumbDist >= OPEN_RELEASE_DIST_M) {
-            hasSeenOpen = true
-            latched = false
-            consecutiveEngageFrames = 0
-            return false
+            hasSeenMiddleOpen = true
+            middleLatched = false
+            middleConsecutiveFrames = 0
         }
-
-        if (latched || !hasSeenOpen) {
-            return false
+        if (ringThumbDist >= OPEN_RELEASE_DIST_M) {
+            hasSeenRingOpen = true
+            ringLatched = false
+            ringConsecutiveFrames = 0
         }
 
         val indexSpan = dist(idxProxX, idxProxY, idxProxZ, idxTipX, idxTipY, idxTipZ)
@@ -168,20 +160,42 @@ internal class FullSpaceHandGestureDetector {
                 idxWristDist >= midWristDist + MIN_INDEX_REACH_ADVANTAGE_M &&
                 indexThumbDist >= minIndexThumbSep
 
-        if (indexExtendedOk && middleThumbDist <= PINCH_CLOSE_DIST_M) {
-            consecutiveEngageFrames++
-            if (consecutiveEngageFrames >= REQUIRED_CONSECUTIVE_FRAMES &&
-                (nowUptimeMs - lastFireUptimeMs) >= FIRE_COOLDOWN_MS
+        // 1. Index extended + middle pinch -> right click
+        if (!middleLatched && hasSeenMiddleOpen && indexExtendedOk && middleThumbDist <= PINCH_CLOSE_DIST_M) {
+            middleConsecutiveFrames++
+            if (middleConsecutiveFrames >= REQUIRED_CONSECUTIVE_FRAMES &&
+                (nowUptimeMs - lastMiddleFireUptimeMs) >= FIRE_COOLDOWN_MS
             ) {
-                latched = true
-                consecutiveEngageFrames = 0
-                lastFireUptimeMs = nowUptimeMs
-                return true
+                middleLatched = true
+                middleConsecutiveFrames = 0
+                lastMiddleFireUptimeMs = nowUptimeMs
+                return GestureAction.MIDDLE_PINCH_RIGHT_CLICK
             }
         } else {
-            consecutiveEngageFrames = 0
+            middleConsecutiveFrames = 0
         }
-        return false
+
+        // 2. Index extended + ring pinch (middle open) -> toggle native Soft KB
+        val ringIndexOk =
+            straightRatio >= MIN_INDEX_STRAIGHT_RATIO &&
+                cosMcp >= MIN_MCP_ALIGNMENT_COS &&
+                indexThumbDist >= minIndexThumbSep &&
+                middleThumbDist >= OPEN_RELEASE_DIST_M
+        if (!ringLatched && hasSeenRingOpen && ringIndexOk && ringThumbDist <= PINCH_CLOSE_DIST_M) {
+            ringConsecutiveFrames++
+            if (ringConsecutiveFrames >= REQUIRED_CONSECUTIVE_FRAMES &&
+                (nowUptimeMs - lastRingFireUptimeMs) >= RING_FIRE_COOLDOWN_MS
+            ) {
+                ringLatched = true
+                ringConsecutiveFrames = 0
+                lastRingFireUptimeMs = nowUptimeMs
+                return GestureAction.RING_PINCH_SOFT_KB
+            }
+        } else {
+            ringConsecutiveFrames = 0
+        }
+
+        return GestureAction.NONE
     }
 
     private companion object {
@@ -198,8 +212,9 @@ internal class FullSpaceHandGestureDetector {
         val OFF_INDEX_DISTAL = HandJointType.INDEX_DISTAL.ordinal * FLOATS_PER_POSE
         val OFF_INDEX_TIP = HandJointType.INDEX_TIP.ordinal * FLOATS_PER_POSE
         val OFF_MIDDLE_TIP = HandJointType.MIDDLE_TIP.ordinal * FLOATS_PER_POSE
+        val OFF_RING_TIP = HandJointType.RING_TIP.ordinal * FLOATS_PER_POSE
 
-        val MIN_BUFFER_FLOATS = (HandJointType.MIDDLE_TIP.ordinal + 1) * FLOATS_PER_POSE
+        val MIN_BUFFER_FLOATS = (HandJointType.RING_TIP.ordinal + 1) * FLOATS_PER_POSE
 
         const val MIN_INDEX_BONE_LEN_M = 0.040f
         const val MAX_INDEX_BONE_LEN_M = 0.140f
@@ -211,6 +226,7 @@ internal class FullSpaceHandGestureDetector {
         const val MIN_INDEX_THUMB_SEP_M = 0.040f
         const val REQUIRED_CONSECUTIVE_FRAMES = 2
         const val FIRE_COOLDOWN_MS = 280L
+        const val RING_FIRE_COOLDOWN_MS = 450L
         const val TRACKING_LOSS_RESET_MS = 180L
 
         fun readX(buf: FloatBuffer, base: Int): Float = buf.get(base + POS_X_OFFSET)

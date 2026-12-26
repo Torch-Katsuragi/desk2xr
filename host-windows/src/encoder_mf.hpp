@@ -223,6 +223,7 @@ public:
         m_isHardware = false;
         m_isHevc = false;
         m_isAv1 = false;
+        m_inPolishMode = false;
     }
 
     bool is_hardware() const { return m_isHardware; }
@@ -246,6 +247,7 @@ public:
     bool reconfigure_bitrate_fps(uint32_t newBitrate, uint32_t newFps) {
         m_bitrate = std::max<uint32_t>(1000000u, newBitrate);
         m_fps = std::max<uint32_t>(1u, newFps);
+        m_inPolishMode = false;
         if (!m_codecApi) return false;
         VARIANT v{};
         VariantInit(&v);
@@ -256,6 +258,13 @@ public:
         v.vt = VT_UI4;
         v.ulVal = m_bitrate;
         return SUCCEEDED(m_codecApi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v));
+    }
+
+    bool set_polish_mode(bool /*polish*/) {
+        // Intel QSV / Media Foundation dynamic bitrate mutations destabilize RC/chroma QP
+        // during blinking-cursor stillness; keep encoder RC steady and rely on 0 Mbps idle stop.
+        m_inPolishMode = false;
+        return false;
     }
 
     bool encode_bgra(ID3D11Texture2D* bgraTex, uint32_t texW, uint32_t texH,
@@ -1090,6 +1099,7 @@ private:
     bool m_isHevc = false;
     bool m_isAv1 = false;
     bool m_broadcastMode = false;
+    bool m_inPolishMode = false;
     uint32_t m_framesSinceKey = 0;
     bool m_gpuNv12Allowed = true;
     OstFusedGpuProcessor m_ostProc;

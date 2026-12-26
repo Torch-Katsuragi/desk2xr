@@ -24,9 +24,33 @@ class HandGestureSettingsStrings(
     val holdRightClickTitle: String = "Pinch-Hold Right-Click (Mouse Mode)",
     val holdRightClickSummary: String = "In Mouse Mode, holding a bare-hand pinch still for 0.55s triggers a right-click (moving starts a drag)",
     val fullSpaceMiddlePinchTitle: String = "Index-Up + Middle-Pinch Right-Click (Full Space)",
-    val fullSpaceMiddlePinchSummaryOn: String = "In Full Space, keep your index finger straight and pinch thumb + middle finger to right-click instantly",
+    val fullSpaceMiddlePinchSummaryOn: String = "In Full Space, keep index straight: middle-pinch right-clicks, ring-pinch opens XR keyboard",
     val fullSpaceMiddlePinchSummaryNeedPerm: String = "Requires Hand Tracking permission — tap to enable for Full Space",
     val handTrackingPermDeniedToast: String = "Hand Tracking permission is required for Full Space middle-pinch right-click",
+)
+
+class NotificationRelaySettingsStrings(
+    val secNotifications: String = "PC Notification Relay",
+    val channelName: String = "PC Notifications",
+    val relayTitle: String = "Forward PC Notifications to This Device",
+    val relaySummary: String = "Shows new toast notifications from connected PCs as silent Desk2XR notifications",
+    val relayNeedPermSummary: String = "Notification permission is required — tap to enable",
+)
+
+class KeyboardPassthroughSettingsStrings(
+    val autoSoftKbTitle: String = "Auto-Show XR Keyboard on Text Box Pinch",
+    val autoSoftKbSummary: String = "Opens Android XR's built-in keyboard when pinching an editable text box on PC (mouse clicks do not trigger it)",
+    val btEvgrabTitle: String = "BT Keyboard Full Passthrough (Dev Mode)",
+    val btEvgrabSummary: String = "When Developer Mode is ON, exclusively captures external Bluetooth keyboards so Win/Alt+Tab/IME keys pass directly to the PC (Ctrl+Alt+Shift+Q releases)",
+    val btWinRemapTitle: String = "Win Key Remap (No Dev Mode Fallback)",
+    val btWinRemapOff: String = "Off",
+    val btWinRemapRightCtrl: String = "Right Ctrl -> Win",
+    val btWinRemapCapsLock: String = "CapsLock -> Win",
+    val btAltTabFallbackTitle: String = "Ctrl+Alt+Tab / Remapped Win+Tab Switcher",
+    val btAltTabFallbackSummary: String = "Triggers PC Alt+Tab switcher even when OS intercepts Alt+Tab or Win+Tab without Developer Mode",
+    val fullSpaceSecPerf: String = "Full Space Display & Efficiency",
+    val fullSpaceOffViewFpsTitle: String = "Auto-Throttle Off-View Monitor FPS",
+    val fullSpaceOffViewFpsSummary: String = "Lowers frame rate for monitors outside your field of view in Full Space (32–55° -> 24 fps, >55° -> 10 fps)",
 )
 
 class SetupWizardStrings(

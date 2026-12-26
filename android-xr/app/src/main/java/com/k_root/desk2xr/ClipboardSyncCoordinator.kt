@@ -221,6 +221,9 @@ object ClipboardSyncCoordinator {
                         for (ep in endpoints) {
                             try {
                                 val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
+                                HostNotificationRelay.onHostPing(
+                                    app, ep.hostKey, ep.ip, ep.port, ep.token, st.notifSeq, st.hostName
+                                )
                                 if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
                                     polled.add(ep to st)
                                 }
@@ -532,6 +535,11 @@ object ClipboardSyncCoordinator {
             ioExecutor.execute {
                 try {
                     val st = Desk2XRProtocol.pingHost(ep.ip, ep.port, ep.token)
+                    appCtx?.let { ctx ->
+                        HostNotificationRelay.onHostPing(
+                            ctx, ep.hostKey, ep.ip, ep.port, ep.token, st.notifSeq, st.hostName
+                        )
+                    }
                     if (st.clipHash.isNotEmpty() && st.clipKind != "none") {
                         handleRemoteMeta(ep, st.clipKind, st.clipHash, isInstantPush = false, filesBytes = st.clipFilesBytes)
                     }

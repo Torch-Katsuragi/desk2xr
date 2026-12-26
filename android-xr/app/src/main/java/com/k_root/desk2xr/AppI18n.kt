@@ -118,6 +118,12 @@ object AppI18n {
     fun handGestureSettings(context: Context? = null): HandGestureSettingsStrings =
         if (resolvedCode(context) == "ja") jaHandGestureSettingsStrings else enHandGestureSettingsStrings
 
+    fun notificationRelaySettings(context: Context? = null): NotificationRelaySettingsStrings =
+        if (resolvedCode(context) == "ja") jaNotificationRelaySettingsStrings else enNotificationRelaySettingsStrings
+
+    fun keyboardPassthroughSettings(context: Context? = null): KeyboardPassthroughSettingsStrings =
+        if (resolvedCode(context) == "ja") jaKeyboardPassthroughSettingsStrings else enKeyboardPassthroughSettingsStrings
+
     fun s(context: Context? = null): AppStrings {
         val code = resolvedCode(context)
         return AppI18nTranslations.tables[code] ?: AppI18nTranslations.enStrings

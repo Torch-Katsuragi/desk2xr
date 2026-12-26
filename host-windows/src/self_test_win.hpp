@@ -30,6 +30,7 @@
 #include "display_ctrl.hpp"
 #include "vdd_config_win.hpp"
 #include "clipboard_win.hpp"
+#include "notification_watch_win.hpp"
 #include "window_tools_win.hpp"
 #include "shell_taskbar_win.hpp"
 #include "cursor_vis_win.hpp"
@@ -416,6 +417,12 @@ inline int run_self_test() {
         return 9;
     }
     std::printf("PASS [adb]: ADB discovery, XR serial filter, and pair validation verified\n");
+
+    if (!BtEvdevGrabSession::run_self_tests()) {
+        std::fprintf(stderr, "FAIL [bt_evgrab]: getevent parser / evdev keymap self-test failed\n");
+        return 9;
+    }
+    std::printf("PASS [bt_evgrab]: getevent external keyboard filter and Linux->Win VK mapping verified\n");
 
     // Aspect-ratio adaptation & density-tier preservation self-tests
     {
@@ -3595,6 +3602,265 @@ inline int run_self_test() {
             return 106;
         }
         std::printf("PASS [TouchFallbackGestureCharacterization]: tap left, 550ms proactive/release right-click, scroll, and drag transitions verified\n");
+    }
+
+    // Stillness polish + zero-idle keepalive state machine
+    {
+        using Clock = std::chrono::steady_clock;
+        auto t0 = Clock::now();
+        // High-bitrate (>=20 Mbps LAN/USB): skip polish and enter 0 Mbps deep idle directly
+        StillnessPolishController hi;
+        hi.reset(t0, false);
+        if (hi.is_deep_idle() || hi.evaluate_idle(t0 + std::chrono::milliseconds(349), StreamAbrController::TIER_LAN, false, 50000000u) != StillnessPolishController::IdleAction::Wait) {
+            std::fprintf(stderr, "FAIL [idle_polish]: high-bitrate LAN triggered early\n");
+            return 107;
+        }
+        if (hi.evaluate_idle(t0 + std::chrono::milliseconds(350), StreamAbrController::TIER_LAN, false, 50000000u) != StillnessPolishController::IdleAction::Wait ||
+            !hi.is_deep_idle()) {
+            std::fprintf(stderr, "FAIL [idle_polish]: high-bitrate LAN did not skip polish into deep idle\n");
+            return 107;
+        }
+        hi.note_socket_write(t0 + std::chrono::milliseconds(350));
+        if (hi.evaluate_idle(t0 + std::chrono::milliseconds(2149), StreamAbrController::TIER_LAN, false, 50000000u) != StillnessPolishController::IdleAction::Wait) {
+            std::fprintf(stderr, "FAIL [idle_polish]: keepalive triggered before 1800ms\n");
+            return 107;
+        }
+        if (hi.evaluate_idle(t0 + std::chrono::milliseconds(2150), StreamAbrController::TIER_LAN, false, 50000000u) != StillnessPolishController::IdleAction::SendKeepalive) {
+            std::fprintf(stderr, "FAIL [idle_polish]: keepalive did not fire at 1800ms\n");
+            return 107;
+        }
+        hi.on_motion(t0 + std::chrono::milliseconds(2200), false);
+        if (hi.is_deep_idle() || hi.polish_remaining() != 1u) {
+            std::fprintf(stderr, "FAIL [idle_polish]: motion did not reset state\n");
+            return 107;
+        }
+
+        // Low-bitrate (<20 Mbps WAN): fire 1 polish shot after 400ms then enter deep idle
+        StillnessPolishController wan;
+        wan.reset(t0, true);
+        if (wan.evaluate_idle(t0 + std::chrono::milliseconds(399), StreamAbrController::TIER_TAILSCALE_DIRECT, true, 4000000u) != StillnessPolishController::IdleAction::Wait) {
+            std::fprintf(stderr, "FAIL [idle_polish]: WAN polish triggered early\n");
+            return 107;
+        }
+        if (wan.evaluate_idle(t0 + std::chrono::milliseconds(400), StreamAbrController::TIER_TAILSCALE_DIRECT, true, 4000000u) != StillnessPolishController::IdleAction::SendPolishFrame ||
+            !wan.is_deep_idle() || wan.polish_remaining() != 0u) {
+            std::fprintf(stderr, "FAIL [idle_polish]: WAN single polish failed to enter deep idle\n");
+            return 107;
+        }
+        std::printf("PASS [idle_polish]: 50Mbps skip-polish, 350ms/400ms WAN single polish, 1800ms keepalive, and motion reset verified\n");
+    }
+
+    // Windows notification XML parser, AUMID formatter, and ring buffer
+    {
+        std::string title, body;
+        const std::string xml =
+            "<toast><visual><binding template=\"ToastGeneric\">"
+            "<text>Build &amp; Test &lt;OK&gt;</text>"
+            "<text><![CDATA[Line 1 \"quoted\"]]></text>"
+            "<text>Star &#x2605; done</text>"
+            "<text placement=\"attribution\">via Mail</text>"
+            "</binding></visual>"
+            "<actions><action content=\"Ignore me\"/></actions></toast>";
+        if (!parse_wpn_toast_xml(xml, title, body) ||
+            title != "Build & Test <OK>" ||
+            body != "Line 1 \"quoted\"\nStar \xE2\x98\x85 done") {
+            std::fprintf(stderr, "FAIL [notif_watch]: XML parse mismatch title=[%s] body=[%s]\n",
+                         title.c_str(), body.c_str());
+            return 108;
+        }
+        std::string eTitle, eBody;
+        if (parse_wpn_toast_xml("<toast><visual><binding></binding></visual></toast>", eTitle, eBody) ||
+            parse_wpn_toast_xml("", eTitle, eBody)) {
+            std::fprintf(stderr, "FAIL [notif_watch]: empty XML should return false\n");
+            return 108;
+        }
+        bool isSelf = false;
+        if (format_wpn_primary_id_display_name("C:\\Apps\\Slack.exe", &isSelf) != "Slack" || isSelf) {
+            std::fprintf(stderr, "FAIL [notif_watch]: Win32 path formatting failed\n");
+            return 108;
+        }
+        if (format_wpn_primary_id_display_name("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", &isSelf) != "Windows Terminal" || isSelf) {
+            std::fprintf(stderr, "FAIL [notif_watch]: UWP AUMID formatting failed\n");
+            return 108;
+        }
+        format_wpn_primary_id_display_name("com.k_root.Desk2XRHost", &isSelf);
+        if (!isSelf) {
+            std::fprintf(stderr, "FAIL [notif_watch]: self Desk2XR detection failed\n");
+            return 108;
+        }
+        NotificationRingBuffer rb;
+        for (int i = 0; i < 70; ++i) {
+            HostToastNotification n;
+            n.id = i;
+            n.title = "T" + std::to_string(i);
+            rb.push(std::move(n));
+        }
+        uint64_t latest = 0;
+        auto all = rb.poll_since(0, latest);
+        if (latest != 70u || all.size() != NotificationRingBuffer::kMaxItems || all.front().seq != 7u) {
+            std::fprintf(stderr, "FAIL [notif_watch]: ring buffer eviction/seq mismatch latest=%llu size=%zu\n",
+                         static_cast<unsigned long long>(latest), all.size());
+            return 108;
+        }
+        auto tail = rb.poll_since(68, latest);
+        if (tail.size() != 2u || tail[0].seq != 69u || tail[1].seq != 70u) {
+            std::fprintf(stderr, "FAIL [notif_watch]: ring buffer poll_since mismatch size=%zu\n", tail.size());
+            return 108;
+        }
+        std::printf("PASS [notif_watch]: toast XML entities/CDATA/attribution, AUMID formatting, self-filter, and cap-64 ring verified\n");
+    }
+
+    if (!is_ime_candidate_window_class(L"GoogleJapaneseInputCandidateWindow") ||
+        !is_ime_candidate_window_class(L"ATOKCandidateWnd") ||
+        !is_ime_candidate_window_class(L"MSCTFIME UI") ||
+        !is_ime_candidate_window_class(L"CandUI") ||
+        is_ime_candidate_window_class(L"Chrome_WidgetWin_1") ||
+        is_ime_candidate_window_class(L"Notepad")) {
+        std::fprintf(stderr, "FAIL [ime_cand]: IME candidate class filter mismatch\n");
+        return 109;
+    }
+    if (!is_ime_overlay_process_lower("textinputhost.exe") ||
+        !is_ime_overlay_process_lower("ctfmon.exe") ||
+        !is_ime_overlay_process_lower("googleimeja.exe") ||
+        is_ime_overlay_process_lower("explorer.exe") ||
+        is_ime_overlay_process_lower("antigravity.exe") ||
+        is_ime_overlay_process_lower("notepad.exe")) {
+        std::fprintf(stderr, "FAIL [ime_cand]: IME overlay process filter mismatch\n");
+        return 109;
+    }
+    if (shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Xaml_WindowedPopupClass", "textinputhost.exe") ||
+        shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Xaml_WindowedPopupClass", "notepad.exe") ||
+        !shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Xaml_WindowedPopupClass", "explorer.exe") ||
+        !shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Xaml_WindowedPopupClass", "shellexperiencehost.exe") ||
+        !shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Xaml_WindowedPopupClass", "startmenuexperiencehost.exe") ||
+        shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Windows.UI.Core.CoreWindow", "textinputhost.exe") ||
+        !shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"Windows.UI.Core.CoreWindow", "searchhost.exe") ||
+        shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"#32768", "textinputhost.exe") ||
+        !shell_taskbar_detail::is_allowed_shell_flyout_window_process(L"#32768", "steam.exe")) {
+        std::fprintf(stderr, "FAIL [ime_cand]: shell flyout process filter mismatch\n");
+        return 109;
+    }
+    {
+        const RECT fullBounds{ 0, 0, 2560, 1600 };
+        const std::vector<RECT> candRaw{
+            RECT{ 1000, 1000, 1120, 1036 },
+            RECT{ 1000, 1040, 1360, 1180 },
+            RECT{ 0, 0, 2560, 1600 }
+        };
+        const auto m1 = merge_ime_popup_rects(candRaw, fullBounds, 2560, 1600, 14, 32);
+        if (m1.size() != 1 || m1[0].right < 1360 + 14 || m1[0].left > 1000 - 14 ||
+            m1[0].top > 1000 - 14 || m1[0].bottom < 1180 + 14) {
+            std::fprintf(stderr, "FAIL [ime_cand]: merge_ime_popup_rects cand merge size=%zu\n", m1.size());
+            return 109;
+        }
+        const std::vector<RECT> candNearDict{
+            RECT{ 1000, 1000, 1360, 1180 },
+            RECT{ 680, 1010, 982, 1276 }
+        };
+        const auto m2 = merge_ime_popup_rects(candNearDict, fullBounds, 2560, 1600, 14, 32);
+        if (m2.size() != 1 || m2[0].left > 680 - 14 || m2[0].right < 1360 + 14) {
+            std::fprintf(stderr, "FAIL [ime_cand]: merge_ime_popup_rects near dict merge size=%zu\n", m2.size());
+            return 109;
+        }
+        const std::vector<RECT> candFarDict{
+            RECT{ 1000, 1000, 1360, 1180 },
+            RECT{ 620, 1010, 940, 1276 }
+        };
+        const auto m3 = merge_ime_popup_rects(candFarDict, fullBounds, 2560, 1600, 14, 32);
+        if (m3.size() != 2) {
+            std::fprintf(stderr, "FAIL [ime_cand]: merge_ime_popup_rects far dict split size=%zu\n", m3.size());
+            return 109;
+        }
+    }
+    if (should_use_uia_for_text_input_host_window(L"Xaml_WindowedPopupClass", 301, 429, 2560, 1600) ||
+        should_use_uia_for_text_input_host_window(L"ApplicationFrameWindow", 202, 449, 2560, 1600) ||
+        should_use_uia_for_text_input_host_window(L"Windows.UI.Core.CoreWindow", 450, 500, 2560, 1600) ||
+        !should_use_uia_for_text_input_host_window(L"Windows.UI.Core.CoreWindow", 2560, 1600, 2560, 1600) ||
+        !should_use_uia_for_text_input_host_window(L"Windows.UI.Core.CoreWindow", 2048, 1280, 2560, 1600)) {
+        std::fprintf(stderr, "FAIL [ime_cand]: should_use_uia_for_text_input_host_window mismatch\n");
+        return 109;
+    }
+    if (!is_ime_input_app_aumid_lower(L"microsoftwindows.client.cbs_cw5n1h2txyewy!inputapp") ||
+        is_ime_input_app_aumid_lower(L"microsoftwindows.client.cbs_cw5n1h2txyewy!startmenu") ||
+        is_ime_input_app_aumid_lower(L"microsoft.windowscalculator_8wekyb3d8bbwe!app") ||
+        is_ime_input_app_aumid_lower(L"") ||
+        is_ime_input_app_frame_window(GetDesktopWindow())) {
+        std::fprintf(stderr, "FAIL [ime_cand]: InputApp AUMID/frame filter mismatch\n");
+        return 109;
+    }
+    {
+        std::vector<HWND> fwxWins;
+        HWND prev = nullptr;
+        HWND cur = FindWindowExW(nullptr, nullptr, nullptr, nullptr);
+        for (int i = 0; i < 1024 && cur && cur != prev; ++i) {
+            fwxWins.push_back(cur);
+            prev = cur;
+            cur = FindWindowExW(nullptr, cur, nullptr, nullptr);
+        }
+        bool anyMissing = false;
+        HWND topCur = GetTopWindow(nullptr);
+        for (int i = 0; i < 512 && topCur; ++i, topCur = GetWindow(topCur, GW_HWNDNEXT)) {
+            if (!IsWindow(topCur)) continue;
+            if (std::find(fwxWins.begin(), fwxWins.end(), topCur) == fwxWins.end()) {
+                anyMissing = true;
+                break;
+            }
+        }
+        if (fwxWins.empty() || anyMissing) {
+            std::fprintf(stderr, "FAIL [ime_cand]: FindWindowExW enumeration empty=%zu missing=%d\n",
+                         fwxWins.size(), anyMissing ? 1 : 0);
+            return 109;
+        }
+    }
+    std::printf("PASS [ime_cand]: IME candidate class/process filter, immersive FindWindowExW, UIA heuristic, and rect merging verified\n");
+
+    {
+        auto chk = [](const UiaFocusTraits& tr, bool want, const char* label) -> bool {
+            std::string r;
+            bool got = classify_uia_editable_focus(tr, &r);
+            if (got != want) {
+                std::fprintf(stderr, "FAIL [editable_focus]: %s got=%d want=%d reason=%s\n",
+                             label, got ? 1 : 0, want ? 1 : 0, r.c_str());
+                return false;
+            }
+            return true;
+        };
+        UiaFocusTraits tEdit; tEdit.controlType = UIA_EditControlTypeId;
+        UiaFocusTraits tEditRo; tEditRo.controlType = UIA_EditControlTypeId; tEditRo.isReadOnly = true;
+        UiaFocusTraits tEditDis; tEditDis.controlType = UIA_EditControlTypeId; tEditDis.isEnabled = false;
+        UiaFocusTraits tBtn; tBtn.controlType = UIA_ButtonControlTypeId;
+        UiaFocusTraits tLink; tLink.controlType = UIA_HyperlinkControlTypeId;
+        UiaFocusTraits tDocRo; tDocRo.controlType = UIA_DocumentControlTypeId; tDocRo.textSelectionWritable = 0;
+        UiaFocusTraits tDocWr; tDocWr.controlType = UIA_DocumentControlTypeId; tDocWr.textSelectionWritable = 1;
+        UiaFocusTraits tDocTe; tDocTe.controlType = UIA_DocumentControlTypeId; tDocTe.hasTextEditPattern = true;
+        UiaFocusTraits tAriaTb; tAriaTb.controlType = UIA_CustomControlTypeId; tAriaTb.ariaRoleLower = "textbox";
+        UiaFocusTraits tAriaSb; tAriaSb.controlType = UIA_PaneControlTypeId; tAriaSb.ariaRoleLower = "searchbox";
+        UiaFocusTraits tComboRo; tComboRo.controlType = UIA_ComboBoxControlTypeId;
+        UiaFocusTraits tComboWr; tComboWr.controlType = UIA_ComboBoxControlTypeId; tComboWr.hasTextEditPattern = true;
+        UiaFocusTraits tTerm; tTerm.classNameLower = "consolewindowclass";
+        UiaFocusTraits tCaret; tCaret.controlType = 0; tCaret.hasWin32Caret = true;
+
+        if (!chk(tEdit, true, "edit_writable") ||
+            !chk(tEditRo, false, "edit_readonly") ||
+            !chk(tEditDis, false, "edit_disabled") ||
+            !chk(tBtn, false, "button") ||
+            !chk(tLink, false, "hyperlink") ||
+            !chk(tDocRo, false, "doc_readonly") ||
+            !chk(tDocWr, true, "doc_writable") ||
+            !chk(tDocTe, true, "doc_text_edit") ||
+            !chk(tAriaTb, true, "aria_textbox") ||
+            !chk(tAriaSb, true, "aria_searchbox") ||
+            !chk(tComboRo, false, "combobox_readonly") ||
+            !chk(tComboWr, true, "combobox_editable") ||
+            !chk(tTerm, true, "terminal") ||
+            !chk(tCaret, true, "win32_caret")) {
+            return 110;
+        }
+        std::string liveReason;
+        long liveCt = 0;
+        (void)detect_focused_editable_text_box(&liveReason, &liveCt);
+        std::printf("PASS [editable_focus]: UIA classification & live probe verified (reason=%s, ct=%ld)\n",
+                    liveReason.c_str(), liveCt);
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

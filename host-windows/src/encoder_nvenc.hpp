@@ -181,6 +181,7 @@ public:
         m_isHevc = false;
         m_is10Bit = false;
         m_firstFrame = true;
+        m_inPolishMode = false;
         m_forceIdr.store(false);
     }
 
@@ -200,6 +201,7 @@ public:
         if (!m_enc || !m_fn.nvEncReconfigureEncoder) return false;
         m_bitrate = std::max<uint32_t>(1000000, newBitrate);
         m_fps = std::max<uint32_t>(1, newFps);
+        m_inPolishMode = false;
 
         apply_rc_params(m_encodeConfig, m_bitrate, m_fps, m_isHevc, m_broadcastMode);
         m_initParams.frameRateNum = m_fps;
@@ -211,6 +213,53 @@ public:
         reconf.resetEncoder = 0;
         reconf.forceIDR = 0;
         return m_fn.nvEncReconfigureEncoder(m_enc, &reconf) == NV_ENC_SUCCESS;
+    }
+
+    bool set_polish_mode(bool polish) {
+        if (!m_enc || !m_fn.nvEncReconfigureEncoder || m_broadcastMode) return false;
+        if (polish == m_inPolishMode) return true;
+        if (polish) {
+            NV_ENC_CONFIG polishCfg = m_encodeConfig;
+            NV_ENC_INITIALIZE_PARAMS polishInit = m_initParams;
+            polishInit.encodeConfig = &polishCfg;
+            uint32_t polishBr = std::clamp<uint32_t>(m_bitrate * 2u, 24000000u, 140000000u);
+            apply_rc_params(polishCfg, polishBr, 5u, m_isHevc || m_isAv1, false);
+            polishCfg.rcParams.enableMinQP = 1;
+            polishCfg.rcParams.minQP = NV_ENC_QP{ 12, 12, 12 };
+            polishCfg.rcParams.enableMaxQP = 1;
+            polishCfg.rcParams.maxQP = (m_isHevc || m_isAv1)
+                ? NV_ENC_QP{ 18, 18, 18 }
+                : NV_ENC_QP{ 17, 17, 17 };
+            polishInit.frameRateNum = 5u;
+            polishInit.frameRateDen = 1u;
+
+            NV_ENC_RECONFIGURE_PARAMS reconf{};
+            reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+            reconf.reInitEncodeParams = polishInit;
+            reconf.resetEncoder = 0;
+            reconf.forceIDR = 0;
+            if (m_fn.nvEncReconfigureEncoder(m_enc, &reconf) != NV_ENC_SUCCESS) {
+                polishCfg.rcParams.enableMaxQP = 0;
+                reconf.reInitEncodeParams = polishInit;
+                if (m_fn.nvEncReconfigureEncoder(m_enc, &reconf) != NV_ENC_SUCCESS) {
+                    return false;
+                }
+            }
+            m_inPolishMode = true;
+            return true;
+        }
+        apply_rc_params(m_encodeConfig, m_bitrate, m_fps, m_isHevc || m_isAv1, m_broadcastMode);
+        m_initParams.encodeConfig = &m_encodeConfig;
+        m_initParams.frameRateNum = m_fps;
+        m_initParams.frameRateDen = 1u;
+        NV_ENC_RECONFIGURE_PARAMS reconf{};
+        reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        reconf.reInitEncodeParams = m_initParams;
+        reconf.resetEncoder = 0;
+        reconf.forceIDR = 0;
+        bool ok = (m_fn.nvEncReconfigureEncoder(m_enc, &reconf) == NV_ENC_SUCCESS);
+        m_inPolishMode = false;
+        return ok;
     }
 
     ID3D11Texture2D* direct_bgra_input_texture(uint32_t expectedW, uint32_t expectedH) const {
@@ -629,6 +678,7 @@ private:
     uint32_t m_fps = 60;
     uint32_t m_bitrate = 50000000;
     bool m_isHevc = false;
+    bool m_inPolishMode = false;
     bool m_is10Bit = false;
     bool m_isAv1 = false;
     OstFusedGpuProcessor m_ostProc;
@@ -675,6 +725,7 @@ public:
         m_useNvenc = false;
     }
 
+    bool is_nvenc() const { return m_useNvenc; }
     bool is_hardware() const { return m_useNvenc ? m_nvenc.is_hardware() : m_mf.is_hardware(); }
     bool is_hevc() const { return m_useNvenc ? m_nvenc.is_hevc() : m_mf.is_hevc(); }
     bool is_10bit() const { return m_useNvenc ? m_nvenc.is_10bit() : false; }
@@ -709,6 +760,12 @@ public:
         return m_useNvenc
             ? m_nvenc.reconfigure_bitrate_fps(newBitrate, newFps)
             : m_mf.reconfigure_bitrate_fps(newBitrate, newFps);
+    }
+
+    bool set_polish_mode(bool polish) {
+        return m_useNvenc
+            ? m_nvenc.set_polish_mode(polish)
+            : m_mf.set_polish_mode(polish);
     }
 
 private:

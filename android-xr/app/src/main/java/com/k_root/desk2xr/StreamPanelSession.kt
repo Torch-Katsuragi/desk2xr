@@ -184,6 +184,13 @@ class StreamPanelSession(
     internal var textureView: TextureView? = null
     internal var ownedTextureSurface: Surface? = null
     internal lateinit var imeCatcher: EditText
+    internal var composingPreviewView: TextView? = null
+    internal var softKbDirectShowRunnable: Runnable? = null
+    internal var softKbDirectRetryRunnable: Runnable? = null
+    @Volatile
+    internal var softKbAutoOpenedByPinch = false
+    internal var pinchEditableCheckSeq = 0L
+    internal var pinchEditableCheckRunnable: Runnable? = null
     internal var settingsPageCtrl: MonitorSettingsPageController? = null
     internal var settingsMonitorItem: MonitorItem? = null
 
@@ -245,6 +252,25 @@ class StreamPanelSession(
     internal var surfaceEverCreated = false
     @Volatile
     internal var currentSurface: Surface? = null
+    @Volatile
+    internal var dynamicHostFpsCap: Int = 0
+    @Volatile
+    internal var lastUserInputUptimeMs: Long = 0L
+
+    fun setDynamicHostFpsCap(capFps: Int) {
+        val norm = if (capFps <= 0) 0 else capFps.coerceIn(5, 120)
+        if (dynamicHostFpsCap == norm) return
+        dynamicHostFpsCap = norm
+        enqueueStreamFpsCapControl(norm)
+    }
+
+    internal fun enqueueStreamFpsCapControl(capFps: Int) {
+        if (!isHostProtoV2 || stopFlag.get()) return
+        val v = if (capFps <= 0) 0 else capFps.coerceIn(5, 120)
+        val payload = byteArrayOf((v and 0xFF).toByte(), ((v ushr 8) and 0xFF).toByte())
+        controlPacketQueue.offer(Desk2XRProtocol.TYPE_CTRL_STREAM_FPS_CAP to payload)
+        sendQueue.offer(ByteArray(0))
+    }
 
     internal var streamSocket: Socket? = null
     internal val sendQueue = LinkedBlockingQueue<ByteArray>()
@@ -301,6 +327,12 @@ class StreamPanelSession(
     internal val heldDispatchKeys = HashMap<Int, HeldDispatchKey>()
     internal var isResettingIme = false
     internal var softKbRequested = false
+    @Volatile
+    internal var softKbPinnedOpen = false
+    @Volatile
+    internal var softKbDismissedForCurrentFocus = false
+    internal var remappedWinKeyHeld = false
+    internal var remappedWinTabActive = false
 
     internal val pinchHoverStabilizer = PinchHoverStabilizer()
     internal var pinchHoldRingView: PinchHoldRingView? = null
@@ -662,7 +694,9 @@ class StreamPanelSession(
         view.animate()
             .alpha(0f)
             .setDuration(160L)
-            .withEndAction { view.visibility = View.GONE }
+            .withEndAction {
+                view.visibility = View.GONE
+            }
             .start()
     }
 
@@ -960,6 +994,12 @@ class StreamPanelSession(
         mainHandler.removeCallbacks(evictionCheckRunnable)
         mainHandler.removeCallbacks(deckHeartbeatRunnable)
         mainHandler.removeCallbacks(deckAltTabTimeoutRunnable)
+        softKbDirectShowRunnable?.let { mainHandler.removeCallbacks(it) }
+        softKbDirectShowRunnable = null
+        softKbDirectRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        softKbDirectRetryRunnable = null
+        cancelPendingPinchEditableFocusCheck()
+        composingPreviewView?.visibility = View.GONE
         stopDeckScrollRepeat()
         cancelPendingBareHandMouseHold()
         holdRightClickConsumed = false
@@ -974,6 +1014,14 @@ class StreamPanelSession(
         fastUdpGamepadSender = null
         syncLocalPointerCaptureState()
         PcKeyboardBridge.refreshRemoteStreamFocusState()
+        BtKeyboardGrabBridge.updateStreamFocus(
+            context = hostActivity,
+            hostKey = hostKeyForRegistry(),
+            hostIp = hostIp,
+            hostPort = hostPort,
+            token = token,
+            focused = false,
+        )
         mainHandler.removeCallbacks(aspectAdaptRunnable)
         rawKeyPacerHandler.removeCallbacksAndMessages(this)
         onStateChanged = null
@@ -1683,23 +1731,188 @@ class StreamPanelSession(
         sendVkEvent(0x0D, false, false)
     }
 
-    fun openSoftKeyboardFromControl() {
-        if (isFullSpacePanel) {
-            mainHandler.post {
-                (hostActivity as? LauncherActivity)?.openProxySoftKeyboardForStream(this)
+    internal fun hasExternalPhysicalAlphabeticKeyboard(): Boolean {
+        for (id in InputDevice.getDeviceIds()) {
+            if (id <= 0) continue
+            val d = InputDevice.getDevice(id) ?: continue
+            if (d.isVirtual) continue
+            if (d.name.contains("Desk2XR Spatial Keyboard", ignoreCase = true) ||
+                d.name.contains("Desk2XR Spatial Mouse", ignoreCase = true)
+            ) {
+                continue
             }
-            return
+            if (d.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true
+            }
         }
+        return false
+    }
+
+    internal fun shouldAutoSummonNativeSoftKb(): Boolean {
+        if (!MonitorControlPrefs.isAutoNativeSoftKbFollowEnabled(hostActivity)) return false
+        if (isEmbeddedDockSession || isSettingsOverlayVisible() || isChromeMenuOverlayVisible()) return false
+        return true
+    }
+
+    internal fun cancelPendingPinchEditableFocusCheck() {
+        pinchEditableCheckSeq++
+        pinchEditableCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        pinchEditableCheckRunnable = null
+    }
+
+    internal fun schedulePinchEditableFocusCheck() {
+        if (!shouldAutoSummonNativeSoftKb() || hostIp.isEmpty() || token.isEmpty()) return
+        val seq = ++pinchEditableCheckSeq
+        pinchEditableCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pinchEditableCheckRunnable = null
+            if (seq != pinchEditableCheckSeq || stopFlag.get() || isFinishing || isDestroyed) return@Runnable
+            val ip = hostIp
+            val port = hostPort
+            val tok = token
+            Thread {
+                val editable = Desk2XRProtocol.queryHostEditableFocus(ip, port, tok)
+                mainHandler.post {
+                    if (seq != pinchEditableCheckSeq || stopFlag.get() || isFinishing || isDestroyed) return@post
+                    when (editable) {
+                        true -> {
+                            softKbAutoOpenedByPinch = true
+                            openSoftKeyboardFromControl(forceOpen = true, fromPinchAuto = true)
+                        }
+                        false -> {
+                            if (softKbPinnedOpen && softKbAutoOpenedByPinch) {
+                                dismissSoftKeyboardFromControl(markUserDismissed = false)
+                            }
+                        }
+                        null -> {
+                            // Old host or timeout: leave keyboard state unchanged.
+                        }
+                    }
+                }
+            }.apply {
+                name = "Desk2XR-EditableCheck"
+                isDaemon = true
+                start()
+            }
+        }
+        pinchEditableCheckRunnable = r
+        mainHandler.postDelayed(r, 70L)
+    }
+
+    internal fun updateComposingPreview(text: String) {
+        val tv = composingPreviewView ?: return
+        if (text.isBlank()) {
+            tv.text = ""
+            if (tv.visibility != View.GONE) tv.visibility = View.GONE
+        } else {
+            tv.text = text
+            if (tv.visibility != View.VISIBLE) {
+                tv.visibility = View.VISIBLE
+                tv.bringToFront()
+            }
+        }
+    }
+
+    fun dismissSoftKeyboardFromControl(markUserDismissed: Boolean) {
         mainHandler.post {
+            softKbPinnedOpen = false
+            softKbRequested = false
+            softKbAutoOpenedByPinch = false
+            cancelPendingPinchEditableFocusCheck()
+            softKbDirectShowRunnable?.let { mainHandler.removeCallbacks(it) }
+            softKbDirectShowRunnable = null
+            softKbDirectRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+            softKbDirectRetryRunnable = null
+            updateComposingPreview("")
+            if (markUserDismissed) {
+                softKbDismissedForCurrentFocus = true
+            }
+            if (isFullSpacePanel) {
+                FullSpaceSessionController.hideImeAnchorPanel()
+            }
+            if (::imeCatcher.isInitialized) {
+                val imm = getSystemService(AppCompatActivity.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(imeCatcher.windowToken, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    imeCatcher.windowInsetsController?.hide(android.view.WindowInsets.Type.ime())
+                }
+                imeCatcher.clearFocus()
+            }
+            if (::videoView.isInitialized) {
+                videoView.requestFocus()
+            }
+        }
+    }
+
+    fun openSoftKeyboardFromControl(forceOpen: Boolean = false, fromPinchAuto: Boolean = false) {
+        mainHandler.post {
+            if (!fromPinchAuto) {
+                softKbAutoOpenedByPinch = false
+            }
+            if (isFullSpacePanel) {
+                if (!forceOpen && softKbPinnedOpen && FullSpaceSessionController.isImeAnchorOpenFor(streamUriStr)) {
+                    dismissSoftKeyboardFromControl(markUserDismissed = true)
+                    return@post
+                }
+                softKbPinnedOpen = true
+                softKbRequested = true
+                softKbDismissedForCurrentFocus = false
+                if (!FullSpaceSessionController.summonSoftKeyboardForStream(this)) {
+                    (hostActivity as? LauncherActivity)?.openProxySoftKeyboardForStream(this)
+                }
+                return@post
+            }
+            val alreadyOpen = softKbPinnedOpen && ::imeCatcher.isInitialized && imeCatcher.hasFocus()
+            if (!forceOpen && alreadyOpen) {
+                dismissSoftKeyboardFromControl(markUserDismissed = true)
+                return@post
+            }
+            softKbPinnedOpen = true
             softKbRequested = true
+            softKbDismissedForCurrentFocus = false
+            softKbDirectShowRunnable?.let { mainHandler.removeCallbacks(it) }
+            softKbDirectRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+
+            if (!::imeCatcher.isInitialized) return@post
+
+            val switchRes = PcKeyboardBridge.ensureNativeVisualImeSelectedWithInfo(hostActivity)
             imeCatcher.requestFocus()
-            mainHandler.postDelayed({
+            val delayMs = if (switchRes.switchedNow) 220L else 60L
+
+            val showRun = Runnable {
+                if (!softKbPinnedOpen || stopFlag.get() || isFinishing || isDestroyed) return@Runnable
+                val imm = getSystemService(AppCompatActivity.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val latestRes = if (switchRes.ready) switchRes else PcKeyboardBridge.ensureNativeVisualImeSelectedWithInfo(hostActivity)
+                if (!latestRes.ready) {
+                    if (!forceOpen) {
+                        imm?.showInputMethodPicker()
+                    }
+                    return@Runnable
+                }
+                imeCatcher.requestFocus()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     imeCatcher.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
                 }
-                val imm = getSystemService(AppCompatActivity.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_IMPLICIT)
-            }, 120)
+                @Suppress("DEPRECATION")
+                imm?.showSoftInput(imeCatcher, InputMethodManager.SHOW_FORCED)
+
+                val retryRun = Runnable {
+                    if (!softKbPinnedOpen || stopFlag.get() || isFinishing || isDestroyed) return@Runnable
+                    val immNow = getSystemService(AppCompatActivity.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    if (immNow?.isActive(imeCatcher) != true) {
+                        imeCatcher.requestFocus()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            imeCatcher.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
+                        }
+                        @Suppress("DEPRECATION")
+                        immNow?.showSoftInput(imeCatcher, InputMethodManager.SHOW_FORCED)
+                    }
+                }
+                softKbDirectRetryRunnable = retryRun
+                mainHandler.postDelayed(retryRun, 180L)
+            }
+            softKbDirectShowRunnable = showRun
+            mainHandler.postDelayed(showRun, delayMs)
         }
     }
 
@@ -1717,6 +1930,14 @@ class StreamPanelSession(
         lastFocusPacketSentUptimeMs = SystemClock.uptimeMillis()
         enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (isEffectiveWindowFocused) 1 else 0, 0f, 0f)
         PcKeyboardBridge.refreshRemoteStreamFocusState()
+        BtKeyboardGrabBridge.updateStreamFocus(
+            context = hostActivity,
+            hostKey = hostKeyForRegistry(),
+            hostIp = hostIp,
+            hostPort = hostPort,
+            token = token,
+            focused = isEffectiveWindowFocused,
+        )
         if (Looper.myLooper() == Looper.getMainLooper()) {
             syncLocalPointerCaptureState()
         } else {
@@ -1790,6 +2011,7 @@ class StreamPanelSession(
                 applyXrPreferredAspectRatio(dw, dh, aspectRatioLocked, snapNowIfUnlocked = true, snapHsmSize = true)
             }
         } else {
+            softKbDismissedForCurrentFocus = false
             releaseLocalWindowHeldInputs(cancelTouchAndMouse = false)
             pushWindowFocusState(forceUnfocused = true)
         }
@@ -2119,10 +2341,19 @@ class StreamPanelSession(
         }
 
         imeCatcher = EditText(hostActivity).apply {
-            layoutParams = FrameLayout.LayoutParams(1, 1)
-            alpha = 0f
+            layoutParams = FrameLayout.LayoutParams(dp(200), dp(36), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            alpha = 0.01f
             setBackgroundColor(Color.TRANSPARENT)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setTextColor(Color.TRANSPARENT)
+            isCursorVisible = false
+            highlightColor = Color.TRANSPARENT
+            isClickable = false
+            isLongClickable = false
+            if (Build.VERSION.SDK_INT >= 26) {
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                defaultFocusHighlightEnabled = false
+            }
+            inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
             isFocusable = true
             isFocusableInTouchMode = true
@@ -2130,37 +2361,78 @@ class StreamPanelSession(
             setText(" ")
             setSelection(1)
             isResettingIme = false
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
+                    updateComposingPreview("")
+                    sendVkEvent(0x0D, true, false)
+                    sendVkEvent(0x0D, false, false)
+                    return@setOnKeyListener true
+                }
+                false
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     if (isResettingIme || s == null) return
-                    val str = s.toString()
-                    if (str.isEmpty()) {
-                        sendVkEvent(0x08, true, false)
-                        sendVkEvent(0x08, false, false)
-                        resetImeSentinel(s)
-                    } else if (str != " ") {
-                        val committed = if (str.startsWith(" ")) str.substring(1) else str
-                        if (committed.length >= 2 || committed.any { it.code > 0x7F }) {
-                            sendAtomicTextToHost(committed)
-                        } else {
-                            for (i in committed.indices) {
-                                val ch = committed[i]
-                                if (ch == '\n') {
-                                    sendVkEvent(0x0D, true, false)
-                                    sendVkEvent(0x0D, false, false)
-                                } else {
-                                    enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                    processSentinelImeEditable(
+                        s = s,
+                        editText = this@apply,
+                        setResetting = { isResettingIme = it },
+                        onBackspace = {
+                            sendVkEvent(0x08, true, false)
+                            sendVkEvent(0x08, false, false)
+                        },
+                        onCommitText = { committed ->
+                            if (committed.length >= 2 || committed.any { it.code > 0x7F }) {
+                                sendAtomicTextToHost(committed)
+                            } else {
+                                for (i in committed.indices) {
+                                    val ch = committed[i]
+                                    if (ch == '\n') {
+                                        sendVkEvent(0x0D, true, false)
+                                        sendVkEvent(0x0D, false, false)
+                                    } else {
+                                        enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                                    }
                                 }
                             }
-                        }
-                        resetImeSentinel(s)
-                    }
+                        },
+                        onComposingChanged = { comp ->
+                            updateComposingPreview(comp)
+                        },
+                    )
                 }
             })
         }
         rootFrame.addView(imeCatcher)
+
+        val compPreview = TextView(hostActivity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dp(18)
+                leftMargin = dp(24)
+                rightMargin = dp(24)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6141923"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.parseColor("#6638BDF8"))
+            }
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setTextColor(Color.parseColor("#FFF8FAFC"))
+            textSize = 16f
+            maxLines = 2
+            isClickable = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            visibility = View.GONE
+        }
+        composingPreviewView = compPreview
+        rootFrame.addView(compPreview)
 
         val sUi = AppI18n.s(hostActivity)
         val deckBar = FrameLayout(hostActivity).apply {

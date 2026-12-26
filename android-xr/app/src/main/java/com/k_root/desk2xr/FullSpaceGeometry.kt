@@ -85,6 +85,41 @@ internal data class OverlapPanelSnap(
 
 
 internal object FullSpaceGeometry {
+    fun computePanelNearestEdgeAngleDeg(
+        headPos: Vector3,
+        headFwd: Vector3,
+        panelPose: Pose,
+        widthM: Float,
+        heightM: Float,
+        scale: Float,
+    ): Float {
+        val fwd = normalizeVec(headFwd) ?: return 0f
+        val hw = widthM * 0.5f * scale
+        val hh = heightM * 0.5f * scale
+        val invRot = panelPose.rotation.inverse
+        val relOrigin = invRot * (headPos - panelPose.translation)
+        val relDir = invRot * fwd
+        val lx: Float
+        val ly: Float
+        if (abs(relDir.z) > 1e-4f) {
+            val t = -relOrigin.z / relDir.z
+            if (t > 0.05f) {
+                lx = (relOrigin.x + relDir.x * t).coerceIn(-hw, hw)
+                ly = (relOrigin.y + relDir.y * t).coerceIn(-hh, hh)
+            } else {
+                lx = relOrigin.x.coerceIn(-hw, hw)
+                ly = relOrigin.y.coerceIn(-hh, hh)
+            }
+        } else {
+            lx = relOrigin.x.coerceIn(-hw, hw)
+            ly = relOrigin.y.coerceIn(-hh, hh)
+        }
+        val closestWorld = panelPose.translation + (panelPose.rotation * Vector3(lx, ly, 0f))
+        val toPanel = normalizeVec(closestWorld - headPos) ?: return 0f
+        val dot = dotVec(fwd, toPanel).coerceIn(-1f, 1f)
+        return Math.toDegrees(acos(dot.toDouble())).toFloat()
+    }
+
     fun encodeMonitorsTopologyJson(monitors: List<MonitorItem>): String {
         val arr = JSONArray()
         for (m in monitors) {

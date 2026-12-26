@@ -37,6 +37,7 @@ import androidx.xr.runtime.math.Pose
 import androidx.xr.runtime.math.Quaternion
 import androidx.xr.runtime.math.Ray
 import androidx.xr.runtime.math.Vector3
+import androidx.xr.scenecore.ActivityPanelEntity
 import androidx.xr.scenecore.Entity
 import androidx.xr.scenecore.EntityMoveListener
 import androidx.xr.scenecore.InputEvent
@@ -222,6 +223,8 @@ object FullSpaceSessionController {
         var panelScale: Float = DEFAULT_FULL_SPACE_SCALE,
         var hasCustomPose: Boolean = false,
         var rayTrackerInteractable: InteractableComponent? = null,
+        var offViewSinceMs: Long = 0L,
+        var lastFpsCapSent: Int = 0,
     )
 
     private data class SavedPanelLayout(
@@ -558,13 +561,93 @@ object FullSpaceSessionController {
         }
     }
 
+    private val offViewFpsTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isFullSpaceActive) return
+            val session = xrSession ?: return
+            val act = launcherRef?.get()
+            val throttleOn = act != null && MonitorControlPrefs.isFullSpaceOffViewFpsThrottleEnabled(act)
+            val hasHeadPerm = act != null &&
+                ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) == PackageManager.PERMISSION_GRANTED
+            val headPose = if (throttleOn && hasHeadPerm) queryLiveHeadPoseInActivitySpace(session) else null
+            val headFwd = headPose?.let { normalizeVec(it.rotation * Vector3(0f, 0f, -1f)) }
+            val nowMs = SystemClock.uptimeMillis()
+
+            for ((_, entry) in panels.entries) {
+                if (!throttleOn || headPose == null || headFwd == null || activePanelManipulationCount > 0) {
+                    entry.offViewSinceMs = 0L
+                    if (entry.lastFpsCapSent != 0) {
+                        entry.lastFpsCapSent = 0
+                        entry.streamSession.setDynamicHostFpsCap(0)
+                    }
+                    continue
+                }
+                val isFocusedOrRecent = entry.streamSession.isEffectiveWindowFocused ||
+                    (nowMs - entry.streamSession.lastUserInputUptimeMs) < 1500L
+                if (isFocusedOrRecent) {
+                    entry.offViewSinceMs = 0L
+                    if (entry.lastFpsCapSent != 0) {
+                        entry.lastFpsCapSent = 0
+                        entry.streamSession.setDynamicHostFpsCap(0)
+                    }
+                    continue
+                }
+                val panelPose = runCatching { entry.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: continue
+                val panelSz = runCatching { entry.entity.size }.getOrNull() ?: continue
+                val panelSc = runCatching { entry.entity.getScale(Space.ACTIVITY).coerceAtLeast(0.35f) }.getOrDefault(entry.panelScale)
+                val deg = FullSpaceGeometry.computePanelNearestEdgeAngleDeg(
+                    headPos = headPose.translation,
+                    headFwd = headFwd,
+                    panelPose = panelPose,
+                    widthM = panelSz.width,
+                    heightM = panelSz.height,
+                    scale = panelSc,
+                )
+                val wantCap = when {
+                    deg <= 32f -> {
+                        entry.offViewSinceMs = 0L
+                        0
+                    }
+                    deg <= 55f -> {
+                        if (entry.offViewSinceMs == 0L) entry.offViewSinceMs = nowMs
+                        if (nowMs - entry.offViewSinceMs >= 1500L) 24 else 0
+                    }
+                    else -> {
+                        if (entry.offViewSinceMs == 0L) entry.offViewSinceMs = nowMs
+                        val dur = nowMs - entry.offViewSinceMs
+                        when {
+                            dur >= 2500L -> 10
+                            dur >= 1500L -> 24
+                            else -> 0
+                        }
+                    }
+                }
+                if (wantCap != entry.lastFpsCapSent) {
+                    entry.lastFpsCapSent = wantCap
+                    entry.streamSession.setDynamicHostFpsCap(wantCap)
+                }
+            }
+            mainHandler.postDelayed(this, 250L)
+        }
+    }
+
     private fun startMotionAlphaLoop() {
         mainHandler.removeCallbacks(motionAlphaTickRunnable)
         mainHandler.postDelayed(motionAlphaTickRunnable, MOTION_ALPHA_TICK_MS)
+        mainHandler.removeCallbacks(offViewFpsTickRunnable)
+        mainHandler.postDelayed(offViewFpsTickRunnable, 250L)
     }
 
     private fun stopMotionAlphaLoop() {
         mainHandler.removeCallbacks(motionAlphaTickRunnable)
+        mainHandler.removeCallbacks(offViewFpsTickRunnable)
+        for ((_, entry) in panels.entries) {
+            entry.offViewSinceMs = 0L
+            if (entry.lastFpsCapSent != 0) {
+                entry.lastFpsCapSent = 0
+                entry.streamSession.setDynamicHostFpsCap(0)
+            }
+        }
         activeManipulationTokens.clear()
         lastManipulationHeartbeatUptimeMs = 0L
         activePanelManipulationCount = 0
@@ -781,6 +864,7 @@ object FullSpaceSessionController {
             }
         }
         disposeAllGroupShields()
+        hideImeAnchorPanel()
         stopHandGestureTracking(disableInSession = false)
         stopMotionAlphaLoop()
         val owner = sessionLifecycleOwner
@@ -1100,18 +1184,22 @@ object FullSpaceSessionController {
 
     private fun handleHandGestureSample(detector: FullSpaceHandGestureDetector, state: Hand.State) {
         if (!isFullSpaceActive || !middlePinchRcEnabledCached) return
-        val hovered = activeHandHoveredSession?.get()
-        if (hovered == null || !hovered.isHandRayHovering) {
-            detector.reset()
-            return
-        }
         val now = SystemClock.uptimeMillis()
-        if (now - hovered.lastHandHoverUptimeMs > 450L) {
-            detector.reset()
-            return
-        }
-        if (detector.onHandState(state, now)) {
-            hovered.fireStabilizedRightClickFromGesture()
+        val hovered = activeHandHoveredSession?.get()
+        val hoveredFresh = hovered != null && hovered.isHandRayHovering && (now - hovered.lastHandHoverUptimeMs <= 450L)
+        when (detector.onHandStateAction(state, now)) {
+            FullSpaceHandGestureDetector.GestureAction.MIDDLE_PINCH_RIGHT_CLICK -> {
+                if (hoveredFresh) {
+                    hovered?.fireStabilizedRightClickFromGesture()
+                }
+            }
+            FullSpaceHandGestureDetector.GestureAction.RING_PINCH_SOFT_KB -> {
+                val target = (if (hoveredFresh) hovered else null)
+                    ?: panels.values.firstOrNull { it.streamSession.isEffectiveWindowFocused }?.streamSession
+                    ?: panels.values.firstOrNull { it.spec.type != "shell" }?.streamSession
+                target?.openSoftKeyboardFromControl()
+            }
+            FullSpaceHandGestureDetector.GestureAction.NONE -> {}
         }
     }
 
@@ -1789,6 +1877,9 @@ object FullSpaceSessionController {
                 lastManipulationHeartbeatUptimeMs = SystemClock.uptimeMillis()
                 notifyPointerRayOrigin(currentInputRay.origin)
                 val entry = panels[targetKey] ?: return
+                if (imeAnchorTargetUri == targetKey) {
+                    updateImeAnchorPoseFor(entry)
+                }
                 val state = groupPlacements[entry.spec.hostKey] ?: return
                 val localOff = state.localOffsets[targetKey] ?: return
                 val livePose = runCatching { panelEntity.getPose(Space.ACTIVITY) }.getOrDefault(currentPose)
@@ -1811,6 +1902,11 @@ object FullSpaceSessionController {
                 if (targetKey == LAUNCHER_TARGET_KEY) {
                     onLauncherFocused()
                 } else {
+                    panels[targetKey]?.let { entry ->
+                        if (imeAnchorTargetUri == targetKey) {
+                            updateImeAnchorPoseFor(entry)
+                        }
+                    }
                     onPanelFocused(targetKey, allowCoplanarTieBreak = true)
                 }
             }
@@ -1928,6 +2024,18 @@ object FullSpaceSessionController {
         }
         val session = xrSession ?: return
         if (!isFullSpaceActive) return
+        if (targetKey != LAUNCHER_TARGET_KEY) {
+            panels[targetKey]?.let { focusedEntry ->
+                if (imeAnchorEntity != null && imeAnchorTargetUri != targetKey) {
+                    imeAnchorTargetUri = targetKey
+                    FullSpaceImeAnchorActivity.setPendingTarget(focusedEntry.streamSession)
+                    FullSpaceImeAnchorActivity.activeInstanceRef?.get()?.retargetAndShowIme(focusedEntry.streamSession)
+                    updateImeAnchorPoseFor(focusedEntry)
+                } else if (imeAnchorTargetUri == targetKey) {
+                    updateImeAnchorPoseFor(focusedEntry)
+                }
+            }
+        }
         updateSpatialOverlapAlpha(session)
     }
 
@@ -2099,6 +2207,162 @@ object FullSpaceSessionController {
             runCatching { shield.parent = null }
             @Suppress("DEPRECATION")
             runCatching { shield.dispose() }
+        }
+    }
+
+    private var imeAnchorEntity: ActivityPanelEntity? = null
+    private var imeAnchorTargetUri: String? = null
+    private var imeAnchorLastTargetUri: String? = null
+    private var imeAnchorCreatedAtUptimeMs: Long = 0L
+    private var imeAnchorFocusLostCleanupRunnable: Runnable? = null
+
+    private fun updateImeAnchorPoseFor(entry: PanelEntry) {
+        val anchorEnt = imeAnchorEntity ?: return
+        try {
+            val p = entry.entity.getPose(Space.ACTIVITY)
+            val sz = entry.entity.size
+            val sc = entry.entity.getScale(Space.ACTIVITY).coerceAtLeast(0.35f)
+            val scaleRatio = (workspaceScale / DEFAULT_FULL_SPACE_SCALE).coerceIn(0.75f, 1.6f)
+            val pillW = 0.34f * scaleRatio
+            val pillH = pillW * (52f / 360f)
+            val yOff = -(sz.height * 0.5f * sc + pillH * 0.5f + 0.028f)
+            val zOff = 0.045f * sc.coerceAtLeast(0.8f)
+            anchorEnt.size = FloatSize2d(pillW, pillH)
+            anchorEnt.setPose(Pose(p.translation + (p.rotation * Vector3(0f, yOff, zOff)), p.rotation), Space.ACTIVITY)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun isImeAnchorOpenFor(uriStr: String): Boolean =
+        imeAnchorEntity != null &&
+            imeAnchorTargetUri == uriStr &&
+            (FullSpaceImeAnchorActivity.activeInstanceRef?.get()?.hasWindowFocus() == true ||
+                (SystemClock.uptimeMillis() - imeAnchorCreatedAtUptimeMs) < 600L)
+
+    fun isAnyImeAnchorOpen(): Boolean =
+        imeAnchorEntity != null || panels.values.any { it.streamSession.softKbPinnedOpen }
+
+    fun hideImeAnchorPanel() {
+        val run = {
+            imeAnchorFocusLostCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
+            imeAnchorFocusLostCleanupRunnable = null
+            imeAnchorTargetUri = null
+            runCatching {
+                FullSpaceImeAnchorActivity.activeInstanceRef?.get()?.let {
+                    it.hideImeOnly()
+                    it.finish()
+                }
+            }
+            val ent = imeAnchorEntity
+            imeAnchorEntity = null
+            if (ent != null) {
+                runCatching {
+                    ent.setEnabled(false)
+                    ent.parent = null
+                }
+                @Suppress("DEPRECATION")
+                runCatching { ent.dispose() }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) run() else mainHandler.post(run)
+    }
+
+    fun onImeAnchorWindowFocusLost(act: FullSpaceImeAnchorActivity) {
+        val run = {
+            if (FullSpaceImeAnchorActivity.activeInstanceRef?.get() === act) {
+                imeAnchorTargetUri?.let { uri ->
+                    panels[uri]?.streamSession?.let { s ->
+                        s.softKbPinnedOpen = false
+                        s.softKbAutoOpenedByPinch = false
+                    }
+                }
+                imeAnchorFocusLostCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
+                val cleanup = Runnable {
+                    imeAnchorFocusLostCleanupRunnable = null
+                    if (!act.hasWindowFocus() && FullSpaceImeAnchorActivity.activeInstanceRef?.get() === act) {
+                        hideImeAnchorPanel()
+                    }
+                }
+                imeAnchorFocusLostCleanupRunnable = cleanup
+                mainHandler.postDelayed(cleanup, 180L)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) run() else mainHandler.post(run)
+    }
+
+    fun onLauncherWindowFocusRegained(): Boolean {
+        if (!isFullSpaceActive) return false
+        val act = launcherRef?.get()
+        if (act != null && act.currentFocus is android.widget.EditText && act.currentFocus !== act.proxySoftKbEditText) {
+            return false
+        }
+        val target = panels[StreamWindowRegistry.currentLastInteractedUri()]?.streamSession
+            ?: imeAnchorLastTargetUri?.let { panels[it]?.streamSession }
+            ?: panels.values.firstOrNull {
+                it.streamSession.isEffectiveWindowFocused || it.streamSession.isCrossStreamSelected
+            }?.streamSession
+        if (target != null && target.isAlive && target.isTouchEnabled()) {
+            target.isCrossStreamSelected = true
+            if (!target.isEffectiveWindowFocused) {
+                target.pushWindowFocusState(forceUnfocused = false)
+            }
+            return true
+        }
+        return false
+    }
+
+    fun summonSoftKeyboardForStream(target: StreamPanelSession): Boolean {
+        val act = launcherRef?.get() ?: return false
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        val entry = panels[target.streamUriStr] ?: return false
+        return try {
+            imeAnchorFocusLostCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
+            imeAnchorFocusLostCleanupRunnable = null
+            FullSpaceImeAnchorActivity.setPendingTarget(target)
+            imeAnchorTargetUri = target.streamUriStr
+            imeAnchorLastTargetUri = target.streamUriStr
+            val existing = imeAnchorEntity
+            if (existing != null) {
+                val liveAct = FullSpaceImeAnchorActivity.activeInstanceRef?.get()
+                if (liveAct != null && !liveAct.isFinishing && !liveAct.isDestroyed && liveAct.hasWindowFocus()) {
+                    runCatching { existing.setEnabled(true) }
+                    updateImeAnchorPoseFor(entry)
+                    liveAct.retargetAndShowIme(target)
+                    return true
+                }
+                if (liveAct == null && (SystemClock.uptimeMillis() - imeAnchorCreatedAtUptimeMs) < 400L) {
+                    updateImeAnchorPoseFor(entry)
+                    return true
+                }
+                runCatching {
+                    liveAct?.hideImeOnly()
+                    liveAct?.finish()
+                }
+                imeAnchorEntity = null
+                runCatching {
+                    existing.setEnabled(false)
+                    existing.parent = null
+                }
+                @Suppress("DEPRECATION")
+                runCatching { existing.dispose() }
+            }
+            val ent = ActivityPanelEntity.create(
+                session = session,
+                pixelDimensions = IntSize2d(360, 56),
+                name = "desk2xr_ime_anchor",
+                pose = entry.entity.getPose(Space.ACTIVITY),
+                parent = session.scene.activitySpace,
+            )
+            imeAnchorEntity = ent
+            imeAnchorCreatedAtUptimeMs = SystemClock.uptimeMillis()
+            updateImeAnchorPoseFor(entry)
+            ent.startActivity(Intent(act, FullSpaceImeAnchorActivity::class.java))
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "summonSoftKeyboardForStream ActivityPanelEntity failed: ${t.message}")
+            hideImeAnchorPanel()
+            false
         }
     }
 
@@ -3543,6 +3807,11 @@ object FullSpaceSessionController {
                             syncReformBounds(movable, resizableRef, nw, nh)
                             syncPanelCornerRadius(panelEntity, density)
                             chromeRef?.updateForParentSize(nw, nh)
+                            panels[spec.uriStr]?.let { e ->
+                                if (imeAnchorTargetUri == spec.uriStr) {
+                                    updateImeAnchorPoseFor(e)
+                                }
+                            }
                         }
                         else -> {}
                     }
@@ -3607,6 +3876,10 @@ object FullSpaceSessionController {
                 },
                 onChromeInteracted = { onPanelFocused(spec.uriStr) },
                 onManipulationActiveChanged = { active -> setManipulationToken("chrome:${spec.uriStr}", active) },
+                isKeyboardOpen = { streamSession.softKbPinnedOpen || isImeAnchorOpenFor(spec.uriStr) },
+                onToggleKeyboardClick = {
+                    streamSession.openSoftKeyboardFromControl()
+                },
             )
             chromeRef = chrome
             chrome.attach()
@@ -3720,6 +3993,9 @@ object FullSpaceSessionController {
 
     fun disposePanelOnly(uriStr: String) {
         if (uriStr.isEmpty()) return
+        if (imeAnchorTargetUri == uriStr) {
+            hideImeAnchorPanel()
+        }
         followedTargets.remove(uriStr)
         savedCustomLayouts.remove(uriStr)
         synchronized(focusOrderKeys) { focusOrderKeys.remove(uriStr) }
@@ -3778,6 +4054,8 @@ object FullSpaceSessionController {
     }
 
     private fun cleanupAllPanels() {
+        imeAnchorLastTargetUri = null
+        hideImeAnchorPanel()
         disposeAllGroupShields()
         val snapshot = panels.values.toList()
         panels.clear()

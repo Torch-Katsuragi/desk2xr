@@ -76,11 +76,14 @@ class FullSpaceWindowChrome(
     private val onParentPoseDragged: ((Pose, Boolean) -> Unit)? = null,
     private val onChromeInteracted: (() -> Unit)? = null,
     private val onManipulationActiveChanged: ((Boolean) -> Unit)? = null,
+    private val isKeyboardOpen: () -> Boolean = { false },
+    private val onToggleKeyboardClick: (() -> Unit)? = null,
 ) {
     companion object {
         private const val COLLAPSED_W_DP = 64f
         private const val COLLAPSED_H_DP = 6f
         private const val EXPANDED_W_DP = 256f
+        private const val EXPANDED_W_WITH_KB_DP = 312f
         private const val EXPANDED_H_DP = 64f
         private const val BUTTON_SIZE_DP = 48f
         private const val BUTTON_GAP_DP = 8f
@@ -109,6 +112,7 @@ class FullSpaceWindowChrome(
     }
 
     private enum class ChromeGlyph {
+        KEYBOARD,
         FOLLOW,
         MINIMIZE,
         CLOSE,
@@ -169,11 +173,12 @@ class FullSpaceWindowChrome(
     private var dragDownParentRot = Quaternion.Identity
     private var suppressClicksUntilUptimeMs = 0L
 
+    private val hasKeyboardBtn = (!isLauncher && onToggleKeyboardClick != null)
     private val collapsedW = dp(COLLAPSED_W_DP)
     private val collapsedH = dp(COLLAPSED_H_DP)
-    private val expandedW = dp(EXPANDED_W_DP)
+    private val expandedW = dp(if (hasKeyboardBtn) EXPANDED_W_WITH_KB_DP else EXPANDED_W_DP)
     private val expandedH = dp(EXPANDED_H_DP)
-    private val outerW = dp(EXPANDED_W_DP + 16f)
+    private val outerW = dp((if (hasKeyboardBtn) EXPANDED_W_WITH_KB_DP else EXPANDED_W_DP) + 16f)
     private val outerH = dp(EXPANDED_H_DP + 14f)
     private val menuCardW = dp(MENU_WIDTH_DP)
     private val menuCardH = dp(MENU_ITEM_HEIGHT_DP * MENU_ITEM_COUNT + MENU_VERT_PAD_DP * 2f)
@@ -184,6 +189,7 @@ class FullSpaceWindowChrome(
     private val buttonsRow: LinearLayout
     private val appIconBtn: FrameLayout
     private val appIconBg: GradientDrawable
+    private val keyboardBtn: ChromeIconButton?
     private val followBtn: ChromeIconButton
     private val minimizeBtn: ChromeIconButton
     private val closeBtn: ChromeIconButton
@@ -273,6 +279,16 @@ class FullSpaceWindowChrome(
         fillPaint.color = color
 
         when (glyph) {
+            ChromeGlyph.KEYBOARD -> {
+                tmpRect.set(cx - s * 0.42f, cy - s * 0.26f, cx + s * 0.42f, cy + s * 0.26f)
+                canvas.drawRoundRect(tmpRect, s * 0.08f, s * 0.08f, strokePaint)
+                val dotR = (s * 0.042f).coerceAtLeast(1.2f)
+                for (rx in floatArrayOf(-0.24f, -0.08f, 0.08f, 0.24f)) {
+                    canvas.drawCircle(cx + s * rx, cy - s * 0.08f, dotR, fillPaint)
+                    canvas.drawCircle(cx + s * rx, cy + s * 0.04f, dotR, fillPaint)
+                }
+                canvas.drawLine(cx - s * 0.18f, cy + s * 0.16f, cx + s * 0.18f, cy + s * 0.16f, strokePaint)
+            }
             ChromeGlyph.FOLLOW -> {
                 // Three framing corner brackets + centered mini monitor + person indicator at bottom-right.
                 val bx = s * 0.36f
@@ -403,7 +419,8 @@ class FullSpaceWindowChrome(
             background = bgDrawable
             contentDescription = desc
             isClickable = true
-            isFocusable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             val sz = dp(BUTTON_SIZE_DP)
             layoutParams = LinearLayout.LayoutParams(sz, sz)
             setOnClickListener {
@@ -573,6 +590,20 @@ class FullSpaceWindowChrome(
             }
         }
 
+        keyboardBtn = if (hasKeyboardBtn) {
+            ChromeIconButton(
+                glyph = ChromeGlyph.KEYBOARD,
+                iconDp = 24f,
+                desc = "Keyboard",
+                isToggledOn = isKeyboardOpen,
+                onClick = {
+                    closeMenu()
+                    onToggleKeyboardClick?.invoke()
+                },
+            )
+        } else {
+            null
+        }
         followBtn = ChromeIconButton(
             glyph = ChromeGlyph.FOLLOW,
             iconDp = 24f,
@@ -603,6 +634,10 @@ class FullSpaceWindowChrome(
         )
 
         buttonsRow.addView(appIconBtn)
+        keyboardBtn?.let { kb ->
+            buttonsRow.addView(makeSpacer(BUTTON_GAP_DP))
+            buttonsRow.addView(kb)
+        }
         buttonsRow.addView(makeSpacer(BUTTON_GAP_DP))
         buttonsRow.addView(followBtn)
         buttonsRow.addView(makeSpacer(BUTTON_GAP_DP))
@@ -810,6 +845,7 @@ class FullSpaceWindowChrome(
     }
 
     fun refreshDynamicStates() {
+        keyboardBtn?.refreshStyle()
         followBtn.refreshStyle()
         refreshAppIconHalo()
         refreshMenuLabels()
@@ -818,6 +854,7 @@ class FullSpaceWindowChrome(
     private fun isAnyPillPartHovered(): Boolean =
         containerSelfHovered ||
             appBtnHovered ||
+            (keyboardBtn?.isHoveredNow == true) ||
             followBtn.isHoveredNow ||
             minimizeBtn.isHoveredNow ||
             closeBtn.isHoveredNow

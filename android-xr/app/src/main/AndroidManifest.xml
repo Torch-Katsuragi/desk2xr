@@ -146,6 +146,15 @@
             android:launchMode="singleTop"
             android:resizeableActivity="true" />
 
+        <activity
+            android:name=".FullSpaceImeAnchorActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="standard"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustNothing"
+            android:resizeableActivity="false" />
+
         <service
             android:name=".XrViewShareService"
             android:enabled="true"

@@ -39,6 +39,25 @@ data class HostUpdateStatus(
     val physicalBlackout: Boolean? = null,
     val secureDesktopActive: Boolean? = null,
     val windowsEpoch: Long? = null,
+    val notifSeq: Long = 0L,
+    val hostName: String = "",
+)
+
+class HostNotificationItem(
+    val seq: Long,
+    val id: Long,
+    val app: String,
+    val title: String,
+    val body: String,
+    val tag: String,
+    val group: String,
+    val tsMs: Long,
+)
+
+class HostNotificationsPollResult(
+    val hostName: String,
+    val latestSeq: Long,
+    val items: List<HostNotificationItem>,
 )
 
 data class HostSetupActionResult(
@@ -242,6 +261,9 @@ object Desk2XRProtocol {
     const val TYPE_CTRL_SHELL_VIEWPORT = 3
     const val TYPE_CTRL_SECURE_DESKTOP = 4
     const val TYPE_CTRL_WINDOWS_EPOCH = 5
+    const val TYPE_CTRL_IDLE_KEEPALIVE = 6
+    const val TYPE_CTRL_STREAM_FPS_CAP = 7
+    const val TYPE_CTRL_HOST_NOTIFICATION = 8
     const val GAMEPAD_STATUS_OK = 0
     const val GAMEPAD_STATUS_VIGEM_MISSING = 1
     const val XUSB_DPAD_UP = 0x0001
@@ -289,6 +311,7 @@ object Desk2XRProtocol {
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_RES_CHANGED = 2
+    const val FLAG_IDLE_KEEPALIVE = 0x0004
     const val FLAG_HEVC = 4
     const val FLAG_10BIT = 8
     const val FLAG_HOST_SHUTDOWN = 16
@@ -723,7 +746,75 @@ object Desk2XRProtocol {
         physicalBlackout = if (json.has("physical_blackout")) json.optBoolean("physical_blackout", false) else null,
         secureDesktopActive = if (json.has("secure_desktop_active")) json.optBoolean("secure_desktop_active", false) else null,
         windowsEpoch = if (json.has("windows_epoch")) json.optLong("windows_epoch", 0L).takeIf { it > 0L } else null,
+        notifSeq = json.optLong("notif_seq", 0L),
+        hostName = json.optString("host_name", ""),
     )
+
+    fun queryHostEditableFocus(ip: String, port: Int, token: String): Boolean? {
+        val url = URL("http://$ip:$port/api/input/editable_focus")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 900
+            readTimeout = 900
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val text = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: return null
+            JSONObject(text).optBoolean("editable", false)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun pollHostNotifications(ip: String, port: Int, token: String, sinceSeq: Long): HostNotificationsPollResult? {
+        val url = URL("http://$ip:$port/api/notifications/poll?since=$sinceSeq")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 2500
+            readTimeout = 2500
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val text = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: return null
+            val root = JSONObject(text)
+            val arr = root.optJSONArray("items")
+            val list = ArrayList<HostNotificationItem>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    list.add(
+                        HostNotificationItem(
+                            seq = o.optLong("seq", 0L),
+                            id = o.optLong("id", 0L),
+                            app = o.optString("app", ""),
+                            title = o.optString("title", ""),
+                            body = o.optString("body", ""),
+                            tag = o.optString("tag", ""),
+                            group = o.optString("group", ""),
+                            tsMs = o.optLong("ts_ms", 0L),
+                        )
+                    )
+                }
+            }
+            HostNotificationsPollResult(
+                hostName = root.optString("host_name", ""),
+                latestSeq = root.optLong("latest_seq", sinceSeq),
+                items = list,
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
 
     fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
         val url = URL("http://$ip:$port/api/ping")

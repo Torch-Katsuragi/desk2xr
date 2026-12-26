@@ -199,6 +199,9 @@ internal fun StreamPanelSession.startStreamLoop() {
                     val negotiatedProtoV2 = inputNonceHex.length == 32 &&
                         Regex("(?im)^X-Desk2XR-Proto:\\s*2\\b").containsMatchIn(httpResp)
                     isHostProtoV2 = negotiatedProtoV2
+                    if (negotiatedProtoV2 && dynamicHostFpsCap > 0) {
+                        enqueueStreamFpsCapControl(dynamicHostFpsCap)
+                    }
                     val v2ChanKeys = if (negotiatedProtoV2) {
                         Desk2XRProtocol.deriveV2SessionChannelKeys(token, inputNonceHex, Desk2XRProtocol.DIR_C2H)
                     } else {
@@ -674,6 +677,41 @@ internal fun StreamPanelSession.startStreamLoop() {
                     var encAccumUs = 0L
                     var encSampleCount = 0
 
+                    fun refreshIdleStatsIfDue() {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - statLastMs < 1000L) return
+                        val elapsedMs = (nowMs - statLastMs).coerceAtLeast(1L)
+                        val rendered = renderedFrames.getAndSet(0)
+                        sessionDecodedFrames += rendered
+                        val fpsVal = rendered * 1000.0 / elapsedMs
+                        val mbpsVal = (statBytes * 8.0) / (elapsedMs * 1000.0)
+                        val avgDecMs: Double
+                        synchronized(decTimeLock) {
+                            avgDecMs = if (decCount > 0) (decAccumNs / 1_000_000.0) / decCount else 0.0
+                            decAccumNs = 0L
+                            decCount = 0
+                        }
+                        encAccumUs = 0L
+                        encSampleCount = 0
+                        val codecTag = when {
+                            codecIsAv1 -> "AV1"
+                            codecIsHevc && codecIs10Bit -> "HEVC10"
+                            codecIsHevc -> "HEVC"
+                            else -> "H264"
+                        }
+                        val linkTag = when {
+                            currentIsUsb || hostIp == "127.0.0.1" -> "USB"
+                            negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_WAN_RELAY -> "Relay"
+                            (negotiatedProtoV2 && lastAbrTier == Desk2XRProtocol.ABR_TIER_TAILSCALE_DIRECT) ||
+                                HostDiscovery.isTailscaleOrCgnatAddress(hostIp) -> "Tailscale"
+                            else -> "Wi-Fi"
+                        }
+                        val msg = String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
+                        notifyStatsChanged(msg)
+                        statBytes = 0
+                        statLastMs = nowMs
+                    }
+
                     val hdrBytesKde2 = ByteArray(16)
                     while (!stopFlag.get() && (surfaceReady || (isEphemeralFlyoutStream && !surfaceEverCreated))) {
                         if (!Desk2XRProtocol.readExact(input, magicBytes, 4)) break
@@ -795,6 +833,10 @@ internal fun StreamPanelSession.startStreamLoop() {
                                         val epoch = ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN)
                                             .int.toLong() and 0xFFFFFFFFL
                                         StreamWindowRegistry.notifyRemoteWindowsEpoch(hostKeyForRegistry(), epoch)
+                                    } else if (chan == Desk2XRProtocol.CHAN_CONTROL &&
+                                        msgType == Desk2XRProtocol.TYPE_CTRL_IDLE_KEEPALIVE
+                                    ) {
+                                        refreshIdleStatsIfDue()
                                     }
                                 }
                             }
@@ -846,6 +888,10 @@ internal fun StreamPanelSession.startStreamLoop() {
                             ephemeralClosedRemotely = true
                             shouldCloseWindow = true
                             break
+                        }
+                        if ((flags and Desk2XRProtocol.FLAG_IDLE_KEEPALIVE) != 0 && payloadLen == 0) {
+                            refreshIdleStatsIfDue()
+                            continue
                         }
                         if (payloadLen <= 0 || payloadLen > 16 * 1024 * 1024) break
 

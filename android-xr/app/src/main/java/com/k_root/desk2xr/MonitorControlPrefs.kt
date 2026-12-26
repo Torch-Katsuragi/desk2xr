@@ -209,4 +209,49 @@ object MonitorControlPrefs {
         cachedBareHandHoldRc = enabled
         prefs(context).edit().putBoolean(KEY_BARE_HAND_HOLD_RC, enabled).apply()
     }
+
+    private const val KEY_AUTO_NATIVE_SOFT_KB_FOLLOW = "auto_native_soft_kb_follow"
+    private const val KEY_BT_KB_EVGRAB_ENABLED = "bt_kb_evgrab_enabled"
+    private const val KEY_BT_KB_WIN_REMAP_MODE = "bt_kb_win_remap_mode"
+    private const val KEY_BT_KB_ALTTAB_FALLBACK = "bt_kb_alttab_fallback"
+    private const val KEY_FULL_SPACE_OFF_VIEW_FPS_THROTTLE = "full_space_off_view_fps_throttle"
+
+    const val BT_WIN_REMAP_OFF = 0
+    const val BT_WIN_REMAP_RIGHT_CTRL = 1
+    const val BT_WIN_REMAP_CAPS_LOCK = 2
+
+    fun isAutoNativeSoftKbFollowEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_NATIVE_SOFT_KB_FOLLOW, true)
+
+    fun setAutoNativeSoftKbFollowEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_NATIVE_SOFT_KB_FOLLOW, enabled).apply()
+    }
+
+    fun isBtKbEvgrabEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BT_KB_EVGRAB_ENABLED, true)
+
+    fun setBtKbEvgrabEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_BT_KB_EVGRAB_ENABLED, enabled).apply()
+    }
+
+    fun getBtKbWinRemapMode(context: Context): Int =
+        prefs(context).getInt(KEY_BT_KB_WIN_REMAP_MODE, BT_WIN_REMAP_RIGHT_CTRL).coerceIn(0, 2)
+
+    fun setBtKbWinRemapMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_BT_KB_WIN_REMAP_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun isBtKbAltTabFallbackEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BT_KB_ALTTAB_FALLBACK, true)
+
+    fun setBtKbAltTabFallbackEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_BT_KB_ALTTAB_FALLBACK, enabled).apply()
+    }
+
+    fun isFullSpaceOffViewFpsThrottleEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_FULL_SPACE_OFF_VIEW_FPS_THROTTLE, true)
+
+    fun setFullSpaceOffViewFpsThrottleEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_FULL_SPACE_OFF_VIEW_FPS_THROTTLE, enabled).apply()
+    }
 }

@@ -52,6 +52,7 @@ inline constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
 inline constexpr uint32_t KDV2_MAGIC = 0x4B445632u;
 inline constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
 inline constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
+inline constexpr uint16_t KDV_FLAG_IDLE_KEEPALIVE          = 0x0004u;
 inline constexpr uint16_t KDV_FLAG_AV1                     = 0x0100u;
 inline constexpr uint16_t KDV_FLAG_CURSOR_LOCKED           = 0x0200u;
 inline constexpr uint16_t KDV_FLAG_HOST_SHUTDOWN           = 0x0010u;

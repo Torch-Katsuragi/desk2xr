@@ -72,6 +72,51 @@ import com.k_root.desk2xr.StreamPanelSession.Companion.rawKeyPacerHandler
 import com.k_root.desk2xr.StreamPanelSession.HeldDispatchKey
 import com.k_root.desk2xr.StreamPanelSession.ShellViewportUpdate
 
+internal fun processSentinelImeEditable(
+    s: Editable,
+    editText: EditText,
+    setResetting: (Boolean) -> Unit,
+    onBackspace: () -> Unit,
+    onCommitText: (String) -> Unit,
+    onComposingChanged: ((String) -> Unit)? = null,
+) {
+    val cs = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(s)
+    val ce = android.view.inputmethod.BaseInputConnection.getComposingSpanEnd(s)
+    if (cs != -1 && ce > cs) {
+        val rawComp = s.subSequence(cs, ce).toString()
+        val comp = if (cs == 0 && rawComp.startsWith(" ")) rawComp.substring(1) else rawComp
+        onComposingChanged?.invoke(comp)
+        return
+    }
+    val str = s.toString()
+    if (str.isEmpty()) {
+        onComposingChanged?.invoke("")
+        onBackspace()
+        setResetting(true)
+        try {
+            s.replace(0, s.length, " ")
+            editText.setSelection(1)
+        } finally {
+            setResetting(false)
+        }
+    } else if (str != " ") {
+        onComposingChanged?.invoke("")
+        val committed = if (str.startsWith(" ")) str.substring(1) else str
+        if (committed.isNotEmpty()) {
+            onCommitText(committed)
+        }
+        setResetting(true)
+        try {
+            s.replace(0, s.length, " ")
+            editText.setSelection(1)
+        } finally {
+            setResetting(false)
+        }
+    } else {
+        onComposingChanged?.invoke("")
+    }
+}
+
 internal fun StreamPanelSession.sendAtomicTextToHost(text: String) {
     if (text.isEmpty() || hostIp.isEmpty() || token.isEmpty()) return
     Thread {
@@ -125,7 +170,9 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
             StreamWindowRegistry.notifyHostStreamFocused(hostKeyForRegistry())
         }
         if (!touchInputEnabled || isSettingsOverlayVisible()) return@setOnTouchListener false
-        softKbRequested = false
+        if (!softKbPinnedOpen) {
+            softKbRequested = false
+        }
         val w = v.width.coerceAtLeast(1).toFloat()
         val h = v.height.coerceAtLeast(1).toFloat()
         val action = ev.actionMasked
@@ -133,6 +180,7 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
         val customMapper = customViewToNormMapper
 
         if (action == MotionEvent.ACTION_DOWN) {
+            cancelPendingPinchEditableFocusCheck()
             if (customMapper != null) {
                 val mapped = customMapper.invoke(ev.getX(0), ev.getY(0), v.width, v.height)
                 if (mapped == null) {
@@ -140,7 +188,7 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                     return@setOnTouchListener true
                 }
             }
-            if (!videoView.isFocused) {
+            if (!softKbPinnedOpen && !videoView.isFocused) {
                 videoView.requestFocus()
             }
             markThisStreamInteracted()
@@ -274,6 +322,9 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                     }
                     clearTouchSlots()
                     StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                    if (!hwMouse && shouldAutoSummonNativeSoftKb()) {
+                        schedulePinchEditableFocusCheck()
+                    }
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     clearTouchSlots()
@@ -389,9 +440,13 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                     cancelPendingBareHandMouseHold()
                     twoFingerRightArmed = false
                     if (action == MotionEvent.ACTION_UP) {
-                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, activeTouchBtn, sx, sy)
-                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, sx, sy)
+                        val btn = activeTouchBtn
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, btn, sx, sy)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, btn, sx, sy)
                         StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                        if (!hwMouse && btn == 1.toShort() && shouldAutoSummonNativeSoftKb()) {
+                            schedulePinchEditableFocusCheck()
+                        }
                     }
                     activeTouchBtn = 1
                     return@setOnTouchListener true
@@ -409,7 +464,9 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                     }
                     StreamWindowRegistry.clearActiveMouseDragStream(this)
                 }
-                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, upNx, upNy)
+                val btn = activeTouchBtn
+                val wasTwoFingerRc = twoFingerRightArmed
+                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, btn, upNx, upNy)
                 mouseDownSentBtn = 0
                 if (twoFingerRightArmed) {
                     twoFingerRightArmed = false
@@ -420,6 +477,9 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 }
                 activeTouchBtn = 1
                 StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                if (action == MotionEvent.ACTION_UP && !hwMouse && !wasTwoFingerRc && btn == 1.toShort() && shouldAutoSummonNativeSoftKb()) {
+                    schedulePinchEditableFocusCheck()
+                }
             }
         }
         true
@@ -858,6 +918,15 @@ internal fun StreamPanelSession.releaseLocalWindowHeldInputs(cancelTouchAndMouse
             )
         }
     }
+    if (remappedWinTabActive) {
+        remappedWinTabActive = false
+        triggerDeckAction(Desk2XRProtocol.ACT_ALT_TAB_DONE)
+    }
+    if (remappedWinKeyHeld) {
+        remappedWinKeyHeld = false
+        heldDispatchKeys.remove(0x5B or 0x100)
+        sendVkEvent(0x5B, false, true)
+    }
 }
 
 internal fun StreamPanelSession.sendVkEvent(vk: Int, isDown: Boolean, isExtended: Boolean, scanCode: Int = 0) {
@@ -975,15 +1044,69 @@ internal fun StreamPanelSession.dispatchKeyEvent(event: KeyEvent): Boolean {
     }
     if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
         val dev = event.device
+        val isDesk2XrSpatialKb = dev != null && dev.name.contains("Desk2XR Spatial Keyboard", ignoreCase = true)
+        if (isDesk2XrSpatialKb) {
+            if (softKbPinnedOpen) {
+                dismissSoftKeyboardFromControl(markUserDismissed = false)
+            }
+            markThisStreamInteracted(switchLauncherTab = false)
+            return true
+        }
         val isPhysicalKeyboard = event.deviceId > 0 && dev != null && !dev.isVirtual &&
             dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
-        if (isPhysicalKeyboard && !softKbRequested && isImeCatcherInitialized() && imeCatcher.hasFocus()) {
-            imeCatcher.clearFocus()
-            videoView.requestFocus()
+        if (isPhysicalKeyboard) {
+            if (softKbPinnedOpen) {
+                dismissSoftKeyboardFromControl(markUserDismissed = false)
+            } else if (!softKbRequested && isImeCatcherInitialized() && imeCatcher.hasFocus()) {
+                imeCatcher.clearFocus()
+                videoView.requestFocus()
+            }
         }
         val isDown = event.action == KeyEvent.ACTION_DOWN
         val isUp = event.action == KeyEvent.ACTION_UP
         if (isDown || isUp) {
+            if (!BtKeyboardGrabBridge.isGrabbingActive) {
+                val winRemapMode = MonitorControlPrefs.getBtKbWinRemapMode(hostActivity)
+                val isRemappedWinKey = (winRemapMode == MonitorControlPrefs.BT_WIN_REMAP_RIGHT_CTRL && event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT) ||
+                    (winRemapMode == MonitorControlPrefs.BT_WIN_REMAP_CAPS_LOCK && event.keyCode == KeyEvent.KEYCODE_CAPS_LOCK)
+                if (isRemappedWinKey) {
+                    if (isDown) {
+                        if (event.repeatCount == 0) {
+                            remappedWinKeyHeld = true
+                            StreamWindowRegistry.markShellFlyoutTriggerInteraction()
+                            heldDispatchKeys[0x5B or 0x100] = HeldDispatchKey(0x5B, true)
+                            sendVkEvent(0x5B, true, true)
+                        }
+                    } else {
+                        remappedWinKeyHeld = false
+                        heldDispatchKeys.remove(0x5B or 0x100)
+                        sendVkEvent(0x5B, false, true)
+                        if (remappedWinTabActive) {
+                            remappedWinTabActive = false
+                            triggerDeckAction(Desk2XRProtocol.ACT_ALT_TAB_DONE)
+                        }
+                    }
+                    return true
+                }
+                if (MonitorControlPrefs.isBtKbAltTabFallbackEnabled(hostActivity)) {
+                    val isCtrlAltTab = event.keyCode == KeyEvent.KEYCODE_TAB && event.isCtrlPressed && event.isAltPressed && !event.isMetaPressed
+                    val isRemappedWinTab = event.keyCode == KeyEvent.KEYCODE_TAB && remappedWinKeyHeld
+                    if (isCtrlAltTab || isRemappedWinTab) {
+                        if (isDown && event.repeatCount == 0) {
+                            remappedWinTabActive = true
+                            triggerDeckAction(Desk2XRProtocol.ACT_ALT_TAB_STEP)
+                        }
+                        return true
+                    }
+                    if (remappedWinTabActive && isUp &&
+                        (event.keyCode == KeyEvent.KEYCODE_ALT_LEFT || event.keyCode == KeyEvent.KEYCODE_ALT_RIGHT ||
+                            event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT)
+                    ) {
+                        remappedWinTabActive = false
+                        triggerDeckAction(Desk2XRProtocol.ACT_ALT_TAB_DONE)
+                    }
+                }
+            }
             if (isDown && event.repeatCount == 0 &&
                 (event.keyCode == KeyEvent.KEYCODE_META_LEFT || event.keyCode == KeyEvent.KEYCODE_META_RIGHT)
             ) {
@@ -995,6 +1118,12 @@ internal fun StreamPanelSession.dispatchKeyEvent(event: KeyEvent): Boolean {
                     event.keyCode == KeyEvent.KEYCODE_SPACE)
             ) {
                 StreamWindowRegistry.notifyShellUserLaunchInteraction(hostKeyForRegistry())
+            }
+            if (isDown && event.repeatCount == 0 && event.keyCode == KeyEvent.KEYCODE_K &&
+                event.isCtrlPressed && event.isAltPressed && event.isShiftPressed && !event.isMetaPressed
+            ) {
+                openSoftKeyboardFromControl()
+                return true
             }
             if (isDown && event.repeatCount == 0 && event.keyCode == KeyEvent.KEYCODE_L) {
                 val winOnly = event.isMetaPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed

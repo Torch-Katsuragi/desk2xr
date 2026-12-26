@@ -264,4 +264,78 @@ private:
     std::atomic<uint32_t> m_bitrateAtomic{ 50000000u };
 };
 
+class StillnessPolishController {
+public:
+    static constexpr int64_t kPolishDelayFastMs          = 350;
+    static constexpr int64_t kPolishDelayWanMs           = 400;
+    static constexpr int64_t kKeepaliveIntervalMs        = 1800;
+    static constexpr uint32_t kSkipPolishBitrateThresh   = 20000000u; // 20 Mbps+ LAN/USB already sharp
+
+    enum class IdleAction : uint8_t {
+        Wait = 0,
+        SendPolishFrame = 1,
+        SendKeepalive = 2,
+    };
+
+    void reset(std::chrono::steady_clock::time_point now, bool /*isNvenc*/) {
+        m_lastMotionTp = now;
+        m_lastPolishTp = now;
+        m_lastSocketWriteTp = now;
+        m_polishRemaining = 1u;
+        m_deepIdle = false;
+    }
+
+    void on_motion(std::chrono::steady_clock::time_point now, bool /*isNvenc*/) {
+        m_lastMotionTp = now;
+        m_polishRemaining = 1u;
+        m_deepIdle = false;
+    }
+
+    void note_socket_write(std::chrono::steady_clock::time_point now) {
+        m_lastSocketWriteTp = now;
+    }
+
+    bool is_deep_idle() const { return m_deepIdle; }
+    uint8_t polish_remaining() const { return m_polishRemaining; }
+
+    IdleAction evaluate_idle(
+        std::chrono::steady_clock::time_point now,
+        uint8_t abrTier,
+        bool isNvenc,
+        uint32_t effectiveBitrateBps = 0
+    ) {
+        const int64_t delayMs = (abrTier >= StreamAbrController::TIER_TAILSCALE_DIRECT)
+            ? kPolishDelayWanMs
+            : kPolishDelayFastMs;
+        if (m_polishRemaining > 0u) {
+            if ((now - m_lastMotionTp) < std::chrono::milliseconds(delayMs)) {
+                return IdleAction::Wait;
+            }
+            m_polishRemaining = 0u;
+            m_lastPolishTp = now;
+            m_deepIdle = true;
+            // At >=20 Mbps (LAN/USB), frames are already sharp; skip polish and go straight to 0 Mbps idle.
+            if (effectiveBitrateBps >= kSkipPolishBitrateThresh) {
+                if ((now - m_lastSocketWriteTp) >= std::chrono::milliseconds(kKeepaliveIntervalMs)) {
+                    return IdleAction::SendKeepalive;
+                }
+                return IdleAction::Wait;
+            }
+            return IdleAction::SendPolishFrame;
+        }
+        m_deepIdle = true;
+        if ((now - m_lastSocketWriteTp) >= std::chrono::milliseconds(kKeepaliveIntervalMs)) {
+            return IdleAction::SendKeepalive;
+        }
+        return IdleAction::Wait;
+    }
+
+private:
+    std::chrono::steady_clock::time_point m_lastMotionTp{};
+    std::chrono::steady_clock::time_point m_lastPolishTp{};
+    std::chrono::steady_clock::time_point m_lastSocketWriteTp{};
+    uint8_t m_polishRemaining = 1u;
+    bool m_deepIdle = false;
+};
+
 } // namespace desk2xr

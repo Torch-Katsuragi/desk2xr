@@ -1174,4 +1174,432 @@ private:
     uint64_t m_lastJisToggleTapMs = 0;
 };
 
+struct EvdevKeyboardInfo {
+    std::string path;
+    std::string name;
+};
+
+inline std::vector<EvdevKeyboardInfo> parse_getevent_external_keyboards(const std::string& raw) {
+    static const char* kExcluded[] = {
+        "desk2xr spatial",
+        "gpio-keys",
+        "pmic_pwrkey",
+        "pmic_resin",
+        "gf-keys",
+        "iqs9150",
+        "uinput",
+        "frames-virtual-keyboard",
+        "xreal",
+        "qcom-hv-haptics",
+        "headset",
+        "avr",
+    };
+    std::vector<EvdevKeyboardInfo> out;
+    std::string curPath;
+    std::string curName;
+    std::string curCaps;
+    auto hasToken = [](const std::string& caps, const char* sym, const char* hex) {
+        if (caps.find(sym) != std::string::npos) return true;
+        std::size_t pos = 0;
+        const std::size_t hlen = std::strlen(hex);
+        while ((pos = caps.find(hex, pos)) != std::string::npos) {
+            bool leftOk = (pos == 0) || !std::isxdigit(static_cast<unsigned char>(caps[pos - 1]));
+            bool rightOk = (pos + hlen >= caps.size()) || !std::isxdigit(static_cast<unsigned char>(caps[pos + hlen]));
+            if (leftOk && rightOk) return true;
+            pos += hlen;
+        }
+        return false;
+    };
+    auto flush = [&]() {
+        if (curPath.empty()) return;
+        std::string lower = curName;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        bool excluded = false;
+        for (const char* ex : kExcluded) {
+            if (lower.find(ex) != std::string::npos) {
+                excluded = true;
+                break;
+            }
+        }
+        if (!excluded &&
+            hasToken(curCaps, "KEY_A", "001e") &&
+            hasToken(curCaps, "KEY_Z", "002c") &&
+            hasToken(curCaps, "KEY_ENTER", "001c") &&
+            hasToken(curCaps, "KEY_SPACE", "0039")) {
+            out.push_back({ curPath, curName });
+        }
+        curPath.clear();
+        curName.clear();
+        curCaps.clear();
+    };
+    std::istringstream iss(raw);
+    std::string line;
+    while (std::getline(iss, line)) {
+        auto start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) continue;
+        std::string trimmed = line.substr(start);
+        if (trimmed.rfind("add device ", 0) == 0) {
+            flush();
+            auto colon = trimmed.find(':');
+            if (colon != std::string::npos) {
+                auto pstart = trimmed.find_first_not_of(" \t", colon + 1);
+                if (pstart != std::string::npos) {
+                    curPath = trimmed.substr(pstart);
+                    while (!curPath.empty() && (curPath.back() == '\r' || curPath.back() == '\n' || curPath.back() == ' ')) {
+                        curPath.pop_back();
+                    }
+                }
+            }
+        } else if (trimmed.rfind("name:", 0) == 0) {
+            auto q1 = trimmed.find('"');
+            auto q2 = trimmed.rfind('"');
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
+                curName = trimmed.substr(q1 + 1, q2 - q1 - 1);
+            }
+        } else if (!curPath.empty()) {
+            curCaps.push_back(' ');
+            curCaps += trimmed;
+        }
+    }
+    flush();
+    return out;
+}
+
+inline bool linux_evdev_key_to_win_vk(uint16_t code, uint16_t& outVk, bool& outIsExt) {
+    outVk = 0;
+    outIsExt = false;
+    switch (code) {
+        case 1: outVk = VK_ESCAPE; return true;
+        case 2: outVk = '1'; return true;
+        case 3: outVk = '2'; return true;
+        case 4: outVk = '3'; return true;
+        case 5: outVk = '4'; return true;
+        case 6: outVk = '5'; return true;
+        case 7: outVk = '6'; return true;
+        case 8: outVk = '7'; return true;
+        case 9: outVk = '8'; return true;
+        case 10: outVk = '9'; return true;
+        case 11: outVk = '0'; return true;
+        case 12: outVk = VK_OEM_MINUS; return true;
+        case 13: outVk = VK_OEM_PLUS; return true;
+        case 14: outVk = VK_BACK; return true;
+        case 15: outVk = VK_TAB; return true;
+        case 16: outVk = 'Q'; return true;
+        case 17: outVk = 'W'; return true;
+        case 18: outVk = 'E'; return true;
+        case 19: outVk = 'R'; return true;
+        case 20: outVk = 'T'; return true;
+        case 21: outVk = 'Y'; return true;
+        case 22: outVk = 'U'; return true;
+        case 23: outVk = 'I'; return true;
+        case 24: outVk = 'O'; return true;
+        case 25: outVk = 'P'; return true;
+        case 26: outVk = VK_OEM_4; return true;
+        case 27: outVk = VK_OEM_6; return true;
+        case 28: outVk = VK_RETURN; return true;
+        case 29: outVk = VK_LCONTROL; return true;
+        case 30: outVk = 'A'; return true;
+        case 31: outVk = 'S'; return true;
+        case 32: outVk = 'D'; return true;
+        case 33: outVk = 'F'; return true;
+        case 34: outVk = 'G'; return true;
+        case 35: outVk = 'H'; return true;
+        case 36: outVk = 'J'; return true;
+        case 37: outVk = 'K'; return true;
+        case 38: outVk = 'L'; return true;
+        case 39: outVk = VK_OEM_1; return true;
+        case 40: outVk = VK_OEM_7; return true;
+        case 41: outVk = VK_OEM_3; return true;
+        case 42: outVk = VK_LSHIFT; return true;
+        case 43: outVk = VK_OEM_5; return true;
+        case 44: outVk = 'Z'; return true;
+        case 45: outVk = 'X'; return true;
+        case 46: outVk = 'C'; return true;
+        case 47: outVk = 'V'; return true;
+        case 48: outVk = 'B'; return true;
+        case 49: outVk = 'N'; return true;
+        case 50: outVk = 'M'; return true;
+        case 51: outVk = VK_OEM_COMMA; return true;
+        case 52: outVk = VK_OEM_PERIOD; return true;
+        case 53: outVk = VK_OEM_2; return true;
+        case 54: outVk = VK_RSHIFT; return true;
+        case 55: outVk = VK_MULTIPLY; return true;
+        case 56: outVk = VK_LMENU; return true;
+        case 57: outVk = VK_SPACE; return true;
+        case 58: outVk = VK_CAPITAL; return true;
+        case 59: outVk = VK_F1; return true;
+        case 60: outVk = VK_F2; return true;
+        case 61: outVk = VK_F3; return true;
+        case 62: outVk = VK_F4; return true;
+        case 63: outVk = VK_F5; return true;
+        case 64: outVk = VK_F6; return true;
+        case 65: outVk = VK_F7; return true;
+        case 66: outVk = VK_F8; return true;
+        case 67: outVk = VK_F9; return true;
+        case 68: outVk = VK_F10; return true;
+        case 69: outVk = VK_NUMLOCK; outIsExt = true; return true;
+        case 70: outVk = VK_SCROLL; return true;
+        case 71: outVk = VK_NUMPAD7; return true;
+        case 72: outVk = VK_NUMPAD8; return true;
+        case 73: outVk = VK_NUMPAD9; return true;
+        case 74: outVk = VK_SUBTRACT; return true;
+        case 75: outVk = VK_NUMPAD4; return true;
+        case 76: outVk = VK_NUMPAD5; return true;
+        case 77: outVk = VK_NUMPAD6; return true;
+        case 78: outVk = VK_ADD; return true;
+        case 79: outVk = VK_NUMPAD1; return true;
+        case 80: outVk = VK_NUMPAD2; return true;
+        case 81: outVk = VK_NUMPAD3; return true;
+        case 82: outVk = VK_NUMPAD0; return true;
+        case 83: outVk = VK_DECIMAL; return true;
+        case 85: outVk = 0xF3; return true; // KEY_ZENKAKUHANKAKU
+        case 86: outVk = VK_OEM_102; return true;
+        case 87: outVk = VK_F11; return true;
+        case 88: outVk = VK_F12; return true;
+        case 89: outVk = VK_OEM_102; return true; // KEY_RO
+        case 92: outVk = VK_CONVERT; return true; // KEY_HENKAN
+        case 93: outVk = 0xF2; return true; // KEY_KATAKANAHIRAGANA
+        case 94: outVk = VK_NONCONVERT; return true; // KEY_MUHENKAN
+        case 96: outVk = VK_RETURN; outIsExt = true; return true;
+        case 97: outVk = VK_RCONTROL; outIsExt = true; return true;
+        case 98: outVk = VK_DIVIDE; outIsExt = true; return true;
+        case 99: outVk = VK_SNAPSHOT; outIsExt = true; return true;
+        case 100: outVk = VK_RMENU; outIsExt = true; return true;
+        case 102: outVk = VK_HOME; outIsExt = true; return true;
+        case 103: outVk = VK_UP; outIsExt = true; return true;
+        case 104: outVk = VK_PRIOR; outIsExt = true; return true;
+        case 105: outVk = VK_LEFT; outIsExt = true; return true;
+        case 106: outVk = VK_RIGHT; outIsExt = true; return true;
+        case 107: outVk = VK_END; outIsExt = true; return true;
+        case 108: outVk = VK_DOWN; outIsExt = true; return true;
+        case 109: outVk = VK_NEXT; outIsExt = true; return true;
+        case 110: outVk = VK_INSERT; outIsExt = true; return true;
+        case 111: outVk = VK_DELETE; outIsExt = true; return true;
+        case 113: outVk = VK_VOLUME_MUTE; outIsExt = true; return true;
+        case 114: outVk = VK_VOLUME_DOWN; outIsExt = true; return true;
+        case 115: outVk = VK_VOLUME_UP; outIsExt = true; return true;
+        case 119: outVk = VK_PAUSE; return true;
+        case 124: outVk = VK_OEM_5; return true; // KEY_YEN
+        case 125: outVk = VK_LWIN; outIsExt = true; return true;
+        case 126: outVk = VK_RWIN; outIsExt = true; return true;
+        case 127: outVk = VK_APPS; outIsExt = true; return true;
+        default: return false;
+    }
+}
+
+class BtEvdevGrabSession {
+public:
+    using KeyEventCallback = std::function<void(uint16_t vk, bool isDown, bool isExt)>;
+    using FocusCheckCallback = std::function<bool()>;
+    using StoppedCallback = std::function<void()>;
+
+    ~BtEvdevGrabSession() {
+        stop();
+    }
+
+    bool start(
+        const std::string& clientIp,
+        const std::string& adbPathHint,
+        int adbPort,
+        KeyEventCallback onKey,
+        FocusCheckCallback isFocused,
+        StoppedCallback onStopped = nullptr
+    ) {
+        stop();
+        std::string serial = UhidAdbBridge::resolve_xr_serial_for_client(clientIp, adbPathHint, adbPort);
+        if (serial.empty()) return false;
+
+        std::string pmOut;
+        if (!UhidAdbBridge::run_xr_shell_text(serial, "pm path com.k_root.desk2xr", pmOut, 2500)) {
+            return false;
+        }
+        std::string apkPath;
+        {
+            std::istringstream iss(pmOut);
+            std::string line;
+            while (std::getline(iss, line)) {
+                auto pos = line.find("package:");
+                if (pos != std::string::npos) {
+                    apkPath = line.substr(pos + 8);
+                    while (!apkPath.empty() && (apkPath.back() == '\r' || apkPath.back() == '\n' || apkPath.back() == ' ')) {
+                        apkPath.pop_back();
+                    }
+                    break;
+                }
+            }
+        }
+        if (apkPath.empty()) return false;
+
+        std::string cmd = "CLASSPATH='" + apkPath + "' /system/bin/app_process64 /system/bin com.k_root.desk2xr.BtEvdevGrabMain";
+        SOCKET s = UhidAdbBridge::open_xr_exec_stream(serial, cmd, 3000);
+        if (s == INVALID_SOCKET) return false;
+
+        const char* grabCmd = "GRAB\n";
+        if (::send(s, grabCmd, static_cast<int>(std::strlen(grabCmd)), 0) <= 0) {
+            closesocket(s);
+            return false;
+        }
+
+        // Wait briefly for initial GRABBED response line
+        DWORD tv = 2000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        std::string firstLine;
+        char ch = 0;
+        while (firstLine.size() < 512) {
+            int r = ::recv(s, &ch, 1, 0);
+            if (r <= 0) break;
+            if (ch == '\n') break;
+            if (ch != '\r') firstLine.push_back(ch);
+        }
+        DWORD zeroTv = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zeroTv), sizeof(zeroTv));
+
+        if (firstLine.rfind("GRABBED ", 0) != 0) {
+            const char* quitCmd = "QUIT\n";
+            ::send(s, quitCmd, static_cast<int>(std::strlen(quitCmd)), 0);
+            closesocket(s);
+            return false;
+        }
+        int count = std::atoi(firstLine.c_str() + 8);
+        if (count <= 0) {
+            const char* quitCmd = "QUIT\n";
+            ::send(s, quitCmd, static_cast<int>(std::strlen(quitCmd)), 0);
+            closesocket(s);
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_sock = s;
+            m_running.store(true);
+            m_clientIp = clientIp;
+        }
+        m_worker = std::thread([this, s, onKey = std::move(onKey), isFocused = std::move(isFocused), onStopped = std::move(onStopped)]() {
+            std::string pending;
+            char buf[1024];
+            while (m_running.load()) {
+                int r = ::recv(s, buf, sizeof(buf), 0);
+                if (r <= 0) break;
+                pending.append(buf, static_cast<std::size_t>(r));
+                std::size_t nl;
+                while ((nl = pending.find('\n')) != std::string::npos) {
+                    std::string line = pending.substr(0, nl);
+                    pending.erase(0, nl + 1);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line == "EMERGENCY_UNGRAB") {
+                        m_running.store(false);
+                        break;
+                    }
+                    if (line.size() > 2 && line[0] == 'K' && line[1] == ' ') {
+                        unsigned code = 0;
+                        int val = 0;
+                        if (std::sscanf(line.c_str() + 2, "%u %d", &code, &val) == 2) {
+                            if (val == 0 || val == 1) {
+                                uint16_t vk = 0;
+                                bool isExt = false;
+                                if (linux_evdev_key_to_win_vk(static_cast<uint16_t>(code), vk, isExt)) {
+                                    if (val == 0 || !isFocused || isFocused()) {
+                                        if (onKey) onKey(vk, val != 0, isExt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            m_running.store(false);
+            {
+                std::lock_guard<std::mutex> lk(m_mtx);
+                if (m_sock == s) {
+                    closesocket(s);
+                    m_sock = INVALID_SOCKET;
+                    m_clientIp.clear();
+                }
+            }
+            if (onStopped) {
+                onStopped();
+            }
+        });
+        return true;
+    }
+
+    void request_stop_nonblocking() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_running.store(false);
+        if (m_sock != INVALID_SOCKET) {
+            const char* cmd = "UNGRAB\nQUIT\n";
+            ::send(m_sock, cmd, static_cast<int>(std::strlen(cmd)), 0);
+            ::shutdown(m_sock, SD_BOTH);
+        }
+    }
+
+    void stop() {
+        SOCKET s = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_running.store(false);
+            s = m_sock;
+            m_sock = INVALID_SOCKET;
+            m_clientIp.clear();
+        }
+        if (s != INVALID_SOCKET) {
+            const char* cmd = "UNGRAB\nQUIT\n";
+            ::send(s, cmd, static_cast<int>(std::strlen(cmd)), 0);
+            ::shutdown(s, SD_BOTH);
+            closesocket(s);
+        }
+        if (m_worker.joinable()) {
+            m_worker.join();
+        }
+    }
+
+    bool is_running() const {
+        return m_running.load();
+    }
+
+    static bool run_self_tests() {
+        const std::string fakeGetevent =
+            "add device 1: /dev/input/event2\n"
+            "  name:     \"gpio-keys\"\n"
+            "  events:\n"
+            "    KEY (0001): KEY_A KEY_Z KEY_ENTER KEY_SPACE\n"
+            "add device 2: /dev/input/event10\n"
+            "  name:     \"Desk2XR Spatial Keyboard\"\n"
+            "  events:\n"
+            "    KEY (0001): KEY_A KEY_Z KEY_ENTER KEY_SPACE\n"
+            "add device 3: /dev/input/event11\n"
+            "  name:     \"HHKB-Hybrid_1 Keyboard\"\n"
+            "  events:\n"
+            "    KEY (0001): KEY_A KEY_Z KEY_ENTER KEY_SPACE KEY_LEFTMETA\n"
+            "add device 4: /dev/input/event12\n"
+            "  name:     \"BT Mouse\"\n"
+            "  events:\n"
+            "    KEY (0001): BTN_LEFT BTN_RIGHT\n";
+        auto devs = parse_getevent_external_keyboards(fakeGetevent);
+        if (devs.size() != 1 || devs[0].path != "/dev/input/event11") return false;
+
+        uint16_t vk = 0;
+        bool ext = false;
+        if (!linux_evdev_key_to_win_vk(125, vk, ext) || vk != VK_LWIN || !ext) return false;
+        if (!linux_evdev_key_to_win_vk(126, vk, ext) || vk != VK_RWIN || !ext) return false;
+        if (!linux_evdev_key_to_win_vk(85, vk, ext) || vk != 0xF3) return false;
+        if (!linux_evdev_key_to_win_vk(92, vk, ext) || vk != VK_CONVERT) return false;
+        if (!linux_evdev_key_to_win_vk(93, vk, ext) || vk != 0xF2) return false;
+        if (!linux_evdev_key_to_win_vk(94, vk, ext) || vk != VK_NONCONVERT) return false;
+        if (!linux_evdev_key_to_win_vk(124, vk, ext) || vk != VK_OEM_5) return false;
+        if (!linux_evdev_key_to_win_vk(15, vk, ext) || vk != VK_TAB) return false;
+        if (!linux_evdev_key_to_win_vk(57, vk, ext) || vk != VK_SPACE) return false;
+        return true;
+    }
+
+private:
+    std::mutex m_mtx;
+    SOCKET m_sock = INVALID_SOCKET;
+    std::atomic<bool> m_running{ false };
+    std::string m_clientIp;
+    std::thread m_worker;
+};
+
 } // namespace desk2xr

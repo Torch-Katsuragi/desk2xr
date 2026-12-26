@@ -29,7 +29,45 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
             << ",\"clip_kind\":\"" << json_escape(clip.kind) << "\""
             << ",\"clip_hash\":\"" << json_escape(clip.hash) << "\""
             << ",\"clip_files_bytes\":" << clip.files_total_bytes
-            << ",\"clip_files_count\":" << clip.files_count << "}";
+            << ",\"clip_files_count\":" << clip.files_count
+            << ",\"notif_seq\":" << NotificationWatcher::instance().latest_seq()
+            << ",\"host_name\":\"" << json_escape(server_name()) << "\"}";
+        send_http_json(s, 200, "OK", oss.str());
+        return true;
+    }
+
+    if (method == "GET" && path == "/api/notifications/poll") {
+        uint64_t sinceSeq = std::strtoull(get_query_param(target, "since").c_str(), nullptr, 10);
+        uint64_t latestSeq = 0;
+        auto items = NotificationWatcher::instance().poll_since(sinceSeq, latestSeq);
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"host_name\":\"" << json_escape(server_name())
+            << "\",\"latest_seq\":" << latestSeq << ",\"items\":[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& it = items[i];
+            oss << "{\"seq\":" << it.seq
+                << ",\"id\":" << it.id
+                << ",\"app\":\"" << json_escape(it.app) << "\""
+                << ",\"title\":\"" << json_escape(it.title) << "\""
+                << ",\"body\":\"" << json_escape(it.body) << "\""
+                << ",\"tag\":\"" << json_escape(it.tag) << "\""
+                << ",\"group\":\"" << json_escape(it.group) << "\""
+                << ",\"ts_ms\":" << it.ts_ms << "}";
+        }
+        oss << "]}";
+        send_http_json(s, 200, "OK", oss.str());
+        return true;
+    }
+
+    if (method == "GET" && path == "/api/input/editable_focus") {
+        std::string reason;
+        long ctrlType = 0;
+        const bool editable = detect_focused_editable_text_box(&reason, &ctrlType);
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"editable\":" << (editable ? "true" : "false")
+            << ",\"control_type\":" << ctrlType
+            << ",\"reason\":\"" << json_escape(reason) << "\"}";
         send_http_json(s, 200, "OK", oss.str());
         return true;
     }
@@ -638,6 +676,22 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
             oss << "{\"ok\":false,\"error\":\"pair_failed\",\"detail\":\"" << json_escape(detail) << "\"}";
             send_http_json(s, 400, "Bad Request", oss.str());
         }
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/adb/bt_grab") {
+        bool wantGrab = extract_json_bool(body, "grab", false);
+        int adbPort = extract_json_int(body, "adb_port", 0);
+        if (!wantGrab) {
+            stop_bt_evdev_grab();
+            send_http_json(s, 200, "OK", "{\"ok\":true,\"grabbing\":false}");
+            return true;
+        }
+        bool ok = start_bt_evdev_grab(clientIp, adbPort);
+        std::ostringstream oss;
+        oss << "{\"ok\":" << (ok ? "true" : "false")
+            << ",\"grabbing\":" << (m_btEvdevGrab.is_running() ? "true" : "false") << "}";
+        send_http_json(s, 200, "OK", oss.str());
         return true;
     }
 

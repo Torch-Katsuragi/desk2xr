@@ -401,6 +401,8 @@ object StreamWindowRegistry {
         }
     }
 
+    fun currentLastInteractedUri(): String = lastInteractedUri
+
     fun notifyStreamWindowInteracted(target: StreamPanelSession, uriStr: String) {
         isEmbeddedShellKeyboardActive = false
         if (uriStr.isNotEmpty()) {
@@ -593,6 +595,12 @@ object StreamWindowRegistry {
         }
         return keys.size
     }
+
+    fun isAnySoftKbPinnedOpen(): Boolean =
+        active.values.any { ref ->
+            val s = ref.get()
+            isAlive(s) && s?.softKbPinnedOpen == true
+        }
 
     fun activeHostKeys(): Set<String> {
         val result = LinkedHashSet<String>()
@@ -1462,6 +1470,26 @@ object StreamWindowRegistry {
             dev.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
             dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
         if (!isPhysKb) return false
+
+        if (dev.name.contains("Desk2XR Spatial Keyboard", ignoreCase = true)) {
+            val lastUriCheck = lastInteractedUri
+            val streamTarget = (if (lastUriCheck.isNotEmpty()) active[lastUriCheck]?.get() else null)
+                ?.takeIf { isAlive(it) && it.isTouchEnabled() }
+                ?: active.values.asSequence()
+                    .mapNotNull { it.get() }
+                    .firstOrNull { isAlive(it) && it.isTouchEnabled() && it.isActivityStarted }
+            if (streamTarget != null &&
+                PcKeyboardBridge.currentHostId.isNotEmpty() &&
+                streamTarget.matchesHostKey(PcKeyboardBridge.currentHostId)
+            ) {
+                if (streamTarget.softKbPinnedOpen) {
+                    streamTarget.dismissSoftKeyboardFromControl(markUserDismissed = false)
+                }
+                streamTarget.markThisStreamInteracted(switchLauncherTab = false)
+                return true
+            }
+            return false
+        }
 
         var target: StreamPanelSession? = null
         if (isEmbeddedShellKeyboardActive) {

@@ -659,9 +659,37 @@ internal val jaHandGestureSettingsStrings = HandGestureSettingsStrings(
     holdRightClickTitle = "ピンチ静止長押しで右クリック (マウスモード)",
     holdRightClickSummary = "マウスモード時、素手ピンチを約0.55秒静止すると右クリックを発火します（動かすと通常ドラッグ）",
     fullSpaceMiddlePinchTitle = "人差し指立て＋中指ピンチで右クリック (Full Space限定)",
-    fullSpaceMiddlePinchSummaryOn = "Full Spaceで画面を指したまま、人差し指を伸ばして親指＋中指をピンチすると即座に右クリックします",
+    fullSpaceMiddlePinchSummaryOn = "Full Spaceで人差し指を伸ばしたまま、中指ピンチで右クリック、薬指ピンチでXRキーボードを開閉します",
     fullSpaceMiddlePinchSummaryNeedPerm = "ハンドトラッキング権限が必要です（ONにするとFull Spaceで有効化）",
     handTrackingPermDeniedToast = "Full Spaceの中指ピンチ右クリックにはハンドトラッキング権限が必要です",
+)
+
+internal val enNotificationRelaySettingsStrings = NotificationRelaySettingsStrings()
+
+internal val jaNotificationRelaySettingsStrings = NotificationRelaySettingsStrings(
+    secNotifications = "PC通知中継",
+    channelName = "PC通知",
+    relayTitle = "PCの通知をこのデバイスに表示",
+    relaySummary = "接続中PCの通知センターに届いた新着通知をDesk2XRの通知として表示します（無音）",
+    relayNeedPermSummary = "通知権限が必要です（ONにすると権限を要求します）",
+)
+
+internal val enKeyboardPassthroughSettingsStrings = KeyboardPassthroughSettingsStrings()
+
+internal val jaKeyboardPassthroughSettingsStrings = KeyboardPassthroughSettingsStrings(
+    autoSoftKbTitle = "入力欄をピンチした時にXRキーボードを自動表示",
+    autoSoftKbSummary = "PC上の入力可能なテキスト欄を素手ピンチした時だけAndroid XR純正キーボードを自動表示します（マウスクリックでは出ません）",
+    btEvgrabTitle = "BTキーボード完全パススルー（開発者モード）",
+    btEvgrabSummary = "開発者モードON時、外付けBTキーボードを排他取得してWin/Alt+Tab/IMEキーをPCへ直接転送します（Ctrl+Alt+Shift+Qで強制解除）",
+    btWinRemapTitle = "Winキー代替（非開発者モード用）",
+    btWinRemapOff = "オフ",
+    btWinRemapRightCtrl = "右Ctrl → Win",
+    btWinRemapCapsLock = "CapsLock → Win",
+    btAltTabFallbackTitle = "Ctrl+Alt+Tab / 代替Win+Tab 切替",
+    btAltTabFallbackSummary = "開発者モードOFFでもOSが奪うAlt+Tab / Win+TabをPC側ウィンドウ切替として送ります",
+    fullSpaceSecPerf = "Full Space 表示・省電力",
+    fullSpaceOffViewFpsTitle = "視界外モニタのFPSを自動抑制",
+    fullSpaceOffViewFpsSummary = "Full Spaceで視界から外れたモニタのフレームレートを下げて負荷を軽減します（32〜55°→24fps、55°超→10fps）",
 )
 
 internal object AppI18nTranslations {

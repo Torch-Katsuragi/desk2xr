@@ -268,6 +268,37 @@ inline bool is_allowed_shell_core_process(const std::string& lowerProc) {
            lowerProc == "widgets.exe";
 }
 
+inline bool is_ime_or_input_host_process(const std::string& lowerProc) {
+    return lowerProc == "textinputhost.exe" ||
+           lowerProc == "ctfmon.exe" ||
+           lowerProc == "chsime.exe" ||
+           lowerProc == "chtime.exe" ||
+           lowerProc == "imjpuex.exe" ||
+           lowerProc == "imjpmig.exe" ||
+           lowerProc.rfind("googleimeja", 0) == 0 ||
+           lowerProc.rfind("atok", 0) == 0;
+}
+
+inline bool is_allowed_shell_popup_process(const std::string& lowerProc) {
+    return !is_ime_or_input_host_process(lowerProc) &&
+           (lowerProc == "explorer.exe" || is_allowed_shell_core_process(lowerProc));
+}
+
+inline bool is_allowed_shell_flyout_window_process(const wchar_t* clsName, const std::string& lowerProc) {
+    if (is_ime_or_input_host_process(lowerProc)) {
+        return false;
+    }
+    if (clsName &&
+        (wcscmp(clsName, L"Windows.UI.Core.CoreWindow") == 0 ||
+         wcscmp(clsName, L"ApplicationFrameWindow") == 0)) {
+        return is_allowed_shell_core_process(lowerProc);
+    }
+    if (clsName && wcscmp(clsName, L"Xaml_WindowedPopupClass") == 0) {
+        return is_allowed_shell_popup_process(lowerProc);
+    }
+    return true;
+}
+
 inline bool is_taskbar_aligned_left() {
     DWORD val = 1;
     DWORD cb = sizeof(val);
@@ -951,6 +982,9 @@ inline bool is_shell_flyout_fast_poll_active() {
 inline bool is_shell_or_flyout_foreground_window_excluding_desktop(HWND fg) {
     if (!fg || !IsWindow(fg)) return false;
     const std::string procLower = get_process_basename_lower_cached(fg);
+    if (is_ime_or_input_host_process(procLower)) {
+        return false;
+    }
     if (is_allowed_shell_core_process(procLower)) {
         return true;
     }
@@ -958,6 +992,9 @@ inline bool is_shell_or_flyout_foreground_window_excluding_desktop(HWND fg) {
     int len = GetClassNameW(fg, clsBuf, 127);
     if (len <= 0) return false;
     clsBuf[len] = L'\0';
+    if (wcscmp(clsBuf, L"Xaml_WindowedPopupClass") == 0) {
+        return is_allowed_shell_popup_process(procLower);
+    }
     static const wchar_t* kExactClasses[] = {
         L"Shell_TrayWnd",
         L"Shell_SecondaryTrayWnd",
@@ -965,7 +1002,6 @@ inline bool is_shell_or_flyout_foreground_window_excluding_desktop(HWND fg) {
         L"XamlExplorerHostIslandWindow",
         L"TopLevelWindowForOverflowXamlIsland",
         L"NotifyIconOverflowWindow",
-        L"Xaml_WindowedPopupClass",
         L"Shell_InputSwitchTopLevelWindow",
         L"#32768"
     };
@@ -1515,12 +1551,9 @@ inline ShellTaskbarRegionState collect_shell_taskbar_regions(
             if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0) {
                 continue;
             }
-            std::string lowerProc;
-            if (isCoreOrFrame) {
-                lowerProc = shell_taskbar_detail::get_process_basename_lower_cached(h);
-                if (!shell_taskbar_detail::is_allowed_shell_core_process(lowerProc)) {
-                    continue;
-                }
+            const std::string lowerProc = shell_taskbar_detail::get_process_basename_lower_cached(h);
+            if (!shell_taskbar_detail::is_allowed_shell_flyout_window_process(clsName, lowerProc)) {
+                continue;
             }
 
             RECT rawRc = shell_taskbar_detail::get_extended_or_window_rect(h);

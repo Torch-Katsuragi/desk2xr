@@ -321,7 +321,78 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
             }
+            val ns = AppI18n.notificationRelaySettings(this@rebuildAppSettingsPage)
+            pane.addSection(ns.secNotifications) {
+                val hasNotifPerm = HostNotificationRelay.hasNotificationPermission(this@rebuildAppSettingsPage)
+                val relayPref = HostNotificationRelay.isEnabled(this@rebuildAppSettingsPage)
+                addSwitchRow(
+                    title = ns.relayTitle,
+                    summary = if (hasNotifPerm || !relayPref) ns.relaySummary else ns.relayNeedPermSummary,
+                    checked = relayPref && hasNotifPerm
+                ) { next ->
+                    if (next && !hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        HostNotificationRelay.setEnabled(this@rebuildAppSettingsPage, true)
+                        hostNotifRelayPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        HostNotificationRelay.setEnabled(this@rebuildAppSettingsPage, next)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                }
+            }
+            val kbs = AppI18n.keyboardPassthroughSettings(this@rebuildAppSettingsPage)
+            pane.addSection(kbs.fullSpaceSecPerf) {
+                addSwitchRow(
+                    title = kbs.fullSpaceOffViewFpsTitle,
+                    summary = kbs.fullSpaceOffViewFpsSummary,
+                    checked = MonitorControlPrefs.isFullSpaceOffViewFpsThrottleEnabled(this@rebuildAppSettingsPage),
+                ) { next ->
+                    MonitorControlPrefs.setFullSpaceOffViewFpsThrottleEnabled(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
             pane.addSection(s.appSettingsSecKeyboard) {
+                addSwitchRow(
+                    title = kbs.autoSoftKbTitle,
+                    summary = kbs.autoSoftKbSummary,
+                    checked = MonitorControlPrefs.isAutoNativeSoftKbFollowEnabled(this@rebuildAppSettingsPage),
+                ) { next ->
+                    MonitorControlPrefs.setAutoNativeSoftKbFollowEnabled(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                addSwitchRow(
+                    title = kbs.btEvgrabTitle,
+                    summary = kbs.btEvgrabSummary,
+                    checked = MonitorControlPrefs.isBtKbEvgrabEnabled(this@rebuildAppSettingsPage),
+                ) { next ->
+                    MonitorControlPrefs.setBtKbEvgrabEnabled(this@rebuildAppSettingsPage, next)
+                    if (!next) {
+                        BtKeyboardGrabBridge.releaseIfActive(this@rebuildAppSettingsPage)
+                    }
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                val curRemap = MonitorControlPrefs.getBtKbWinRemapMode(this@rebuildAppSettingsPage)
+                addInfoRow(title = kbs.btWinRemapTitle, value = "")
+                for ((mode, label) in listOf(
+                    MonitorControlPrefs.BT_WIN_REMAP_OFF to kbs.btWinRemapOff,
+                    MonitorControlPrefs.BT_WIN_REMAP_RIGHT_CTRL to kbs.btWinRemapRightCtrl,
+                    MonitorControlPrefs.BT_WIN_REMAP_CAPS_LOCK to kbs.btWinRemapCapsLock,
+                )) {
+                    addRadioRow(
+                        title = label,
+                        selected = (curRemap == mode),
+                    ) {
+                        MonitorControlPrefs.setBtKbWinRemapMode(this@rebuildAppSettingsPage, mode)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                }
+                addSwitchRow(
+                    title = kbs.btAltTabFallbackTitle,
+                    summary = kbs.btAltTabFallbackSummary,
+                    checked = MonitorControlPrefs.isBtKbAltTabFallbackEnabled(this@rebuildAppSettingsPage),
+                ) { next ->
+                    MonitorControlPrefs.setBtKbAltTabFallbackEnabled(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
                 val devUnlocked = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this@rebuildAppSettingsPage)
                 val dbgEnabled = XrDeveloperModeHelper.isAnyDebuggingEnabled(this@rebuildAppSettingsPage)
                 val devSummary = when {

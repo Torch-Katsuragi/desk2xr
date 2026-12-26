@@ -10,6 +10,7 @@
 #include <knownfolders.h>
 #include <propsys.h>
 #include <shobjidl.h>
+#include <UIAutomation.h>
 #include <winrt/base.h>
 
 #include "clipboard_win.hpp"
@@ -1472,6 +1473,475 @@ inline bool is_hwnd_belonging_to_target_window(HWND cand, HWND targetHwnd) {
 
 inline bool is_windows_shell_surface_window(HWND hw);
 
+inline bool is_ime_candidate_window_class(const wchar_t* clsName) {
+    if (!clsName || clsName[0] == L'\0') return false;
+    std::wstring low = window_tools_detail::to_lower_wide(clsName);
+    if (low == L"msctfime ui" || low == L"candui") return true;
+    if (low.find(L"candidate") != std::wstring::npos) return true;
+    if (low.find(L"googlejapaneseinput") != std::wstring::npos) return true;
+    if (low.find(L"atok") != std::wstring::npos) return true;
+    if (low.find(L"imeui") != std::wstring::npos) return true;
+    return false;
+}
+
+inline bool is_ime_overlay_process_lower(const std::string& lowerProc) {
+    return lowerProc == "textinputhost.exe" ||
+           lowerProc == "ctfmon.exe" ||
+           lowerProc == "chsime.exe" ||
+           lowerProc == "chtime.exe" ||
+           lowerProc == "imjpuex.exe" ||
+           lowerProc == "imjpmig.exe" ||
+           lowerProc.rfind("googleimeja", 0) == 0 ||
+           lowerProc.rfind("atok", 0) == 0;
+}
+
+inline std::string get_hwnd_process_basename_lower_cached(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return {};
+
+    struct ProcCacheEntry {
+        std::string lowerName;
+        ULONGLONG fetchedAtMs = 0;
+    };
+    thread_local std::unordered_map<DWORD, ProcCacheEntry> cache;
+    const ULONGLONG nowMs = GetTickCount64();
+    auto it = cache.find(pid);
+    if (it != cache.end() && (nowMs - it->second.fetchedAtMs) < 5000ULL) {
+        return it->second.lowerName;
+    }
+    if (cache.size() > 128) {
+        cache.clear();
+    }
+    const std::wstring full = window_tools_detail::query_process_image_path_w(pid);
+    const std::string lower = ascii_lower_copy(wide_to_utf8(window_tools_detail::wide_basename(full)));
+    cache[pid] = { lower, nowMs };
+    return lower;
+}
+
+inline bool is_ime_input_app_aumid_lower(const std::wstring& lowerAumid) {
+    if (lowerAumid.empty()) return false;
+    return lowerAumid.find(L"!inputapp") != std::wstring::npos ||
+           lowerAumid.find(L"textinputhost") != std::wstring::npos;
+}
+
+inline bool is_ime_input_app_frame_window(HWND hwnd, const wchar_t* optClsName = nullptr) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t clsBuf[64]{};
+    const wchar_t* cls = optClsName;
+    if (!cls || cls[0] == L'\0') {
+        if (GetClassNameW(hwnd, clsBuf, ARRAYSIZE(clsBuf)) <= 0) return false;
+        cls = clsBuf;
+    }
+    if (_wcsicmp(cls, L"ApplicationFrameWindow") != 0) return false;
+
+    // Fast path: read the PKEY_AppUserModel_ID global atom property directly (microseconds, zero COM).
+    static const wchar_t* kAumidPropName = L"{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3} 5";
+    HANDLE hProp = GetPropW(hwnd, kAumidPropName);
+    if (hProp) {
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(hProp);
+        if (raw > 0 && raw <= 0xFFFFu) {
+            wchar_t atomBuf[256]{};
+            if (GlobalGetAtomNameW(static_cast<ATOM>(raw), atomBuf, ARRAYSIZE(atomBuf)) > 0) {
+                return is_ime_input_app_aumid_lower(window_tools_detail::to_lower_wide(atomBuf));
+            }
+        }
+    }
+    // Fallback if a future Windows build does not store PKEY_AppUserModel_ID as an atom property.
+    std::wstring aumid = window_tools_detail::query_hwnd_aumid_prop_w(hwnd);
+    return is_ime_input_app_aumid_lower(window_tools_detail::to_lower_wide(aumid));
+}
+
+inline bool is_ime_overlay_window(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (is_ime_overlay_process_lower(get_hwnd_process_basename_lower_cached(hwnd))) {
+        return true;
+    }
+    wchar_t clsBuf[96]{};
+    if (GetClassNameW(hwnd, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+        return is_ime_candidate_window_class(clsBuf) ||
+               is_ime_input_app_frame_window(hwnd, clsBuf);
+    }
+    return false;
+}
+
+inline bool should_use_uia_for_text_input_host_window(
+    const wchar_t* clsName,
+    int winW,
+    int winH,
+    int monW,
+    int monH
+) {
+    const int safeMonW = std::max(1, monW);
+    const int safeMonH = std::max(1, monH);
+    const bool isCoreWin = clsName && (_wcsicmp(clsName, L"Windows.UI.Core.CoreWindow") == 0);
+    const bool isLargeSpan = (winW >= (safeMonW * 70) / 100 && winH >= (safeMonH * 70) / 100);
+    const bool isWideOrTallCore = isCoreWin && (winW >= (safeMonW * 70) / 100 || winH >= (safeMonH * 70) / 100);
+    return isLargeSpan || isWideOrTallCore || winW > 900 || winH > 700;
+}
+
+inline std::vector<RECT> merge_ime_popup_rects(
+    const std::vector<RECT>& rawRects,
+    const RECT& boundsClampRc,
+    int rootW,
+    int rootH,
+    int padPx = 14,
+    int mergeGapPx = 32
+) {
+    const int safeRootW = std::max(1, rootW);
+    const int safeRootH = std::max(1, rootH);
+    const bool hasBoundsClamp = (boundsClampRc.right > boundsClampRc.left &&
+                                 boundsClampRc.bottom > boundsClampRc.top);
+
+    std::vector<RECT> clusters;
+    clusters.reserve(rawRects.size());
+    for (const RECT& r : rawRects) {
+        const int w = static_cast<int>(r.right - r.left);
+        const int h = static_cast<int>(r.bottom - r.top);
+        if (w < 6 || h < 6) continue;
+        if (w >= (safeRootW * 85) / 100 && h >= (safeRootH * 85) / 100) continue;
+        clusters.push_back(r);
+    }
+
+    bool mergedAny = true;
+    while (mergedAny) {
+        mergedAny = false;
+        for (size_t i = 0; i < clusters.size(); ++i) {
+            for (size_t j = i + 1; j < clusters.size(); ) {
+                const RECT& a = clusters[i];
+                const RECT& b = clusters[j];
+                const bool nearOrOverlap =
+                    (static_cast<LONG>(a.left) - mergeGapPx <= b.right) &&
+                    (static_cast<LONG>(b.left) - mergeGapPx <= a.right) &&
+                    (static_cast<LONG>(a.top) - mergeGapPx <= b.bottom) &&
+                    (static_cast<LONG>(b.top) - mergeGapPx <= a.bottom);
+                if (nearOrOverlap) {
+                    clusters[i].left = std::min(a.left, b.left);
+                    clusters[i].top = std::min(a.top, b.top);
+                    clusters[i].right = std::max(a.right, b.right);
+                    clusters[i].bottom = std::max(a.bottom, b.bottom);
+                    clusters.erase(clusters.begin() + static_cast<std::ptrdiff_t>(j));
+                    mergedAny = true;
+                } else {
+                    ++j;
+                }
+            }
+        }
+    }
+
+    std::vector<RECT> out;
+    out.reserve(clusters.size());
+    for (RECT rc : clusters) {
+        rc.left -= padPx;
+        rc.top -= padPx;
+        rc.right += padPx;
+        rc.bottom += padPx;
+        if (hasBoundsClamp) {
+            RECT clamped{};
+            if (!IntersectRect(&clamped, &rc, &boundsClampRc)) continue;
+            rc = clamped;
+        }
+        const int w = static_cast<int>(rc.right - rc.left);
+        const int h = static_cast<int>(rc.bottom - rc.top);
+        if (w < 24 || h < 16) continue;
+        if (w >= (safeRootW * 85) / 100 && h >= (safeRootH * 85) / 100) continue;
+        out.push_back(rc);
+    }
+    return out;
+}
+
+inline void collect_uia_ime_popup_rects_for_hwnd(
+    IUIAutomation* uia,
+    HWND hw,
+    const RECT& clampBoundsRc,
+    std::vector<RECT>& outRects
+) {
+    if (!uia || !hw || !IsWindow(hw)) return;
+    const int rootW = std::max<int>(1, static_cast<int>(clampBoundsRc.right - clampBoundsRc.left));
+    const int rootH = std::max<int>(1, static_cast<int>(clampBoundsRc.bottom - clampBoundsRc.top));
+
+    winrt::com_ptr<IUIAutomationElement> rootEl;
+    if (FAILED(uia->ElementFromHandle(hw, rootEl.put())) || !rootEl) return;
+
+    std::vector<RECT> rawRects;
+
+    // Fast targeted lookup for well-known Windows 11 MS-IME AutomationIds before walking the tree.
+    static const wchar_t* kImeAutomationIds[] = {
+        L"IME_Candidate_Window",
+        L"IME_Prediction_Window",
+        L"Windows.Shell.InputApp.CandidateWindow.CandidatePanel"
+    };
+    for (const wchar_t* aid : kImeAutomationIds) {
+        VARIANT var;
+        VariantInit(&var);
+        var.vt = VT_BSTR;
+        var.bstrVal = SysAllocString(aid);
+        if (!var.bstrVal) continue;
+        winrt::com_ptr<IUIAutomationCondition> cond;
+        if (SUCCEEDED(uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, var, cond.put())) && cond) {
+            winrt::com_ptr<IUIAutomationElement> match;
+            if (SUCCEEDED(rootEl->FindFirst(TreeScope_Descendants, cond.get(), match.put())) && match) {
+                BOOL offscreen = TRUE;
+                RECT rc{};
+                if (SUCCEEDED(match->get_CurrentIsOffscreen(&offscreen)) && !offscreen &&
+                    SUCCEEDED(match->get_CurrentBoundingRectangle(&rc))) {
+                    RECT clipped{};
+                    if (IntersectRect(&clipped, &rc, &clampBoundsRc)) {
+                        const int w = static_cast<int>(clipped.right - clipped.left);
+                        const int h = static_cast<int>(clipped.bottom - clipped.top);
+                        const bool nearFullW = (w >= (rootW * 85) / 100);
+                        const bool nearFullH = (h >= (rootH * 85) / 100);
+                        if (w >= 24 && h >= 16 && !(nearFullW && nearFullH)) {
+                            rawRects.push_back(clipped);
+                        }
+                    }
+                }
+            }
+        }
+        VariantClear(&var);
+    }
+
+    winrt::com_ptr<IUIAutomationTreeWalker> walker;
+    if (FAILED(uia->get_ControlViewWalker(walker.put())) || !walker) {
+        walker = nullptr;
+        if (FAILED(uia->get_RawViewWalker(walker.put())) || !walker) {
+            std::vector<RECT> merged = merge_ime_popup_rects(rawRects, clampBoundsRc, rootW, rootH, 14, 32);
+            outRects.insert(outRects.end(), merged.begin(), merged.end());
+            return;
+        }
+    }
+
+    auto isConcreteImeContent = [](CONTROLTYPEID ct) -> bool {
+        switch (ct) {
+            case UIA_TextControlTypeId:
+            case UIA_ListItemControlTypeId:
+            case UIA_ButtonControlTypeId:
+            case UIA_ImageControlTypeId:
+            case UIA_DataItemControlTypeId:
+            case UIA_MenuItemControlTypeId:
+            case UIA_TabItemControlTypeId:
+            case UIA_EditControlTypeId:
+            case UIA_DocumentControlTypeId:
+            case UIA_HyperlinkControlTypeId:
+            case UIA_ScrollBarControlTypeId:
+            case UIA_CheckBoxControlTypeId:
+            case UIA_RadioButtonControlTypeId:
+            case UIA_ComboBoxControlTypeId:
+            case UIA_ToolTipControlTypeId:
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto isCompactImeContainer = [](CONTROLTYPEID ct) -> bool {
+        switch (ct) {
+            case UIA_WindowControlTypeId:
+            case UIA_PaneControlTypeId:
+            case UIA_ListControlTypeId:
+            case UIA_GroupControlTypeId:
+            case UIA_CustomControlTypeId:
+            case UIA_MenuControlTypeId:
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto isAtomicLeaf = [](CONTROLTYPEID ct) -> bool {
+        switch (ct) {
+            case UIA_TextControlTypeId:
+            case UIA_ImageControlTypeId:
+            case UIA_ScrollBarControlTypeId:
+            case UIA_SeparatorControlTypeId:
+            case UIA_ProgressBarControlTypeId:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    int visited = 0;
+    auto walk = [&](auto& self, IUIAutomationElement* el, int depth) -> void {
+        if (!el || depth > 16 || visited >= 480) return;
+        ++visited;
+
+        CONTROLTYPEID ct = 0;
+        el->get_CurrentControlType(&ct);
+
+        if (depth > 0) {
+            BOOL offscreen = TRUE;
+            RECT rc{};
+            if (SUCCEEDED(el->get_CurrentIsOffscreen(&offscreen)) && !offscreen &&
+                SUCCEEDED(el->get_CurrentBoundingRectangle(&rc))) {
+                RECT clipped{};
+                if (IntersectRect(&clipped, &rc, &clampBoundsRc)) {
+                    const int w = static_cast<int>(clipped.right - clipped.left);
+                    const int h = static_cast<int>(clipped.bottom - clipped.top);
+                    const bool nearFullW = (w >= (rootW * 80) / 100);
+                    const bool nearFullH = (h >= (rootH * 80) / 100);
+                    if (isConcreteImeContent(ct)) {
+                        if (w >= 6 && h >= 6 && w <= 1450 && h <= 950 && !(nearFullW && nearFullH)) {
+                            rawRects.push_back(clipped);
+                        }
+                    } else if (isCompactImeContainer(ct)) {
+                        if (w >= 32 && h >= 20 && w <= 1250 && h <= 880 && !nearFullW && !nearFullH) {
+                            rawRects.push_back(clipped);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (depth >= 16 || isAtomicLeaf(ct)) return;
+        winrt::com_ptr<IUIAutomationElement> child;
+        if (SUCCEEDED(walker->GetFirstChildElement(el, child.put()))) {
+            int sibs = 0;
+            while (child && sibs++ < 64 && visited < 480) {
+                self(self, child.get(), depth + 1);
+                winrt::com_ptr<IUIAutomationElement> next;
+                if (FAILED(walker->GetNextSiblingElement(child.get(), next.put()))) break;
+                child = std::move(next);
+            }
+        }
+    };
+    walk(walk, rootEl.get(), 0);
+
+    std::vector<RECT> merged = merge_ime_popup_rects(rawRects, clampBoundsRc, rootW, rootH, 14, 32);
+    outRects.insert(outRects.end(), merged.begin(), merged.end());
+}
+
+inline void collect_active_ime_candidate_rects_for_target(
+    HWND targetHwnd,
+    const RECT& targetVisRc,
+    std::vector<RECT>& outClipRects
+) {
+    if (!targetHwnd || !IsWindow(targetHwnd)) return;
+    HWND fg = GetForegroundWindow();
+    if (!fg || (!is_hwnd_belonging_to_target_window(fg, targetHwnd) && !is_ime_overlay_window(fg))) {
+        return;
+    }
+
+    const ULONGLONG nowMs = GetTickCount64();
+    struct ImeRectCache {
+        HWND target = nullptr;
+        ULONGLONG lastScanMs = 0;
+        std::vector<RECT> rects;
+    };
+    thread_local ImeRectCache cache;
+    if (cache.target == targetHwnd && (nowMs - cache.lastScanMs) < 20ULL) {
+        for (const RECT& rc : cache.rects) {
+            RECT clip{};
+            if (IntersectRect(&clip, &rc, &targetVisRc)) {
+                outClipRects.push_back(clip);
+            }
+        }
+        return;
+    }
+    cache.target = targetHwnd;
+    cache.lastScanMs = nowMs;
+    cache.rects.clear();
+
+    thread_local bool coInitTried = false;
+    thread_local winrt::com_ptr<IUIAutomation> uia;
+    thread_local ULONGLONG nextUiaRetryMs = 0;
+    auto ensureUia = [&]() -> IUIAutomation* {
+        if (!uia && nowMs >= nextUiaRetryMs) {
+            if (!coInitTried) {
+                coInitTried = true;
+                HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                (void)hrCo;
+            }
+            winrt::com_ptr<IUIAutomation> created;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                           __uuidof(IUIAutomation), created.put_void()))) {
+                uia = std::move(created);
+            } else {
+                nextUiaRetryMs = nowMs + 2000ULL;
+            }
+        }
+        return uia.get();
+    };
+
+    std::vector<RECT> foundRects;
+    HWND prevCur = nullptr;
+    HWND cur = FindWindowExW(nullptr, nullptr, nullptr, nullptr);
+    for (int z = 0; z < 1024 && cur && cur != prevCur; ++z) {
+        if (IsWindowVisible(cur) && !IsIconic(cur)) {
+            DWORD cloaked = 0;
+            const bool isCloaked = SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+            if (!isCloaked) {
+                wchar_t clsBuf[96]{};
+                if (GetClassNameW(cur, clsBuf, ARRAYSIZE(clsBuf)) > 0 &&
+                    _wcsicmp(clsBuf, L"IME") != 0 &&
+                    _wcsicmp(clsBuf, L"CicLoaderWndClass") != 0) {
+                    const std::string procLow = get_hwnd_process_basename_lower_cached(cur);
+                    const bool isInputAppFrame = is_ime_input_app_frame_window(cur, clsBuf);
+                    const bool isTextInputHost = (procLow == "textinputhost.exe") || isInputAppFrame;
+                    const bool isOtherImeProc = !isTextInputHost && is_ime_overlay_process_lower(procLow);
+                    const bool isImeCls = is_ime_candidate_window_class(clsBuf);
+                    if (isTextInputHost || isOtherImeProc || isImeCls) {
+                        RECT rc = window_tools_detail::query_visible_window_rect(cur);
+                        const int w = static_cast<int>(rc.right - rc.left);
+                        const int h = static_cast<int>(rc.bottom - rc.top);
+                        if (w >= 20 && h >= 16) {
+                            RECT monRc = targetVisRc;
+                            MONITORINFO mi{};
+                            mi.cbSize = sizeof(mi);
+                            HMONITOR hm = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+                            if (!hm) hm = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
+                            if (hm && GetMonitorInfoW(hm, &mi)) {
+                                monRc = mi.rcMonitor;
+                            }
+                            const int monW = std::max<int>(1, static_cast<int>(monRc.right - monRc.left));
+                            const int monH = std::max<int>(1, static_cast<int>(monRc.bottom - monRc.top));
+
+                            if (isTextInputHost) {
+                                if (should_use_uia_for_text_input_host_window(clsBuf, w, h, monW, monH)) {
+                                    const size_t before = foundRects.size();
+                                    collect_uia_ime_popup_rects_for_hwnd(ensureUia(), cur, monRc, foundRects);
+                                    const bool isFullSpan = (w >= (monW * 70) / 100 && h >= (monH * 70) / 100);
+                                    if (foundRects.size() == before && !isFullSpan && w <= 1500 && h <= 1050) {
+                                        RECT padded{ rc.left - 12, rc.top - 12, rc.right + 12, rc.bottom + 12 };
+                                        RECT clamped{};
+                                        if (IntersectRect(&clamped, &padded, &monRc)) {
+                                            foundRects.push_back(clamped);
+                                        }
+                                    }
+                                } else if (w >= 24 && h >= 20 && w <= 1500 && h <= 1050) {
+                                    RECT padded{ rc.left - 12, rc.top - 12, rc.right + 12, rc.bottom + 12 };
+                                    RECT clamped{};
+                                    if (IntersectRect(&clamped, &padded, &monRc)) {
+                                        foundRects.push_back(clamped);
+                                    }
+                                }
+                            } else {
+                                if (w >= 40 && h >= 20 && w <= 1250 && h <= 920 &&
+                                    !(w >= (monW * 80) / 100 && h >= (monH * 80) / 100)) {
+                                    RECT padded{ rc.left - 8, rc.top - 8, rc.right + 8, rc.bottom + 8 };
+                                    RECT clamped{};
+                                    if (IntersectRect(&clamped, &padded, &monRc)) {
+                                        foundRects.push_back(clamped);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        prevCur = cur;
+        cur = FindWindowExW(nullptr, cur, nullptr, nullptr);
+    }
+
+    cache.rects = std::move(foundRects);
+    for (const RECT& rc : cache.rects) {
+        RECT clip{};
+        if (IntersectRect(&clip, &rc, &targetVisRc)) {
+            outClipRects.push_back(clip);
+        }
+    }
+}
+
 inline bool collect_active_popup_overlay_rects_for_window(
     HWND targetHwnd,
     std::vector<RECT>& outBottomToTopClipRects,
@@ -1508,6 +1978,7 @@ inline bool collect_active_popup_overlay_rects_for_window(
             continue;
         }
         if (is_windows_shell_surface_window(cur)) continue;
+        if (is_ime_overlay_window(cur)) continue;
         if (ignoreSelfProcessOverlay) {
             DWORD cPid = 0;
             GetWindowThreadProcessId(cur, &cPid);
@@ -1591,13 +2062,23 @@ inline bool collect_active_popup_overlay_rects_for_window(
         topToBottom.push_back(clipRc);
     }
 
-    if (topToBottom.empty()) return false;
-    RECT uRc = topToBottom.back();
-    outBottomToTopClipRects.reserve(topToBottom.size());
+    // Include Windows 11 TextInputHost / 3rd-party IME predictive conversion candidate popups
+    // on top of app popups so typing Japanese in App Window streams displays conversion candidates live.
+    std::vector<RECT> imeClipRects;
+    collect_active_ime_candidate_rects_for_target(targetHwnd, targetVisRc, imeClipRects);
+
+    if (topToBottom.empty() && imeClipRects.empty()) return false;
+    outBottomToTopClipRects.reserve(topToBottom.size() + imeClipRects.size());
     for (auto it = topToBottom.rbegin(); it != topToBottom.rend(); ++it) {
         outBottomToTopClipRects.push_back(*it);
+    }
+    for (const RECT& imeRc : imeClipRects) {
+        outBottomToTopClipRects.push_back(imeRc);
+    }
+    RECT uRc = outBottomToTopClipRects.front();
+    for (size_t i = 1; i < outBottomToTopClipRects.size(); ++i) {
         RECT nextU{};
-        UnionRect(&nextU, &uRc, &(*it));
+        UnionRect(&nextU, &uRc, &outBottomToTopClipRects[i]);
         uRc = nextU;
     }
     if (outPopupUnionRect) *outPopupUnionRect = uRc;
@@ -1606,6 +2087,7 @@ inline bool collect_active_popup_overlay_rects_for_window(
 
 inline bool is_benign_nonblocking_system_overlay(HWND candRoot) {
     if (!candRoot || !IsWindow(candRoot)) return false;
+    if (is_ime_overlay_window(candRoot)) return true;
     DWORD pid = 0;
     GetWindowThreadProcessId(candRoot, &pid);
     if (pid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(candRoot)) return true;
@@ -1989,6 +2471,237 @@ inline bool clamp_owned_dialog_inside_target_window(HWND targetHwnd, bool ignore
                                : SWP_ASYNCWINDOWPOS;
     return SetWindowPos(popup, nullptr, newRawX, newRawY, 0, 0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | asyncFlag) != FALSE;
+}
+
+struct UiaFocusTraits {
+    long controlType = 0;           // UIA_*ControlTypeId
+    bool isEnabled = true;
+    bool isPassword = false;
+    bool isReadOnly = false;
+    bool hasValuePattern = false;
+    bool hasTextEditPattern = false;
+    int textSelectionWritable = -1; // -1 unknown, 0 read-only, 1 writable
+    std::string ariaRoleLower;
+    std::string classNameLower;
+    bool hasWin32Caret = false;
+    bool isWin32EditableClass = false;
+};
+
+inline bool classify_uia_editable_focus(const UiaFocusTraits& t, std::string* outReason = nullptr) {
+    auto ret = [&](bool editable, const char* reason) -> bool {
+        if (outReason) *outReason = reason;
+        return editable;
+    };
+    if (!t.isEnabled) return ret(false, "disabled");
+    if (t.isPassword) return ret(true, "uia_password");
+    if (t.controlType == UIA_EditControlTypeId) {
+        return t.isReadOnly ? ret(false, "edit_readonly") : ret(true, "uia_edit");
+    }
+    if (t.controlType == UIA_ComboBoxControlTypeId) {
+        return (!t.isReadOnly && (t.hasTextEditPattern || t.hasWin32Caret || t.isWin32EditableClass))
+                   ? ret(true, "uia_combobox_editable")
+                   : ret(false, "combobox_readonly");
+    }
+    switch (t.controlType) {
+        case UIA_ButtonControlTypeId:
+        case UIA_CheckBoxControlTypeId:
+        case UIA_RadioButtonControlTypeId:
+        case UIA_HyperlinkControlTypeId:
+        case UIA_TabItemControlTypeId:
+        case UIA_TabControlTypeId:
+        case UIA_MenuItemControlTypeId:
+        case UIA_MenuControlTypeId:
+        case UIA_MenuBarControlTypeId:
+        case UIA_ListItemControlTypeId:
+        case UIA_ListControlTypeId:
+        case UIA_TreeItemControlTypeId:
+        case UIA_TreeControlTypeId:
+        case UIA_DataItemControlTypeId:
+        case UIA_ImageControlTypeId:
+        case UIA_ScrollBarControlTypeId:
+        case UIA_SliderControlTypeId:
+        case UIA_TitleBarControlTypeId:
+        case UIA_ToolBarControlTypeId:
+        case UIA_HeaderControlTypeId:
+        case UIA_HeaderItemControlTypeId:
+        case UIA_StatusBarControlTypeId:
+        case UIA_ThumbControlTypeId:
+        case UIA_SplitButtonControlTypeId:
+        case UIA_CalendarControlTypeId:
+        case UIA_WindowControlTypeId:
+            return ret(false, "uia_non_text");
+        default:
+            break;
+    }
+    if (!t.isReadOnly && (t.ariaRoleLower == "textbox" || t.ariaRoleLower == "searchbox")) {
+        return ret(true, "uia_aria_textbox");
+    }
+    if (t.classNameLower == "consolewindowclass" ||
+        t.classNameLower == "cascadia_hosting_window_class" ||
+        t.classNameLower == "termcontrol") {
+        return ret(true, "terminal");
+    }
+    if (t.controlType == UIA_DocumentControlTypeId ||
+        t.controlType == UIA_CustomControlTypeId ||
+        t.controlType == UIA_PaneControlTypeId ||
+        t.controlType == UIA_GroupControlTypeId ||
+        t.controlType == 0) {
+        if (t.isReadOnly) return ret(false, "doc_readonly");
+        if (t.textSelectionWritable == 1) return ret(true, "uia_text_selection_writable");
+        if (t.textSelectionWritable == 0) return ret(false, "uia_text_selection_readonly");
+        if (t.hasTextEditPattern) return ret(true, "uia_text_edit_pattern");
+        if (t.controlType == UIA_DocumentControlTypeId && t.hasValuePattern) {
+            return ret(true, "uia_doc_value_writable");
+        }
+        if (t.hasWin32Caret) return ret(true, "win32_caret");
+        if (t.isWin32EditableClass) return ret(true, "win32_edit_class");
+    }
+    return ret(false, "not_editable");
+}
+
+inline bool detect_focused_editable_text_box(std::string* outReason = nullptr, long* outControlType = nullptr) {
+    if (outReason) *outReason = "init";
+    if (outControlType) *outControlType = 0;
+
+    UiaFocusTraits traits;
+
+    HWND fg = GetForegroundWindow();
+    if (fg && IsWindow(fg)) {
+        wchar_t fgCls[128]{};
+        if (GetClassNameW(fg, fgCls, ARRAYSIZE(fgCls)) > 0) {
+            std::string clsLower = ascii_lower_copy(wide_to_utf8(fgCls));
+            if (clsLower == "consolewindowclass" || clsLower == "cascadia_hosting_window_class") {
+                traits.classNameLower = clsLower;
+            }
+        }
+        DWORD fgTid = GetWindowThreadProcessId(fg, nullptr);
+        if (fgTid != 0) {
+            GUITHREADINFO gti{};
+            gti.cbSize = sizeof(gti);
+            if (GetGUIThreadInfo(fgTid, &gti)) {
+                if (gti.hwndCaret && IsWindow(gti.hwndCaret) && gti.rcCaret.bottom > gti.rcCaret.top) {
+                    traits.hasWin32Caret = true;
+                }
+                if (gti.hwndFocus && IsWindow(gti.hwndFocus)) {
+                    wchar_t focCls[128]{};
+                    if (GetClassNameW(gti.hwndFocus, focCls, ARRAYSIZE(focCls)) > 0) {
+                        std::string focLower = ascii_lower_copy(wide_to_utf8(focCls));
+                        if (focLower == "edit" || focLower.find("richedit") != std::string::npos) {
+                            LONG_PTR st = GetWindowLongPtrW(gti.hwndFocus, GWL_STYLE);
+                            if ((st & ES_READONLY) == 0) {
+                                traits.isWin32EditableClass = true;
+                            } else {
+                                traits.isReadOnly = true;
+                            }
+                        } else if (focLower == "consolewindowclass" ||
+                                   focLower == "cascadia_hosting_window_class" ||
+                                   focLower == "termcontrol") {
+                            traits.classNameLower = focLower;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct ComInitGuard {
+        bool shouldUninit = false;
+        explicit ComInitGuard() {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            shouldUninit = SUCCEEDED(hr);
+        }
+        ~ComInitGuard() {
+            if (shouldUninit) CoUninitialize();
+        }
+    } comGuard;
+
+    try {
+        winrt::com_ptr<IUIAutomation> uia;
+        HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                      __uuidof(IUIAutomation), uia.put_void());
+        if (SUCCEEDED(hr) && uia) {
+            winrt::com_ptr<IUIAutomationElement> elem;
+            if (SUCCEEDED(uia->GetFocusedElement(elem.put())) && elem) {
+                CONTROLTYPEID ct = 0;
+                if (SUCCEEDED(elem->get_CurrentControlType(&ct))) {
+                    traits.controlType = static_cast<long>(ct);
+                    if (outControlType) *outControlType = traits.controlType;
+                }
+                BOOL bEnabled = TRUE;
+                if (SUCCEEDED(elem->get_CurrentIsEnabled(&bEnabled))) {
+                    traits.isEnabled = (bEnabled != FALSE);
+                }
+                BOOL bPwd = FALSE;
+                if (SUCCEEDED(elem->get_CurrentIsPassword(&bPwd))) {
+                    traits.isPassword = (bPwd != FALSE);
+                }
+                auto readBoolProp = [&](PROPERTYID pid, bool& dst) {
+                    VARIANT v{};
+                    VariantInit(&v);
+                    if (SUCCEEDED(elem->GetCurrentPropertyValue(pid, &v))) {
+                        if (v.vt == VT_BOOL) {
+                            dst = (v.boolVal == VARIANT_TRUE);
+                        }
+                    }
+                    VariantClear(&v);
+                };
+                readBoolProp(UIA_ValueIsReadOnlyPropertyId, traits.isReadOnly);
+                readBoolProp(UIA_IsValuePatternAvailablePropertyId, traits.hasValuePattern);
+                readBoolProp(UIA_IsTextEditPatternAvailablePropertyId, traits.hasTextEditPattern);
+                bool hasTextPattern = false;
+                readBoolProp(UIA_IsTextPatternAvailablePropertyId, hasTextPattern);
+
+                VARIANT vRole{};
+                VariantInit(&vRole);
+                if (SUCCEEDED(elem->GetCurrentPropertyValue(UIA_AriaRolePropertyId, &vRole))) {
+                    if (vRole.vt == VT_BSTR && vRole.bstrVal) {
+                        traits.ariaRoleLower = ascii_lower_copy(wide_to_utf8(vRole.bstrVal));
+                    }
+                }
+                VariantClear(&vRole);
+
+                BSTR bCls = nullptr;
+                if (SUCCEEDED(elem->get_CurrentClassName(&bCls)) && bCls) {
+                    std::string uiaCls = ascii_lower_copy(wide_to_utf8(bCls));
+                    if (!uiaCls.empty() && traits.classNameLower.empty()) {
+                        traits.classNameLower = uiaCls;
+                    }
+                    SysFreeString(bCls);
+                }
+
+                if ((traits.controlType == UIA_DocumentControlTypeId ||
+                     traits.controlType == UIA_CustomControlTypeId ||
+                     traits.controlType == UIA_PaneControlTypeId ||
+                     traits.controlType == UIA_GroupControlTypeId) &&
+                    hasTextPattern) {
+                    winrt::com_ptr<IUIAutomationTextPattern> tp;
+                    if (SUCCEEDED(elem->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(tp.put()))) && tp) {
+                        winrt::com_ptr<IUIAutomationTextRangeArray> ranges;
+                        if (SUCCEEDED(tp->GetSelection(ranges.put())) && ranges) {
+                            int len = 0;
+                            if (SUCCEEDED(ranges->get_Length(&len)) && len > 0) {
+                                winrt::com_ptr<IUIAutomationTextRange> range;
+                                if (SUCCEEDED(ranges->GetElement(0, range.put())) && range) {
+                                    VARIANT roVar{};
+                                    VariantInit(&roVar);
+                                    if (SUCCEEDED(range->GetAttributeValue(UIA_IsReadOnlyAttributeId, &roVar))) {
+                                        if (roVar.vt == VT_BOOL) {
+                                            traits.textSelectionWritable = (roVar.boolVal == VARIANT_FALSE) ? 1 : 0;
+                                        }
+                                    }
+                                    VariantClear(&roVar);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch (...) {
+        // Never allow UIA/COM errors to propagate out of HTTP handler.
+    }
+
+    return classify_uia_editable_focus(traits, outReason);
 }
 
 } // namespace desk2xr

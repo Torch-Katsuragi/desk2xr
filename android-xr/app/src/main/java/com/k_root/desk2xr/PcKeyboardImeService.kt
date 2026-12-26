@@ -423,6 +423,26 @@ class PcKeyboardImeService : InputMethodService() {
     }
 
     fun restorePreviousKeyboardQuietly(): Boolean {
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            val candidates = imm?.enabledInputMethodList
+                ?.map { it.id.trim() }
+                ?.filter {
+                    it.isNotEmpty() &&
+                        it != PcKeyboardBridge.desk2xrImeId(this) &&
+                        !it.contains("VoiceInputMethodService", ignoreCase = true) &&
+                        !it.contains("voiceime", ignoreCase = true)
+                }
+                .orEmpty()
+            val best = candidates.firstOrNull {
+                it.contains("latin", ignoreCase = true) || it.contains("gboard", ignoreCase = true)
+            } ?: candidates.firstOrNull()
+            if (!best.isNullOrBlank()) {
+                switchInputMethod(best)
+                return true
+            }
+        } catch (_: Throwable) {
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             if (switchToPreviousInputMethod()) return true
         }

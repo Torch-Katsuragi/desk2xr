@@ -241,10 +241,17 @@ object PcKeyboardBridge {
         context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
 
+    private fun isVoiceOnlyIme(id: String): Boolean =
+        id.contains("VoiceInputMethodService", ignoreCase = true) ||
+            id.contains("voiceime", ignoreCase = true)
+
     fun saveCurrentImeIfExternal(context: Context) {
         if (appCtx == null) appCtx = context.applicationContext
         val cur = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
-        if (!cur.isNullOrBlank() && ComponentName.unflattenFromString(cur) != desk2xrImeComponent(context)) {
+        if (!cur.isNullOrBlank() &&
+            ComponentName.unflattenFromString(cur) != desk2xrImeComponent(context) &&
+            !isVoiceOnlyIme(cur)
+        ) {
             context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
                 .edit()
                 .putString(PREF_PREV_DEFAULT_IME, cur)
@@ -283,6 +290,132 @@ object PcKeyboardBridge {
         }
     }
 
+    private fun pickBestVisualIme(candidates: List<String>, saved: String?): String? {
+        if (!saved.isNullOrBlank()) {
+            val savedComp = ComponentName.unflattenFromString(saved)
+            val matches = candidates.isEmpty() || candidates.any { ComponentName.unflattenFromString(it) == savedComp }
+            if (matches && !isVoiceOnlyIme(saved)) return saved
+        }
+        return candidates.firstOrNull {
+            !isVoiceOnlyIme(it) && (it.contains("latin", ignoreCase = true) || it.contains("gboard", ignoreCase = true))
+        } ?: candidates.firstOrNull { !isVoiceOnlyIme(it) }
+            ?: candidates.firstOrNull()
+    }
+
+    class VisualImeSwitchResult(val ready: Boolean, val switchedNow: Boolean)
+
+    private fun removeOwnImeFromEnabledListIfPossible(context: Context) {
+        if (!hasWriteSecureSettings(context)) return
+        try {
+            val imeComp = desk2xrImeComponent(context)
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            if (imm != null && imm.enabledInputMethodList.none { it.component == imeComp }) {
+                return
+            }
+            val cr = context.contentResolver
+            val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS).orEmpty()
+            if (enabled.isBlank()) return
+            val parts = enabled.split(':').filter { it.isNotBlank() }
+            val filtered = parts.filter {
+                ComponentName.unflattenFromString(it.substringBefore(';').trim()) != imeComp
+            }
+            if (filtered.isNotEmpty() && filtered.size < parts.size) {
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_INPUT_METHODS, filtered.joinToString(":"))
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "removeOwnImeFromEnabledListIfPossible failed: ${t.message}")
+        }
+    }
+
+    private fun ensureImePresentInEnabledListIfPossible(context: Context, imeId: String) {
+        if (!hasWriteSecureSettings(context) || imeId.isBlank()) return
+        try {
+            val cr = context.contentResolver
+            val targetComp = ComponentName.unflattenFromString(imeId.substringBefore(';').trim()) ?: return
+            val enabled = Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS).orEmpty()
+            val alreadyListed = enabled.split(':').any {
+                ComponentName.unflattenFromString(it.substringBefore(';').trim()) == targetComp
+            }
+            if (!alreadyListed) {
+                val nextEnabled = if (enabled.isBlank()) imeId else "$enabled:$imeId"
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_INPUT_METHODS, nextEnabled)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "ensureImePresentInEnabledListIfPossible failed: ${t.message}")
+        }
+    }
+
+    fun ensureNativeVisualImeSelectedWithInfo(context: Context): VisualImeSwitchResult {
+        if (appCtx == null) appCtx = context.applicationContext
+        val cr = context.contentResolver
+        val cur = Settings.Secure.getString(cr, Settings.Secure.DEFAULT_INPUT_METHOD).orEmpty()
+        val hasWss = hasWriteSecureSettings(context)
+        if (hasWss) {
+            runCatching {
+                val curShowHard = Settings.Secure.getInt(cr, "show_ime_with_hard_keyboard", 0)
+                if (curShowHard != 1) {
+                    Settings.Secure.putInt(cr, "show_ime_with_hard_keyboard", 1)
+                }
+            }
+        }
+        val needSwitch = isImeSelected(context) || isVoiceOnlyIme(cur) || cur.isBlank()
+        if (!needSwitch) {
+            if (hasWss) {
+                removeOwnImeFromEnabledListIfPossible(context)
+            }
+            return VisualImeSwitchResult(ready = true, switchedNow = false)
+        }
+        var switchedNow = false
+        if (hasWss) {
+            try {
+                val imeComp = desk2xrImeComponent(context)
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val enabledCandidates = imm?.enabledInputMethodList
+                    ?.map { it.id.trim() }
+                    ?.filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                    .orEmpty()
+                val installedCandidates = imm?.inputMethodList
+                    ?.map { it.id.trim() }
+                    ?.filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                    .orEmpty()
+                val candidates = LinkedHashSet<String>().apply {
+                    addAll(enabledCandidates)
+                    addAll(installedCandidates)
+                }.toList().ifEmpty {
+                    runCatching {
+                        (Settings.Secure.getString(cr, Settings.Secure.ENABLED_INPUT_METHODS) ?: "")
+                            .split(':')
+                            .map { it.substringBefore(';').trim() }
+                            .filter { it.isNotEmpty() && ComponentName.unflattenFromString(it) != imeComp }
+                    }.getOrDefault(emptyList())
+                }
+                val saved = context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                    .getString(PREF_PREV_DEFAULT_IME, null)
+                val target = pickBestVisualIme(candidates, saved)
+                if (!target.isNullOrBlank()) {
+                    ensureImePresentInEnabledListIfPossible(context, target)
+                    if (ComponentName.unflattenFromString(cur) != ComponentName.unflattenFromString(target)) {
+                        Settings.Secure.putString(cr, Settings.Secure.DEFAULT_INPUT_METHOD, target)
+                        switchedNow = true
+                    }
+                    removeOwnImeFromEnabledListIfPossible(context)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "ensureNativeVisualImeSelectedWithInfo failed: ${t.message}")
+            }
+        } else if (isImeSelected(context)) {
+            if (PcKeyboardImeService.activeInstance?.restorePreviousKeyboardQuietly() == true) {
+                switchedNow = true
+            }
+        }
+        val after = Settings.Secure.getString(cr, Settings.Secure.DEFAULT_INPUT_METHOD).orEmpty()
+        val ready = !isImeSelected(context) && !isVoiceOnlyIme(after) && after.isNotBlank()
+        return VisualImeSwitchResult(ready = ready, switchedNow = switchedNow)
+    }
+
+    fun ensureNativeVisualImeSelected(context: Context): Boolean =
+        ensureNativeVisualImeSelectedWithInfo(context).ready
+
     fun restorePreviousImeSilently(context: Context? = null): Boolean {
         if (context != null) appCtx = context.applicationContext
         val ctx = context ?: appCtx
@@ -311,15 +444,11 @@ object PcKeyboardBridge {
                     } catch (_: Throwable) {
                     }
                 }
-                val target = when {
-                    !saved.isNullOrBlank() &&
-                        (candidates.isEmpty() || candidates.any {
-                            ComponentName.unflattenFromString(it) == ComponentName.unflattenFromString(saved)
-                        }) -> saved
-                    else -> candidates.firstOrNull()
-                }
+                val target = pickBestVisualIme(candidates, saved)
                 if (!target.isNullOrBlank()) {
+                    ensureImePresentInEnabledListIfPossible(ctx, target)
                     Settings.Secure.putString(cr, Settings.Secure.DEFAULT_INPUT_METHOD, target)
+                    removeOwnImeFromEnabledListIfPossible(ctx)
                     if (!isImeSelected(ctx)) return true
                 }
             } catch (t: Throwable) {

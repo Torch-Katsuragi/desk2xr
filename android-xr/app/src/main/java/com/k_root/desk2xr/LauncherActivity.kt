@@ -259,6 +259,14 @@ open class LauncherActivity : AppCompatActivity() {
     ) { _ ->
         proceedStartXrViewForCurrentHost()
     }
+    internal val hostNotifRelayPermLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            HostNotificationRelay.setEnabled(this, true)
+        }
+        rebuildAppSettingsPage(preserveNavigation = true)
+    }
     internal val xrViewMediaProjLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -738,7 +746,7 @@ open class LauncherActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(1, 1)
             alpha = 0f
             setBackgroundColor(Color.TRANSPARENT)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI or
                 android.view.inputmethod.EditorInfo.IME_ACTION_NONE
             isFocusable = true
@@ -761,25 +769,21 @@ open class LauncherActivity : AppCompatActivity() {
                 override fun afterTextChanged(s: android.text.Editable?) {
                     if (isResettingProxyIme || s == null) return
                     val cur = proxySoftKbTarget
-                    val str = s.toString()
-                    if (str.isEmpty()) {
-                        if (cur != null && cur.isAlive) {
-                            cur.handleProxySoftKeyboardBackspace()
-                        }
-                        isResettingProxyIme = true
-                        s.replace(0, s.length, " ")
-                        setSelection(1)
-                        isResettingProxyIme = false
-                    } else if (str != " ") {
-                        val committed = if (str.startsWith(" ")) str.substring(1) else str
-                        if (cur != null && cur.isAlive) {
-                            cur.handleProxySoftKeyboardText(committed)
-                        }
-                        isResettingProxyIme = true
-                        s.replace(0, s.length, " ")
-                        setSelection(1)
-                        isResettingProxyIme = false
-                    }
+                    processSentinelImeEditable(
+                        s = s,
+                        editText = this@apply,
+                        setResetting = { isResettingProxyIme = it },
+                        onBackspace = {
+                            if (cur != null && cur.isAlive) {
+                                cur.handleProxySoftKeyboardBackspace()
+                            }
+                        },
+                        onCommitText = { committed ->
+                            if (cur != null && cur.isAlive) {
+                                cur.handleProxySoftKeyboardText(committed)
+                            }
+                        },
+                    )
                 }
             })
         }.also {
@@ -792,10 +796,14 @@ open class LauncherActivity : AppCompatActivity() {
         isResettingProxyIme = false
         edit.requestFocus()
         edit.postDelayed({
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            if (!PcKeyboardBridge.ensureNativeVisualImeSelected(this@LauncherActivity)) {
+                imm?.showInputMethodPicker()
+                return@postDelayed
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 edit.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
             }
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
         }, 120L)
     }
@@ -803,10 +811,14 @@ open class LauncherActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            val suppressed = FullSpaceSessionController.isFullSpaceActive &&
-                FullSpaceSessionController.shouldSuppressAutoWindowFocus(FullSpaceSessionController.LAUNCHER_TARGET_KEY_PUBLIC)
-            if (suppressed) {
-                return
+            if (FullSpaceSessionController.isFullSpaceActive) {
+                val keepStreamFocus = FullSpaceSessionController.onLauncherWindowFocusRegained()
+                ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
+                if (keepStreamFocus ||
+                    FullSpaceSessionController.shouldSuppressAutoWindowFocus(FullSpaceSessionController.LAUNCHER_TARGET_KEY_PUBLIC)
+                ) {
+                    return
+                }
             }
             StreamWindowRegistry.notifyNonStreamWindowFocused()
             ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
@@ -2809,7 +2821,10 @@ open class LauncherActivity : AppCompatActivity() {
                     hostName = host.name,
                     adbPort = adbConnectPort
                 )
-                if (isUsb) {
+                if (isUsb &&
+                    !FullSpaceSessionController.isAnyImeAnchorOpen() &&
+                    !StreamWindowRegistry.isAnySoftKbPinnedOpen()
+                ) {
                     PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
                 }
 
@@ -2836,7 +2851,10 @@ open class LauncherActivity : AppCompatActivity() {
                         AppI18n.s(this@LauncherActivity).pcKbStartedToast,
                         Toast.LENGTH_SHORT
                     ).show()
-                    if (!PcKeyboardBridge.isImeSelected(this@LauncherActivity)) {
+                    if (!PcKeyboardBridge.isImeSelected(this@LauncherActivity) &&
+                        !FullSpaceSessionController.isAnyImeAnchorOpen() &&
+                        !StreamWindowRegistry.isAnySoftKbPinnedOpen()
+                    ) {
                         PcKeyboardBridge.trySelectImeSilently(this@LauncherActivity)
                     }
                 }
