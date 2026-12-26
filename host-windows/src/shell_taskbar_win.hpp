@@ -1913,6 +1913,20 @@ inline bool dismiss_active_shell_flyouts(
     return true;
 }
 
+inline RECT make_padded_systray_crop_union(const RECT& monRect, const RECT& systrayRect) {
+    if (monRect.right <= monRect.left || monRect.bottom <= monRect.top ||
+        systrayRect.right <= systrayRect.left || systrayRect.bottom <= systrayRect.top) {
+        return systrayRect;
+    }
+    RECT padded{
+        std::max<LONG>(monRect.left, systrayRect.left - 96),
+        std::max<LONG>(monRect.top, systrayRect.top - 16),
+        std::min<LONG>(monRect.right, systrayRect.right + 16),
+        std::min<LONG>(monRect.bottom, systrayRect.bottom + 16)
+    };
+    return (padded.right > padded.left && padded.bottom > padded.top) ? padded : systrayRect;
+}
+
 inline bool crop_shell_flyout_gpu_texture(
     ID3D11Device* dev,
     ID3D11DeviceContext* ctx,
@@ -1926,13 +1940,16 @@ inline bool crop_shell_flyout_gpu_texture(
     winrt::com_ptr<ID3D11RenderTargetView>& croppedRtv,
     RECT& outScreenCropRect,
     uint32_t& outCropW,
-    uint32_t& outCropH
+    uint32_t& outCropH,
+    uint32_t minCropW = 144u,
+    uint32_t minCropH = 96u
 ) {
     if (!dev || !ctx || !srcTex || texW == 0 || texH == 0) return false;
     D3D11_BOX cropBox{};
     if (!compute_shell_flyout_crop_rect(
             monRect, flyoutUnionRect, texW, texH,
-            outScreenCropRect, cropBox, outCropW, outCropH)) {
+            outScreenCropRect, cropBox, outCropW, outCropH,
+            minCropW, minCropH)) {
         return false;
     }
 

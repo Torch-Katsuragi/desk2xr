@@ -833,6 +833,19 @@ private:
                 nullptr,
                 [](HWND hw) { return SysBridgeClient::instance().focus_window(hw); }
             );
+            if (clamp_app_window_inside_work_area(
+                    targetHwnd,
+                    /*ignoreMouseButtons=*/true,
+                    nullptr,
+                    nullptr,
+                    [](HWND hw, int x, int y, int cx, int cy, UINT fl) {
+                        return SysBridgeClient::instance().set_window_pos(hw, x, y, cx, cy, fl);
+                    })) {
+                Sleep(20);
+                if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &targetRect, sizeof(targetRect)))) {
+                    GetWindowRect(targetHwnd, &targetRect);
+                }
+            }
         }
 
         StreamGpuResources gpu;
@@ -860,6 +873,22 @@ private:
             (isTemporarySecureStream || SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default());
 
         WgcCapture cap;
+        WgcCapture popupMonCap;
+        HMONITOR popupMonHmon = nullptr;
+        RECT popupMonRect{};
+        winrt::com_ptr<ID3D11Texture2D> popupMonFrameCopy;
+        uint64_t lastPopupMonSeq = 0;
+        bool popupMonActive = false;
+        bool hadActivePopupsLastIter = false;
+        auto popupsEmptySinceTp = std::chrono::steady_clock::now();
+        std::vector<RECT> activePopupClipRects;
+        auto resetPopupMonOverlay = [&]() {
+            popupMonCap.stop();
+            popupMonFrameCopy = nullptr;
+            popupMonActive = false;
+            popupMonHmon = nullptr;
+            lastPopupMonSeq = 0;
+        };
         bool started = false;
         bool gotWgcFrame = false;
         if (!initialRawSecure && !isTemporarySecureStream) {
@@ -904,6 +933,11 @@ private:
         uint32_t flyoutEncW = 0, flyoutEncH = 0;
         uint32_t pendingFlyoutW = 0, pendingFlyoutH = 0;
         std::chrono::steady_clock::time_point pendingFlyoutSinceTp{};
+        const bool useSystrayGpuCrop = isShellSystrayOnly && reqAesGcm && reqProtoV2 && !authToken.empty();
+        RECT settledSystrayUnionRect{ 0, 0, 0, 0 };
+        RECT systrayCropScreenRect{ 0, 0, 0, 0 };
+        uint32_t systrayEncW = 0, systrayEncH = 0;
+        bool systrayCropActive = false;
         bool hasFlyoutClosedSince = false;
         std::chrono::steady_clock::time_point flyoutClosedSinceTp{};
         bool flyoutHadShellForeground = false;
@@ -985,17 +1019,36 @@ private:
                 } else {
                     lastShellFlyoutOpen = shellState.hasActiveFlyout;
                     lastShellPollTp = std::chrono::steady_clock::now();
-                    const RECT baseMaskRect = isShellSystrayOnly
-                        ? shellState.systrayRect
-                        : shellState.trayRect;
-                    const std::vector<RECT> emptyFlyouts;
-                    apply_shell_taskbar_gpu_mask(
-                        gpu.d3d.device.get(), gpu.d3d.context.get(),
-                        gpu.frameCopy.get(), curW, curH,
-                        shellMonRect, baseMaskRect,
-                        isShellSystrayOnly ? emptyFlyouts : shellState.flyoutRects,
-                        gpu.shellMaskedTex, gpu.shellMaskedRtv
-                    );
+                    if (useSystrayGpuCrop && shellState.systrayRect.right > shellState.systrayRect.left &&
+                        shellState.systrayRect.bottom > shellState.systrayRect.top) {
+                        settledSystrayUnionRect = make_padded_systray_crop_union(shellMonRect, shellState.systrayRect);
+                        const std::vector<RECT> trayOnlyRects{ shellState.systrayRect };
+                        if (crop_shell_flyout_gpu_texture(
+                                gpu.d3d.device.get(), gpu.d3d.context.get(),
+                                gpu.frameCopy.get(), curW, curH,
+                                shellMonRect, settledSystrayUnionRect, trayOnlyRects,
+                                gpu.shellMaskedTex, gpu.shellMaskedRtv,
+                                systrayCropScreenRect, systrayEncW, systrayEncH,
+                                256u, 256u)) {
+                            systrayCropActive = true;
+                            targetRect = systrayCropScreenRect;
+                            initEncW = systrayEncW;
+                            initEncH = systrayEncH;
+                        }
+                    }
+                    if (!systrayCropActive) {
+                        const RECT baseMaskRect = isShellSystrayOnly
+                            ? shellState.systrayRect
+                            : shellState.trayRect;
+                        const std::vector<RECT> emptyFlyouts;
+                        apply_shell_taskbar_gpu_mask(
+                            gpu.d3d.device.get(), gpu.d3d.context.get(),
+                            gpu.frameCopy.get(), curW, curH,
+                            shellMonRect, baseMaskRect,
+                            isShellSystrayOnly ? emptyFlyouts : shellState.flyoutRects,
+                            gpu.shellMaskedTex, gpu.shellMaskedRtv
+                        );
+                    }
                 }
             }
         } else if (initialRawSecure) {
@@ -1148,7 +1201,7 @@ private:
         std::atomic<uint32_t> secureStreamH{ curH };
 
         auto resolveRealtimeTargetRect = [&](bool allowEnumFallback) -> RECT {
-            if (isShellFlyoutOnly) {
+            if (isShellFlyoutOnly || systrayCropActive) {
                 return getLiveRect();
             }
             if (isWindow) {
@@ -1189,6 +1242,7 @@ private:
             std::vector<ActiveStream>& list;
             std::atomic<bool>& anyFocusedFlag;
             std::atomic<bool>& anyFocusedCursorLockedFlag;
+            std::atomic<uint64_t>& activePointerStreamId;
             std::atomic<bool>& alive;
             SOCKET sock;
             HeldKeysTracker& keys;
@@ -1201,6 +1255,10 @@ private:
             bool registered = false;
             ~StreamSessionGuard() {
                 alive.store(false);
+                {
+                    uint64_t expSid = touchSessionId;
+                    activePointerStreamId.compare_exchange_strong(expSid, 0, std::memory_order_relaxed);
+                }
                 if (udpTarget) {
                     udpTarget->alive.store(false);
                     udpTarget->clear_capture_wake_fn();
@@ -1246,7 +1304,7 @@ private:
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
-        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, m_anyFocusedVideoStreamCursorLocked, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, udpTarget };
+        } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, m_anyFocusedVideoStreamCursorLocked, m_activePointerStreamId, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, udpTarget };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1261,6 +1319,23 @@ private:
         }
 
         std::atomic<int64_t> lastHoverZCheckMs{ 0 };
+        std::atomic<int64_t> pendingPostDragClampAtMs{ 0 };
+        auto sysSwpFn = [](HWND hw, int x, int y, int cx, int cy, UINT fl) {
+            return SysBridgeClient::instance().set_window_pos(hw, x, y, cx, cy, fl);
+        };
+        auto clampTargetWindowInWorkArea = [&](bool ignoreButtons) -> bool {
+            if (!isWindow || !targetHwnd || !IsWindow(targetHwnd)) return false;
+            if (clamp_app_window_inside_work_area(targetHwnd, ignoreButtons, nullptr, nullptr, sysSwpFn)) {
+                resolveRealtimeTargetRect(false);
+                return true;
+            }
+            return false;
+        };
+        auto schedulePostDragClampIfWindow = [&]() {
+            if (!isWindow) return;
+            pendingPostDragClampAtMs.store(now_steady_ms() + 35, std::memory_order_relaxed);
+            cap.wake();
+        };
         auto ensureTargetWindowForeground = [&](const POINT* optHitPt = nullptr) {
             if (!isWindow || !targetHwnd || !IsWindow(targetHwnd)) return;
             force_app_window_foreground_and_z_top(
@@ -1325,7 +1400,9 @@ private:
                 bool lockCleared = false;
                 if (focusedNow) {
                     unfocusedSinceMs.store(0, std::memory_order_relaxed);
+                    note_pointer_stream_activity(streamSessionId, now_steady_ms());
                     ensureTargetWindowForeground();
+                    clampTargetWindowInWorkArea(false);
                 } else {
                     unfocusedSinceMs.store(now_steady_ms(), std::memory_order_relaxed);
                     m_touchInjector.cancel_session(streamSessionId);
@@ -1358,11 +1435,13 @@ private:
                     PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
             } else if (pkt.cmd == KDI_CMD_MOUSE_REL) {
-                lastStreamInputMs.store(now_steady_ms());
+                const int64_t relMs = now_steady_ms();
+                lastStreamInputMs.store(relMs);
                 if (streamShowingSecure.load(std::memory_order_relaxed) &&
                     !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
                     return;
                 }
+                note_pointer_stream_activity(streamSessionId, relMs);
                 TouchCursorVisibility::instance().on_explicit_mouse_input();
                 int16_t relParam = pkt.button_or_delta;
                 if (isWindow &&
@@ -1381,6 +1460,7 @@ private:
                 udpTarget->relMouse.inject(relParam, pkt.norm_x, pkt.norm_y);
                 if (prevHeld != 0 && udpTarget->relMouse.held_mask() == 0) {
                     m_deckCtrl.on_user_input_completed();
+                    schedulePostDragClampIfWindow();
                 }
             } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
                 lastStreamInputMs.store(now_steady_ms());
@@ -1391,6 +1471,7 @@ private:
                         TouchCursorVisibility::instance().on_explicit_mouse_input();
                         inject_mouse_button_up_in_place(pkt.button_or_delta);
                         m_deckCtrl.on_user_input_completed();
+                        schedulePostDragClampIfWindow();
                         return;
                     }
                     bool allowEnumFallback = (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL);
@@ -1452,11 +1533,13 @@ private:
                     bool allowOut = !isWindow && !isShellTaskbar &&
                                     !streamShowingSecure.load(std::memory_order_relaxed) &&
                                     (pkt.cmd == KDI_CMD_MOUSE_MOVE || pkt.cmd == KDI_CMD_MOUSE_UP);
+                    note_pointer_stream_activity(streamSessionId, now_steady_ms());
                     TouchCursorVisibility::instance().on_explicit_mouse_input();
                     inject_mouse_for_rect(pkt.cmd, pkt.button_or_delta, inNx, inNy, liveRect, allowOut);
                     cap.wake();
                     if (pkt.cmd == KDI_CMD_MOUSE_UP) {
                         m_deckCtrl.on_user_input_completed();
+                        schedulePostDragClampIfWindow();
                     }
                 } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
                     if (streamShowingSecure.load()) {
@@ -1534,10 +1617,14 @@ private:
                             cap.wake();
                         }
                     }
+                    if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_MOVE) {
+                        note_pointer_stream_activity(streamSessionId, now_steady_ms());
+                    }
                     m_touchInjector.handle_packet(streamSessionId, pkt.cmd, pkt.button_or_delta,
                                                   inNx, inNy, liveRect, m_displayMgr.topology_epoch());
                     if (pkt.cmd == KDI_CMD_TOUCH_UP || pkt.cmd == KDI_CMD_TOUCH_CANCEL) {
                         m_deckCtrl.on_user_input_completed();
+                        schedulePostDragClampIfWindow();
                     }
                 } else if (pkt.cmd == KDI_CMD_KEY_EVENT) {
                     uint16_t raw = static_cast<uint16_t>(pkt.button_or_delta);
@@ -1667,6 +1754,7 @@ private:
 
         auto tStart = std::chrono::steady_clock::now();
         auto lastEncode = tStart - std::chrono::seconds(1);
+        auto lastMotionTp = tStart;
         auto lastTierEval = tStart - std::chrono::seconds(1);
         const auto minInterval = std::chrono::microseconds(1000000 / fps - 1200);
         auto curMinInterval = minInterval;
@@ -1791,7 +1879,9 @@ private:
             if (!isShellTaskbar || isShellFlyoutOnly || !useProtoV2 || !tcpH2C.is_ready()) {
                 return true;
             }
-            const RECT liveMonRc = shellMonRect;
+            const RECT liveMonRc = (systrayCropActive && systrayCropScreenRect.right > systrayCropScreenRect.left)
+                ? systrayCropScreenRect
+                : shellMonRect;
             const int monW = std::max<int>(1, liveMonRc.right - liveMonRc.left);
             const int monH = std::max<int>(1, liveMonRc.bottom - liveMonRc.top);
             auto relU16 = [&](LONG v, LONG origin, int maxV) -> uint16_t {
@@ -1953,19 +2043,34 @@ private:
                     sessionAlive.store(false);
                     break;
                 }
+                const int64_t clampDueMs = isWindow ? pendingPostDragClampAtMs.load(std::memory_order_relaxed) : 0;
+                const bool postDragClampDue = (clampDueMs > 0 && now_steady_ms() >= clampDueMs);
+                const bool epochPollDue = (loopNowTp - lastWinEpochPollTp) >= std::chrono::milliseconds(150);
                 if (!hostSecureAnyStreamNow &&
                     (isShellTaskbar || isWindow) &&
-                    (loopNowTp - lastWinEpochPollTp) >= std::chrono::milliseconds(150)) {
-                    lastWinEpochPollTp = loopNowTp;
-                    if (isWindow && targetHwnd && IsWindow(targetHwnd) && is_wgc_include_secondary_windows_supported()) {
-                        if (clamp_owned_dialog_inside_target_window(targetHwnd)) {
+                    (postDragClampDue || epochPollDue)) {
+                    if (postDragClampDue) {
+                        pendingPostDragClampAtMs.store(0, std::memory_order_relaxed);
+                    }
+                    if (isWindow && targetHwnd && IsWindow(targetHwnd)) {
+                        if (clampTargetWindowInWorkArea(false)) {
+                            pendingPostDragClampAtMs.store(now_steady_ms() + 35, std::memory_order_relaxed);
                             cap.wake();
                         }
+                        resolveRealtimeTargetRect(false);
                     }
-                    const uint32_t curWinEpoch = poll_top_level_windows_epoch_cached(150);
-                    if (!pushWindowsEpochIfChanged(curWinEpoch)) {
-                        sessionAlive.store(false);
-                        break;
+                    if (epochPollDue) {
+                        lastWinEpochPollTp = loopNowTp;
+                        if (isWindow && targetHwnd && IsWindow(targetHwnd) && is_wgc_include_secondary_windows_supported()) {
+                            if (clamp_owned_dialog_inside_target_window(targetHwnd)) {
+                                cap.wake();
+                            }
+                        }
+                        const uint32_t curWinEpoch = poll_top_level_windows_epoch_cached(150);
+                        if (!pushWindowsEpochIfChanged(curWinEpoch)) {
+                            sessionAlive.store(false);
+                            break;
+                        }
                     }
                 }
             }
@@ -2312,6 +2417,7 @@ private:
                             if (!ok) {
                                 D3DContext freshD3d;
                                 if (create_d3d_context(freshD3d, newHmon)) {
+                                    resetPopupMonOverlay();
                                     gpu.adopt_fresh_device(std::move(freshD3d), enc);
                                     encoderReady = false;
                                     deviceLost = false;
@@ -2328,7 +2434,10 @@ private:
                                 liveHmon.store(newHmon);
                                 if (isShellTaskbar) {
                                     shellMonRect = foundRect;
-                                    if (!isShellFlyoutOnly) setLiveRect(foundRect);
+                                    if (isShellSystrayOnly) {
+                                        settledSystrayUnionRect = RECT{ 0, 0, 0, 0 };
+                                    }
+                                    if (!isShellFlyoutOnly && !systrayCropActive) setLiveRect(foundRect);
                                 } else {
                                     setLiveRect(foundRect);
                                 }
@@ -2393,6 +2502,7 @@ private:
                     if (!ok) {
                         D3DContext freshD3d;
                         if (create_d3d_context(freshD3d, nullptr)) {
+                            resetPopupMonOverlay();
                             gpu.adopt_fresh_device(std::move(freshD3d), enc);
                             encoderReady = false;
                             ok = cap.start_window(gpu.d3d, targetHwnd) && cap.wait_first_frame(1500);
@@ -2414,15 +2524,35 @@ private:
             uint64_t curWakeSeq = cap.latest_wake_seq();
             auto now = std::chrono::steady_clock::now();
             if (isWindow && targetHwnd && IsWindow(targetHwnd) &&
-                is_wgc_include_secondary_windows_supported() &&
                 ((now - lastPopupZSyncTp) >= std::chrono::milliseconds(16) || curWakeSeq != lastPopupZSyncWakeSeq)) {
                 lastPopupZSyncTp = now;
                 lastPopupZSyncWakeSeq = curWakeSeq;
-                if (sync_secondary_popups_z_order_for_wgc(targetHwnd)) {
-                    InvalidateRect(targetHwnd, nullptr, FALSE);
-                    cap.wake();
+                RECT popupUnionRc{};
+                collect_active_popup_overlay_rects_for_window(targetHwnd, activePopupClipRects, &popupUnionRc);
+                if (!activePopupClipRects.empty()) {
+                    HMONITOR wantHmon = MonitorFromRect(&popupUnionRc, MONITOR_DEFAULTTONEAREST);
+                    if (!popupMonActive || wantHmon != popupMonHmon || popupMonCap.is_closed()) {
+                        resetPopupMonOverlay();
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (wantHmon && GetMonitorInfoW(wantHmon, &mi) && popupMonCap.start_monitor(gpu.d3d, wantHmon)) {
+                            popupMonCap.wait_first_frame(45);
+                            popupMonActive = true;
+                            popupMonHmon = wantHmon;
+                            popupMonRect = mi.rcMonitor;
+                            lastPopupMonSeq = 0;
+                        }
+                    }
+                } else if (popupMonActive && !hadActivePopupsLastIter &&
+                           (now - popupsEmptySinceTp) >= std::chrono::milliseconds(1500)) {
+                    resetPopupMonOverlay();
                 }
             }
+            const bool hasActiveWindowPopups = isWindow && popupMonActive && !activePopupClipRects.empty();
+            const uint64_t curPopupMonSeq = hasActiveWindowPopups ? popupMonCap.latest_seq() : 0;
+            const bool popupOverlayDirty =
+                (hasActiveWindowPopups && curPopupMonSeq != 0 && curPopupMonSeq != lastPopupMonSeq) ||
+                (isWindow && (hadActivePopupsLastIter != hasActiveWindowPopups));
             if ((now - lastTierEval) >= std::chrono::milliseconds(250)) {
                 lastTierEval = now;
                 size_t videoStreams = 0;
@@ -2464,7 +2594,7 @@ private:
                     curStaticInterval = std::chrono::milliseconds(33);
                 } else {
                     curMinInterval = std::chrono::milliseconds(33);
-                    curStaticInterval = std::chrono::milliseconds(50);
+                    curStaticInterval = std::chrono::milliseconds(66);
                 }
                 uint32_t pool = std::max<uint32_t>(bitrate, isWiredUsb ? 220000000u : 90000000u);
                 uint32_t multiStreamCap = (videoStreams <= 1)
@@ -2552,7 +2682,47 @@ private:
                              curCi.ptScreenPos.y >= viewRc.top - kPad &&
                              curCi.ptScreenPos.y <= viewRc.bottom + kPad);
             }
-            bool effCurVis = rawCurVis && curInView;
+            if (isWindow && streamFocusedNow && !showingSecureNow && IsWindow(targetHwnd)) {
+                const int64_t hoverNowMs = now_steady_ms();
+                const int64_t hoverAgeMs = hoverNowMs - udpTarget->lastUdpHoverMs.load(std::memory_order_relaxed);
+                const int64_t prevZMs = lastHoverZCheckMs.load(std::memory_order_relaxed);
+                if (hoverAgeMs >= 0 && hoverAgeMs <= 250 && (hoverNowMs - prevZMs) >= 120) {
+                    lastHoverZCheckMs.store(hoverNowMs, std::memory_order_relaxed);
+                    const int32_t hx = udpTarget->lastUdpHoverPx.load(std::memory_order_relaxed);
+                    const int32_t hy = udpTarget->lastUdpHoverPy.load(std::memory_order_relaxed);
+                    if (hx > (INT32_MIN / 2) && hy > (INT32_MIN / 2)) {
+                        POINT hPt{ hx, hy };
+                        HWND fgCheck = GetForegroundWindow();
+                        HWND hitCheck = WindowFromPoint(hPt);
+                        HWND hitRootCheck = hitCheck ? GetAncestor(hitCheck, GA_ROOT) : nullptr;
+                        if (!hitRootCheck) hitRootCheck = hitCheck;
+                        const bool fgMismatch = !is_hwnd_belonging_to_target_window(fgCheck, targetHwnd);
+                        const bool zOccluded = hitRootCheck &&
+                                               !is_hwnd_belonging_to_target_window(hitCheck, targetHwnd) &&
+                                               !is_benign_nonblocking_system_overlay(hitRootCheck);
+                        if (fgMismatch || zOccluded) {
+                            ensureTargetWindowForeground(&hPt);
+                        }
+                    }
+                }
+            }
+
+            bool cursorOwnedByWindow = true;
+            if (isWindow) {
+                const uint64_t ptrSid = m_activePointerStreamId.load(std::memory_order_relaxed);
+                const int64_t ptrMs = m_activePointerStreamMs.load(std::memory_order_relaxed);
+                const int64_t ptrAge = (ptrMs > 0) ? (now_steady_ms() - ptrMs) : INT64_MAX;
+                cursorOwnedByWindow = should_composite_app_window_cursor(
+                    streamSessionId,
+                    ptrSid,
+                    ptrAge,
+                    m_anyVideoStreamFocused.load(std::memory_order_relaxed),
+                    streamFocusedNow,
+                    targetHwnd,
+                    curCi.ptScreenPos
+                );
+            }
+            bool effCurVis = rawCurVis && curInView && (!isWindow || cursorOwnedByWindow);
             bool cursorChanged = (effCurVis != lastEncCursorVis) ||
                                  (effCurVis && (curCi.ptScreenPos.x != lastEncCursorPt.x ||
                                                 curCi.ptScreenPos.y != lastEncCursorPt.y ||
@@ -2631,18 +2801,31 @@ private:
             const bool flyoutChanged = isShellTaskbar && (shellState.hasActiveFlyout != lastShellFlyoutOpen);
 
             bool needInitialBurst = (framesSent < 3);
-            bool seqAdvanced = (curSeq != lastSeq);
+            bool seqAdvanced = (curSeq != lastSeq) || popupOverlayDirty;
             bool vsyncNativeRate = curIsFg && !isWindow && targetRefreshHz > 0 &&
                                    static_cast<uint32_t>(targetRefreshHz) <= fps;
+            const bool wantIdrNow = forceIdrFlag.load(std::memory_order_relaxed);
+            const int64_t recentWinInputAgeMs = isWindow
+                ? (now_steady_ms() - std::max(lastStreamInputMs.load(std::memory_order_relaxed),
+                                              udpTarget->lastInputMs.load(std::memory_order_relaxed)))
+                : INT64_MAX;
+            const bool recentWinInputKeepWarm = isWindow && (hasActiveWindowPopups || (recentWinInputAgeMs >= 0 && recentWinInputAgeMs < 500));
+            if (needInitialBurst || seqAdvanced || cursorChanged || cursorLockChanged || flyoutChanged || wantIdrNow || recentWinInputKeepWarm) {
+                lastMotionTp = now;
+            }
+            const bool streamSettledIdle = (now - lastMotionTp) >= std::chrono::milliseconds(250);
+            const auto effStaticInterval = streamSettledIdle
+                ? std::chrono::milliseconds(isShellSystrayOnly ? 480 : (curIsFg ? 250 : 450))
+                : curStaticInterval;
             bool hasNewFrame = flyoutChanged ||
                                (seqAdvanced && (vsyncNativeRate || (now - lastEncode) >= curMinInterval)) ||
                                (cursorChanged && (now - lastEncode) >= curMinInterval) ||
                                cursorLockChanged;
             bool needStaticFrame = (!seqAdvanced && !cursorChanged && !cursorLockChanged && !flyoutChanged &&
-                                    (now - lastEncode) >= curStaticInterval);
+                                    (now - lastEncode) >= effStaticInterval);
 
             if (!needInitialBurst && !hasNewFrame && !needStaticFrame) {
-                uint32_t waitMs = curIsFg ? 6u : 16u;
+                uint32_t waitMs = curIsFg ? 6u : ((streamSettledIdle && !effCurVis) ? 33u : 16u);
                 if (seqAdvanced || cursorChanged) {
                     auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncode).count();
                     auto targetUs = curMinInterval.count();
@@ -2671,17 +2854,40 @@ private:
             }
 
             const bool pendingUnlockVerify = (!isWindow && secTrans.has_pending_post_unlock_verify());
-            ID3D11Texture2D* directEncTex = (!pendingUnlockVerify && !isShellTaskbar && encoderReady)
+            ID3D11Texture2D* directEncTex = (!pendingUnlockVerify && !isShellTaskbar && !hasActiveWindowPopups && encoderReady)
                 ? enc.direct_bgra_input_texture(curW, curH)
                 : nullptr;
             bool usedDirectEncTex = false;
             uint32_t w = 0, h = 0;
             uint64_t seq = 0;
             if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq,
-                                       directEncTex, curW, curH, &usedDirectEncTex)) {
+                                       directEncTex, curW, curH, &usedDirectEncTex,
+                                       (!hasActiveWindowPopups && (!isWindow || effCurVis)))) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
+            if (hasActiveWindowPopups) {
+                uint32_t pmW = 0, pmH = 0;
+                uint64_t pmSeq = 0;
+                if (popupMonCap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(),
+                                                  popupMonFrameCopy, pmW, pmH, pmSeq,
+                                                  nullptr, 0, 0, nullptr, false) &&
+                    popupMonFrameCopy) {
+                    const RECT winVisRc = window_tools_detail::query_visible_window_rect(targetHwnd);
+                    overlay_monitor_popups_onto_window_texture(
+                        gpu.d3d.context.get(), gpu.frameCopy.get(), w, h, winVisRc,
+                        popupMonFrameCopy.get(), pmW, pmH, popupMonRect, activePopupClipRects
+                    );
+                    lastPopupMonSeq = pmSeq;
+                }
+                if (effCurVis) {
+                    cap.composite_cursor_on_texture(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy.get(), w, h);
+                }
+            }
+            if (hadActivePopupsLastIter && !hasActiveWindowPopups) {
+                popupsEmptySinceTp = now;
+            }
+            hadActivePopupsLastIter = hasActiveWindowPopups;
             lastWakeSeq = curWakeSeq;
             lastEncCursorVis = effCurVis;
             if (effCurVis) {
@@ -2806,10 +3012,49 @@ private:
                     encSrcH = nextCropH;
                 }
                 usedDirectEncTex = false;
+            } else if (useSystrayGpuCrop &&
+                       shellState.systrayRect.right > shellState.systrayRect.left &&
+                       shellState.systrayRect.bottom > shellState.systrayRect.top) {
+                const bool needResetSystrayUnion =
+                    (settledSystrayUnionRect.right <= settledSystrayUnionRect.left) ||
+                    (settledSystrayUnionRect.bottom <= settledSystrayUnionRect.top) ||
+                    (shellState.systrayRect.left < settledSystrayUnionRect.left) ||
+                    (shellState.systrayRect.top < settledSystrayUnionRect.top) ||
+                    (shellState.systrayRect.right > settledSystrayUnionRect.right) ||
+                    (shellState.systrayRect.bottom > settledSystrayUnionRect.bottom) ||
+                    (settledSystrayUnionRect.left < shellMonRect.left) ||
+                    (settledSystrayUnionRect.top < shellMonRect.top) ||
+                    (settledSystrayUnionRect.right > shellMonRect.right) ||
+                    (settledSystrayUnionRect.bottom > shellMonRect.bottom);
+                if (needResetSystrayUnion) {
+                    settledSystrayUnionRect = make_padded_systray_crop_union(shellMonRect, shellState.systrayRect);
+                }
+                RECT nextScreenCrop{};
+                uint32_t nextCropW = 0, nextCropH = 0;
+                const std::vector<RECT> trayOnlyRects{ shellState.systrayRect };
+                if (crop_shell_flyout_gpu_texture(
+                        gpu.d3d.device.get(), gpu.d3d.context.get(),
+                        gpu.frameCopy.get(), w, h,
+                        shellMonRect, settledSystrayUnionRect, trayOnlyRects,
+                        gpu.shellMaskedTex, gpu.shellMaskedRtv,
+                        nextScreenCrop, nextCropW, nextCropH,
+                        256u, 256u) &&
+                    gpu.shellMaskedTex) {
+                    systrayCropActive = true;
+                    systrayCropScreenRect = nextScreenCrop;
+                    setLiveRect(nextScreenCrop);
+                    encSrcTex = gpu.shellMaskedTex.get();
+                    encSrcW = nextCropW;
+                    encSrcH = nextCropH;
+                    usedDirectEncTex = false;
+                }
             }
 
+            const bool systrayCropSizeChanged =
+                systrayCropActive && (encSrcW != systrayEncW || encSrcH != systrayEncH);
             if (!encoderReady ||
-                (!isShellFlyoutOnly && (w != curW || h != curH)) ||
+                (!isShellFlyoutOnly && !systrayCropActive && (w != curW || h != curH)) ||
+                systrayCropSizeChanged ||
                 (isShellFlyoutOnly && allowFlyoutReinit &&
                  (std::abs(static_cast<int>(encSrcW) - static_cast<int>(flyoutEncW)) >= 4 ||
                   std::abs(static_cast<int>(encSrcH) - static_cast<int>(flyoutEncH)) >= 4))) {
@@ -2845,6 +3090,9 @@ private:
                         settledFlyoutUnionRect.bottom <= settledFlyoutUnionRect.top) {
                         settledFlyoutUnionRect = shellState.hasActiveFlyout ? shellState.flyoutUnionRect : lastFlyoutUnionRect;
                     }
+                } else if (systrayCropActive) {
+                    systrayEncW = encSrcW;
+                    systrayEncH = encSrcH;
                 }
                 enc.force_keyframe();
             } else if (isShellFlyoutOnly) {
@@ -2854,13 +3102,16 @@ private:
                     encSrcW = flyoutEncW;
                     encSrcH = flyoutEncH;
                 }
+            } else if (systrayCropActive) {
+                curW = w;
+                curH = h;
             }
 
             if (forceIdrFlag.exchange(false)) {
                 enc.force_keyframe();
             }
 
-            if (isShellTaskbar && !isShellFlyoutOnly) {
+            if (isShellTaskbar && !isShellFlyoutOnly && !systrayCropActive) {
                 const RECT baseMaskRect = isShellSystrayOnly
                     ? shellState.systrayRect
                     : shellState.trayRect;
@@ -3130,6 +3381,9 @@ private:
         std::atomic<uint32_t> lastSeq{ 0 };
         std::array<std::atomic<uint32_t>, 4> lastGamepadUdpSeq{};
         std::atomic<int64_t> lastInputMs{ 0 };
+        std::atomic<int32_t> lastUdpHoverPx{ INT32_MIN };
+        std::atomic<int32_t> lastUdpHoverPy{ INT32_MIN };
+        std::atomic<int64_t> lastUdpHoverMs{ 0 };
         std::atomic<bool> showingSecure{ false };
         std::atomic<bool> isWindowStream{ false };
         std::atomic<bool> isShellTaskbarStream{ false };
@@ -3243,6 +3497,13 @@ private:
     std::vector<ActiveStream> m_activeStreams;
     std::atomic<bool> m_anyVideoStreamFocused{ false };
     std::atomic<bool> m_anyFocusedVideoStreamCursorLocked{ false };
+    std::atomic<uint64_t> m_activePointerStreamId{ 0 };
+    std::atomic<int64_t> m_activePointerStreamMs{ 0 };
+    void note_pointer_stream_activity(uint64_t sid, int64_t nowMs) {
+        if (sid == 0) return;
+        m_activePointerStreamId.store(sid, std::memory_order_relaxed);
+        m_activePointerStreamMs.store(nowMs, std::memory_order_relaxed);
+    }
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;

@@ -81,7 +81,7 @@ struct SysDesktopShmHeader {
 
 struct SysInputMsg {
     uint32_t magic;
-    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow, 3 = Duplicate SHM handle, 4 = Launch UIAccess blackout helper
+    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow, 3 = Duplicate SHM handle, 4 = Launch UIAccess blackout helper, 5 = SetWindowPos move/resize
     uint64_t hwndVal;
     uint32_t count;
     uint32_t reserved;
@@ -400,6 +400,23 @@ public:
         SysInputMsg msg{};
         msg.magic = SYS_INPUT_MAGIC;
         msg.cmd = 4;
+        return transact_msg_locked(msg);
+    }
+
+    bool set_window_pos(HWND hw, int x, int y, int cx, int cy, UINT uFlags) {
+        if (!hw) return false;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        SysInputMsg msg{};
+        msg.magic = SYS_INPUT_MAGIC;
+        msg.cmd = 5;
+        msg.hwndVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hw));
+        msg.reserved = static_cast<uint32_t>(uFlags);
+        msg.inputs[0].type = INPUT_MOUSE;
+        msg.inputs[0].mi.dx = x;
+        msg.inputs[0].mi.dy = y;
+        msg.inputs[1].type = INPUT_MOUSE;
+        msg.inputs[1].mi.dx = cx;
+        msg.inputs[1].mi.dy = cy;
         return transact_msg_locked(msg);
     }
 
@@ -907,6 +924,178 @@ inline bool launch_uiaccess_blackout_for_client(HANDLE hClientProc, ULONG client
     return true;
 }
 
+inline RECT query_hwnd_visible_rect(HWND hw) {
+    RECT rc{};
+    if (!hw || !IsWindow(hw)) return rc;
+    if (FAILED(DwmGetWindowAttribute(hw, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+        GetWindowRect(hw, &rc);
+    }
+    return rc;
+}
+
+inline bool is_non_occluding_system_or_overlay_hwnd(HWND hw) {
+    if (!hw || !IsWindow(hw) || !IsWindowVisible(hw) || IsIconic(hw)) return true;
+    const LONG_PTR exStyle = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+    if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
+        return true;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return true;
+    }
+    wchar_t clsBuf[96]{};
+    if (GetClassNameW(hw, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+        if (_wcsicmp(clsBuf, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(clsBuf, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(clsBuf, L"Progman") == 0 ||
+            _wcsicmp(clsBuf, L"WorkerW") == 0 ||
+            _wcsicmp(clsBuf, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(clsBuf, L"XamlExplorerHostIslandWindow") == 0 ||
+            _wcsicmp(clsBuf, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+            _wcsicmp(clsBuf, L"ForegroundStaging") == 0 ||
+            _wcsicmp(clsBuf, L"IME") == 0 ||
+            _wcsicmp(clsBuf, L"MSCTFIME UI") == 0 ||
+            _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
+            _wcsicmp(clsBuf, L"CursorWindow") == 0 ||
+            _wcsicmp(clsBuf, L"Desk2XR_BlackoutOverlay") == 0 ||
+            _wcsicmp(clsBuf, L"Desk2XR_HandwritingCanvas") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool does_hwnd_belong_to_focus_root(HWND cand, HWND rootTarget) {
+    if (!cand || !rootTarget || !IsWindow(cand) || !IsWindow(rootTarget)) return false;
+    if (cand == rootTarget) return true;
+    HWND candRoot = GetAncestor(cand, GA_ROOT);
+    if (!candRoot) candRoot = cand;
+    if (candRoot == rootTarget) return true;
+    HWND cur = candRoot;
+    HWND ultimateOwner = nullptr;
+    for (int d = 0; d < 8 && cur; ++d) {
+        HWND owner = GetWindow(cur, GW_OWNER);
+        if (!owner) break;
+        HWND ownerRoot = GetAncestor(owner, GA_ROOT);
+        if (!ownerRoot) ownerRoot = owner;
+        if (owner == rootTarget || ownerRoot == rootTarget) return true;
+        ultimateOwner = ownerRoot;
+        cur = ownerRoot;
+    }
+    if (ultimateOwner && ultimateOwner != rootTarget) {
+        return false;
+    }
+    if (GetAncestor(candRoot, GA_ROOTOWNER) == rootTarget) return true;
+
+    DWORD candPid = 0;
+    DWORD targetPid = 0;
+    GetWindowThreadProcessId(candRoot, &candPid);
+    GetWindowThreadProcessId(rootTarget, &targetPid);
+    if (candPid != 0 && candPid == targetPid) {
+        wchar_t clsBuf[96]{};
+        if (GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+            if (_wcsicmp(clsBuf, L"#32768") == 0 ||
+                _wcsicmp(clsBuf, L"ComboLBox") == 0 ||
+                _wcsicmp(clsBuf, L"Auto-Suggest Dropdown") == 0 ||
+                _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
+                _wcsicmp(clsBuf, L"Xaml_WindowedPopupClass") == 0 ||
+                _wcsicmp(clsBuf, L"PopupHost") == 0 ||
+                _wcsicmp(clsBuf, L"Microsoft.UI.Content.PopupWindowSiteBridge") == 0) {
+                return true;
+            }
+        }
+        const LONG_PTR style = GetWindowLongPtrW(candRoot, GWL_STYLE);
+        const LONG_PTR exStyle = GetWindowLongPtrW(candRoot, GWL_EXSTYLE);
+        if (((exStyle & WS_EX_APPWINDOW) == 0) &&
+            ((style & WS_CAPTION) != WS_CAPTION) &&
+            (((style & WS_POPUP) != 0) ||
+             ((exStyle & WS_EX_TOOLWINDOW) != 0) ||
+             ((exStyle & WS_EX_NOACTIVATE) != 0))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool is_hwnd_above_target_in_z_order(HWND cand, HWND focusHwnd, HWND targetRoot) {
+    if (!cand || !IsWindow(cand)) return false;
+    int steps = 0;
+    for (HWND cur = GetTopWindow(nullptr); cur && steps < 256; cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
+        if (cur == focusHwnd || cur == targetRoot) return false;
+        if (cur == cand) return true;
+    }
+    return false;
+}
+
+inline void demote_occluding_topmost_above_target(HWND focusHwnd, bool minimizeStubbornPostRaise) {
+    if (!focusHwnd || !IsWindow(focusHwnd)) return;
+    HWND targetRoot = GetAncestor(focusHwnd, GA_ROOT);
+    if (!targetRoot) targetRoot = focusHwnd;
+    HWND ultimateOwner = targetRoot;
+    for (int d = 0; d < 8 && ultimateOwner; ++d) {
+        HWND ow = GetWindow(ultimateOwner, GW_OWNER);
+        if (!ow || !IsWindow(ow) || !IsWindowVisible(ow)) break;
+        HWND owRoot = GetAncestor(ow, GA_ROOT);
+        ultimateOwner = owRoot ? owRoot : ow;
+    }
+
+    RECT protectRc = query_hwnd_visible_rect(targetRoot);
+    if (ultimateOwner && ultimateOwner != targetRoot && IsWindowVisible(ultimateOwner) && !IsIconic(ultimateOwner)) {
+        RECT ownerRc = query_hwnd_visible_rect(ultimateOwner);
+        if ((ownerRc.right - ownerRc.left) > 4 && (ownerRc.bottom - ownerRc.top) > 4) {
+            RECT uRc{};
+            UnionRect(&uRc, &protectRc, &ownerRc);
+            protectRc = uRc;
+        }
+    }
+    if ((protectRc.right - protectRc.left) <= 4 || (protectRc.bottom - protectRc.top) <= 4) {
+        return;
+    }
+
+    const bool targetIsTopmost = ((GetWindowLongPtrW(targetRoot, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    std::vector<HWND> occluders;
+    int steps = 0;
+    for (HWND cur = GetTopWindow(nullptr); cur && steps < 256; cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
+        if (cur == focusHwnd || cur == targetRoot) break;
+        if (is_non_occluding_system_or_overlay_hwnd(cur)) continue;
+        if (does_hwnd_belong_to_focus_root(cur, targetRoot)) continue;
+        if (ultimateOwner != targetRoot && does_hwnd_belong_to_focus_root(cur, ultimateOwner)) continue;
+        RECT curRc = query_hwnd_visible_rect(cur);
+        RECT inter{};
+        if (!IntersectRect(&inter, &curRc, &protectRc)) continue;
+        occluders.push_back(cur);
+    }
+
+    for (HWND occ : occluders) {
+        if (!IsWindow(occ) || IsIconic(occ)) continue;
+        const bool occIsTopmost = ((GetWindowLongPtrW(occ, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+        if (!minimizeStubbornPostRaise) {
+            if (!targetIsTopmost && occIsTopmost) {
+                SetWindowPos(occ, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+        } else {
+            if (!targetIsTopmost && occIsTopmost) {
+                SetWindowPos(occ, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(focusHwnd, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (is_hwnd_above_target_in_z_order(occ, focusHwnd, targetRoot)) {
+                wchar_t clsBuf[64]{};
+                GetClassNameW(occ, clsBuf, ARRAYSIZE(clsBuf));
+                ShowWindowAsync(occ, SW_MINIMIZE);
+                if (HostLogger::instance().should_log_throttled("sys_min_occ:" + std::to_string(reinterpret_cast<uintptr_t>(occ)), 1500)) {
+                    DESK2XR_LOG_INFO("[sys_bridge] Minimized stubborn occluder hwnd=0x%llX cls='%s' above target=0x%llX (likely ZBID_UIACCESS/elevated topmost)",
+                                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(occ)),
+                                     wide_to_utf8(clsBuf).c_str(),
+                                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(targetRoot)));
+                }
+            }
+        }
+    }
+}
+
 class DesktopInputDispatcher {
 public:
     ~DesktopInputDispatcher() { stop(); }
@@ -1019,9 +1208,25 @@ private:
                 } else if (req.cmd == 2 && req.hwndVal != 0) {
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
                     if (IsWindow(hw)) {
-                        if (IsIconic(hw)) {
-                            ShowWindow(hw, SW_RESTORE);
+                        HWND targetRoot = GetAncestor(hw, GA_ROOT);
+                        if (!targetRoot) targetRoot = hw;
+                        HWND ultimateOwner = targetRoot;
+                        for (int d = 0; d < 8 && ultimateOwner; ++d) {
+                            HWND ow = GetWindow(ultimateOwner, GW_OWNER);
+                            if (!ow || !IsWindow(ow) || !IsWindowVisible(ow)) break;
+                            HWND owRoot = GetAncestor(ow, GA_ROOT);
+                            ultimateOwner = owRoot ? owRoot : ow;
                         }
+                        if (IsIconic(targetRoot)) {
+                            ShowWindowAsync(targetRoot, SW_RESTORE);
+                        }
+                        if (hw != targetRoot && IsIconic(hw)) {
+                            ShowWindowAsync(hw, SW_RESTORE);
+                        }
+                        for (int waitIdx = 0; waitIdx < 9 && IsIconic(targetRoot); ++waitIdx) {
+                            Sleep(5);
+                        }
+                        demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/false);
                         HWND fg = GetForegroundWindow();
                         const DWORD myTid = GetCurrentThreadId();
                         const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
@@ -1029,6 +1234,12 @@ private:
                         const bool attFg = (fgTid != 0 && fgTid != myTid) && (AttachThreadInput(myTid, fgTid, TRUE) != FALSE);
                         const bool attHw = (hwTid != 0 && hwTid != myTid && hwTid != fgTid) && (AttachThreadInput(myTid, hwTid, TRUE) != FALSE);
                         AllowSetForegroundWindow(ASFW_ANY);
+                        if (ultimateOwner && ultimateOwner != hw && IsWindow(ultimateOwner)) {
+                            SetWindowPos(ultimateOwner, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                        if (targetRoot && targetRoot != hw && IsWindow(targetRoot)) {
+                            SetWindowPos(targetRoot, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
                         BringWindowToTop(hw);
                         SetWindowPos(hw, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                         SetForegroundWindow(hw);
@@ -1046,8 +1257,20 @@ private:
                         }
                         if (attHw) AttachThreadInput(myTid, hwTid, FALSE);
                         if (attFg) AttachThreadInput(myTid, fgTid, FALSE);
+                        demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/true);
                         curFg = GetForegroundWindow();
                         okAck = (curFg == hw) || (GetAncestor(curFg, GA_ROOT) == hw);
+                    }
+                } else if (req.cmd == 5 && req.hwndVal != 0) {
+                    HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
+                    if (IsWindow(hw)) {
+                        const UINT safeMask = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW;
+                        const UINT flags = (static_cast<UINT>(req.reserved) & safeMask) | SWP_NOZORDER | SWP_NOACTIVATE;
+                        const int x = static_cast<int>(req.inputs[0].mi.dx);
+                        const int y = static_cast<int>(req.inputs[0].mi.dy);
+                        const int cx = static_cast<int>(req.inputs[1].mi.dx);
+                        const int cy = static_cast<int>(req.inputs[1].mi.dy);
+                        okAck = (SetWindowPos(hw, nullptr, x, y, cx, cy, flags) != FALSE);
                     }
                 }
             }

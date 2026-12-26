@@ -458,6 +458,71 @@ inline RECT query_visible_window_rect(HWND hwnd) {
     return rc;
 }
 
+inline DWORD query_parent_pid_cached(DWORD pid) {
+    if (pid == 0) return 0;
+    const uint64_t nowMs = GetTickCount64();
+    static std::mutex s_mtx;
+    static std::unordered_map<DWORD, std::pair<DWORD, uint64_t>> s_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        auto it = s_cache.find(pid);
+        if (it != s_cache.end() && (nowMs - it->second.second) < 5000ULL) {
+            return it->second.first;
+        }
+    }
+    struct ProcBasicInfo {
+        PVOID Reserved1;
+        PVOID PebBaseAddress;
+        PVOID Reserved2[2];
+        ULONG_PTR UniqueProcessId;
+        ULONG_PTR InheritedFromUniqueProcessId;
+    };
+    using NtQueryInfoProcFn = LONG(NTAPI*)(HANDLE, UINT, PVOID, ULONG, PULONG);
+    static NtQueryInfoProcFn s_ntQuery = reinterpret_cast<NtQueryInfoProcFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")
+    );
+    DWORD parentPid = 0;
+    if (s_ntQuery) {
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProc) {
+            ProcBasicInfo pbi{};
+            ULONG retLen = 0;
+            if (s_ntQuery(hProc, 0u, &pbi, sizeof(pbi), &retLen) >= 0) {
+                parentPid = static_cast<DWORD>(pbi.InheritedFromUniqueProcessId);
+            }
+            CloseHandle(hProc);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        if (s_cache.size() > 512) s_cache.clear();
+        s_cache[pid] = { parentPid, nowMs };
+    }
+    return parentPid;
+}
+
+inline bool has_same_pid_main_window_between(HWND topPopup, HWND targetHwnd, DWORD targetPid) {
+    if (!topPopup || !targetHwnd || targetPid == 0) return false;
+    int steps = 0;
+    for (HWND cur = GetWindow(topPopup, GW_HWNDNEXT);
+         cur && cur != targetHwnd && steps < 160;
+         cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
+        if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
+        DWORD clk = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &clk, sizeof(clk))) && clk != 0) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(cur, &pid);
+        if (pid != targetPid) continue;
+        if (GetWindow(cur, GW_OWNER) != nullptr) continue;
+        const LONG_PTR st = GetWindowLongPtrW(cur, GWL_STYLE);
+        const LONG_PTR ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if (((ex & WS_EX_APPWINDOW) != 0) || ((st & WS_CAPTION) == WS_CAPTION)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace window_tools_detail
 
 inline bool extract_window_icon_png(HWND hwnd, int targetPx, std::vector<uint8_t>& outPng) {
@@ -1004,6 +1069,166 @@ inline void compute_proportional_window_target_size(
     outTargetH = std::clamp(rh, evenMinH, evenMaxH);
 }
 
+using SysBridgeSetWindowPosFn = std::function<bool(HWND, int, int, int, int, UINT)>;
+
+inline bool clamp_app_window_inside_work_area(
+    HWND hwnd,
+    bool ignoreMouseButtons = false,
+    RECT* outVisRect = nullptr,
+    const RECT* overrideWorkRect = nullptr,
+    const SysBridgeSetWindowPosFn& sysBridgeSwpFn = nullptr
+) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return false;
+    }
+    if (!ignoreMouseButtons) {
+        if (((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0) {
+            return false;
+        }
+        const DWORD targetTid = GetWindowThreadProcessId(hwnd, nullptr);
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        if (targetTid != 0 && GetGUIThreadInfo(targetTid, &gti) && (gti.flags & GUI_INMOVESIZE) != 0) {
+            return false;
+        }
+    }
+
+    RECT workRc{};
+    RECT monRc{};
+    bool haveMon = false;
+    if (overrideWorkRect) {
+        workRc = *overrideWorkRect;
+        monRc = workRc;
+        haveMon = (workRc.right > workRc.left) && (workRc.bottom > workRc.top);
+    } else {
+        HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        haveMon = (hmon != nullptr) && GetMonitorInfoW(hmon, &mi) &&
+                  (mi.rcWork.right > mi.rcWork.left) && (mi.rcWork.bottom > mi.rcWork.top);
+        if (haveMon) {
+            workRc = mi.rcWork;
+            monRc = mi.rcMonitor;
+        }
+    }
+    if (!haveMon) {
+        return false;
+    }
+
+    RECT outerRc{};
+    if (!GetWindowRect(hwnd, &outerRc)) {
+        return false;
+    }
+    const RECT visRc = window_tools_detail::query_visible_window_rect(hwnd);
+    const int curVisW = visRc.right - visRc.left;
+    const int curVisH = visRc.bottom - visRc.top;
+    if (curVisW <= 4 || curVisH <= 4) {
+        return false;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (!overrideWorkRect) {
+        if (IsZoomed(hwnd) &&
+            visRc.left >= monRc.left - 4 &&
+            visRc.top >= monRc.top - 4 &&
+            visRc.right <= monRc.right + 4 &&
+            visRc.bottom <= monRc.bottom + 4) {
+            if (outVisRect) *outVisRect = visRc;
+            return false;
+        }
+        if ((style & WS_CAPTION) != WS_CAPTION &&
+            std::abs(visRc.left - monRc.left) <= 2 &&
+            std::abs(visRc.top - monRc.top) <= 2 &&
+            std::abs(visRc.right - monRc.right) <= 2 &&
+            std::abs(visRc.bottom - monRc.bottom) <= 2) {
+            if (outVisRect) *outVisRect = visRc;
+            return false;
+        }
+    }
+
+    if (visRc.left >= workRc.left - 2 &&
+        visRc.top >= workRc.top - 2 &&
+        visRc.right <= workRc.right + 2 &&
+        visRc.bottom <= workRc.bottom + 2) {
+        if (outVisRect) *outVisRect = visRc;
+        return false;
+    }
+
+    const int workW = workRc.right - workRc.left;
+    const int workH = workRc.bottom - workRc.top;
+    const int padW = std::clamp<int>(static_cast<int>((outerRc.right - outerRc.left) - curVisW), 0, 64);
+    const int padH = std::clamp<int>(static_cast<int>((outerRc.bottom - outerRc.top) - curVisH), 0, 64);
+    const int dxLeft = static_cast<int>(outerRc.left - visRc.left);
+    const int dyTop = static_cast<int>(outerRc.top - visRc.top);
+    const bool resizable = (style & WS_THICKFRAME) != 0;
+
+    int targetVisW = curVisW;
+    int targetVisH = curVisH;
+    if (resizable && (curVisW > workW + 2 || curVisH > workH + 2)) {
+        MINMAXINFO mmi{};
+        mmi.ptMinTrackSize.x = std::max<LONG>(160, GetSystemMetrics(SM_CXMINTRACK));
+        mmi.ptMinTrackSize.y = std::max<LONG>(120, GetSystemMetrics(SM_CYMINTRACK));
+        mmi.ptMaxTrackSize.x = std::max<LONG>(workW + padW, GetSystemMetrics(SM_CXMAXTRACK));
+        mmi.ptMaxTrackSize.y = std::max<LONG>(workH + padH, GetSystemMetrics(SM_CYMAXTRACK));
+        DWORD_PTR mmiResult = 0;
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            0,
+            reinterpret_cast<LPARAM>(&mmi),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            60,
+            &mmiResult
+        );
+        const int minVisW = std::clamp<int>(static_cast<int>(mmi.ptMinTrackSize.x) - padW, 160, std::max(160, workW));
+        const int minVisH = std::clamp<int>(static_cast<int>(mmi.ptMinTrackSize.y) - padH, 120, std::max(120, workH));
+        targetVisW = std::min<int>(curVisW, std::max<int>(minVisW, workW));
+        targetVisH = std::min<int>(curVisH, std::max<int>(minVisH, workH));
+    }
+
+    const bool needResize = resizable && (std::abs(targetVisW - curVisW) > 2 || std::abs(targetVisH - curVisH) > 2);
+    if (!needResize) {
+        targetVisW = curVisW;
+        targetVisH = curVisH;
+    }
+
+    const int newVisX = (targetVisW <= workW)
+        ? std::clamp<int>(static_cast<int>(visRc.left), static_cast<int>(workRc.left), static_cast<int>(workRc.right) - targetVisW)
+        : static_cast<int>(workRc.left);
+    const int newVisY = (targetVisH <= workH)
+        ? std::clamp<int>(static_cast<int>(visRc.top), static_cast<int>(workRc.top), static_cast<int>(workRc.bottom) - targetVisH)
+        : static_cast<int>(workRc.top);
+
+    const int newOuterX = newVisX + dxLeft;
+    const int newOuterY = newVisY + dyTop;
+    const int newOuterW = targetVisW + padW;
+    const int newOuterH = targetVisH + padH;
+    const bool needMove = (std::abs(newOuterX - static_cast<int>(outerRc.left)) > 1 ||
+                           std::abs(newOuterY - static_cast<int>(outerRc.top)) > 1);
+    if (!needMove && !needResize) {
+        if (outVisRect) *outVisRect = visRc;
+        return false;
+    }
+
+    const bool sameThread = (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
+    UINT swpFlags = SWP_NOZORDER | SWP_NOACTIVATE | (sameThread ? 0u : SWP_ASYNCWINDOWPOS);
+    if (!needResize) swpFlags |= SWP_NOSIZE;
+    if (!needMove) swpFlags |= SWP_NOMOVE;
+
+    SetLastError(0);
+    BOOL swpOk = SetWindowPos(hwnd, nullptr, newOuterX, newOuterY, newOuterW, newOuterH, swpFlags);
+    if (!swpOk && GetLastError() == ERROR_ACCESS_DENIED && sysBridgeSwpFn) {
+        swpOk = sysBridgeSwpFn(hwnd, newOuterX, newOuterY, newOuterW, newOuterH, swpFlags) ? TRUE : FALSE;
+    }
+    if (!swpOk) {
+        return false;
+    }
+    if (outVisRect) {
+        *outVisRect = RECT{ newVisX, newVisY, newVisX + targetVisW, newVisY + targetVisH };
+    }
+    return true;
+}
+
 inline bool resize_app_window(
     HWND hwnd,
     int reqW,
@@ -1013,7 +1238,8 @@ inline bool resize_app_window(
     bool& outChanged,
     bool& outResizable,
     std::string& outErr,
-    bool rejectSelfProcess = true
+    bool rejectSelfProcess = true,
+    const SysBridgeSetWindowPosFn& sysBridgeSwpFn = nullptr
 ) {
     outW = 0;
     outH = 0;
@@ -1041,6 +1267,7 @@ inline bool resize_app_window(
     const int beforeW = visBefore.right - visBefore.left;
     const int beforeH = visBefore.bottom - visBefore.top;
     if (!outResizable) {
+        clamp_app_window_inside_work_area(hwnd, /*ignoreMouseButtons=*/true, nullptr, nullptr, sysBridgeSwpFn);
         outW = beforeW;
         outH = beforeH;
         outChanged = false;
@@ -1120,11 +1347,13 @@ inline bool resize_app_window(
         return true;
     }
 
-    UINT swpFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    const bool sameThread = (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId());
+    UINT swpFlags = SWP_NOZORDER | SWP_NOACTIVATE | (sameThread ? 0u : SWP_ASYNCWINDOWPOS);
     if (!needMove) {
         swpFlags |= SWP_NOMOVE;
     }
-    const BOOL swpOk = SetWindowPos(
+    SetLastError(0);
+    BOOL swpOk = SetWindowPos(
         hwnd,
         nullptr,
         needMove ? newOuterX : 0,
@@ -1133,6 +1362,16 @@ inline bool resize_app_window(
         targetH + padH,
         swpFlags
     );
+    if (!swpOk && GetLastError() == ERROR_ACCESS_DENIED && sysBridgeSwpFn) {
+        swpOk = sysBridgeSwpFn(
+            hwnd,
+            needMove ? newOuterX : 0,
+            needMove ? newOuterY : 0,
+            targetW + padW,
+            targetH + padH,
+            swpFlags
+        ) ? TRUE : FALSE;
+    }
     if (!swpOk) {
         outErr = "set_window_pos_failed";
         return false;
@@ -1193,29 +1432,176 @@ inline bool is_hwnd_belonging_to_target_window(HWND cand, HWND targetHwnd) {
     DWORD targetPid = 0;
     GetWindowThreadProcessId(candRoot, &candPid);
     GetWindowThreadProcessId(targetHwnd, &targetPid);
-    if (candPid != 0 && candPid == targetPid) {
-        wchar_t clsBuf[96]{};
-        if (GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
-            if (_wcsicmp(clsBuf, L"#32768") == 0 ||
-                _wcsicmp(clsBuf, L"ComboLBox") == 0 ||
-                _wcsicmp(clsBuf, L"Auto-Suggest Dropdown") == 0 ||
-                _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
-                _wcsicmp(clsBuf, L"Xaml_WindowedPopupClass") == 0 ||
-                _wcsicmp(clsBuf, L"PopupHost") == 0 ||
-                _wcsicmp(clsBuf, L"Microsoft.UI.Content.PopupWindowSiteBridge") == 0) {
-                return true;
-            }
-        }
-        const LONG_PTR style = GetWindowLongPtrW(candRoot, GWL_STYLE);
-        const LONG_PTR exStyle = GetWindowLongPtrW(candRoot, GWL_EXSTYLE);
-        if (((exStyle & WS_EX_APPWINDOW) == 0) &&
-            ((style & WS_CAPTION) != WS_CAPTION) &&
-            ((((style & WS_POPUP) != 0) && ((style & WS_THICKFRAME) == 0)) ||
-             ((exStyle & WS_EX_TOOLWINDOW) != 0))) {
+    wchar_t clsBuf[96]{};
+    const int clsLen = GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf));
+    const bool isKnownPopupCls = (clsLen > 0) && (
+        _wcsicmp(clsBuf, L"#32768") == 0 ||
+        _wcsicmp(clsBuf, L"ComboLBox") == 0 ||
+        _wcsicmp(clsBuf, L"Auto-Suggest Dropdown") == 0 ||
+        _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
+        _wcsicmp(clsBuf, L"Xaml_WindowedPopupClass") == 0 ||
+        _wcsicmp(clsBuf, L"PopupHost") == 0 ||
+        _wcsicmp(clsBuf, L"Microsoft.UI.Content.PopupWindowSiteBridge") == 0
+    );
+    const LONG_PTR style = GetWindowLongPtrW(candRoot, GWL_STYLE);
+    const LONG_PTR exStyle = GetWindowLongPtrW(candRoot, GWL_EXSTYLE);
+    const bool isTransientStyle =
+        ((exStyle & WS_EX_APPWINDOW) == 0) &&
+        ((style & WS_CAPTION) != WS_CAPTION) &&
+        (((style & WS_POPUP) != 0) ||
+         ((exStyle & WS_EX_TOOLWINDOW) != 0) ||
+         ((exStyle & WS_EX_NOACTIVATE) != 0));
+    if (!isKnownPopupCls && !isTransientStyle) {
+        return false;
+    }
+    const bool sameOrChildProc =
+        (candPid != 0 && targetPid != 0) &&
+        (candPid == targetPid || window_tools_detail::query_parent_pid_cached(candPid) == targetPid);
+    HWND fg = GetForegroundWindow();
+    HWND fgRoot = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+    const bool foreignWin32MenuForTarget =
+        (clsLen > 0 && _wcsicmp(clsBuf, L"#32768") == 0) &&
+        (fg == targetHwnd || fgRoot == targetHwnd || fg == candRoot);
+    if (sameOrChildProc || foreignWin32MenuForTarget) {
+        if (!window_tools_detail::has_same_pid_main_window_between(candRoot, targetHwnd, targetPid)) {
             return true;
         }
     }
     return false;
+}
+
+inline bool is_windows_shell_surface_window(HWND hw);
+
+inline bool collect_active_popup_overlay_rects_for_window(
+    HWND targetHwnd,
+    std::vector<RECT>& outBottomToTopClipRects,
+    RECT* outPopupUnionRect = nullptr,
+    bool clampOverflowInsideTarget = true,
+    bool ignoreSelfProcessOverlay = true
+) {
+    outBottomToTopClipRects.clear();
+    if (outPopupUnionRect) *outPopupUnionRect = RECT{ 0, 0, 0, 0 };
+    if (!targetHwnd || !IsWindow(targetHwnd) || !IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) {
+        return false;
+    }
+
+    const RECT targetVisRc = window_tools_detail::query_visible_window_rect(targetHwnd);
+    const int tw = targetVisRc.right - targetVisRc.left;
+    const int th = targetVisRc.bottom - targetVisRc.top;
+    if (tw < 60 || th < 60) {
+        return false;
+    }
+
+    std::vector<RECT> foreignOccluderRects;
+    std::vector<RECT> topToBottom;
+    const DWORD selfPid = GetCurrentProcessId();
+    const DWORD selfTid = GetCurrentThreadId();
+    HWND cur = GetTopWindow(nullptr);
+    for (int z = 0; z < 160 && cur && cur != targetHwnd; ++z, cur = GetWindow(cur, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
+        const LONG_PTR ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if ((ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
+            continue;
+        }
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            continue;
+        }
+        if (is_windows_shell_surface_window(cur)) continue;
+        if (ignoreSelfProcessOverlay) {
+            DWORD cPid = 0;
+            GetWindowThreadProcessId(cur, &cPid);
+            if (cPid == selfPid && !is_xr_view_preview_hwnd(cur)) continue;
+        }
+        wchar_t clsBuf[64]{};
+        if (GetClassNameW(cur, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+            if (_wcsicmp(clsBuf, L"IME") == 0 ||
+                _wcsicmp(clsBuf, L"MSCTFIME UI") == 0 ||
+                _wcsicmp(clsBuf, L"CursorWindow") == 0) {
+                continue;
+            }
+        }
+
+        RECT curVis = window_tools_detail::query_visible_window_rect(cur);
+        const int pw = curVis.right - curVis.left;
+        const int ph = curVis.bottom - curVis.top;
+        if (pw <= 2 || ph <= 2) continue;
+
+        if (!is_hwnd_belonging_to_target_window(cur, targetHwnd)) {
+            foreignOccluderRects.push_back(curVis);
+            continue;
+        }
+
+        const LONG_PTR st = GetWindowLongPtrW(cur, GWL_STYLE);
+        if ((ex & WS_EX_APPWINDOW) != 0) continue;
+
+        const bool needsPopupOverlay =
+            ((ex & WS_EX_TOPMOST) != 0) ||
+            ((ex & WS_EX_NOACTIVATE) != 0) ||
+            ((ex & WS_EX_LAYERED) != 0) ||
+            ((st & WS_CAPTION) != WS_CAPTION) ||
+            (GetWindow(cur, GW_OWNER) == nullptr);
+        if (!needsPopupOverlay) continue;
+
+        if (clampOverflowInsideTarget && pw <= tw && ph <= th) {
+            const bool overflows =
+                curVis.left < targetVisRc.left - 2 ||
+                curVis.top < targetVisRc.top - 2 ||
+                curVis.right > targetVisRc.right + 2 ||
+                curVis.bottom > targetVisRc.bottom + 2;
+            RECT nearRc{
+                targetVisRc.left - 240,
+                targetVisRc.top - 240,
+                targetVisRc.right + 240,
+                targetVisRc.bottom + 240
+            };
+            RECT nearInter{};
+            if (overflows && IntersectRect(&nearInter, &curVis, &nearRc)) {
+                RECT rawRc{};
+                if (GetWindowRect(cur, &rawRc)) {
+                    const int newVisX = std::clamp<int>(static_cast<int>(curVis.left),
+                                                        static_cast<int>(targetVisRc.left),
+                                                        static_cast<int>(targetVisRc.right) - pw);
+                    const int newVisY = std::clamp<int>(static_cast<int>(curVis.top),
+                                                        static_cast<int>(targetVisRc.top),
+                                                        static_cast<int>(targetVisRc.bottom) - ph);
+                    const int newRawX = newVisX + static_cast<int>(rawRc.left - curVis.left);
+                    const int newRawY = newVisY + static_cast<int>(rawRc.top - curVis.top);
+                    const UINT asyncFlag = (GetWindowThreadProcessId(cur, nullptr) == selfTid) ? 0u : SWP_ASYNCWINDOWPOS;
+                    SetWindowPos(cur, nullptr, newRawX, newRawY, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | asyncFlag);
+                    curVis = window_tools_detail::query_visible_window_rect(cur);
+                }
+            }
+        }
+
+        RECT clipRc{};
+        if (!IntersectRect(&clipRc, &curVis, &targetVisRc)) continue;
+
+        bool occludedByForeign = false;
+        for (const RECT& fRc : foreignOccluderRects) {
+            RECT occInter{};
+            if (IntersectRect(&occInter, &fRc, &clipRc)) {
+                occludedByForeign = true;
+                break;
+            }
+        }
+        if (occludedByForeign) continue;
+
+        topToBottom.push_back(clipRc);
+    }
+
+    if (topToBottom.empty()) return false;
+    RECT uRc = topToBottom.back();
+    outBottomToTopClipRects.reserve(topToBottom.size());
+    for (auto it = topToBottom.rbegin(); it != topToBottom.rend(); ++it) {
+        outBottomToTopClipRects.push_back(*it);
+        RECT nextU{};
+        UnionRect(&nextU, &uRc, &(*it));
+        uRc = nextU;
+    }
+    if (outPopupUnionRect) *outPopupUnionRect = uRc;
+    return true;
 }
 
 inline bool is_benign_nonblocking_system_overlay(HWND candRoot) {
@@ -1371,6 +1757,32 @@ inline bool sync_secondary_popups_z_order_for_wgc(HWND targetHwnd, bool requireT
     return anyChanged;
 }
 
+inline bool should_composite_app_window_cursor(
+    uint64_t selfStreamSessionId,
+    uint64_t activePointerStreamId,
+    int64_t activePointerAgeMs,
+    bool anyVideoStreamFocused,
+    bool selfStreamFocused,
+    HWND targetHwnd,
+    POINT cursorScreenPt,
+    bool ignoreSelfProcessOverlay = true
+) {
+    if (activePointerStreamId != 0 && activePointerAgeMs >= 0 && activePointerAgeMs <= 1500) {
+        return activePointerStreamId == selfStreamSessionId;
+    }
+    if (anyVideoStreamFocused) {
+        return selfStreamFocused;
+    }
+    if (!targetHwnd || !IsWindow(targetHwnd)) return false;
+    HWND hit = WindowFromPoint(cursorScreenPt);
+    HWND hitRoot = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+    if (!hitRoot) hitRoot = hit;
+    const bool benign = hitRoot && ignoreSelfProcessOverlay && is_benign_nonblocking_system_overlay(hitRoot);
+    return (!hitRoot) ||
+           is_hwnd_belonging_to_target_window(hit, targetHwnd) ||
+           benign;
+}
+
 inline bool force_app_window_foreground_and_z_top(
     HWND targetHwnd,
     const POINT* optHitPt,
@@ -1380,6 +1792,9 @@ inline bool force_app_window_foreground_and_z_top(
     if (!targetHwnd || !IsWindow(targetHwnd)) return false;
     if (IsIconic(targetHwnd)) {
         ShowWindow(targetHwnd, SW_RESTORE);
+        if (IsIconic(targetHwnd) && sysBridgeFocusFn) {
+            sysBridgeFocusFn(targetHwnd);
+        }
     }
 
     POINT testPt{};
@@ -1474,7 +1889,7 @@ inline bool force_app_window_foreground_and_z_top(
         restoreOpenUnownedPopups();
     }
 
-    // Step C: If a non-shell WS_EX_TOPMOST overlapping app window still occludes testPt, demote it
+    // Step C: If a non-shell overlapping app window still occludes testPt, demote topmost (and fall back to SysBridge SYSTEM agent for elevated/UIAccess occluders)
     if (!checkTopAndFg(fgOk, zOk, hitRoot) && !zOk && hitRoot && IsWindow(hitRoot) &&
         !is_hwnd_belonging_to_target_window(hitRoot, targetHwnd) &&
         !(ignoreSelfProcessOverlay && is_benign_nonblocking_system_overlay(hitRoot)) &&
@@ -1490,10 +1905,12 @@ inline bool force_app_window_foreground_and_z_top(
                 SetWindowPos(activePopup, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             }
             restoreOpenUnownedPopups();
-            if (!checkTopAndFg(fgOk, zOk, hitRoot) && sysBridgeFocusFn) {
-                sysBridgeFocusFn(focusHwnd);
-                restoreOpenUnownedPopups();
-            }
+        }
+        if (!checkTopAndFg(fgOk, zOk, hitRoot) && sysBridgeFocusFn) {
+            activePopup = resolveActiveOwnedPopup();
+            focusHwnd = activePopup ? activePopup : targetHwnd;
+            sysBridgeFocusFn(focusHwnd);
+            restoreOpenUnownedPopups();
         }
     }
 
@@ -1567,8 +1984,11 @@ inline bool clamp_owned_dialog_inside_target_window(HWND targetHwnd, bool ignore
     const int newRawX = newVisX + static_cast<int>(pRaw.left - pVis.left);
     const int newRawY = newVisY + static_cast<int>(pRaw.top - pVis.top);
 
+    const UINT asyncFlag = (GetWindowThreadProcessId(popup, nullptr) == GetCurrentThreadId())
+                               ? 0u
+                               : SWP_ASYNCWINDOWPOS;
     return SetWindowPos(popup, nullptr, newRawX, newRawY, 0, 0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | asyncFlag) != FALSE;
 }
 
 } // namespace desk2xr

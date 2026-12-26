@@ -3067,7 +3067,7 @@ inline int run_self_test() {
                     secSupported ? 1 : 0);
     }
 
-    // Regression: Qt-style unowned WS_EX_TOPMOST | WS_EX_TOOLWINDOW popup demotion & WGC pixel composite
+    // Regression: Live-session Electron/#32768 layered menu & Chromium TYPE_MENU popup GPU overlay + overflow clamp
     {
         WNDPROC colorWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
             if (m == WM_PAINT) {
@@ -3091,117 +3091,179 @@ inline int run_self_test() {
         wc.lpszClassName = L"Desk2XRSelfTestTopmostPop";
         RegisterClassW(&wc);
 
-        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 100;
-        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 100;
-        HWND ownerWin = CreateWindowExW(0x00000100, wc.lpszClassName, L"TopPopMain", WS_OVERLAPPEDWINDOW,
-                                        ox, oy, 500, 420, nullptr, nullptr, wc.hInstance, nullptr);
-        HWND childDlg = ownerWin ? CreateWindowExW(0x00000100, wc.lpszClassName, L"TopPopDlg", WS_POPUP | WS_CAPTION,
-                                                   ox + 40, oy + 40, 320, 280, ownerWin, nullptr, wc.hInstance, nullptr) : nullptr;
-        HWND qtComboPop = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"TopPopCombo",
-                                          WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                                          ox + 80, oy + 80, 150, 200, nullptr, nullptr, wc.hInstance, nullptr);
+        auto sampleTexPx = [](ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, int sx, int sy) -> uint32_t {
+            if (!dev || !ctx || !tex) return 0;
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            td.MiscFlags = 0;
+            winrt::com_ptr<ID3D11Texture2D> stg;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, stg.put()))) return 0;
+            ctx->CopyResource(stg.get(), tex);
+            D3D11_MAPPED_SUBRESOURCE mp{};
+            if (FAILED(ctx->Map(stg.get(), 0, D3D11_MAP_READ, 0, &mp)) || !mp.pData) return 0;
+            const int cx = std::clamp<int>(sx, 0, static_cast<int>(td.Width) - 1);
+            const int cy = std::clamp<int>(sy, 0, static_cast<int>(td.Height) - 1);
+            const uint32_t px = *(reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(mp.pData) + static_cast<size_t>(cy) * mp.RowPitch) + cx);
+            ctx->Unmap(stg.get(), 0);
+            return px;
+        };
 
-        bool demotedOk = false;
-        bool keptAboveOk = false;
-        bool wgcPixelOk = false;
-        uint32_t sampledBgra = 0;
-        const bool secSupported = is_wgc_include_secondary_windows_supported();
-
-        if (ownerWin && childDlg && qtComboPop) {
-            SetPropW(ownerWin, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(0, 0, 255))));
-            SetPropW(childDlg, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(0, 255, 0))));
-            SetPropW(qtComboPop, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(255, 0, 0))));
-
-            ShowWindow(ownerWin, SW_SHOWNOACTIVATE);
-            ShowWindow(childDlg, SW_SHOWNOACTIVATE);
-            ShowWindow(qtComboPop, SW_SHOWNOACTIVATE);
-            SetWindowPos(ownerWin, HWND_TOP, ox, oy, 500, 420, SWP_NOACTIVATE);
-            SetWindowPos(childDlg, HWND_TOP, ox + 40, oy + 40, 320, 280, SWP_NOACTIVATE);
-
-            const bool synced = sync_secondary_popups_z_order_for_wgc(ownerWin, false);
-            demotedOk = synced && ((GetWindowLongPtrW(qtComboPop, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
-
-            POINT ptOnCombo{ ox + 155, oy + 180 };
-            force_app_window_foreground_and_z_top(ownerWin, &ptOnCombo, nullptr, false);
-            bool comboAboveOwnerAndDlg = false;
-            for (HWND cur = GetWindow(qtComboPop, GW_HWNDNEXT); cur; cur = GetWindow(cur, GW_HWNDNEXT)) {
-                if (cur == childDlg || cur == ownerWin) {
-                    comboAboveOwnerAndDlg = true;
-                    break;
+        auto pumpUi = [](int loops, int sleepMs) {
+            for (int i = 0; i < loops; ++i) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
+                Sleep(sleepMs);
             }
-            keptAboveOk = comboAboveOwnerAndDlg && (WindowFromPoint(ptOnCombo) == qtComboPop);
+        };
 
-            if (secSupported) {
-                D3DContext d3d;
-                if (create_d3d_context(d3d, nullptr)) {
-                    WgcCapture cap;
-                    if (cap.start_window(d3d, ownerWin)) {
-                        winrt::com_ptr<ID3D11Texture2D> frameTex;
-                        uint32_t fw = 0, fh = 0;
-                        uint64_t fseq = 0;
-                        RECT ownerVis = window_tools_detail::query_visible_window_rect(ownerWin);
-                        const int sx = std::max<int>(0, (ox + 155) - static_cast<int>(ownerVis.left));
-                        const int sy = std::max<int>(0, (oy + 180) - static_cast<int>(ownerVis.top));
-                        for (int i = 0; i < 40; ++i) {
-                            InvalidateRect(ownerWin, nullptr, TRUE);
-                            InvalidateRect(childDlg, nullptr, TRUE);
-                            InvalidateRect(qtComboPop, nullptr, TRUE);
-                            MSG msg{};
-                            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                                TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
-                            }
-                            Sleep(20);
-                            if (cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), frameTex, fw, fh, fseq) &&
-                                frameTex && fw > 0 && fh > 0 && fseq >= 2) {
-                                D3D11_TEXTURE2D_DESC td{};
-                                frameTex->GetDesc(&td);
-                                td.Usage = D3D11_USAGE_STAGING;
-                                td.BindFlags = 0;
-                                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                                td.MiscFlags = 0;
-                                winrt::com_ptr<ID3D11Texture2D> stg;
-                                if (SUCCEEDED(d3d.device->CreateTexture2D(&td, nullptr, stg.put()))) {
-                                    d3d.context->CopyResource(stg.get(), frameTex.get());
-                                    D3D11_MAPPED_SUBRESOURCE mp{};
-                                    if (SUCCEEDED(d3d.context->Map(stg.get(), 0, D3D11_MAP_READ, 0, &mp)) && mp.pData) {
-                                        const int cx = std::min<int>(sx, static_cast<int>(td.Width) - 1);
-                                        const int cy = std::min<int>(sy, static_cast<int>(td.Height) - 1);
-                                        sampledBgra = *(reinterpret_cast<const uint32_t*>(
-                                            static_cast<const uint8_t*>(mp.pData) + static_cast<size_t>(cy) * mp.RowPitch) + cx);
-                                        d3d.context->Unmap(stg.get(), 0);
-                                        const uint32_t b = sampledBgra & 0xFFu;
-                                        const uint32_t g = (sampledBgra >> 8) & 0xFFu;
-                                        const uint32_t r = (sampledBgra >> 16) & 0xFFu;
-                                        if (r >= 200u && g <= 40u && b <= 40u) {
-                                            wgcPixelOk = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 120;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 120;
+        HWND ownerWin = CreateWindowExW(0x00000100, wc.lpszClassName, L"TopPopMain", WS_OVERLAPPEDWINDOW,
+                                        ox, oy, 520, 420, nullptr, nullptr, wc.hInstance, nullptr);
+        bool initBlueOk = false;
+        bool clampOk = false;
+        bool layeredRedOk = false;
+        bool chromiumGreenOk = false;
+        bool postCloseEmptyOk = false;
+        bool postCloseBlueOk = false;
+        uint32_t pxInit = 0, pxRed = 0, pxGreen = 0, pxAfter = 0;
+
+        D3DContext d3d;
+        if (ownerWin && create_d3d_context(d3d, nullptr)) {
+            SetPropW(ownerWin, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(0, 0, 255)))); // BLUE
+            ShowWindow(ownerWin, SW_SHOWNOACTIVATE);
+            SetWindowPos(ownerWin, HWND_TOP, ox, oy, 520, 420, SWP_NOACTIVATE);
+            pumpUi(4, 16);
+
+            WgcCapture cap;
+            if (cap.start_window(d3d, ownerWin) && cap.wait_first_frame(1000)) {
+                winrt::com_ptr<ID3D11Texture2D> winFrame;
+                uint32_t fw = 0, fh = 0;
+                uint64_t fseq = 0;
+                for (int i = 0; i < 15; ++i) {
+                    InvalidateRect(ownerWin, nullptr, TRUE);
+                    pumpUi(1, 16);
+                    if (cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), winFrame, fw, fh, fseq,
+                                              nullptr, 0, 0, nullptr, false) && winFrame) {
+                        pxInit = sampleTexPx(d3d.device.get(), d3d.context.get(), winFrame.get(), 120, 120);
+                        if ((pxInit & 0xFFu) >= 200u && ((pxInit >> 16) & 0xFFu) <= 40u) {
+                            initBlueOk = true;
+                            break;
                         }
-                        cap.stop();
                     }
                 }
-            } else {
-                wgcPixelOk = true;
+
+                // Spawn BOTH real failing popup types WHILE cap is already running (NO HWND_NOTOPMOST mutation!)
+                const RECT ownerVis = window_tools_detail::query_visible_window_rect(ownerWin);
+                // Case C: Unowned WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED (#32768 / Electron Menu.popup), overflowing +60px bottom-right
+                HWND layeredMenuPop = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, wc.lpszClassName, L"LayeredMenu",
+                    WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    ownerVis.right - 80, ownerVis.bottom - 80, 140, 140,
+                    nullptr, nullptr, wc.hInstance, nullptr
+                );
+                // Case G: Owned WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE (Chromium/Electron TYPE_MENU)
+                HWND chromiumMenuPop = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"ChromiumMenu",
+                    WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    ownerVis.left + 40, ownerVis.top + 50, 140, 140,
+                    ownerWin, nullptr, wc.hInstance, nullptr
+                );
+                if (layeredMenuPop && chromiumMenuPop) {
+                    SetLayeredWindowAttributes(layeredMenuPop, 0, 255, LWA_ALPHA);
+                    SetPropW(layeredMenuPop, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(255, 0, 0)))); // RED
+                    SetPropW(chromiumMenuPop, L"D2X_CLR", reinterpret_cast<HANDLE>(static_cast<uintptr_t>(RGB(0, 255, 0)))); // GREEN
+                    ShowWindow(layeredMenuPop, SW_SHOWNOACTIVATE);
+                    ShowWindow(chromiumMenuPop, SW_SHOWNOACTIVATE);
+                    InvalidateRect(layeredMenuPop, nullptr, TRUE);
+                    InvalidateRect(chromiumMenuPop, nullptr, TRUE);
+                    pumpUi(5, 16);
+
+                    std::vector<RECT> clipRects;
+                    RECT unionRc{};
+                    const bool gotPopups = collect_active_popup_overlay_rects_for_window(
+                        ownerWin, clipRects, &unionRc, true, false
+                    );
+                    const RECT clampedRed = window_tools_detail::query_visible_window_rect(layeredMenuPop);
+                    clampOk = gotPopups && clipRects.size() >= 2 &&
+                              clampedRed.right <= ownerVis.right + 2 &&
+                              clampedRed.bottom <= ownerVis.bottom + 2;
+
+                    const RECT greenVis = window_tools_detail::query_visible_window_rect(chromiumMenuPop);
+                    const int redSx = ((clampedRed.left + clampedRed.right) / 2) - ownerVis.left;
+                    const int redSy = ((clampedRed.top + clampedRed.bottom) / 2) - ownerVis.top;
+                    const int grnSx = ((greenVis.left + greenVis.right) / 2) - ownerVis.left;
+                    const int grnSy = ((greenVis.top + greenVis.bottom) / 2) - ownerVis.top;
+
+                    HMONITOR popHmon = MonitorFromRect(&unionRc, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (popHmon && GetMonitorInfoW(popHmon, &mi)) {
+                        WgcCapture popupMonCap;
+                        if (popupMonCap.start_monitor(d3d, popHmon) && popupMonCap.wait_first_frame(1000)) {
+                            winrt::com_ptr<ID3D11Texture2D> monFrame;
+                            uint32_t mw = 0, mh = 0;
+                            uint64_t mseq = 0;
+                            for (int i = 0; i < 15; ++i) {
+                                InvalidateRect(layeredMenuPop, nullptr, TRUE);
+                                InvalidateRect(chromiumMenuPop, nullptr, TRUE);
+                                pumpUi(1, 16);
+                                if (cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), winFrame, fw, fh, fseq,
+                                                          nullptr, 0, 0, nullptr, false) &&
+                                    popupMonCap.copy_latest_frame(d3d.device.get(), d3d.context.get(), monFrame, mw, mh, mseq,
+                                                                  nullptr, 0, 0, nullptr, false) &&
+                                    winFrame && monFrame) {
+                                    overlay_monitor_popups_onto_window_texture(
+                                        d3d.context.get(), winFrame.get(), fw, fh, ownerVis,
+                                        monFrame.get(), mw, mh, mi.rcMonitor, clipRects
+                                    );
+                                    pxRed = sampleTexPx(d3d.device.get(), d3d.context.get(), winFrame.get(), redSx, redSy);
+                                    pxGreen = sampleTexPx(d3d.device.get(), d3d.context.get(), winFrame.get(), grnSx, grnSy);
+                                    layeredRedOk = (((pxRed >> 16) & 0xFFu) >= 200u && (pxRed & 0xFFu) <= 40u);
+                                    chromiumGreenOk = (((pxGreen >> 8) & 0xFFu) >= 200u && (pxGreen & 0xFFu) <= 40u);
+                                    if (layeredRedOk && chromiumGreenOk) break;
+                                }
+                            }
+                            popupMonCap.stop();
+                        }
+                    }
+                    DestroyWindow(chromiumMenuPop);
+                    DestroyWindow(layeredMenuPop);
+                    pumpUi(3, 16);
+
+                    std::vector<RECT> afterRects;
+                    postCloseEmptyOk = !collect_active_popup_overlay_rects_for_window(ownerWin, afterRects, nullptr, true, false) &&
+                                       afterRects.empty();
+                    if (cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), winFrame, fw, fh, fseq,
+                                              nullptr, 0, 0, nullptr, false) && winFrame) {
+                        pxAfter = sampleTexPx(d3d.device.get(), d3d.context.get(), winFrame.get(), grnSx, grnSy);
+                        postCloseBlueOk = ((pxAfter & 0xFFu) >= 200u && ((pxAfter >> 16) & 0xFFu) <= 40u);
+                    }
+                }
+                cap.stop();
             }
         }
 
-        if (qtComboPop) DestroyWindow(qtComboPop);
-        if (childDlg) DestroyWindow(childDlg);
         if (ownerWin) DestroyWindow(ownerWin);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
-        if (!demotedOk || !keptAboveOk || !wgcPixelOk) {
-            std::fprintf(stderr, "FAIL [AppWindowTopmostPopupWgcCapture]: secSupported=%d demoted=%d keptAbove=%d wgcPixel=%d bgra=0x%08X\n",
-                         secSupported ? 1 : 0, demotedOk ? 1 : 0, keptAboveOk ? 1 : 0, wgcPixelOk ? 1 : 0, sampledBgra);
+        if (!initBlueOk || !clampOk || !layeredRedOk || !chromiumGreenOk || !postCloseEmptyOk || !postCloseBlueOk) {
+            std::fprintf(stderr,
+                         "FAIL [AppWindowTopmostPopupWgcCapture]: initBlue=%d(0x%08X) clamp=%d red=%d(0x%08X) green=%d(0x%08X) empty=%d afterBlue=%d(0x%08X)\n",
+                         initBlueOk ? 1 : 0, pxInit, clampOk ? 1 : 0,
+                         layeredRedOk ? 1 : 0, pxRed, chromiumGreenOk ? 1 : 0, pxGreen,
+                         postCloseEmptyOk ? 1 : 0, postCloseBlueOk ? 1 : 0, pxAfter);
             return 101;
         }
-        std::printf("PASS [AppWindowTopmostPopupWgcCapture]: secSupported=%d WS_EX_TOPMOST demotion, Z-preservation, & WGC red popup pixel (0x%08X) verified\n",
-                    secSupported ? 1 : 0, sampledBgra);
+        std::printf("PASS [AppWindowTopmostPopupWgcCapture]: live-session layered #32768 (0x%08X), Chromium TYPE_MENU (0x%08X), overflow clamp, & clean close (0x%08X) verified\n",
+                    pxRed, pxGreen, pxAfter);
     }
 
     // Regression: AURA View (Desk2XR_XrViewWindowClass) allowed as App Window with auto WDA suspension
@@ -3268,6 +3330,236 @@ inline int run_self_test() {
         }
         std::printf("PASS [XrViewAppWindowCapture]: enum(xr=1,otherSelf=0), WDA suspend(0x%lX->0->0x%lX), & self-resize verified\n",
                     static_cast<unsigned long>(affInit), static_cast<unsigned long>(affRel));
+    }
+
+    // Regression: shell:systray tight GPU crop stability & relative viewport hit-testing
+    {
+        const RECT monRc{ 0, 0, 2560, 1600 };
+        const RECT sysRc1{ 2004, 1540, 2560, 1600 };
+        const RECT sysRc2{ 1972, 1540, 2560, 1600 }; // 32px left expansion (new tray icon)
+        const RECT padded1 = make_padded_systray_crop_union(monRc, sysRc1);
+
+        RECT cropRc1{}, cropRc2{};
+        D3D11_BOX box1{}, box2{};
+        uint32_t cw1 = 0, ch1 = 0, cw2 = 0, ch2 = 0;
+        const bool ok1 = compute_shell_flyout_crop_rect(monRc, padded1, 2560, 1600, cropRc1, box1, cw1, ch1, 256u, 256u);
+        const bool ok2 = compute_shell_flyout_crop_rect(monRc, padded1, 2560, 1600, cropRc2, box2, cw2, ch2, 256u, 256u);
+        const bool containsSys1 = (cropRc1.left <= sysRc1.left && cropRc1.top <= sysRc1.top &&
+                                   cropRc1.right >= sysRc1.right && cropRc1.bottom >= sysRc1.bottom);
+        const bool containsSys2 = (cropRc1.left <= sysRc2.left && cropRc1.top <= sysRc2.top &&
+                                   cropRc1.right >= sysRc2.right && cropRc1.bottom >= sysRc2.bottom);
+        const double areaRatio = (static_cast<double>(cw1) * static_cast<double>(ch1)) /
+                                 (2560.0 * 1600.0);
+        const bool compactOk = (cw1 >= 256u && cw1 <= 700u && ch1 == 256u && areaRatio < 0.06);
+        const bool stableOk = ok1 && ok2 && (cw1 == cw2) && (ch1 == ch2);
+
+        const float cropW = static_cast<float>(cropRc1.right - cropRc1.left);
+        const float cropH = static_cast<float>(cropRc1.bottom - cropRc1.top);
+        const float hitNx = ((static_cast<float>(sysRc1.left + 40) - static_cast<float>(cropRc1.left)) / cropW);
+        const float hitNy = ((static_cast<float>(sysRc1.top + 30) - static_cast<float>(cropRc1.top)) / cropH);
+        const float padNx = 0.02f; // Inside left 96px black margin outside sysRc1
+        const float padNy = 0.10f; // Inside top black margin above sysRc1
+        const bool hitOk = hit_test_shell_taskbar_point(hitNx, hitNy, cropRc1, sysRc1, {}) &&
+                           !hit_test_shell_taskbar_point(padNx, padNy, cropRc1, sysRc1, {});
+
+        if (!stableOk || !containsSys1 || !containsSys2 || !compactOk || !hitOk) {
+            std::fprintf(stderr, "FAIL [ShellSystrayGpuCropAndIdlePacing]: stable=%d c1=%d c2=%d compact=%d(%ux%u,%.3f) hit=%d\n",
+                         stableOk ? 1 : 0, containsSys1 ? 1 : 0, containsSys2 ? 1 : 0,
+                         compactOk ? 1 : 0, cw1, ch1, areaRatio, hitOk ? 1 : 0);
+            return 103;
+        }
+        std::printf("PASS [ShellSystrayGpuCropAndIdlePacing]: 2560x1600 -> %ux%u (%.1f%% area), 32px stability, & relative hit-test verified\n",
+                    cw1, ch1, areaRatio * 100.0);
+    }
+
+    // Regression: Exclusive App Window cursor ownership & WS_EX_TOPMOST occluder demotion
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestCursorIso";
+        RegisterClassW(&wc);
+
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 160;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 160;
+        HWND winTarget = CreateWindowExW(
+            0, wc.lpszClassName, L"Desk2XR CursorTarget",
+            WS_OVERLAPPEDWINDOW, ox, oy, 400, 300,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        HWND winTopmost = CreateWindowExW(
+            WS_EX_TOPMOST, wc.lpszClassName, L"Desk2XR TopmostOcc",
+            WS_OVERLAPPEDWINDOW, ox + 20, oy + 20, 300, 240,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        ShowWindow(winTarget, SW_SHOWNOACTIVATE);
+        ShowWindow(winTopmost, SW_SHOWNOACTIVATE);
+        SetWindowPos(winTopmost, HWND_TOPMOST, ox + 20, oy + 20, 300, 240, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        Sleep(40);
+
+        POINT testPt{ ox + 100, oy + 100 };
+
+        // Pure ownership matrix checks
+        const bool activePtrOwns =
+            should_composite_app_window_cursor(101, 101, 10, true, false, winTarget, testPt) &&
+            !should_composite_app_window_cursor(202, 101, 10, true, true, winTarget, testPt) &&
+            !should_composite_app_window_cursor(101, 303, 10, true, true, winTarget, testPt) &&
+            !should_composite_app_window_cursor(202, 303, 10, false, false, winTarget, testPt);
+        const bool expiredPtrUsesFocus =
+            should_composite_app_window_cursor(202, 101, 2000, true, true, winTarget, testPt) &&
+            !should_composite_app_window_cursor(101, 101, 2000, true, false, winTarget, testPt);
+
+        // Occluded initially -> winTopmost intercepts testPt
+        HWND hitBefore = WindowFromPoint(testPt);
+        const bool initiallyOccluded = (hitBefore == winTopmost) || (GetAncestor(hitBefore, GA_ROOT) == winTopmost);
+        const bool targetFalseWhileOccluded =
+            !should_composite_app_window_cursor(1, 0, 5000, false, false, winTarget, testPt, false);
+
+        // Demote occluder + raise target (same path as SysBridge SYSTEM agent + window_tools_win)
+        detail::demote_occluding_topmost_above_target(winTarget, false);
+        force_app_window_foreground_and_z_top(winTarget, &testPt, nullptr, false);
+        Sleep(30);
+
+        HWND hitAfter = WindowFromPoint(testPt);
+        const bool targetOnTopAfter = (hitAfter == winTarget) || (GetAncestor(hitAfter, GA_ROOT) == winTarget);
+        const bool topmostCleared = (GetWindowLongPtrW(winTopmost, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+        const bool hitIsolationAfter =
+            should_composite_app_window_cursor(1, 0, 5000, false, false, winTarget, testPt, false) &&
+            !should_composite_app_window_cursor(2, 0, 5000, false, false, winTopmost, testPt, false);
+
+        // Verify WgcCapture copy_latest_frame accepts allowCursorComposite=false and true cleanly
+        bool wgcFlagOk = false;
+        D3DContext d3d;
+        if (create_d3d_context(d3d, nullptr) && winTarget) {
+            WgcCapture cap;
+            if (cap.start_window(d3d, winTarget) && cap.wait_first_frame(600)) {
+                winrt::com_ptr<ID3D11Texture2D> ft;
+                uint32_t fw = 0, fh = 0;
+                uint64_t fseq = 0;
+                bool okNoCur = cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), ft, fw, fh, fseq,
+                                                     nullptr, 0, 0, nullptr, false);
+                bool okWithCur = cap.copy_latest_frame(d3d.device.get(), d3d.context.get(), ft, fw, fh, fseq,
+                                                       nullptr, 0, 0, nullptr, true);
+                wgcFlagOk = okNoCur && okWithCur && fw > 0 && fh > 0;
+                cap.stop();
+            }
+        }
+
+        if (winTopmost) DestroyWindow(winTopmost);
+        if (winTarget) DestroyWindow(winTarget);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!activePtrOwns || !expiredPtrUsesFocus || !initiallyOccluded ||
+            !targetFalseWhileOccluded || !targetOnTopAfter || !topmostCleared ||
+            !hitIsolationAfter || !wgcFlagOk) {
+            std::fprintf(stderr,
+                         "FAIL [AppWindowCursorIsolationAndTopmostOccluder]: ptr=%d exp=%d occ0=%d false0=%d top1=%d demoted=%d iso1=%d wgc=%d\n",
+                         activePtrOwns ? 1 : 0, expiredPtrUsesFocus ? 1 : 0, initiallyOccluded ? 1 : 0,
+                         targetFalseWhileOccluded ? 1 : 0, targetOnTopAfter ? 1 : 0,
+                         topmostCleared ? 1 : 0, hitIsolationAfter ? 1 : 0, wgcFlagOk ? 1 : 0);
+            return 104;
+        }
+        std::printf("PASS [AppWindowCursorIsolationAndTopmostOccluder]: pointer-owner isolation, topmost demotion, & WGC cursor gating verified\n");
+    }
+
+    // Regression: App Window work-area clamp & post-drag snap-back (off-screen & oversize protection)
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestWorkClamp";
+        RegisterClassW(&wc);
+
+        POINT ptZero{ GetSystemMetrics(SM_XVIRTUALSCREEN) + 80, GetSystemMetrics(SM_YVIRTUALSCREEN) + 80 };
+        HMONITOR hmon = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const bool gotMi = (hmon != nullptr) && (GetMonitorInfoW(hmon, &mi) != FALSE);
+        const RECT workRc = gotMi ? mi.rcWork : RECT{ 0, 0, 1280, 720 };
+
+        // 1) Resizable window placed partially off-screen top-left -> moved inside rcWork preserving size
+        HWND winResz = CreateWindowExW(
+            0, wc.lpszClassName, L"Desk2XR ClampResizable",
+            WS_OVERLAPPEDWINDOW,
+            workRc.left - 180, workRc.top - 90, 380, 270,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        ShowWindow(winResz, SW_SHOWNOACTIVATE);
+        SetWindowPos(winResz, nullptr, workRc.left - 180, workRc.top - 90, 380, 270,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        Sleep(20);
+
+        const RECT visBefore1 = window_tools_detail::query_visible_window_rect(winResz);
+        const int wBefore1 = visBefore1.right - visBefore1.left;
+        const int hBefore1 = visBefore1.bottom - visBefore1.top;
+        RECT outVis1{};
+        const bool moved1 = clamp_app_window_inside_work_area(winResz, /*ignoreMouseButtons=*/true, &outVis1);
+        const RECT visAfter1 = window_tools_detail::query_visible_window_rect(winResz);
+        const bool inBounds1 =
+            visAfter1.left >= workRc.left - 2 &&
+            visAfter1.top >= workRc.top - 2 &&
+            visAfter1.right <= workRc.right + 2 &&
+            visAfter1.bottom <= workRc.bottom + 2;
+        const bool sizeKept1 =
+            std::abs((visAfter1.right - visAfter1.left) - wBefore1) <= 4 &&
+            std::abs((visAfter1.bottom - visAfter1.top) - hBefore1) <= 4;
+
+        // 2) Already inside rcWork -> returns false (zero movement / jitter)
+        const bool noop2 = !clamp_app_window_inside_work_area(winResz, /*ignoreMouseButtons=*/true);
+
+        // 3) Oversized resizable window against synthetic smaller work area -> shrunk & moved to fit
+        const RECT smallWork{
+            workRc.left + 40,
+            workRc.top + 40,
+            workRc.left + 560,
+            workRc.top + 420
+        }; // 520 x 380
+        SetWindowPos(winResz, nullptr, smallWork.left - 60, smallWork.top - 40, 760, 560,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        Sleep(20);
+        const bool shrunk3 = clamp_app_window_inside_work_area(winResz, /*ignoreMouseButtons=*/true, nullptr, &smallWork);
+        const RECT visAfter3 = window_tools_detail::query_visible_window_rect(winResz);
+        const bool fitSmall3 =
+            visAfter3.left >= smallWork.left - 2 &&
+            visAfter3.top >= smallWork.top - 2 &&
+            visAfter3.right <= smallWork.right + 2 &&
+            visAfter3.bottom <= smallWork.bottom + 2;
+
+        // 4) Non-resizable window overhanging bottom-right -> snapped inside rcWork via resize_app_window
+        HWND winFixed = CreateWindowExW(
+            0, wc.lpszClassName, L"Desk2XR ClampFixed",
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            workRc.right - 120, workRc.bottom - 90, 320, 220,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        ShowWindow(winFixed, SW_SHOWNOACTIVATE);
+        SetWindowPos(winFixed, nullptr, workRc.right - 120, workRc.bottom - 90, 320, 220,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        Sleep(20);
+        int rw = 0, rh = 0;
+        bool rChg = false, rResz = true;
+        std::string rErr;
+        const bool fixedApiOk = resize_app_window(winFixed, 500, 400, rw, rh, rChg, rResz, rErr, /*rejectSelfProcess=*/false);
+        const RECT visFixedAfter = window_tools_detail::query_visible_window_rect(winFixed);
+        const bool fixedInBounds4 =
+            fixedApiOk && !rResz &&
+            visFixedAfter.left >= workRc.left - 2 &&
+            visFixedAfter.top >= workRc.top - 2 &&
+            visFixedAfter.right <= workRc.right + 2 &&
+            visFixedAfter.bottom <= workRc.bottom + 2;
+
+        if (winFixed) DestroyWindow(winFixed);
+        if (winResz) DestroyWindow(winResz);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!moved1 || !inBounds1 || !sizeKept1 || !noop2 || !shrunk3 || !fitSmall3 || !fixedInBounds4) {
+            std::fprintf(stderr,
+                         "FAIL [AppWindowWorkAreaClampAndSnapBack]: moved1=%d in1=%d sz1=%d noop2=%d shrunk3=%d fit3=%d fixed4=%d\n",
+                         moved1 ? 1 : 0, inBounds1 ? 1 : 0, sizeKept1 ? 1 : 0,
+                         noop2 ? 1 : 0, shrunk3 ? 1 : 0, fitSmall3 ? 1 : 0, fixedInBounds4 ? 1 : 0);
+            return 105;
+        }
+        std::printf("PASS [AppWindowWorkAreaClampAndSnapBack]: off-screen pull-in, no-op stability, oversize shrink, & fixed-window clamp verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

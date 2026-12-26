@@ -130,11 +130,16 @@ object FullSpaceSessionController {
     private const val HALO_OUTER_M = 0.052f
     private const val GROUP_PLACEMENT_ALPHA = 0.56f
     private const val MOTION_DIM_ALPHA = 0.75f
-    private const val MOTION_ALPHA_TICK_MS = 50L
-    private const val MOTION_ALPHA_STEP_RAMP = 0.09f
-    private const val HEAD_TURN_START_DEG_PER_SEC = 38f
-    private const val HEAD_TURN_HOLD_DEG_PER_SEC = 20f
-    private const val HEAD_TURN_HOLD_MS = 240L
+    private const val HEAD_TURN_MIN_ALPHA = 0.875f
+    private const val MOTION_ALPHA_TICK_MS = 25L
+    private const val HEAD_TURN_START_DEG_PER_SEC = 55f
+    private const val HEAD_TURN_CONTINUE_DEG_PER_SEC = 32f
+    private const val HEAD_TURN_OMEGA_TAU_MS = 85f
+    private const val HEAD_TURN_ONSET_DELAY_MS = 140L
+    private const val HEAD_TURN_MIN_START_ANGLE_DEG = 10f
+    private const val HEAD_TURN_FADE_IN_MS = 550L
+    private const val HEAD_TURN_FADE_OUT_MS = 950L
+    private const val HEAD_TURN_STOP_CONFIRM_MS = 1000L
     private const val STREAM_RESIZE_THROTTLE_MS = 45L
     private const val MAIN_RESIZE_THROTTLE_MS = 90L
     private const val GROUP_TAP_SLOP_M = 0.022f
@@ -295,19 +300,25 @@ object FullSpaceSessionController {
     @Volatile
     private var activePanelManipulationCount: Int = 0
 
+    private val headTurnAlphaTracker = HeadTurnMotionAlphaTracker(
+        startDegPerSec = HEAD_TURN_START_DEG_PER_SEC,
+        continueDegPerSec = HEAD_TURN_CONTINUE_DEG_PER_SEC,
+        minAlpha = HEAD_TURN_MIN_ALPHA,
+        omegaSmoothTauMs = HEAD_TURN_OMEGA_TAU_MS,
+        onsetDelayMs = HEAD_TURN_ONSET_DELAY_MS,
+        minStartAngleDeg = HEAD_TURN_MIN_START_ANGLE_DEG,
+        fadeInDurationMs = HEAD_TURN_FADE_IN_MS,
+        fadeOutDurationMs = HEAD_TURN_FADE_OUT_MS,
+        stopConfirmMs = HEAD_TURN_STOP_CONFIRM_MS,
+    )
+
     @Volatile
-    private var headMotionDimUntilUptimeMs: Long = 0L
+    private var headTurnAlphaDiag: String = "none"
 
     @Volatile
     private var currentSceneMotionAlpha: Float = 1.0f
 
     private val lastAppliedEntityAlpha = ConcurrentHashMap<String, Float>()
-
-    @Volatile
-    private var prevHeadRotForVelocity: Quaternion? = null
-
-    @Volatile
-    private var prevHeadRotAtUptimeMs: Long = 0L
 
     @Volatile
     private var appContextRef: Context? = null
@@ -494,44 +505,23 @@ object FullSpaceSessionController {
             val session = xrSession ?: return
             val nowMs = SystemClock.uptimeMillis()
             val act = launcherRef?.get()
-            if (act != null &&
+            val headRot = if (act != null &&
                 ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) == PackageManager.PERMISSION_GRANTED
             ) {
-                val headRot = queryLiveHeadPoseInActivitySpace(session)?.rotation
-                if (headRot != null) {
-                    val prevRot = prevHeadRotForVelocity
-                    val dtMs = nowMs - prevHeadRotAtUptimeMs
-                    if (prevRot != null && dtMs in 15L..400L) {
-                        val dot = abs(
-                            prevRot.x * headRot.x +
-                                prevRot.y * headRot.y +
-                                prevRot.z * headRot.z +
-                                prevRot.w * headRot.w
-                        ).coerceIn(0f, 1f)
-                        val angleDeg = Math.toDegrees(2.0 * acos(dot.toDouble())).toFloat()
-                        val omega = angleDeg / (dtMs.toFloat() / 1000f)
-                        val alreadyDimmed = nowMs < headMotionDimUntilUptimeMs
-                        val threshold = if (alreadyDimmed) HEAD_TURN_HOLD_DEG_PER_SEC else HEAD_TURN_START_DEG_PER_SEC
-                        if (omega >= threshold) {
-                            headMotionDimUntilUptimeMs = nowMs + HEAD_TURN_HOLD_MS
-                        }
-                    }
-                    prevHeadRotForVelocity = headRot
-                    prevHeadRotAtUptimeMs = nowMs
-                }
+                queryLiveHeadPoseInActivitySpace(session)?.rotation
+            } else {
+                null
+            }
+            val headAlpha = if (headRot != null) {
+                headTurnAlphaTracker.onHeadRotationSample(headRot, nowMs)
+            } else {
+                headTurnAlphaTracker.stepNoHeadSample(nowMs)
             }
             if (activeManipulationTokens.isNotEmpty() && nowMs - lastManipulationHeartbeatUptimeMs > 12_000L) {
                 activeManipulationTokens.clear()
                 activePanelManipulationCount = 0
             }
-            val wantDim = activePanelManipulationCount > 0 || nowMs < headMotionDimUntilUptimeMs
-            val targetAlpha = if (wantDim) MOTION_DIM_ALPHA else 1.0f
-            currentSceneMotionAlpha = when {
-                activePanelManipulationCount > 0 -> MOTION_DIM_ALPHA
-                abs(currentSceneMotionAlpha - targetAlpha) <= MOTION_ALPHA_STEP_RAMP -> targetAlpha
-                currentSceneMotionAlpha < targetAlpha -> currentSceneMotionAlpha + MOTION_ALPHA_STEP_RAMP
-                else -> currentSceneMotionAlpha - MOTION_ALPHA_STEP_RAMP
-            }
+            currentSceneMotionAlpha = if (activePanelManipulationCount > 0) MOTION_DIM_ALPHA else headAlpha
             applySceneAlphaIfNeeded(session)
             mainHandler.postDelayed(this, MOTION_ALPHA_TICK_MS)
         }
@@ -547,10 +537,8 @@ object FullSpaceSessionController {
         activeManipulationTokens.clear()
         lastManipulationHeartbeatUptimeMs = 0L
         activePanelManipulationCount = 0
-        headMotionDimUntilUptimeMs = 0L
+        headTurnAlphaTracker.reset()
         currentSceneMotionAlpha = 1.0f
-        prevHeadRotForVelocity = null
-        prevHeadRotAtUptimeMs = 0L
         lastAppliedEntityAlpha.clear()
     }
 
@@ -1702,10 +1690,17 @@ object FullSpaceSessionController {
         }
     }
 
+    internal fun shouldSkipEntityAlphaUpdate(prev: Float?, clamped: Float): Boolean {
+        if (prev == null) return false
+        val commitExactOpaque = (clamped == 1.0f && prev < 1.0f)
+        return !commitExactOpaque && abs(prev - clamped) < 0.004f
+    }
+
     private fun setEntityAlphaIfChanged(key: String, entity: PanelEntity, desired: Float) {
-        val clamped = desired.coerceIn(0f, 1f)
+        val raw = desired.coerceIn(0f, 1f)
+        val clamped = if (raw >= 0.999f) 1.0f else raw
         val prev = lastAppliedEntityAlpha[key]
-        if (prev != null && abs(prev - clamped) < 0.005f) return
+        if (shouldSkipEntityAlphaUpdate(prev, clamped)) return
         lastAppliedEntityAlpha[key] = clamped
         runCatching { entity.setAlpha(clamped) }
     }
@@ -3591,6 +3586,109 @@ object FullSpaceSessionController {
         return true
     }
 
+    fun runHeadTurnMotionAlphaSelfTest(): Boolean {
+        val tr = HeadTurnMotionAlphaTracker(
+            startDegPerSec = HEAD_TURN_START_DEG_PER_SEC,
+            continueDegPerSec = HEAD_TURN_CONTINUE_DEG_PER_SEC,
+            minAlpha = HEAD_TURN_MIN_ALPHA,
+            omegaSmoothTauMs = HEAD_TURN_OMEGA_TAU_MS,
+            onsetDelayMs = HEAD_TURN_ONSET_DELAY_MS,
+            minStartAngleDeg = HEAD_TURN_MIN_START_ANGLE_DEG,
+            fadeInDurationMs = HEAD_TURN_FADE_IN_MS,
+            fadeOutDurationMs = HEAD_TURN_FADE_OUT_MS,
+            stopConfirmMs = HEAD_TURN_STOP_CONFIRM_MS,
+        )
+        var t = 1000L
+        var yaw = 0f
+        fun yawQ(deg: Float): Quaternion = Quaternion.fromEulerAngles(0f, deg, 0f)
+
+        // 1) Intra-window glances stay strictly 1.000:
+        //    a) 45 deg/s sustained sweep
+        //    b) brief 80 deg/s 100ms saccade (8 deg < 10 deg & < 140ms)
+        tr.onHeadRotationSample(yawQ(yaw), t)
+        var minGlanceAlpha = 1.0f
+        for (i in 0 until 16) {
+            t += 25L
+            yaw += 1.125f // 45 deg/s
+            val a = tr.onHeadRotationSample(yawQ(yaw), t)
+            if (a < minGlanceAlpha) minGlanceAlpha = a
+        }
+        for (i in 0 until 10) {
+            t += 25L
+            tr.onHeadRotationSample(yawQ(yaw), t)
+        }
+        for (i in 0 until 4) { // 100ms saccade at 80 deg/s = 8 deg
+            t += 25L
+            yaw += 2.0f
+            val a = tr.onHeadRotationSample(yawQ(yaw), t)
+            if (a < minGlanceAlpha) minGlanceAlpha = a
+        }
+        val glanceOk = abs(minGlanceAlpha - 1.0f) < 1e-5f
+
+        // Settle back to rest before sustained turn
+        for (i in 0 until 16) {
+            t += 25L
+            tr.onHeadRotationSample(yawQ(yaw), t)
+        }
+
+        // 2) Sustained 90 deg/s turn crosses onset (140ms & >= 10 deg), fades smoothly over 550ms,
+        //    continues across a +90 -> -90 deg/s reversal without resetting, and reaches 0.875
+        var onsetTick = -1
+        var aEarly = 1.0f
+        var aFull = 1.0f
+        for (i in 1..45) {
+            t += 25L
+            yaw += if (i <= 24) 2.25f else -2.25f // +/-90 deg/s reversal mid-fade
+            val a = tr.onHeadRotationSample(yawQ(yaw), t)
+            if (onsetTick < 0 && tr.isTurningActive) onsetTick = i
+            if (onsetTick >= 0 && i == onsetTick + 8) aEarly = a // ~200ms post-onset
+            aFull = a
+        }
+        val fadeInOk = onsetTick > 0 &&
+            aEarly in 0.88f..0.98f &&
+            abs(aFull - HEAD_TURN_MIN_ALPHA) < 0.006f
+
+        // 3a) 1-second grace hold: after 800ms stopped, fade-out has NOT begun yet
+        var aHold800 = aFull
+        for (i in 0 until 32) { // 800ms stopped (< ~100ms EMA decay + 1000ms stop confirm)
+            t += 25L
+            aHold800 = tr.onHeadRotationSample(yawQ(yaw), t)
+        }
+        val holdOk = abs(aHold800 - HEAD_TURN_MIN_ALPHA) < 0.006f && tr.isTurningActive
+
+        // 3b) Fade-out at 950ms pace after the 1000ms hold -> mid-recovery around 460ms into fade-out
+        var aMid = aHold800
+        for (i in 0 until 30) { // +750ms stopped (total 1550ms stopped)
+            t += 25L
+            aMid = tr.onHeadRotationSample(yawQ(yaw), t)
+        }
+        val recoverPaceOk = aMid in 0.91f..0.985f
+
+        // 4) Resume turning mid-recovery -> bypasses 140ms onset & immediately dims darker again
+        var aRes = aMid
+        for (i in 0 until 8) { // allow EMA to cross 55 deg/s and fade darker
+            t += 25L
+            yaw += 2.25f // 90 deg/s
+            aRes = tr.onHeadRotationSample(yawQ(yaw), t)
+        }
+        val resumeOk = aRes < aMid
+
+        // 5) Full stop -> exact 1.000 opaque snap + verify setEntityAlphaIfChanged never skips 0.997 -> 1.000
+        var aFinal = aRes
+        for (i in 0 until 110) { // 2750ms stopped (covers EMA decay + 1000ms hold + 950ms fade-out)
+            t += 25L
+            aFinal = tr.onHeadRotationSample(yawQ(yaw), t)
+        }
+        val exactOpaqueCommitOk = !shouldSkipEntityAlphaUpdate(0.997f, 1.0f) &&
+            shouldSkipEntityAlphaUpdate(1.0f, 1.0f)
+        val finalOk = (aFinal == 1.0f) && exactOpaqueCommitOk
+
+        val ok = glanceOk && fadeInOk && holdOk && recoverPaceOk && resumeOk && finalOk
+        headTurnAlphaDiag = "ok=$ok glance=${"%.3f".format(minGlanceAlpha)} onsetTick=$onsetTick early=${"%.3f".format(aEarly)} full=${"%.3f".format(aFull)} hold800=${"%.3f".format(aHold800)} midRec=${"%.3f".format(aMid)} res=${"%.3f".format(aRes)} final=${"%.3f".format(aFinal)} exactCommit=$exactOpaqueCommitOk"
+        Log.i(TAG, "runHeadTurnMotionAlphaSelfTest: $headTurnAlphaDiag")
+        return ok
+    }
+
     fun runOverlapAlphaSelfTest(): Boolean {
         val session = xrSession ?: return false
         if (!isFullSpaceActive) return false
@@ -3606,7 +3704,6 @@ object FullSpaceSessionController {
         val saved0 = runCatching { p0.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: return false
         val saved1 = runCatching { p1.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: return false
         val savedTokens = HashSet(activeManipulationTokens)
-        val savedHeadDim = headMotionDimUntilUptimeMs
         return try {
             val viewerEye = resolveViewerEyePositionInActivitySpace(session)
             val anchor = workspaceAnchorPose ?: resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
@@ -3622,7 +3719,7 @@ object FullSpaceSessionController {
             p1.entity.setPose(Pose(p1Far, rot), Space.ACTIVITY)
             activeManipulationTokens.clear()
             activePanelManipulationCount = 0
-            headMotionDimUntilUptimeMs = 0L
+            headTurnAlphaTracker.reset()
             currentSceneMotionAlpha = 1.0f
             applySceneAlphaIfNeeded(session)
             val a0Stat = runCatching { p0.entity.getAlpha() }.getOrDefault(-1f)
@@ -3640,7 +3737,7 @@ object FullSpaceSessionController {
             activeManipulationTokens.clear()
             activeManipulationTokens.addAll(savedTokens)
             activePanelManipulationCount = activeManipulationTokens.size
-            headMotionDimUntilUptimeMs = savedHeadDim
+            headTurnAlphaTracker.reset()
             currentSceneMotionAlpha = if (activePanelManipulationCount > 0) MOTION_DIM_ALPHA else 1.0f
             applySceneAlphaIfNeeded(session)
             val a0Rest = runCatching { p0.entity.getAlpha() }.getOrDefault(-1f)
@@ -3666,7 +3763,7 @@ object FullSpaceSessionController {
             activeManipulationTokens.clear()
             activeManipulationTokens.addAll(savedTokens)
             activePanelManipulationCount = activeManipulationTokens.size
-            headMotionDimUntilUptimeMs = savedHeadDim
+            headTurnAlphaTracker.reset()
             currentSceneMotionAlpha = if (activePanelManipulationCount > 0) MOTION_DIM_ALPHA else 1.0f
             runCatching { p0.entity.setPose(saved0, Space.ACTIVITY) }
             runCatching { p1.entity.setPose(saved1, Space.ACTIVITY) }
@@ -4043,6 +4140,9 @@ object FullSpaceSessionController {
             put("lastGroupMoveDiag", lastGroupMoveDiag)
             put("focusNoMoveDiag", focusNoMoveDiag)
             put("overlapAlphaDiag", overlapAlphaDiag)
+            put("headTurnAlphaDiag", headTurnAlphaDiag)
+            put("headTurnActive", headTurnAlphaTracker.isTurningActive)
+            put("headTurnOmegaDegPerSec", headTurnAlphaTracker.lastOmegaDegPerSec.toDouble())
             put("viewerRelPresetDiag", viewerRelPresetDiag)
             put("spatialCapabilities", capsArr)
             put("lastHaloProxyDiag", lastHaloProxyDiag)

@@ -501,7 +501,8 @@ public:
 
         uint32_t w = 0, h = 0;
         uint64_t seq = 0;
-        bool copied = cap.copy_latest_frame(m_d3dWin.device.get(), m_d3dWin.context.get(), m_winFrameCopy, w, h, seq);
+        bool copied = cap.copy_latest_frame(m_d3dWin.device.get(), m_d3dWin.context.get(), m_winFrameCopy, w, h, seq,
+                                            nullptr, 0, 0, nullptr, false);
         cap.stop();
         if (!copied || !m_winFrameCopy || w == 0 || h == 0) {
             return tryMaterializeCached(true);

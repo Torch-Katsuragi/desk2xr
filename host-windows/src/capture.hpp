@@ -329,7 +329,8 @@ public:
                            uint32_t& outW, uint32_t& outH, uint64_t& outSeq,
                            ID3D11Texture2D* directDstTex = nullptr,
                            uint32_t directW = 0, uint32_t directH = 0,
-                           bool* outUsedDirect = nullptr) {
+                           bool* outUsedDirect = nullptr,
+                           bool allowCursorComposite = true) {
         if (outUsedDirect) *outUsedDirect = false;
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_latestTex || m_width == 0 || m_height == 0) return false;
@@ -376,42 +377,16 @@ public:
         // Always composite the live OS cursor on the GPU at full stream frame rate (72/60 fps) instead of
         // relying on WGC's baked-in cursor, because IddCx virtual displays (MttVDD) throttle cursor-only
         // WGC FrameArrived callbacks to ~18-24 fps when underlying desktop pixels are static.
-        {
-            CURSORINFO ci{};
-            ci.cbSize = sizeof(CURSORINFO);
-            DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
-            if (ci.hCursor && TouchCursorVisibility::instance().should_capture_cursor(cFlags, ci.ptScreenPos)) {
-                RECT capRc{};
-                HMONITOR effHmon = m_hmon;
-                if (m_isMonitor && m_hmon) {
-                    MONITORINFO mi{};
-                    mi.cbSize = sizeof(mi);
-                    if (GetMonitorInfoW(m_hmon, &mi)) capRc = mi.rcMonitor;
-                } else if (!m_isMonitor && m_hwnd && IsWindow(m_hwnd)) {
-                    if (FAILED(DwmGetWindowAttribute(m_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &capRc, sizeof(capRc)))) {
-                        GetWindowRect(m_hwnd, &capRc);
-                    }
-                    effHmon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
-                }
-                int rw = capRc.right - capRc.left;
-                int rh = capRc.bottom - capRc.top;
-                if (rw > 0 && rh > 0) {
-                    ExtractedCursorSprite spr;
-                    if (BlackoutCursorManager::instance().resolve_cursor_sprite(ci.hCursor, effHmon, spr)) {
-                        int cx = MulDiv(ci.ptScreenPos.x - capRc.left, static_cast<int>(outW), rw) - spr.hotX;
-                        int cy = MulDiv(ci.ptScreenPos.y - capRc.top, static_cast<int>(outH), rh) - spr.hotY;
-                        if (cx + spr.w > 0 && cy + spr.h > 0 &&
-                            cx < static_cast<int>(outW) && cy < static_cast<int>(outH)) {
-                            m_cursorComp.composite(
-                                device, ctx, targetTex, outW, outH, cx, cy,
-                                ci.hCursor, BlackoutCursorManager::instance().blank_epoch(), spr
-                            );
-                        }
-                    }
-                }
-            }
+        if (allowCursorComposite) {
+            composite_cursor_locked(device, ctx, targetTex, outW, outH);
         }
         return true;
+    }
+
+    void composite_cursor_on_texture(ID3D11Device* device, ID3D11DeviceContext* ctx,
+                                     ID3D11Texture2D* targetTex, uint32_t outW, uint32_t outH) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        composite_cursor_locked(device, ctx, targetTex, outW, outH);
     }
 
     uint64_t latest_seq() {
@@ -425,6 +400,42 @@ public:
     }
 
 private:
+    void composite_cursor_locked(ID3D11Device* device, ID3D11DeviceContext* ctx,
+                                 ID3D11Texture2D* targetTex, uint32_t outW, uint32_t outH) {
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(CURSORINFO);
+        DWORD cFlags = GetCursorInfo(&ci) ? ci.flags : 0;
+        if (ci.hCursor && TouchCursorVisibility::instance().should_capture_cursor(cFlags, ci.ptScreenPos)) {
+            RECT capRc{};
+            HMONITOR effHmon = m_hmon;
+            if (m_isMonitor && m_hmon) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(m_hmon, &mi)) capRc = mi.rcMonitor;
+            } else if (!m_isMonitor && m_hwnd && IsWindow(m_hwnd)) {
+                if (FAILED(DwmGetWindowAttribute(m_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &capRc, sizeof(capRc)))) {
+                    GetWindowRect(m_hwnd, &capRc);
+                }
+                effHmon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+            }
+            int rw = capRc.right - capRc.left;
+            int rh = capRc.bottom - capRc.top;
+            if (rw > 0 && rh > 0) {
+                ExtractedCursorSprite spr;
+                if (BlackoutCursorManager::instance().resolve_cursor_sprite(ci.hCursor, effHmon, spr)) {
+                    int cx = MulDiv(ci.ptScreenPos.x - capRc.left, static_cast<int>(outW), rw) - spr.hotX;
+                    int cy = MulDiv(ci.ptScreenPos.y - capRc.top, static_cast<int>(outH), rh) - spr.hotY;
+                    if (cx + spr.w > 0 && cy + spr.h > 0 &&
+                        cx < static_cast<int>(outW) && cy < static_cast<int>(outH)) {
+                        m_cursorComp.composite(
+                            device, ctx, targetTex, outW, outH, cx, cy,
+                            ci.hCursor, BlackoutCursorManager::instance().blank_epoch(), spr
+                        );
+                    }
+                }
+            }
+        }
+    }
     bool start_item(const D3DContext& d3d, const winrt::Windows::Graphics::Capture::GraphicsCaptureItem& item) {
         try {
             stop();
@@ -561,5 +572,62 @@ private:
     bool m_stopped = false;
     bool m_closed = false;
 };
+
+inline bool overlay_monitor_popups_onto_window_texture(
+    ID3D11DeviceContext* ctx,
+    ID3D11Texture2D* dstWinTex,
+    uint32_t winTexW,
+    uint32_t winTexH,
+    const RECT& winVisRc,
+    ID3D11Texture2D* srcMonTex,
+    uint32_t monTexW,
+    uint32_t monTexH,
+    const RECT& monRc,
+    const std::vector<RECT>& bottomToTopClipRects
+) {
+    if (!ctx || !dstWinTex || !srcMonTex || winTexW == 0 || winTexH == 0 ||
+        monTexW == 0 || monTexH == 0 || bottomToTopClipRects.empty()) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC dstDesc{}, srcDesc{};
+    dstWinTex->GetDesc(&dstDesc);
+    srcMonTex->GetDesc(&srcDesc);
+    if (dstDesc.Format != srcDesc.Format) return false;
+
+    bool anyBlitted = false;
+    for (const RECT& rc : bottomToTopClipRects) {
+        int srcX = static_cast<int>(rc.left - monRc.left);
+        int srcY = static_cast<int>(rc.top - monRc.top);
+        int dstX = static_cast<int>(rc.left - winVisRc.left);
+        int dstY = static_cast<int>(rc.top - winVisRc.top);
+        int bw = static_cast<int>(rc.right - rc.left);
+        int bh = static_cast<int>(rc.bottom - rc.top);
+        if (srcX < 0) { dstX -= srcX; bw += srcX; srcX = 0; }
+        if (srcY < 0) { dstY -= srcY; bh += srcY; srcY = 0; }
+        if (dstX < 0) { srcX -= dstX; bw += dstX; dstX = 0; }
+        if (dstY < 0) { srcY -= dstY; bh += dstY; dstY = 0; }
+        if (srcX + bw > static_cast<int>(monTexW)) bw = static_cast<int>(monTexW) - srcX;
+        if (srcY + bh > static_cast<int>(monTexH)) bh = static_cast<int>(monTexH) - srcY;
+        if (dstX + bw > static_cast<int>(winTexW)) bw = static_cast<int>(winTexW) - dstX;
+        if (dstY + bh > static_cast<int>(winTexH)) bh = static_cast<int>(winTexH) - dstY;
+        if (bw <= 0 || bh <= 0) continue;
+
+        D3D11_BOX box{
+            static_cast<UINT>(srcX),
+            static_cast<UINT>(srcY),
+            0u,
+            static_cast<UINT>(srcX + bw),
+            static_cast<UINT>(srcY + bh),
+            1u
+        };
+        ctx->CopySubresourceRegion(
+            dstWinTex, 0,
+            static_cast<UINT>(dstX), static_cast<UINT>(dstY), 0u,
+            srcMonTex, 0, &box
+        );
+        anyBlitted = true;
+    }
+    return anyBlitted;
+}
 
 } // namespace desk2xr

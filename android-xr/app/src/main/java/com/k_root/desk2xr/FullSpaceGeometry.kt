@@ -403,4 +403,183 @@ internal object FullSpaceGeometry {
         return w to h
     }
 
+    fun quatAngularDistanceDeg(a: Quaternion, b: Quaternion): Float {
+        val dot = abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).coerceIn(0f, 1f)
+        return Math.toDegrees(2.0 * acos(dot.toDouble())).toFloat()
+    }
+
+    fun quatShortestStepAxis(prev: Quaternion, cur: Quaternion): Vector3? {
+        val dq = prev.inverse * cur
+        val sign = if (dq.w < 0f) -1f else 1f
+        return normalizeVec(Vector3(dq.x * sign, dq.y * sign, dq.z * sign))
+    }
+
+}
+
+internal class HeadTurnMotionAlphaTracker(
+    val startDegPerSec: Float = 55f,
+    val continueDegPerSec: Float = 32f,
+    val minAlpha: Float = 0.875f,
+    val omegaSmoothTauMs: Float = 85f,
+    val onsetDelayMs: Long = 140L,
+    val minStartAngleDeg: Float = 10f,
+    val fadeInDurationMs: Long = 550L,
+    val fadeOutDurationMs: Long = 950L,
+    val stopConfirmMs: Long = 1000L,
+) {
+    var lastOmegaDegPerSec: Float = 0f
+        private set
+    var smoothedOmegaDegPerSec: Float = 0f
+        private set
+    var isTurningActive: Boolean = false
+        private set
+    var fadeProgress: Float = 0f
+        private set
+    var currentAlpha: Float = 1.0f
+        private set
+
+    private var prevRot: Quaternion? = null
+    private var restAnchorRot: Quaternion? = null
+    private var prevAtMs: Long = 0L
+    private var onsetAboveMs: Long = 0L
+    private var belowContinueAccumMs: Long = 0L
+
+    fun reset() {
+        lastOmegaDegPerSec = 0f
+        smoothedOmegaDegPerSec = 0f
+        isTurningActive = false
+        fadeProgress = 0f
+        currentAlpha = 1.0f
+        prevRot = null
+        restAnchorRot = null
+        prevAtMs = 0L
+        onsetAboveMs = 0L
+        belowContinueAccumMs = 0L
+    }
+
+    private fun computeEasedAlpha(progress: Float): Float {
+        if (progress <= 0f) return 1.0f
+        val p = progress.coerceIn(0f, 1f)
+        return (1.0f - p * (1.0f - minAlpha)).coerceIn(minAlpha, 1.0f)
+    }
+
+    fun onHeadRotationSample(headRot: Quaternion, nowMs: Long): Float {
+        val pRot = prevRot
+        if (pRot == null) {
+            prevRot = headRot
+            restAnchorRot = headRot
+            prevAtMs = nowMs
+            lastOmegaDegPerSec = 0f
+            smoothedOmegaDegPerSec = 0f
+            isTurningActive = false
+            onsetAboveMs = 0L
+            belowContinueAccumMs = 0L
+            fadeProgress = 0f
+            currentAlpha = 1.0f
+            return currentAlpha
+        }
+        val rawDtMs = nowMs - prevAtMs
+        if (rawDtMs < 10L) {
+            return currentAlpha
+        }
+        prevRot = headRot
+        prevAtMs = nowMs
+        if (rawDtMs > 500L) {
+            restAnchorRot = headRot
+            lastOmegaDegPerSec = 0f
+            smoothedOmegaDegPerSec = 0f
+            isTurningActive = false
+            onsetAboveMs = 0L
+            belowContinueAccumMs = 0L
+            fadeProgress = 0f
+            currentAlpha = 1.0f
+            return currentAlpha
+        }
+
+        val dtMs = rawDtMs.coerceAtMost(120L)
+        val stepDeg = FullSpaceGeometry.quatAngularDistanceDeg(pRot, headRot)
+        val instOmega = stepDeg / (rawDtMs.toFloat() / 1000f)
+        lastOmegaDegPerSec = instOmega
+        val emaAlpha = (rawDtMs.toFloat() / (omegaSmoothTauMs.coerceAtLeast(10f) + rawDtMs.toFloat())).coerceIn(0.05f, 1.0f)
+        smoothedOmegaDegPerSec += emaAlpha * (instOmega - smoothedOmegaDegPerSec)
+
+        if (isTurningActive) {
+            if (smoothedOmegaDegPerSec >= continueDegPerSec) {
+                belowContinueAccumMs = 0L
+                val dp = dtMs.toFloat() / fadeInDurationMs.coerceAtLeast(50L).toFloat()
+                fadeProgress = (fadeProgress + dp).coerceIn(0f, 1f)
+            } else {
+                belowContinueAccumMs += dtMs
+                if (belowContinueAccumMs >= stopConfirmMs) {
+                    isTurningActive = false
+                    onsetAboveMs = 0L
+                    val dp = dtMs.toFloat() / fadeOutDurationMs.coerceAtLeast(50L).toFloat()
+                    fadeProgress = (fadeProgress - dp).coerceIn(0f, 1f)
+                    if (fadeProgress <= 1e-4f) {
+                        fadeProgress = 0f
+                        restAnchorRot = headRot
+                    }
+                }
+            }
+        } else if (fadeProgress > 0f) {
+            if (smoothedOmegaDegPerSec >= startDegPerSec) {
+                isTurningActive = true
+                belowContinueAccumMs = 0L
+                val dp = dtMs.toFloat() / fadeInDurationMs.coerceAtLeast(50L).toFloat()
+                fadeProgress = (fadeProgress + dp).coerceIn(0f, 1f)
+            } else {
+                val dp = dtMs.toFloat() / fadeOutDurationMs.coerceAtLeast(50L).toFloat()
+                fadeProgress = (fadeProgress - dp).coerceIn(0f, 1f)
+                if (fadeProgress <= 1e-4f) {
+                    fadeProgress = 0f
+                    onsetAboveMs = 0L
+                    restAnchorRot = headRot
+                }
+            }
+        } else {
+            val anchor = restAnchorRot ?: headRot
+            if (smoothedOmegaDegPerSec >= startDegPerSec) {
+                onsetAboveMs += dtMs
+                val dispDeg = FullSpaceGeometry.quatAngularDistanceDeg(anchor, headRot)
+                if (onsetAboveMs >= onsetDelayMs && dispDeg >= minStartAngleDeg) {
+                    isTurningActive = true
+                    belowContinueAccumMs = 0L
+                    val dp = dtMs.toFloat() / fadeInDurationMs.coerceAtLeast(50L).toFloat()
+                    fadeProgress = (fadeProgress + dp).coerceIn(0f, 1f)
+                }
+            } else {
+                onsetAboveMs = 0L
+                if (smoothedOmegaDegPerSec < continueDegPerSec) {
+                    restAnchorRot = headRot
+                }
+            }
+        }
+
+        currentAlpha = computeEasedAlpha(fadeProgress)
+        return currentAlpha
+    }
+
+    fun stepNoHeadSample(nowMs: Long): Float {
+        if (prevAtMs == 0L) return 1.0f
+        val rawDtMs = (nowMs - prevAtMs).coerceIn(0L, 120L)
+        prevAtMs = nowMs
+        onsetAboveMs = 0L
+        if (isTurningActive) {
+            belowContinueAccumMs += rawDtMs
+            if (belowContinueAccumMs < stopConfirmMs) {
+                currentAlpha = computeEasedAlpha(fadeProgress)
+                return currentAlpha
+            }
+            isTurningActive = false
+        }
+        if (fadeProgress > 0f && rawDtMs > 0L) {
+            val dp = rawDtMs.toFloat() / fadeOutDurationMs.coerceAtLeast(50L).toFloat()
+            fadeProgress = (fadeProgress - dp).coerceIn(0f, 1f)
+            if (fadeProgress <= 1e-4f) {
+                fadeProgress = 0f
+            }
+        }
+        currentAlpha = computeEasedAlpha(fadeProgress)
+        return currentAlpha
+    }
 }

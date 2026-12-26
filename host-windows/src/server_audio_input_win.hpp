@@ -207,6 +207,7 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                             std::chrono::steady_clock::now().time_since_epoch()
                         ).count();
                         target->lastInputMs.store(nowMs, std::memory_order_relaxed);
+                        note_pointer_stream_activity(target->streamSessionId, nowMs);
                         TouchCursorVisibility::instance().on_explicit_mouse_input();
                         // Strip button-state bits on unreliable UDP so reordered UDP motion
                         // packets can never overwrite ordered TCP button press/release state.
@@ -257,6 +258,15 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                             }
                             if (!hit_test_shell_taskbar_point(inNx, inNy, liveRect, trayCopy, flyoutsCopy)) {
                                 continue;
+                            }
+                        }
+                        note_pointer_stream_activity(target->streamSessionId, nowMs);
+                        if (!secNow && target->isWindowStream.load(std::memory_order_relaxed)) {
+                            int hPx = 0, hPy = 0;
+                            if (compute_mouse_desktop_pixel(inNx, inNy, liveRect, false, hPx, hPy)) {
+                                target->lastUdpHoverPx.store(hPx, std::memory_order_relaxed);
+                                target->lastUdpHoverPy.store(hPy, std::memory_order_relaxed);
+                                target->lastUdpHoverMs.store(nowMs, std::memory_order_relaxed);
                             }
                         }
                         TouchCursorVisibility::instance().on_explicit_mouse_input();

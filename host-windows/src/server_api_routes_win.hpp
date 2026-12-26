@@ -549,7 +549,10 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         int appW = 0, appH = 0;
         bool changed = false, resizable = false;
         std::string err;
-        if (!resize_app_window(hw, reqW, reqH, appW, appH, changed, resizable, err)) {
+        auto sysSwpFn = [](HWND h, int x, int y, int cx, int cy, UINT fl) {
+            return SysBridgeClient::instance().set_window_pos(h, x, y, cx, cy, fl);
+        };
+        if (!resize_app_window(hw, reqW, reqH, appW, appH, changed, resizable, err, true, sysSwpFn)) {
             send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             return true;
         }

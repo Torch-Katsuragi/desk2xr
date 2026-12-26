@@ -463,6 +463,9 @@ open class LauncherActivity : AppCompatActivity() {
         ) {
             FullSpaceSessionController.runOverlapAlphaSelfTest()
         }
+        if (ctrlIntent?.getStringExtra("cmd") == "head_turn_alpha_selftest") {
+            FullSpaceSessionController.runHeadTurnMotionAlphaSelfTest()
+        }
         if (ctrlIntent?.getBooleanExtra("viewer_rel_preset_selftest", false) == true ||
             ctrlIntent?.getStringExtra("cmd") == "viewer_rel_preset_selftest"
         ) {
