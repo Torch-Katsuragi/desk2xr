@@ -300,6 +300,27 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
             }
+            val hs = AppI18n.handGestureSettings(this@rebuildAppSettingsPage)
+            pane.addSection(hs.secHandInput) {
+                addSwitchRow(
+                    title = hs.holdRightClickTitle,
+                    summary = hs.holdRightClickSummary,
+                    checked = MonitorControlPrefs.isBareHandHoldRightClickEnabled(this@rebuildAppSettingsPage)
+                ) { next ->
+                    MonitorControlPrefs.setBareHandHoldRightClickEnabled(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                val hasHandPerm = FullSpaceSessionController.hasHandTrackingPermission(this@rebuildAppSettingsPage)
+                val middleRcPref = FullSpaceSessionController.isMiddlePinchRightClickPrefEnabled(this@rebuildAppSettingsPage)
+                addSwitchRow(
+                    title = hs.fullSpaceMiddlePinchTitle,
+                    summary = if (hasHandPerm || !middleRcPref) hs.fullSpaceMiddlePinchSummaryOn else hs.fullSpaceMiddlePinchSummaryNeedPerm,
+                    checked = middleRcPref && hasHandPerm
+                ) { next ->
+                    FullSpaceSessionController.setMiddlePinchRightClickEnabledFromUi(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+            }
             pane.addSection(s.appSettingsSecKeyboard) {
                 val devUnlocked = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this@rebuildAppSettingsPage)
                 val dbgEnabled = XrDeveloperModeHelper.isAnyDebuggingEnabled(this@rebuildAppSettingsPage)

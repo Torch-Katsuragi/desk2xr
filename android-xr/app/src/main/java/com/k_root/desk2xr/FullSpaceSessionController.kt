@@ -24,8 +24,11 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
 import androidx.xr.arcore.ArDevice
+import androidx.xr.arcore.Hand
 import androidx.xr.runtime.DeviceTrackingMode
+import androidx.xr.runtime.HandTrackingMode
 import androidx.xr.runtime.Session
+import androidx.xr.runtime.SessionConfigureSuccess
 import androidx.xr.runtime.SessionCreateSuccess
 import androidx.xr.runtime.math.FloatSize2d
 import androidx.xr.runtime.math.FloatSize3d
@@ -49,6 +52,7 @@ import androidx.xr.scenecore.SpatialAudioTrackBuilder
 import androidx.xr.scenecore.SpatialCapability
 import androidx.xr.scenecore.scene
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -107,8 +111,12 @@ data class LauncherRecycleSnapshot(
 object FullSpaceSessionController {
     private const val TAG = "Desk2XR-FullSpace"
     private const val PREF_SPATIAL_AUDIO = "full_space_spatial_audio_enabled"
+    private const val PREF_FULL_SPACE_MIDDLE_PINCH_RC = "full_space_middle_pinch_rc_enabled"
+    private const val PREF_HAND_PERM_PROMPTED = "hand_tracking_perm_prompted_v1"
     private const val PERM_HEAD_TRACKING = "android.permission.HEAD_TRACKING"
+    private const val PERM_HAND_TRACKING = "android.permission.HAND_TRACKING"
     const val REQ_HEAD_TRACKING_FOLLOW = 4409
+    const val REQ_HAND_TRACKING_GESTURE = 4410
     const val LAUNCHER_TARGET_KEY_PUBLIC = "__launcher__"
     private const val LAUNCHER_TARGET_KEY = LAUNCHER_TARGET_KEY_PUBLIC
     private const val PIXELS_PER_METER = 2550f
@@ -374,6 +382,29 @@ object FullSpaceSessionController {
 
     @Volatile
     private var headTrackingConfigured = false
+
+    @Volatile
+    private var headConfigureInFlight = false
+
+    @Volatile
+    private var handTrackingConfigured = false
+
+    @Volatile
+    private var handConfigureInFlight = false
+
+    private var leftHandJob: Job? = null
+    private var rightHandJob: Job? = null
+    private val leftHandDetector = FullSpaceHandGestureDetector()
+    private val rightHandDetector = FullSpaceHandGestureDetector()
+
+    @Volatile
+    private var activeHandHoveredSession: WeakReference<StreamPanelSession>? = null
+
+    @Volatile
+    private var middlePinchRcEnabledCached = true
+
+    @Volatile
+    private var pendingEnableMiddlePinchOnPermResult = false
 
     @Volatile
     private var pendingFollowTargetKey: String? = null
@@ -719,6 +750,7 @@ object FullSpaceSessionController {
         userRequestedHomeSpace = false
         pendingFollowTargetKey = null
         stopFollowLoop()
+        stopHandGestureTracking(disableInSession = false)
         stopMotionAlphaLoop()
         followedTargets.clear()
         groupPlacements.clear()
@@ -749,12 +781,15 @@ object FullSpaceSessionController {
             }
         }
         disposeAllGroupShields()
+        stopHandGestureTracking(disableInSession = false)
         stopMotionAlphaLoop()
         val owner = sessionLifecycleOwner
         sessionLifecycleOwner = null
         xrSession = null
         arDevice = null
         headTrackingConfigured = false
+        headConfigureInFlight = false
+        handConfigureInFlight = false
         savedCustomLayouts.clear()
         savedLauncherCustomPoseNormalized = null
         savedLauncherCustomScale = null
@@ -803,26 +838,85 @@ object FullSpaceSessionController {
         return DEFAULT_FULL_SPACE_SCALE
     }
 
+    private suspend fun configureInitialSessionTracking(act: LauncherActivity, session: Session) {
+        val wantHead = ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) ==
+            PackageManager.PERMISSION_GRANTED
+        middlePinchRcEnabledCached = isMiddlePinchRightClickPrefEnabled(act)
+        val wantHand = middlePinchRcEnabledCached && hasHandTrackingPermission(act)
+        if (wantHead || wantHand) {
+            val configured = withContext(Dispatchers.Default) {
+                try {
+                    val nextCfg = session.config.copy(
+                        deviceTracking = if (wantHead) DeviceTrackingMode.SPATIAL else session.config.deviceTracking,
+                        handTracking = if (wantHand) HandTrackingMode.BOTH else session.config.handTracking,
+                    )
+                    session.configure(nextCfg)
+                } catch (t: Throwable) {
+                    Log.i(TAG, "Initial Session.configure skipped: ${t.message}")
+                    null
+                }
+            }
+            if (configured is SessionConfigureSuccess) {
+                if (wantHead) headTrackingConfigured = true
+                if (wantHand) handTrackingConfigured = true
+                Log.i(TAG, "Configured initial XR tracking (head=$headTrackingConfigured, hand=$handTrackingConfigured)")
+            } else if (wantHead && !wantHand) {
+                Log.i(TAG, "Initial head tracking configure result: $configured")
+            } else if (wantHead && wantHand) {
+                Log.i(TAG, "Combined XR tracking configure result: $configured; retrying head tracking only")
+                val headOnly = withContext(Dispatchers.Default) {
+                    runCatching {
+                        session.configure(session.config.copy(deviceTracking = DeviceTrackingMode.SPATIAL))
+                    }.getOrNull()
+                }
+                if (headOnly is SessionConfigureSuccess) {
+                    headTrackingConfigured = true
+                } else {
+                    Log.i(TAG, "Head-only configure fallback result: $headOnly")
+                }
+            } else {
+                Log.i(TAG, "Initial hand tracking configure result: $configured")
+            }
+        }
+        if (headTrackingConfigured && arDevice == null) {
+            arDevice = runCatching { ArDevice.getInstance(session) }.getOrNull()
+        }
+    }
+
     private fun ensureHeadTrackingConfiguredIfPermitted(act: LauncherActivity, session: Session): Boolean {
         val granted = ContextCompat.checkSelfPermission(act, PERM_HEAD_TRACKING) ==
             PackageManager.PERMISSION_GRANTED
         if (!granted) return false
-        if (!headTrackingConfigured) {
-            try {
-                session.configure(session.config.copy(deviceTracking = DeviceTrackingMode.SPATIAL))
-                headTrackingConfigured = true
-            } catch (t: Throwable) {
-                Log.i(TAG, "DeviceTracking SPATIAL configure skipped: ${t.message}")
+        if (headTrackingConfigured) {
+            if (arDevice == null) {
+                arDevice = runCatching { ArDevice.getInstance(session) }.getOrNull()
+            }
+            return arDevice != null
+        }
+        if (!headConfigureInFlight) {
+            val owner = sessionLifecycleOwner ?: return false
+            headConfigureInFlight = true
+            owner.lifecycleScope.launch(Dispatchers.Default) {
+                val res = try {
+                    session.configure(session.config.copy(deviceTracking = DeviceTrackingMode.SPATIAL))
+                } catch (t: Throwable) {
+                    Log.i(TAG, "DeviceTracking SPATIAL configure skipped: ${t.message}")
+                    null
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    headConfigureInFlight = false
+                    if (res is SessionConfigureSuccess && xrSession === session) {
+                        headTrackingConfigured = true
+                        if (arDevice == null) {
+                            arDevice = runCatching { ArDevice.getInstance(session) }.getOrNull()
+                        }
+                    } else if (res != null) {
+                        Log.i(TAG, "Async head tracking configure result: $res")
+                    }
+                }
             }
         }
-        if (arDevice == null) {
-            try {
-                arDevice = ArDevice.getInstance(session)
-            } catch (_: Throwable) {
-                arDevice = null
-            }
-        }
-        return arDevice != null
+        return false
     }
 
     fun onHeadTrackingPermissionResult(granted: Boolean) {
@@ -836,11 +930,215 @@ object FullSpaceSessionController {
             return
         }
         val session = xrSession ?: return
+        val owner = sessionLifecycleOwner ?: return
+        if (act != null && !headTrackingConfigured) {
+            headConfigureInFlight = true
+            owner.lifecycleScope.launch(Dispatchers.Default) {
+                val res = try {
+                    session.configure(session.config.copy(deviceTracking = DeviceTrackingMode.SPATIAL))
+                } catch (t: Throwable) {
+                    Log.i(TAG, "DeviceTracking SPATIAL configure skipped: ${t.message}")
+                    null
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    headConfigureInFlight = false
+                    if (res is SessionConfigureSuccess && xrSession === session) {
+                        headTrackingConfigured = true
+                        if (arDevice == null) {
+                            arDevice = runCatching { ArDevice.getInstance(session) }.getOrNull()
+                        }
+                    }
+                    if (target != null && isFullSpaceActive && xrSession === session) {
+                        toggleFollowMode(target)
+                    }
+                }
+            }
+            return
+        }
         if (act != null) {
             ensureHeadTrackingConfiguredIfPermitted(act, session)
         }
         if (target != null && isFullSpaceActive) {
             toggleFollowMode(target)
+        }
+    }
+
+    fun hasHandTrackingPermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, PERM_HAND_TRACKING) == PackageManager.PERMISSION_GRANTED
+
+    fun isMiddlePinchRightClickPrefEnabled(context: Context): Boolean {
+        val v = context.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_FULL_SPACE_MIDDLE_PINCH_RC, true)
+        middlePinchRcEnabledCached = v
+        return v
+    }
+
+    fun isMiddlePinchRightClickActiveReady(context: Context): Boolean =
+        isMiddlePinchRightClickPrefEnabled(context) && hasHandTrackingPermission(context)
+
+    fun setMiddlePinchRightClickEnabledFromUi(act: LauncherActivity, enabled: Boolean) {
+        if (enabled && !hasHandTrackingPermission(act)) {
+            pendingEnableMiddlePinchOnPermResult = true
+            act.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_HAND_PERM_PROMPTED, true)
+                .apply()
+            ActivityCompat.requestPermissions(act, arrayOf(PERM_HAND_TRACKING), REQ_HAND_TRACKING_GESTURE)
+            return
+        }
+        act.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_FULL_SPACE_MIDDLE_PINCH_RC, enabled)
+            .apply()
+        middlePinchRcEnabledCached = enabled
+        if (enabled) {
+            if (isFullSpaceActive) {
+                xrSession?.let { requestAsyncHandTrackingConfigure(act, it) }
+            }
+        } else {
+            stopHandGestureTracking(disableInSession = true)
+        }
+    }
+
+    fun onHandTrackingPermissionResult(granted: Boolean) {
+        val act = launcherRef?.get()
+        val fromExplicitToggle = pendingEnableMiddlePinchOnPermResult
+        pendingEnableMiddlePinchOnPermResult = false
+        if (!granted) {
+            if (fromExplicitToggle && act != null) {
+                Toast.makeText(
+                    act,
+                    AppI18n.handGestureSettings(act).handTrackingPermDeniedToast,
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
+        if (act != null) {
+            act.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_FULL_SPACE_MIDDLE_PINCH_RC, true)
+                .apply()
+            middlePinchRcEnabledCached = true
+            val session = xrSession
+            if (session != null && isFullSpaceActive) {
+                requestAsyncHandTrackingConfigure(act, session)
+            }
+        }
+    }
+
+    fun notifyStreamPanelHandHovered(session: StreamPanelSession) {
+        if (isFullSpaceActive && middlePinchRcEnabledCached) {
+            activeHandHoveredSession = WeakReference(session)
+        }
+    }
+
+    fun notifyStreamPanelHandHoverExited(session: StreamPanelSession) {
+        if (activeHandHoveredSession?.get() === session) {
+            activeHandHoveredSession = null
+            leftHandDetector.reset()
+            rightHandDetector.reset()
+        }
+    }
+
+    private fun startHandGestureCollectorsIfReady(session: Session) {
+        if (!isFullSpaceActive || !middlePinchRcEnabledCached || !handTrackingConfigured) return
+        val owner = sessionLifecycleOwner ?: return
+        if (leftHandJob?.isActive != true) {
+            leftHandJob = owner.lifecycleScope.launch(Dispatchers.Main.immediate) {
+                runCatching {
+                    Hand.left(session).state.collect { state ->
+                        handleHandGestureSample(leftHandDetector, state)
+                    }
+                }.onFailure { t ->
+                    Log.i(TAG, "Left hand tracking collector ended: ${t.message}")
+                }
+            }
+        }
+        if (rightHandJob?.isActive != true) {
+            rightHandJob = owner.lifecycleScope.launch(Dispatchers.Main.immediate) {
+                runCatching {
+                    Hand.right(session).state.collect { state ->
+                        handleHandGestureSample(rightHandDetector, state)
+                    }
+                }.onFailure { t ->
+                    Log.i(TAG, "Right hand tracking collector ended: ${t.message}")
+                }
+            }
+        }
+    }
+
+    private fun requestAsyncHandTrackingConfigure(act: LauncherActivity, session: Session) {
+        middlePinchRcEnabledCached = isMiddlePinchRightClickPrefEnabled(act)
+        if (!middlePinchRcEnabledCached || !hasHandTrackingPermission(act)) return
+        if (handTrackingConfigured) {
+            startHandGestureCollectorsIfReady(session)
+            return
+        }
+        if (handConfigureInFlight) return
+        val owner = sessionLifecycleOwner ?: return
+        handConfigureInFlight = true
+        owner.lifecycleScope.launch(Dispatchers.Default) {
+            val res = try {
+                session.configure(session.config.copy(handTracking = HandTrackingMode.BOTH))
+            } catch (t: Throwable) {
+                Log.i(TAG, "HandTracking BOTH configure skipped: ${t.message}")
+                null
+            }
+            withContext(Dispatchers.Main.immediate) {
+                handConfigureInFlight = false
+                if (res is SessionConfigureSuccess && xrSession === session) {
+                    handTrackingConfigured = true
+                    Log.i(TAG, "Async hand tracking configure succeeded")
+                    startHandGestureCollectorsIfReady(session)
+                } else if (res != null) {
+                    Log.i(TAG, "Async hand tracking configure result: $res")
+                }
+            }
+        }
+    }
+
+    private fun handleHandGestureSample(detector: FullSpaceHandGestureDetector, state: Hand.State) {
+        if (!isFullSpaceActive || !middlePinchRcEnabledCached) return
+        val hovered = activeHandHoveredSession?.get()
+        if (hovered == null || !hovered.isHandRayHovering) {
+            detector.reset()
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - hovered.lastHandHoverUptimeMs > 450L) {
+            detector.reset()
+            return
+        }
+        if (detector.onHandState(state, now)) {
+            hovered.fireStabilizedRightClickFromGesture()
+        }
+    }
+
+    private fun stopHandGestureTracking(disableInSession: Boolean) {
+        leftHandJob?.cancel()
+        leftHandJob = null
+        rightHandJob?.cancel()
+        rightHandJob = null
+        leftHandDetector.reset()
+        rightHandDetector.reset()
+        activeHandHoveredSession = null
+        handConfigureInFlight = false
+        if (disableInSession && handTrackingConfigured) {
+            val s = xrSession
+            val owner = sessionLifecycleOwner
+            handTrackingConfigured = false
+            if (s != null && owner != null) {
+                owner.lifecycleScope.launch(Dispatchers.Default) {
+                    runCatching {
+                        s.configure(s.config.copy(handTracking = HandTrackingMode.DISABLED))
+                    }.onFailure { t ->
+                        Log.i(TAG, "Async hand tracking disable skipped: ${t.message}")
+                    }
+                }
+            }
+        } else {
+            handTrackingConfigured = false
         }
     }
 
@@ -857,6 +1155,7 @@ object FullSpaceSessionController {
             pendingFullSpaceEntryRequest = false
             userRequestedHomeSpace = false
             setupLauncherInFullSpace(session)
+            launcherRef?.get()?.let { requestAsyncHandTrackingConfigure(it, session) }
             startMotionAlphaLoop()
             AudioBridge.onFullSpaceRoutingChanged()
 
@@ -892,6 +1191,7 @@ object FullSpaceSessionController {
         pendingFullSpaceEntryRequest = false
         pendingFullSpaceInitialBatch = false
         stopFollowLoop()
+        stopHandGestureTracking(disableInSession = false)
         stopMotionAlphaLoop()
         followedTargets.clear()
         disposeAllGroupShields()
@@ -1049,6 +1349,19 @@ object FullSpaceSessionController {
                 launcherInitialPlacementDone = true
             }
         }
+        if (act != null && isMiddlePinchRightClickPrefEnabled(act) && !hasHandTrackingPermission(act)) {
+            val prefs = act.getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(PREF_HAND_PERM_PROMPTED, false)) {
+                prefs.edit().putBoolean(PREF_HAND_PERM_PROMPTED, true).apply()
+                mainHandler.postDelayed({
+                    if (isFullSpaceActive && xrSession === session && !act.isFinishing && !act.isDestroyed &&
+                        !hasHandTrackingPermission(act)
+                    ) {
+                        ActivityCompat.requestPermissions(act, arrayOf(PERM_HAND_TRACKING), REQ_HAND_TRACKING_GESTURE)
+                    }
+                }, 650L)
+            }
+        }
     }
 
     fun toggleSpaceMode() {
@@ -1153,7 +1466,7 @@ object FullSpaceSessionController {
 
                 val result = Session.create(
                     context = act,
-                    coroutineContext = Dispatchers.Main.immediate,
+                    coroutineContext = Dispatchers.Default,
                     lifecycleOwner = owner,
                 )
                 if (launcherRef?.get() !== act || act.isFinishing || act.isDestroyed || sessionLifecycleOwner !== owner) {
@@ -1163,7 +1476,7 @@ object FullSpaceSessionController {
                 if (result is SessionCreateSuccess) {
                     val session = result.session
                     xrSession = session
-                    ensureHeadTrackingConfiguredIfPermitted(act, session)
+                    configureInitialSessionTracking(act, session)
                     try {
                         session.scene.setSpaceChangedListener(act.mainExecutor) { ev ->
                             val scaleCandidate = ev.recommendedScale.takeIf { it.isFinite() && it in 0.35f..5.0f }
@@ -1389,6 +1702,7 @@ object FullSpaceSessionController {
         userRequestedHomeSpace = true
         mainHandler.removeCallbacks(poseWaitFallbackRunnable)
         stopFollowLoop()
+        stopHandGestureTracking(disableInSession = false)
         stopMotionAlphaLoop()
         followedTargets.clear()
         persistAllHostsSpatialAutosave()

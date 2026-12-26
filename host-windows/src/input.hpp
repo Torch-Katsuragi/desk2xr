@@ -1116,14 +1116,17 @@ public:
                 int distSq = totalDx * totalDx + totalDy * totalDy;
                 uint64_t elapsedMs = GetTickCount64() - m_slots[idx].downTickMs;
                 if (m_slots[idx].gesture == FallbackGesture::Pending) {
-                    if (distSq > FALLBACK_SLOP_PX * FALLBACK_SLOP_PX) {
-                        if (elapsedMs >= FALLBACK_HOLD_DRAG_MS) {
-                            m_slots[idx].gesture = FallbackGesture::LeftDrag;
-                            m_slots[idx].leftDownSent = true;
-                            inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
-                        } else {
-                            m_slots[idx].gesture = FallbackGesture::Scroll;
-                        }
+                    const FallbackTransition tr = evaluate_fallback_move(elapsedMs, distSq);
+                    if (tr == FallbackTransition::FireRightClick) {
+                        m_slots[idx].gesture = FallbackGesture::RightClicked;
+                        inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 2, m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
+                        inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 2, m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
+                    } else if (tr == FallbackTransition::StartLeftDrag) {
+                        m_slots[idx].gesture = FallbackGesture::LeftDrag;
+                        m_slots[idx].leftDownSent = true;
+                        inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, 1, m_slots[idx].startNormX, m_slots[idx].startNormY, targetRect);
+                    } else if (tr == FallbackTransition::StartScroll) {
+                        m_slots[idx].gesture = FallbackGesture::Scroll;
                     }
                 }
                 if (m_slots[idx].gesture == FallbackGesture::LeftDrag) {
@@ -1180,7 +1183,7 @@ public:
         }
     }
 
-private:
+public:
     static constexpr int FALLBACK_SLOP_PX = 14;
     static constexpr uint64_t FALLBACK_HOLD_DRAG_MS = 280;
     static constexpr uint64_t FALLBACK_LONG_PRESS_MS = 550;
@@ -1190,7 +1193,37 @@ private:
         Pending = 0,
         Scroll = 1,
         LeftDrag = 2,
+        RightClicked = 3,
     };
+
+    enum class FallbackTransition : uint8_t {
+        StayPending = 0,
+        StartScroll = 1,
+        StartLeftDrag = 2,
+        FireRightClick = 3,
+    };
+
+    static FallbackTransition evaluate_fallback_move(uint64_t elapsedMs, int distSq) {
+        const int slopSq = FALLBACK_SLOP_PX * FALLBACK_SLOP_PX;
+        if (elapsedMs >= FALLBACK_LONG_PRESS_MS && distSq <= slopSq) {
+            return FallbackTransition::FireRightClick;
+        }
+        if (distSq > slopSq) {
+            return (elapsedMs >= FALLBACK_HOLD_DRAG_MS)
+                ? FallbackTransition::StartLeftDrag
+                : FallbackTransition::StartScroll;
+        }
+        return FallbackTransition::StayPending;
+    }
+
+    static int16_t evaluate_fallback_release_button(FallbackGesture state, uint64_t elapsedMs) {
+        if (state != FallbackGesture::Pending) {
+            return 0;
+        }
+        return (elapsedMs >= FALLBACK_LONG_PRESS_MS) ? 2 : 1;
+    }
+
+private:
 
     struct Slot {
         bool active = false;
@@ -1397,9 +1430,11 @@ private:
                 }
             } else if (m_slots[idx].gesture == FallbackGesture::Pending) {
                 uint64_t elapsedMs = GetTickCount64() - m_slots[idx].downTickMs;
-                int16_t btn = (elapsedMs >= FALLBACK_LONG_PRESS_MS) ? 2 : 1;
-                inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, btn, m_slots[idx].startNormX, m_slots[idx].startNormY, m_slots[idx].targetRect);
-                inject_mouse_for_rect(KDI_CMD_MOUSE_UP, btn, m_slots[idx].startNormX, m_slots[idx].startNormY, m_slots[idx].targetRect);
+                int16_t btn = evaluate_fallback_release_button(m_slots[idx].gesture, elapsedMs);
+                if (btn != 0) {
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_DOWN, btn, m_slots[idx].startNormX, m_slots[idx].startNormY, m_slots[idx].targetRect);
+                    inject_mouse_for_rect(KDI_CMD_MOUSE_UP, btn, m_slots[idx].startNormX, m_slots[idx].startNormY, m_slots[idx].targetRect);
+                }
             } else if (m_slots[idx].leftDownSent) {
                 inject_mouse_for_rect(KDI_CMD_MOUSE_UP, 1, m_slots[idx].normX, m_slots[idx].normY, m_slots[idx].targetRect);
             }

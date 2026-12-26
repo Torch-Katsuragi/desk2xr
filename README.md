@@ -42,6 +42,9 @@ Instead of locking you inside an isolated Full Space environment, Desk2XR lets y
 <p align="center">
   <img src="docs/assets/qr-pairing-layout.jpg" alt="Desk2XR QR Pairing and Spatial Monitor Layout Canvas in Android XR Home Space" width="100%">
 </p>
+<p align="center">
+  <img src="docs/assets/fullspace-rightclick-gesture.gif" alt="Desk2XR bare-hand right-click gesture in Full Space: keep index finger straight and pinch thumb + middle finger to open context menus instantly" width="84%">
+</p>
 </details>
 
 ## Install & Quick Start (3 Steps)
@@ -72,7 +75,7 @@ Google Play Closed Beta (`Alpha`) is **self-serve with instant access** — no w
 - **Driverless Two-Way Audio**: Streams PC audio via Windows 11 Process Loopback (no virtual audio driver install required, with soft-knee limiter boost and auto-mute PC) plus XR microphone forwarding to PC
 - **Live `AURA View -> PC`, Virtual Camera & 3-Ch Audio Mixer**: Stream the full 3D Home Space or a single 2D app (chosen directly in Android's standard `MediaProjection` prompt, no Developer Mode required) to a dedicated GPU-accelerated Windows preview window with zero-transcode MP4 + AAC recording (`F9` -> `Videos\Desk2XR`), automatic Windows 11 Virtual Camera (`Desk2XR AURA Camera`), dedicated `Desk2XR Broadcast Mic`, and `Spout2` output for OBS, Discord, Zoom, Chrome, or YouTube Studio — complete with a collapsible 3-channel visual audio mixer (`AURA App` including other connected PCs/Macs without echoing the receiving PC, `AURA Mic`, `PC Sound`), live VU meters, and automatic UI language sync with the streaming headset
 - **One-Tap Remote Host Update & 35 Languages**: Detect Windows Host updates right on the XR home screen to download, SHA-256 verify, install, and auto-reconnect in one tap; features a monochrome two-pane Android settings UI across 35 languages and a localized feedback form
-- **Optional Full Space Spatial Cockpit (`v0.4.1`)**: Toggle between Home Space coexistence and an optional Full Space multi-window cockpit featuring smoothed head-turn passthrough dimming (12.5% max transparency, 1.0s pre-fade hold), two-layer monitor/spatial presets, 6DoF group placement, follow mode, and focus-linked host tab switching
+- **Optional Full Space Spatial Cockpit (`v0.4.1`)**: Toggle between Home Space coexistence and an optional Full Space multi-window cockpit featuring smoothed head-turn passthrough dimming (12.5% max transparency, 1.0s pre-fade hold), two-layer monitor/spatial presets, 6DoF group placement, follow mode, focus-linked host tab switching, and bare-hand `Index-Up + Middle-Pinch` instant right-click (plus 0.55s pinch-hold right-click parity in Mouse Mode and macOS Touch Mode)
 - **App Window Mode, Unified Taskbar & Universal Popup Overlay (`v0.4.1`)**: Browse pinned taskbar apps and running PC windows together in a label-free icon grid with multi-window badges and interactive hover thumbnails (`×` close); long-press or right-click to open native Jump Lists as XR chip menus, display context menus and dropdowns via an on-demand GPU monitor-subrect overlay (`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), auto-clamp windows inside the work area (`rcWork`) with post-drag snap-back, capture `AURA View` as an App Window, launch Start/Search/Quick Settings flyouts, and handle UAC/Lock prompts in a temporary security window
 - **3-OS Remote `Lock PC` & Disconnect Safety Auto-Lock (`v0.4.1`)**: Lock any connected Windows, macOS, or Ubuntu Linux PC directly from the XR control hub; when an unexpected disconnect or crash restores hidden physical screens (AR-Only or blackout mode), Desk2XR automatically locks the workstation to prevent unattended screen exposure
 

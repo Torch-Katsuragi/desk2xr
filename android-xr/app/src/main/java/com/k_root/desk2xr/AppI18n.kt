@@ -115,6 +115,9 @@ object AppI18n {
     fun xrViewSettings(context: Context? = null): XrViewSettingsStrings =
         if (resolvedCode(context) == "ja") jaXrViewSettingsStrings else enXrViewSettingsStrings
 
+    fun handGestureSettings(context: Context? = null): HandGestureSettingsStrings =
+        if (resolvedCode(context) == "ja") jaHandGestureSettingsStrings else enHandGestureSettingsStrings
+
     fun s(context: Context? = null): AppStrings {
         val code = resolvedCode(context)
         return AppI18nTranslations.tables[code] ?: AppI18nTranslations.enStrings

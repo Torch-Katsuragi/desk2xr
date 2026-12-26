@@ -170,6 +170,8 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 return@setOnTouchListener true
             }
             twoFingerRightArmed = false
+            cancelPendingBareHandMouseHold()
+            holdRightClickConsumed = false
             activeTouchBtn = when {
                 rightClickArmed -> {
                     rightClickArmed = false
@@ -179,6 +181,20 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0 -> 2
                 (ev.buttonState and MotionEvent.BUTTON_TERTIARY) != 0 -> 3
                 else -> 1
+            }
+            val useDeferredHoldRightClick = !hwMouse &&
+                activeTouchBtn == 1.toShort() &&
+                MonitorControlPrefs.isBareHandHoldRightClickEnabled(hostActivity)
+            if (useDeferredHoldRightClick) {
+                pendingBareHandMouseTap = true
+                pendingTapStartRawX = ev.getX(0)
+                pendingTapStartRawY = ev.getY(0)
+                pendingTapStabNx = stabNx
+                pendingTapStabNy = stabNy
+                enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, stabNx, stabNy)
+                mainHandler.postDelayed(revealHoldRingRunnable, 170L)
+                mainHandler.postDelayed(fireHoldRightClickRunnable, 550L)
+                return@setOnTouchListener true
             }
             if (srcType == "monitor") {
                 synchronized(crossDragLock) {
@@ -274,11 +290,49 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
         }
         when (action) {
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (holdRightClickConsumed) return@setOnTouchListener true
                 if (ev.pointerCount == 2 && activeTouchBtn == 1.toShort()) {
+                    if (pendingBareHandMouseTap) {
+                        val sx = pendingTapStabNx
+                        val sy = pendingTapStabNy
+                        cancelPendingBareHandMouseHold()
+                        holdRightClickConsumed = true
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 2, sx, sy)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, sx, sy)
+                        StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                        return@setOnTouchListener true
+                    }
                     twoFingerRightArmed = true
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                if (holdRightClickConsumed) return@setOnTouchListener true
+                if (pendingBareHandMouseTap) {
+                    val travel = hypot(ev.getX(0) - pendingTapStartRawX, ev.getY(0) - pendingTapStartRawY)
+                    if (travel < dp(12).toFloat()) {
+                        return@setOnTouchListener true
+                    }
+                    val sx = pendingTapStabNx
+                    val sy = pendingTapStabNy
+                    cancelPendingBareHandMouseHold()
+                    if (allowCrossMonitor) {
+                        synchronized(crossDragLock) {
+                            isCrossMonitorMouseDrag = true
+                            cpmExtrapolatesOutOfBounds = false
+                            dragDetachedByEdgeClamp = false
+                            prevMotionNx = sx
+                            prevMotionNy = sy
+                            dragVirtualNx = sx
+                            dragVirtualNy = sy
+                            lastUnclampedMotionMs = SystemClock.uptimeMillis()
+                        }
+                        StreamWindowRegistry.setActiveMouseDragStream(this)
+                    } else {
+                        cancelCrossMonitorMouseDrag()
+                    }
+                    enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 1, sx, sy)
+                    mouseDownSentBtn = 1
+                }
                 var sendNx = nx
                 var sendNy = ny
                 var shouldSend = true
@@ -322,6 +376,26 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (holdRightClickConsumed) {
+                    cancelPendingBareHandMouseHold()
+                    holdRightClickConsumed = false
+                    twoFingerRightArmed = false
+                    activeTouchBtn = 1
+                    return@setOnTouchListener true
+                }
+                if (pendingBareHandMouseTap) {
+                    val sx = pendingTapStabNx
+                    val sy = pendingTapStabNy
+                    cancelPendingBareHandMouseHold()
+                    twoFingerRightArmed = false
+                    if (action == MotionEvent.ACTION_UP) {
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, activeTouchBtn, sx, sy)
+                        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, activeTouchBtn, sx, sy)
+                        StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+                    }
+                    activeTouchBtn = 1
+                    return@setOnTouchListener true
+                }
                 var upNx = nx
                 var upNy = ny
                 if (allowCrossMonitor) {
@@ -369,6 +443,12 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
                 if (!hoverInBounds) {
+                    if (isHandRayHovering) {
+                        isHandRayHovering = false
+                        if (isFullSpacePanel) {
+                            FullSpaceSessionController.notifyStreamPanelHandHoverExited(this)
+                        }
+                    }
                     videoView.pointerIcon = null
                     if (isRootFrameInitialized()) {
                         rootFrame.pointerIcon = null
@@ -382,7 +462,17 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                     markThisStreamInteracted(switchLauncherTab = false)
                 }
                 if (!hwMouse) {
+                    isHandRayHovering = true
+                    lastHandHoverUptimeMs = ev.eventTime
+                    if (isFullSpacePanel) {
+                        FullSpaceSessionController.notifyStreamPanelHandHovered(this)
+                    }
                     pinchHoverStabilizer.recordHoverSample(ev.eventTime, nx, ny)
+                } else if (isHandRayHovering) {
+                    isHandRayHovering = false
+                    if (isFullSpacePanel) {
+                        FullSpaceSessionController.notifyStreamPanelHandHoverExited(this)
+                    }
                 }
                 if (!preferTouchMode || hwMouse) {
                     enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
@@ -415,6 +505,10 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 true
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
+                isHandRayHovering = false
+                if (isFullSpacePanel) {
+                    FullSpaceSessionController.notifyStreamPanelHandHoverExited(this)
+                }
                 videoView.pointerIcon = null
                 if (isRootFrameInitialized()) {
                     rootFrame.pointerIcon = null
@@ -728,6 +822,10 @@ internal fun StreamPanelSession.triggerRemoteLockFromControl() {
 
 internal fun StreamPanelSession.releaseLocalWindowHeldInputs(cancelTouchAndMouse: Boolean) {
     forwardedRawModMask = 0
+    if (cancelTouchAndMouse) {
+        cancelPendingBareHandMouseHold()
+        holdRightClickConsumed = false
+    }
     if (localCapturedBtnMask != 0) {
         localCapturedBtnMask = 0
         localCapturedFracX = 0f

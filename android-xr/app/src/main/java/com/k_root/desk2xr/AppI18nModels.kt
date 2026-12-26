@@ -19,6 +19,16 @@ class XrViewSettingsStrings(
     val excludeCaptureSummary: String = "OFF lets OBS / screen sharing record the PC preview window. ON prevents mirror-loop on Desk2XR virtual displays (applies live).",
 )
 
+class HandGestureSettingsStrings(
+    val secHandInput: String = "Hand Tracking Gestures",
+    val holdRightClickTitle: String = "Pinch-Hold Right-Click (Mouse Mode)",
+    val holdRightClickSummary: String = "In Mouse Mode, holding a bare-hand pinch still for 0.55s triggers a right-click (moving starts a drag)",
+    val fullSpaceMiddlePinchTitle: String = "Index-Up + Middle-Pinch Right-Click (Full Space)",
+    val fullSpaceMiddlePinchSummaryOn: String = "In Full Space, keep your index finger straight and pinch thumb + middle finger to right-click instantly",
+    val fullSpaceMiddlePinchSummaryNeedPerm: String = "Requires Hand Tracking permission — tap to enable for Full Space",
+    val handTrackingPermDeniedToast: String = "Hand Tracking permission is required for Full Space middle-pinch right-click",
+)
+
 class SetupWizardStrings(
     val setupBackBtn: String = "Back",
     val setupNextBtn: String = "Next",

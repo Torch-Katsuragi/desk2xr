@@ -3,11 +3,30 @@ import CoreGraphics
 import ApplicationServices
 
 final class InputInjector: @unchecked Sendable {
+    private static let touchSlopPt: CGFloat = 14.0
+    private static let touchHoldDragMs: UInt64 = 280
+    private static let touchLongPressMs: UInt64 = 550
+
+    private enum TouchFallbackState {
+        case idle
+        case pending
+        case scroll
+        case leftDrag
+        case rightClicked
+    }
+
     private let lock = NSLock()
     private var leftDown = false
     private var rightDown = false
     private var middleDown = false
-    private var touchActive = false
+    private var touchState: TouchFallbackState = .idle
+    private var touchGeneration: UInt64 = 0
+    private var touchDownUptimeNs: UInt64 = 0
+    private var touchStartPt: CGPoint = .zero
+    private var touchPrevPt: CGPoint = .zero
+    private var touchStartNormX: Float = 0
+    private var touchStartNormY: Float = 0
+    private var touchBounds: CGRect = .zero
     private var modifierFlags: CGEventFlags = []
     private var jisKanaToggleState = false
 
@@ -26,11 +45,18 @@ final class InputInjector: @unchecked Sendable {
         case KdiCmd.mouseHWheel:
             injectWheel(delta: Int32(pkt.buttonOrDelta), horizontal: true, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.touchDown:
-            handleTouchDown(normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
+            let touchSlot = Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
+            handleTouchDown(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.touchMove:
-            handleTouchMove(normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
-        case KdiCmd.touchUp, KdiCmd.touchCancel:
-            handleTouchUp(normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
+            let touchSlot = Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
+            handleTouchMove(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
+        case KdiCmd.touchUp:
+            let touchSlot = Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
+            handleTouchEnd(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds, canceled: false)
+        case KdiCmd.touchCancel:
+            let cancelAll = pkt.buttonOrDelta < 0
+            let touchSlot = cancelAll ? 0 : Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
+            handleTouchEnd(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds, canceled: true)
         case KdiCmd.keyEvent:
             let raw = UInt16(bitPattern: pkt.buttonOrDelta)
             let vk = raw & 0xFF
@@ -57,7 +83,8 @@ final class InputInjector: @unchecked Sendable {
         leftDown = false
         rightDown = false
         middleDown = false
-        touchActive = false
+        touchState = .idle
+        touchGeneration &+= 1
         modifierFlags = []
         lock.unlock()
 
@@ -153,27 +180,136 @@ final class InputInjector: @unchecked Sendable {
         ev?.post(tap: .cghidEventTap)
     }
 
-    private func handleTouchDown(normX: Float, normY: Float, bounds: CGRect) {
+    private func handleTouchDown(slot: Int, normX: Float, normY: Float, bounds: CGRect) {
+        guard slot == 0 else { return }
+        let pt = pointForNorm(normX: normX, normY: normY, bounds: bounds)
         lock.lock()
-        let already = touchActive
-        touchActive = true
+        let hadLeftDrag = (touchState == .leftDrag)
+        touchGeneration &+= 1
+        let gen = touchGeneration
+        touchState = .pending
+        touchDownUptimeNs = DispatchTime.now().uptimeNanoseconds
+        touchStartPt = pt
+        touchPrevPt = pt
+        touchStartNormX = normX
+        touchStartNormY = normY
+        touchBounds = bounds
         lock.unlock()
-        if !already {
-            injectMouseButton(button: 1, isDown: true, normX: normX, normY: normY, bounds: bounds)
+
+        if hadLeftDrag {
+            injectMouseButton(button: 1, isDown: false, normX: normX, normY: normY, bounds: bounds)
+        }
+        injectMouseMove(normX: normX, normY: normY, bounds: bounds)
+
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(Int(Self.touchLongPressMs))) { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            guard self.touchGeneration == gen && self.touchState == .pending else {
+                self.lock.unlock()
+                return
+            }
+            self.touchState = .rightClicked
+            self.touchGeneration &+= 1
+            let sx = self.touchStartNormX
+            let sy = self.touchStartNormY
+            let b = self.touchBounds
+            self.lock.unlock()
+            self.injectMouseButton(button: 2, isDown: true, normX: sx, normY: sy, bounds: b)
+            self.injectMouseButton(button: 2, isDown: false, normX: sx, normY: sy, bounds: b)
         }
     }
 
-    private func handleTouchMove(normX: Float, normY: Float, bounds: CGRect) {
-        injectMouseMove(normX: normX, normY: normY, bounds: bounds)
+    private func handleTouchMove(slot: Int, normX: Float, normY: Float, bounds: CGRect) {
+        guard slot == 0 else { return }
+        let pt = pointForNorm(normX: normX, normY: normY, bounds: bounds)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let slopSq: CGFloat = Self.touchSlopPt * Self.touchSlopPt
+
+        lock.lock()
+        switch touchState {
+        case .idle, .rightClicked:
+            lock.unlock()
+            return
+        case .pending:
+            let dx: CGFloat = pt.x - touchStartPt.x
+            let dy: CGFloat = pt.y - touchStartPt.y
+            let distSq: CGFloat = dx * dx + dy * dy
+            let elapsedMs: UInt64 = nowNs >= touchDownUptimeNs ? (nowNs - touchDownUptimeNs) / 1_000_000 : 0
+            if elapsedMs >= Self.touchLongPressMs && distSq <= slopSq {
+                touchState = .rightClicked
+                touchGeneration &+= 1
+                let sx = touchStartNormX
+                let sy = touchStartNormY
+                lock.unlock()
+                injectMouseButton(button: 2, isDown: true, normX: sx, normY: sy, bounds: bounds)
+                injectMouseButton(button: 2, isDown: false, normX: sx, normY: sy, bounds: bounds)
+                return
+            }
+            if distSq > slopSq {
+                if elapsedMs >= Self.touchHoldDragMs {
+                    touchState = .leftDrag
+                    touchGeneration &+= 1
+                    let sx = touchStartNormX
+                    let sy = touchStartNormY
+                    lock.unlock()
+                    injectMouseButton(button: 1, isDown: true, normX: sx, normY: sy, bounds: bounds)
+                    injectMouseMove(normX: normX, normY: normY, bounds: bounds)
+                    return
+                } else {
+                    touchState = .scroll
+                    touchGeneration &+= 1
+                    touchPrevPt = pt
+                    lock.unlock()
+                    return
+                }
+            }
+            lock.unlock()
+            return
+        case .leftDrag:
+            lock.unlock()
+            injectMouseMove(normX: normX, normY: normY, bounds: bounds)
+        case .scroll:
+            let stepDx = Int32((pt.x - touchPrevPt.x).rounded())
+            let stepDy = Int32((pt.y - touchPrevPt.y).rounded())
+            if stepDx != 0 || stepDy != 0 {
+                touchPrevPt = pt
+            }
+            lock.unlock()
+            if stepDx != 0 || stepDy != 0 {
+                let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: stepDy, wheel2: stepDx, wheel3: 0)
+                ev?.post(tap: .cghidEventTap)
+            }
+        }
     }
 
-    private func handleTouchUp(normX: Float, normY: Float, bounds: CGRect) {
+    private func handleTouchEnd(slot: Int, normX: Float, normY: Float, bounds: CGRect, canceled: Bool) {
+        guard slot == 0 else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        let wasActive = touchActive
-        touchActive = false
+        let prevState = touchState
+        let elapsedMs: UInt64 = nowNs >= touchDownUptimeNs ? (nowNs - touchDownUptimeNs) / 1_000_000 : 0
+        let sx = touchStartNormX
+        let sy = touchStartNormY
+        touchState = .idle
+        touchGeneration &+= 1
         lock.unlock()
-        if wasActive {
+
+        if canceled {
+            if prevState == .leftDrag {
+                injectMouseButton(button: 1, isDown: false, normX: normX, normY: normY, bounds: bounds)
+            }
+            return
+        }
+
+        switch prevState {
+        case .pending:
+            let btn: Int16 = (elapsedMs >= Self.touchLongPressMs) ? 2 : 1
+            injectMouseButton(button: btn, isDown: true, normX: sx, normY: sy, bounds: bounds)
+            injectMouseButton(button: btn, isDown: false, normX: sx, normY: sy, bounds: bounds)
+        case .leftDrag:
             injectMouseButton(button: 1, isDown: false, normX: normX, normY: normY, bounds: bounds)
+        case .idle, .scroll, .rightClicked:
+            break
         }
     }
 

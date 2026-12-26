@@ -283,3 +283,97 @@ internal class MultiPcBorderDrawable(
     @Deprecated("Deprecated in Java")
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
+
+internal class PinchHoldRingView(context: android.content.Context) : View(context) {
+    private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+    private val sizePx = (44f * density).toInt()
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4.2f * density
+        strokeCap = Paint.Cap.ROUND
+        color = Color.parseColor("#99101622")
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f * density
+        strokeCap = Paint.Cap.ROUND
+        color = Color.parseColor("#F2F8FAFC")
+    }
+    private val arcRect = RectF()
+    private var progress = 0f
+    private var animator: android.animation.ValueAnimator? = null
+
+    init {
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        visibility = GONE
+    }
+
+    fun startHoldProgress(centerXInParent: Float, centerYInParent: Float, durationMs: Long) {
+        animator?.cancel()
+        translationX = centerXInParent - sizePx * 0.5f
+        translationY = centerYInParent - sizePx * 0.5f
+        alpha = 1f
+        progress = 0f
+        visibility = VISIBLE
+        invalidate()
+        animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs.coerceAtLeast(80L)
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { va ->
+                progress = va.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    fun showInstantPulse(centerXInParent: Float, centerYInParent: Float) {
+        animator?.cancel()
+        translationX = centerXInParent - sizePx * 0.5f
+        translationY = centerYInParent - sizePx * 0.5f
+        progress = 1f
+        alpha = 1f
+        visibility = VISIBLE
+        invalidate()
+        animator = android.animation.ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = 160L
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { va ->
+                alpha = va.animatedValue as Float
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (animator === animation) {
+                        visibility = GONE
+                    }
+                }
+
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    if (animator === animation) {
+                        visibility = GONE
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    fun cancelAndHide() {
+        animator?.cancel()
+        animator = null
+        progress = 0f
+        alpha = 1f
+        visibility = GONE
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (progress <= 0f) return
+        val inset = haloPaint.strokeWidth * 0.5f + density
+        arcRect.set(inset, inset, width - inset, height - inset)
+        val sweep = (progress.coerceIn(0f, 1f)) * 360f
+        canvas.drawArc(arcRect, -90f, sweep, false, haloPaint)
+        canvas.drawArc(arcRect, -90f, sweep, false, ringPaint)
+    }
+}

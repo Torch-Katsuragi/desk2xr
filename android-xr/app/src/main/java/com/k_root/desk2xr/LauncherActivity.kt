@@ -2191,6 +2191,12 @@ open class LauncherActivity : AppCompatActivity() {
         } else if (requestCode == FullSpaceSessionController.REQ_HEAD_TRACKING_FOLLOW) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             FullSpaceSessionController.onHeadTrackingPermissionResult(granted)
+        } else if (requestCode == FullSpaceSessionController.REQ_HAND_TRACKING_GESTURE) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            FullSpaceSessionController.onHandTrackingPermissionResult(granted)
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
         }
     }
 

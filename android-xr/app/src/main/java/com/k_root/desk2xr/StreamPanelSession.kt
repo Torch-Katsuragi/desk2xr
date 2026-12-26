@@ -303,6 +303,89 @@ class StreamPanelSession(
     internal var softKbRequested = false
 
     internal val pinchHoverStabilizer = PinchHoverStabilizer()
+    internal var pinchHoldRingView: PinchHoldRingView? = null
+    internal var pendingBareHandMouseTap = false
+    internal var holdRightClickConsumed = false
+    internal var pendingTapStartRawX = 0f
+    internal var pendingTapStartRawY = 0f
+    internal var pendingTapStabNx = 0f
+    internal var pendingTapStabNy = 0f
+
+    @Volatile
+    internal var isHandRayHovering = false
+
+    @Volatile
+    internal var lastHandHoverUptimeMs = 0L
+
+    internal val revealHoldRingRunnable = Runnable {
+        if (pendingBareHandMouseTap && !stopFlag.get() && !isFinishing && !isDestroyed && ::videoView.isInitialized) {
+            pinchHoldRingView?.startHoldProgress(
+                videoView.left + pendingTapStartRawX,
+                videoView.top + pendingTapStartRawY,
+                380L,
+            )
+        }
+    }
+
+    internal val fireHoldRightClickRunnable = Runnable {
+        if (!pendingBareHandMouseTap || stopFlag.get() || isFinishing || isDestroyed) return@Runnable
+        val sx = pendingTapStabNx
+        val sy = pendingTapStabNy
+        pendingBareHandMouseTap = false
+        holdRightClickConsumed = true
+        twoFingerRightArmed = false
+        if (::videoView.isInitialized) {
+            pinchHoldRingView?.showInstantPulse(
+                videoView.left + pendingTapStartRawX,
+                videoView.top + pendingTapStartRawY,
+            )
+            runCatching { videoView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) }
+        } else {
+            pinchHoldRingView?.cancelAndHide()
+        }
+        cancelCrossMonitorMouseDrag()
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 2, sx, sy)
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, sx, sy)
+        StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+    }
+
+    internal fun cancelPendingBareHandMouseHold() {
+        mainHandler.removeCallbacks(revealHoldRingRunnable)
+        mainHandler.removeCallbacks(fireHoldRightClickRunnable)
+        pendingBareHandMouseTap = false
+        pinchHoldRingView?.cancelAndHide()
+    }
+
+    internal fun fireStabilizedRightClickFromGesture(): Boolean {
+        if (stopFlag.get() || isFinishing || isDestroyed || !touchInputEnabled ||
+            isSettingsOverlayVisible() || isPlacementOverlayShowing() || groupPlacementVisualActive
+        ) {
+            return false
+        }
+        if (pendingBareHandMouseTap || holdRightClickConsumed || mouseDownSentBtn != 0.toShort() ||
+            touchSlotOwner.any { it != -1 }
+        ) {
+            return false
+        }
+        val now = SystemClock.uptimeMillis()
+        if (!isHandRayHovering || now - lastHandHoverUptimeMs > 450L) return false
+        val (nx, ny) = pinchHoverStabilizer.stabilizedCoordForExternalGesture(now) ?: return false
+        onExplicitUserPointerDown()
+        StreamWindowRegistry.notifyHostStreamFocused(hostKeyForRegistry())
+        markThisStreamInteracted(switchLauncherTab = false)
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_MOVE, 0, nx, ny)
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_DOWN, 2, nx, ny)
+        enqueueKdi(Desk2XRProtocol.CMD_MOUSE_UP, 2, nx, ny)
+        StreamWindowRegistry.consumeOneShotForHost(hostKeyForRegistry())
+        if (::videoView.isInitialized && videoView.width > 0 && videoView.height > 0) {
+            pinchHoldRingView?.showInstantPulse(
+                videoView.left + nx * videoView.width,
+                videoView.top + ny * videoView.height,
+            )
+            runCatching { videoView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) }
+        }
+        return true
+    }
 
     @Volatile
     var isEffectiveWindowFocused: Boolean = false
@@ -878,6 +961,12 @@ class StreamPanelSession(
         mainHandler.removeCallbacks(deckHeartbeatRunnable)
         mainHandler.removeCallbacks(deckAltTabTimeoutRunnable)
         stopDeckScrollRepeat()
+        cancelPendingBareHandMouseHold()
+        holdRightClickConsumed = false
+        isHandRayHovering = false
+        if (isFullSpacePanel) {
+            FullSpaceSessionController.notifyStreamPanelHandHoverExited(this)
+        }
         cancelCrossMonitorMouseDrag()
         isCrossStreamSelected = false
         isEffectiveWindowFocused = false
@@ -1888,6 +1977,11 @@ class StreamPanelSession(
         }
         attachVideoInputListeners(videoView)
         rootFrame.addView(videoView)
+        val holdRing = PinchHoldRingView(hostActivity).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START)
+        }
+        pinchHoldRingView = holdRing
+        rootFrame.addView(holdRing)
 
         val waitBanner = TextView(hostActivity).apply {
             text = "${if (hostName.isNotEmpty()) "[$hostName] " else ""}${AppI18n.s(hostActivity).streamConnecting}"

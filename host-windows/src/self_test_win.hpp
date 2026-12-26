@@ -3566,6 +3566,37 @@ inline int run_self_test() {
         std::printf("PASS [AppWindowWorkAreaClampAndSnapBack]: off-screen pull-in, no-op stability, oversize shrink, & fixed-window clamp verified\n");
     }
 
+    // Touch-to-mouse fallback gesture state transition characterization
+    {
+        using TI = TouchInjector;
+        const int insideSq = (TI::FALLBACK_SLOP_PX - 2) * (TI::FALLBACK_SLOP_PX - 2);
+        const int outsideSq = (TI::FALLBACK_SLOP_PX + 2) * (TI::FALLBACK_SLOP_PX + 2);
+
+        const bool tapLeftOk =
+            TI::evaluate_fallback_move(120, insideSq) == TI::FallbackTransition::StayPending &&
+            TI::evaluate_fallback_release_button(TI::FallbackGesture::Pending, 120) == 1;
+        const bool holdMoveRightOk =
+            TI::evaluate_fallback_move(TI::FALLBACK_LONG_PRESS_MS, insideSq) == TI::FallbackTransition::FireRightClick &&
+            TI::evaluate_fallback_release_button(TI::FallbackGesture::RightClicked, 700) == 0;
+        const bool stationaryHoldRightOk =
+            TI::evaluate_fallback_release_button(TI::FallbackGesture::Pending, TI::FALLBACK_LONG_PRESS_MS) == 2;
+        const bool scrollOk =
+            TI::evaluate_fallback_move(150, outsideSq) == TI::FallbackTransition::StartScroll &&
+            TI::evaluate_fallback_release_button(TI::FallbackGesture::Scroll, 650) == 0;
+        const bool dragOk =
+            TI::evaluate_fallback_move(320, outsideSq) == TI::FallbackTransition::StartLeftDrag &&
+            TI::evaluate_fallback_release_button(TI::FallbackGesture::LeftDrag, 650) == 0;
+
+        if (!tapLeftOk || !holdMoveRightOk || !stationaryHoldRightOk || !scrollOk || !dragOk) {
+            std::fprintf(stderr,
+                         "FAIL [TouchFallbackGestureCharacterization]: tap=%d holdMove=%d holdUp=%d scroll=%d drag=%d\n",
+                         tapLeftOk ? 1 : 0, holdMoveRightOk ? 1 : 0, stationaryHoldRightOk ? 1 : 0,
+                         scrollOk ? 1 : 0, dragOk ? 1 : 0);
+            return 106;
+        }
+        std::printf("PASS [TouchFallbackGestureCharacterization]: tap left, 550ms proactive/release right-click, scroll, and drag transitions verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

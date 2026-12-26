@@ -652,6 +652,18 @@ internal val jaXrViewSettingsStrings = XrViewSettingsStrings(
     excludeCaptureSummary = "OFFならOBS・画面共有で録画できます。ONにするとDesk2XR仮想モニタへの映り込み・合わせ鏡を防ぎます（配信中も即時反映）。",
 )
 
+internal val enHandGestureSettingsStrings = HandGestureSettingsStrings()
+
+internal val jaHandGestureSettingsStrings = HandGestureSettingsStrings(
+    secHandInput = "ハンドトラッキング操作",
+    holdRightClickTitle = "ピンチ静止長押しで右クリック (マウスモード)",
+    holdRightClickSummary = "マウスモード時、素手ピンチを約0.55秒静止すると右クリックを発火します（動かすと通常ドラッグ）",
+    fullSpaceMiddlePinchTitle = "人差し指立て＋中指ピンチで右クリック (Full Space限定)",
+    fullSpaceMiddlePinchSummaryOn = "Full Spaceで画面を指したまま、人差し指を伸ばして親指＋中指をピンチすると即座に右クリックします",
+    fullSpaceMiddlePinchSummaryNeedPerm = "ハンドトラッキング権限が必要です（ONにするとFull Spaceで有効化）",
+    handTrackingPermDeniedToast = "Full Spaceの中指ピンチ右クリックにはハンドトラッキング権限が必要です",
+)
+
 internal object AppI18nTranslations {
     val enStrings = AppStrings()
 

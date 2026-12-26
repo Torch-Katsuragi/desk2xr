@@ -192,4 +192,21 @@ object MonitorControlPrefs {
 
     fun setQuickDeckEnabled(context: Context, type: String, id: String, enabled: Boolean, hostKey: String = "") =
         writeScopedBool(context, "quick_deck", type, id, hostKey, enabled)
+
+    private const val KEY_BARE_HAND_HOLD_RC = "bare_hand_hold_rc_enabled"
+
+    @Volatile
+    private var cachedBareHandHoldRc: Boolean? = null
+
+    fun isBareHandHoldRightClickEnabled(context: Context): Boolean {
+        cachedBareHandHoldRc?.let { return it }
+        val v = prefs(context).getBoolean(KEY_BARE_HAND_HOLD_RC, true)
+        cachedBareHandHoldRc = v
+        return v
+    }
+
+    fun setBareHandHoldRightClickEnabled(context: Context, enabled: Boolean) {
+        cachedBareHandHoldRc = enabled
+        prefs(context).edit().putBoolean(KEY_BARE_HAND_HOLD_RC, enabled).apply()
+    }
 }

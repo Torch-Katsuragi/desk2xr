@@ -29,6 +29,12 @@ internal class PinchHoverStabilizer {
         return last.nx to last.ny
     }
 
+    fun stabilizedCoordForExternalGesture(nowEventTimeMs: Long): Pair<Float, Float>? {
+        val last = hoverHistory.lastOrNull() ?: return null
+        if (nowEventTimeMs - last.timeMs > 380L) return null
+        return findStablePrePinchCoord(nowEventTimeMs, last.nx, last.ny)
+    }
+
     private fun findStablePrePinchCoord(downTimeMs: Long, rawNx: Float, rawNy: Float): Pair<Float, Float> {
         var best: HoverSample? = null
         for (s in hoverHistory) {
