@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
+  <img src="../assets/demo.gif" alt="Desk2XR v0.4.1 Demo in XREAL AURA: Vereinte Taskleiste mit Hover-Vorschau, schwebende Windows-App-Fenster mit Live-Skalierung, Krita-Zeichnung und Windows 11, macOS sowie Ubuntu Linux im Raum-Cockpit" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -23,6 +23,9 @@ Ein Multi-Monitor- und Multi-Window-Streaming-System mit geringer Latenz für Wi
 
 Anstatt Sie in einen isolierten Full-Space-Modus zu sperren, platziert Desk2XR physische Monitore, virtuelle Displays und einzelne Anwendungsfenster frei neben YouTube XR, Browsern und anderen Android XR-Apps.
 
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1: Schwebendes Krita-App-Fenster neben Taskleisten-Hub, Chrome und macOS in XREAL AURA" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR mit mehreren Windows-Monitoren neben nativem YouTube XR im XREAL AURA Home Space" width="100%">
 </p>
@@ -69,9 +72,9 @@ Die Google Play Closed Beta (`Alpha`) ist **sofort per Selbstbeitritt zugänglic
 - **Treiberloses Zwei-Wege-Audio**: Überträgt PC-Audio via Windows 11 Process Loopback ohne virtuellen Audiotreiber aufs Headset (mit Soft-Limiter-Boost & Auto-Mute am PC) sowie XR-Mikrofon zum PC
 - **Live-`AURA View -> PC`, virtuelle Kamera & 3-Kanal-Audiomixer**: Übertrage den gesamten 3D-Home-Space oder eine einzelne 2D-App (Auswahl direkt im standardmäßigen `MediaProjection`-Dialog, ohne Entwicklermodus) in ein dediziertes GPU-Vorschaufenster unter Windows mit verlustfreier MP4+AAC-Aufnahme (`F9` -> `Videos\Desk2XR`), automatischer Windows-11-Virtuellkamera (`Desk2XR AURA Camera`), eigenem `Desk2XR Broadcast Mic`, `Spout2`-Ausgabe für OBS / Discord / Zoom / Chrome / YouTube Studio, ausklappbarem 3-Kanal-VU-Mixer (`AURA App` inkl. Audio anderer verbundener PCs/Macs ohne Echo, `AURA Mic`, `PC Sound`) und automatischer UI-Sprachsynchronisation mit dem Headset
 - **Ein-Tipp-Host-Update aus XR & 35 Sprachen**: Host-Updates direkt auf dem XR-Startbildschirm erkennen, per SHA-256 prüfen, installieren und automatisch neu verbinden; zweispaltige Android-Einstellungen in 35 Sprachen samt Feedback-Formular
-- **Optionales Full-Space-Cockpit (`v0.4.0`)**: Neben dem standardmäßigen Home-Space-Modus bietet Desk2XR einen optionalen Full-Space-Modus mit zweistufigen Monitor-/Raum-Presets, 6DoF-Gruppenverschiebung, Follow-Modus, Transparenz bei Bewegung und fokusgekoppeltem Host-Tab-Wechsel
-- **App-Window-Modus, vereinte Taskleiste & Sprunglisten (`v0.4.0`)**: Angeheftete Taskleisten-Apps und laufende Fenster erscheinen gemeinsam in einem Icon-Raster mit Hover-Tooltips. Langes Drücken oder Rechtsklick öffnet die native Windows-Sprungliste in einem zugeschnittenen Flyout; inklusive Start/Suche/Schnelleinstellungen, proportionaler Größenänderung und temporärem UAC-/Sperrbildschirm-Fenster
-- **Remote-`Lock PC` & Auto-Sperre bei Abbruch für 3 OS (`v0.4.0`)**: Sperren Sie verbundene Windows-, macOS- und Ubuntu-Linux-PCs direkt aus dem XR-Hub; bei unerwartetem Verbindungsabbruch im AR-Only- oder Blackout-Modus wird beim Wiederherstellen der physischen Bildschirme automatisch gesperrt
+- **Optionales Full-Space-Cockpit (`v0.4.1`)**: Neben dem standardmäßigen Home-Space-Modus bietet Desk2XR einen optionalen Full-Space-Modus mit geglätteter Kopf-Dreh-Transparenz (max. 12,5%, 1,0 s Haltezeit), zweistufigen Raum-Presets, 6DoF-Gruppenverschiebung, Follow-Modus und fokusgekoppeltem Host-Tab-Wechsel
+- **App-Window-Modus, vereinte Taskleiste & universelles Popup-Overlay (`v0.4.1`)**: Angeheftete Apps und laufende Fenster erscheinen in einem Icon-Raster mit Mehrfenster-Badges und interaktiven Hover-Thumbnails (`×` Schließen). Langes Drücken/Rechtsklick öffnet native Sprunglisten als Chip-Menü; ein On-Demand-GPU-Overlay rendert Kontextmenüs und Dropdowns (`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), inklusive Arbeitsbereichs-Begrenzung (`rcWork`), `AURA View`-Eigenfenster-Capture, Start/Suche/Schnelleinstellungen und temporärem UAC-/Sperrbildschirm-Fenster
+- **Remote-`Lock PC` & Auto-Sperre bei Abbruch für 3 OS (`v0.4.1`)**: Sperren Sie verbundene Windows-, macOS- und Ubuntu-Linux-PCs direkt aus dem XR-Hub; bei unerwartetem Verbindungsabbruch im AR-Only- oder Blackout-Modus wird beim Wiederherstellen der physischen Bildschirme automatisch gesperrt
 
 ## Beispiel-Setup: Multi-PC Spatial KVM
 

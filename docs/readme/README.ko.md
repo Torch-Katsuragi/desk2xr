@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
+  <img src="../assets/demo.gif" alt="Desk2XR v0.4.1 데모(XREAL AURA): 통합 작업 표시줄 호버 미리보기, Windows 앱 창 실시간 리사이즈, Krita 드로잉, Windows 11·macOS·Ubuntu Linux 공간 콕핏" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -23,6 +23,9 @@ Android XR(XREAL AURA 등)의 **Home Space**에서 Windows, macOS, Ubuntu Linux 
 
 독립된 Full Space에 갇히지 않고 YouTube XR, 브라우저 등 다른 Android XR 앱과 함께 멀티 모니터 작업과 PC 게임을 즐길 수 있습니다.
 
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1: XREAL AURA에서 통합 작업 표시줄 허브, Chrome, macOS와 나란히 띄운 Krita App Window" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA Home Space에서 YouTube XR과 여러 Windows 물리/가상 모니터를 동시에 실행하는 Desk2XR" width="100%">
 </p>
@@ -69,9 +72,9 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 - **드라이버 없는 양방향 오디오**: Windows 11 Process Loopback으로 별도 가상 오디오 드라이버 없이 XR 기기로 PC 오디오 재생(소프트 리미터 볼륨 부스트 및 PC 자동 음소거 지원) 및 XR 마이크 전송
 - **실시간 `AURA 화면→PC` 역송출 · 가상 카메라 · 3채널 오디오 믹서**: 개발자 모드 없이 표준 OS `MediaProjection` 대화상자로 전체 화면 또는 단일 앱을 선택해 전용 Windows GPU 미리보기 창으로 전송. 무손실 MP4 + AAC 녹화(`F9` → `Videos\Desk2XR`), OBS / Discord / Zoom / Chrome / YouTube Studio에서 바로 선택하는 Windows 11 가상 카메라(`Desk2XR AURA Camera`), 전용 `Desk2XR Broadcast Mic`, `Spout2` 출력, 실시간 VU 미터가 포함된 3채널 오디오 믹서(수신 PC 에코 없는 타 PC/Mac 합류 `AURA 앱`, `AURA 마이크`, `PC 사운드`) 및 송출 AURA 언어 설정 자동 동기화 지원
 - **XR에서 원탭 PC 호스트 업데이트 & 35개 언어**: XR 홈 화면에서 Windows 호스트 업데이트를 감지해 SHA-256 검증 후 원탭 업데이트·자동 재연결 지원. 모노크롬 2단 Android 설정 UI 및 다국어 피드백 폼 내장
-- **선택형 Full Space 공간 콕핏(`v0.4.0`)**: 기본 Home Space 공존 모드를 유지하면서, 원할 때 2계층 모니터/공간 배치 프리셋·6DoF 그룹 이동·추종 모드·이동 시 투명화·포커스 연동 PC 탭 전환을 갖춘 Full Space 모드로 전환할 수 있습니다
-- **App Window 모드·통합 작업 표시줄·점프 목록(`v0.4.0`)**: 고정된 작업 표시줄 앱과 실행 중인 창을 호버 툴팁이 있는 아이콘 그리드에 통합 표시합니다. 길게 누르거나 우클릭하면 Windows 기본 점프 목록이 자동 닫힘 플라이아웃으로 열리며, 시작/검색/빠른 설정, 비율 유지 리사이즈, 모니터 창 미표시 시 UAC/잠금 화면 임시 창을 지원합니다
-- **3OS 원격 `Lock PC` 및 연결 끊김 자동 잠금(`v0.4.0`)**: XR 제어 허브에서 Windows·macOS·Ubuntu Linux를 즉시 잠글 수 있으며, AR 전용/블랙아웃 중 예기치 않은 연결 끊김으로 물리 화면을 복구할 때 자동으로 화면을 잠급니다
+- **선택형 Full Space 공간 콕핏(`v0.4.1`)**: 기본 Home Space 공존 모드를 유지하면서, 부드러운 고개 돌림 투과(최대 12.5% 투명도, 정지 후 1.0초 유지)·2계층 배치 프리셋·6DoF 그룹 이동·추종 모드·포커스 연동 PC 탭 전환을 갖춘 Full Space 모드로 전환할 수 있습니다
+- **App Window 모드·통합 작업 표시줄·범용 팝업 오버레이(`v0.4.1`)**: 고정 앱과 실행 중인 창을 다중 창 배지 및 조작 가능한 호버 썸네일(`×` 닫기)이 있는 아이콘 그리드에 통합 표시합니다. 길게 누르거나 우클릭하면 Windows 기본 점프 목록이 칩 메뉴로 열리며, 온디맨드 GPU 오버레이로 우클릭 메뉴/드롭다운(`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), 작업 영역(`rcWork`) 자동 제한 및 드래그 후 복귀, `AURA View` 자체 창 캡처, 시작/검색/빠른 설정, UAC/잠금 임시 창을 지원합니다
+- **3OS 원격 `Lock PC` 및 연결 끊김 자동 잠금(`v0.4.1`)**: XR 제어 허브에서 Windows·macOS·Ubuntu Linux를 즉시 잠글 수 있으며, AR 전용/블랙아웃 중 예기치 않은 연결 끊김으로 물리 화면을 복구할 때 자동으로 화면을 잠급니다
 
 ## 구성 예시: 멀티 PC 공간 KVM
 

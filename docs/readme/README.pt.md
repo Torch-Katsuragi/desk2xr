@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
+  <img src="../assets/demo.gif" alt="Demonstração Desk2XR v0.4.1 no XREAL AURA: barra de tarefas unificada com miniaturas, janelas Windows flutuantes com redimensionamento ao vivo, desenho no Krita e cockpit com Windows 11, macOS e Ubuntu Linux" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -23,6 +23,9 @@ Um sistema de streaming multimonitor e multijanela de baixa latência de PCs Win
 
 Em vez de prendê-lo em um Full Space isolado, o Desk2XR permite posicionar monitores físicos, monitores virtuais e janelas individuais do Windows lado a lado com o YouTube XR, navegadores e outros aplicativos Android XR.
 
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1: janela flutuante do Krita ao lado do hub, Chrome e macOS no XREAL AURA" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR executando vários monitores do Windows ao lado do YouTube XR no XREAL AURA Home Space" width="100%">
 </p>
@@ -69,9 +72,9 @@ O Beta Fechado no Google Play (`Alpha`) tem **acesso imediato por autoinscriçã
 - **Áudio bidirecional sem driver extra**: Áudio do PC no XR via Windows 11 Process Loopback sem drivers virtuais (com limiter e mudo automático no PC) + microfone XR para o PC
 - **Prévia reversa `AURA View -> PC`, câmera virtual e mixer de 3 canais**: Transmita todo o espaço 3D ou um único app 2D (escolhido no diálogo padrão do `MediaProjection`, sem modo desenvolvedor) para uma janela GPU dedicada no Windows com gravação MP4+AAC sem recodificação (`F9` -> `Videos\Desk2XR`), câmera virtual do Windows 11 (`Desk2XR AURA Camera`), `Desk2XR Broadcast Mic` dedicado, saída `Spout2` para OBS / Discord / Zoom / Chrome / YouTube Studio, mixer visual de 3 canais com medidores VU ao vivo (`AURA App` incluindo áudio de outros PCs/Macs sem eco, `AURA Mic`, `PC Sound`) e sincronização automática de idioma com o headset
 - **Atualização remota do Host em 1 toque e 35 idiomas**: Detecte atualizações do host pela tela inicial do XR com verificação SHA-256, instalação e reconexão automática; ajustes em dois painéis em 35 idiomas e feedback integrado
-- **Cockpit espacial Full Space opcional (`v0.4.0`)**: Mantendo o Home Space como padrão, alterne quando quiser para o modo Full Space opcional com predefinições de 2 camadas, movimento em grupo 6DoF, modo seguir, transparência em movimento e troca de aba de host pelo foco
-- **Modo App Window, barra de tarefas unificada e Jump Lists (`v0.4.0`)**: Reúne apps fixados e janelas ativas em uma grade de ícones com tooltips; toque longo ou clique direito abre a Jump List nativa do Windows em um flyout recortado, além de Iniciar/Pesquisar/Configurações rápidas, redimensionamento proporcional e janela temporária de UAC/bloqueio
-- **Bloqueio remoto `Lock PC` nos 3 OS e autobloqueio ao desconectar (`v0.4.0`)**: Bloqueie PCs Windows, macOS e Ubuntu Linux pelo hub XR; se a conexão cair inesperadamente no modo AR-Only ou tela escura, a sessão é bloqueada automaticamente ao restaurar os monitores físicos
+- **Cockpit espacial Full Space opcional (`v0.4.1`)**: Mantendo o Home Space como padrão, alterne para o modo Full Space com transparência suavizada ao girar a cabeça (máx. 12,5%, espera de 1,0 s), predefinições de 2 camadas, movimento 6DoF em grupo, modo seguir e troca de aba pelo foco
+- **Modo App Window, barra unificada e sobreposição de menus (`v0.4.1`)**: Reúne apps fixados e janelas ativas com selos multijanela e miniaturas interativas (`×` fechar). Toque longo ou clique direito abre Jump Lists nativas; sobreposição GPU sob demanda exibe menus de contexto e listas suspensas (`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), limite em `rcWork`, captura de `AURA View`, Iniciar/Pesquisar/Configurações rápidas e janela temporária de UAC/bloqueio
+- **Bloqueio remoto `Lock PC` nos 3 OS e autobloqueio ao desconectar (`v0.4.1`)**: Bloqueie PCs Windows, macOS e Ubuntu Linux pelo hub XR; se a conexão cair inesperadamente no modo AR-Only ou tela escura, a sessão é bloqueada automaticamente ao restaurar os monitores físicos
 
 ## Exemplo de configuração: KVM espacial multi-PC
 

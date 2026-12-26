@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
+  <img src="../assets/demo.gif" alt="Desk2XR v0.4.1 演示（XREAL AURA）：统一任务栏悬停缩略图、Windows 应用窗口实时缩放、Krita 绘图及 Windows 11/macOS/Ubuntu Linux 空间座舱" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -23,6 +23,9 @@
 
 无需被锁定在封闭的 Full Space 环境中，Desk2XR 让您可以将 Windows 物理显示器、虚拟显示器以及独立应用窗口与 YouTube XR、浏览器和其他 Android XR 应用并排摆放。
 
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1：在 XREAL AURA 中将 Krita 应用窗口与统一任务栏、Chrome 及 macOS 并排悬浮" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="在 XREAL AURA Home Space 中与原生 YouTube XR 同屏运行多个 Windows 物理与虚拟显示器的 Desk2XR" width="100%">
 </p>
@@ -69,9 +72,9 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 - **免驱动双向音频**：通过 Windows 11 Process Loopback 无需安装虚拟声卡即可低延迟播放 PC 声音到 XR（带软限幅音量增益与 PC 自动静音），并将 XR 麦克风回传至 PC
 - **实时 `AURA画面→PC` 推流、虚拟摄像头与 3 通道混音器**：无需开发者模式，直接在标准 `MediaProjection` 弹窗中选择全屏或单个应用并推流至 Windows 专用 GPU 预览窗口。支持无重编码 MP4 + AAC 录制（`F9` → `Videos\Desk2XR`）、OBS / Discord / Zoom / Chrome / YouTube Studio 直接选用的 Windows 11 虚拟摄像头（`Desk2XR AURA Camera`）、专用 `Desk2XR Broadcast Mic`、`Spout2` 输出、带实时 VU 电平表的 3 通道可视化混音器（含防回声合并其他已连接 PC/Mac 音频的 `AURA 应用`、`AURA 麦克风`、`PC 声音`），并自动同步推流端 AURA 的界面语言
 - **XR 端一键更新 Windows 主机 & 35 种语言**：在 XR 首页自动检测主机新版并经 SHA-256 校验后一键更新重连；黑白双栏 Android 风格设置支持 35 种语言及内置本地化反馈表单
-- **可选 Full Space 空间座舱（`v0.4.0`）**：默认保持 Home Space 并存体验，按需切换至具备双层显示器/空间布局预设、6DoF 整体移动、跟随模式、移动半透明和焦点联动 PC 标签切换的 Full Space 模式
-- **App Window 模式、统一任务栏与跳转列表（`v0.4.0`）**：将固定任务栏应用与运行中窗口统一呈现在带悬停提示的图标网格中；长按或右键即可通过自动关闭的裁剪浮窗操作 Windows 原生跳转列表，并支持开始/搜索/快速设置、等比调整窗口大小及无显示器窗口时的 UAC/锁屏临时窗口
-- **三系统远程锁屏与断线安全自动锁屏（`v0.4.0`）**：可直接从 XR 控制面板锁定 Windows / macOS / Ubuntu Linux；在 AR 专属或物理屏熄灭模式下意外断线恢复屏幕时自动锁屏
+- **可选 Full Space 空间座舱（`v0.4.1`）**：默认保持 Home Space 并存体验，按需切换至具备平滑转头透视（最大 12.5% 透明度、停止后保持 1.0 秒）、双层布局预设、6DoF 整体移动、跟随模式和焦点联动 PC 标签切换的 Full Space 模式
+- **App Window 模式、统一任务栏与通用弹出叠加层（`v0.4.1`）**：将固定任务栏应用与运行中窗口统一呈现在带多窗口角标与可交互悬停缩略图（`×` 关闭）的图标网格中；长按或右键即可打开原生跳转列表卡片菜单，并通过按需 GPU 叠加层显示右键菜单/下拉框（`#32768`、Chromium/Electron、Qt、WinUI3、WebView2），支持工作区（`rcWork`）自动约束与拖动回弹、`AURA View` 自身窗口推流、开始/搜索/快速设置以及 UAC/锁屏临时窗口
+- **三系统远程锁屏与断线安全自动锁屏（`v0.4.1`）**：可直接从 XR 控制面板锁定 Windows / macOS / Ubuntu Linux；在 AR 专属或物理屏熄灭模式下意外断线恢复屏幕时自动锁屏
 
 ## 部署示例：多 PC 空间 KVM
 

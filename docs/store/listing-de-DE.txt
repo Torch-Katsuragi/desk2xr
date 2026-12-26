@@ -1,0 +1,31 @@
+Desk2XR ist eine Open-Source-Streaming-App mit geringer Latenz, die Monitore und einzelne App-Fenster von Windows 10/11, macOS und Ubuntu Linux direkt in den Android XR Home Space (z. B. XREAL AURA) bringt – inklusive optionalem Full-Space-Cockpit.
+
+Arbeiten Sie direkt neben YouTube XR, Browsern und anderen Android XR-Apps, ohne in eine isolierte Umgebung gesperrt zu sein.
+
+Schnellstart (3 Schritte):
+1. Laden Sie die kostenlose Begleit-App Desk2XR Host (Windows .exe / macOS .dmg / Ubuntu .deb) von GitHub Releases herunter:
+https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+2. Scannen Sie den QR-Code auf Ihrem PC mit der Kamera in Desk2XR.
+3. Tippen Sie auf eine Monitor-Vorschau oder ein Icon in der vereinten Taskleiste. Spätere Sitzungen verbinden sich automatisch.
+
+Verbindungsarten (Wi-Fi, Tailscale & USB-Kabel):
+- Wi-Fi / LAN / Tailscale: Kabelloses Streaming mit adaptiver Bitrate.
+- USB-Kabel: Automatische adb-reverse-Brücke (extrem geringe Latenz, auch ohne Wi-Fi nutzbar, keine separate ADB-Installation nötig).
+- Nahtloser Wechsel: USB-Kabel im Betrieb ein- oder ausstecken, ohne geöffnete Fenster zu schließen.
+
+Hauptfunktionen (v0.4.1):
+- Home-Space-Koexistenz & optionales Full-Space-Cockpit: Zweistufige Raum-Presets, 6DoF-Gruppenverschiebung, Follow-Modus und geglättete Kopf-Dreh-Transparenz (max. 12,5%, 1,0 s Haltezeit).
+- App-Window-Modus & vereinte Taskleiste: Angeheftete Apps und laufende Fenster mit Mehrfenster-Badges und interaktiven Hover-Thumbnails (× zum Schließen). Langes Drücken/Rechtsklick für native Sprunglisten, Start/Suche/Schnelleinstellungen, temporäre UAC-/Sperrbildschirm-Fenster, On-Demand-GPU-Overlay für Kontextmenüs/Dropdowns und automatische Arbeitsbereichs-Begrenzung (rcWork).
+- 3-OS-Raum-KVM: Steuern Sie Windows, macOS, Ubuntu Linux und XR-Apps mit einer Tastatur und Maus samt Copy-Paste von Text, Bildern und Dateien.
+- AV1 & 10-bit HEVC Streaming: Hardwarebeschleunigtes Encoding, Live-Codec-Wechsel und tiefschwarzes SDR-Rendering für optische Durchsicht-Displays.
+- Virtuelle Displays (MttVDD) & AR-Only-Modus: Bis zu 4 virtuelle Bildschirme, Live-Seitenverhältnis und Drag-and-Drop-Anordnung.
+- Bluetooth-Gamepad & Zwei-Wege-Audio: Xbox-360-Controller via ViGEmBus, treiberloses PC-Audio und XR-Mikrofonübertragung.
+- AURA View -> PC: Virtuelle Kamera, Broadcast-Mikrofon, 3-Kanal-Mixer und verlustfreie MP4-Aufnahme (F9) für OBS, Discord und Zoom.
+- Remote-Lock PC & Auto-Sperre: PCs aus XR sperren; bei Abbruch im AR-Only-Modus erfolgt eine automatische Sperre.
+- 35 Sprachen & Ein-Klick-Host-Updates: Ausschließlich lokaler Datenverkehr, keine Telemetrie, kein Konto.
+
+GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
+Downloads: https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+Feedback: https://github.com/Torch-Katsuragi/desk2xr/issues
+
+Hinweis: Erfordert die kostenlose Desktop-App Desk2XR Host.

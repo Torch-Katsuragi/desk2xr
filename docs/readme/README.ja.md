@@ -28,11 +28,14 @@ Full Space に閉じこもらず、YouTube XR やブラウザなど他の Androi
 </p>
 
 <p align="center">
-  <img src="../assets/demo.gif" alt="XREAL AURA の Home Space 上に Windows 11・Ubuntu・macOS を並列表示し、1組のキーマウで横断操作と画像・ファイル直接コピペを行う Desk2XR デモ" width="100%">
+  <img src="../assets/demo.gif" alt="Desk2XR v0.4.1 デモ（XREAL AURA）: 統合タスクバーのホバーサムネイル、フローティング App Window のリアルタイムリサイズ、Krita 描画、Windows 11・macOS・Ubuntu Linux 並列空間コックピット" width="100%">
 </p>
 <details>
 <summary>その他のスクリーンショット（QRペアリング・空間モニター配置）</summary>
 <br>
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1: XREAL AURA 上で統合タスクバーハブ・Chrome・macOS と並べて Krita の App Window を浮かべた様子" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="XREAL AURA の Home Space 上で YouTube XR と複数の Windows 物理・仮想モニターを同時表示する Desk2XR" width="100%">
 </p>
@@ -69,9 +72,9 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
 - **ドライバレス双方向音声**: Windows 11 Process Loopback により追加仮想オーディオドライバなしで PC 音声を XR へ配信（ソフトリミッター付き音量ブースト・PC 自動消音対応）、XR マイクの PC 転送にも対応
 - **`AURA画面→PC` 逆配信・仮想カメラ・3ch 音量ミキサー**: 開発者モード不要の標準 OS `MediaProjection` で配信範囲（画面全体・単一アプリ）を都度選び、Windows 専用 GPU プレビューウィンドウへ逆配信。無劣化 MP4 + AAC 直接録画（`F9` → `Videos\Desk2XR`）に加え、OBS / Discord / Zoom / Chrome / YouTube Studio からそのまま選べる Windows 11 仮想カメラ（`Desk2XR AURA Camera`）・配信用専用仮想マイク（`Desk2XR Broadcast Mic`）・`Spout2` 出力・3ch ビジュアル音量ミキサー（エコー防止付き他接続 PC/Mac 音声合流の `AURA アプリ音`・`AURA マイク`・`PC サウンド`、ライブ VU メーター付）・配信元 AURA の言語設定への UI 自動同期に対応
 - **AURA からのワンタップ PC 更新 ＆ 35 言語対応**: XR ホーム画面から Windows ホストの更新を検知して SHA-256 検証付きでワンタップ更新・自動再接続が可能。2ペイン Android 風モノクロ設定 UI・35 言語切替・言語別フィードバックフォームを備えます
-- **任意の Full Space 空間コックピット（`v0.4.0`）**: 従来の Home Space 同居を既定に保ったまま、必要に応じて 2 層モニタ/空間配置プリセット・6DoF 一括移動・追従モード・移動時透過・フォーカス連動 PC タブ切替を備えた Full Space モードへ切り替えられます
-- **App Window モード・統合タスクバー・ジャンプリスト（`v0.4.0`）**: タスクバーのピン留めアプリと起動中ウィンドウを白枠アイコン一覧＋ホバーツールチップで統合表示。長押し／右クリックで Windows 標準のジャンプリストを切り抜きポップアップで操作でき、スタート／検索／クイック設定、縦横比維持リサイズ、およびモニタ非表示時の UAC／ロック画面一時ウィンドウに対応します
-- **3OS リモート `Lock PC` ＆切断時自動ロック（`v0.4.0`）**: 接続中の Windows / macOS / Ubuntu Linux を XR コントロールハブから即ロック可能。AR専用モードや物理画面消灯中に予期せず切断された場合は、物理画面復元と同時に自動で端末をロックして放置時の覗き見を防ぎます
+- **任意の Full Space 空間コックピット（`v0.4.1`）**: 従来の Home Space 同居を既定に保ったまま、必要に応じて平滑化角速度ベースの首振り透過（最大 12.5%・停止後 1.0 秒保持）・2 層モニタ/空間配置プリセット・6DoF 一括移動・追従モード・フォーカス連動 PC タブ切替を備えた Full Space モードへ切り替えられます
+- **App Window モード・統合タスクバー・汎用ポップアップオーバーレイ（`v0.4.1`）**: タスクバーのピン留めアプリと起動中ウィンドウを白枠アイコン一覧＋複数窓バッジ＋操作可能ホバーサムネイル（`×` で閉じる）で統合表示。長押し／右クリックで Windows 標準のジャンプリストをチップメニュー表示し、オンデマンド GPU オーバーレイで各種右クリックメニュー／プルダウン（`#32768`・Chromium/Electron・Qt・WinUI3・WebView2）を描画。さらに作業領域（`rcWork`）自動クランプとドラッグ後スナップバック、`AURA View` の App Window 配信、スタート／検索／クイック設定、モニタ非表示時の UAC／ロック画面一時ウィンドウに対応します
+- **3OS リモート `Lock PC` ＆切断時自動ロック（`v0.4.1`）**: 接続中の Windows / macOS / Ubuntu Linux を XR コントロールハブから即ロック可能。AR専用モードや物理画面消灯中に予期せず切断された場合は、物理画面復元と同時に自動で端末をロックして放置時の覗き見を防ぎます
 
 ## 構成例：マルチ PC 空間 KVM
 

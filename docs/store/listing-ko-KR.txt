@@ -1,0 +1,31 @@
+Desk2XR은 Windows 10/11, macOS, Ubuntu Linux의 모니터와 개별 앱 창을 Android XR(XREAL AURA 등) Home Space에 독립된 공간 창으로 띄워 조작할 수 있는 오픈소스 저지연 PC 스트리밍 앱입니다.
+
+YouTube XR, 브라우저 등 다른 Android XR 앱과 나란히 작업할 수 있으며, 필요할 때는 선택형 Full Space 공간 콕핏으로 전환할 수 있습니다.
+
+빠른 시작 (3단계):
+1. GitHub Releases에서 무료 PC 동반 앱 Desk2XR Host(Windows .exe / macOS .dmg / Ubuntu .deb)를 설치하세요.
+https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+2. PC 화면의 페어링 QR 코드를 Desk2XR 카메라로 스캔하세요.
+3. 모니터 썸네일이나 통합 작업 표시줄 아이콘을 탭해 공간 창을 여세요. 이후 자동으로 다시 연결됩니다.
+
+연결 방식 (Wi-Fi · Tailscale · USB 유선):
+- Wi-Fi / LAN / Tailscale: 적응형 비트레이트로 무선 스트리밍.
+- USB 유선: 별도 ADB 설치 없이 초저지연 자동 유선 브리지(Wi-Fi 없는 환경 지원).
+- 무중단 전환: 스트리밍 중 USB를 연결/해제해도 창을 닫지 않고 자동 전환.
+
+주요 기능 (v0.4.1):
+- Home Space 공존 및 선택형 Full Space 콕핏: 2계층 배치 프리셋, 6DoF 그룹 이동, 추종 모드, 부드러운 고개 돌림 투과(최대 12.5%, 정지 후 1.0초 유지).
+- App Window 모드 및 통합 작업 표시줄: 고정 앱과 실행 중인 창을 다중 창 배지 및 조작 가능한 호버 썸네일(× 닫기)로 통합 표시. 길게 누르거나 우클릭해 Windows 점프 목록을 열고, 시작/검색/빠른 설정, UAC/잠금 임시 창, 우클릭/드롭다운 온디맨드 GPU 오버레이, 작업 영역(rcWork) 자동 제한을 지원합니다.
+- 3OS 멀티 KVM: 키보드/마우스 1세트로 Windows, macOS, Ubuntu, 네이티브 XR 앱을 넘나들며 텍스트·이미지·파일을 복사/붙여넣기.
+- AV1 및 10-bit HEVC 저지연 인코딩: 라이브 코덱 전환 및 광학 시스루용 순수 블랙 SDR 렌더링.
+- 가상 모니터(MttVDD) 및 AR 전용 모드: 최대 4개의 가상 디스플레이 생성, 실시간 비율 조정 및 드래그 배치.
+- Bluetooth 게임패드 및 양방향 오디오: ViGEmBus Xbox 360 컨트롤러 패스스루, 드라이버리스 PC 오디오 및 XR 마이크 전송.
+- AURA 화면→PC 전송: 가상 카메라, 전용 마이크, 3채널 믹서, F9 무손실 MP4 녹화로 OBS/Discord/Zoom 연동.
+- 3OS 원격 Lock PC 및 끊김 자동 잠금: 물리 화면을 끈 상태에서 연결이 끊기면 자동으로 PC를 잠금.
+- 35개 언어 UI 및 원탭 호스트 업데이트: 로컬 통신 전용, 텔레메트리·계정 없음.
+
+GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
+다운로드: https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+피드백: https://github.com/Torch-Katsuragi/desk2xr/issues
+
+※ PC에 무료 Desk2XR Host 설치가 필요합니다.

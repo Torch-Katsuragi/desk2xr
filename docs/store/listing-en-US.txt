@@ -1,30 +1,32 @@
-Desk2XR is an open-source, low-latency multi-monitor streaming app that brings your Windows 10/11 PC physical monitors, virtual displays, and individual app windows into Android XR Home Space (such as XREAL AURA) as independent spatial windows.
+Desk2XR is an open-source, low-latency PC streaming app that floats your Windows 10/11, macOS, and Ubuntu Linux displays and individual app windows inside Android XR Home Space (such as XREAL AURA) — with an optional Full Space spatial cockpit whenever you want maximum focus.
 
-Stay in Home Space alongside YouTube XR, web browsers, and other Android XR apps instead of being locked into an isolated Full Space mode.
+Stay in Home Space right alongside YouTube XR, browsers, and native Android XR apps instead of being locked into an isolated environment.
 
-How to Connect (4 Easy Steps):
-1. On your Windows 10/11 PC, download and run the free companion app "Desk2XR Host" (Desk2XR-Host-Setup-v*.exe installer or portable ZIP) from GitHub Releases:
+Quick Start (3 Easy Steps):
+1. Install the free Desk2XR Host companion app on your PC (Windows .exe, macOS .dmg, or Ubuntu .deb) from GitHub Releases:
 https://github.com/Torch-Katsuragi/desk2xr/releases/latest
-2. A pairing QR code appears on your PC screen (you can also regenerate a QR code anytime from the host window or system tray).
-3. Open Desk2XR on your XR device, tap "QR Pair", and scan the QR code with the camera.
-4. Tap any monitor thumbnail (or "Open All Monitors") to launch it in Home Space. Future connections happen automatically without typing IP addresses.
+2. Scan the pairing QR code displayed by Desk2XR Host using the camera inside Desk2XR.
+3. Tap any monitor thumbnail or app icon in the unified taskbar to spawn crisp spatial windows. Future sessions reconnect automatically.
 
-Connection Modes (Works over Both Wi-Fi and USB Wired):
-- Wi-Fi / LAN / Tailscale: Connect your PC and XR device to the same network for wireless streaming (Tailscale remote connections are also supported).
-- USB Wired (Ultra-low latency, up to 200 Mbps, works even without Wi-Fi): Enable "USB Debugging" in Android Developer Options, connect a USB cable to your PC, and accept the prompt once. Desk2XR Host establishes the wired bridge automatically without requiring a separate ADB installation on the PC.
-- Automatic Seamless Handover: Plugging in a USB cable during a Wi-Fi session upgrades the stream to USB wired automatically; unplugging it falls back to Wi-Fi without closing your open windows.
+Connectivity (Wi-Fi, Tailscale & USB Wired):
+- Wi-Fi / LAN / Tailscale: Wireless streaming across your local network or Tailscale VPN with adaptive bitrate.
+- USB Wired: Automatic adb reverse bridge (ultra-low latency, works even without Wi-Fi) with no separate ADB install required on Windows.
+- Seamless Handover: Plug or unplug USB mid-session without closing your floating windows.
 
-Key Features:
-- Home Space Multi-Window Coexistence: Place each PC monitor or app window as a separate spatial window
-- Virtual Displays & AR-Only Mode: Integrates with Virtual Display Driver (MttVDD) for up to 4 virtual screens with physical monitors turned off, plus drag-and-drop monitor layout rearrangement from XR
-- 10-bit HEVC (Main10) 60/72fps Low-Latency Streaming: NVIDIA NVENC D3D11 zero-copy with Media Foundation fallback
-- Multi-Touch, Mouse & PC Input-to-XR Bridge: 10-point multi-touch / mouse toggle, Bluetooth keyboard support, plus temporary PC mouse & physical keyboard (Windows IME conversion) forwarding ("PC Input -> XR") across native XR apps and streamed PC monitors with two-way text & image clipboard sync (including zero-touch XR screenshot-to-PC clipboard sync)
-- Two-Way Audio: PC audio playback on XR with volume boost and auto-mute PC, plus XR mic forwarding to PC
-- 35-Language UI Support: Auto-detects OS locale with manual switching
+Key Features (v0.4.1):
+- Home Space Coexistence + Optional Full Space Cockpit: Keep PC screens alongside native XR apps, or toggle into Full Space with two-layer presets, 6DoF group movement, follow mode, and smoothed head-turn passthrough (12.5% max transparency, 1.0s hold).
+- App Window Mode & Unified Taskbar: Browse pinned taskbar apps and running PC windows in one clean icon grid with multi-window badges and interactive hover thumbnails (close apps directly with x). Long-press or right-click for native Windows Jump Lists, plus Start/Search/Quick Settings flyouts, temporary UAC/Lock windows, work-area (rcWork) auto-clamp, and on-demand GPU overlays for context menus and dropdowns.
+- Multi-OS Spatial KVM: Steer Windows 11, macOS, Ubuntu Linux, and native XR apps from one keyboard and mouse with two-way text, image, and file copy-paste.
+- AV1 & 10-bit HEVC Low-Latency Streaming: Hardware-accelerated NVENC / Media Foundation / VideoToolbox encoding with live codec switching and pure-black SDR rendering for optical see-through displays.
+- Virtual Displays (MttVDD) & AR-Only Mode: Create up to 4 virtual screens, reshape live aspect ratios (including ultrawide and portrait), and rearrange layouts via drag-and-drop.
+- Bluetooth Gamepad & Two-Way Audio: Forward Bluetooth controllers as Xbox 360 gamepads (ViGEmBus), stream driverless PC audio with volume boost, and forward your XR mic.
+- AURA View -> PC, Virtual Camera & 3-Ch Audio Mixer: Preview, record lossless MP4 (F9), or send your XR view straight to OBS, Discord, Zoom, or YouTube Studio.
+- 3-OS Remote Lock PC & Safety Auto-Lock: Lock connected workstations from XR, with automatic lock on unexpected disconnects when physical screens are hidden.
+- 35-Language UI & One-Tap Host Updates: Local-only traffic, zero telemetry, zero accounts.
 
-Open Source, Downloads & Support:
-- GitHub Repository (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
-- Windows Host Downloads: https://github.com/Torch-Katsuragi/desk2xr/releases/latest
-- Bug Reports & Feedback: https://github.com/Torch-Katsuragi/desk2xr/issues
+Open Source & Support:
+- GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
+- Releases: https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+- Issues & Feedback: https://github.com/Torch-Katsuragi/desk2xr/issues
 
-Note: Requires the free Desk2XR Host companion app on your Windows 10/11 PC.
+Note: Requires the free Desk2XR Host companion app on your PC.

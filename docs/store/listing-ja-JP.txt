@@ -1,30 +1,32 @@
-Desk2XR は、Android XR（XREAL AURA 等）の Home Space 上に Windows 10/11 PC の物理モニター・仮想モニター・個別アプリウィンドウを独立した空間ウィンドウとして並べて操作できるオープンソースの低遅延マルチモニター配信アプリです。
+Desk2XR は、Windows 10/11・macOS・Ubuntu Linux の物理モニター、仮想モニター、個別アプリウィンドウを Android XR（XREAL AURA 等）の Home Space 上に独立した空間ウィンドウとして並べて操作できるオープンソースの低遅延 PC 配信アプリです。
 
-Full Space に閉じこもらず、YouTube XR やブラウザなど他の Android XR アプリと同居しながらマルチモニター作業や PC ゲームプレイが行えます。
+YouTube XR やブラウザなど他の Android XR アプリと同居しながら作業でき、集中したいときは任意の Full Space 空間コックピットにも切り替えられます。
 
-【接続方法（かんたん4ステップ）】
-1. Windows 10/11 PC で GitHub Releases から無料のコンパニオンアプリ「Desk2XR Host」（インストーラー Desk2XR-Host-Setup-v*.exe またはポータブル ZIP）をダウンロードして起動します。
+【かんたん 3 ステップ導入】
+1. GitHub Releases から PC 用コンパニオンアプリ「Desk2XR Host」（Windows .exe / macOS .dmg / Ubuntu .deb）を導入します。
 https://github.com/Torch-Katsuragi/desk2xr/releases/latest
-2. PC 画面にペアリング用の QR コードが表示されます（ペアリング済みでもホスト画面やタスクトレイからいつでも再発行可能）。
-3. XR 端末で Desk2XR を開き、「QRペアリング」をタップして PC 画面の QR コードをカメラで読み取ります。
-4. 画面構成のサムネイルが表示されたら、開きたいモニターをタップ（または「全モニターを展開」）すると Home Space に画面が出現します。2回目以降は IP アドレス入力なしで自動再接続されます。
+2. PC 画面に表示されたペアリング QR コードを XR アプリのカメラで読み取ります。
+3. モニター一覧や統合タスクバーのアイコンをタップして空間ウィンドウを展開します。2 回目以降は自動接続されます。
 
-【接続方式：Wi-Fi 無線・USB 有線の両対応】
-- Wi-Fi / LAN / Tailscale 接続: PC と XR 端末を同じネットワークに接続するだけで無線ストリーミングが可能です（Tailscale 経由の接続にも対応）。
-- USB 有線接続（超低遅延・最大 200Mbps 高画質・Wi-Fi 環境なしでも動作）: XR 端末の開発者向けオプションで「USB デバッグ」を ON にして PC と USB ケーブルで接続し、初回確認ダイアログを許可するだけで Desk2XR Host が自動的に有線ブリッジを確立します（PC 側への別途 ADB 導入は不要）。
-- 自動シームレス切替: Wi-Fi 利用中に USB ケーブルを挿せば自動で USB 有線へ昇格し、抜けばウィンドウを閉じずに Wi-Fi へ自動復帰します。
+【接続方式】
+- Wi-Fi / LAN / Tailscale: 同一ネットワークや Tailscale 経由でアダプティブビットレート配信。
+- USB 有線: 別途 ADB 導入不要の自動有線ブリッジ（超低遅延・Wi-Fi なし環境でも動作）。
+- シームレス切替: 作業中に USB を抜き差ししてもウィンドウを閉じずに無線・有線を自動移行。
 
-【主な機能】
-- Home Space マルチウィンドウ共存: PC の各モニターやウィンドウを個別の XR ウィンドウとして並列配置
-- 仮想モニター & AR 専用モード: Virtual Display Driver (MttVDD) 連携で物理モニターを消灯したまま最大 4 枚の仮想画面を展開、XR 側のサムネイルをドラッグして PC モニターの縦横レイアウト変更も可能
-- 10-bit HEVC (Main10) 60/72fps 低遅延配信: NVIDIA NVENC D3D11 ゼロコピー / Media Foundation 対応
-- マルチタッチ・マウス・PC操作のXR取り込み: 10点マルチタッチ / マウス切替、Bluetooth キーボード対応、さらに PC のマウスと物理キーボード入力（Windows IME 変換含む）をそのまま XR 空間へ転送してシームレスに行き来できる「PC操作→XR」機能 & 双方向テキスト・画像クリップボード連携（XR側で撮影したスクリーンショットのPCクリップボード自動コピー対応）
-- 双方向音声: PC 音声の XR 再生・音量ブースト・PC 自動消音、XR マイクの PC 転送
-- 35 言語 UI 対応: OS 言語の自動判定および手動切替に対応
+【主な機能（v0.4.1）】
+- Home Space 共存と任意の Full Space 空間コックピット: 2 層配置プリセット、6DoF 一括移動、追従モード、首振り時の平滑化透過（最大 12.5%、停止後 1.0 秒保持）に対応。
+- App Window モード・統合タスクバー: ピン留めアプリと起動中ウィンドウを複数窓バッジ・操作可能ホバーサムネイル（× で閉じる）付きアイコン一覧に統合。長押し／右クリックで Windows 標準ジャンプリスト表示、スタート／検索／クイック設定、UAC／ロック画面の一時表示、右クリックメニュー・プルダウンのオンデマンド GPU オーバーレイ、作業領域（rcWork）自動クランプに対応。
+- 3OS 横断キーマウ・クリップボード: 1 組のキーボードとマウスで Windows・macOS・Ubuntu・XR アプリを横断操作し、テキスト・画像・ファイルを直接コピペ。
+- AV1 / 10-bit HEVC 低遅延配信: ハードウェアエンコード、配信中コーデック切替、光学シースルー向け純黒保持表示に対応。
+- 仮想モニター & AR 専用モード: MttVDD 連携で最大 4 枚の仮想画面を展開し、縦横比変更やドラッグ配置にも対応。
+- Bluetooth ゲームパッド & 双方向音声: ViGEmBus 経由の Xbox 360 パッド転送、ドライバレス音声配信、XR マイク転送に対応。
+- AURA 画面→PC 逆配信: 仮想カメラ・専用マイク・3ch ライブ VU ミキサー・F9 無劣化 MP4 録画で OBS / Discord / Zoom 連携。
+- 3OS リモート Lock PC & 切断時自動ロック: 画面消灯中や AR 専用モードで予期せず切断された際は自動で PC をロック。
+- 35 言語 UI & ワンタップ PC 更新: 通信はローカル完結、テレメトリ・アカウント登録なし。
 
 【オープンソース・ダウンロード・サポート】
-- GitHub リポジトリ (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
-- Windows PC 用 Desk2XR Host ダウンロード: https://github.com/Torch-Katsuragi/desk2xr/releases/latest
-- 不具合報告・フィードバック: https://github.com/Torch-Katsuragi/desk2xr/issues
+- GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
+- ダウンロード: https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+- 不具合報告・要望: https://github.com/Torch-Katsuragi/desk2xr/issues
 
-※本アプリのご利用には、Windows 10/11 PC 側に無料の Desk2XR Host のインストールが必要です。
+※ご利用には PC 側への無料 Desk2XR Host 導入が必要です。

@@ -1,0 +1,31 @@
+Desk2XR 是一款开源低延迟 PC 串流应用，可将 Windows 10/11、macOS 和 Ubuntu Linux 的物理显示器、虚拟屏幕及单个应用窗口作为独立空间窗口悬浮在 Android XR（如 XREAL AURA）的 Home Space 中，并支持按需切换至可选的 Full Space 空间座舱。
+
+无需被锁在封闭空间内，可与 YouTube XR、浏览器和其他 Android XR 应用同屏并行使用。
+
+快速上手（3 步）：
+1. 从 GitHub Releases 安装免费的电脑端配套应用 Desk2XR Host（Windows .exe / macOS .dmg / Ubuntu .deb）：
+https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+2. 在 Desk2XR 中扫码配对电脑端显示的二维码。
+3. 点击显示器缩略图或统一任务栏中的应用图标即可展开空间窗口，后续自动重连。
+
+连接方式（Wi-Fi / Tailscale / USB 有线）：
+- Wi-Fi / 局域网 / Tailscale：支持自适应码率无线串流。
+- USB 有线：自动建立 adb reverse 有线桥接（超低延迟、无 Wi-Fi 环境也能用，无需额外安装 ADB）。
+- 无缝切换：使用途中插拔 USB 线不会关闭已打开的空间窗口。
+
+核心功能（v0.4.1）：
+- Home Space 并存与可选 Full Space 座舱：支持双层布局预设、6DoF 整体移动、跟随模式及平滑转头透视（最大 12.5% 透明度，停止后保持 1.0 秒）。
+- App Window 模式与统一任务栏：在一个图标网格中汇集固定应用与运行中窗口，带多窗口角标和可交互悬停缩略图（点 × 关闭）。长按或右键打开原生跳转列表，支持开始/搜索/快速设置浮窗、UAC/锁屏临时窗口、右键菜单与下拉框按需 GPU 叠加层，以及工作区（rcWork）自动边界限制。
+- 三系统空间 KVM：一套键鼠无缝控制 Windows、macOS、Ubuntu 和原生 XR 应用，支持跨系统直接复制粘贴文本、图片与文件。
+- AV1 与 10-bit HEVC 低延迟推流：硬件加速编码、在线切换编码器及光学透视纯黑保持渲染。
+- 虚拟显示器（MttVDD）与 AR 专属模式：最多创建 4 块虚拟屏，支持实时比例调整与拖拽布局。
+- 蓝牙手柄与双向音频：通过 ViGEmBus 映射为 Xbox 360 手柄，无驱动系统音频回传与 XR 麦克风转发。
+- AURA 画面→PC：虚拟摄像头、广播麦克风、3 通道实时音量混音器与 F9 无损 MP4 录制，直连 OBS/Discord/Zoom。
+- 三系统远程锁屏与断线自动锁屏：物理屏幕熄灭状态下意外断线恢复屏幕时自动锁定电脑。
+- 35 种语言 UI 与一键更新主机：全本地传输，零遥测、零账号。
+
+GitHub（GPL-3.0-or-later）：https://github.com/Torch-Katsuragi/desk2xr
+下载：https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+反馈：https://github.com/Torch-Katsuragi/desk2xr/issues
+
+注：需在电脑端安装免费的 Desk2XR Host。

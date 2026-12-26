@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
+  <img src="../assets/demo.gif" alt="Demo de Desk2XR v0.4.1 en XREAL AURA: barra de tareas unificada con vista previa, ventanas de Windows flotantes con cambio de tamaño en vivo, dibujo en Krita y cabina con Windows 11, macOS y Ubuntu Linux" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -23,6 +23,9 @@ Un sistema de transmisión multimonitor y multiventana de baja latencia desde PC
 
 En lugar de aislarte en un entorno Full Space cerrado, Desk2XR permite colocar pantallas físicas, pantallas virtuales y ventanas de aplicaciones de Windows junto a YouTube XR, navegadores y cualquier otra app de Android XR.
 
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1: ventana flotante de Krita junto al panel unificado, Chrome y macOS en XREAL AURA" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR ejecutando varios monitores de Windows junto a YouTube XR en XREAL AURA Home Space" width="100%">
 </p>
@@ -69,9 +72,9 @@ La beta cerrada en Google Play (`Alpha`) es **de acceso inmediato y autoservicio
 - **Audio bidireccional sin controladores extra**: Audio del PC en XR mediante Windows 11 Process Loopback sin instalar drivers virtuales (con limitador de ganancia y silencio automático en PC) y envío del micrófono XR al PC
 - **Vista inversa `AURA View -> PC`, cámara virtual y mezclador de 3 canales**: Transmite todo el espacio 3D o una sola app 2D (desde el diálogo estándar `MediaProjection`, sin modo desarrollador) a una ventana GPU dedicada en Windows con grabación MP4+AAC sin recodificar (`F9` -> `Videos\Desk2XR`), cámara virtual de Windows 11 (`Desk2XR AURA Camera`), `Desk2XR Broadcast Mic` dedicado, salida `Spout2` para OBS / Discord / Zoom / Chrome / YouTube Studio, mezclador visual de 3 canales con vúmetros en vivo (`AURA App` incluyendo audio de otros PC/Mac sin eco, `AURA Mic`, `PC Sound`) y sincronización automática del idioma del visor
 - **Actualización remota del Host en un toque y 35 idiomas**: Detecta nuevas versiones del host desde el inicio XR, verifica SHA-256, instala y reconecta con un toque; ajustes de dos paneles en 35 idiomas con formulario de comentarios integrado
-- **Cabina espacial Full Space opcional (`v0.4.0`)**: Manteniendo Home Space por defecto, cambia cuando quieras a un modo Full Space opcional con presets de 2 niveles, movimiento de grupo 6DoF, modo seguimiento, transparencia en movimiento y cambio de pestaña de host según el foco
-- **Modo App Window, barra de tareas unificada y Jump Lists (`v0.4.0`)**: Reúne las apps ancladas y ventanas activas en una cuadrícula de iconos con tooltips; mantén pulsado o haz clic derecho para abrir la Jump List nativa de Windows en una ventana flotante recortada, con Inicio/Búsqueda/Ajustes rápidos, redimensionado proporcional y ventana temporal de UAC/bloqueo
-- **Bloqueo remoto `Lock PC` en 3 OS y autobloqueo por desconexión (`v0.4.0`)**: Bloquea equipos Windows, macOS y Ubuntu Linux desde el panel XR; si se pierde la conexión en modo AR-Only o pantalla negra, al restaurar los monitores físicos se bloquea la sesión automáticamente
+- **Cabina espacial Full Space opcional (`v0.4.1`)**: Manteniendo Home Space por defecto, cambia a un modo Full Space opcional con transparencia suavizada al girar la cabeza (máx. 12,5%, espera de 1,0 s), presets de 2 niveles, movimiento 6DoF en grupo, modo seguimiento y cambio de pestaña según el foco
+- **Modo App Window, barra unificada y superposición de menús (`v0.4.1`)**: Reúne apps ancladas y ventanas activas con insignias multiventana y miniaturas interactivas (`×` cerrar). Pulsación larga o clic derecho abre Jump Lists nativas; una superposición GPU bajo demanda muestra menús contextuales y desplegables (`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), límite en `rcWork`, captura de `AURA View`, Inicio/Búsqueda/Ajustes rápidos y ventana temporal de UAC/bloqueo
+- **Bloqueo remoto `Lock PC` en 3 OS y autobloqueo por desconexión (`v0.4.1`)**: Bloquea equipos Windows, macOS y Ubuntu Linux desde el panel XR; si se pierde la conexión en modo AR-Only o pantalla negra, al restaurar los monitores físicos se bloquea la sesión automáticamente
 
 ## Ejemplo de configuración: KVM espacial multi-PC
 

@@ -1,0 +1,31 @@
+Desk2XR est une application open source à faible latence qui affiche les écrans et fenêtres d'applications Windows 10/11, macOS et Ubuntu Linux directement dans le Home Space d'Android XR (ex. XREAL AURA), avec un cockpit Full Space optionnel.
+
+Restez aux côtés de YouTube XR, de vos navigateurs et des autres applications Android XR au lieu d'être enfermé dans un espace isolé.
+
+Démarrage rapide (3 étapes) :
+1. Installez l'application compagnon gratuite Desk2XR Host (Windows .exe / macOS .dmg / Ubuntu .deb) depuis GitHub Releases :
+https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+2. Scannez le QR code affiché sur votre PC avec la caméra dans Desk2XR.
+3. Touchez un écran ou une icône de la barre des tâches unifiée pour ouvrir vos fenêtres. Les sessions suivantes se reconnectent automatiquement.
+
+Connexions (Wi-Fi, Tailscale et USB) :
+- Wi-Fi / LAN / Tailscale : Diffusion sans fil avec débit adaptatif.
+- Câble USB : Pont adb reverse automatique (latence ultra-faible, fonctionne sans Wi-Fi, sans installer ADB séparément).
+- Bascule fluide : Branchez ou débranchez le câble USB sans fermer vos fenêtres ouvertes.
+
+Fonctionnalités clés (v0.4.1) :
+- Coexistence Home Space + cockpit Full Space optionnel : Préréglages à 2 niveaux, déplacement 6DoF groupé, mode suivi et transparence lissée lors des rotations de tête (max 12,5%, pause 1,0 s).
+- Mode App Window et barre unifiée : Applications épinglées et fenêtres actives avec badges multi-fenêtres et miniatures interactives (× pour fermer). Appui long/clic droit pour les Jump Lists natives, Démarrer/Rechercher/Paramètres rapides, fenêtres temporaires UAC/verrouillage, superposition GPU pour menus contextuels/listes déroulantes et recadrage automatique rcWork.
+- KVM spatial 3 OS : Pilotez Windows, macOS, Ubuntu Linux et les apps XR avec un seul clavier/souris et copier-coller de texte, images et fichiers.
+- AV1 et HEVC 10 bits : Encodage matériel, changement de codec en direct et rendu noir pur pour écrans optiques transparents.
+- Écrans virtuels (MttVDD) et mode AR seul : Jusqu'à 4 écrans virtuels, ratio dynamique et réorganisation par glisser-déposer.
+- Manette Bluetooth et audio bidirectionnel : Manette Xbox 360 via ViGEmBus, audio PC sans pilote et micro XR.
+- AURA View -> PC : Caméra virtuelle, micro dédié, mixeur 3 canaux et enregistrement MP4 (F9) pour OBS, Discord et Zoom.
+- Lock PC distant et verrouillage auto : Verrouillez vos PC depuis XR, avec verrouillage automatique si la connexion coupe en mode AR seul.
+- 35 langues et mise à jour hôte en un clic : Trafic strictement local, zéro télémétrie, zéro compte.
+
+GitHub (GPL-3.0-or-later) : https://github.com/Torch-Katsuragi/desk2xr
+Téléchargements : https://github.com/Torch-Katsuragi/desk2xr/releases/latest
+Support : https://github.com/Torch-Katsuragi/desk2xr/issues
+
+Remarque : Nécessite l'application gratuite Desk2XR Host sur votre PC.

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR demo in Android XR Home Space: Windows 11, Ubuntu Linux, and macOS side-by-side with 1 keyboard and mouse and direct cross-OS image and file copy-paste" width="100%">
+  <img src="../assets/demo.gif" alt="Démo Desk2XR v0.4.1 sur XREAL AURA : barre des tâches unifiée avec aperçus au survol, fenêtres Windows flottantes redimensionnées en direct, dessin Krita et cockpit Windows 11, macOS et Ubuntu Linux" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -23,6 +23,9 @@ Un système de streaming multi-écran et multi-fenêtre à faible latence pour P
 
 Au lieu de vous enfermer dans un Full Space isolé, Desk2XR place vos écrans physiques Windows, écrans virtuels et fenêtres d'applications côte à côte avec YouTube XR, le navigateur et toute autre application Android XR.
 
+<p align="center">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1 : fenêtre Krita flottante aux côtés du hub, de Chrome et de macOS dans XREAL AURA" width="100%">
+</p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR exécutant plusieurs moniteurs Windows aux côtés de YouTube XR dans XREAL AURA Home Space" width="100%">
 </p>
@@ -69,9 +72,9 @@ La bêta fermée Google Play (`Alpha`) est **en libre-service immédiat** — au
 - **Audio bidirectionnel sans pilote tiers** : Audio du PC diffusé via Windows 11 Process Loopback sans pilote audio virtuel (limiteur doux et coupure auto du son PC) + micro XR vers le PC
 - **Aperçu inversé `AURA View -> PC`, caméra virtuelle & mixeur 3 canaux**: Diffusez tout l'espace 3D ou une application 2D unique (via la boîte de dialogue `MediaProjection` standard, sans mode développeur) vers une fenêtre GPU dédiée sous Windows avec enregistrement MP4+AAC sans réencodage (`F9` -> `Videos\Desk2XR`), caméra virtuelle Windows 11 (`Desk2XR AURA Camera`), `Desk2XR Broadcast Mic` dédié, sortie `Spout2` pour OBS / Discord / Zoom / Chrome / YouTube Studio, mixeur audio visuel 3 canaux avec VU-mètres en direct (`AURA App` incluant l'audio des autres PC/Mac connectés sans écho, `AURA Mic`, `PC Sound`) et synchronisation automatique de la langue avec le casque
 - **Mise à jour distante de l'hôte en un tap & 35 langues** : Détectez les mises à jour Windows Host depuis l'accueil XR avec vérification SHA-256 et reconnexion automatique ; interface Android à deux panneaux en 35 langues et formulaire de retour intégré
-- **Cockpit spatial Full Space optionnel (`v0.4.0`)** : En plus du mode Home Space par défaut, basculez à tout moment vers un mode Full Space optionnel avec préréglages à 2 niveaux, déplacement de groupe 6DoF, mode suivi, transparence en mouvement et changement d'onglet hôte selon le focus
-- **Mode App Window, barre des tâches unifiée & listes de raccourcis (`v0.4.0`)** : Affiche ensemble les applications épinglées et les fenêtres actives dans une grille d'icônes avec infobulles ; un appui long ou clic droit ouvre le menu natif Windows dans une fenêtre détachée à fermeture automatique, avec Démarrer/Rechercher/Paramètres rapides, redimensionnement proportionnel et fenêtre temporaire UAC/verrouillage
-- **Verrouillage `Lock PC` distant 3 OS & verrouillage auto sur déconnexion (`v0.4.0`)** : Verrouillez vos PC Windows, macOS ou Ubuntu Linux depuis le hub XR ; en cas de déconnexion imprévue en mode AR uniquement ou écran noir, la restauration des écrans physiques verrouille automatiquement la session
+- **Cockpit spatial Full Space optionnel (`v0.4.1`)** : En plus du mode Home Space par défaut, basculez vers un cockpit Full Space avec transparence lissée lors des rotations de tête (max 12,5%, pause 1,0 s), préréglages à 2 niveaux, déplacement 6DoF groupé, mode suivi et changement d'onglet selon le focus
+- **Mode App Window, barre des tâches unifiée & superposition popup (`v0.4.1`)** : Regroupe applications épinglées et fenêtres actives avec badges multi-fenêtres et miniatures interactives (`×` fermer). Appui long/clic droit pour les Jump Lists natives en puces ; superposition GPU à la demande pour menus contextuels et listes déroulantes (`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), recadrage dans `rcWork`, capture de la fenêtre `AURA View`, Démarrer/Rechercher/Paramètres rapides et fenêtre temporaire UAC/verrouillage
+- **Verrouillage `Lock PC` distant 3 OS & verrouillage auto sur déconnexion (`v0.4.1`)** : Verrouillez vos PC Windows, macOS ou Ubuntu Linux depuis le hub XR ; en cas de déconnexion imprévue en mode AR uniquement ou écran noir, la restauration des écrans physiques verrouille automatiquement la session
 
 ## Exemple de configuration : KVM spatial multi-PC
 
