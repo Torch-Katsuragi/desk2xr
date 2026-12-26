@@ -1122,6 +1122,67 @@ object HostDisplayProfileStore {
         writeHostConfigsList(context, hostKey, next)
     }
 
+    @Synchronized
+    fun overwriteManualConfigPreset(
+        context: Context,
+        hostKey: String,
+        configId: String,
+        arOnlyMode: Boolean,
+        monitors: List<MonitorItem>,
+        openMonitorIds: List<String>,
+        seedAutosaveSpatial: SpatialLayoutPreset? = null,
+    ): HostMonitorConfigPreset? {
+        if (hostKey.isEmpty() || configId.isEmpty() || configId == AUTOSAVE_CONFIG_ID || monitors.isEmpty()) return null
+        val existing = listHostConfigPresets(context, hostKey).toMutableList()
+        val idx = existing.indexOfFirst { !it.isAutosave && it.configId == configId }
+        if (idx < 0) return null
+        val cur = existing[idx]
+        val liveIdSet = monitors.map { it.id }.toSet()
+        val effectiveOpen = openMonitorIds.filter { it in liveIdSet }.distinct().ifEmpty { monitors.map { it.id } }
+        val now = System.currentTimeMillis()
+        val nextSpatials = if (seedAutosaveSpatial != null && seedAutosaveSpatial.panels.isNotEmpty()) {
+            val autoEntry = seedAutosaveSpatial.copy(
+                layoutId = AUTOSAVE_LAYOUT_ID,
+                isAutosave = true,
+                updatedAtMs = now,
+            )
+            sortSpatialLayouts(
+                cur.spatialLayouts.filterNot { it.isAutosave || it.layoutId == AUTOSAVE_LAYOUT_ID } + autoEntry
+            )
+        } else {
+            cur.spatialLayouts
+        }
+        val updated = cur.copy(
+            arOnlyMode = arOnlyMode,
+            allMonitors = toMonitorBoxes(monitors),
+            virtualMonitors = toSavedVirtualSpecs(context, hostKey, monitors),
+            layoutPositions = monitors.map { MonitorPositionSpec(it.id, it.x, it.y) },
+            openMonitorIds = effectiveOpen,
+            updatedAtMs = now,
+            spatialLayouts = nextSpatials,
+        )
+        existing[idx] = updated
+        writeHostConfigsList(context, hostKey, existing)
+        return updated
+    }
+
+    @Synchronized
+    fun renameManualConfigPreset(
+        context: Context,
+        hostKey: String,
+        configId: String,
+        newName: String,
+    ): Boolean {
+        val trimmed = newName.trim()
+        if (hostKey.isEmpty() || configId.isEmpty() || configId == AUTOSAVE_CONFIG_ID || trimmed.isEmpty()) return false
+        val existing = listHostConfigPresets(context, hostKey).toMutableList()
+        val idx = existing.indexOfFirst { !it.isAutosave && it.configId == configId }
+        if (idx < 0) return false
+        existing[idx] = existing[idx].copy(name = trimmed, updatedAtMs = System.currentTimeMillis())
+        writeHostConfigsList(context, hostKey, existing)
+        return true
+    }
+
     fun matchesLiveConfig(
         preset: HostMonitorConfigPreset,
         st: DisplayState?,
@@ -1262,6 +1323,34 @@ object HostDisplayProfileStore {
             }
         }
         writeHostConfigsList(context, hostKey, existing)
+    }
+
+    @Synchronized
+    fun renameSpatialLayoutPreset(
+        context: Context,
+        hostKey: String,
+        configId: String,
+        layoutId: String,
+        newName: String,
+    ): Boolean {
+        val trimmed = newName.trim()
+        if (hostKey.isEmpty() || configId.isEmpty() || layoutId.isEmpty() ||
+            layoutId == AUTOSAVE_LAYOUT_ID || trimmed.isEmpty()
+        ) {
+            return false
+        }
+        val existing = listHostConfigPresets(context, hostKey).toMutableList()
+        val cIdx = existing.indexOfFirst { it.configId == configId }
+        if (cIdx < 0) return false
+        val c = existing[cIdx]
+        val lIdx = c.spatialLayouts.indexOfFirst { !it.isAutosave && it.layoutId == layoutId }
+        if (lIdx < 0) return false
+        val now = System.currentTimeMillis()
+        val nextSpatials = c.spatialLayouts.toMutableList()
+        nextSpatials[lIdx] = nextSpatials[lIdx].copy(name = trimmed, updatedAtMs = now)
+        existing[cIdx] = c.copy(spatialLayouts = sortSpatialLayouts(nextSpatials))
+        writeHostConfigsList(context, hostKey, existing)
+        return true
     }
 
     fun findLatestAutosaveSpatialLayout(

@@ -1,5 +1,7 @@
 package com.k_root.desk2xr
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,10 +14,13 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.SoundEffectConstants
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -29,6 +34,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.hypot
 
 internal class HostPickerDialog(
     private val activity: AppCompatActivity,
@@ -602,6 +609,272 @@ internal class WirelessAdbPairingDialog(
     }
 }
 
+private class XrPresetCardScrollView(context: Context) : ScrollView(context) {
+    private val scrollSlopPx = context.dpPx(28).toFloat()
+    private var downY = 0f
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = ev.y
+                return super.onInterceptTouchEvent(ev)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val isMouse = ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                    (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+                if (!isMouse && abs(ev.y - downY) < scrollSlopPx) {
+                    return false
+                }
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+}
+
+@SuppressLint("ClickableViewAccessibility")
+private fun attachXrPresetCardGestures(
+    activity: AppCompatActivity,
+    targetView: View,
+    allowMenu: Boolean,
+    onTap: () -> Unit,
+    onOpenMenu: () -> Unit,
+) {
+    val longPressSlopPx = activity.dpPx(28).toFloat()
+    val tapSlopPx = activity.dpPx(24).toFloat()
+    val longPressMs = 460L
+    var downRawX = 0f
+    var downRawY = 0f
+    var gestureActive = false
+    var longPressFired = false
+    var movedTap = false
+    var movedHold = false
+    val longPressRunnable = Runnable {
+        if (gestureActive && allowMenu && !movedHold && !longPressFired) {
+            longPressFired = true
+            targetView.parent?.requestDisallowInterceptTouchEvent(true)
+            targetView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            targetView.isPressed = false
+            onOpenMenu()
+        }
+    }
+    targetView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            gestureActive = false
+            v.removeCallbacks(longPressRunnable)
+        }
+    })
+    targetView.isClickable = true
+    targetView.isFocusable = true
+    targetView.isLongClickable = allowMenu
+    targetView.setOnTouchListener { v, ev ->
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (allowMenu && (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0) {
+                    gestureActive = false
+                    v.removeCallbacks(longPressRunnable)
+                    v.isPressed = false
+                    onOpenMenu()
+                    return@setOnTouchListener true
+                }
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                gestureActive = true
+                longPressFired = false
+                movedTap = false
+                movedHold = false
+                v.isPressed = true
+                if (allowMenu) {
+                    v.removeCallbacks(longPressRunnable)
+                    v.postDelayed(longPressRunnable, longPressMs)
+                }
+                true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!gestureActive) return@setOnTouchListener false
+                val dist = hypot(ev.rawX - downRawX, ev.rawY - downRawY)
+                if (dist > tapSlopPx) {
+                    movedTap = true
+                }
+                if (dist > longPressSlopPx && !movedHold) {
+                    movedHold = true
+                    v.removeCallbacks(longPressRunnable)
+                    v.isPressed = false
+                }
+                true
+            }
+            MotionEvent.ACTION_UP -> {
+                val shouldTap = gestureActive && !longPressFired && !movedTap
+                gestureActive = false
+                v.removeCallbacks(longPressRunnable)
+                v.isPressed = false
+                if (shouldTap) {
+                    v.playSoundEffect(SoundEffectConstants.CLICK)
+                    onTap()
+                }
+                true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                gestureActive = false
+                v.removeCallbacks(longPressRunnable)
+                v.isPressed = false
+                false
+            }
+            else -> false
+        }
+    }
+}
+
+private fun buildPresetMenuButton(activity: AppCompatActivity, onClick: () -> Unit): TextView {
+    val uiS = AppI18n.s(activity)
+    return TextView(activity).apply {
+        text = "⋯"
+        textSize = 15f
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+        gravity = Gravity.CENTER
+        contentDescription = uiS.presetsCardMenuDesc
+        minWidth = activity.dpPx(36)
+        minimumWidth = activity.dpPx(36)
+        minHeight = activity.dpPx(30)
+        minimumHeight = activity.dpPx(30)
+        setPadding(activity.dpPx(10), activity.dpPx(2), activity.dpPx(10), activity.dpPx(2))
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH))
+            cornerRadius = activity.dpPx(8).toFloat()
+            setStroke(activity.dpPx(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
+        }
+        isClickable = true
+        isFocusable = true
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = activity.dpPx(8) }
+        setOnClickListener { onClick() }
+    }
+}
+
+private fun showPresetCardActionMenu(
+    activity: AppCompatActivity,
+    presetTitle: String,
+    onOverwrite: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val uiS = AppI18n.s(activity)
+    var menuDlg: AlertDialog? = null
+    val container = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PANE_OPAQUE))
+        setPadding(activity.dpPx(18), activity.dpPx(12), activity.dpPx(18), activity.dpPx(12))
+    }
+
+    fun addActionBtn(
+        label: String,
+        bgHex: String,
+        fgColor: Int,
+        strokeHex: String,
+        bottomMarginDp: Int,
+        action: () -> Unit,
+    ) {
+        container.addView(
+            activity.buildPillButton(label, bgHex, fgColor, cornerDp = 10, strokeHex = strokeHex) {
+                menuDlg?.dismiss()
+                action()
+            }.apply {
+                minHeight = activity.dpPx(44)
+                minimumHeight = activity.dpPx(44)
+                textSize = 13.5f
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (bottomMarginDp > 0) bottomMargin = activity.dpPx(bottomMarginDp)
+                }
+            }
+        )
+    }
+
+    addActionBtn(
+        label = uiS.presetsMenuOverwriteBtn,
+        bgHex = MonochromeTokens.SURFACE_CONTAINER_HIGH,
+        fgColor = Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+        strokeHex = MonochromeTokens.ACCENT_LIGHT,
+        bottomMarginDp = 8,
+        action = onOverwrite,
+    )
+    addActionBtn(
+        label = uiS.presetsMenuRenameBtn,
+        bgHex = MonochromeTokens.SURFACE_CONTAINER_HIGH,
+        fgColor = Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
+        strokeHex = MonochromeTokens.BORDER_SUBTLE,
+        bottomMarginDp = 8,
+        action = onRename,
+    )
+    addActionBtn(
+        label = uiS.presetsMenuDeleteBtn,
+        bgHex = "#7F1D1D",
+        fgColor = Color.parseColor("#FEE2E2"),
+        strokeHex = "#EF4444",
+        bottomMarginDp = 0,
+        action = onDelete,
+    )
+
+    val dlg = MaterialAlertDialogBuilder(activity)
+        .setTitle(presetTitle)
+        .setView(container)
+        .setNegativeButton(uiS.cancelBtn, null)
+        .create()
+    menuDlg = dlg
+    dlg.show()
+}
+
+private fun showPresetRenameDialog(
+    activity: AppCompatActivity,
+    currentName: String,
+    onRenamed: (String) -> Unit,
+) {
+    val uiS = AppI18n.s(activity)
+    val wrapper = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(Color.parseColor(MonochromeTokens.BG_PANE_OPAQUE))
+        setPadding(activity.dpPx(18), activity.dpPx(12), activity.dpPx(18), activity.dpPx(8))
+    }
+    val input = EditText(activity).apply {
+        inputType = InputType.TYPE_CLASS_TEXT
+        isSingleLine = true
+        filters = arrayOf(InputFilter.LengthFilter(48))
+        setText(currentName)
+        setSelection(0, currentName.length)
+        setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+        setHintTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+        textSize = 14f
+        setPadding(activity.dpPx(12), activity.dpPx(10), activity.dpPx(12), activity.dpPx(10))
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH))
+            cornerRadius = activity.dpPx(8).toFloat()
+            setStroke(activity.dpPx(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+    wrapper.addView(input)
+    MaterialAlertDialogBuilder(activity)
+        .setTitle(uiS.presetsRenameDialogTitle)
+        .setView(wrapper)
+        .setPositiveButton(uiS.presetsRenameSaveBtn) { _, _ ->
+            val trimmed = input.text?.toString()?.trim().orEmpty()
+            if (trimmed.isNotEmpty()) {
+                onRenamed(trimmed)
+            }
+        }
+        .setNegativeButton(uiS.cancelBtn, null)
+        .show()
+}
+
 internal class ArLayoutPresetsDialog(
     private val activity: AppCompatActivity,
     private val scope: CoroutineScope,
@@ -624,8 +897,6 @@ internal class ArLayoutPresetsDialog(
         val inFullSpace = FullSpaceSessionController.isFullSpaceActive
         var dialogRef: AlertDialog? = null
         var selectedConfig: HostMonitorConfigPreset? = null
-        var armedDeleteId: String? = null
-        val deleteOverlaysById = HashMap<String, View>()
         val accentColor = HostColorStore.colorIntForHost(activity, hostKey)
         val dashEffect = android.graphics.DashPathEffect(
             floatArrayOf(activity.dpPx(7).toFloat(), activity.dpPx(4).toFloat()),
@@ -635,13 +906,6 @@ internal class ArLayoutPresetsDialog(
         fun spPx(v: Float): Float = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP, v, activity.resources.displayMetrics
         )
-
-        fun setArmedDeleteId(nextId: String?) {
-            armedDeleteId = nextId
-            for ((id, ov) in deleteOverlaysById) {
-                ov.visibility = if (id == nextId) View.VISIBLE else View.GONE
-            }
-        }
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -664,7 +928,7 @@ internal class ArLayoutPresetsDialog(
             ).apply { bottomMargin = activity.dpPx(10) }
         }
 
-        val listScroll = ScrollView(activity).apply {
+        val listScroll = XrPresetCardScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -779,39 +1043,6 @@ internal class ArLayoutPresetsDialog(
 
         lateinit var renderCurrentLevel: () -> Unit
 
-        fun buildDeleteOverlay(id: String, onDeleteConfirmed: () -> Unit): View {
-            val uiS = AppI18n.s(activity)
-            return FrameLayout(activity).apply {
-                visibility = if (armedDeleteId == id) View.VISIBLE else View.GONE
-                isClickable = true
-                isFocusable = true
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#D90D0F14"))
-                    cornerRadius = activity.dpPx(14).toFloat()
-                    setStroke(activity.dpPx(1), Color.parseColor("#EF4444"))
-                }
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-                setOnClickListener { setArmedDeleteId(null) }
-                addView(
-                    activity.buildPillButton(uiS.presetsDeleteCenterBtn, "#DC2626", Color.WHITE, cornerDp = 10) {
-                        onDeleteConfirmed()
-                    }.apply {
-                        textSize = 14f
-                        setTypeface(null, Typeface.BOLD)
-                        setPadding(activity.dpPx(26), activity.dpPx(10), activity.dpPx(26), activity.dpPx(10))
-                        layoutParams = FrameLayout.LayoutParams(
-                            FrameLayout.LayoutParams.WRAP_CONTENT,
-                            FrameLayout.LayoutParams.WRAP_CONTENT,
-                            Gravity.CENTER
-                        )
-                    }
-                )
-            }
-        }
-
         fun createConfigCard(preset: HostMonitorConfigPreset): View {
             val uiS = AppI18n.s(activity)
             val isActiveMatch = HostDisplayProfileStore.matchesLiveConfig(preset, getLastDisplayState(), getLastMonitors())
@@ -925,32 +1156,76 @@ internal class ArLayoutPresetsDialog(
                         canvas.drawText(lbl, boxRect.centerX(), base, labelPaint)
                     }
                 }
-            }.apply {
-                isClickable = true
-                isFocusable = true
-                isLongClickable = !preset.isAutosave
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
+            }
+
+            val openConfigMenu = {
+                showPresetCardActionMenu(
+                    activity = activity,
+                    presetTitle = preset.name,
+                    onOverwrite = {
+                        val monsNow = getLastMonitors()
+                        if (monsNow.isEmpty()) {
+                            Toast.makeText(activity, uiS.presetsNoOpenMonitorsToast, Toast.LENGTH_SHORT).show()
+                        } else {
+                            val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
+                                FullSpaceSessionController.captureHostSpatialLayoutPreset(
+                                    hostKey = hostKey,
+                                    isAutosave = true,
+                                    centerOnGroup = true,
+                                )
+                            } else null
+                            val updated = HostDisplayProfileStore.overwriteManualConfigPreset(
+                                context = activity,
+                                hostKey = hostKey,
+                                configId = preset.configId,
+                                arOnlyMode = getLastDisplayState()?.arOnlyMode ?: false,
+                                monitors = monsNow,
+                                openMonitorIds = StreamWindowRegistry.openMonitorIdsForHost(hostKey),
+                                seedAutosaveSpatial = seedSpatial,
+                            )
+                            if (updated != null) {
+                                Toast.makeText(activity, uiS.presetsOverwrittenConfigToast, Toast.LENGTH_SHORT).show()
+                                renderCurrentLevel()
+                            } else {
+                                Toast.makeText(activity, uiS.presetsNoOpenMonitorsToast, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onRename = {
+                        showPresetRenameDialog(activity, preset.name) { newName ->
+                            if (HostDisplayProfileStore.renameManualConfigPreset(activity, hostKey, preset.configId, newName)) {
+                                Toast.makeText(activity, uiS.presetsRenamedToast, Toast.LENGTH_SHORT).show()
+                                renderCurrentLevel()
+                            }
+                        }
+                    },
+                    onDelete = {
+                        HostDisplayProfileStore.deleteManualConfigPreset(activity, hostKey, preset.configId)
+                        Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                        renderCurrentLevel()
+                    },
                 )
-                if (!preset.isAutosave) {
-                    setOnLongClickListener {
-                        setArmedDeleteId(preset.configId)
-                        true
-                    }
-                }
-                setOnClickListener {
-                    if (armedDeleteId != null) {
-                        setArmedDeleteId(null)
-                    } else if (inFullSpace) {
+            }
+
+            canvasView.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            attachXrPresetCardGestures(
+                activity = activity,
+                targetView = canvasView,
+                allowMenu = !preset.isAutosave,
+                onTap = {
+                    if (inFullSpace) {
                         selectedConfig = preset
                         renderCurrentLevel()
                     } else {
                         dialogRef?.dismiss()
                         applyConfigToHostAndThen(preset, enterFullSpaceGroupMove = false)
                     }
-                }
-            }
+                },
+                onOpenMenu = openConfigMenu,
+            )
             cardWrapper.addView(canvasView)
 
             val topRow = LinearLayout(activity).apply {
@@ -995,18 +1270,10 @@ internal class ArLayoutPresetsDialog(
                     setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 })
             }
-            cardWrapper.addView(topRow)
-
             if (!preset.isAutosave) {
-                val delOv = buildDeleteOverlay(preset.configId) {
-                    HostDisplayProfileStore.deleteManualConfigPreset(activity, hostKey, preset.configId)
-                    armedDeleteId = null
-                    Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
-                    renderCurrentLevel()
-                }
-                deleteOverlaysById[preset.configId] = delOv
-                cardWrapper.addView(delOv)
+                topRow.addView(buildPresetMenuButton(activity, openConfigMenu))
             }
+            cardWrapper.addView(topRow)
             return cardWrapper
         }
 
@@ -1117,38 +1384,78 @@ internal class ArLayoutPresetsDialog(
                         canvas.drawText(shortId, boxRect.centerX(), boxRect.centerY() - (fm.ascent + fm.descent) * 0.5f, idPaint)
                     }
                 }
-            }.apply {
-                isClickable = true
-                isFocusable = true
-                isLongClickable = !layout.isAutosave
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-                if (!layout.isAutosave) {
-                    setOnLongClickListener {
-                        setArmedDeleteId(layout.layoutId)
-                        true
-                    }
-                }
-                setOnClickListener {
-                    if (armedDeleteId != null) {
-                        setArmedDeleteId(null)
-                    } else {
-                        dialogRef?.dismiss()
-                        applyConfigToHostAndThen(
-                            preset = parentConfig,
-                            targetSpatialLayout = if (layout.panels.isNotEmpty()) layout else null,
-                            enterFullSpaceGroupMove = true,
-                        )
-                    }
-                }
             }
+
+            val openSpatialMenu = {
+                showPresetCardActionMenu(
+                    activity = activity,
+                    presetTitle = layout.name,
+                    onOverwrite = {
+                        val updated = FullSpaceSessionController.saveManualSpatialPresetForHost(
+                            hostKey = hostKey,
+                            configId = parentConfig.configId,
+                            customName = layout.name,
+                            overwriteLayoutId = layout.layoutId,
+                        )
+                        if (updated != null) {
+                            Toast.makeText(activity, uiS.presetsOverwrittenToast, Toast.LENGTH_SHORT).show()
+                            selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
+                                activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                            ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
+                            renderCurrentLevel()
+                        } else {
+                            Toast.makeText(activity, uiS.presetsNoOpenMonitorsToast, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onRename = {
+                        showPresetRenameDialog(activity, layout.name) { newName ->
+                            if (HostDisplayProfileStore.renameSpatialLayoutPreset(
+                                    activity, hostKey, parentConfig.configId, layout.layoutId, newName
+                                )
+                            ) {
+                                Toast.makeText(activity, uiS.presetsRenamedToast, Toast.LENGTH_SHORT).show()
+                                selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
+                                    activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                                ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
+                                renderCurrentLevel()
+                            }
+                        }
+                    },
+                    onDelete = {
+                        HostDisplayProfileStore.deleteSpatialLayoutPreset(activity, hostKey, parentConfig.configId, layout.layoutId)
+                        Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                        selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
+                            activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
+                        ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
+                        renderCurrentLevel()
+                    },
+                )
+            }
+
+            canvasView.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            attachXrPresetCardGestures(
+                activity = activity,
+                targetView = canvasView,
+                allowMenu = !layout.isAutosave,
+                onTap = {
+                    dialogRef?.dismiss()
+                    applyConfigToHostAndThen(
+                        preset = parentConfig,
+                        targetSpatialLayout = if (layout.panels.isNotEmpty()) layout else null,
+                        enterFullSpaceGroupMove = true,
+                    )
+                },
+                onOpenMenu = openSpatialMenu,
+            )
             cardWrapper.addView(canvasView)
 
             val topRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                isClickable = false
                 setPadding(activity.dpPx(12), activity.dpPx(8), activity.dpPx(12), 0)
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1181,52 +1488,9 @@ internal class ArLayoutPresetsDialog(
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (!layout.isAutosave) {
-                topRow.addView(
-                    activity.buildPillButton(
-                        uiS.presetsOverwriteBtn,
-                        MonochromeTokens.SURFACE_CONTAINER_HIGH,
-                        Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
-                        cornerDp = 8,
-                        strokeHex = MonochromeTokens.BORDER_SUBTLE
-                    ) {
-                        val updated = FullSpaceSessionController.saveManualSpatialPresetForHost(
-                            hostKey = hostKey,
-                            configId = parentConfig.configId,
-                            customName = layout.name,
-                            overwriteLayoutId = layout.layoutId,
-                        )
-                        if (updated != null) {
-                            Toast.makeText(activity, uiS.presetsOverwrittenToast, Toast.LENGTH_SHORT).show()
-                            selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
-                                activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
-                            ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
-                            renderCurrentLevel()
-                        } else {
-                            Toast.makeText(activity, uiS.presetsNoOpenMonitorsToast, Toast.LENGTH_SHORT).show()
-                        }
-                    }.apply {
-                        textSize = 11f
-                        minimumHeight = activity.dpPx(28)
-                        minHeight = activity.dpPx(28)
-                        setPadding(activity.dpPx(10), activity.dpPx(4), activity.dpPx(10), activity.dpPx(4))
-                    }
-                )
+                topRow.addView(buildPresetMenuButton(activity, openSpatialMenu))
             }
             cardWrapper.addView(topRow)
-
-            if (!layout.isAutosave) {
-                val delOv = buildDeleteOverlay(layout.layoutId) {
-                    HostDisplayProfileStore.deleteSpatialLayoutPreset(activity, hostKey, parentConfig.configId, layout.layoutId)
-                    armedDeleteId = null
-                    Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
-                    selectedConfig = HostDisplayProfileStore.listHostConfigPresets(
-                        activity, hostKey, getLastDisplayState()?.arOnlyMode, getLastMonitors()
-                    ).firstOrNull { it.configId == parentConfig.configId } ?: parentConfig
-                    renderCurrentLevel()
-                }
-                deleteOverlaysById[layout.layoutId] = delOv
-                cardWrapper.addView(delOv)
-            }
             return cardWrapper
         }
 
@@ -1234,8 +1498,6 @@ internal class ArLayoutPresetsDialog(
             val uiS = AppI18n.s(activity)
             listCol.removeAllViews()
             actionBar.removeAllViews()
-            deleteOverlaysById.clear()
-            armedDeleteId = null
 
             val curCfg = selectedConfig
             if (curCfg == null) {
@@ -1371,20 +1633,11 @@ internal class AppLayoutPresetsDialog(
         val inFullSpace = FullSpaceSessionController.isFullSpaceActive
         var dialogRef: AlertDialog? = null
         var selectedPreset: HostAppConfigPreset? = null
-        var armedDeleteId: String? = null
-        val deleteOverlaysById = HashMap<String, View>()
         val accentColor = HostColorStore.colorIntForHost(activity, hostKey)
 
         fun spPx(v: Float): Float = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP, v, activity.resources.displayMetrics
         )
-
-        fun setArmedDeleteId(nextId: String?) {
-            armedDeleteId = nextId
-            for ((id, ov) in deleteOverlaysById) {
-                ov.visibility = if (id == nextId) View.VISIBLE else View.GONE
-            }
-        }
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -1404,7 +1657,7 @@ internal class AppLayoutPresetsDialog(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = activity.dpPx(10) }
         }
-        val listScroll = ScrollView(activity).apply {
+        val listScroll = XrPresetCardScrollView(activity).apply {
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1419,39 +1672,6 @@ internal class AppLayoutPresetsDialog(
         root.addView(actionBar)
         root.addView(listScroll)
 
-        fun buildDeleteOverlay(id: String, onDeleteConfirmed: () -> Unit): View {
-            val uiS = AppI18n.s(activity)
-            return FrameLayout(activity).apply {
-                visibility = if (armedDeleteId == id) View.VISIBLE else View.GONE
-                isClickable = true
-                isFocusable = true
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#D90D0F14"))
-                    cornerRadius = activity.dpPx(14).toFloat()
-                    setStroke(activity.dpPx(1), Color.parseColor("#EF4444"))
-                }
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-                setOnClickListener { setArmedDeleteId(null) }
-                addView(
-                    activity.buildPillButton(uiS.presetsDeleteCenterBtn, "#DC2626", Color.WHITE, cornerDp = 10) {
-                        onDeleteConfirmed()
-                    }.apply {
-                        textSize = 14f
-                        setTypeface(null, Typeface.BOLD)
-                        setPadding(activity.dpPx(26), activity.dpPx(10), activity.dpPx(26), activity.dpPx(10))
-                        layoutParams = FrameLayout.LayoutParams(
-                            FrameLayout.LayoutParams.WRAP_CONTENT,
-                            FrameLayout.LayoutParams.WRAP_CONTENT,
-                            Gravity.CENTER
-                        )
-                    }
-                )
-            }
-        }
-
         lateinit var renderCurrentLevel: () -> Unit
 
         fun createPresetCard(preset: HostAppConfigPreset): View {
@@ -1459,6 +1679,65 @@ internal class AppLayoutPresetsDialog(
             val openIds = StreamWindowRegistry.openWindowIdsForHost(hostKey).toSet()
             val matchedLive = HostAppPresetStore.matchWindowsToPresetSlots(preset.apps, getLastSources(), openIds)
             val allOpen = preset.apps.isNotEmpty() && preset.apps.all { matchedLive[it.slotKey]?.id in openIds }
+
+            val openAppPresetMenu = {
+                showPresetCardActionMenu(
+                    activity = activity,
+                    presetTitle = preset.name,
+                    onOverwrite = {
+                        val src = getLastSources()
+                        val openWinIds = StreamWindowRegistry.openWindowIdsForHost(hostKey)
+                        val (specs, slotMap, _) = HostAppPresetStore.resolvePinnedSpecsFromOpenWindows(
+                            openWindowIds = openWinIds,
+                            windows = src?.windows.orEmpty(),
+                            taskbarItems = src?.shellTaskbar?.items.orEmpty(),
+                        )
+                        if (specs.isEmpty()) {
+                            Toast.makeText(activity, uiS.appPresetsNoPinnedOpenToast, Toast.LENGTH_SHORT).show()
+                        } else {
+                            val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
+                                FullSpaceSessionController.captureHostAppSpatialPoses(hostKey, slotMap, centerOnGroup = true)?.let { poses ->
+                                    SpatialLayoutPreset(
+                                        layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
+                                        name = "",
+                                        isAutosave = true,
+                                        panels = poses,
+                                        updatedAtMs = System.currentTimeMillis(),
+                                        viewerRelative = true,
+                                        poseVersion = HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2,
+                                    )
+                                }
+                            } else null
+                            val updated = HostAppPresetStore.overwritePreset(
+                                context = activity,
+                                hostKey = hostKey,
+                                presetId = preset.presetId,
+                                specs = specs,
+                                seedAutosaveSpatial = seedSpatial,
+                            )
+                            if (updated != null) {
+                                Toast.makeText(activity, uiS.appPresetsOverwrittenToast, Toast.LENGTH_SHORT).show()
+                                renderCurrentLevel()
+                            } else {
+                                Toast.makeText(activity, uiS.appPresetsNoPinnedOpenToast, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onRename = {
+                        showPresetRenameDialog(activity, preset.name) { newName ->
+                            if (HostAppPresetStore.renamePreset(activity, hostKey, preset.presetId, newName)) {
+                                Toast.makeText(activity, uiS.presetsRenamedToast, Toast.LENGTH_SHORT).show()
+                                renderCurrentLevel()
+                            }
+                        }
+                    },
+                    onDelete = {
+                        HostAppPresetStore.deletePreset(activity, hostKey, preset.presetId)
+                        Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                        renderCurrentLevel()
+                    },
+                )
+            }
 
             val cardWrapper = FrameLayout(activity).apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1474,29 +1753,27 @@ internal class AppLayoutPresetsDialog(
                     cornerRadius = activity.dpPx(14).toFloat()
                     setStroke(activity.dpPx(if (allOpen) 2 else 1), if (allOpen) accentColor else Color.parseColor("#2E323C"))
                 }
-                isClickable = true
-                isFocusable = true
-                isLongClickable = true
-                setOnLongClickListener {
-                    setArmedDeleteId(preset.presetId)
-                    true
-                }
-                setOnClickListener {
-                    if (armedDeleteId != null) {
-                        setArmedDeleteId(null)
-                    } else if (inFullSpace) {
+            }
+            attachXrPresetCardGestures(
+                activity = activity,
+                targetView = body,
+                allowMenu = true,
+                onTap = {
+                    if (inFullSpace) {
                         selectedPreset = preset
                         renderCurrentLevel()
                     } else {
                         dialogRef?.dismiss()
                         onApplyPreset(preset, null, false)
                     }
-                }
-            }
+                },
+                onOpenMenu = openAppPresetMenu,
+            )
 
             val topRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                isClickable = false
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1516,60 +1793,74 @@ internal class AppLayoutPresetsDialog(
                     setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                 })
             }
+            topRow.addView(buildPresetMenuButton(activity, openAppPresetMenu))
             body.addView(topRow)
 
-            val chipsScroll = HorizontalScrollView(activity).apply {
-                isHorizontalScrollBarEnabled = false
+            val chipsCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
                 isClickable = false
             }
-            val chipsRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            for ((idx, spec) in preset.apps.withIndex()) {
-                val chip = LinearLayout(activity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(activity.dpPx(10), activity.dpPx(6), activity.dpPx(10), activity.dpPx(6))
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#20242E"))
-                        cornerRadius = activity.dpPx(9).toFloat()
-                        setStroke(activity.dpPx(1), Color.parseColor("#394150"))
-                    }
+            val chunkedApps = preset.apps.chunked(3)
+            for ((rowIdx, rowSpecs) in chunkedApps.withIndex()) {
+                val chipsRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = false
                     layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        if (idx > 0) leftMargin = activity.dpPx(6)
+                        if (rowIdx > 0) topMargin = activity.dpPx(6)
                     }
                 }
-                val disp = if (spec.instanceIndex > 0) "${spec.appName} #${spec.instanceIndex + 1}" else spec.appName
-                chip.addView(TextView(activity).apply {
-                    text = disp
-                    textSize = 12f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#F8FAFC"))
-                    maxLines = 1
-                })
-                chip.addView(TextView(activity).apply {
-                    text = "${spec.width}×${spec.height}"
-                    textSize = 10.5f
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    maxLines = 1
-                })
-                chipsRow.addView(chip)
+                for ((idx, spec) in rowSpecs.withIndex()) {
+                    val chip = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        isClickable = false
+                        setPadding(activity.dpPx(10), activity.dpPx(6), activity.dpPx(10), activity.dpPx(6))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#20242E"))
+                            cornerRadius = activity.dpPx(9).toFloat()
+                            setStroke(activity.dpPx(1), Color.parseColor("#394150"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            1f
+                        ).apply {
+                            if (idx > 0) leftMargin = activity.dpPx(6)
+                        }
+                    }
+                    val disp = if (spec.instanceIndex > 0) "${spec.appName} #${spec.instanceIndex + 1}" else spec.appName
+                    chip.addView(TextView(activity).apply {
+                        text = disp
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#F8FAFC"))
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    chip.addView(TextView(activity).apply {
+                        text = "${spec.width}×${spec.height}"
+                        textSize = 10.5f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        maxLines = 1
+                    })
+                    chipsRow.addView(chip)
+                }
+                for (spacerIdx in rowSpecs.size until 3) {
+                    chipsRow.addView(
+                        View(activity).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, 0, 1f).apply {
+                                leftMargin = activity.dpPx(6)
+                            }
+                        }
+                    )
+                }
+                chipsCol.addView(chipsRow)
             }
-            chipsScroll.addView(chipsRow)
-            body.addView(chipsScroll)
+            body.addView(chipsCol)
             cardWrapper.addView(body)
-
-            val delOv = buildDeleteOverlay(preset.presetId) {
-                HostAppPresetStore.deletePreset(activity, hostKey, preset.presetId)
-                armedDeleteId = null
-                Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
-                renderCurrentLevel()
-            }
-            deleteOverlaysById[preset.presetId] = delOv
-            cardWrapper.addView(delOv)
             return cardWrapper
         }
 
@@ -1671,34 +1962,72 @@ internal class AppLayoutPresetsDialog(
                         canvas.drawText(lbl, boxRect.centerX(), boxRect.centerY() - (fm.ascent + fm.descent) * 0.5f, idPaint)
                     }
                 }
-            }.apply {
-                isClickable = true
-                isFocusable = true
-                isLongClickable = !layout.isAutosave
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-                if (!layout.isAutosave) {
-                    setOnLongClickListener {
-                        setArmedDeleteId(layout.layoutId)
-                        true
-                    }
-                }
-                setOnClickListener {
-                    if (armedDeleteId != null) {
-                        setArmedDeleteId(null)
-                    } else {
-                        dialogRef?.dismiss()
-                        onApplyPreset(parentPreset, if (layout.panels.isNotEmpty()) layout else null, true)
-                    }
-                }
             }
+
+            val openAppSpatialMenu = {
+                showPresetCardActionMenu(
+                    activity = activity,
+                    presetTitle = layout.name,
+                    onOverwrite = {
+                        val updated = FullSpaceSessionController.saveManualAppSpatialPresetForHost(
+                            hostKey = hostKey,
+                            preset = parentPreset,
+                            sources = getLastSources(),
+                            customName = layout.name,
+                            overwriteLayoutId = layout.layoutId,
+                        )
+                        if (updated != null) {
+                            Toast.makeText(activity, uiS.presetsOverwrittenToast, Toast.LENGTH_SHORT).show()
+                            selectedPreset = HostAppPresetStore.listPresets(activity, hostKey)
+                                .firstOrNull { it.presetId == parentPreset.presetId } ?: parentPreset
+                            renderCurrentLevel()
+                        } else {
+                            Toast.makeText(activity, uiS.appPresetsNoPinnedOpenToast, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onRename = {
+                        showPresetRenameDialog(activity, layout.name) { newName ->
+                            if (HostAppPresetStore.renameSpatialLayout(
+                                    activity, hostKey, parentPreset.presetId, layout.layoutId, newName
+                                )
+                            ) {
+                                Toast.makeText(activity, uiS.presetsRenamedToast, Toast.LENGTH_SHORT).show()
+                                selectedPreset = HostAppPresetStore.listPresets(activity, hostKey)
+                                    .firstOrNull { it.presetId == parentPreset.presetId } ?: parentPreset
+                                renderCurrentLevel()
+                            }
+                        }
+                    },
+                    onDelete = {
+                        HostAppPresetStore.deleteSpatialLayout(activity, hostKey, parentPreset.presetId, layout.layoutId)
+                        Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
+                        selectedPreset = HostAppPresetStore.listPresets(activity, hostKey)
+                            .firstOrNull { it.presetId == parentPreset.presetId } ?: parentPreset
+                        renderCurrentLevel()
+                    },
+                )
+            }
+
+            canvasView.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            attachXrPresetCardGestures(
+                activity = activity,
+                targetView = canvasView,
+                allowMenu = !layout.isAutosave,
+                onTap = {
+                    dialogRef?.dismiss()
+                    onApplyPreset(parentPreset, if (layout.panels.isNotEmpty()) layout else null, true)
+                },
+                onOpenMenu = openAppSpatialMenu,
+            )
             cardWrapper.addView(canvasView)
 
             val topRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                isClickable = false
                 setPadding(activity.dpPx(12), activity.dpPx(8), activity.dpPx(12), 0)
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1731,51 +2060,9 @@ internal class AppLayoutPresetsDialog(
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (!layout.isAutosave) {
-                topRow.addView(
-                    activity.buildPillButton(
-                        uiS.presetsOverwriteBtn,
-                        MonochromeTokens.SURFACE_CONTAINER_HIGH,
-                        Color.parseColor(MonochromeTokens.TEXT_PRIMARY),
-                        cornerDp = 8,
-                        strokeHex = MonochromeTokens.BORDER_SUBTLE
-                    ) {
-                        val updated = FullSpaceSessionController.saveManualAppSpatialPresetForHost(
-                            hostKey = hostKey,
-                            preset = parentPreset,
-                            sources = getLastSources(),
-                            customName = layout.name,
-                            overwriteLayoutId = layout.layoutId,
-                        )
-                        if (updated != null) {
-                            Toast.makeText(activity, uiS.presetsOverwrittenToast, Toast.LENGTH_SHORT).show()
-                            selectedPreset = HostAppPresetStore.listPresets(activity, hostKey)
-                                .firstOrNull { it.presetId == parentPreset.presetId } ?: parentPreset
-                            renderCurrentLevel()
-                        } else {
-                            Toast.makeText(activity, uiS.appPresetsNoPinnedOpenToast, Toast.LENGTH_SHORT).show()
-                        }
-                    }.apply {
-                        textSize = 11f
-                        minimumHeight = activity.dpPx(28)
-                        minHeight = activity.dpPx(28)
-                        setPadding(activity.dpPx(10), activity.dpPx(4), activity.dpPx(10), activity.dpPx(4))
-                    }
-                )
+                topRow.addView(buildPresetMenuButton(activity, openAppSpatialMenu))
             }
             cardWrapper.addView(topRow)
-
-            if (!layout.isAutosave) {
-                val delOv = buildDeleteOverlay(layout.layoutId) {
-                    HostAppPresetStore.deleteSpatialLayout(activity, hostKey, parentPreset.presetId, layout.layoutId)
-                    armedDeleteId = null
-                    Toast.makeText(activity, uiS.presetsDeletedCardToast, Toast.LENGTH_SHORT).show()
-                    selectedPreset = HostAppPresetStore.listPresets(activity, hostKey)
-                        .firstOrNull { it.presetId == parentPreset.presetId } ?: parentPreset
-                    renderCurrentLevel()
-                }
-                deleteOverlaysById[layout.layoutId] = delOv
-                cardWrapper.addView(delOv)
-            }
             return cardWrapper
         }
 
@@ -1783,8 +2070,6 @@ internal class AppLayoutPresetsDialog(
             val uiS = AppI18n.s(activity)
             listCol.removeAllViews()
             actionBar.removeAllViews()
-            deleteOverlaysById.clear()
-            armedDeleteId = null
 
             val curPreset = selectedPreset
             if (curPreset == null) {

@@ -350,6 +350,67 @@ object HostAppPresetStore {
     }
 
     @Synchronized
+    fun overwritePreset(
+        context: Context,
+        hostKey: String,
+        presetId: String,
+        specs: List<SavedPinnedAppSpec>,
+        seedAutosaveSpatial: SpatialLayoutPreset? = null,
+    ): HostAppConfigPreset? {
+        if (hostKey.isEmpty() || presetId.isEmpty() || specs.isEmpty()) return null
+        val root = readRoot(context)
+        val list = listPresets(context, hostKey).toMutableList()
+        val idx = list.indexOfFirst { it.presetId == presetId }
+        if (idx < 0) return null
+        val cur = list[idx]
+        val now = System.currentTimeMillis()
+        val nextLayouts = if (seedAutosaveSpatial != null && seedAutosaveSpatial.panels.isNotEmpty()) {
+            val autoEntry = seedAutosaveSpatial.copy(
+                layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
+                isAutosave = true,
+                updatedAtMs = now,
+            )
+            listOf(autoEntry) + cur.spatialLayouts.filterNot {
+                it.isAutosave || it.layoutId == HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID
+            }
+        } else {
+            cur.spatialLayouts
+        }
+        val updated = cur.copy(
+            apps = specs,
+            updatedAtMs = now,
+            spatialLayouts = nextLayouts,
+        )
+        list[idx] = updated
+        val outArr = JSONArray()
+        for (p in list) outArr.put(presetToJson(p))
+        root.put(hostKey, outArr)
+        writeRoot(context, root)
+        return updated
+    }
+
+    @Synchronized
+    fun renamePreset(
+        context: Context,
+        hostKey: String,
+        presetId: String,
+        newName: String,
+    ): Boolean {
+        val trimmed = newName.trim()
+        if (hostKey.isEmpty() || presetId.isEmpty() || trimmed.isEmpty()) return false
+        val root = readRoot(context)
+        val list = listPresets(context, hostKey).toMutableList()
+        val idx = list.indexOfFirst { it.presetId == presetId }
+        if (idx < 0) return false
+        list[idx] = list[idx].copy(name = trimmed, updatedAtMs = System.currentTimeMillis())
+        val outArr = JSONArray()
+        for (p in list) outArr.put(presetToJson(p))
+        root.put(hostKey, outArr)
+        writeRoot(context, root)
+        return true
+    }
+
+    @Synchronized
     fun saveSpatialLayout(
         context: Context,
         hostKey: String,
@@ -428,5 +489,36 @@ object HostAppPresetStore {
         for (p in list) outArr.put(presetToJson(p))
         root.put(hostKey, outArr)
         writeRoot(context, root)
+    }
+
+    @Synchronized
+    fun renameSpatialLayout(
+        context: Context,
+        hostKey: String,
+        presetId: String,
+        layoutId: String,
+        newName: String,
+    ): Boolean {
+        val trimmed = newName.trim()
+        if (hostKey.isEmpty() || presetId.isEmpty() || layoutId.isEmpty() ||
+            layoutId == HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID || trimmed.isEmpty()
+        ) {
+            return false
+        }
+        val root = readRoot(context)
+        val list = listPresets(context, hostKey).toMutableList()
+        val idx = list.indexOfFirst { it.presetId == presetId }
+        if (idx < 0) return false
+        val cur = list[idx]
+        val lIdx = cur.spatialLayouts.indexOfFirst { !it.isAutosave && it.layoutId == layoutId }
+        if (lIdx < 0) return false
+        val nextLayouts = cur.spatialLayouts.toMutableList()
+        nextLayouts[lIdx] = nextLayouts[lIdx].copy(name = trimmed, updatedAtMs = System.currentTimeMillis())
+        list[idx] = cur.copy(spatialLayouts = nextLayouts)
+        val outArr = JSONArray()
+        for (p in list) outArr.put(presetToJson(p))
+        root.put(hostKey, outArr)
+        writeRoot(context, root)
+        return true
     }
 }

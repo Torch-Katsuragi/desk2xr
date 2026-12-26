@@ -26,6 +26,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.xr.arcore.ArDevice
 import androidx.xr.arcore.Hand
 import androidx.xr.arcore.HandSide
+import androidx.xr.arcore.TrackingState
 import androidx.xr.runtime.DeviceTrackingMode
 import androidx.xr.runtime.HandTrackingMode
 import androidx.xr.runtime.Session
@@ -173,9 +174,12 @@ object FullSpaceSessionController {
 
     private class FullSpaceSessionLifecycleOwner(
         private val activity: LauncherActivity,
+        private val onResumedAfterPause: (() -> Unit)? = null,
     ) : LifecycleOwner {
         private val registry = LifecycleRegistry(this)
         private var destroyed = false
+        private var hasEnteredResumed = false
+        private var pausedSinceLastResumed = false
         private val activityObserver = LifecycleEventObserver { _, _ ->
             syncFromActivity()
         }
@@ -195,11 +199,21 @@ object FullSpaceSessionController {
                 destroySession()
                 return
             }
+            if (hasEnteredResumed && !target.isAtLeast(Lifecycle.State.RESUMED)) {
+                pausedSinceLastResumed = true
+            }
             if (registry.currentState != target) {
                 try {
                     registry.currentState = target
                 } catch (_: Throwable) {
                 }
+            }
+            if (target == Lifecycle.State.RESUMED) {
+                if (pausedSinceLastResumed) {
+                    pausedSinceLastResumed = false
+                    onResumedAfterPause?.invoke()
+                }
+                hasEnteredResumed = true
             }
         }
 
@@ -406,6 +420,20 @@ object FullSpaceSessionController {
 
     @Volatile
     private var handConfigureInFlight = false
+
+    @Volatile
+    private var lastAnyHandTrackingSampleUptimeMs: Long = 0L
+
+    @Volatile
+    private var handTrackerReconfigureCount: Int = 0
+
+    @Volatile
+    private var lastHandTrackerReconfigureUptimeMs: Long = 0L
+
+    @Volatile
+    private var handTrackerReconfigureReason: String = "none"
+
+    private var resumeReconfigureRunnable: Runnable? = null
 
     private var leftHandJob: Job? = null
     private var rightHandJob: Job? = null
@@ -781,6 +809,11 @@ object FullSpaceSessionController {
 
     fun onLauncherResumed(activity: LauncherActivity) {
         launcherRef = WeakReference(activity)
+        if (isFullSpaceActive && xrSession != null && (middlePinchRcEnabledCached || palmGestureEnabledCached)) {
+            if (SystemClock.uptimeMillis() - lastAnyHandTrackingSampleUptimeMs >= 1500L) {
+                scheduleTrackingReconfigureAfterResume("launcher_resume", delayMs = 240L)
+            }
+        }
         if (pendingHomeRestoreAfterRecycle.isNotEmpty() || recyclingToHomeSpace) {
             val toRestore = pendingHomeRestoreAfterRecycle
             pendingHomeRestoreAfterRecycle = emptyList()
@@ -944,6 +977,12 @@ object FullSpaceSessionController {
         headTrackingConfigured = false
         headConfigureInFlight = false
         handConfigureInFlight = false
+        resumeReconfigureRunnable?.let { mainHandler.removeCallbacks(it) }
+        resumeReconfigureRunnable = null
+        lastAnyHandTrackingSampleUptimeMs = 0L
+        handTrackerReconfigureCount = 0
+        lastHandTrackerReconfigureUptimeMs = 0L
+        handTrackerReconfigureReason = "none"
         savedCustomLayouts.clear()
         savedLauncherCustomPoseNormalized = null
         savedLauncherCustomScale = null
@@ -1302,6 +1341,14 @@ object FullSpaceSessionController {
         if (isFullSpaceActive && middlePinchRcEnabledCached) {
             activeHandHoveredSession = WeakReference(session)
         }
+        if (isFullSpaceActive && handTrackingConfigured && (middlePinchRcEnabledCached || palmGestureEnabledCached)) {
+            val now = SystemClock.uptimeMillis()
+            if ((now - lastAnyHandTrackingSampleUptimeMs) >= 3500L &&
+                (now - lastHandTrackerReconfigureUptimeMs) >= 5000L
+            ) {
+                scheduleTrackingReconfigureAfterResume("hand_hover_stale", delayMs = 50L)
+            }
+        }
     }
 
     fun notifyStreamPanelHandHoverExited(session: StreamPanelSession) {
@@ -1609,6 +1656,75 @@ object FullSpaceSessionController {
         }
     }
 
+    private fun scheduleTrackingReconfigureAfterResume(reason: String, delayMs: Long = 180L) {
+        resumeReconfigureRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            resumeReconfigureRunnable = null
+            if (!isFullSpaceActive) return@Runnable
+            val session = xrSession ?: return@Runnable
+            val owner = sessionLifecycleOwner ?: return@Runnable
+            val act = launcherRef?.get() ?: return@Runnable
+            if (handConfigureInFlight || headConfigureInFlight) return@Runnable
+            val now = SystemClock.uptimeMillis()
+            if (reason != "lifecycle_resume" &&
+                reason != "lifecycle_resume_retry" &&
+                (now - lastHandTrackerReconfigureUptimeMs) < 2000L
+            ) {
+                return@Runnable
+            }
+            middlePinchRcEnabledCached = isMiddlePinchRightClickPrefEnabled(act)
+            refreshPalmGesturePrefs(act)
+            val wantHead = hasHeadTrackingPermission(act)
+            val wantHand = (middlePinchRcEnabledCached || palmGestureEnabledCached) && hasHandTrackingPermission(act)
+            if (!wantHead && !wantHand) return@Runnable
+            handConfigureInFlight = true
+            lastHandTrackerReconfigureUptimeMs = now
+            owner.lifecycleScope.launch(Dispatchers.Default) {
+                val nextCfg = session.config.copy(
+                    deviceTracking = if (wantHead) DeviceTrackingMode.SPATIAL else session.config.deviceTracking,
+                    handTracking = if (wantHand) HandTrackingMode.BOTH else session.config.handTracking,
+                )
+                val res = runCatching {
+                    session.configure(nextCfg)
+                }.onFailure { t ->
+                    Log.w(TAG, "Resume Session.configure($reason) failed: ${t.message}")
+                }.getOrNull()
+                withContext(Dispatchers.Main.immediate) {
+                    handConfigureInFlight = false
+                    if (xrSession !== session) return@withContext
+                    if (res is SessionConfigureSuccess) {
+                        if (wantHead) {
+                            headTrackingConfigured = true
+                            if (arDevice == null) {
+                                arDevice = runCatching { ArDevice.getInstance(session) }.getOrNull()
+                            }
+                        }
+                        if (wantHand) {
+                            handTrackingConfigured = true
+                        }
+                        handTrackerReconfigureCount++
+                        handTrackerReconfigureReason = reason
+                        leftHandDetector.reset()
+                        rightHandDetector.reset()
+                        palmGestureDetector.reset()
+                        startHandGestureCollectorsIfReady(session)
+                        Log.i(
+                            TAG,
+                            "Re-configured XR tracking after $reason (count=$handTrackerReconfigureCount, head=$headTrackingConfigured, hand=$handTrackingConfigured)"
+                        )
+                    } else {
+                        Log.i(TAG, "Resume Session.configure($reason) result: $res")
+                        if (reason == "lifecycle_resume") {
+                            scheduleTrackingReconfigureAfterResume("lifecycle_resume_retry", delayMs = 600L)
+                        }
+                    }
+                }
+            }
+        }
+        resumeReconfigureRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
     private fun handleHandGestureSample(
         handSide: HandSide,
         detector: FullSpaceHandGestureDetector,
@@ -1616,6 +1732,9 @@ object FullSpaceSessionController {
     ) {
         if (!isFullSpaceActive) return
         val now = SystemClock.uptimeMillis()
+        if (state.trackingState == TrackingState.TRACKING) {
+            lastAnyHandTrackingSampleUptimeMs = now
+        }
         val act = launcherRef?.get()
         val session = xrSession
         if (palmGestureEnabledCached && act != null && session != null && handSide == resolveSecondaryPalmHandSide(act)) {
@@ -1716,6 +1835,8 @@ object FullSpaceSessionController {
         palmHudController?.dispose()
         palmHudController = null
         activeHandHoveredSession = null
+        resumeReconfigureRunnable?.let { mainHandler.removeCallbacks(it) }
+        resumeReconfigureRunnable = null
         handConfigureInFlight = false
         if (disableInSession && handTrackingConfigured) {
             val s = xrSession
@@ -2056,7 +2177,11 @@ object FullSpaceSessionController {
         }
 
         sessionInitInFlight = true
-        val owner = FullSpaceSessionLifecycleOwner(act)
+        val owner = FullSpaceSessionLifecycleOwner(act) {
+            if (sessionLifecycleOwner != null && isFullSpaceActive) {
+                scheduleTrackingReconfigureAfterResume("lifecycle_resume", delayMs = 180L)
+            }
+        }
         sessionLifecycleOwner = owner
         act.lifecycleScope.launch {
             try {
@@ -2112,15 +2237,22 @@ object FullSpaceSessionController {
                                 if (isFullSpaceActive) {
                                     if (pendingFullSpaceInitialBatch) {
                                         completePendingFullSpaceSpawnAndLayout(session)
-                                    } else if (!launcherInitialPlacementDone) {
-                                        try {
-                                            val lp = activeLauncherPanelEntity(session)
-                                            if (poseValid) {
-                                                lp.setPose(ev.recommendedPose, Space.ACTIVITY)
+                                    } else {
+                                        if (!launcherInitialPlacementDone) {
+                                            try {
+                                                val lp = activeLauncherPanelEntity(session)
+                                                if (poseValid) {
+                                                    lp.setPose(ev.recommendedPose, Space.ACTIVITY)
+                                                }
+                                                lp.setScale(appliedScale, Space.ACTIVITY)
+                                                launcherInitialPlacementDone = true
+                                            } catch (_: Throwable) {
                                             }
-                                            lp.setScale(appliedScale, Space.ACTIVITY)
-                                            launcherInitialPlacementDone = true
-                                        } catch (_: Throwable) {
+                                        }
+                                        if ((middlePinchRcEnabledCached || palmGestureEnabledCached) &&
+                                            (SystemClock.uptimeMillis() - lastAnyHandTrackingSampleUptimeMs) >= 1200L
+                                        ) {
+                                            scheduleTrackingReconfigureAfterResume("space_changed", delayMs = 200L)
                                         }
                                     }
                                 }
@@ -5424,6 +5556,17 @@ object FullSpaceSessionController {
                 put("lastV", palmGestureDetector.lastV.toDouble())
                 put("quatAgreement", palmGestureDetector.lastQuatAgreement.toDouble())
                 put("lastFiredAction", palmGestureDetector.lastFiredAction?.id ?: "none")
+                put("handTrackingConfigured", handTrackingConfigured)
+                put(
+                    "lastHandTrackingSampleAgeMs",
+                    if (lastAnyHandTrackingSampleUptimeMs > 0L) {
+                        SystemClock.uptimeMillis() - lastAnyHandTrackingSampleUptimeMs
+                    } else {
+                        -1L
+                    }
+                )
+                put("reconfigureCount", handTrackerReconfigureCount)
+                put("reconfigureReason", handTrackerReconfigureReason)
             })
             put("panelDepthTestDisabled", panelDepthTestDisabled)
             put("groupPlacementHosts", groupArr)
