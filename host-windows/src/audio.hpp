@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -65,17 +66,29 @@ private:
 #pragma pack(push, 1)
 struct KdaHeader {
     uint32_t magic;       // 0x4B444131 ("KDA1")
-    uint16_t type;        // 0 = Heartbeat, 1 = Speaker PCM16 48kHz Stereo, 2 = Mic PCM16 48kHz Mono, 3 = Speaker Float32 48kHz Stereo
+    uint16_t type;        // 0 = Heartbeat, 1 = Speaker PCM16 48kHz Stereo, 2 = Mic PCM16 48kHz Mono, 3 = Speaker Float32 48kHz Stereo, 4 = RouteControl JSON (C2H), 5 = RouteMap JSON (H2C)
     uint16_t payload_len; // bytes following header
 };
 static_assert(sizeof(KdaHeader) == 8, "KdaHeader must be 8 bytes");
+
+struct Kda2Header {
+    uint32_t magic;       // 0x4B444132 ("KDA2")
+    uint16_t type;        // 1 = PCM16 48kHz Stereo, 3 = Float32 48kHz Stereo, 6 = Route Silent/DTX (payload_len=0)
+    uint16_t payload_len; // bytes following header
+    uint32_t route_id;    // 0 = residual mix, 1..N = per-app route ID
+};
+static_assert(sizeof(Kda2Header) == 12, "Kda2Header must be 12 bytes");
 #pragma pack(pop)
 
 constexpr uint32_t KDA1_MAGIC = 0x4B444131u;
+constexpr uint32_t KDA2_MAGIC = 0x4B444132u;
 constexpr uint16_t KDA_TYPE_HEARTBEAT = 0u;
 constexpr uint16_t KDA_TYPE_SPEAKER_PCM16 = 1u;
 constexpr uint16_t KDA_TYPE_MIC_PCM16 = 2u;
 constexpr uint16_t KDA_TYPE_SPEAKER_F32 = 3u;
+constexpr uint16_t KDA_TYPE_ROUTE_CONTROL = 4u;
+constexpr uint16_t KDA_TYPE_ROUTE_MAP = 5u;
+constexpr uint16_t KDA_TYPE_ROUTE_SILENT = 6u;
 
 inline float sanitize_audio_float(float v) {
     return std::isfinite(v) ? std::clamp(v, -4.0f, 4.0f) : 0.0f;
@@ -290,11 +303,13 @@ struct ProcessLoopbackActivationHandler
     }
 };
 
-// Opens pre-volume/pre-mute Windows 10/11 process loopback (48 kHz stereo float32) excluding this host process.
+// Opens pre-volume/pre-mute Windows 10/11 process loopback (48 kHz stereo float32).
 inline bool try_open_process_loopback(
     winrt::com_ptr<IAudioClient>& outClient,
     winrt::com_ptr<IAudioCaptureClient>& outCap,
-    HANDLE& outSampleEvent
+    HANDLE& outSampleEvent,
+    DWORD targetPid = GetCurrentProcessId(),
+    D2XR_PROCESS_LOOPBACK_MODE mode = D2XR_PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
 ) {
     outClient = nullptr;
     outCap = nullptr;
@@ -317,8 +332,8 @@ inline bool try_open_process_loopback(
 
     D2XR_AUDIOCLIENT_ACTIVATION_PARAMS params{};
     params.ActivationType = D2XR_AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-    params.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
-    params.ProcessLoopbackParams.ProcessLoopbackMode = D2XR_PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+    params.ProcessLoopbackParams.TargetProcessId = targetPid;
+    params.ProcessLoopbackParams.ProcessLoopbackMode = mode;
 
     PROPVARIANT pv{};
     PropVariantInit(&pv);
@@ -1153,37 +1168,66 @@ inline bool recv_exact_audio(SOCKET s, void* dst, size_t len) {
     return true;
 }
 
+class AudioSessionHandler;
+} // namespace desk2xr
+
+#include "audio_app_router_win.hpp"
+
+namespace desk2xr {
+
+struct AudioRouteSharedState {
+    std::mutex mu;
+    std::condition_variable cv;
+    AppAudioRouteControl control;
+    AppAudioRoutePlan plan;
+    std::vector<DWORD> failedRoots;
+    uint64_t planVersion = 0;
+    bool controlDirty = false;
+    bool stopMonitor = false;
+};
+
 class AudioSessionHandler {
 public:
     static void run(SOCKET s, bool enableSpk, bool enableMic, bool mutePc,
                     std::atomic<bool>& sessionAlive, std::atomic<bool>& serverStop,
-                    bool preferFloat = false) {
+                    bool preferFloat = false, bool enableMux = false) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             ScopedAudioEndpointSwitch epSwitch(mutePc && enableSpk, enableMic);
+            auto routeState = std::make_shared<AudioRouteSharedState>();
 
+            std::thread monitorThread;
             std::thread spkThread;
-            std::thread micThread;
+            std::thread c2hThread;
+
+            if (enableSpk && enableMux) {
+                monitorThread = std::thread([routeState, &sessionAlive, &serverStop]() {
+                    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    route_monitor_loop(routeState, sessionAlive, serverStop);
+                    CoUninitialize();
+                });
+            }
 
             if (enableSpk) {
-                spkThread = std::thread([&, preferFloat]() {
+                spkThread = std::thread([&, preferFloat, enableMux, routeState]() {
                     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                    speaker_loopback_loop(s, epSwitch, mutePc, preferFloat, sessionAlive, serverStop);
+                    if (enableMux) {
+                        speaker_hybrid_loop(s, epSwitch, mutePc, preferFloat, routeState, sessionAlive, serverStop);
+                    } else {
+                        speaker_loopback_loop(s, epSwitch, mutePc, preferFloat, sessionAlive, serverStop);
+                    }
                     CoUninitialize();
                 });
             }
 
-            if (enableMic) {
+            if (enableMic || enableMux) {
                 std::wstring micRenderId = epSwitch.mic_inject_render_id();
-                micThread = std::thread([s, micRenderId, &sessionAlive, &serverStop]() {
+                c2hThread = std::thread([s, micRenderId, enableMic, enableMux, routeState, &sessionAlive, &serverStop]() {
                     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                    mic_inject_loop(s, micRenderId, sessionAlive, serverStop);
+                    c2h_recv_loop(s, micRenderId, enableMic, enableMux, routeState, sessionAlive, serverStop);
                     CoUninitialize();
                 });
-            }
-
-            // If mic isn't enabled, wait for socket close on recv
-            if (!enableMic) {
+            } else {
                 char tmp[64];
                 while (sessionAlive.load() && !serverStop.load()) {
                     int n = recv(s, tmp, sizeof(tmp), 0);
@@ -1192,9 +1236,15 @@ public:
                 sessionAlive.store(false);
             }
 
-            if (micThread.joinable()) micThread.join();
+            if (c2hThread.joinable()) c2hThread.join();
             sessionAlive.store(false);
+            {
+                std::lock_guard<std::mutex> lk(routeState->mu);
+                routeState->stopMonitor = true;
+            }
+            routeState->cv.notify_all();
             if (spkThread.joinable()) spkThread.join();
+            if (monitorThread.joinable()) monitorThread.join();
         }
         CoUninitialize();
     }
@@ -1270,6 +1320,498 @@ private:
             lastPacketSentTime = now;
         }
         return true;
+    }
+
+    static bool send_route_map_json(
+        SOCKET s,
+        const AppAudioRoutePlan& plan,
+        std::string& lastSentJson,
+        std::atomic<bool>& sessionAlive,
+        std::chrono::steady_clock::time_point& lastPacketSentTime
+    ) {
+        std::string json = serialize_app_audio_route_map_json(plan);
+        if (json == lastSentJson) return true;
+        if (json.size() > 8192u) return true;
+        KdaHeader hdr{ KDA1_MAGIC, KDA_TYPE_ROUTE_MAP, static_cast<uint16_t>(json.size()) };
+        if (!send_two_buffers_audio(s, &hdr, sizeof(hdr), json.data(), json.size())) {
+            sessionAlive.store(false);
+            return false;
+        }
+        lastSentJson = std::move(json);
+        lastPacketSentTime = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    static void route_monitor_loop(
+        const std::shared_ptr<AudioRouteSharedState>& state,
+        std::atomic<bool>& sessionAlive,
+        std::atomic<bool>& serverStop
+    ) {
+        AppAudioRoutingPlanner planner;
+        const DWORD selfPid = GetCurrentProcessId();
+        while (sessionAlive.load() && !serverStop.load()) {
+            AppAudioRouteControl ctrlCopy;
+            std::vector<DWORD> failedCopy;
+            {
+                std::unique_lock<std::mutex> lk(state->mu);
+                if (state->stopMonitor) break;
+                ctrlCopy = state->control;
+                failedCopy.swap(state->failedRoots);
+                state->controlDirty = false;
+            }
+            const uint64_t nowMs = GetTickCount64();
+            for (DWORD fpid : failedCopy) {
+                planner.mark_root_failed(fpid, nowMs);
+            }
+            AppAudioRoutePlan nextPlan{};
+            if (ctrlCopy.enabled && ctrlCopy.spatial && !ctrlCopy.windows.empty()) {
+                populate_window_effective_pids(ctrlCopy);
+                auto tree = snapshot_process_tree();
+                auto sessions = collect_active_audio_sessions(selfPid);
+                nextPlan = planner.compute_plan(ctrlCopy, tree, sessions, selfPid, nowMs);
+            } else {
+                planner.reset();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->plan = std::move(nextPlan);
+                state->planVersion++;
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(state->mu);
+                state->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                    return state->stopMonitor || !sessionAlive.load() || serverStop.load() ||
+                           state->controlDirty || !state->failedRoots.empty();
+                });
+                if (state->stopMonitor) break;
+            }
+        }
+    }
+
+    static bool send_kda2_audio_chunk_dtx(
+        SOCKET s,
+        uint32_t routeId,
+        bool preferFloat,
+        const float* floatSamples,
+        const int16_t* pcmSamples,
+        int& consecutiveSilentBlocks,
+        bool& dtxMuted,
+        std::atomic<bool>& sessionAlive,
+        std::chrono::steady_clock::time_point& lastPacketSentTime
+    ) {
+        constexpr size_t kChunkSamples = 480u * 2u;
+        float maxPeak = 0.0f;
+        if (preferFloat) {
+            for (size_t i = 0; i < kChunkSamples; ++i) {
+                float a = std::fabs(floatSamples[i]);
+                if (a > maxPeak) maxPeak = a;
+            }
+        } else {
+            for (size_t i = 0; i < kChunkSamples; ++i) {
+                float a = std::fabs(static_cast<float>(pcmSamples[i]) / 32768.0f);
+                if (a > maxPeak) maxPeak = a;
+            }
+        }
+
+        if (maxPeak < kAppAudioDtxSilenceThreshold) {
+            consecutiveSilentBlocks++;
+            if (dtxMuted) {
+                return true;
+            }
+            if (consecutiveSilentBlocks >= kAppAudioDtxSilenceBlocks) {
+                Kda2Header silHdr{ KDA2_MAGIC, KDA_TYPE_ROUTE_SILENT, 0u, routeId };
+                if (!send_all_audio(s, &silHdr, sizeof(silHdr))) {
+                    sessionAlive.store(false);
+                    return false;
+                }
+                dtxMuted = true;
+                lastPacketSentTime = std::chrono::steady_clock::now();
+                return true;
+            }
+        } else {
+            consecutiveSilentBlocks = 0;
+            dtxMuted = false;
+        }
+
+        if (preferFloat) {
+            const uint16_t chunkBytes = static_cast<uint16_t>(kChunkSamples * sizeof(float));
+            Kda2Header hdr{ KDA2_MAGIC, KDA_TYPE_SPEAKER_F32, chunkBytes, routeId };
+            if (!send_two_buffers_audio(s, &hdr, sizeof(hdr), floatSamples, chunkBytes)) {
+                sessionAlive.store(false);
+                return false;
+            }
+        } else {
+            const uint16_t chunkBytes = static_cast<uint16_t>(kChunkSamples * sizeof(int16_t));
+            Kda2Header hdr{ KDA2_MAGIC, KDA_TYPE_SPEAKER_PCM16, chunkBytes, routeId };
+            if (!send_two_buffers_audio(s, &hdr, sizeof(hdr), pcmSamples, chunkBytes)) {
+                sessionAlive.store(false);
+                return false;
+            }
+        }
+        lastPacketSentTime = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    static void speaker_hybrid_loop(
+        SOCKET s,
+        ScopedAudioEndpointSwitch& epSwitch,
+        bool mutePc,
+        bool preferFloat,
+        const std::shared_ptr<AudioRouteSharedState>& state,
+        std::atomic<bool>& sessionAlive,
+        std::atomic<bool>& serverStop
+    ) {
+        const char* wireTag = preferFloat ? "f32" : "s16";
+        winrt::com_ptr<IAudioClient> globalClient;
+        winrt::com_ptr<IAudioCaptureClient> globalCap;
+        HANDLE globalEv = nullptr;
+        std::vector<int16_t> globalPcm;
+        std::vector<float> globalFloat;
+        globalPcm.reserve(960 * 2);
+        globalFloat.reserve(960 * 2);
+
+        auto close_global = [&]() {
+            if (globalClient) globalClient->Stop();
+            globalCap = nullptr;
+            globalClient = nullptr;
+            if (globalEv) {
+                CloseHandle(globalEv);
+                globalEv = nullptr;
+            }
+            globalPcm.clear();
+            globalFloat.clear();
+        };
+
+        auto ensure_global = [&]() -> bool {
+            if (globalClient && globalCap && globalEv) return true;
+            if (!try_open_process_loopback(globalClient, globalCap, globalEv)) {
+                return false;
+            }
+            if (FAILED(globalClient->Start())) {
+                close_global();
+                return false;
+            }
+            DESK2XR_LOG_INFO("[audio] Hybrid single-stream global Process Loopback active (wire=%s)", wireTag);
+            return true;
+        };
+
+        std::vector<std::unique_ptr<ProcessLoopbackTap>> appTaps;
+        std::vector<std::unique_ptr<ProcessLoopbackTap>> residualTaps;
+        int residualSilentBlocks = 0;
+        bool residualDtxMuted = false;
+        auto close_split_taps = [&]() {
+            appTaps.clear();
+            residualTaps.clear();
+            residualSilentBlocks = 0;
+            residualDtxMuted = false;
+        };
+
+        auto push_failed_root = [&](DWORD rootPid) {
+            if (rootPid == 0) return;
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->failedRoots.push_back(rootPid);
+            }
+            state->cv.notify_all();
+        };
+
+        bool inSplit = false;
+        uint64_t appliedPlanVersion = 0;
+        AppAudioRoutePlan activePlan{};
+        std::string lastSentRouteMapJson;
+        auto lastPacketSentTime = std::chrono::steady_clock::now();
+        auto lastEpCheck = lastPacketSentTime;
+        bool fallbackToLegacyEndpoint = false;
+
+        if (!ensure_global()) {
+            if (mutePc) epSwitch.activate_virtual_speaker_fallback();
+            fallbackToLegacyEndpoint = true;
+        } else {
+            if (mutePc) epSwitch.enable_endpoint_mute_fallback();
+        }
+
+        while (!fallbackToLegacyEndpoint && sessionAlive.load() && !serverStop.load()) {
+            // Reconcile plan changes from the background monitor thread.
+            uint64_t latestVer = 0;
+            AppAudioRoutePlan latestPlan{};
+            bool hasNewPlan = false;
+            {
+                std::lock_guard<std::mutex> lk(state->mu);
+                if (state->planVersion != appliedPlanVersion) {
+                    latestVer = state->planVersion;
+                    latestPlan = state->plan;
+                    hasNewPlan = true;
+                }
+            }
+
+            if (hasNewPlan) {
+                appliedPlanVersion = latestVer;
+                if (!latestPlan.splitMode) {
+                    if (inSplit) {
+                        close_split_taps();
+                        inSplit = false;
+                        DESK2XR_LOG_INFO("[audio] Hybrid switched split -> single");
+                    }
+                    activePlan = latestPlan;
+                    if (!ensure_global()) {
+                        fallbackToLegacyEndpoint = true;
+                        break;
+                    }
+                    if (!send_route_map_json(s, activePlan, lastSentRouteMapJson, sessionAlive, lastPacketSentTime)) {
+                        break;
+                    }
+                } else {
+                    // Reconcile app taps (reuse matching rootPid taps to avoid glitches).
+                    std::vector<std::unique_ptr<ProcessLoopbackTap>> nextAppTaps;
+                    std::vector<AppAudioRouteEntry> okRoutes;
+                    for (const auto& r : latestPlan.appRoutes) {
+                        std::unique_ptr<ProcessLoopbackTap> found;
+                        for (auto& existing : appTaps) {
+                            if (existing && existing->rootPid == r.rootPid) {
+                                existing->routeId = r.routeId;
+                                found = std::move(existing);
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            auto nt = std::make_unique<ProcessLoopbackTap>();
+                            if (nt->open(r.rootPid, r.routeId)) {
+                                found = std::move(nt);
+                            } else {
+                                DESK2XR_LOG_WARN("[audio] App Process Loopback open failed for pid=%lu",
+                                                 static_cast<unsigned long>(r.rootPid));
+                                push_failed_root(r.rootPid);
+                            }
+                        }
+                        if (found) {
+                            nextAppTaps.push_back(std::move(found));
+                            okRoutes.push_back(r);
+                        }
+                    }
+
+                    // Reconcile residual taps.
+                    std::vector<std::unique_ptr<ProcessLoopbackTap>> nextResTaps;
+                    std::vector<DWORD> okResPids;
+                    for (DWORD rPid : latestPlan.residualRootPids) {
+                        std::unique_ptr<ProcessLoopbackTap> found;
+                        for (auto& existing : residualTaps) {
+                            if (existing && existing->rootPid == rPid) {
+                                found = std::move(existing);
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            auto nt = std::make_unique<ProcessLoopbackTap>();
+                            if (nt->open(rPid, 0u)) {
+                                found = std::move(nt);
+                            } else {
+                                push_failed_root(rPid);
+                            }
+                        }
+                        if (found) {
+                            nextResTaps.push_back(std::move(found));
+                            okResPids.push_back(rPid);
+                        }
+                    }
+
+                    if (okRoutes.empty()) {
+                        close_split_taps();
+                        inSplit = false;
+                        activePlan = AppAudioRoutePlan{};
+                        if (!ensure_global()) {
+                            fallbackToLegacyEndpoint = true;
+                            break;
+                        }
+                        if (!send_route_map_json(s, activePlan, lastSentRouteMapJson, sessionAlive, lastPacketSentTime)) {
+                            break;
+                        }
+                    } else {
+                        if (!inSplit) {
+                            close_global();
+                            inSplit = true;
+                            residualSilentBlocks = 0;
+                            residualDtxMuted = false;
+                            DESK2XR_LOG_INFO("[audio] Hybrid switched single -> split (apps=%zu res=%zu)",
+                                             okRoutes.size(), okResPids.size());
+                        }
+                        appTaps = std::move(nextAppTaps);
+                        residualTaps = std::move(nextResTaps);
+                        activePlan.splitMode = true;
+                        activePlan.singleAnchorWindowId.clear();
+                        activePlan.appRoutes = std::move(okRoutes);
+                        activePlan.residualRootPids = std::move(okResPids);
+                        if (!send_route_map_json(s, activePlan, lastSentRouteMapJson, sessionAlive, lastPacketSentTime)) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!inSplit) {
+                if (!globalEv || !globalCap) {
+                    if (!ensure_global()) {
+                        fallbackToLegacyEndpoint = true;
+                        break;
+                    }
+                }
+                WaitForSingleObject(globalEv, 25);
+                if (!sessionAlive.load() || serverStop.load()) break;
+
+                UINT32 pktFrames = 0;
+                if (FAILED(globalCap->GetNextPacketSize(&pktFrames))) {
+                    close_global();
+                    continue;
+                }
+                bool sockOk = true;
+                while (pktFrames > 0 && sessionAlive.load() && !serverStop.load()) {
+                    BYTE* pData = nullptr;
+                    UINT32 numFrames = 0;
+                    DWORD flags = 0;
+                    if (FAILED(globalCap->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr))) {
+                        pktFrames = 0;
+                        break;
+                    }
+                    bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !pData;
+                    if (preferFloat) {
+                        append_float32_frames(pData, numFrames, silent, 48000, 2, true, globalFloat);
+                        globalCap->ReleaseBuffer(numFrames);
+                        sockOk = flush_audio_chunks_f32(s, globalFloat, sessionAlive, lastPacketSentTime);
+                    } else {
+                        append_pcm16_frames(pData, numFrames, silent, 48000, 2, true, globalPcm);
+                        globalCap->ReleaseBuffer(numFrames);
+                        sockOk = flush_audio_chunks(s, globalPcm, sessionAlive, lastPacketSentTime);
+                    }
+                    if (!sockOk || FAILED(globalCap->GetNextPacketSize(&pktFrames))) break;
+                }
+                if (!sockOk) break;
+            } else {
+                // Split mode: wait across all active ProcessLoopbackTap events.
+                HANDLE waitHandles[MAXIMUM_WAIT_OBJECTS]{};
+                DWORD waitCount = 0;
+                for (const auto& t : appTaps) {
+                    if (t && t->sampleEvent && waitCount < MAXIMUM_WAIT_OBJECTS) {
+                        waitHandles[waitCount++] = t->sampleEvent;
+                    }
+                }
+                for (const auto& t : residualTaps) {
+                    if (t && t->sampleEvent && waitCount < MAXIMUM_WAIT_OBJECTS) {
+                        waitHandles[waitCount++] = t->sampleEvent;
+                    }
+                }
+                if (waitCount > 0) {
+                    WaitForMultipleObjects(waitCount, waitHandles, FALSE, 15);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (!sessionAlive.load() || serverStop.load()) break;
+
+                constexpr size_t kChunkSamples = 480u * 2u;
+                bool sockOk = true;
+                for (size_t i = 0; i < appTaps.size(); ++i) {
+                    auto& tap = appTaps[i];
+                    if (!tap) continue;
+                    if (!tap->drain_into_pending(preferFloat)) {
+                        push_failed_root(tap->rootPid);
+                        tap.reset();
+                        continue;
+                    }
+                    while (tap->has_chunk(preferFloat)) {
+                        if (preferFloat) {
+                            sockOk = send_kda2_audio_chunk_dtx(
+                                s, tap->routeId, true,
+                                tap->pendingFloat.data() + tap->pendingFloatOffset, nullptr,
+                                tap->consecutiveSilentBlocks, tap->dtxMuted, sessionAlive, lastPacketSentTime);
+                            tap->pendingFloatOffset += kChunkSamples;
+                        } else {
+                            sockOk = send_kda2_audio_chunk_dtx(
+                                s, tap->routeId, false,
+                                nullptr, tap->pendingPcm.data() + tap->pendingPcmOffset,
+                                tap->consecutiveSilentBlocks, tap->dtxMuted, sessionAlive, lastPacketSentTime);
+                            tap->pendingPcmOffset += kChunkSamples;
+                        }
+                        if (!sockOk) break;
+                    }
+                    tap->compact_if_needed(preferFloat);
+                    if (!sockOk) break;
+                }
+                if (!sockOk) break;
+
+                // Drain and mix residual taps into route_id = 0.
+                if (!residualTaps.empty()) {
+                    for (auto& rt : residualTaps) {
+                        if (!rt) continue;
+                        if (!rt->drain_into_pending(preferFloat)) {
+                            push_failed_root(rt->rootPid);
+                            rt.reset();
+                        }
+                    }
+                    while (sessionAlive.load() && !serverStop.load()) {
+                        bool anyChunk = false;
+                        for (const auto& rt : residualTaps) {
+                            if (rt && rt->has_chunk(preferFloat)) {
+                                anyChunk = true;
+                                break;
+                            }
+                        }
+                        if (!anyChunk) break;
+                        float mixF[kChunkSamples]{};
+                        for (auto& rt : residualTaps) {
+                            if (!rt || !rt->has_chunk(preferFloat)) continue;
+                            if (preferFloat) {
+                                const float* src = rt->pendingFloat.data() + rt->pendingFloatOffset;
+                                for (size_t k = 0; k < kChunkSamples; ++k) {
+                                    mixF[k] += src[k];
+                                }
+                                rt->pendingFloatOffset += kChunkSamples;
+                            } else {
+                                const int16_t* src = rt->pendingPcm.data() + rt->pendingPcmOffset;
+                                for (size_t k = 0; k < kChunkSamples; ++k) {
+                                    mixF[k] += static_cast<float>(src[k]) / 32768.0f;
+                                }
+                                rt->pendingPcmOffset += kChunkSamples;
+                            }
+                        }
+                        for (size_t k = 0; k < kChunkSamples; ++k) {
+                            mixF[k] = sanitize_audio_float(mixF[k]);
+                        }
+                        if (preferFloat) {
+                            sockOk = send_kda2_audio_chunk_dtx(
+                                s, 0u, true, mixF, nullptr,
+                                residualSilentBlocks, residualDtxMuted, sessionAlive, lastPacketSentTime);
+                        } else {
+                            int16_t mixP[kChunkSamples]{};
+                            for (size_t k = 0; k < kChunkSamples; ++k) {
+                                mixP[k] = float_to_pcm16_soft(mixF[k]);
+                            }
+                            sockOk = send_kda2_audio_chunk_dtx(
+                                s, 0u, false, nullptr, mixP,
+                                residualSilentBlocks, residualDtxMuted, sessionAlive, lastPacketSentTime);
+                        }
+                        if (!sockOk) break;
+                    }
+                    for (auto& rt : residualTaps) {
+                        if (rt) rt->compact_if_needed(preferFloat);
+                    }
+                    if (!sockOk) break;
+                }
+            }
+
+            if (!maybe_send_audio_heartbeat(s, sessionAlive, lastPacketSentTime)) break;
+            auto now = std::chrono::steady_clock::now();
+            if (mutePc && (now - lastEpCheck) >= std::chrono::seconds(1)) {
+                lastEpCheck = now;
+                epSwitch.refresh_endpoint_mute_if_default_changed();
+            }
+        }
+
+        close_split_taps();
+        close_global();
+
+        if (fallbackToLegacyEndpoint && sessionAlive.load() && !serverStop.load()) {
+            speaker_loopback_loop(s, epSwitch, mutePc, preferFloat, sessionAlive, serverStop);
+        }
     }
 
     static void speaker_loopback_loop(
@@ -1510,19 +2052,16 @@ private:
         }
     }
 
-    static void mic_inject_loop(
+    static void c2h_recv_loop(
         SOCKET s,
         const std::wstring& prefRenderId,
+        bool enableMic,
+        bool enableMux,
+        const std::shared_ptr<AudioRouteSharedState>& routeState,
         std::atomic<bool>& sessionAlive,
         std::atomic<bool>& serverStop
     ) {
         winrt::com_ptr<IMMDeviceEnumerator> en;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) || !en) {
-            return;
-        }
-        std::wstring steamMicRenderId = !prefRenderId.empty()
-            ? prefRenderId
-            : find_audio_endpoint_id(en.get(), eRender, L"Steam Streaming Microphone");
         winrt::com_ptr<IMMDevice> dev;
         winrt::com_ptr<IAudioClient> renderClient;
         winrt::com_ptr<IAudioRenderClient> renderService;
@@ -1531,32 +2070,39 @@ private:
         bool isFloat = true;
         UINT32 bufFrames = 0;
 
-        if (!steamMicRenderId.empty() && SUCCEEDED(en->GetDevice(steamMicRenderId.c_str(), dev.put())) && dev) {
-            if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, renderClient.put_void())) && renderClient) {
-                WAVEFORMATEX* wf = nullptr;
-                if (SUCCEEDED(renderClient->GetMixFormat(&wf)) && wf) {
-                    if (SUCCEEDED(renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, wf, nullptr))) {
-                        if (SUCCEEDED(renderClient->GetService(IID_PPV_ARGS(renderService.put()))) && renderService) {
-                            renderClient->GetBufferSize(&bufFrames);
-                            dstRate = wf->nSamplesPerSec;
-                            dstCh = wf->nChannels;
-                            isFloat = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-                                (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->wBitsPerSample == 32);
-                            if (SUCCEEDED(renderClient->Start())) {
-                                DESK2XR_LOG_INFO("[audio] Virtual mic render injection started (%u Hz, %u ch)",
-                                                 dstRate, static_cast<unsigned>(dstCh));
-                            } else {
-                                renderClient = nullptr;
-                                renderService = nullptr;
+        if (enableMic) {
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) && en) {
+                std::wstring steamMicRenderId = !prefRenderId.empty()
+                    ? prefRenderId
+                    : find_audio_endpoint_id(en.get(), eRender, L"Steam Streaming Microphone");
+                if (!steamMicRenderId.empty() && SUCCEEDED(en->GetDevice(steamMicRenderId.c_str(), dev.put())) && dev) {
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, renderClient.put_void())) && renderClient) {
+                        WAVEFORMATEX* wf = nullptr;
+                        if (SUCCEEDED(renderClient->GetMixFormat(&wf)) && wf) {
+                            if (SUCCEEDED(renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, wf, nullptr))) {
+                                if (SUCCEEDED(renderClient->GetService(IID_PPV_ARGS(renderService.put()))) && renderService) {
+                                    renderClient->GetBufferSize(&bufFrames);
+                                    dstRate = wf->nSamplesPerSec;
+                                    dstCh = wf->nChannels;
+                                    isFloat = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
+                                        (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->wBitsPerSample == 32);
+                                    if (SUCCEEDED(renderClient->Start())) {
+                                        DESK2XR_LOG_INFO("[audio] Virtual mic render injection started (%u Hz, %u ch)",
+                                                         dstRate, static_cast<unsigned>(dstCh));
+                                    } else {
+                                        renderClient = nullptr;
+                                        renderService = nullptr;
+                                    }
+                                }
                             }
+                            CoTaskMemFree(wf);
                         }
                     }
-                    CoTaskMemFree(wf);
                 }
             }
-        }
-        if (!renderClient || !renderService) {
-            DESK2XR_LOG_WARN("[audio] WARN: Failed to initialize virtual mic render injection client");
+            if (!renderClient || !renderService) {
+                DESK2XR_LOG_WARN("[audio] WARN: Failed to initialize virtual mic render injection client");
+            }
         }
 
         std::vector<uint8_t> payload;
@@ -1576,12 +2122,26 @@ private:
                 sessionAlive.store(false);
                 break;
             }
-            if (hdr.type == 2 && hdr.payload_len >= 2) {
+            if (hdr.type == KDA_TYPE_ROUTE_CONTROL && enableMux && hdr.payload_len > 0 && hdr.payload_len <= 8192) {
+                std::string json(reinterpret_cast<const char*>(payload.data()), payload.size());
+                AppAudioRouteControl parsed;
+                if (parse_app_audio_route_control_json(json, parsed) && routeState) {
+                    {
+                        std::lock_guard<std::mutex> lk(routeState->mu);
+                        routeState->control = std::move(parsed);
+                        routeState->controlDirty = true;
+                    }
+                    routeState->cv.notify_all();
+                }
+                continue;
+            }
+            if (!enableMic) continue;
+            if (hdr.type == KDA_TYPE_MIC_PCM16 && hdr.payload_len >= 2) {
                 XrAudioTapRegistry::notify_legacy_mic_pcm16_mono(
                     reinterpret_cast<const int16_t*>(payload.data()),
                     static_cast<size_t>(hdr.payload_len) / sizeof(int16_t));
             }
-            if (hdr.type != 2 || !renderClient || !renderService || hdr.payload_len < 2) continue;
+            if (hdr.type != KDA_TYPE_MIC_PCM16 || !renderClient || !renderService || hdr.payload_len < 2) continue;
 
             const int16_t* monoIn = reinterpret_cast<const int16_t*>(payload.data());
             uint32_t inSamples = hdr.payload_len / sizeof(int16_t);

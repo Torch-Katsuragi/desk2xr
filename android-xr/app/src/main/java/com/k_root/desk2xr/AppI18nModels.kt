@@ -79,6 +79,13 @@ class NotificationRelaySettingsStrings(
     val relayNeedPermSummary: String = "Notification permission is required — tap to enable",
 )
 
+class PerAppAudioSettingsStrings(
+    val perAppSpatialTitle: String = "Per-App Spatial Audio (App Windows)",
+    val perAppSpatialSummary: String = "Separates audio by app when 2+ apps play simultaneously and anchors each to its window (same-app windows use the most recently opened one)",
+    val onlyOpenWindowsTitle: String = "Open App Windows Audio Only",
+    val onlyOpenWindowsSummary: String = "Mutes background PC apps not open as App Windows while per-app spatial split is active",
+)
+
 class KeyboardPassthroughSettingsStrings(
     val autoSoftKbTitle: String = "Auto-Show XR Keyboard on Text Box Pinch",
     val autoSoftKbSummary: String = "Opens Android XR's built-in keyboard when pinching an editable text box on PC (mouse clicks do not trigger it)",

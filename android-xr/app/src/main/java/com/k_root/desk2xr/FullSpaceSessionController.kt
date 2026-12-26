@@ -829,15 +829,50 @@ object FullSpaceSessionController {
         }
     }
 
-    fun currentSpatialAudioBindingSignature(hostKey: String, primaryMonitorId: String): String {
+    fun currentSpatialAudioBindingSignature(
+        hostKey: String,
+        primaryMonitorId: String,
+        targetWindowId: String = "",
+        preferLauncherWhenNoMonitor: Boolean = false,
+    ): String {
         if (!isFullSpaceActive) return "home"
         if (!isSpatialAudioEnabled()) return "full:off"
+        val session = xrSession ?: return "full:on:none"
+        val target = resolveSpatialAudioTargetEntity(
+            session,
+            hostKey,
+            primaryMonitorId,
+            targetWindowId,
+            preferLauncherWhenNoMonitor
+        ) ?: return "full:on:none"
+        return "full:on:${System.identityHashCode(target)}"
+    }
+
+    private fun resolveSpatialAudioTargetEntity(
+        session: Session,
+        hostKey: String,
+        primaryMonitorId: String,
+        targetWindowId: String,
+        preferLauncherWhenNoMonitor: Boolean,
+    ): PanelEntity? {
         val hostPanels = panels.values.filter { it.spec.hostKey == hostKey }
-        if (hostPanels.isEmpty()) return "full:on:none"
-        val target = hostPanels.firstOrNull { it.spec.id == primaryMonitorId }
-            ?: hostPanels.firstOrNull { it.spec.isPrimary }
-            ?: hostPanels.first()
-        return "full:on:${System.identityHashCode(target.entity)}"
+        if (targetWindowId.isNotEmpty()) {
+            hostPanels.firstOrNull { it.spec.type == "window" && it.spec.id == targetWindowId }
+                ?.let { return it.entity }
+        }
+        val monitors = hostPanels.filter { it.spec.type == "monitor" }
+        if (monitors.isNotEmpty()) {
+            if (primaryMonitorId.isNotEmpty()) {
+                monitors.firstOrNull { it.spec.id == primaryMonitorId }?.let { return it.entity }
+            }
+            monitors.firstOrNull { it.spec.isPrimary }?.let { return it.entity }
+            return monitors.first().entity
+        }
+        if (preferLauncherWhenNoMonitor) {
+            return runCatching { activeLauncherPanelEntity(session) }.getOrNull()
+        }
+        return hostPanels.maxByOrNull { it.streamSession.registeredOpenOrder }?.entity
+            ?: hostPanels.firstOrNull()?.entity
     }
 
     /**
@@ -4722,6 +4757,8 @@ object FullSpaceSessionController {
         hostKey: String,
         primaryMonitorId: String,
         builder: AudioTrack.Builder,
+        targetWindowId: String = "",
+        preferLauncherWhenNoMonitor: Boolean = false,
     ): Boolean {
         if (!isSpatialAudioEnabled()) return false
         val session = xrSession ?: return false
@@ -4730,16 +4767,18 @@ object FullSpaceSessionController {
             if (!session.scene.spatialCapabilities.contains(SpatialCapability.SPATIAL_AUDIO)) {
                 return false
             }
-            val hostPanels = panels.values.filter { it.spec.hostKey == hostKey }
-            if (hostPanels.isEmpty()) return false
-            val target = hostPanels.firstOrNull { it.spec.id == primaryMonitorId }
-                ?: hostPanels.firstOrNull { it.spec.isPrimary }
-                ?: hostPanels.first()
+            val target = resolveSpatialAudioTargetEntity(
+                session,
+                hostKey,
+                primaryMonitorId,
+                targetWindowId,
+                preferLauncherWhenNoMonitor
+            ) ?: return false
             SpatialAudioTrackBuilder.setPointSourceParams(
                 session,
                 builder,
                 PointSourceParams(),
-                target.entity
+                target
             )
             true
         } catch (t: Throwable) {

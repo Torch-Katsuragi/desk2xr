@@ -734,16 +734,17 @@ class XrViewShareService : Service() {
 
             val otherRings = java.util.concurrent.ConcurrentHashMap<String, OtherHostStereoRing>()
 
-            AudioBridge.setXrViewOtherSpeakerTap { sHostKey, sIp, sTok, pcmBytes, byteLen ->
+            AudioBridge.setXrViewOtherSpeakerTap { sHostKey, sIp, sTok, routeId, pcmBytes, byteLen ->
                 if (res.stopping.get() || byteLen < 4) return@setXrViewOtherSpeakerTap
                 // Strictly exclude the receiving PC so its own audio is never echoed back via AURA
                 val isSelf = (targetHostId.isNotEmpty() && sHostKey == targetHostId) ||
                     (targetToken.isNotEmpty() && sTok == targetToken) ||
                     (targetHostId.isEmpty() && targetHostIp.isNotEmpty() && sIp == targetHostIp)
                 if (isSelf) return@setXrViewOtherSpeakerTap
-                val ring = otherRings[sHostKey] ?: run {
-                    if (otherRings.size >= 8) return@setXrViewOtherSpeakerTap
-                    otherRings.computeIfAbsent(sHostKey) { OtherHostStereoRing() }
+                val ringKey = "$sHostKey#$routeId"
+                val ring = otherRings[ringKey] ?: run {
+                    if (otherRings.size >= 24) return@setXrViewOtherSpeakerTap
+                    otherRings.computeIfAbsent(ringKey) { OtherHostStereoRing() }
                 }
                 ring.pushPcm16LeStereo(pcmBytes, byteLen)
             }

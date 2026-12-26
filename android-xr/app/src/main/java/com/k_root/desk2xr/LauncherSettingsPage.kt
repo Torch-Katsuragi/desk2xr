@@ -278,6 +278,27 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                     AudioBridge.setAutoNormalizePref(next)
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
+                val perAppAudioStr = AppI18n.perAppAudioSettings(this@rebuildAppSettingsPage)
+                addSwitchRow(
+                    title = perAppAudioStr.perAppSpatialTitle,
+                    summary = perAppAudioStr.perAppSpatialSummary,
+                    checked = AudioBridge.perAppSpatialAudioOn
+                ) { next ->
+                    prefs.edit().putBoolean("audio_per_app_spatial_on", next).apply()
+                    AudioBridge.setPerAppSpatialAudioPref(next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                if (AudioBridge.perAppSpatialAudioOn) {
+                    addSwitchRow(
+                        title = perAppAudioStr.onlyOpenWindowsTitle,
+                        summary = perAppAudioStr.onlyOpenWindowsSummary,
+                        checked = AudioBridge.perAppOnlyOpenWindowsOn
+                    ) { next ->
+                        prefs.edit().putBoolean("audio_per_app_only_open_windows", next).apply()
+                        AudioBridge.setPerAppOnlyOpenWindowsPref(next)
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                }
                 addSwitchRow(
                     title = s.mutePcWhenPlayingTitle,
                     summary = s.mutePcWhenPlayingSummary,

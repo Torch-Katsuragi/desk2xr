@@ -716,6 +716,15 @@ internal val jaNotificationRelaySettingsStrings = NotificationRelaySettingsStrin
     relayNeedPermSummary = "通知権限が必要です（ONにすると権限を要求します）",
 )
 
+internal val enPerAppAudioSettingsStrings = PerAppAudioSettingsStrings()
+
+internal val jaPerAppAudioSettingsStrings = PerAppAudioSettingsStrings(
+    perAppSpatialTitle = "アプリ別空間オーディオ（App Window）",
+    perAppSpatialSummary = "2つ以上のアプリが同時に音を出す時だけ分離して各ウィンドウから定位させます（同じアプリの複数窓は最後に開いた方から鳴ります）",
+    onlyOpenWindowsTitle = "開いているApp Windowの音だけ鳴らす",
+    onlyOpenWindowsSummary = "アプリ別分離中は、App Windowとして開いていない裏アプリの音を鳴らさないようにします",
+)
+
 internal val enKeyboardPassthroughSettingsStrings = KeyboardPassthroughSettingsStrings()
 
 internal val jaKeyboardPassthroughSettingsStrings = KeyboardPassthroughSettingsStrings(

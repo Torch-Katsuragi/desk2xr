@@ -295,10 +295,13 @@ open class LauncherActivity : AppCompatActivity() {
         } else {
             100
         }
+        AudioBridge.initAppContext(applicationContext)
         AudioBridge.setVolumePercent(initVolPct)
         AudioBridge.setMicGainPercent(prefs.getInt("audio_mic_gain_pct", 100).coerceIn(0, 200))
         AudioBridge.setMutePcPref(prefs.getBoolean("mute_pc_on", true))
         AudioBridge.setAutoNormalizePref(prefs.getBoolean("audio_auto_normalize_on", true))
+        AudioBridge.setPerAppSpatialAudioPref(prefs.getBoolean("audio_per_app_spatial_on", true))
+        AudioBridge.setPerAppOnlyOpenWindowsPref(prefs.getBoolean("audio_per_app_only_open_windows", false))
         selectedBitrateMbps = prefs.getInt("selected_bitrate_mbps", 50)
         selectedCodec = prefs.getString("selected_codec", "hevc10") ?: "hevc10"
         StreamWindowRegistry.purgeZombieTasks(this)

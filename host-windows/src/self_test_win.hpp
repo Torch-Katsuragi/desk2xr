@@ -532,6 +532,11 @@ inline int run_self_test() {
         return 13;
     }
     std::printf("PASS [audio]: process loopback 48kHz stereo & float32 pipeline verified\n");
+    if (!test_audio_app_router_logic()) {
+        std::fprintf(stderr, "FAIL [audio-router]: per-app routing planner / KDA2 / INCLUDE loopback check failed\n");
+        return 13;
+    }
+    std::printf("PASS [audio-router]: KDA2, process-tree dedup, latest-window tie-break, hysteresis, and INCLUDE loopback verified\n");
 
     if (!test_updater_self_tests()) {
         std::fprintf(stderr, "FAIL [updater]: semver/SHA-256/JSON parser self-test failed\n");

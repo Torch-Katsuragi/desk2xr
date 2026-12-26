@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -26,6 +27,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,9 +42,13 @@ import kotlin.math.tanh
 object AudioBridge {
     private const val TAG = "Desk2XRAudio"
     private const val KDA1_MAGIC = 0x4B444131
+    private const val KDA2_MAGIC = 0x4B444132
     private const val TYPE_SPEAKER = 1
     private const val TYPE_MIC = 2
     private const val TYPE_SPEAKER_F32 = 3
+    private const val TYPE_ROUTE_CONTROL = 4
+    private const val TYPE_ROUTE_MAP = 5
+    private const val TYPE_ROUTE_SILENT = 6
     private const val SAMPLE_RATE = 48000
     private const val MIC_CHUNK_BYTES = 1920 // 20ms of 48kHz mono PCM16 (960 samples * 2 bytes)
     private const val IDLE_SILENCE_PAUSE_MS = 15_000L
@@ -56,6 +62,12 @@ object AudioBridge {
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val micLifecycleLock = Any()
+    private val routeControlExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Desk2XR-AudioCtrl").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var appContextRef: Context? = null
 
     @Volatile
     private var activeMicHostKey: String = ""
@@ -81,7 +93,7 @@ object AudioBridge {
     private var liveMicMeterAtUptimeMs: Long = 0L
 
     fun interface XrViewOtherSpeakerTap {
-        fun onSpeakerPcm(hostKey: String, hostIp: String, hostToken: String, pcmBytes: ByteArray, byteLen: Int)
+        fun onSpeakerPcm(hostKey: String, hostIp: String, hostToken: String, routeId: Int, pcmBytes: ByteArray, byteLen: Int)
     }
 
     @Volatile
@@ -107,6 +119,14 @@ object AudioBridge {
 
     @Volatile
     var autoNormalizeOn: Boolean = true
+        private set
+
+    @Volatile
+    var perAppSpatialAudioOn: Boolean = true
+        private set
+
+    @Volatile
+    var perAppOnlyOpenWindowsOn: Boolean = false
         private set
 
     @Volatile
@@ -139,7 +159,27 @@ object AudioBridge {
     private fun onStreamWindowsChanged() {
         for (s in sessions.values) {
             s.checkPanelAnchorChanged()
+            s.enqueueRouteControlUpdate()
         }
+    }
+
+    fun initAppContext(context: Context) {
+        appContextRef = context.applicationContext
+    }
+
+    private fun isSpatialAudioActiveNow(): Boolean {
+        val ctx = appContextRef
+        if (FullSpaceSessionController.isFullSpaceActive) {
+            return FullSpaceSessionController.isSpatialAudioEnabled(ctx)
+        }
+        if (ctx == null) return true
+        return runCatching {
+            Settings.System.getInt(
+                ctx.contentResolver,
+                "xr.audio.app.spatial.audio.enabled.${ctx.packageName}",
+                1
+            ) != 0
+        }.getOrDefault(true)
     }
 
     fun addListener(l: () -> Unit) {
@@ -250,6 +290,23 @@ object AudioBridge {
         notifyListeners()
     }
 
+    fun setPerAppSpatialAudioPref(enabled: Boolean) {
+        perAppSpatialAudioOn = enabled
+        for (s in sessions.values) {
+            s.checkPanelAnchorChanged()
+            s.enqueueRouteControlUpdate()
+        }
+        notifyListeners()
+    }
+
+    fun setPerAppOnlyOpenWindowsPref(enabled: Boolean) {
+        perAppOnlyOpenWindowsOn = enabled
+        for (s in sessions.values) {
+            s.enqueueRouteControlUpdate()
+        }
+        notifyListeners()
+    }
+
     fun isSpeakerOn(hostKey: String): Boolean {
         if (hostKey.isEmpty()) return false
         return sessions[hostKey]?.speakerOn == true
@@ -275,8 +332,75 @@ object AudioBridge {
     fun onFullSpaceRoutingChanged() {
         for (s in sessions.values) {
             s.checkPanelAnchorChanged()
+            s.enqueueRouteControlUpdate()
         }
     }
+
+    internal data class ParsedRouteEntry(
+        val routeId: Int,
+        val windowId: String,
+        val kind: String,
+    )
+
+    internal data class ParsedRouteMap(
+        val mode: String,
+        val singleAnchorWindowId: String,
+        val routes: List<ParsedRouteEntry>,
+    )
+
+    internal fun parseRouteMapJson(json: String): ParsedRouteMap? {
+        return try {
+            val obj = JSONObject(json)
+            val mode = if (obj.optString("mode", "single") == "split") "split" else "single"
+            val singleAnchor = obj.optString("single_anchor_window_id", "")
+            val arr = obj.optJSONArray("routes")
+            val list = ArrayList<ParsedRouteEntry>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONObject(i) ?: continue
+                    val rid = r.optInt("route_id", -1)
+                    if (rid < 0) continue
+                    list.add(
+                        ParsedRouteEntry(
+                            routeId = rid,
+                            windowId = r.optString("window_id", ""),
+                            kind = r.optString("kind", ""),
+                        )
+                    )
+                }
+            }
+            ParsedRouteMap(mode, singleAnchor, list)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun buildRouteControlJson(
+        enabled: Boolean,
+        spatial: Boolean,
+        onlyOpenWindows: Boolean,
+        hasMonitor: Boolean,
+        orderedWindows: List<StreamWindowRegistry.OpenAppWindowOrder>,
+    ): String {
+        val arr = JSONArray()
+        for (w in orderedWindows.take(32)) {
+            arr.put(JSONObject().apply {
+                put("id", w.windowId)
+                put("order", w.openOrder)
+            })
+        }
+        return JSONObject().apply {
+            put("enabled", enabled)
+            put("spatial", spatial)
+            put("residual", if (onlyOpenWindows) "drop" else "mix")
+            put("has_monitor", hasMonitor)
+            put("windows", arr)
+        }.toString()
+    }
+
+    internal fun pickLatestOpenWindowId(orderedWindows: List<StreamWindowRegistry.OpenAppWindowOrder>): String =
+        orderedWindows.maxWithOrNull(compareBy<StreamWindowRegistry.OpenAppWindowOrder> { it.openOrder }.thenBy { it.windowId })
+            ?.windowId.orEmpty()
 
     fun buildDiagnosticsJson(): JSONArray {
         val arr = JSONArray()
@@ -285,6 +409,10 @@ object AudioBridge {
                 put("hostKey", k)
                 put("speakerOn", s.speakerOn)
                 put("micOn", s.micOn)
+                put("muxNegotiated", s.muxNegotiated)
+                put("audioRouteMode", s.audioRouteMode)
+                put("singleAnchorWindowId", s.singleAnchorWindowId)
+                put("activeRouteCount", s.activeRouteCount)
                 put("spatialBehavior", s.lastTrackSpatialBehavior)
                 put("anchoredFullSpace", s.lastTrackAnchoredFullSpace)
                 put("boundSig", s.boundSpatialSig)
@@ -293,6 +421,8 @@ object AudioBridge {
                 put("wireFormat", s.lastWireFormat)
                 put("volumePct", getVolumePercent(k))
                 put("autoNormalizeOn", autoNormalizeOn)
+                put("perAppSpatialAudioOn", perAppSpatialAudioOn)
+                put("perAppOnlyOpenWindowsOn", perAppOnlyOpenWindowsOn)
                 put("agcGain", s.currentAgcGain.toDouble())
                 put("idlePaused", s.isIdlePaused)
                 put("bufferFrames", s.lastTrackBufferFrames)
@@ -602,8 +732,27 @@ object AudioBridge {
             val peakErr = maxOf(abs(floatWork[16 * 2] - expectedPeak), abs(floatWork[16 * 2 + 1] + expectedPeak))
             val f32HeadroomOk = f32St.agcGain in 1.0f..1.001f && f32St.limEnv >= 0.9999f && peakErr <= 0.002f
 
-            val ok = wrapOk && shrinkOk && xfadeOk && prefillOk && cubicOk && unityOk && quietOk && rebaseOk && f32HeadroomOk
-            lastSelfTestDiag = "ok=$ok wrapDelta=$wrapDelta shrinkOut=$outFrames xfade0=$s0 prefillGuard=$prefillOk cubic=$cubicOk unity=${String.format("%.3f", unitySt.agcGain)} quiet=${String.format("%.3f", quietSt.agcGain)} rebase=$rebaseOk f32Hdr=$f32HeadroomOk"
+            // 10) Route-map JSON parsing and latest-opened-window tie-breaking check
+            val parsedMap = parseRouteMapJson(
+                "{\"mode\":\"split\",\"single_anchor_window_id\":\"\",\"routes\":[" +
+                    "{\"route_id\":0,\"window_id\":\"\",\"kind\":\"residual\"}," +
+                    "{\"route_id\":2,\"window_id\":\"0x200\",\"kind\":\"app\",\"pid\":1234}]}"
+            )
+            val routeMapOk = parsedMap != null &&
+                parsedMap.mode == "split" &&
+                parsedMap.routes.size == 2 &&
+                parsedMap.routes[1].routeId == 2 &&
+                parsedMap.routes[1].windowId == "0x200"
+            val latestWinOk = pickLatestOpenWindowId(
+                listOf(
+                    StreamWindowRegistry.OpenAppWindowOrder("0x100", 1L),
+                    StreamWindowRegistry.OpenAppWindowOrder("0x200", 5L),
+                    StreamWindowRegistry.OpenAppWindowOrder("0x150", 3L),
+                )
+            ) == "0x200"
+
+            val ok = wrapOk && shrinkOk && xfadeOk && prefillOk && cubicOk && unityOk && quietOk && rebaseOk && f32HeadroomOk && routeMapOk && latestWinOk
+            lastSelfTestDiag = "ok=$ok wrapDelta=$wrapDelta shrinkOut=$outFrames xfade0=$s0 prefillGuard=$prefillOk cubic=$cubicOk unity=${String.format("%.3f", unitySt.agcGain)} quiet=${String.format("%.3f", quietSt.agcGain)} rebase=$rebaseOk f32Hdr=$f32HeadroomOk routeMap=$routeMapOk latestWin=$latestWinOk"
             Log.i(TAG, "runLowLatencySelfTest: $lastSelfTestDiag")
             ok
         } catch (t: Throwable) {
@@ -649,6 +798,9 @@ object AudioBridge {
         hostId: String = "",
         hostName: String = ""
     ) {
+        if (context != null) {
+            appContextRef = context.applicationContext
+        }
         val key = hostId.ifEmpty { ip }
         if (key.isEmpty()) return
         lastSelectedHostId = key
@@ -704,6 +856,9 @@ object AudioBridge {
         context: Context? = null,
         hostId: String = ""
     ) {
+        if (context != null) {
+            appContextRef = context.applicationContext
+        }
         if (newIp.isEmpty()) return
         if (hostId.isNotEmpty()) {
             sessions[hostId]?.onTransportSwitched(newIp, newToken)
@@ -1015,7 +1170,6 @@ object AudioBridge {
         @Volatile var mutePc: Boolean
     ) {
         private val running = AtomicBoolean(false)
-        private val rebindTrackFlag = AtomicBoolean(false)
         private val reconnectRequested = AtomicBoolean(false)
         private val writeLock = Any()
         private var workerThread: Thread? = null
@@ -1027,63 +1181,25 @@ object AudioBridge {
         private var activeOut: BufferedOutputStream? = null
 
         @Volatile
-        private var boundTrackCtxRef: WeakReference<Context>? = null
-
-        @Volatile
-        var boundSpatialSig: String = ""
+        var muxNegotiated: Boolean = false
             private set
 
         @Volatile
-        var lastTrackSpatialBehavior: Int = -1
+        var audioRouteMode: String = "single"
             private set
 
         @Volatile
-        var lastTrackAnchoredFullSpace: Boolean = false
+        var singleAnchorWindowId: String = ""
             private set
 
         @Volatile
-        var lastTrackPerfMode: Int = -1
-            private set
+        private var lastSentControlJson: String = ""
 
-        @Volatile
-        var lastTrackEncoding: Int = AudioFormat.ENCODING_INVALID
-            private set
+        private val routeTargetWindowById = ConcurrentHashMap<Int, String>()
+        private val routeSlots = ConcurrentHashMap<Int, RoutePlaybackSlot>()
 
-        @Volatile
-        var lastWireFormat: String = "none"
-            private set
-
-        @Volatile
-        var currentAgcGain: Float = 1.0f
-            private set
-
-        @Volatile
-        var isIdlePaused: Boolean = false
-            private set
-
-        @Volatile
-        var lastTrackBufferFrames: Int = 0
-            private set
-
-        @Volatile
-        var lastTrackStartThresholdFrames: Int = 0
-            private set
-
-        @Volatile
-        var livePlayHeadFrames: Long = 0L
-            private set
-
-        @Volatile
-        var liveQueuedMs: Int = 0
-            private set
-
-        @Volatile
-        var latencyTrimDrops: Long = 0L
-            private set
-
-        @Volatile
-        var latencySoftShrinkFrames: Long = 0L
-            private set
+        val activeRouteCount: Int
+            get() = routeSlots.size
 
         @Volatile
         var liveSpkMeterLevel: Float = 0f
@@ -1091,27 +1207,326 @@ object AudioBridge {
         @Volatile
         var lastSpkMeterUptimeMs: Long = 0L
 
-        private val dspState = HostAudioDspState()
+        private fun primarySlot(): RoutePlaybackSlot? =
+            routeSlots[0] ?: routeSlots.entries.minByOrNull { it.key }?.value
 
-        private fun preferredPanelActivity(): Context? {
+        val boundSpatialSig: String
+            get() = primarySlot()?.boundSpatialSig.orEmpty()
+
+        val lastTrackSpatialBehavior: Int
+            get() = primarySlot()?.lastTrackSpatialBehavior ?: -1
+
+        val lastTrackAnchoredFullSpace: Boolean
+            get() = primarySlot()?.lastTrackAnchoredFullSpace ?: false
+
+        val lastTrackPerfMode: Int
+            get() = primarySlot()?.lastTrackPerfMode ?: -1
+
+        val lastTrackEncoding: Int
+            get() = primarySlot()?.lastTrackEncoding ?: AudioFormat.ENCODING_INVALID
+
+        val lastWireFormat: String
+            get() = primarySlot()?.lastWireFormat ?: "none"
+
+        val currentAgcGain: Float
+            get() = primarySlot()?.currentAgcGain ?: 1.0f
+
+        val isIdlePaused: Boolean
+            get() = routeSlots.values.isNotEmpty() && routeSlots.values.all { it.isIdlePaused }
+
+        val lastTrackBufferFrames: Int
+            get() = primarySlot()?.lastTrackBufferFrames ?: 0
+
+        val lastTrackStartThresholdFrames: Int
+            get() = primarySlot()?.lastTrackStartThresholdFrames ?: 0
+
+        val livePlayHeadFrames: Long
+            get() = primarySlot()?.livePlayHeadFrames ?: 0L
+
+        val liveQueuedMs: Int
+            get() = routeSlots.values.maxOfOrNull { it.liveQueuedMs } ?: 0
+
+        val latencyTrimDrops: Long
+            get() = routeSlots.values.sumOf { it.latencyTrimDrops }
+
+        val latencySoftShrinkFrames: Long
+            get() = routeSlots.values.sumOf { it.latencySoftShrinkFrames }
+
+        private inner class RoutePlaybackSlot(val routeId: Int) {
+            var track: AudioTrack? = null
+            var boundTrackCtxRef: WeakReference<Context>? = null
+
+            @Volatile
+            var targetWindowId: String = ""
+
+            val rebindTrackFlag = AtomicBoolean(false)
+
+            @Volatile
+            var boundSpatialSig: String = ""
+
+            @Volatile
+            var lastTrackSpatialBehavior: Int = -1
+
+            @Volatile
+            var lastTrackAnchoredFullSpace: Boolean = false
+
+            @Volatile
+            var lastTrackPerfMode: Int = -1
+
+            @Volatile
+            var lastTrackEncoding: Int = AudioFormat.ENCODING_INVALID
+
+            @Volatile
+            var lastWireFormat: String = "none"
+
+            @Volatile
+            var currentAgcGain: Float = 1.0f
+
+            @Volatile
+            var isIdlePaused: Boolean = false
+
+            @Volatile
+            var lastTrackBufferFrames: Int = 0
+
+            @Volatile
+            var lastTrackStartThresholdFrames: Int = 0
+
+            @Volatile
+            var livePlayHeadFrames: Long = 0L
+
+            @Volatile
+            var liveQueuedMs: Int = 0
+
+            @Volatile
+            var latencyTrimDrops: Long = 0L
+
+            @Volatile
+            var latencySoftShrinkFrames: Long = 0L
+
+            @Volatile
+            var slotMeterLevel: Float = 0f
+
+            @Volatile
+            var slotMeterUptimeMs: Long = 0L
+
+            val dspState = HostAudioDspState()
+            var writtenFrames = 0L
+            var lastRawPlayHead = 0L
+            var playHeadWrapOffset = 0L
+            var prevObservedMonoHead = 0L
+            var lastHeadAdvanceUptimeMs = 0L
+            var lastAudibleUptimeMs = SystemClock.uptimeMillis()
+            var drainingToTarget = false
+            var needCrossfade = false
+            var lastOutL = 0f
+            var lastOutR = 0f
+            var floatResampleBuf = FloatArray(4096 * 2)
+            var fallbackPcm16Shorts: ShortArray? = null
+
+            fun rebasePlayHead() {
+                val rawHead = (runCatching { track?.playbackHeadPosition ?: 0 }.getOrDefault(0).toLong() and 0xFFFFFFFFL)
+                lastRawPlayHead = rawHead
+                playHeadWrapOffset = 0L
+                writtenFrames = rawHead
+                prevObservedMonoHead = rawHead
+                lastHeadAdvanceUptimeMs = 0L
+                livePlayHeadFrames = rawHead
+                liveQueuedMs = 0
+            }
+
+            fun isPlayHeadActivelyAdvancing(): Boolean =
+                isPlayHeadActivelyAdvancingHelper(
+                    prevObservedMonoHead,
+                    lastHeadAdvanceUptimeMs,
+                    SystemClock.uptimeMillis()
+                )
+
+            fun queryTrackQueuedFrames(): Long {
+                val t = track ?: return 0L
+                val rawInt = try {
+                    t.playbackHeadPosition
+                } catch (_: Throwable) {
+                    return 0L
+                }
+                val (rawU, monoHead) = advanceMonotonicPlayHead(rawInt, lastRawPlayHead, playHeadWrapOffset)
+                lastRawPlayHead = rawU
+                playHeadWrapOffset = monoHead - rawU
+                livePlayHeadFrames = monoHead
+                if (monoHead > prevObservedMonoHead) {
+                    prevObservedMonoHead = monoHead
+                    lastHeadAdvanceUptimeMs = SystemClock.uptimeMillis()
+                }
+                return (writtenFrames - monoHead).coerceAtLeast(0L)
+            }
+
+            fun pauseIdle(reason: String) {
+                val activeT = track ?: return
+                if (isIdlePaused) return
+                runCatching {
+                    activeT.pause()
+                    activeT.flush()
+                }
+                rebasePlayHead()
+                isIdlePaused = true
+                drainingToTarget = false
+                needCrossfade = false
+                slotMeterLevel = 0f
+                Log.i(TAG, "Paused idle silent AudioTrack host=$hostKey route=$routeId ($reason)")
+            }
+
+            fun writeTrackSamples(samples: FloatArray, frameCount: Int): Int {
+                val activeTrack = track ?: return 0
+                val floatCount = frameCount * 2
+                return if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                    val writtenFloats = activeTrack.write(samples, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
+                    if (writtenFloats > 0) writtenFrames += (writtenFloats / 2).toLong()
+                    writtenFloats
+                } else {
+                    if (fallbackPcm16Shorts == null || fallbackPcm16Shorts!!.size < floatCount) {
+                        fallbackPcm16Shorts = ShortArray(floatCount)
+                    }
+                    val shorts = fallbackPcm16Shorts!!
+                    for (i in 0 until floatCount) {
+                        shorts[i] = (samples[i] * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
+                    }
+                    val writtenShorts = activeTrack.write(shorts, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
+                    if (writtenShorts > 0) writtenFrames += (writtenShorts / 2).toLong()
+                    writtenShorts
+                }
+            }
+
+            fun prerollSilenceFrames(silenceFrames: Int, silBufF: FloatArray, silBufS: ShortArray) {
+                val activeTrack = track ?: return
+                var rem = silenceFrames
+                while (rem > 0) {
+                    val chunkFrames = minOf(rem, silBufF.size / 2)
+                    val chunkSamples = chunkFrames * 2
+                    val written = if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                        activeTrack.write(silBufF, 0, chunkSamples, AudioTrack.WRITE_NON_BLOCKING)
+                    } else {
+                        activeTrack.write(silBufS, 0, chunkSamples, AudioTrack.WRITE_NON_BLOCKING)
+                    }
+                    if (written <= 0) break
+                    val wFrames = written / 2
+                    writtenFrames += wFrames.toLong()
+                    rem -= wFrames
+                }
+            }
+
+            fun releaseTrack() {
+                try {
+                    track?.stop()
+                    track?.release()
+                } catch (_: Throwable) {
+                }
+                track = null
+                boundTrackCtxRef = null
+                isIdlePaused = false
+                slotMeterLevel = 0f
+                liveQueuedMs = 0
+                livePlayHeadFrames = 0L
+            }
+        }
+
+        private fun shouldPreferLauncherForUnmatchedAudio(): Boolean =
+            muxNegotiated && perAppSpatialAudioOn
+
+        private fun preferredPanelActivity(targetWindowId: String): Context? {
             val primaryId = primaryMonitorByHost[hostKey].orEmpty()
-            return StreamWindowRegistry.preferredAudioActivityForHost(hostKey, primaryId)
+            return StreamWindowRegistry.preferredAudioActivityForHost(
+                hostKey,
+                primaryId,
+                targetWindowId,
+                preferLauncherWhenNoMonitor = shouldPreferLauncherForUnmatchedAudio()
+            )
         }
 
         fun checkPanelAnchorChanged() {
-            val desired = preferredPanelActivity()
-            val current = boundTrackCtxRef?.get()
-            val desiredSig = FullSpaceSessionController.currentSpatialAudioBindingSignature(
-                hostKey,
-                primaryMonitorByHost[hostKey].orEmpty()
-            )
-            if (desired !== current || desiredSig != boundSpatialSig) {
-                rebindTrackFlag.set(true)
+            val primaryId = primaryMonitorByHost[hostKey].orEmpty()
+            val preferLauncher = shouldPreferLauncherForUnmatchedAudio()
+            for (slot in routeSlots.values) {
+                val winId = slot.targetWindowId
+                val desired = preferredPanelActivity(winId)
+                val current = slot.boundTrackCtxRef?.get()
+                val desiredSig = FullSpaceSessionController.currentSpatialAudioBindingSignature(
+                    hostKey,
+                    primaryId,
+                    winId,
+                    preferLauncherWhenNoMonitor = preferLauncher
+                )
+                if (desired !== current || desiredSig != slot.boundSpatialSig) {
+                    slot.rebindTrackFlag.set(true)
+                }
             }
         }
 
         fun forceRebindTrack() {
-            rebindTrackFlag.set(true)
+            for (slot in routeSlots.values) {
+                slot.rebindTrackFlag.set(true)
+            }
+        }
+
+        fun enqueueRouteControlUpdate(force: Boolean = false) {
+            if (!running.get() || !muxNegotiated) return
+            routeControlExec.execute {
+                sendRouteControlIfNeeded(force)
+            }
+        }
+
+        private fun sendRouteControlIfNeeded(force: Boolean = false) {
+            if (!running.get() || !muxNegotiated) return
+            val orderedWins = StreamWindowRegistry.openAppWindowsOrderedForHost(hostKey)
+            val hasMonitor = StreamWindowRegistry.openMonitorCountForHost(hostKey) > 0
+            val json = buildRouteControlJson(
+                enabled = perAppSpatialAudioOn,
+                spatial = isSpatialAudioActiveNow(),
+                onlyOpenWindows = perAppOnlyOpenWindowsOn,
+                hasMonitor = hasMonitor,
+                orderedWindows = orderedWins,
+            )
+            if (!force && json == lastSentControlJson) return
+            val payload = json.toByteArray(Charsets.UTF_8)
+            if (payload.size > 8192) return
+            val pkt = ByteArray(8 + payload.size)
+            ByteBuffer.wrap(pkt, 0, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(0, KDA1_MAGIC)
+                putShort(4, TYPE_ROUTE_CONTROL.toShort())
+                putShort(6, payload.size.toShort())
+            }
+            System.arraycopy(payload, 0, pkt, 8, payload.size)
+            synchronized(writeLock) {
+                val out = activeOut ?: return
+                try {
+                    out.write(pkt, 0, pkt.size)
+                    out.flush()
+                    lastSentControlJson = json
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        private fun refreshCombinedHostMeter(nowMs: Long) {
+            var maxLvl = 0f
+            for (slot in routeSlots.values) {
+                if ((nowMs - slot.slotMeterUptimeMs) <= 240L && slot.slotMeterLevel > maxLvl) {
+                    maxLvl = slot.slotMeterLevel
+                }
+            }
+            liveSpkMeterLevel = maxLvl
+            if (maxLvl > 0f) {
+                lastSpkMeterUptimeMs = nowMs
+            }
+        }
+
+        private fun releaseAllSlots() {
+            for (slot in routeSlots.values) {
+                slot.releaseTrack()
+            }
+            routeSlots.clear()
+            routeTargetWindowById.clear()
+            audioRouteMode = "single"
+            singleAnchorWindowId = ""
+            liveSpkMeterLevel = 0f
         }
 
         fun start() {
@@ -1180,8 +1595,10 @@ object AudioBridge {
             }
         }
 
-        private fun createAudioTrack(isUsbLoopback: Boolean): AudioTrack? {
-            val panelCtx = preferredPanelActivity()
+        private fun createAudioTrack(isUsbLoopback: Boolean, slot: RoutePlaybackSlot): AudioTrack? {
+            val winId = slot.targetWindowId
+            val preferLauncher = shouldPreferLauncherForUnmatchedAudio()
+            val panelCtx = preferredPanelActivity(winId)
             val primaryId = primaryMonitorByHost[hostKey].orEmpty()
             val inFullSpace = FullSpaceSessionController.isFullSpaceActive
             val fullSpatialEnabled = FullSpaceSessionController.isSpatialAudioEnabled(panelCtx)
@@ -1198,11 +1615,16 @@ object AudioBridge {
                 attrsBuilder.setSpatializationBehavior(spatialBehaviorUsed)
             }
             val attrs = attrsBuilder.build()
-            boundTrackCtxRef = panelCtx?.let { WeakReference(it) }
-            boundSpatialSig = FullSpaceSessionController.currentSpatialAudioBindingSignature(hostKey, primaryId)
-            rebindTrackFlag.set(false)
-            lastTrackSpatialBehavior = spatialBehaviorUsed
-            lastTrackAnchoredFullSpace = false
+            slot.boundTrackCtxRef = panelCtx?.let { WeakReference(it) }
+            slot.boundSpatialSig = FullSpaceSessionController.currentSpatialAudioBindingSignature(
+                hostKey,
+                primaryId,
+                winId,
+                preferLauncherWhenNoMonitor = preferLauncher
+            )
+            slot.rebindTrackFlag.set(false)
+            slot.lastTrackSpatialBehavior = spatialBehaviorUsed
+            slot.lastTrackAnchoredFullSpace = false
 
             fun buildTrackInstance(encoding: Int): Pair<AudioTrack, Boolean> {
                 val bytesPerFrame = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 8 else 4
@@ -1227,10 +1649,16 @@ object AudioBridge {
                 var anchored = false
                 if (inFullSpace) {
                     if (fullSpatialEnabled) {
-                        anchored = FullSpaceSessionController.configureSpatialAudioIfAvailable(hostKey, primaryId, tb)
+                        anchored = FullSpaceSessionController.configureSpatialAudioIfAvailable(
+                            hostKey,
+                            primaryId,
+                            tb,
+                            winId,
+                            preferLauncherWhenNoMonitor = preferLauncher
+                        )
                     }
                 } else {
-                    // Home Space: attach open monitor panel unconditionally (never LauncherActivity Home).
+                    // Home Space: attach target panel (or LauncherActivity when unmatched audio routes to Home).
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && panelCtx != null) {
                         tb.setContext(panelCtx)
                     }
@@ -1243,17 +1671,17 @@ object AudioBridge {
                     val (t, a) = buildTrackInstance(AudioFormat.ENCODING_PCM_FLOAT)
                     Triple(t, a, AudioFormat.ENCODING_PCM_FLOAT)
                 } catch (floatErr: Throwable) {
-                    Log.w(TAG, "AudioTrack PCM_FLOAT build failed for $hostKey, falling back to PCM_16BIT: ${floatErr.message}")
+                    Log.w(TAG, "AudioTrack PCM_FLOAT build failed for $hostKey route=${slot.routeId}, falling back to PCM_16BIT: ${floatErr.message}")
                     val (t, a) = buildTrackInstance(AudioFormat.ENCODING_PCM_16BIT)
                     Triple(t, a, AudioFormat.ENCODING_PCM_16BIT)
                 }
-                lastTrackAnchoredFullSpace = anchored
-                lastTrackEncoding = runCatching { track.audioFormat }.getOrDefault(actualEnc)
-                lastTrackPerfMode = runCatching { track.performanceMode }.getOrDefault(-1)
-                lastTrackBufferFrames = runCatching { track.bufferSizeInFrames }.getOrDefault(0)
+                slot.lastTrackAnchoredFullSpace = anchored
+                slot.lastTrackEncoding = runCatching { track.audioFormat }.getOrDefault(actualEnc)
+                slot.lastTrackPerfMode = runCatching { track.performanceMode }.getOrDefault(-1)
+                slot.lastTrackBufferFrames = runCatching { track.bufferSizeInFrames }.getOrDefault(0)
                 val rawDesiredStartFrames = if (isUsbLoopback) 3072 else 3840
-                val desiredStartFrames = if (lastTrackBufferFrames > 0) {
-                    rawDesiredStartFrames.coerceIn(1, lastTrackBufferFrames)
+                val desiredStartFrames = if (slot.lastTrackBufferFrames > 0) {
+                    rawDesiredStartFrames.coerceIn(1, slot.lastTrackBufferFrames)
                 } else {
                     rawDesiredStartFrames
                 }
@@ -1265,17 +1693,63 @@ object AudioBridge {
                         runCatching { track.startThresholdInFrames }.getOrDefault(effectiveStartFrames)
                     }
                 }
-                lastTrackStartThresholdFrames = effectiveStartFrames
-                isIdlePaused = false
+                slot.lastTrackStartThresholdFrames = effectiveStartFrames
+                slot.isIdlePaused = false
                 track.play()
                 Log.i(
                     TAG,
-                    "AudioTrack built host=$hostKey inFull=$inFullSpace fullSpatialOn=$fullSpatialEnabled behavior=$spatialBehaviorUsed anchoredFull=$lastTrackAnchoredFullSpace perfMode=$lastTrackPerfMode encoding=$lastTrackEncoding bufFrames=$lastTrackBufferFrames startThresh=$lastTrackStartThresholdFrames sig=$boundSpatialSig"
+                    "AudioTrack built host=$hostKey route=${slot.routeId} win='$winId' preferLauncher=$preferLauncher inFull=$inFullSpace fullSpatialOn=$fullSpatialEnabled behavior=$spatialBehaviorUsed anchoredFull=$anchored perfMode=${slot.lastTrackPerfMode} encoding=${slot.lastTrackEncoding} bufFrames=${slot.lastTrackBufferFrames} startThresh=${slot.lastTrackStartThresholdFrames} sig=${slot.boundSpatialSig}"
                 )
                 track
             } catch (t: Throwable) {
-                Log.w(TAG, "AudioTrack init failed for $hostKey: ${t.message}")
+                Log.w(TAG, "AudioTrack init failed for $hostKey route=${slot.routeId}: ${t.message}")
                 null
+            }
+        }
+
+        private fun applyRouteMap(parsed: ParsedRouteMap) {
+            audioRouteMode = parsed.mode
+            singleAnchorWindowId = parsed.singleAnchorWindowId
+            if (parsed.mode == "single") {
+                val toRemove = routeSlots.keys.filter { it > 0 }
+                for (rid in toRemove) {
+                    routeSlots.remove(rid)?.releaseTrack()
+                }
+                routeTargetWindowById.clear()
+                if (parsed.singleAnchorWindowId.isNotEmpty()) {
+                    routeTargetWindowById[0] = parsed.singleAnchorWindowId
+                }
+                val slot0 = routeSlots[0]
+                if (slot0 != null) {
+                    if (slot0.targetWindowId != parsed.singleAnchorWindowId) {
+                        slot0.targetWindowId = parsed.singleAnchorWindowId
+                        slot0.rebindTrackFlag.set(true)
+                    }
+                }
+                Log.i(TAG, "AudioRouteMap host=$hostKey mode=single anchor='${parsed.singleAnchorWindowId}'")
+            } else {
+                val nextMap = HashMap<Int, String>()
+                for (r in parsed.routes) {
+                    nextMap[r.routeId] = if (r.kind == "app") r.windowId else ""
+                }
+                val activeIds = nextMap.keys
+                val toRemove = routeSlots.keys.filter { it > 0 && it !in activeIds }
+                for (rid in toRemove) {
+                    routeSlots.remove(rid)?.releaseTrack()
+                }
+                routeTargetWindowById.clear()
+                routeTargetWindowById.putAll(nextMap)
+                for ((rid, winId) in nextMap) {
+                    val slot = routeSlots[rid] ?: continue
+                    if (slot.targetWindowId != winId) {
+                        slot.targetWindowId = winId
+                        slot.rebindTrackFlag.set(true)
+                    }
+                }
+                if (0 !in activeIds) {
+                    routeSlots.remove(0)?.releaseTrack()
+                }
+                Log.i(TAG, "AudioRouteMap host=$hostKey mode=split routes=$nextMap")
             }
         }
 
@@ -1300,11 +1774,13 @@ object AudioBridge {
                     break
                 }
                 reconnectRequested.set(false)
+                muxNegotiated = false
+                lastSentControlJson = ""
 
                 val isUsbLoopback = (curIp == "127.0.0.1" || curIp == "localhost")
-                fun resolveThresholds(): Triple<Long, Long, Long> {
+                fun resolveThresholds(slot: RoutePlaybackSlot): Triple<Long, Long, Long> {
                     val defaultFloor = if (isUsbLoopback) 3072L else 3840L
-                    val floorFrames = lastTrackStartThresholdFrames.toLong().coerceAtLeast(defaultFloor)
+                    val floorFrames = slot.lastTrackStartThresholdFrames.toLong().coerceAtLeast(defaultFloor)
                     val tFrames = floorFrames + 960L // 84ms USB / 100ms Wi-Fi
                     val sFrames = tFrames + 3360L // +70ms jitter deadband (154ms USB / 170ms Wi-Fi)
                     val hFrames = sFrames + 4320L // +90ms before hard drain (244ms USB / 260ms Wi-Fi < 320ms ring)
@@ -1312,7 +1788,6 @@ object AudioBridge {
                 }
 
                 var sock: Socket? = null
-                var track: AudioTrack? = null
 
                 try {
                     val s = Socket()
@@ -1328,7 +1803,7 @@ object AudioBridge {
 
                     val out = BufferedOutputStream(s.getOutputStream(), 8192)
                     val encTok = URLEncoder.encode(curTok, "UTF-8")
-                    val req = "GET /audio?spk=${if (curSpk) 1 else 0}&mic=${if (curMic) 1 else 0}&mute_pc=${if (curMutePc) 1 else 0}&fmt=f32&token=$encTok HTTP/1.1\r\n" +
+                    val req = "GET /audio?spk=${if (curSpk) 1 else 0}&mic=${if (curMic) 1 else 0}&mute_pc=${if (curMutePc) 1 else 0}&fmt=f32&mux=1&token=$encTok HTTP/1.1\r\n" +
                         "Host: $curIp:$curPort\r\n" +
                         "Connection: keep-alive\r\n\r\n"
                     out.write(req.toByteArray(Charsets.US_ASCII))
@@ -1339,160 +1814,42 @@ object AudioBridge {
                     if (!statusLine.contains(" 200 ")) {
                         throw IllegalStateException("Audio HTTP status: $statusLine")
                     }
+                    var serverMux = false
                     while (true) {
                         val hdrLine = readAsciiLine(inStream) ?: throw EOFException("Truncated HTTP headers")
                         if (hdrLine.isEmpty()) break
+                        val colon = hdrLine.indexOf(':')
+                        if (colon > 0) {
+                            val name = hdrLine.substring(0, colon).trim()
+                            val value = hdrLine.substring(colon + 1).trim()
+                            if (name.equals("X-Desk2XR-Audio-Mux", ignoreCase = true) && value == "1") {
+                                serverMux = true
+                            }
+                        }
                     }
 
+                    muxNegotiated = serverMux
+                    if (muxNegotiated) {
+                        checkPanelAnchorChanged()
+                    }
                     backoffMs = 400L
-                    Log.i(TAG, "Connected audio stream host=$hostKey ($curIp:$curPort) spk=$curSpk mic=$curMic usb=$isUsbLoopback reqFmt=f32")
+                    Log.i(TAG, "Connected audio stream host=$hostKey ($curIp:$curPort) spk=$curSpk mic=$curMic usb=$isUsbLoopback reqFmt=f32 mux=$muxNegotiated")
 
                     synchronized(writeLock) {
-                        activeOut = if (curMic) out else null
+                        activeOut = out
+                    }
+                    if (muxNegotiated) {
+                        enqueueRouteControlUpdate(force = true)
                     }
 
-                    val hdrBytes = ByteArray(8)
+                    val hdrBytes = ByteArray(12)
                     val hdrBuf = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
                     var payloadBuf = ByteArray(16384)
                     var floatPayloadBuf = FloatArray(4096 * 2)
-                    var floatResampleBuf = FloatArray(4096 * 2)
                     var workPeakEnv = FloatArray(4096)
-                    var silencePrerollBuf = FloatArray(4096 * 2)
-                    var silencePrerollShorts = ShortArray(4096 * 2)
+                    val silencePrerollBuf = FloatArray(4096 * 2)
+                    val silencePrerollShorts = ShortArray(4096 * 2)
                     var tapPcm16Buf: ByteArray? = null
-                    var fallbackPcm16Shorts: ShortArray? = null
-                    var tempSkipBuf: ByteArray? = null
-
-                    var writtenFrames = 0L
-                    var lastRawPlayHead = 0L
-                    var playHeadWrapOffset = 0L
-                    var prevObservedMonoHead = 0L
-                    var lastHeadAdvanceUptimeMs = 0L
-                    var lastAudibleUptimeMs = SystemClock.uptimeMillis()
-                    var drainingToTarget = false
-                    var needCrossfade = false
-                    var lastOutL = 0f
-                    var lastOutR = 0f
-
-                    fun rebasePlayHeadToTrack(t: AudioTrack?) {
-                        val rawHead = (runCatching { t?.playbackHeadPosition ?: 0 }.getOrDefault(0).toLong() and 0xFFFFFFFFL)
-                        lastRawPlayHead = rawHead
-                        playHeadWrapOffset = 0L
-                        writtenFrames = rawHead
-                        prevObservedMonoHead = rawHead
-                        lastHeadAdvanceUptimeMs = 0L
-                        livePlayHeadFrames = rawHead
-                        liveQueuedMs = 0
-                    }
-
-                    fun isPlayHeadActivelyAdvancing(): Boolean =
-                        isPlayHeadActivelyAdvancingHelper(
-                            prevObservedMonoHead,
-                            lastHeadAdvanceUptimeMs,
-                            SystemClock.uptimeMillis()
-                        )
-
-                    fun queryTrackQueuedFrames(t: AudioTrack?): Long {
-                        if (t == null) return 0L
-                        val rawInt = try {
-                            t.playbackHeadPosition
-                        } catch (_: Throwable) {
-                            return 0L
-                        }
-                        val (rawU, monoHead) = advanceMonotonicPlayHead(rawInt, lastRawPlayHead, playHeadWrapOffset)
-                        lastRawPlayHead = rawU
-                        playHeadWrapOffset = monoHead - rawU
-                        livePlayHeadFrames = monoHead
-                        if (monoHead > prevObservedMonoHead) {
-                            prevObservedMonoHead = monoHead
-                            lastHeadAdvanceUptimeMs = SystemClock.uptimeMillis()
-                        }
-                        return (writtenFrames - monoHead).coerceAtLeast(0L)
-                    }
-
-                    fun drainSocketPackets(
-                        initialType: Int,
-                        initialPlen: Int,
-                        maxQueuedPlusAvail: Long,
-                        drainAll: Boolean,
-                        countTrimDrop: Boolean
-                    ): Pair<Int, Int> {
-                        var curType = initialType
-                        var curPlen = initialPlen
-                        while (running.get() && !reconnectRequested.get()) {
-                            val isF32 = (curType == TYPE_SPEAKER_F32)
-                            val pktBytes = if (isF32) 3848 else 1928
-                            if (inStream.available() < pktBytes) break
-                            if (!drainAll) {
-                                val tq = queryTrackQueuedFrames(track)
-                                val availEst = (inStream.available().coerceAtLeast(0).toLong() * 480L) / pktBytes.toLong()
-                                if (tq + availEst <= maxQueuedPlusAvail) break
-                            }
-                            readFully(inStream, hdrBytes, 8)
-                            if (hdrBuf.getInt(0) != KDA1_MAGIC) {
-                                throw IllegalStateException("Invalid KDA magic during catchup")
-                            }
-                            val nextType = hdrBuf.getShort(4).toInt() and 0xFFFF
-                            val nextLen = hdrBuf.getShort(6).toInt() and 0xFFFF
-                            val validSpeaker = (nextType == TYPE_SPEAKER && nextLen >= 4) ||
-                                (nextType == TYPE_SPEAKER_F32 && nextLen >= 8 && (nextLen and 7) == 0)
-                            if (validSpeaker) {
-                                if (nextLen > payloadBuf.size) {
-                                    payloadBuf = ByteArray(nextLen)
-                                }
-                                readFully(inStream, payloadBuf, nextLen)
-                                curType = nextType
-                                curPlen = nextLen
-                                if (countTrimDrop) {
-                                    needCrossfade = true
-                                    latencyTrimDrops++
-                                }
-                            } else if (nextLen > 0) {
-                                if (tempSkipBuf == null || tempSkipBuf!!.size < nextLen) {
-                                    tempSkipBuf = ByteArray(nextLen)
-                                }
-                                readFully(inStream, tempSkipBuf!!, nextLen)
-                            }
-                        }
-                        return curType to curPlen
-                    }
-
-                    fun writeTrackSamples(activeTrack: AudioTrack, samples: FloatArray, frameCount: Int): Int {
-                        val floatCount = frameCount * 2
-                        return if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                            val writtenFloats = activeTrack.write(samples, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
-                            if (writtenFloats > 0) writtenFrames += (writtenFloats / 2).toLong()
-                            writtenFloats
-                        } else {
-                            if (fallbackPcm16Shorts == null || fallbackPcm16Shorts!!.size < floatCount) {
-                                fallbackPcm16Shorts = ShortArray(floatCount)
-                            }
-                            val shorts = fallbackPcm16Shorts!!
-                            for (i in 0 until floatCount) {
-                                shorts[i] = (samples[i] * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
-                            }
-                            val writtenShorts = activeTrack.write(shorts, 0, floatCount, AudioTrack.WRITE_NON_BLOCKING)
-                            if (writtenShorts > 0) writtenFrames += (writtenShorts / 2).toLong()
-                            writtenShorts
-                        }
-                    }
-
-                    fun prerollSilenceFrames(activeTrack: AudioTrack, silenceFrames: Int) {
-                        var rem = silenceFrames
-                        while (rem > 0) {
-                            val chunkFrames = minOf(rem, silencePrerollBuf.size / 2)
-                            val chunkSamples = chunkFrames * 2
-                            val written = if (lastTrackEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                activeTrack.write(silencePrerollBuf, 0, chunkSamples, AudioTrack.WRITE_NON_BLOCKING)
-                            } else {
-                                activeTrack.write(silencePrerollShorts, 0, chunkSamples, AudioTrack.WRITE_NON_BLOCKING)
-                            }
-                            if (written <= 0) break
-                            val wFrames = written / 2
-                            writtenFrames += wFrames.toLong()
-                            rem -= wFrames
-                        }
-                    }
 
                     while (running.get() && !reconnectRequested.get() && (speakerOn || micOn)) {
                         try {
@@ -1504,91 +1861,81 @@ object AudioBridge {
                             throw SocketTimeoutException("Speaker stream timeout")
                         }
                         val magic = hdrBuf.getInt(0)
-                        if (magic != KDA1_MAGIC) {
+                        val type: Int
+                        val plen: Int
+                        val routeId: Int
+                        if (magic == KDA1_MAGIC) {
+                            type = hdrBuf.getShort(4).toInt() and 0xFFFF
+                            plen = hdrBuf.getShort(6).toInt() and 0xFFFF
+                            routeId = 0
+                        } else if (magic == KDA2_MAGIC) {
+                            readFully(inStream, hdrBytes, 8, 4)
+                            type = hdrBuf.getShort(4).toInt() and 0xFFFF
+                            plen = hdrBuf.getShort(6).toInt() and 0xFFFF
+                            routeId = hdrBuf.getInt(8)
+                        } else {
                             throw IllegalStateException("Invalid KDA magic: 0x${Integer.toHexString(magic)}")
                         }
-                        val type = hdrBuf.getShort(4).toInt() and 0xFFFF
-                        val plen = hdrBuf.getShort(6).toInt() and 0xFFFF
+
                         if (plen > payloadBuf.size) {
                             payloadBuf = ByteArray(plen)
                         }
                         if (plen > 0) {
                             readFully(inStream, payloadBuf, plen)
                         }
-                        if (type == 0) {
-                            val activeT = track
-                            if (activeT != null && !isIdlePaused &&
-                                (SystemClock.uptimeMillis() - lastAudibleUptimeMs) >= IDLE_SILENCE_PAUSE_MS
-                            ) {
-                                runCatching {
-                                    activeT.pause()
-                                    activeT.flush()
+
+                        if (magic == KDA1_MAGIC && type == 0) {
+                            val nowHb = SystemClock.uptimeMillis()
+                            for (slot in routeSlots.values) {
+                                if (!slot.isIdlePaused && (nowHb - slot.lastAudibleUptimeMs) >= IDLE_SILENCE_PAUSE_MS) {
+                                    slot.pauseIdle("heartbeat")
                                 }
-                                rebasePlayHeadToTrack(activeT)
-                                isIdlePaused = true
-                                drainingToTarget = false
-                                needCrossfade = false
-                                liveSpkMeterLevel = 0f
-                                Log.i(TAG, "Paused idle silent AudioTrack host=$hostKey (heartbeat)")
                             }
+                            refreshCombinedHostMeter(nowHb)
                             continue
                         }
+
+                        if (magic == KDA1_MAGIC && type == TYPE_ROUTE_MAP && plen > 0) {
+                            val json = String(payloadBuf, 0, plen, Charsets.UTF_8)
+                            parseRouteMapJson(json)?.let { applyRouteMap(it) }
+                            continue
+                        }
+
+                        if (magic == KDA2_MAGIC && type == TYPE_ROUTE_SILENT) {
+                            routeSlots[routeId]?.pauseIdle("dtx")
+                            refreshCombinedHostMeter(SystemClock.uptimeMillis())
+                            continue
+                        }
+
                         val isSpeakerPkt = (type == TYPE_SPEAKER && plen >= 4) ||
                             (type == TYPE_SPEAKER_F32 && plen >= 8 && (plen and 7) == 0)
                         if (isSpeakerPkt && speakerOn) {
-                            var activeType = type
-                            var activePlen = plen
-                            val wireBytesPerFrame = if (activeType == TYPE_SPEAKER_F32) 8 else 4
-                            val wirePacketBytes = if (activeType == TYPE_SPEAKER_F32) 3848 else 1928
-                            val pureSocketHardBytes = (SAMPLE_RATE * wireBytesPerFrame * 220) / 1000
-
-                            // 1) Drain socket backlog at whole KDA1 boundaries on pure socket stall (>220ms)
-                            //    or when AudioTrack is actively playing and socket + track exceeds hardMax
-                            val (preTargetFrames, _, preHardMaxFrames) = resolveThresholds()
-                            val preTrackQueued = queryTrackQueuedFrames(track)
-                            val availBytes = inStream.available().coerceAtLeast(0)
-                            val availEstFrames = (availBytes.toLong() * 480L) / wirePacketBytes.toLong()
-                            val shouldDrainSocket = availBytes > pureSocketHardBytes ||
-                                (!isIdlePaused && isPlayHeadActivelyAdvancing() && preTrackQueued + availEstFrames > preHardMaxFrames && availBytes >= wirePacketBytes)
-                            if (shouldDrainSocket && availBytes >= wirePacketBytes) {
-                                val drained = drainSocketPackets(activeType, activePlen, preTargetFrames, drainAll = false, countTrimDrop = true)
-                                activeType = drained.first
-                                activePlen = drained.second
-                            }
-
-                            // 2) Create or rebind AudioTrack, aligning backlog to startThreshold without inflating trimDrops
-                            if (track == null || rebindTrackFlag.getAndSet(false)) {
-                                try {
-                                    track?.stop()
-                                    track?.release()
-                                } catch (_: Throwable) {
-                                }
-                                track = createAudioTrack(isUsbLoopback)
-                                isIdlePaused = false
-                                lastAudibleUptimeMs = SystemClock.uptimeMillis()
-                                rebasePlayHeadToTrack(track)
-                                drainingToTarget = false
-                                needCrossfade = false
-                                lastOutL = 0f
-                                lastOutR = 0f
-                                val initPktBytes = if (activeType == TYPE_SPEAKER_F32) 3848 else 1928
-                                if (inStream.available() >= initPktBytes) {
-                                    val drained = drainSocketPackets(
-                                        activeType,
-                                        activePlen,
-                                        lastTrackStartThresholdFrames.toLong(),
-                                        drainAll = false,
-                                        countTrimDrop = false
-                                    )
-                                    activeType = drained.first
-                                    activePlen = drained.second
-                                }
-                            }
-
+                            val activeType = type
+                            val activePlen = plen
                             val activeBpf = if (activeType == TYPE_SPEAKER_F32) 8 else 4
-                            lastWireFormat = if (activeType == TYPE_SPEAKER_F32) "f32" else "s16"
                             val inFrames = activePlen / activeBpf
                             if (inFrames <= 0) continue
+
+                            val slot = routeSlots.computeIfAbsent(routeId) { rid ->
+                                RoutePlaybackSlot(rid).also {
+                                    it.targetWindowId = routeTargetWindowById[rid]
+                                        ?: if (rid == 0 && audioRouteMode == "single") singleAnchorWindowId else ""
+                                }
+                            }
+
+                            if (slot.track == null || slot.rebindTrackFlag.getAndSet(false)) {
+                                slot.releaseTrack()
+                                slot.track = createAudioTrack(isUsbLoopback, slot)
+                                slot.isIdlePaused = false
+                                slot.lastAudibleUptimeMs = SystemClock.uptimeMillis()
+                                slot.rebasePlayHead()
+                                slot.drainingToTarget = false
+                                slot.needCrossfade = false
+                                slot.lastOutL = 0f
+                                slot.lastOutR = 0f
+                            }
+
+                            slot.lastWireFormat = if (activeType == TYPE_SPEAKER_F32) "f32" else "s16"
                             if (floatPayloadBuf.size < inFrames * 2) {
                                 floatPayloadBuf = FloatArray(inFrames * 2)
                             }
@@ -1606,92 +1953,82 @@ object AudioBridge {
                                 null
                             }
 
-                            // 3) Decode wire payload -> 32-bit float, then run headroom/program-loudness/limiter DSP
+                            // Disable independent per-track AGC in split mode so intentional relative app volumes stay intact.
+                            val useAutoNorm = (audioRouteMode != "split") && autoNormalizeOn
                             decodeWireStereoToFloat(activeType, payloadBuf, activePlen, floatPayloadBuf)
                             val vol = getVolumePercent(hostKey)
                             val (spkLvl, rawPeak) = processStereoFloatLoudnessAndLimit(
                                 floatPayloadBuf,
                                 inFrames,
                                 vol,
-                                autoNormalizeOn,
-                                dspState,
+                                useAutoNorm,
+                                slot.dspState,
                                 activeTapBuf,
                                 workPeakEnv
                             )
-                            currentAgcGain = dspState.agcGain
+                            slot.currentAgcGain = slot.dspState.agcGain
                             val nowMs = SystemClock.uptimeMillis()
-                            liveSpkMeterLevel = spkLvl
-                            lastSpkMeterUptimeMs = nowMs
+                            slot.slotMeterLevel = spkLvl
+                            slot.slotMeterUptimeMs = nowMs
+                            refreshCombinedHostMeter(nowMs)
                             if (spkTap != null && activeTapBuf != null) {
                                 try {
-                                    spkTap.onSpeakerPcm(hostKey, curIp, curTok, activeTapBuf, tapByteLen)
+                                    spkTap.onSpeakerPcm(hostKey, curIp, curTok, routeId, activeTapBuf, tapByteLen)
                                 } catch (_: Throwable) {
                                 }
                             }
 
-                            val activeTrack = track ?: continue
+                            if (slot.track == null) continue
 
-                            // 3b) Pause & flush idle silent background PCs after 15s of digital silence;
-                            //     pre-roll silence frames before play() on wake so AudioOut_25 has 0 underruns.
                             if (rawPeak >= SILENCE_PEAK_THRESHOLD) {
-                                lastAudibleUptimeMs = nowMs
-                                if (isIdlePaused) {
-                                    rebasePlayHeadToTrack(activeTrack)
-                                    val prerollFrames = (lastTrackStartThresholdFrames - inFrames).coerceAtLeast(1024)
-                                    prerollSilenceFrames(activeTrack, prerollFrames)
-                                    writeTrackSamples(activeTrack, floatPayloadBuf, inFrames)
-                                    runCatching { activeTrack.play() }
-                                    isIdlePaused = false
-                                    drainingToTarget = false
-                                    needCrossfade = false
+                                slot.lastAudibleUptimeMs = nowMs
+                                if (slot.isIdlePaused) {
+                                    slot.rebasePlayHead()
+                                    val prerollFrames = (slot.lastTrackStartThresholdFrames - inFrames).coerceAtLeast(1024)
+                                    slot.prerollSilenceFrames(prerollFrames, silencePrerollBuf, silencePrerollShorts)
+                                    slot.writeTrackSamples(floatPayloadBuf, inFrames)
+                                    runCatching { slot.track?.play() }
+                                    slot.isIdlePaused = false
+                                    slot.drainingToTarget = false
+                                    slot.needCrossfade = false
                                     val lastOff = (inFrames - 1) * 2
-                                    lastOutL = floatPayloadBuf[lastOff]
-                                    lastOutR = floatPayloadBuf[lastOff + 1]
-                                    Log.i(TAG, "Resumed AudioTrack host=$hostKey preroll=$prerollFrames wire=$lastWireFormat")
+                                    slot.lastOutL = floatPayloadBuf[lastOff]
+                                    slot.lastOutR = floatPayloadBuf[lastOff + 1]
+                                    Log.i(TAG, "Resumed AudioTrack host=$hostKey route=$routeId preroll=$prerollFrames wire=${slot.lastWireFormat}")
                                     continue
                                 }
                             } else {
-                                if (isIdlePaused) {
+                                if (slot.isIdlePaused) {
                                     continue
                                 }
-                                if ((nowMs - lastAudibleUptimeMs) >= IDLE_SILENCE_PAUSE_MS) {
-                                    runCatching {
-                                        activeTrack.pause()
-                                        activeTrack.flush()
-                                    }
-                                    rebasePlayHeadToTrack(activeTrack)
-                                    isIdlePaused = true
-                                    drainingToTarget = false
-                                    needCrossfade = false
-                                    liveSpkMeterLevel = 0f
-                                    Log.i(TAG, "Paused idle silent AudioTrack host=$hostKey")
+                                if ((nowMs - slot.lastAudibleUptimeMs) >= IDLE_SILENCE_PAUSE_MS) {
+                                    slot.pauseIdle("silence")
                                     continue
                                 }
                             }
 
-                            // 4) Playhead-aware two-stage latency & clock-drift controller (guarded during pre-fill/standby)
-                            val (targetFrames, softMaxFrames, hardMaxFrames) = resolveThresholds()
-                            val trackQueuedFrames = queryTrackQueuedFrames(activeTrack)
-                            liveQueuedMs = ((trackQueuedFrames * 1000L) / SAMPLE_RATE).toInt()
-                            val headAdvancing = isPlayHeadActivelyAdvancing()
+                            val (targetFrames, softMaxFrames, hardMaxFrames) = resolveThresholds(slot)
+                            val trackQueuedFrames = slot.queryTrackQueuedFrames()
+                            slot.liveQueuedMs = ((trackQueuedFrames * 1000L) / SAMPLE_RATE).toInt()
+                            val headAdvancing = slot.isPlayHeadActivelyAdvancing()
                             if (!headAdvancing) {
-                                drainingToTarget = false
+                                slot.drainingToTarget = false
                             } else if (trackQueuedFrames > hardMaxFrames) {
-                                drainingToTarget = true
+                                slot.drainingToTarget = true
                             }
-                            if (drainingToTarget) {
+                            if (slot.drainingToTarget) {
                                 if (trackQueuedFrames > targetFrames) {
-                                    needCrossfade = true
-                                    latencyTrimDrops++
+                                    slot.needCrossfade = true
+                                    slot.latencyTrimDrops++
                                     continue
                                 } else {
-                                    drainingToTarget = false
+                                    slot.drainingToTarget = false
                                 }
                             }
 
                             var writeFloats = floatPayloadBuf
                             var outFrames = inFrames
-                            if (headAdvancing && !drainingToTarget && trackQueuedFrames > softMaxFrames && inFrames >= 80) {
+                            if (headAdvancing && !slot.drainingToTarget && trackQueuedFrames > softMaxFrames && inFrames >= 80) {
                                 val drop = when {
                                     spkLvl <= 0.001f -> (inFrames / 40).coerceAtLeast(6)
                                     trackQueuedFrames > (softMaxFrames + hardMaxFrames) / 2L -> 2
@@ -1699,33 +2036,30 @@ object AudioBridge {
                                 }
                                 outFrames = (inFrames - drop).coerceAtLeast(1)
                                 val neededFloats = outFrames * 2
-                                if (floatResampleBuf.size < neededFloats) {
-                                    floatResampleBuf = FloatArray(neededFloats)
+                                if (slot.floatResampleBuf.size < neededFloats) {
+                                    slot.floatResampleBuf = FloatArray(neededFloats)
                                 }
-                                timeCompressStereoFloatCubic(floatPayloadBuf, inFrames, outFrames, floatResampleBuf)
-                                writeFloats = floatResampleBuf
-                                latencySoftShrinkFrames += (inFrames - outFrames).toLong()
+                                timeCompressStereoFloatCubic(floatPayloadBuf, inFrames, outFrames, slot.floatResampleBuf)
+                                writeFloats = slot.floatResampleBuf
+                                slot.latencySoftShrinkFrames += (inFrames - outFrames).toLong()
                             }
 
-                            // 5) Crossfade seam after any drop/drain recovery
-                            if (needCrossfade && outFrames > 0) {
-                                applyStereoFloatCrossfadeInPlace(writeFloats, outFrames, lastOutL, lastOutR, 64)
-                                needCrossfade = false
+                            if (slot.needCrossfade && outFrames > 0) {
+                                applyStereoFloatCrossfadeInPlace(writeFloats, outFrames, slot.lastOutL, slot.lastOutR, 64)
+                                slot.needCrossfade = false
                             }
 
-                            // 6) Remember last stereo sample for seamless future crossfade
                             if (outFrames > 0) {
                                 val lastOff = (outFrames - 1) * 2
-                                lastOutL = writeFloats[lastOff]
-                                lastOutR = writeFloats[lastOff + 1]
+                                slot.lastOutL = writeFloats[lastOff]
+                                slot.lastOutR = writeFloats[lastOff + 1]
                             }
 
-                            // 7) Non-blocking write prevents thread stalls that ratchet queue delay
                             val floatCount = outFrames * 2
-                            val writtenSamples = writeTrackSamples(activeTrack, writeFloats, outFrames)
+                            val writtenSamples = slot.writeTrackSamples(writeFloats, outFrames)
                             if (writtenSamples < floatCount) {
-                                needCrossfade = true
-                                latencyTrimDrops++
+                                slot.needCrossfade = true
+                                slot.latencyTrimDrops++
                             }
                         }
                     }
@@ -1734,18 +2068,11 @@ object AudioBridge {
                         Log.w(TAG, "Audio loop error for $hostKey: ${t.message}")
                     }
                 } finally {
-                    liveSpkMeterLevel = 0f
-                    liveQueuedMs = 0
-                    livePlayHeadFrames = 0L
-                    isIdlePaused = false
                     synchronized(writeLock) {
                         activeOut = null
                     }
-                    try {
-                        track?.stop()
-                        track?.release()
-                    } catch (_: Throwable) {
-                    }
+                    muxNegotiated = false
+                    releaseAllSlots()
                     if (activeSocket === sock) activeSocket = null
                     try {
                         sock?.close()
@@ -1762,7 +2089,6 @@ object AudioBridge {
                     backoffMs = (backoffMs * 2).coerceAtMost(4000L)
                 }
             }
-            boundTrackCtxRef = null
         }
 
         fun sendMicFrame(packet: ByteArray, length: Int) {
@@ -1795,9 +2121,13 @@ object AudioBridge {
     }
 
     private fun readFully(inStream: BufferedInputStream, dst: ByteArray, len: Int) {
+        readFully(inStream, dst, 0, len)
+    }
+
+    private fun readFully(inStream: BufferedInputStream, dst: ByteArray, offset: Int, len: Int) {
         var off = 0
         while (off < len) {
-            val n = inStream.read(dst, off, len - off)
+            val n = inStream.read(dst, offset + off, len - off)
             if (n < 0) throw EOFException("Unexpected EOF at $off/$len")
             off += n
         }

@@ -302,9 +302,15 @@ inline void Desk2XRHostServer::handle_audio_session(SOCKET s, const std::string&
     bool enableMic = (get_query_param(target, "mic") == "1");
     bool mutePc = (get_query_param(target, "mute_pc") != "0");
     bool preferFloat = (get_query_param(target, "fmt") == "f32");
+    bool reqMux = (get_query_param(target, "mux") == "1");
+    bool enableMux = reqMux && enableSpk && is_process_loopback_supported_cached();
 
-    const char* okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-audio\r\nCache-Control: no-cache\r\n\r\n";
-    if (!send_all(s, okHdr, std::strlen(okHdr))) return;
+    std::string okHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-desk2xr-audio\r\nCache-Control: no-cache\r\n";
+    if (enableMux) {
+        okHdr += "X-Desk2XR-Audio-Mux: 1\r\n";
+    }
+    okHdr += "\r\n";
+    if (!send_all(s, okHdr.data(), okHdr.size())) return;
 
     std::atomic<bool> sessionAlive{ true };
     std::string audioKey = clientIp + "|audio";
@@ -350,12 +356,12 @@ inline void Desk2XRHostServer::handle_audio_session(SOCKET s, const std::string&
     {
         std::unique_lock<std::mutex> audioExecLock(m_audioExecMutex);
         if (sessionAlive.load() && !m_stop.load()) {
-            DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d fmt=%s",
+            DESK2XR_LOG_INFO("[audio] Session started (%s) spk=%d mic=%d mute_pc=%d fmt=%s mux=%d",
                              clientIp.c_str(), enableSpk ? 1 : 0, enableMic ? 1 : 0, mutePc ? 1 : 0,
-                             preferFloat ? "f32" : "s16");
+                             preferFloat ? "f32" : "s16", enableMux ? 1 : 0);
 
             ScopedThreadQoS audioQos(THREAD_PRIORITY_HIGHEST);
-            AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop, preferFloat);
+            AudioSessionHandler::run(s, enableSpk, enableMic, mutePc, sessionAlive, m_stop, preferFloat, enableMux);
 
             DESK2XR_LOG_INFO("[audio] Session ended (%s)", clientIp.c_str());
         }

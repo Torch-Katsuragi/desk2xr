@@ -124,6 +124,9 @@ object AppI18n {
     fun keyboardPassthroughSettings(context: Context? = null): KeyboardPassthroughSettingsStrings =
         if (resolvedCode(context) == "ja") jaKeyboardPassthroughSettingsStrings else enKeyboardPassthroughSettingsStrings
 
+    fun perAppAudioSettings(context: Context? = null): PerAppAudioSettingsStrings =
+        if (resolvedCode(context) == "ja") jaPerAppAudioSettingsStrings else enPerAppAudioSettingsStrings
+
     fun s(context: Context? = null): AppStrings {
         val code = resolvedCode(context)
         return AppI18nTranslations.tables[code] ?: AppI18nTranslations.enStrings

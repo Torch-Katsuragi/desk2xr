@@ -227,6 +227,8 @@ class StreamPanelSession(
     internal val secureDesktopActiveState = AtomicBoolean(false)
     internal val sessionCreatedAtUptimeMs: Long = SystemClock.uptimeMillis()
     @Volatile
+    internal var registeredOpenOrder: Long = 0L
+    @Volatile
     internal var flyoutHasGainedFocus: Boolean = false
     internal var isEphemeralFlyoutStream = false
     internal var isEphemeralSecureStream = false

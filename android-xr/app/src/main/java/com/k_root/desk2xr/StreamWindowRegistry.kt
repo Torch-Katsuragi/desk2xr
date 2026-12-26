@@ -34,6 +34,7 @@ object StreamWindowRegistry {
     private val hostDeckStates = ConcurrentHashMap<String, HostDeckState>()
     private val deckListeners = CopyOnWriteArraySet<(String, HostDeckState) -> Unit>()
     private val nextLaunchSeq = AtomicLong(1L)
+    private val nextOpenOrder = AtomicLong(1L)
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private const val LAUNCH_GRACE_MS = 6500L
@@ -693,6 +694,9 @@ object StreamWindowRegistry {
             pendingLaunches.remove(uriStr, curPend)
         }
         val prev = active.put(uriStr, WeakReference(activity))?.get()
+        if (activity.registeredOpenOrder == 0L) {
+            activity.registeredOpenOrder = nextOpenOrder.getAndIncrement()
+        }
         if (prev != null && prev !== activity && prev.isAlive) {
             mainHandler.post {
                 try {
@@ -844,7 +848,38 @@ object StreamWindowRegistry {
     fun firstAliveActivity(): StreamWindowActivity? =
         active.values.asSequence().mapNotNull { it.get() }.firstOrNull { isAlive(it) && !it.isFullSpacePanel }?.ownerHomeActivity
 
-    fun preferredAudioActivityForHost(hostKey: String, primaryMonitorId: String = ""): StreamWindowActivity? {
+    data class OpenAppWindowOrder(
+        val windowId: String,
+        val openOrder: Long,
+    )
+
+    fun openAppWindowsOrderedForHost(hostKey: String): List<OpenAppWindowOrder> {
+        if (hostKey.isEmpty()) return emptyList()
+        val byId = HashMap<String, Long>()
+        for ((uri, ref) in active.entries) {
+            val act = ref.get() ?: continue
+            if (!isAlive(act)) continue
+            if (!matchesUriOrAct(uri, act, hostKey)) continue
+            if (act.sourceTypeForRegistry() != "window") continue
+            val winId = act.sourceIdForRegistry()
+            if (winId.isEmpty()) continue
+            val ord = act.registeredOpenOrder
+            val prev = byId[winId]
+            if (prev == null || ord > prev) {
+                byId[winId] = ord
+            }
+        }
+        return byId.entries
+            .map { OpenAppWindowOrder(it.key, it.value) }
+            .sortedWith(compareBy<OpenAppWindowOrder> { it.openOrder }.thenBy { it.windowId })
+    }
+
+    fun preferredAudioActivityForHost(
+        hostKey: String,
+        primaryMonitorId: String = "",
+        preferredWindowId: String = "",
+        preferLauncherWhenNoMonitor: Boolean = false,
+    ): android.app.Activity? {
         if (hostKey.isEmpty()) return null
         val hostActs = active.entries.asSequence()
             .mapNotNull { (uri, ref) ->
@@ -852,7 +887,13 @@ object StreamWindowRegistry {
                 if (isAlive(act) && act != null && !act.isFullSpacePanel && act.matchesHostKey(hostKey)) uri to act else null
             }
             .toList()
-        if (hostActs.isEmpty()) return null
+
+        if (preferredWindowId.isNotEmpty()) {
+            hostActs.firstOrNull {
+                it.second.sourceTypeForRegistry() == "window" &&
+                    it.second.sourceIdForRegistry() == preferredWindowId
+            }?.let { return it.second.ownerHomeActivity }
+        }
 
         val monitors = hostActs.filter { it.second.isMonitorStream() }
         if (monitors.isNotEmpty()) {
@@ -869,7 +910,11 @@ object StreamWindowRegistry {
             }
             return monitors.first().second.ownerHomeActivity
         }
-        return hostActs.first().second.ownerHomeActivity
+        if (preferLauncherWhenNoMonitor) {
+            val launcher = activeLauncherRef?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+            if (launcher != null) return launcher
+        }
+        return hostActs.maxByOrNull { it.second.registeredOpenOrder }?.second?.ownerHomeActivity
     }
 
     fun findFocusedRemoteStream(excludeHostKey: String): StreamPanelSession? {
