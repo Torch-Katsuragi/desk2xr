@@ -116,7 +116,7 @@ object AppI18n {
         if (resolvedCode(context) == "ja") jaXrViewSettingsStrings else enXrViewSettingsStrings
 
     fun handGestureSettings(context: Context? = null): HandGestureSettingsStrings =
-        if (resolvedCode(context) == "ja") jaHandGestureSettingsStrings else enHandGestureSettingsStrings
+        handGestureSettingsTables[resolvedCode(context)] ?: enHandGestureSettingsStrings
 
     fun notificationRelaySettings(context: Context? = null): NotificationRelaySettingsStrings =
         if (resolvedCode(context) == "ja") jaNotificationRelaySettingsStrings else enNotificationRelaySettingsStrings

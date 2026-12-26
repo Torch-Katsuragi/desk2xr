@@ -26,6 +26,7 @@ import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.InputDevice
@@ -161,7 +162,24 @@ internal fun StreamPanelSession.onRawMouseDragDelta(dx: Int, dy: Int) {
 
 @SuppressLint("ClickableViewAccessibility")
 internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
+    var palmSuppressedGesture = false
     targetView.setOnTouchListener { v, ev ->
+        val hwMouse = isHardwareMouseEvent(ev)
+        if (palmSuppressedGesture) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                palmSuppressedGesture = false
+            }
+            return@setOnTouchListener true
+        }
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+            !hwMouse &&
+            isFullSpacePanel &&
+            FullSpaceSessionController.shouldSuppressBareHandPanelClickForPalmGesture(SystemClock.uptimeMillis())
+        ) {
+            palmSuppressedGesture = true
+            Log.i("Desk2XR", "Suppressed bare-hand panel click during secondary palm gesture")
+            return@setOnTouchListener true
+        }
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && isPlacementOverlayShowing()) {
             dismissPlacementOverlay()
         }
@@ -176,7 +194,6 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
         val w = v.width.coerceAtLeast(1).toFloat()
         val h = v.height.coerceAtLeast(1).toFloat()
         val action = ev.actionMasked
-        val hwMouse = isHardwareMouseEvent(ev)
         val customMapper = customViewToNormMapper
 
         if (action == MotionEvent.ACTION_DOWN) {

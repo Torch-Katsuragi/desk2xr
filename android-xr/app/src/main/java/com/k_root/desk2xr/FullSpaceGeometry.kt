@@ -449,6 +449,427 @@ internal object FullSpaceGeometry {
         return normalizeVec(Vector3(dq.x * sign, dq.y * sign, dq.z * sign))
     }
 
+    fun normalizeQuat(q: Quaternion): Quaternion {
+        if (!q.x.isFinite() || !q.y.isFinite() || !q.z.isFinite() || !q.w.isFinite()) {
+            return Quaternion.Identity
+        }
+        val len = sqrt((q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).toDouble()).toFloat()
+        if (!len.isFinite() || len < 1e-5f) {
+            return Quaternion.Identity
+        }
+        val inv = 1f / len
+        return Quaternion(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+    }
+
+    fun computeGroupCenteredViewerRef(
+        viewerEyePos: Vector3,
+        panelPositions: List<Vector3>,
+        fallbackYaw: Quaternion,
+    ): Pose {
+        var sumX = 0.0
+        var sumZ = 0.0
+        var count = 0
+        for (pos in panelPositions) {
+            val dx = (pos.x - viewerEyePos.x).toDouble()
+            val dz = (pos.z - viewerEyePos.z).toDouble()
+            val len = sqrt(dx * dx + dz * dz)
+            if (!len.isFinite() || len < 0.05) continue
+            sumX += dx / len
+            sumZ += dz / len
+            count++
+        }
+        val meanLen = sqrt(sumX * sumX + sumZ * sumZ)
+        return if (count > 0 && meanLen.isFinite() && meanLen > 1e-4) {
+            val yawDeg = Math.toDegrees(atan2(-sumX, -sumZ)).toFloat()
+            Pose(viewerEyePos, Quaternion.fromEulerAngles(0f, yawDeg, 0f))
+        } else {
+            Pose(viewerEyePos, extractHorizontalYaw(fallbackYaw))
+        }
+    }
+
+    fun isLikelyMisflaggedViewerRelativeV1(layout: SpatialLayoutPreset): Boolean =
+        layout.poseVersion < HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2 &&
+            !layout.viewerRelative &&
+            layout.panels.isNotEmpty() &&
+            layout.panels.map { it.relZ }.average() < -0.45
+
+    fun encodeSpatialPoseFromActivitySpace(
+        monitorId: String,
+        panelPose: Pose,
+        panelSizeMeters: FloatSize2d,
+        panelScale: Float,
+        refPose: Pose,
+        metersPerUnit: Float,
+    ): SavedSpatialPanelPose {
+        val mpu = metersPerUnit.takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
+        val rel = refPose.inverse.compose(panelPose)
+        val q = normalizeQuat(rel.rotation)
+        return SavedSpatialPanelPose(
+            monitorId = monitorId,
+            relX = rel.translation.x * mpu,
+            relY = rel.translation.y * mpu,
+            relZ = rel.translation.z * mpu,
+            qx = q.x,
+            qy = q.y,
+            qz = q.z,
+            qw = q.w,
+            widthMeters = panelSizeMeters.width,
+            heightMeters = panelSizeMeters.height,
+            scaleRatio = panelScale.coerceIn(0.35f, 5.5f),
+        )
+    }
+
+    fun resolveSpatialPoseInActivitySpace(
+        sp: SavedSpatialPanelPose,
+        poseVersion: Int,
+        refPose: Pose,
+        metersPerUnit: Float,
+        legacyRefScale: Float,
+    ): Pair<Pose, Float> {
+        val mpu = metersPerUnit.takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
+        val q = normalizeQuat(Quaternion(sp.qx, sp.qy, sp.qz, sp.qw))
+        val localRel: Pose
+        val targetScale: Float
+        if (poseVersion >= HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2) {
+            localRel = Pose(Vector3(sp.relX / mpu, sp.relY / mpu, sp.relZ / mpu), q)
+            targetScale = sp.scaleRatio.coerceIn(0.35f, 5.5f)
+        } else {
+            val s = legacyRefScale.coerceIn(0.35f, 5.5f)
+            localRel = Pose(Vector3((sp.relX * s) / mpu, (sp.relY * s) / mpu, (sp.relZ * s) / mpu), q)
+            targetScale = (sp.scaleRatio * s).coerceIn(0.35f, 5.5f)
+        }
+        return refPose.compose(localRel) to targetScale
+    }
+
+    fun matchPanelEntriesToSavedPoses(
+        panelIds: List<String>,
+        savedPoses: List<SavedSpatialPanelPose>,
+    ): Map<String, SavedSpatialPanelPose> {
+        val result = LinkedHashMap<String, SavedSpatialPanelPose>()
+        val byId = savedPoses.associateBy { it.monitorId }
+        val usedSavedIds = HashSet<String>()
+
+        // Pass 1: exact monitorId matches
+        for (pid in panelIds) {
+            val sp = byId[pid]
+            if (sp != null && usedSavedIds.add(sp.monitorId)) {
+                result[pid] = sp
+            }
+        }
+
+        // Pass 2: 1-to-1 fallback within VIRTUAL* and PHYSICAL* groups when Windows shifts indices
+        for (prefix in listOf("VIRTUAL", "PHYSICAL")) {
+            val unmatchedPanels = panelIds
+                .filter { it !in result && it.startsWith(prefix) }
+                .sorted()
+            val unmatchedSaved = savedPoses
+                .filter { it.monitorId !in usedSavedIds && it.monitorId.startsWith(prefix) }
+                .sortedBy { it.monitorId }
+            val pairs = minOf(unmatchedPanels.size, unmatchedSaved.size)
+            for (i in 0 until pairs) {
+                val pid = unmatchedPanels[i]
+                val sp = unmatchedSaved[i]
+                if (usedSavedIds.add(sp.monitorId)) {
+                    result[pid] = sp
+                }
+            }
+        }
+        return result
+    }
+
+    fun computeLauncherAvoidancePose(
+        anchor: Pose,
+        launcherHalfW: Float,
+        launcherHalfH: Float,
+        gapM: Float,
+        deskRadiusM: Float,
+        occupied: List<OccupiedBox>,
+    ): Pose {
+        val anchorYaw = extractHorizontalYaw(anchor.rotation)
+        val invYaw = anchorYaw.inverse
+        val tiltUp = Quaternion.fromEulerAngles(-12f, 0f, 0f)
+        val r = deskRadiusM.coerceAtLeast(1.10f)
+
+        var lowestCenterBottomY = Float.POSITIVE_INFINITY
+        var highestCenterTopY = Float.NEGATIVE_INFINITY
+        var minMonLeftEdge = Float.POSITIVE_INFINITY
+        var maxMonRightEdge = Float.NEGATIVE_INFINITY
+
+        for (o in occupied) {
+            val local = invYaw * (o.pose.translation - anchor.translation)
+            val otherRight = extractHorizontalYaw(o.pose.rotation) * Vector3(1f, 0f, 0f)
+            val anchorRight = anchorYaw * Vector3(1f, 0f, 0f)
+            val cosAlign = abs(anchorRight.x * otherRight.x + anchorRight.z * otherRight.z).coerceAtLeast(0.25f)
+            val effHW = o.halfW * cosAlign
+            val leftEdge = local.x - effHW
+            val rightEdge = local.x + effHW
+            val bottomEdge = local.y - o.halfH
+            val topEdge = local.y + o.halfH
+
+            if (leftEdge < minMonLeftEdge) minMonLeftEdge = leftEdge
+            if (rightEdge > maxMonRightEdge) maxMonRightEdge = rightEdge
+            if (abs(local.x) < (launcherHalfW + effHW + gapM)) {
+                if (bottomEdge < lowestCenterBottomY) lowestCenterBottomY = bottomEdge
+                if (topEdge > highestCenterTopY) highestCenterTopY = topEdge
+            }
+        }
+
+        fun tryCandidate(dx: Float, dy: Float, radius: Float = r): Pose? {
+            val base = stepAlongForwardArc(anchor, radius, dx, dy)
+            val tilted = Pose(base.translation, base.rotation * tiltUp)
+            return if (!overlapsAnyBox(tilted, launcherHalfW, launcherHalfH, gapM, occupied)) {
+                tilted
+            } else {
+                null
+            }
+        }
+
+        // 1. Center directly below primary monitors
+        if (lowestCenterBottomY.isFinite()) {
+            val belowY = lowestCenterBottomY - launcherHalfH - gapM - 0.015f
+            if (belowY >= -0.95f) {
+                for (dx in floatArrayOf(0f, -0.32f, 0.32f)) {
+                    tryCandidate(dx, belowY, r)?.let { return it }
+                }
+            }
+        }
+
+        // 2. Tightly hug the nearer horizontal side of the monitor bounding box
+        if (minMonLeftEdge.isFinite() && maxMonRightEdge.isFinite()) {
+            val leftEdgeDx = minMonLeftEdge - launcherHalfW - gapM - 0.015f
+            val rightEdgeDx = maxMonRightEdge + launcherHalfW + gapM + 0.015f
+            val sides = if (abs(leftEdgeDx) <= abs(rightEdgeDx)) {
+                floatArrayOf(leftEdgeDx, rightEdgeDx)
+            } else {
+                floatArrayOf(rightEdgeDx, leftEdgeDx)
+            }
+            for (dy in floatArrayOf(-0.18f, 0f)) {
+                for (dx in sides) {
+                    tryCandidate(dx, dy, r)?.let { return it }
+                }
+            }
+        }
+
+        // 3. Above center if there is comfortable vertical clearance
+        if (highestCenterTopY.isFinite()) {
+            val aboveY = highestCenterTopY + launcherHalfH + gapM + 0.015f
+            if (aboveY <= 0.85f) {
+                tryCandidate(0f, aboveY, r)?.let { return it }
+            }
+        }
+
+        // 4. Fallback: closer center-below console directly in front (never flung far left)
+        val fallbackPos = anchor.translation + (anchorYaw * Vector3(0f, -0.56f, 0.30f))
+        return Pose(fallbackPos, anchorYaw * Quaternion.fromEulerAngles(-14f, 0f, 0f))
+    }
+
+    fun runCoordinateSelfTest(): String {
+        fun angleDeg(a: Quaternion, b: Quaternion): Float = quatAngularDistanceDeg(a, b)
+
+        // Case 1: v2 3-monitor save/restore across different recommendedScale & viewer rotations
+        run {
+            val viewerSave = Pose(Vector3(0.3f, 0.1f, 0.8f), Quaternion.fromEulerAngles(0f, 0f, 0f))
+            val p1 = Pose(Vector3(-0.7f, 0.1f, -0.7f), Quaternion.fromEulerAngles(0f, 22f, 0f))
+            val p2 = Pose(Vector3(0.3f, 0.1f, -0.95f), Quaternion.fromEulerAngles(0f, 0f, 0f))
+            val p3 = Pose(Vector3(1.3f, 0.15f, -0.7f), Quaternion.fromEulerAngles(0f, -22f, 0f))
+            val sz = FloatSize2d(0.75f, 0.42f)
+            val originals = listOf("VIRTUAL1" to p1, "VIRTUAL2" to p2, "VIRTUAL3" to p3)
+            val savedScales = listOf(1.75f, 2.1165f, 2.44f)
+            val encoded = originals.mapIndexed { idx, (id, pose) ->
+                encodeSpatialPoseFromActivitySpace(id, pose, sz, savedScales[idx], viewerSave, 1f)
+            }
+
+            val origDists = listOf(
+                (p1.translation - p2.translation).length,
+                (p2.translation - p3.translation).length,
+                (p1.translation - p3.translation).length,
+            )
+            val origRelRot01 = angleDeg(p1.rotation.inverse * p2.rotation, Quaternion.Identity)
+            val origRelRot12 = angleDeg(p2.rotation.inverse * p3.rotation, Quaternion.Identity)
+
+            for ((rotYaw, loadRecScale) in listOf(55f to 2.1165f, -130f to 2.44f, 0f to 1.75f)) {
+                val viewerLoad = Pose(Vector3(-1.2f, -0.3f, 2.1f), Quaternion.fromEulerAngles(0f, rotYaw, 0f))
+                val restored = encoded.map { sp ->
+                    resolveSpatialPoseInActivitySpace(sp, HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2, viewerLoad, 1f, loadRecScale)
+                }
+                val rP = restored.map { it.first }
+                val rS = restored.map { it.second }
+                val rDists = listOf(
+                    (rP[0].translation - rP[1].translation).length,
+                    (rP[1].translation - rP[2].translation).length,
+                    (rP[0].translation - rP[2].translation).length,
+                )
+                for (i in origDists.indices) {
+                    if (abs(rDists[i] - origDists[i]) >= 1e-4f) {
+                        return "FAIL: case1 dist[$i] yaw=$rotYaw scale=$loadRecScale got=${rDists[i]} want=${origDists[i]}"
+                    }
+                }
+                val rRel01 = angleDeg(rP[0].rotation.inverse * rP[1].rotation, Quaternion.Identity)
+                val rRel12 = angleDeg(rP[1].rotation.inverse * rP[2].rotation, Quaternion.Identity)
+                if (abs(rRel01 - origRelRot01) >= 0.01f || abs(rRel12 - origRelRot12) >= 0.01f) {
+                    return "FAIL: case1 relRot yaw=$rotYaw got=$rRel01/$rRel12 want=$origRelRot01/$origRelRot12"
+                }
+                for (i in savedScales.indices) {
+                    if (abs(rS[i] - savedScales[i]) >= 1e-4f) {
+                        return "FAIL: case1 scale[$i] got=${rS[i]} want=${savedScales[i]}"
+                    }
+                }
+            }
+        }
+
+        // Case 2: Group-centered save under -50 deg head turn restores centered at -80 deg wall
+        run {
+            val eye = Vector3(0f, 0f, 0f)
+            val leftP = Pose(Vector3(-0.6f, 0f, -1.6f), Quaternion.fromEulerAngles(0f, 18f, 0f))
+            val rightP = Pose(Vector3(0.6f, 0f, -1.6f), Quaternion.fromEulerAngles(0f, -18f, 0f))
+            // Simulate user turning head -50 deg toward Launcher (not used by group-centered ref)
+            val groupRef = computeGroupCenteredViewerRef(
+                viewerEyePos = eye,
+                panelPositions = listOf(leftP.translation, rightP.translation),
+                fallbackYaw = Quaternion.fromEulerAngles(0f, -50f, 0f),
+            )
+            val sz = FloatSize2d(0.75f, 0.42f)
+            val eL = encodeSpatialPoseFromActivitySpace("P1", leftP, sz, 1.85f, groupRef, 1f)
+            val eR = encodeSpatialPoseFromActivitySpace("P2", rightP, sz, 1.85f, groupRef, 1f)
+            val targetWall = Pose(Vector3(0.5f, 0.2f, -0.4f), Quaternion.fromEulerAngles(0f, -80f, 0f))
+            val (rL, _) = resolveSpatialPoseInActivitySpace(eL, HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2, targetWall, 1f, 1.85f)
+            val (rR, _) = resolveSpatialPoseInActivitySpace(eR, HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2, targetWall, 1f, 1.85f)
+            val origPair = (leftP.translation - rightP.translation).length
+            val restPair = (rL.translation - rR.translation).length
+            if (abs(restPair - origPair) >= 1e-4f) {
+                return "FAIL: case2 pairDist got=$restPair want=$origPair"
+            }
+            val midLocal = targetWall.inverse.compose(Pose((rL.translation + rR.translation) * 0.5f)).translation
+            if (abs(midLocal.x) >= 0.01f) {
+                return "FAIL: case2 midLocal.x=${midLocal.x} not centered"
+            }
+        }
+
+        // Case 3: Misflagged v1 viewerRelative=false detection
+        run {
+            val misflagged = SpatialLayoutPreset(
+                layoutId = "spl_1",
+                name = "old",
+                isAutosave = false,
+                panels = listOf(
+                    SavedSpatialPanelPose("VIRTUAL1", -0.3f, 0f, -0.9f, 0f, 0f, 0f, 1f, 0.75f, 0.42f, 1f),
+                    SavedSpatialPanelPose("VIRTUAL2", 0.3f, 0f, -0.88f, 0f, 0f, 0f, 1f, 0.75f, 0.42f, 1f),
+                ),
+                updatedAtMs = 1L,
+                viewerRelative = false,
+                poseVersion = 1,
+            )
+            val trueAnchorRel = misflagged.copy(
+                panels = misflagged.panels.map { it.copy(relZ = 0f) },
+            )
+            val v2NotFlagged = misflagged.copy(poseVersion = HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2)
+            if (!isLikelyMisflaggedViewerRelativeV1(misflagged)) {
+                return "FAIL: case3 misflagged v1 not detected"
+            }
+            if (isLikelyMisflaggedViewerRelativeV1(trueAnchorRel)) {
+                return "FAIL: case3 true anchor-relative falsely flagged"
+            }
+            if (isLikelyMisflaggedViewerRelativeV1(v2NotFlagged)) {
+                return "FAIL: case3 v2 layout falsely flagged"
+            }
+        }
+
+        // Case 4: Launcher avoidance places center-below for 1/2/3 monitors and hugs side for tall portrait
+        run {
+            val anchor = Pose(Vector3(0f, 0f, -1.75f), Quaternion.Identity)
+            val lHW = 0.535f * 1.35f * 0.5f // ~0.361m
+            val lHH = 0.334f * 1.35f * 0.5f // ~0.225m
+            val gap = 0.085f
+            val monConfigs = listOf(
+                // 1 monitor (2560x1440 scaled)
+                listOf(OccupiedBox(anchor, 0.74f, 0.42f)),
+                // 2 monitors side by side
+                listOf(
+                    OccupiedBox(Pose(Vector3(-0.78f, 0f, -1.75f), Quaternion.Identity), 0.74f, 0.42f),
+                    OccupiedBox(Pose(Vector3(0.78f, 0f, -1.75f), Quaternion.Identity), 0.74f, 0.42f),
+                ),
+                // 3 monitors
+                listOf(
+                    OccupiedBox(Pose(Vector3(-1.45f, 0f, -1.4f), Quaternion.fromEulerAngles(0f, 25f, 0f)), 0.70f, 0.40f),
+                    OccupiedBox(anchor, 0.74f, 0.42f),
+                    OccupiedBox(Pose(Vector3(1.45f, 0f, -1.4f), Quaternion.fromEulerAngles(0f, -25f, 0f)), 0.70f, 0.40f),
+                ),
+            )
+            for ((idx, occ) in monConfigs.withIndex()) {
+                val p = computeLauncherAvoidancePose(anchor, lHW, lHH, gap, 1.50f, occ)
+                val localX = p.translation.x - anchor.translation.x
+                if (abs(localX) >= 0.05f) {
+                    return "FAIL: case4 config[$idx] not centered x=$localX"
+                }
+                if (overlapsAnyBox(p, lHW, lHH, gap, occ)) {
+                    return "FAIL: case4 config[$idx] overlaps monitor"
+                }
+            }
+            // Tall portrait monitor leaves no room below (-0.95m limit) -> hugs nearer side without overlap
+            val tallOcc = listOf(OccupiedBox(Pose(Vector3(0f, 0f, -1.75f), Quaternion.Identity), 0.42f, 0.90f))
+            val sideP = computeLauncherAvoidancePose(anchor, lHW, lHH, gap, 1.50f, tallOcc)
+            if (overlapsAnyBox(sideP, lHW, lHH, gap, tallOcc)) {
+                return "FAIL: case4 tall portrait overlaps monitor"
+            }
+            if (abs(sideP.translation.x - anchor.translation.x) < 0.6f) {
+                return "FAIL: case4 tall portrait did not hug side x=${sideP.translation.x}"
+            }
+        }
+
+        // Case 5: matchPanelEntriesToSavedPoses exact + shifted virtual indices
+        run {
+            val dummy = { id: String ->
+                SavedSpatialPanelPose(id, 0f, 0f, -1.5f, 0f, 0f, 0f, 1f, 0.75f, 0.42f, 1.85f)
+            }
+            val matched = matchPanelEntriesToSavedPoses(
+                panelIds = listOf("VIRTUAL1", "VIRTUAL2", "PHYSICAL1"),
+                savedPoses = listOf(dummy("VIRTUAL1"), dummy("VIRTUAL3"), dummy("PHYSICAL1")),
+            )
+            if (matched["VIRTUAL1"]?.monitorId != "VIRTUAL1" ||
+                matched["VIRTUAL2"]?.monitorId != "VIRTUAL3" ||
+                matched["PHYSICAL1"]?.monitorId != "PHYSICAL1"
+            ) {
+                return "FAIL: case5 matched=$matched"
+            }
+        }
+
+        // Case 6: computeGroupCenteredViewerRef across all 4 quadrants
+        run {
+            val eye = Vector3(1f, 0.5f, -2f)
+            for (deg in listOf(-170f, -45f, 35f, 160f)) {
+                val rot = Quaternion.fromEulerAngles(0f, deg, 0f)
+                val pA = eye + (rot * Vector3(-0.3f, 0f, -1.5f))
+                val pB = eye + (rot * Vector3(0.3f, 0f, -1.5f))
+                val ref = computeGroupCenteredViewerRef(eye, listOf(pA, pB), Quaternion.Identity)
+                val err = angleDeg(ref.rotation, rot)
+                if (err > 0.5f) {
+                    return "FAIL: case6 deg=$deg err=$err"
+                }
+            }
+        }
+
+        // Case 7: Pitch sign verification (-12 deg tilts front +Z normal UP toward eyes)
+        run {
+            val n = Quaternion.fromEulerAngles(-12f, 0f, 0f) * Vector3(0f, 0f, 1f)
+            if (n.y <= 0.15f) {
+                return "FAIL: case7 normal.y=${n.y} expected > 0.15"
+            }
+        }
+
+        // Case 8: Non-unit / zero quaternion normalization
+        run {
+            val n1 = normalizeQuat(Quaternion(0f, 2f, 0f, 2f))
+            val len1 = sqrt((n1.x * n1.x + n1.y * n1.y + n1.z * n1.z + n1.w * n1.w).toDouble()).toFloat()
+            val n0 = normalizeQuat(Quaternion(0f, 0f, 0f, 0f))
+            val nNaN = normalizeQuat(Quaternion(Float.NaN, 0f, 0f, 1f))
+            if (abs(len1 - 1f) > 1e-4f || abs(n0.w - 1f) > 1e-4f || abs(nNaN.w - 1f) > 1e-4f) {
+                return "FAIL: case8 len1=$len1 n0=$n0 nNaN=$nNaN"
+            }
+        }
+
+        return "PASS [full_space_coord] 8/8"
+    }
+
 }
 
 internal class HeadTurnMotionAlphaTracker(

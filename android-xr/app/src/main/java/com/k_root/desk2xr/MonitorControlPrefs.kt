@@ -3,6 +3,64 @@ package com.k_root.desk2xr
 import android.content.Context
 import android.content.SharedPreferences
 
+enum class PalmBarAction(val id: String) {
+    LAUNCHER_TOGGLE("launcher"),
+    PRESETS("presets"),
+    START_MENU("start_menu"),
+    GROUP_MOVE("group_move"),
+    SPEAKER_MUTE("speaker_mute"),
+    MIC_MUTE("mic_mute"),
+    FOLLOW_TOGGLE("follow"),
+    HOME_SPACE("home_space"),
+    SOFT_KB("soft_kb");
+
+    companion object {
+        fun fromId(id: String): PalmBarAction? = entries.firstOrNull { it.id == id }
+    }
+}
+
+data class PalmBarLayout(
+    val slots: List<PalmBarAction>,
+    val centerIndex: Int,
+) {
+    val leftCount: Int get() = centerIndex
+    val rightCount: Int get() = (slots.lastIndex - centerIndex).coerceAtLeast(0)
+    val maxWing: Int get() = maxOf(leftCount, rightCount)
+    val centerAction: PalmBarAction get() = slots[centerIndex]
+
+    companion object {
+        const val MAX_WING = 3
+
+        val DEFAULT = PalmBarLayout(
+            slots = listOf(
+                PalmBarAction.GROUP_MOVE,
+                PalmBarAction.PRESETS,
+                PalmBarAction.LAUNCHER_TOGGLE,
+                PalmBarAction.START_MENU,
+                PalmBarAction.SPEAKER_MUTE,
+            ),
+            centerIndex = 2,
+        )
+
+        fun sanitize(rawSlots: List<PalmBarAction>, rawCenter: Int): PalmBarLayout {
+            val dedup = ArrayList<PalmBarAction>(rawSlots.size)
+            for (a in rawSlots) {
+                if (a !in dedup) dedup.add(a)
+            }
+            if (dedup.isEmpty()) return DEFAULT
+            var cIdx = rawCenter.coerceIn(0, dedup.lastIndex)
+            while (cIdx > MAX_WING) {
+                dedup.removeAt(0)
+                cIdx--
+            }
+            while ((dedup.lastIndex - cIdx) > MAX_WING) {
+                dedup.removeAt(dedup.lastIndex)
+            }
+            return PalmBarLayout(dedup, cIdx)
+        }
+    }
+}
+
 object MonitorControlPrefs {
     internal const val PREF_NAME = "desk2xr_prefs"
 
@@ -215,10 +273,18 @@ object MonitorControlPrefs {
     private const val KEY_BT_KB_WIN_REMAP_MODE = "bt_kb_win_remap_mode"
     private const val KEY_BT_KB_ALTTAB_FALLBACK = "bt_kb_alttab_fallback"
     private const val KEY_FULL_SPACE_OFF_VIEW_FPS_THROTTLE = "full_space_off_view_fps_throttle"
+    private const val KEY_FULL_SPACE_PALM_GESTURE_ENABLED = "full_space_palm_gesture_enabled"
+    private const val KEY_FULL_SPACE_PALM_HAND_MODE = "full_space_palm_hand_mode"
+    private const val KEY_FULL_SPACE_PALM_BAR_SLOTS = "full_space_palm_bar_slots"
+    private const val KEY_FULL_SPACE_PALM_BAR_CENTER = "full_space_palm_bar_center"
 
     const val BT_WIN_REMAP_OFF = 0
     const val BT_WIN_REMAP_RIGHT_CTRL = 1
     const val BT_WIN_REMAP_CAPS_LOCK = 2
+
+    const val PALM_HAND_AUTO = 0
+    const val PALM_HAND_LEFT = 1
+    const val PALM_HAND_RIGHT = 2
 
     fun isAutoNativeSoftKbFollowEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTO_NATIVE_SOFT_KB_FOLLOW, true)
@@ -253,5 +319,36 @@ object MonitorControlPrefs {
 
     fun setFullSpaceOffViewFpsThrottleEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_FULL_SPACE_OFF_VIEW_FPS_THROTTLE, enabled).apply()
+    }
+
+    fun isFullSpacePalmGestureEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_FULL_SPACE_PALM_GESTURE_ENABLED, true)
+
+    fun setFullSpacePalmGestureEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_FULL_SPACE_PALM_GESTURE_ENABLED, enabled).apply()
+    }
+
+    fun getFullSpacePalmHandMode(context: Context): Int =
+        prefs(context).getInt(KEY_FULL_SPACE_PALM_HAND_MODE, PALM_HAND_AUTO).coerceIn(0, 2)
+
+    fun setFullSpacePalmHandMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_FULL_SPACE_PALM_HAND_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun getFullSpacePalmBarLayout(context: Context): PalmBarLayout {
+        val raw = prefs(context).getString(KEY_FULL_SPACE_PALM_BAR_SLOTS, null)
+        if (raw.isNullOrBlank()) return PalmBarLayout.DEFAULT
+        val parsed = raw.split(',').mapNotNull { PalmBarAction.fromId(it.trim()) }
+        if (parsed.isEmpty()) return PalmBarLayout.DEFAULT
+        val rawCenter = prefs(context).getInt(KEY_FULL_SPACE_PALM_BAR_CENTER, parsed.size / 2)
+        return PalmBarLayout.sanitize(parsed, rawCenter)
+    }
+
+    fun setFullSpacePalmBarLayout(context: Context, layout: PalmBarLayout) {
+        val clean = PalmBarLayout.sanitize(layout.slots, layout.centerIndex)
+        prefs(context).edit()
+            .putString(KEY_FULL_SPACE_PALM_BAR_SLOTS, clean.slots.joinToString(",") { it.id })
+            .putInt(KEY_FULL_SPACE_PALM_BAR_CENTER, clean.centerIndex)
+            .apply()
     }
 }

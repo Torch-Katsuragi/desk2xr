@@ -76,6 +76,7 @@ data class SpatialLayoutPreset(
     val updatedAtMs: Long,
     val groupYawOffsetDeg: Float = 0f,
     val viewerRelative: Boolean = false,
+    val poseVersion: Int = 1,
 )
 
 data class HostMonitorConfigPreset(
@@ -108,6 +109,7 @@ object HostDisplayProfileStore {
     private const val KEY_HOST_CONFIG_PRESETS_V2 = "host_monitor_config_presets_v2"
     const val AUTOSAVE_CONFIG_ID = "__autosave__"
     const val AUTOSAVE_LAYOUT_ID = "__autosave__"
+    const val SPATIAL_POSE_VERSION_V2 = 2
 
     private fun kbSharePrefKey(hostKey: String): String = "kb_share_on_$hostKey"
 
@@ -774,7 +776,7 @@ object HostDisplayProfileStore {
             val qy = o.optDouble("qy", 0.0).toFloat()
             val qz = o.optDouble("qz", 0.0).toFloat()
             val qw = o.optDouble("qw", 1.0).toFloat()
-            val sr = o.optDouble("sr", 1.0).toFloat().coerceIn(0.35f, 3.0f)
+            val sr = o.optDouble("sr", 1.0).toFloat().coerceIn(0.35f, 5.5f)
             if (!rx.isFinite() || !ry.isFinite() || !rz.isFinite() ||
                 !qx.isFinite() || !qy.isFinite() || !qz.isFinite() || !qw.isFinite()
             ) continue
@@ -790,6 +792,7 @@ object HostDisplayProfileStore {
         put("updated_at_ms", l.updatedAtMs)
         put("group_yaw_offset_deg", l.groupYawOffsetDeg.toDouble())
         put("viewer_rel", l.viewerRelative)
+        put("pose_ver", l.poseVersion)
         val pArr = JSONArray()
         for (p in l.panels) pArr.put(serializeSpatialPose(p))
         put("panels", pArr)
@@ -812,6 +815,7 @@ object HostDisplayProfileStore {
                     updatedAtMs = o.optLong("updated_at_ms", 0L),
                     groupYawOffsetDeg = o.optDouble("group_yaw_offset_deg", 0.0).toFloat(),
                     viewerRelative = o.optBoolean("viewer_rel", false),
+                    poseVersion = o.optInt("pose_ver", 1),
                 )
             )
         }
@@ -1167,6 +1171,7 @@ object HostDisplayProfileStore {
         groupYawOffsetDeg: Float = 0f,
         overwriteLayoutId: String? = null,
         viewerRelative: Boolean = true,
+        poseVersion: Int = SPATIAL_POSE_VERSION_V2,
     ): SpatialLayoutPreset? {
         if (hostKey.isEmpty() || panels.isEmpty()) return null
         val targetConfigId = configId.ifEmpty { AUTOSAVE_CONFIG_ID }
@@ -1190,6 +1195,7 @@ object HostDisplayProfileStore {
             updatedAtMs = now,
             groupYawOffsetDeg = groupYawOffsetDeg,
             viewerRelative = viewerRelative,
+            poseVersion = poseVersion,
         )
         val mirrorAutosave = SpatialLayoutPreset(
             layoutId = AUTOSAVE_LAYOUT_ID,
@@ -1199,6 +1205,7 @@ object HostDisplayProfileStore {
             updatedAtMs = now,
             groupYawOffsetDeg = groupYawOffsetDeg,
             viewerRelative = viewerRelative,
+            poseVersion = poseVersion,
         )
 
         var foundTarget = false
@@ -1261,21 +1268,29 @@ object HostDisplayProfileStore {
         context: Context,
         hostKey: String,
         openMonitorIds: List<String>,
+        arOnlyMode: Boolean? = null,
+        preferredConfigId: String? = null,
     ): SpatialLayoutPreset? {
         if (hostKey.isEmpty() || openMonitorIds.isEmpty()) return null
         val want = openMonitorIds.toSet()
         val configs = listHostConfigPresets(context, hostKey)
         var best: SpatialLayoutPreset? = null
-        var bestOverlap = 0
+        var bestIsPreferred = false
         var bestTime = -1L
         for (c in configs) {
+            if (arOnlyMode != null && c.arOnlyMode != arOnlyMode && !(c.isAutosave && c.allMonitors.isEmpty())) {
+                continue
+            }
             val auto = c.spatialLayouts.firstOrNull { it.isAutosave || it.layoutId == AUTOSAVE_LAYOUT_ID } ?: continue
             if (auto.panels.isEmpty()) continue
-            val overlap = auto.panels.count { it.monitorId in want }
-            if (overlap <= 0) continue
-            if (overlap > bestOverlap || (overlap == bestOverlap && auto.updatedAtMs > bestTime)) {
+            val savedIds = auto.panels.map { it.monitorId }.toSet()
+            if (savedIds != want) continue
+            val isPref = !preferredConfigId.isNullOrEmpty() && c.configId == preferredConfigId
+            if ((isPref && !bestIsPreferred) ||
+                (isPref == bestIsPreferred && auto.updatedAtMs > bestTime)
+            ) {
                 best = auto
-                bestOverlap = overlap
+                bestIsPreferred = isPref
                 bestTime = auto.updatedAtMs
             }
         }

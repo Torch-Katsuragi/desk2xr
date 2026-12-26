@@ -1066,9 +1066,11 @@ internal class ArLayoutPresetsDialog(
                         canvas.drawText(uiS.presetsAutosaveSpatialDefaultSub, w * 0.5f, hPx * 0.62f, subPaint)
                         return
                     }
-                    var minX = if (layout.viewerRelative) -0.18f else Float.MAX_VALUE
+                    val isViewerRelPreview = layout.viewerRelative || FullSpaceGeometry.isLikelyMisflaggedViewerRelativeV1(layout)
+                    val centerMargin = if (layout.poseVersion >= HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2) 0.35f else 0.18f
+                    var minX = if (isViewerRelPreview) -centerMargin else Float.MAX_VALUE
                     var minY = Float.MAX_VALUE
-                    var maxX = if (layout.viewerRelative) 0.18f else -Float.MAX_VALUE
+                    var maxX = if (isViewerRelPreview) centerMargin else -Float.MAX_VALUE
                     var maxY = -Float.MAX_VALUE
                     for (p in ps) {
                         val hw = p.widthMeters * 0.5f * p.scaleRatio
@@ -1088,7 +1090,7 @@ internal class ArLayoutPresetsDialog(
                     val drawH = totalH * scale
                     val offX = (w - drawW) * 0.5f - minX * scale
                     val offY = padTop + (availH - drawH) * 0.5f + maxY * scale
-                    if (layout.viewerRelative) {
+                    if (isViewerRelPreview) {
                         val gx = offX
                         val gazePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                             color = Color.argb(110, 148, 163, 184)
@@ -1249,16 +1251,11 @@ internal class ArLayoutPresetsDialog(
                     val monsNow = getLastMonitors()
                     if (monsNow.isEmpty()) return@buildPillButton
                     val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
-                        FullSpaceSessionController.captureHostSpatialPoses(hostKey)?.let { (poses, yawOff) ->
-                            SpatialLayoutPreset(
-                                layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
-                                name = "",
-                                isAutosave = true,
-                                panels = poses,
-                                updatedAtMs = System.currentTimeMillis(),
-                                groupYawOffsetDeg = yawOff,
-                            )
-                        }
+                        FullSpaceSessionController.captureHostSpatialLayoutPreset(
+                            hostKey = hostKey,
+                            isAutosave = true,
+                            centerOnGroup = true,
+                        )
                     } else null
                     val saved = HostDisplayProfileStore.saveManualConfigPreset(
                         context = activity,
@@ -1633,9 +1630,11 @@ internal class AppLayoutPresetsDialog(
                         canvas.drawText(uiS.presetsAutosaveSpatialDefaultSub, w * 0.5f, hPx * 0.62f, subPaint)
                         return
                     }
-                    var minX = if (layout.viewerRelative) -0.18f else Float.MAX_VALUE
+                    val isViewerRelPreview = layout.viewerRelative || FullSpaceGeometry.isLikelyMisflaggedViewerRelativeV1(layout)
+                    val centerMargin = if (layout.poseVersion >= HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2) 0.35f else 0.18f
+                    var minX = if (isViewerRelPreview) -centerMargin else Float.MAX_VALUE
                     var minY = Float.MAX_VALUE
-                    var maxX = if (layout.viewerRelative) 0.18f else -Float.MAX_VALUE
+                    var maxX = if (isViewerRelPreview) centerMargin else -Float.MAX_VALUE
                     var maxY = -Float.MAX_VALUE
                     for (p in ps) {
                         val hw = p.widthMeters * 0.5f * p.scaleRatio
@@ -1810,7 +1809,7 @@ internal class AppLayoutPresetsDialog(
                         return@buildPillButton
                     }
                     val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
-                        FullSpaceSessionController.captureHostAppSpatialPoses(hostKey, slotMap)?.let { poses ->
+                        FullSpaceSessionController.captureHostAppSpatialPoses(hostKey, slotMap, centerOnGroup = true)?.let { poses ->
                             SpatialLayoutPreset(
                                 layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
                                 name = "",
@@ -1818,6 +1817,7 @@ internal class AppLayoutPresetsDialog(
                                 panels = poses,
                                 updatedAtMs = System.currentTimeMillis(),
                                 viewerRelative = true,
+                                poseVersion = HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2,
                             )
                         }
                     } else null

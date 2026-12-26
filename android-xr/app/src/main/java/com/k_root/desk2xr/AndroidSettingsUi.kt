@@ -1471,6 +1471,11 @@ class SettingsTwoPaneView(
             container.addView(row)
         }
 
+        fun addCustomView(view: View) {
+            appendDividerIfNeeded()
+            container.addView(view)
+        }
+
         fun addInfoRow(title: String, value: String): TextView {
             val row = baseRow(enabled = true, onClick = null)
             row.addView(TextView(context).apply {

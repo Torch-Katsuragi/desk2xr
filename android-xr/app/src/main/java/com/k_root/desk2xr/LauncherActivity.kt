@@ -468,6 +468,10 @@ open class LauncherActivity : AppCompatActivity() {
         if (ctrlIntent?.getBooleanExtra("test_halo_proxy_drag", false) == true) {
             FullSpaceSessionController.runHaloProxySelfTest()
         }
+        if (ctrlIntent?.getBooleanExtra("test_palm_gesture_detector", false) == true) {
+            Log.i("Desk2XR-FullSpace", FullSpacePalmGestureDetector.runSelfTest())
+            Log.i("Desk2XR-FullSpace", runHandGestureI18nSelfTest())
+        }
         if (ctrlIntent?.getBooleanExtra("overlap_alpha_selftest", false) == true ||
             ctrlIntent?.getStringExtra("cmd") == "overlap_alpha_selftest"
         ) {
@@ -480,6 +484,9 @@ open class LauncherActivity : AppCompatActivity() {
             ctrlIntent?.getStringExtra("cmd") == "viewer_rel_preset_selftest"
         ) {
             FullSpaceSessionController.runViewerRelPresetSelfTest()
+        }
+        if (ctrlIntent?.getStringExtra("cmd") == "coord_geometry_selftest") {
+            Log.i("Desk2XR-FullSpace", FullSpaceGeometry.runCoordinateSelfTest())
         }
         if (ctrlIntent?.getStringExtra("cmd") == "halo_proxy_selftest" ||
             ctrlIntent?.getStringExtra("cmd") == "native_halo_depth_selftest"
@@ -497,17 +504,11 @@ open class LauncherActivity : AppCompatActivity() {
             val hKey = currentHostKey()
             if (hKey.isNotEmpty() && lastMonitors.isNotEmpty()) {
                 val seedSpatial = if (FullSpaceSessionController.isFullSpaceActive) {
-                    FullSpaceSessionController.captureHostSpatialPoses(hKey)?.let { (poses, yawOff) ->
-                        SpatialLayoutPreset(
-                            layoutId = HostDisplayProfileStore.AUTOSAVE_LAYOUT_ID,
-                            name = "",
-                            isAutosave = true,
-                            panels = poses,
-                            updatedAtMs = System.currentTimeMillis(),
-                            groupYawOffsetDeg = yawOff,
-                            viewerRelative = true,
-                        )
-                    }
+                    FullSpaceSessionController.captureHostSpatialLayoutPreset(
+                        hostKey = hKey,
+                        isAutosave = true,
+                        centerOnGroup = true,
+                    )
                 } else null
                 HostDisplayProfileStore.saveManualConfigPreset(
                     context = this,
@@ -2206,6 +2207,11 @@ open class LauncherActivity : AppCompatActivity() {
         } else if (requestCode == FullSpaceSessionController.REQ_HAND_TRACKING_GESTURE) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             FullSpaceSessionController.onHandTrackingPermissionResult(granted)
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
+        } else if (requestCode == FullSpaceSessionController.REQ_PALM_GESTURE_PERMS) {
+            FullSpaceSessionController.onPalmGesturePermissionsResult(this)
             if (isAppSettingsOpen) {
                 rebuildAppSettingsPage(preserveNavigation = true)
             }

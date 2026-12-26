@@ -311,6 +311,7 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
                 val hasHandPerm = FullSpaceSessionController.hasHandTrackingPermission(this@rebuildAppSettingsPage)
+                val hasHeadPerm = FullSpaceSessionController.hasHeadTrackingPermission(this@rebuildAppSettingsPage)
                 val middleRcPref = FullSpaceSessionController.isMiddlePinchRightClickPrefEnabled(this@rebuildAppSettingsPage)
                 addSwitchRow(
                     title = hs.fullSpaceMiddlePinchTitle,
@@ -319,6 +320,42 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                 ) { next ->
                     FullSpaceSessionController.setMiddlePinchRightClickEnabledFromUi(this@rebuildAppSettingsPage, next)
                     rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                val palmPref = FullSpaceSessionController.isPalmGesturePrefEnabled(this@rebuildAppSettingsPage)
+                val palmReady = palmPref && hasHandPerm && hasHeadPerm
+                addSwitchRow(
+                    title = hs.fullSpacePalmGestureTitle,
+                    summary = if ((hasHandPerm && hasHeadPerm) || !palmPref) hs.fullSpacePalmGestureSummaryOn else hs.fullSpacePalmGestureSummaryNeedPerm,
+                    checked = palmReady
+                ) { next ->
+                    FullSpaceSessionController.setPalmGestureEnabledFromUi(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                if (palmReady) {
+                    val curHandMode = MonitorControlPrefs.getFullSpacePalmHandMode(this@rebuildAppSettingsPage)
+                    addInfoRow(title = hs.palmHandModeTitle, value = "")
+                    for ((mode, label) in listOf(
+                        MonitorControlPrefs.PALM_HAND_AUTO to hs.palmHandAuto,
+                        MonitorControlPrefs.PALM_HAND_LEFT to hs.palmHandLeft,
+                        MonitorControlPrefs.PALM_HAND_RIGHT to hs.palmHandRight,
+                    )) {
+                        addRadioRow(
+                            title = label,
+                            selected = (curHandMode == mode),
+                        ) {
+                            MonitorControlPrefs.setFullSpacePalmHandMode(this@rebuildAppSettingsPage, mode)
+                            FullSpaceSessionController.refreshPalmGesturePrefs(this@rebuildAppSettingsPage)
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    val curBarLayout = MonitorControlPrefs.getFullSpacePalmBarLayout(this@rebuildAppSettingsPage)
+                    addSubPageRow(
+                        id = "palm_bar_customize",
+                        title = hs.palmBarCustomizeTitle,
+                        summary = formatPalmBarSummary(curBarLayout, hs),
+                    ) { sub ->
+                        buildPalmBarCustomizeSubPage(sub, hs)
+                    }
                 }
             }
             val ns = AppI18n.notificationRelaySettings(this@rebuildAppSettingsPage)
@@ -1442,4 +1479,282 @@ internal fun LauncherActivity.startRemoteHostUpdate(forceReinstallSetup: Boolean
         }
     }
 }
+
+private fun palmBarActionLabel(action: PalmBarAction, hs: HandGestureSettingsStrings): String = when (action) {
+    PalmBarAction.LAUNCHER_TOGGLE -> hs.palmActLauncher
+    PalmBarAction.PRESETS -> hs.palmActPresets
+    PalmBarAction.START_MENU -> hs.palmActStartMenu
+    PalmBarAction.GROUP_MOVE -> hs.palmActGroupMove
+    PalmBarAction.SPEAKER_MUTE -> hs.palmActSpeakerMute
+    PalmBarAction.MIC_MUTE -> hs.palmActMicMute
+    PalmBarAction.FOLLOW_TOGGLE -> hs.palmActFollow
+    PalmBarAction.HOME_SPACE -> hs.palmActHomeSpace
+    PalmBarAction.SOFT_KB -> hs.palmActSoftKb
+}
+
+private fun palmBarActionShortHud(action: PalmBarAction, hs: HandGestureSettingsStrings): String = when (action) {
+    PalmBarAction.LAUNCHER_TOGGLE -> hs.palmHudHome
+    PalmBarAction.PRESETS -> hs.palmHudPresets
+    PalmBarAction.START_MENU -> hs.palmHudStart
+    PalmBarAction.GROUP_MOVE -> hs.palmHudGroupMove
+    PalmBarAction.SPEAKER_MUTE -> hs.palmHudMute
+    PalmBarAction.MIC_MUTE -> hs.palmHudMicOff
+    PalmBarAction.FOLLOW_TOGGLE -> hs.palmHudFollow
+    PalmBarAction.HOME_SPACE -> hs.palmHudHomeSpace
+    PalmBarAction.SOFT_KB -> hs.palmHudKeyboard
+}
+
+private fun formatPalmBarSummary(layout: PalmBarLayout, hs: HandGestureSettingsStrings): String =
+    layout.slots.mapIndexed { idx, act ->
+        val name = palmBarActionShortHud(act, hs)
+        if (idx == layout.centerIndex) "[$name]" else name
+    }.joinToString(" • ")
+
+internal fun LauncherActivity.buildPalmBarCustomizeSubPage(
+    sub: SettingsTwoPaneView.SettingsPaneBuilder,
+    hs: HandGestureSettingsStrings,
+) {
+    val act = this
+    val layout = MonitorControlPrefs.getFullSpacePalmBarLayout(act)
+    val saveAndRefresh: (PalmBarLayout) -> Unit = { next ->
+        MonitorControlPrefs.setFullSpacePalmBarLayout(act, next)
+        FullSpaceSessionController.refreshPalmGesturePrefs(act)
+        act.rebuildAppSettingsPage(preserveNavigation = true)
+    }
+
+    fun makeMiniBtn(label: String, enabled: Boolean, highlight: Boolean = false, onClick: () -> Unit): TextView {
+        val bgHex = when {
+            !enabled -> "#191B1F"
+            highlight -> MonochromeTokens.ACCENT_LIGHT
+            else -> MonochromeTokens.SURFACE_CONTAINER_HIGH
+        }
+        val fgHex = when {
+            !enabled -> MonochromeTokens.TEXT_DISABLED
+            highlight -> MonochromeTokens.ON_ACCENT_DARK
+            else -> MonochromeTokens.TEXT_PRIMARY
+        }
+        return TextView(act).apply {
+            text = label
+            textSize = 12.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.parseColor(fgHex))
+            gravity = Gravity.CENTER
+            minWidth = dp(40)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(10).toFloat()
+                if (!highlight) {
+                    setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
+                }
+            }
+            isClickable = enabled
+            isFocusable = enabled
+            alpha = if (enabled) 1.0f else 0.45f
+            if (enabled) setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                leftMargin = dp(6)
+            }
+        }
+    }
+
+    sub.addDescription(hs.palmBarCustomizeDesc)
+
+    // Visual preview row of the active bar
+    sub.addSection {
+        val scroll = HorizontalScrollView(act).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val row = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        layout.slots.forEachIndexed { idx, slot ->
+            val isCenter = idx == layout.centerIndex
+            val chip = TextView(act).apply {
+                text = palmBarActionShortHud(slot, hs)
+                textSize = 12.5f
+                typeface = if (isCenter) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
+                setTextColor(Color.parseColor(if (isCenter) MonochromeTokens.ON_ACCENT_DARK else MonochromeTokens.TEXT_PRIMARY))
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isCenter) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.SURFACE_CONTAINER_HIGH))
+                    cornerRadius = dp(999).toFloat()
+                    if (!isCenter) {
+                        setStroke(dp(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (idx > 0) leftMargin = dp(6)
+                }
+            }
+            row.addView(chip)
+        }
+        scroll.addView(row)
+        addCustomView(scroll)
+    }
+
+    // Active buttons editor
+    sub.addSection(hs.palmBarSecActive) {
+        layout.slots.forEachIndexed { idx, action ->
+            val isCenter = idx == layout.centerIndex
+            val offset = idx - layout.centerIndex
+            val badgeText = when {
+                isCenter -> hs.palmBarCenterBadge
+                offset < 0 -> AppI18n.fmt(hs.palmBarLeftBadgeFmt, -offset)
+                else -> AppI18n.fmt(hs.palmBarRightBadgeFmt, offset)
+            }
+            val row = LinearLayout(act).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(58)
+                setPadding(dp(18), dp(10), dp(16), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            val badge = TextView(act).apply {
+                text = badgeText
+                textSize = 11.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(Color.parseColor(if (isCenter) MonochromeTokens.ON_ACCENT_DARK else MonochromeTokens.TEXT_SECONDARY))
+                gravity = Gravity.CENTER
+                minWidth = dp(44)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isCenter) MonochromeTokens.ACCENT_LIGHT else MonochromeTokens.SURFACE_CONTAINER_HIGH))
+                    cornerRadius = dp(8).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    rightMargin = dp(12)
+                }
+            }
+            val titleTv = TextView(act).apply {
+                text = palmBarActionLabel(action, hs)
+                textSize = 15f
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(badge)
+            row.addView(titleTv)
+
+            // Move left
+            row.addView(makeMiniBtn("←", enabled = idx > 0) {
+                val list = layout.slots.toMutableList()
+                val tmp = list[idx - 1]
+                list[idx - 1] = list[idx]
+                list[idx] = tmp
+                val nextCenter = when (layout.centerIndex) {
+                    idx -> idx - 1
+                    idx - 1 -> idx
+                    else -> layout.centerIndex
+                }
+                saveAndRefresh(PalmBarLayout.sanitize(list, nextCenter))
+            })
+
+            // Move right
+            row.addView(makeMiniBtn("→", enabled = idx < layout.slots.lastIndex) {
+                val list = layout.slots.toMutableList()
+                val tmp = list[idx + 1]
+                list[idx + 1] = list[idx]
+                list[idx] = tmp
+                val nextCenter = when (layout.centerIndex) {
+                    idx -> idx + 1
+                    idx + 1 -> idx
+                    else -> layout.centerIndex
+                }
+                saveAndRefresh(PalmBarLayout.sanitize(list, nextCenter))
+            })
+
+            // Set as center anchor (only if wings stay within MAX_WING)
+            val canSetCenter = !isCenter &&
+                idx <= PalmBarLayout.MAX_WING &&
+                (layout.slots.lastIndex - idx) <= PalmBarLayout.MAX_WING
+            row.addView(makeMiniBtn(hs.palmBarSetCenterBtn, enabled = canSetCenter, highlight = isCenter) {
+                saveAndRefresh(PalmBarLayout.sanitize(layout.slots, idx))
+            })
+
+            // Remove (keep at least 1 button)
+            val canRemove = layout.slots.size > 1
+            row.addView(makeMiniBtn("×", enabled = canRemove) {
+                val list = layout.slots.toMutableList()
+                list.removeAt(idx)
+                val nextCenter = when {
+                    idx < layout.centerIndex -> layout.centerIndex - 1
+                    idx == layout.centerIndex -> layout.centerIndex.coerceIn(0, list.lastIndex)
+                    else -> layout.centerIndex
+                }
+                saveAndRefresh(PalmBarLayout.sanitize(list, nextCenter))
+            })
+
+            addCustomView(row)
+        }
+    }
+
+    // Available actions to add
+    val unused = PalmBarAction.entries.filter { it !in layout.slots }
+    sub.addSection(hs.palmBarSecAvailable) {
+        if (unused.isEmpty()) {
+            addStaticRow(hs.palmBarAllAdded, null)
+        } else {
+            val canAddLeft = layout.leftCount < PalmBarLayout.MAX_WING
+            val canAddRight = layout.rightCount < PalmBarLayout.MAX_WING
+            for (action in unused) {
+                val row = LinearLayout(act).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(56)
+                    setPadding(dp(20), dp(10), dp(16), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    )
+                }
+                val titleTv = TextView(act).apply {
+                    text = palmBarActionLabel(action, hs)
+                    textSize = 15f
+                    setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(titleTv)
+                row.addView(makeMiniBtn(hs.palmBarAddLeftBtn, enabled = canAddLeft) {
+                    val list = listOf(action) + layout.slots
+                    saveAndRefresh(PalmBarLayout.sanitize(list, layout.centerIndex + 1))
+                })
+                row.addView(makeMiniBtn(hs.palmBarAddRightBtn, enabled = canAddRight) {
+                    val list = layout.slots + action
+                    saveAndRefresh(PalmBarLayout.sanitize(list, layout.centerIndex))
+                })
+                addCustomView(row)
+            }
+        }
+    }
+
+    // Reset row
+    sub.addSection {
+        addActionRow(
+            title = hs.palmBarResetTitle,
+            summary = hs.palmBarResetSummary,
+        ) {
+            saveAndRefresh(PalmBarLayout.DEFAULT)
+        }
+    }
+}
+
 

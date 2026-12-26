@@ -200,6 +200,7 @@ object HostAppPresetStore {
         put("updated_at_ms", sl.updatedAtMs)
         put("group_yaw_offset_deg", sl.groupYawOffsetDeg.toDouble())
         put("viewer_relative", sl.viewerRelative)
+        put("pose_ver", sl.poseVersion)
         val arr = JSONArray()
         for (p in sl.panels) {
             arr.put(JSONObject().apply {
@@ -240,7 +241,7 @@ object HostAppPresetStore {
                     qw = po.optDouble("qw", 1.0).toFloat(),
                     widthMeters = po.optDouble("width_meters", 1.0).toFloat(),
                     heightMeters = po.optDouble("height_meters", 0.65).toFloat(),
-                    scaleRatio = po.optDouble("scale_ratio", 1.0).toFloat(),
+                    scaleRatio = po.optDouble("scale_ratio", 1.0).toFloat().coerceIn(0.35f, 5.5f),
                 )
             )
         }
@@ -252,6 +253,7 @@ object HostAppPresetStore {
             updatedAtMs = o.optLong("updated_at_ms", 0L),
             groupYawOffsetDeg = o.optDouble("group_yaw_offset_deg", 0.0).toFloat(),
             viewerRelative = o.optBoolean("viewer_relative", true),
+            poseVersion = o.optInt("pose_ver", 1),
         )
     }
 
@@ -357,6 +359,7 @@ object HostAppPresetStore {
         customName: String = "",
         overwriteLayoutId: String? = null,
         viewerRelative: Boolean = true,
+        poseVersion: Int = HostDisplayProfileStore.SPATIAL_POSE_VERSION_V2,
     ): SpatialLayoutPreset? {
         if (hostKey.isEmpty() || presetId.isEmpty() || panels.isEmpty()) return null
         val root = readRoot(context)
@@ -384,6 +387,7 @@ object HostAppPresetStore {
             updatedAtMs = now,
             groupYawOffsetDeg = 0f,
             viewerRelative = viewerRelative,
+            poseVersion = poseVersion,
         )
         val nextLayouts = cur.spatialLayouts.filterNot {
             it.layoutId == targetId || (asAutosave && it.isAutosave)
