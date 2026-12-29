@@ -1181,7 +1181,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             ) {
                                 Thread({
                                     try {
-                                        val usbHost = Desk2XRProtocol.fetchHostInfo("127.0.0.1", Desk2XRProtocol.DEFAULT_TCP_PORT, 200, "usb")
+                                        val usbHost = Desk2XRProtocol.fetchHostInfo("127.0.0.1", hostPort, 200, "usb")
                                         if (usbHost != null && usbHost.hostId == hostId && !stopFlag.get() && !(currentIsUsb || hostIp == "127.0.0.1")) {
                                             val prefs = getSharedPreferences("desk2xr_prefs", Context.MODE_PRIVATE)
                                             val usbTok = HostStore.findToken(prefs, usbHost) ?: token

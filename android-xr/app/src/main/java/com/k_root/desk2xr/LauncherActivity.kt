@@ -3438,7 +3438,7 @@ open class LauncherActivity : AppCompatActivity() {
                     }
                 }
                 val res = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                    Desk2XRProtocol.fetchSources(ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token)
                 }
                 val hKey = currentHostKey()
                 for (m in res.monitors) {
@@ -3529,6 +3529,7 @@ open class LauncherActivity : AppCompatActivity() {
     internal fun addVirtualMonitor() {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         val token = currentToken()
         val s = AppI18n.s(this)
         if (ip.isEmpty() || token.isNullOrEmpty()) {
@@ -3553,12 +3554,12 @@ open class LauncherActivity : AppCompatActivity() {
             try {
                 val st = withContext(Dispatchers.IO) {
                     Desk2XRProtocol.addVirtualMonitor(
-                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token,
+                        ip, port, token,
                         defPreset.width, defPreset.height, defPreset.hz, defPreset.dpi
                     )
                 }
                 val res = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                    Desk2XRProtocol.fetchSources(ip, port, token)
                 }
                 val hKey = currentHostKey()
                 for (m in res.monitors) {
@@ -3581,6 +3582,7 @@ open class LauncherActivity : AppCompatActivity() {
     internal fun deleteVirtualMonitor(monitorId: String) {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         val token = currentToken()
         val s = AppI18n.s(this)
         if (ip.isEmpty() || token.isNullOrEmpty()) return
@@ -3597,10 +3599,10 @@ open class LauncherActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val st = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.removeVirtualMonitor(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitorId)
+                    Desk2XRProtocol.removeVirtualMonitor(ip, port, token, monitorId)
                 }
                 val res = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                    Desk2XRProtocol.fetchSources(ip, port, token)
                 }
                 val hKey = currentHostKey()
                 MonitorControlPrefs.clearVirtualMonitorPrefs(this@LauncherActivity, monitorId, hKey)
@@ -3617,6 +3619,7 @@ open class LauncherActivity : AppCompatActivity() {
     internal fun applyMonitorLayoutFromCanvas(specs: List<MonitorPositionSpec>) {
         if (isBusyTopology) return
         val ip = currentHost?.ip ?: lastConnectedIp
+        val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
         if (ip.isEmpty()) return
         val token = currentToken() ?: return
 
@@ -3626,12 +3629,12 @@ open class LauncherActivity : AppCompatActivity() {
         scope.launch {
             try {
                 val st = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.setMonitorLayout(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, specs)
+                    Desk2XRProtocol.setMonitorLayout(ip, port, token, specs)
                 }
                 lastDisplayState = st
                 updateDisplayControlUi(st)
                 val res = withContext(Dispatchers.IO) {
-                    Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                    Desk2XRProtocol.fetchSources(ip, port, token)
                 }
                 lastMonitors = res.monitors
                 recordHostMonitors(currentHostKey(), res.monitors)
@@ -3656,7 +3659,7 @@ open class LauncherActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 try {
                     val res = withContext(Dispatchers.IO) {
-                        Desk2XRProtocol.fetchSources(ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token)
+                        Desk2XRProtocol.fetchSources(ip, port, token)
                     }
                     lastMonitors = res.monitors
                     recordHostMonitors(currentHostKey(), res.monitors)
@@ -3717,7 +3720,7 @@ open class LauncherActivity : AppCompatActivity() {
                 scope.launch {
                     val bmp = withContext(Dispatchers.IO) {
                         val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                            ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitor.id, 512
+                            ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, monitor.id, 512
                         ) ?: return@withContext null
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     }

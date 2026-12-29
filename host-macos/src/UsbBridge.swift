@@ -116,12 +116,17 @@ final class UsbBridgeManager: @unchecked Sendable {
         var activeNow = false
         var nextBridged = Set<String>()
         for s in usbSerials {
-            let r = runAdb(adb, args: ["-s", s, "reverse", "tcp:49152", "tcp:\(port)"])
-            if r.status == 0 {
+            // Clients find the USB bridge on 49152, then connect to the port reported by /api/info.
+            // After a port fallback both must be forwarded; expose 49152 only once the real port works.
+            let devicePorts = (port == DESK2XR_DEFAULT_TCP_PORT) ? [port] : [port, DESK2XR_DEFAULT_TCP_PORT]
+            let forwarded = devicePorts.allSatisfy { devicePort in
+                runAdb(adb, args: ["-s", s, "reverse", "tcp:\(devicePort)", "tcp:\(port)"]).status == 0
+            }
+            if forwarded {
                 activeNow = true
                 nextBridged.insert(s)
                 if !prevSerials.contains(s) {
-                    HostLogger.shared.info("[usb] ADB reverse active for \(s) (49152 -> \(port))")
+                    HostLogger.shared.info("[usb] ADB reverse active for \(s) (\(devicePorts.map(String.init).joined(separator: ", ")) -> \(port))")
                 }
             }
         }

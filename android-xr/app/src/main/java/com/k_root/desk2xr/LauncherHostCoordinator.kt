@@ -1421,7 +1421,7 @@ internal fun LauncherActivity.refreshThumbnailsNow() {
             val map = HashMap<String, Bitmap>()
             for (m in mons) {
                 val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                    ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
+                    ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
                 ) ?: continue
                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 if (bmp != null) {
@@ -1455,7 +1455,7 @@ internal fun LauncherActivity.startThumbnailLoop() {
                 val map = HashMap<String, Bitmap>()
                 for (m in mons) {
                     val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                        ip, Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
+                        ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
                     ) ?: continue
                     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     if (bmp != null) {
