@@ -39,6 +39,7 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `host-windows/src/updater_win.hpp` — WinHTTP `releases/latest` check + BCrypt SHA-256 verification + Inno Setup `/SILENT` auto-update
 - `host-windows/src/gui_win.hpp`, `i18n_win.hpp`, `text_json_win.hpp` — Win32 host tray/status window UI, 24-language localization, UTF-8/JSON helpers
 - `host-windows/src/usb_bridge.hpp`, `discovery.hpp`, `tsbridge_win.hpp` — `adb reverse` USB bridge, mDNS/LAN discovery, and built-in `tsnet` sidecar supervisor
+- `host-windows/src/vr_shared_win.hpp`, `vr_host_win.hpp`, `vr_input_mapper_win.hpp`, `vr_shader_win.hpp`, `vr_driver_dll.cpp`, `host-windows/vrdriver/` — Experimental Full Space SteamVR direct-mode virtual HMD/controller driver (`driver_desk2xr.dll`), D3D11 SBS stereo shader pipeline, IPC/SHM bridge, and input mapper
 - `host-windows/installer/desk2xr-host.iss` — Inno Setup 6 wizard (24 languages)
 
 ### macOS Host (`host-macos/`)
@@ -56,15 +57,16 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `host-linux/packaging/`, `host-linux/package.sh` — systemd user unit (`%t`), udev rules, desktop entry/icon, `.deb` and `.tar.gz` packaging
 
 ### Android XR Client (`android-xr/`)
-- `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt`, `LauncherSettingsPage.kt`, `LauncherHostCoordinator.kt`, `LauncherShellAppsController.kt`, `LauncherUiComponents.kt`, `LauncherDialogs.kt` — Control hub, two-pane settings & update banners, host discovery/connection/disconnect cleanup, Apps tab & shell flyout/UAC coordination, tab UI components, dialogs
+- `android-xr/app/src/main/java/com/k_root/desk2xr/LauncherActivity.kt`, `LauncherControlCenterView.kt`, `LauncherSettingsPage.kt`, `LauncherHostCoordinator.kt`, `LauncherShellAppsController.kt`, `LauncherUiComponents.kt`, `LauncherDialogs.kt` — Control hub, embedded Control Center view, two-pane settings & update banners, host discovery/connection/disconnect cleanup, Apps tab & shell flyout/UAC coordination, tab UI components, dialogs
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AppWindowIconGridView.kt`, `EmbeddedTaskbarDockView.kt` — Unified pinned taskbar & running app icon grid (white-bordered squircles, hover tooltips, taskbar Jump List long-press/right-click) and compact Start/Search/systray dock
 - `android-xr/app/src/main/java/com/k_root/desk2xr/StreamWindowActivity.kt`, `StreamPanelSession.kt`, `StreamPanelInput.kt`, `StreamPanelMediaNet.kt`, `StreamWindowService.kt`, `StreamWindowOverlays.kt`, `StreamInputMapper.kt` — Home Space window wrapper, shared stream session lifecycle & UI, pointer/touch/KB/gamepad input routing, TCP/UDP + `MediaCodec` playback pipeline, overlays & key mapper
 - `android-xr/app/src/main/java/com/k_root/desk2xr/FullSpaceSessionController.kt`, `FullSpaceGeometry.kt`, `FullSpaceWindowChrome.kt` — Optional Full Space spatial cockpit mode, pure 3D geometry/arc/pose math & topology helpers, spatial window chrome
+- `android-xr/app/src/main/java/com/k_root/desk2xr/FullSpaceVrSurfaceController.kt`, `FullSpaceVrPoseBridge.kt`, `FullSpaceVrHandInputMapper.kt`, `FullSpaceVrStickGuideController.kt` — Experimental Full Space SteamVR overlay (`SurfaceEntity`), 6DoF/3DoF pose bridge, 26-joint skeletal hand mapper, and 3D stick guide
 - `android-xr/app/src/main/java/com/k_root/desk2xr/DisplayCanvasView.kt` — Drag-and-drop monitor arrangement map
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AndroidSettingsUi.kt`, `MonitorSettingsScreen.kt` — Monochrome two-pane settings & virtual monitor matrix
 - `android-xr/app/src/main/java/com/k_root/desk2xr/PcKeyboardImeService.kt`, `PcKeyboardBridge.kt` — Physical PC keyboard / IME crossover bridge
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Desk2XRNet.kt`, `EmbeddedTailscaleManager.kt`, `Protocol.kt`, `StreamWireCodec.kt`, `MonitorControlPrefs.kt`, `HostDisplayProfileStore.kt`, `HostAppPresetStore.kt` — Audio playback/mic, dual USB/Wi-Fi probing, built-in `tsnet` routing & manager, protocol & wire codecs, per-monitor/host/app-preset stores
-- `android-xr/app/src/main/java/com/k_root/desk2xr/AppI18n.kt`, `AppI18nModels.kt`, `AppI18nTranslations.kt`, `AppI18nTailscaleTranslations.kt` — 35-language UI strings (including built-in Tailscale labels) split cleanly without large `data class` `copy$default` methods (avoiding Android DEX's 255-register limit)
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AppI18n.kt`, `AppI18nModels.kt`, `AppI18nTranslations.kt`, `AppI18nTailscaleTranslations.kt`, `AppI18nHandGestureTranslations.kt`, `AppI18nPcvrTranslations.kt` — 35-language UI strings (including built-in Tailscale, hand gesture, and PCVR labels) split cleanly without large `data class` `copy$default` methods (avoiding Android DEX's 255-register limit)
 
 ### Docs, CI & Scripts
 - `agents/skills/*` & `.agents/skills.json` — Task-specific Agent Skills (`local-host-dev`, `release-and-privacy`); inspect their `SKILL.md` descriptions before local host builds/updates or release packaging
