@@ -373,6 +373,7 @@ internal fun LauncherActivity.setStageMode(mode: String) {
     val hKey = currentHostKey()
     val prevMode = if (hKey.isNotEmpty()) resolveStageModeForHost(hKey) else stageMode
     stageMode = mode
+    syncLauncherDefaultFocus()
     if (hKey.isNotEmpty()) {
         saveStageModeForHost(hKey, mode)
     }
@@ -683,6 +684,7 @@ internal fun LauncherActivity.syncEmbeddedTaskbarDockState() {
         accentColor = accentColor,
     )
     appIconGrid.setBottomDockInsetPx(embeddedTaskbarDock.collapsedDockInsetPx())
+    syncLauncherDefaultFocus()
 }
 
 internal fun LauncherActivity.openOrSyncShellFlyoutWindow(open: Boolean, flyoutW: Int, flyoutH: Int) {

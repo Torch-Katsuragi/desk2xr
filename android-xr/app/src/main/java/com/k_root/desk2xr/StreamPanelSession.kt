@@ -114,6 +114,7 @@ class StreamPanelSession(
     var onShellViewportChanged: ((ShellViewportUpdate) -> Unit)? = null
     var onSecureDesktopActiveChanged: ((Boolean) -> Unit)? = null
     var onDecodedSizeChanged: ((Int, Int) -> Unit)? = null
+    var onStreamReconnected: (() -> Unit)? = null
     var customViewToNormMapper: ((Float, Float, Int, Int) -> Pair<Float, Float>?)? = null
     var onCustomVoidTapWhileFlyoutOpen: (() -> Unit)? = null
 

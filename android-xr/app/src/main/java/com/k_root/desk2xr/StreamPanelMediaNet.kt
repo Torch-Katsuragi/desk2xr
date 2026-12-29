@@ -661,6 +661,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                     }
 
                     android.util.Log.i("Desk2XR", "Stream HTTP 200 OK [$hostName $hostIp $srcType:$srcId codec=$reqCodec]")
+                    mainHandler.post { onStreamReconnected?.invoke() }
                     var sessionDecoderReady = false
                     var sessionPackets = 0
                     val sessionStartMs = System.currentTimeMillis()
@@ -1736,6 +1737,25 @@ internal fun StreamPanelSession.startDrainThreadLocked(mc: MediaCodec) {
                             }
                             refreshSurfacePointerIcon()
                         }
+                    }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && isEmbeddedDockSession) {
+                    val outFmt = mc.outputFormat
+                    val visW = if (outFmt.containsKey("crop-left") && outFmt.containsKey("crop-right")) {
+                        outFmt.getInteger("crop-right") - outFmt.getInteger("crop-left") + 1
+                    } else if (outFmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                        outFmt.getInteger(MediaFormat.KEY_WIDTH)
+                    } else {
+                        0
+                    }
+                    val visH = if (outFmt.containsKey("crop-top") && outFmt.containsKey("crop-bottom")) {
+                        outFmt.getInteger("crop-bottom") - outFmt.getInteger("crop-top") + 1
+                    } else if (outFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                        outFmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    } else {
+                        0
+                    }
+                    if (visW > 0 && visH > 0) {
+                        mainHandler.post { onDecodedSizeChanged?.invoke(visW, visH) }
                     }
                 }
             } catch (_: IllegalStateException) {

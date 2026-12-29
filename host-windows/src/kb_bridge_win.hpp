@@ -64,6 +64,8 @@ constexpr uint16_t KDK_EDITOR_FLAG_ACTIVE               = 0x0001u;
 constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW      = 0x0002u;
 constexpr uint16_t KDK_EDITOR_FLAG_REMOTE_STREAM        = 0x0004u;
 constexpr uint16_t KDK_EDITOR_FLAG_REMOTE_CURSOR_LOCKED = 0x0008u;
+constexpr uint16_t KDK_EDITOR_FLAG_LAUNCHER_LOCAL_PASS  = 0x0010u;
+constexpr uint16_t KDK_EDITOR_FLAG_LAUNCHER_PARK_SHELL  = 0x0020u;
 
 constexpr uint16_t KDK_MOD_SHIFT = 0x0100u;
 constexpr uint16_t KDK_MOD_CTRL  = 0x0200u;
@@ -622,6 +624,10 @@ public:
         }
     }
 
+    static bool is_launcher_local_focus_active() {
+        return is_session_active() && active_launcher_local_focus_flag().load(std::memory_order_relaxed);
+    }
+
     static bool is_global_win_h_intercept_enabled() {
         return global_win_h_enabled().load(std::memory_order_acquire);
     }
@@ -720,6 +726,10 @@ private:
         return c;
     }
     static std::atomic<bool>& active_uhid_flag() {
+        static std::atomic<bool> f{ false };
+        return f;
+    }
+    static std::atomic<bool>& active_launcher_local_focus_flag() {
         static std::atomic<bool> f{ false };
         return f;
     }
@@ -874,6 +884,7 @@ private:
                 active_hwnd() = nullptr;
                 active_session_ctx() = nullptr;
                 active_uhid_flag().store(false);
+                active_launcher_local_focus_flag().store(false);
                 cleared = true;
             }
             msg = host_gui_notify_msg();
@@ -917,6 +928,9 @@ private:
         std::atomic<bool> xrEditorActive{ false };
         std::atomic<bool> xrRemoteStreamFocused{ false };
         std::atomic<bool> xrRemoteCursorLocked{ false };
+        std::atomic<bool> xrLauncherLocalPass{ false };
+        std::atomic<bool> xrLauncherParkShell{ false };
+        bool wasLauncherParkShell = false;
         std::atomic<uint8_t> hookModMask{ 0 };
         std::atomic<uint8_t> localPassedModMask{ 0 };
         std::atomic<uint8_t> llSwallowedMouseBtnMask{ 0 };
@@ -997,15 +1011,76 @@ private:
 
         uint32_t compute_shared_hook_flags() const {
             uint32_t f = 0;
+            const bool edActive = xrEditorActive.load(std::memory_order_relaxed);
+            const bool remoteFocused = xrRemoteStreamFocused.load(std::memory_order_relaxed);
+            const bool launcherPass = xrLauncherLocalPass.load(std::memory_order_relaxed) && !edActive && !remoteFocused;
             if (alive.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_SESSION_ACTIVE;
             if (uhid.is_connected()) f |= UIAIH_FLAG_UHID_CONNECTED;
-            if (isStreamFocusedFn && isStreamFocusedFn()) f |= UIAIH_FLAG_STREAM_FOCUSED;
+            if ((isStreamFocusedFn && isStreamFocusedFn()) || launcherPass) f |= UIAIH_FLAG_STREAM_FOCUSED;
             if (isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn()) f |= UIAIH_FLAG_LOCAL_CURSOR_LOCKED;
-            if (xrRemoteStreamFocused.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_XR_REMOTE_STREAM_FOCUS;
-            if (xrEditorActive.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_XR_EDITOR_ACTIVE;
+            if (remoteFocused) f |= UIAIH_FLAG_XR_REMOTE_STREAM_FOCUS;
+            if (edActive) f |= UIAIH_FLAG_XR_EDITOR_ACTIVE;
             if (is_global_win_h_intercept_enabled()) f |= UIAIH_FLAG_GLOBAL_WIN_H_ENABLED;
             if (isJis106Keyboard) f |= UIAIH_FLAG_IS_JIS106_KB;
             return f;
+        }
+
+        static bool is_shell_or_security_hwnd_for_park(HWND fg) {
+            if (!fg || !IsWindow(fg)) return true;
+            wchar_t cls[96]{};
+            if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) > 0) {
+                if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+                    _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                    _wcsicmp(cls, L"Progman") == 0 ||
+                    _wcsicmp(cls, L"WorkerW") == 0 ||
+                    _wcsicmp(cls, L"#32768") == 0 ||
+                    _wcsicmp(cls, L"#32770") == 0 ||
+                    _wcsicmp(cls, L"LogonUI Logon Window") == 0 ||
+                    _wcsicmp(cls, L"Credential Dialog Xaml Host") == 0 ||
+                    _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+                    _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                    _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0) {
+                    return true;
+                }
+            }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(fg, &pid);
+            if (pid != 0) {
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (hProc) {
+                    wchar_t exePath[MAX_PATH * 2]{};
+                    DWORD cch = ARRAYSIZE(exePath);
+                    bool keep = false;
+                    if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
+                        const wchar_t* base = exePath;
+                        for (const wchar_t* p = exePath; *p; ++p) {
+                            if (*p == L'\\' || *p == L'/') base = p + 1;
+                        }
+                        if (_wcsicmp(base, L"StartMenuExperienceHost.exe") == 0 ||
+                            _wcsicmp(base, L"SearchHost.exe") == 0 ||
+                            _wcsicmp(base, L"SearchApp.exe") == 0 ||
+                            _wcsicmp(base, L"ShellExperienceHost.exe") == 0 ||
+                            _wcsicmp(base, L"LockApp.exe") == 0 ||
+                            _wcsicmp(base, L"LogonUI.exe") == 0 ||
+                            _wcsicmp(base, L"consent.exe") == 0 ||
+                            _wcsicmp(base, L"CredentialUIBroker.exe") == 0) {
+                            keep = true;
+                        }
+                    }
+                    CloseHandle(hProc);
+                    if (keep) return true;
+                }
+            }
+            return false;
+        }
+
+        static void park_foreground_on_shell_tray() {
+            HWND fg = GetForegroundWindow();
+            if (is_shell_or_security_hwnd_for_park(fg)) return;
+            HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (tray && IsWindow(tray)) {
+                SetForegroundWindow(tray);
+            }
         }
 
         void sync_helper_state() {
@@ -1224,6 +1299,7 @@ private:
         static constexpr UINT WM_SEND_RAW_KEY    = WM_APP + 4;
         static constexpr UINT WM_SUMMON_LAUNCHER = WM_APP + 5;
         static constexpr UINT WM_OPEN_AURA_VOICE = WM_APP + 7;
+        static constexpr UINT WM_PARK_SHELL_FOCUS = WM_APP + 8;
         static constexpr WPARAM RAW_KEY_DOWN_FLAG = 0x10000u;
         static constexpr WPARAM RAW_KEY_EXT_FLAG  = 0x20000u;
         static constexpr WPARAM RAW_KEY_TAP_FLAG  = 0x40000u;
@@ -1416,7 +1492,10 @@ private:
                     dispatch_local_win_key_triggered();
                 }
 
-                bool streamFocused = (ctx->isStreamFocusedFn && ctx->isStreamFocusedFn());
+                bool launcherPass = ctx->xrLauncherLocalPass.load(std::memory_order_relaxed) &&
+                                    !ctx->xrEditorActive.load(std::memory_order_relaxed) &&
+                                    !ctx->xrRemoteStreamFocused.load(std::memory_order_relaxed);
+                bool streamFocused = (ctx->isStreamFocusedFn && ctx->isStreamFocusedFn()) || launcherPass;
                 if (streamFocused) {
                     if (modBit != 0) {
                         uint8_t lcur = ctx->localPassedModMask.load(std::memory_order_relaxed);
@@ -1709,6 +1788,16 @@ private:
                     return 0;
                 }
 
+                case WM_PARK_SHELL_FOCUS: {
+                    if (self->xrLauncherLocalPass.load(std::memory_order_relaxed) &&
+                        self->xrLauncherParkShell.load(std::memory_order_relaxed) &&
+                        !self->xrEditorActive.load(std::memory_order_relaxed) &&
+                        !self->xrRemoteStreamFocused.load(std::memory_order_relaxed)) {
+                        park_foreground_on_shell_tray();
+                    }
+                    return 0;
+                }
+
                 case WM_RECLAIM_FOCUS:
                     self->claim_foreground_focus();
                     if (uint16_t act = map_nav_vk(wp)) {
@@ -1717,9 +1806,12 @@ private:
                     return 0;
 
                 case WM_EDITOR_CHANGED: {
-                    bool streamFocused = (self->isStreamFocusedFn && self->isStreamFocusedFn());
-                    bool localLocked = (self->isLocalStreamCursorLockedFn && self->isLocalStreamCursorLockedFn());
                     bool remoteFocused = self->xrRemoteStreamFocused.load();
+                    bool edActive = self->xrEditorActive.load();
+                    bool launcherPass = self->xrLauncherLocalPass.load() && !edActive && !remoteFocused;
+                    bool launcherPark = launcherPass && self->xrLauncherParkShell.load();
+                    bool streamFocused = (self->isStreamFocusedFn && self->isStreamFocusedFn()) || launcherPass;
+                    bool localLocked = (self->isLocalStreamCursorLockedFn && self->isLocalStreamCursorLockedFn());
                     bool remoteLocked = !localLocked && remoteFocused && self->xrRemoteCursorLocked.load();
                     if (!streamFocused) {
                         self->release_local_passed_modifiers();
@@ -1739,12 +1831,18 @@ private:
                         if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
                             SetForegroundWindow(self->prevNonSelfFg);
                         }
-                    } else if (!streamFocused && (self->xrEditorActive.load() || !self->uhid.is_connected())) {
+                    } else if (launcherPark) {
+                        self->uhid.release_keyboard();
+                        if (!self->wasLauncherParkShell || GetForegroundWindow() == hw) {
+                            park_foreground_on_shell_tray();
+                        }
+                    } else if (!streamFocused && (edActive || !self->uhid.is_connected())) {
                         self->uhid.release_keyboard();
                         self->claim_foreground_focus();
                     } else if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
                         SetForegroundWindow(self->prevNonSelfFg);
                     }
+                    self->wasLauncherParkShell = launcherPark;
                     self->sync_helper_state();
                     return 0;
                 }
@@ -1945,6 +2043,8 @@ private:
                         bool externalWin = (hdr.arg1 & KDK_EDITOR_FLAG_EXTERNAL_WINDOW) != 0;
                         bool remoteStream = (hdr.arg1 & KDK_EDITOR_FLAG_REMOTE_STREAM) != 0;
                         bool remoteCurLocked = remoteStream && ((hdr.arg1 & KDK_EDITOR_FLAG_REMOTE_CURSOR_LOCKED) != 0);
+                        bool launcherLocalPass = (hdr.arg1 & KDK_EDITOR_FLAG_LAUNCHER_LOCAL_PASS) != 0;
+                        bool launcherParkShell = launcherLocalPass && ((hdr.arg1 & KDK_EDITOR_FLAG_LAUNCHER_PARK_SHELL) != 0);
                         if (externalWin && onExternalXrFocusFn) {
                             onExternalXrFocusFn();
                         }
@@ -1952,7 +2052,11 @@ private:
                         bool prev = xrEditorActive.exchange(ed);
                         bool prevRemote = xrRemoteStreamFocused.exchange(remoteStream);
                         bool prevRemoteLocked = xrRemoteCursorLocked.exchange(remoteCurLocked);
-                        if ((ed != prev || remoteStream != prevRemote || remoteCurLocked != prevRemoteLocked || externalWin) && hwnd) {
+                        bool prevLauncherPass = xrLauncherLocalPass.exchange(launcherLocalPass);
+                        bool prevLauncherPark = xrLauncherParkShell.exchange(launcherParkShell);
+                        active_launcher_local_focus_flag().store(launcherLocalPass && !ed && !remoteStream, std::memory_order_relaxed);
+                        if ((ed != prev || remoteStream != prevRemote || remoteCurLocked != prevRemoteLocked ||
+                             launcherLocalPass != prevLauncherPass || launcherParkShell != prevLauncherPark || externalWin) && hwnd) {
                             PostMessageW(hwnd, WM_EDITOR_CHANGED, ed ? 1 : 0, 0);
                         }
                     } else if (hdr.cmd == KDK_CMD_SET_SENSITIVITY && payload.size() >= 4) {

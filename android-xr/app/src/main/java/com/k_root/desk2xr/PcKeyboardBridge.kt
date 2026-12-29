@@ -52,6 +52,24 @@ object PcKeyboardBridge {
     const val EDITOR_FLAG_EXTERNAL_WINDOW = 0x0002
     const val EDITOR_FLAG_REMOTE_STREAM = 0x0004
     const val EDITOR_FLAG_REMOTE_CURSOR_LOCKED = 0x0008
+    const val EDITOR_FLAG_LAUNCHER_LOCAL_PASS = 0x0010
+    const val EDITOR_FLAG_LAUNCHER_PARK_SHELL = 0x0020
+
+    enum class LauncherDefaultFocusMode {
+        NONE,
+        LOCAL_MONITOR,
+        LOCAL_SHELL_PARK,
+        REMOTE_MONITOR,
+        REMOTE_SHELL_PARK,
+    }
+
+    data class LauncherDefaultFocus(
+        val hostKey: String = "",
+        val mode: LauncherDefaultFocusMode = LauncherDefaultFocusMode.NONE,
+        val targetSessionRef: java.lang.ref.WeakReference<StreamPanelSession>? = null,
+    ) {
+        fun targetSession(): StreamPanelSession? = targetSessionRef?.get()?.takeIf { it.isAlive }
+    }
 
     const val MOD_SHIFT = 0x0100
     const val MOD_CTRL = 0x0200
@@ -104,9 +122,57 @@ object PcKeyboardBridge {
     @Volatile
     private var lastRemoteCursorLocked: Boolean = false
     @Volatile
+    private var lastLauncherLocalPass: Boolean = false
+    @Volatile
+    private var lastLauncherParkShell: Boolean = false
+    @Volatile
     private var lastForwardedRelBtnMask: Int = 0
     @Volatile
     private var lastRemoteStreamRef: java.lang.ref.WeakReference<StreamPanelSession>? = null
+
+    @Volatile
+    var launcherDefaultFocus: LauncherDefaultFocus = LauncherDefaultFocus()
+        private set
+
+    fun setLauncherDefaultFocus(focus: LauncherDefaultFocus) {
+        val prev = launcherDefaultFocus
+        val sameTarget = prev.targetSession() === focus.targetSession()
+        if (prev.hostKey == focus.hostKey && prev.mode == focus.mode && sameTarget) {
+            return
+        }
+        launcherDefaultFocus = focus
+        refreshRemoteStreamFocusState()
+    }
+
+    private fun resolveEffectiveRemoteStreamTarget(active: Boolean, externalWindowFocused: Boolean): Pair<StreamPanelSession?, Boolean> {
+        if (active && externalWindowFocused) return null to false
+        val explicit = StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+        if (explicit != null) return explicit to false
+        val ldf = launcherDefaultFocus
+        if (!active && !vrKeyboardFocused &&
+            (ldf.mode == LauncherDefaultFocusMode.REMOTE_MONITOR || ldf.mode == LauncherDefaultFocusMode.REMOTE_SHELL_PARK) &&
+            (currentHostId.isEmpty() || ldf.hostKey != currentHostId)
+        ) {
+            val sess = ldf.targetSession()
+            if (sess != null) return sess to true
+        }
+        return null to false
+    }
+
+    private fun computeLauncherLocalFlags(active: Boolean, remoteFocused: Boolean, vrActiveTarget: Boolean): Pair<Boolean, Boolean> {
+        if (active || remoteFocused || vrActiveTarget || isExternalEditorActiveNow()) {
+            return false to false
+        }
+        val ldf = launcherDefaultFocus
+        if (currentHostId.isEmpty() || ldf.hostKey != currentHostId) {
+            return false to false
+        }
+        return when (ldf.mode) {
+            LauncherDefaultFocusMode.LOCAL_MONITOR -> true to false
+            LauncherDefaultFocusMode.LOCAL_SHELL_PARK -> true to true
+            else -> false to false
+        }
+    }
 
     private data class ForwardedRawKey(
         val vk: Int,
@@ -624,17 +690,21 @@ object PcKeyboardBridge {
     fun refreshRemoteStreamFocusState() {
         val prevRemote = lastRemoteStreamFocused
         val prevRemoteLocked = lastRemoteCursorLocked
+        val prevLocalPass = lastLauncherLocalPass
+        val prevParkShell = lastLauncherParkShell
         val prevTarget = lastRemoteStreamRef?.get()
-        val curTarget = if (!isExternalEditorActiveNow()) {
-            StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
-        } else {
-            null
-        }
+        val (curTarget, fromLauncherDefault) = resolveEffectiveRemoteStreamTarget(
+            lastEditorActive,
+            lastExternalWindowFocused
+        )
         val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !isExternalEditorActiveNow()
         val remoteFocused = (curTarget != null) || vrActiveTarget
-        val remoteLocked = ((curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrActiveTarget
+        val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrActiveTarget
+        val (localPass, parkShell) = computeLauncherLocalFlags(lastEditorActive, remoteFocused, vrActiveTarget)
         lastRemoteStreamFocused = remoteFocused
         lastRemoteCursorLocked = remoteLocked
+        lastLauncherLocalPass = localPass
+        lastLauncherParkShell = parkShell
         lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
         if ((prevRemote && !remoteFocused) || (prevTarget != null && prevTarget !== curTarget)) {
             releaseAllForwardedRawKeys()
@@ -642,7 +712,9 @@ object PcKeyboardBridge {
         } else if (prevRemoteLocked && !remoteLocked) {
             releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
-        if (remoteFocused != prevRemote || remoteLocked != prevRemoteLocked) {
+        if (remoteFocused != prevRemote || remoteLocked != prevRemoteLocked ||
+            localPass != prevLocalPass || parkShell != prevParkShell
+        ) {
             if (!isRunning) return
             sendEditorState(lastEditorActive, lastExternalWindowFocused)
         }
@@ -657,14 +729,10 @@ object PcKeyboardBridge {
         val prevRemote = lastRemoteStreamFocused
         val prevRemoteLocked = lastRemoteCursorLocked
         val prevTarget = lastRemoteStreamRef?.get()
-        val curTarget = if (!(active && externalWindowFocused)) {
-            StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
-        } else {
-            null
-        }
+        val (curTarget, fromLauncherDefault) = resolveEffectiveRemoteStreamTarget(active, externalWindowFocused)
         val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !(active && externalWindowFocused)
         val remoteFocused = (curTarget != null) || vrActiveTarget
-        val remoteLocked = ((curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrActiveTarget
+        val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrActiveTarget
         lastRemoteStreamFocused = remoteFocused
         lastRemoteCursorLocked = remoteLocked
         lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
@@ -675,10 +743,15 @@ object PcKeyboardBridge {
             releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
         if (!isRunning) return
+        val (localPass, parkShell) = computeLauncherLocalFlags(active, remoteFocused, vrActiveTarget)
+        lastLauncherLocalPass = localPass
+        lastLauncherParkShell = parkShell
         val flags = (if (active) EDITOR_FLAG_ACTIVE else 0) or
             (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
             (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
-            (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0)
+            (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0) or
+            (if (localPass) EDITOR_FLAG_LAUNCHER_LOCAL_PASS else 0) or
+            (if (parkShell) EDITOR_FLAG_LAUNCHER_PARK_SHELL else 0)
         sendQueue.offer(buildPacket(CMD_EDITOR_STATE, flags, ByteArray(0)))
     }
 
@@ -694,6 +767,8 @@ object PcKeyboardBridge {
         capsReceived = false
         lastRemoteStreamFocused = false
         lastRemoteCursorLocked = false
+        lastLauncherLocalPass = false
+        lastLauncherParkShell = false
         lastRemoteStreamRef = null
         releaseAllVrRawKeys()
         releaseAllForwardedRawKeys()
@@ -808,17 +883,25 @@ object PcKeyboardBridge {
                     } catch (_: Exception) {}
                 }.apply { isDaemon = true; start() }
 
-                val initRemoteTarget = StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                val (initRemoteTarget, initFromDefault) = resolveEffectiveRemoteStreamTarget(
+                    lastEditorActive,
+                    lastExternalWindowFocused
+                )
                 val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !isExternalEditorActiveNow()
                 val remoteFocused = (initRemoteTarget != null) || vrActiveTarget
-                val remoteLocked = ((initRemoteTarget != null) && (initRemoteTarget.isHostCursorLocked == true)) || vrActiveTarget
+                val remoteLocked = (!initFromDefault && (initRemoteTarget != null) && (initRemoteTarget.isHostCursorLocked == true)) || vrActiveTarget
                 lastRemoteStreamFocused = remoteFocused
                 lastRemoteCursorLocked = remoteLocked
                 lastRemoteStreamRef = initRemoteTarget?.let { java.lang.ref.WeakReference(it) }
+                val (initLocalPass, initParkShell) = computeLauncherLocalFlags(lastEditorActive, remoteFocused, vrActiveTarget)
+                lastLauncherLocalPass = initLocalPass
+                lastLauncherParkShell = initParkShell
                 val initFlags = (if (lastEditorActive) EDITOR_FLAG_ACTIVE else 0) or
                     (if (lastExternalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
                     (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
-                    (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0)
+                    (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0) or
+                    (if (initLocalPass) EDITOR_FLAG_LAUNCHER_LOCAL_PASS else 0) or
+                    (if (initParkShell) EDITOR_FLAG_LAUNCHER_PARK_SHELL else 0)
                 sendQueue.offer(buildPacket(CMD_EDITOR_STATE, initFlags, ByteArray(0)))
 
                 while (!stopFlag.get()) {
@@ -901,19 +984,25 @@ object PcKeyboardBridge {
                             continue
                         }
                         if (isDown) {
-                            val target = StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                            val (target, fromDefault) = resolveEffectiveRemoteStreamTarget(
+                                lastEditorActive,
+                                lastExternalWindowFocused
+                            )
                             if (target != null) {
                                 activeForwardedRawKeys[slot] = ForwardedRawKey(
                                     vk, scanCode, isExt, java.lang.ref.WeakReference(target)
                                 )
-                                target.handleForwardedPcRawKey(vk, scanCode, true, isExt)
+                                target.handleForwardedPcRawKey(vk, scanCode, true, isExt, bypassFocusGuard = fromDefault)
                             }
                         } else {
                             val tracked = activeForwardedRawKeys.remove(slot)?.targetRef?.get()
                             val target = if (tracked != null && !tracked.isFinishing && !tracked.isDestroyed) {
                                 tracked
                             } else {
-                                StreamWindowRegistry.findFocusedRemoteStream(currentHostId)
+                                resolveEffectiveRemoteStreamTarget(
+                                    lastEditorActive,
+                                    lastExternalWindowFocused
+                                ).first
                             }
                             target?.handleForwardedPcRawKey(vk, scanCode, false, isExt, bypassFocusGuard = true)
                         }

@@ -221,6 +221,8 @@ class EmbeddedTaskbarDockView(
     }
 
     private var session: StreamPanelSession? = null
+
+    fun activeShellSession(): StreamPanelSession? = session?.takeIf { !it.isDisposed }
     private var activeConnKey: String = ""
     private var taskbarInfo: ShellTaskbarInfo? = null
     private var liveViewport: StreamPanelSession.ShellViewportUpdate? = null
@@ -553,6 +555,17 @@ class EmbeddedTaskbarDockView(
                 applyVideoMatrixTransform()
             }
         }
+        newSess.onStreamReconnected = {
+            if (session === newSess) {
+                liveViewport = null
+                decodedW = 0
+                decodedH = 0
+                mapValid = false
+                if (!isPoppedOutState) {
+                    applyExpandedLayout(false)
+                }
+            }
+        }
         newSess.customViewToNormMapper = { vx, vy, vw, vh ->
             mapViewPointToNormalized(vx, vy, vw, vh)
         }
@@ -569,6 +582,11 @@ class EmbeddedTaskbarDockView(
                 newSess.rootView,
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             )
+            newSess.videoTextureView()?.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+                if (session === newSess && (l != ol || t != ot || r != or || b != ob)) {
+                    applyVideoMatrixTransform()
+                }
+            }
             applyExpandedLayout(false)
             post { applyVideoMatrixTransform() }
         }
@@ -712,6 +730,10 @@ class EmbeddedTaskbarDockView(
         val monH = (if (decodedH > 0) decodedH else baseMonH.toInt()).coerceAtLeast(1).toFloat()
         val srcScaleX = monW / baseMonW
         val srcScaleY = monH / baseMonH
+        if (kotlin.math.abs(srcScaleX - srcScaleY) / maxOf(srcScaleX, srcScaleY) > 0.08f) {
+            // Wait until liveViewport and decoded frame dimensions come from the same crop generation.
+            return
+        }
 
         val sx0: Float
         val sy0: Float

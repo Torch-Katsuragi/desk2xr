@@ -1647,6 +1647,14 @@ private:
         const bool useSystrayGpuCrop = isShellSystrayOnly && reqAesGcm && reqProtoV2 && !authToken.empty();
         RECT settledSystrayUnionRect{ 0, 0, 0, 0 };
         RECT systrayCropScreenRect{ 0, 0, 0, 0 };
+        RECT lastEncodedSystrayRect{ 0, 0, 0, 0 };
+        RECT lastSentSystrayOriginRc{ 0, 0, 0, 0 };
+        bool hasPendingSystrayShrink = false;
+        std::chrono::steady_clock::time_point pendingSystrayShrinkSinceTp{};
+        bool systrayPostRebindWgcCheckPending = false;
+        bool systrayPostRebindForcedFresh = false;
+        uint64_t systrayPostRebindBaselineSeq = 0;
+        std::chrono::steady_clock::time_point systrayPostRebindAtTp{};
         uint32_t systrayEncW = 0, systrayEncH = 0;
         bool systrayCropActive = false;
         WindowMinorResizeDebouncer winResizeDebouncer;
@@ -2458,7 +2466,19 @@ private:
                     if (isWinVk) {
                         on_win_key_shell_trigger();
                     } else if (isDown) {
-                        ensureTargetWindowForeground();
+                        if (isShellTaskbar && !isShellFlyoutOnly && !shellState.hasActiveFlyout) {
+                            HWND fg = GetForegroundWindow();
+                            wchar_t fgCls[32]{};
+                            const bool isDialog = (fg && GetClassNameW(fg, fgCls, ARRAYSIZE(fgCls)) > 0 && _wcsicmp(fgCls, L"#32770") == 0);
+                            if (fg && !isDialog &&
+                                !shell_taskbar_detail::is_shell_or_flyout_foreground_window_excluding_desktop(fg) &&
+                                !detail::is_hwnd_security_or_lock_ui(fg)) {
+                                HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+                                if (tray && IsWindow(tray)) SetForegroundWindow(tray);
+                            }
+                        } else {
+                            ensureTargetWindowForeground();
+                        }
                     }
                     uint16_t rawScan = (pkt.norm_x > 0.5f && pkt.norm_x < 256.0f)
                         ? static_cast<uint16_t>(pkt.norm_x + 0.5f)
@@ -2711,30 +2731,53 @@ private:
             }
             return true;
         };
-        auto pushShellViewportIfChanged = [&]() -> bool {
+        auto pushShellViewportIfChanged = [&](bool allowSystrayRectUpdate = true) -> bool {
             if (!isShellTaskbar || isShellFlyoutOnly || !useProtoV2 || !tcpH2C.is_ready()) {
                 return true;
             }
-            const RECT liveMonRc = (systrayCropActive && systrayCropScreenRect.right > systrayCropScreenRect.left)
-                ? systrayCropScreenRect
-                : shellMonRect;
-            const int monW = std::max<int>(1, liveMonRc.right - liveMonRc.left);
-            const int monH = std::max<int>(1, liveMonRc.bottom - liveMonRc.top);
             auto relU16 = [&](LONG v, LONG origin, int maxV) -> uint16_t {
                 return static_cast<uint16_t>(std::clamp<LONG>(v - origin, 0, maxV));
             };
             D2xShellViewportPayload vp{};
-            vp.mon_w = static_cast<uint16_t>(std::min(monW, 65535));
-            vp.mon_h = static_cast<uint16_t>(std::min(monH, 65535));
-            vp.systray_l = relU16(shellState.systrayRect.left, liveMonRc.left, monW);
-            vp.systray_t = relU16(shellState.systrayRect.top, liveMonRc.top, monH);
-            vp.systray_r = relU16(shellState.systrayRect.right, liveMonRc.left, monW);
-            vp.systray_b = relU16(shellState.systrayRect.bottom, liveMonRc.top, monH);
-            if (shellState.hasActiveFlyout) {
-                vp.flyout_l = relU16(shellState.flyoutUnionRect.left, liveMonRc.left, monW);
-                vp.flyout_t = relU16(shellState.flyoutUnionRect.top, liveMonRc.top, monH);
-                vp.flyout_r = relU16(shellState.flyoutUnionRect.right, liveMonRc.left, monW);
-                vp.flyout_b = relU16(shellState.flyoutUnionRect.bottom, liveMonRc.top, monH);
+            RECT originRc{};
+            if (useSystrayGpuCrop && !allowSystrayRectUpdate) {
+                if (!hasSentShellViewport || !systrayCropActive) {
+                    return true;
+                }
+                vp = lastSentShellViewport;
+                originRc = lastSentSystrayOriginRc;
+                const int monW = std::max<int>(1, static_cast<int>(vp.mon_w));
+                const int monH = std::max<int>(1, static_cast<int>(vp.mon_h));
+                if (shellState.hasActiveFlyout) {
+                    vp.flyout_l = relU16(shellState.flyoutUnionRect.left, originRc.left, monW);
+                    vp.flyout_t = relU16(shellState.flyoutUnionRect.top, originRc.top, monH);
+                    vp.flyout_r = relU16(shellState.flyoutUnionRect.right, originRc.left, monW);
+                    vp.flyout_b = relU16(shellState.flyoutUnionRect.bottom, originRc.top, monH);
+                } else {
+                    vp.flyout_l = 0;
+                    vp.flyout_t = 0;
+                    vp.flyout_r = 0;
+                    vp.flyout_b = 0;
+                }
+            } else {
+                const RECT liveMonRc = (systrayCropActive && systrayCropScreenRect.right > systrayCropScreenRect.left)
+                    ? systrayCropScreenRect
+                    : shellMonRect;
+                originRc = liveMonRc;
+                const int monW = std::max<int>(1, liveMonRc.right - liveMonRc.left);
+                const int monH = std::max<int>(1, liveMonRc.bottom - liveMonRc.top);
+                vp.mon_w = static_cast<uint16_t>(std::min(monW, 65535));
+                vp.mon_h = static_cast<uint16_t>(std::min(monH, 65535));
+                vp.systray_l = relU16(shellState.systrayRect.left, liveMonRc.left, monW);
+                vp.systray_t = relU16(shellState.systrayRect.top, liveMonRc.top, monH);
+                vp.systray_r = relU16(shellState.systrayRect.right, liveMonRc.left, monW);
+                vp.systray_b = relU16(shellState.systrayRect.bottom, liveMonRc.top, monH);
+                if (shellState.hasActiveFlyout) {
+                    vp.flyout_l = relU16(shellState.flyoutUnionRect.left, liveMonRc.left, monW);
+                    vp.flyout_t = relU16(shellState.flyoutUnionRect.top, liveMonRc.top, monH);
+                    vp.flyout_r = relU16(shellState.flyoutUnionRect.right, liveMonRc.left, monW);
+                    vp.flyout_b = relU16(shellState.flyoutUnionRect.bottom, liveMonRc.top, monH);
+                }
             }
             if (!hasSentShellViewport || std::memcmp(&vp, &lastSentShellViewport, sizeof(vp)) != 0) {
                 if (auto* ctrlCh = tcpH2C.channel(D2X_CHAN_CONTROL)) {
@@ -2745,6 +2788,7 @@ private:
                             return false;
                         }
                         lastSentShellViewport = vp;
+                        lastSentSystrayOriginRc = originRc;
                         hasSentShellViewport = true;
                         idlePolish.note_socket_write(std::chrono::steady_clock::now());
                     }
@@ -3185,13 +3229,28 @@ private:
                 } else if (!EqualRect(&mi.rcMonitor, &curRect)) {
                     if (isShellTaskbar) {
                         shellMonRect = mi.rcMonitor;
-                        if (!isShellFlyoutOnly) setLiveRect(mi.rcMonitor);
+                        if (!isShellFlyoutOnly && !systrayCropActive) setLiveRect(mi.rcMonitor);
+                        if (isShellSystrayOnly) needRebind = true;
                     } else {
                         setLiveRect(mi.rcMonitor);
                     }
                     if ((mi.rcMonitor.right - mi.rcMonitor.left) != (curRect.right - curRect.left) ||
                         (mi.rcMonitor.bottom - mi.rcMonitor.top) != (curRect.bottom - curRect.top)) {
                         needRebind = true;
+                    }
+                }
+            }
+
+            if (systrayPostRebindWgcCheckPending && isShellSystrayOnly) {
+                if (cap.latest_seq() > systrayPostRebindBaselineSeq) {
+                    systrayPostRebindWgcCheckPending = false;
+                    systrayPostRebindForcedFresh = false;
+                } else if ((probeNow - systrayPostRebindAtTp) >= std::chrono::milliseconds(1800)) {
+                    systrayPostRebindWgcCheckPending = false;
+                    if (!systrayPostRebindForcedFresh) {
+                        systrayPostRebindForcedFresh = true;
+                        DESK2XR_LOG_WARN("[stream] shell:%s WGC stalled 1800ms after rebind -> forcing fresh D3D rebind", id.c_str());
+                        secTrans.forceFreshD3dOnRebind = true;
                     }
                 }
             }
@@ -3211,6 +3270,7 @@ private:
                         break;
                     }
                     if (epochChanged) {
+                        systrayPostRebindForcedFresh = false;
                         std::this_thread::sleep_for(std::chrono::milliseconds(120));
                     }
                     bool reconnected = false;
@@ -3287,6 +3347,19 @@ private:
                                     shellMonRect = foundRect;
                                     if (isShellSystrayOnly) {
                                         settledSystrayUnionRect = RECT{ 0, 0, 0, 0 };
+                                        systrayCropScreenRect = RECT{ 0, 0, 0, 0 };
+                                        systrayCropActive = false;
+                                        systrayEncW = 0;
+                                        systrayEncH = 0;
+                                        lastEncodedSystrayRect = RECT{ 0, 0, 0, 0 };
+                                        hasPendingSystrayShrink = false;
+                                        hasSentShellViewport = false;
+                                        gpu.systrayChangeDet.reset();
+                                        if (!systrayPostRebindForcedFresh) {
+                                            systrayPostRebindWgcCheckPending = true;
+                                            systrayPostRebindBaselineSeq = cap.latest_seq();
+                                            systrayPostRebindAtTp = std::chrono::steady_clock::now();
+                                        }
                                     }
                                     if (!isShellFlyoutOnly && !systrayCropActive) setLiveRect(foundRect);
                                 } else {
@@ -3705,7 +3778,7 @@ private:
                         }
                     }
                     // Push flyout open/close + tight bounds immediately over control channel without waiting for video encode.
-                    if (!pushShellViewportIfChanged()) {
+                    if (!pushShellViewportIfChanged(false)) {
                         sessionAlive.store(false);
                         break;
                     }
@@ -3717,6 +3790,8 @@ private:
                 continue;
             }
             const bool flyoutChanged = isShellTaskbar && (shellState.hasActiveFlyout != lastShellFlyoutOpen);
+            const bool systrayRectChanged = useSystrayGpuCrop &&
+                !EqualRect(&shellState.systrayRect, &lastEncodedSystrayRect);
 
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq) || popupOverlayDirty;
@@ -3732,7 +3807,7 @@ private:
                 isShellSystrayOnly && !curIsFg && !effCurVis && !fastShellPoll && !shellState.hasActiveFlyout;
             if (needInitialBurst ||
                 (seqAdvanced && !(useSystrayGpuCrop && systrayCropActive)) ||
-                cursorChanged || cursorLockChanged || flyoutChanged || wantIdrNow || recentWinInputKeepWarm) {
+                cursorChanged || cursorLockChanged || flyoutChanged || systrayRectChanged || wantIdrNow || recentWinInputKeepWarm) {
                 lastMotionTp = now;
                 idlePolish.on_motion(now, enc.is_nvenc());
             }
@@ -3751,7 +3826,7 @@ private:
             const auto effMinInterval = fpsCappedBelowTarget
                 ? std::chrono::microseconds(1000000 / capFpsNow - 1200)
                 : (systrayIdleCheckMode ? std::chrono::microseconds(100000) : curMinInterval);
-            bool hasNewFrame = flyoutChanged ||
+            bool hasNewFrame = flyoutChanged || systrayRectChanged ||
                                (seqAdvanced && ((vsyncNativeRate && !fpsCappedBelowTarget && !systrayIdleCheckMode) || (now - lastEncode) >= effMinInterval)) ||
                                (cursorChanged && (now - lastEncode) >= effMinInterval) ||
                                cursorLockChanged;
@@ -4020,7 +4095,7 @@ private:
             } else if (useSystrayGpuCrop &&
                        shellState.systrayRect.right > shellState.systrayRect.left &&
                        shellState.systrayRect.bottom > shellState.systrayRect.top) {
-                const bool needResetSystrayUnion =
+                const bool needExpandOrClampSystray =
                     (settledSystrayUnionRect.right <= settledSystrayUnionRect.left) ||
                     (settledSystrayUnionRect.bottom <= settledSystrayUnionRect.top) ||
                     (shellState.systrayRect.left < settledSystrayUnionRect.left) ||
@@ -4031,6 +4106,20 @@ private:
                     (settledSystrayUnionRect.top < shellMonRect.top) ||
                     (settledSystrayUnionRect.right > shellMonRect.right) ||
                     (settledSystrayUnionRect.bottom > shellMonRect.bottom);
+                bool needResetSystrayUnion = needExpandOrClampSystray;
+                if (needExpandOrClampSystray) {
+                    hasPendingSystrayShrink = false;
+                } else if (should_shrink_settled_systray_union(settledSystrayUnionRect, shellState.systrayRect)) {
+                    if (!hasPendingSystrayShrink) {
+                        hasPendingSystrayShrink = true;
+                        pendingSystrayShrinkSinceTp = now;
+                    } else if ((now - pendingSystrayShrinkSinceTp) >= std::chrono::milliseconds(1200)) {
+                        needResetSystrayUnion = true;
+                        hasPendingSystrayShrink = false;
+                    }
+                } else {
+                    hasPendingSystrayShrink = false;
+                }
                 if (needResetSystrayUnion) {
                     settledSystrayUnionRect = make_padded_systray_crop_union(shellMonRect, shellState.systrayRect);
                 }
@@ -4063,7 +4152,7 @@ private:
                     gpu.shellMaskedTex.get(), encSrcW, encSrcH
                 );
                 if (encoderReady && !needInitialBurst && !wantPolishFrame &&
-                    !systrayCropSizeChanged && !wantIdrNow && !flyoutChanged &&
+                    !systrayCropSizeChanged && !systrayRectChanged && !wantIdrNow && !flyoutChanged &&
                     !cursorChanged && !cursorLockChanged && !systrayPixelsChanged) {
                     lastSeq = seq;
                     lastEncode = now;
@@ -4217,7 +4306,7 @@ private:
                     ((isShellTaskbar && shellState.hasActiveFlyout) ? KDV_FLAG_SHELL_FLYOUT_OPEN : 0) |
                     (winSecureNow ? KDV_FLAG_SECURE_DESKTOP_ACTIVE : 0));
                 if (isShellTaskbar && !isShellFlyoutOnly) {
-                    if (!pushShellViewportIfChanged()) {
+                    if (!pushShellViewportIfChanged(true)) {
                         sessionAlive.store(false);
                         break;
                     }
@@ -4228,6 +4317,9 @@ private:
                                      ef.data.data(), static_cast<uint32_t>(ef.data.size()), cid)) {
                     sessionAlive.store(false);
                     break;
+                }
+                if (useSystrayGpuCrop && systrayCropActive) {
+                    lastEncodedSystrayRect = shellState.systrayRect;
                 }
                 lastEncCursorLocked = nowCursorLocked;
                 auto tSend1 = std::chrono::steady_clock::now();
@@ -4306,9 +4398,13 @@ private:
         }
     }
 
+    bool is_any_keyboard_focus_active() const {
+        return is_any_video_stream_focused() || PcKeyboardBridgeSession::is_launcher_local_focus_active();
+    }
+
     bool start_bt_evdev_grab(const std::string& clientIp, int adbPort) {
         std::lock_guard<std::mutex> lcLk(m_btGrabLifecycleMtx);
-        if (!is_any_video_stream_focused()) {
+        if (!is_any_keyboard_focus_active()) {
             return false;
         }
         std::string adbPath = m_usbBridge.status().adb_path;
@@ -4321,7 +4417,7 @@ private:
                 inject_key_event(vk, isDown, isExt, m_btGrabHeldKeys);
             },
             [this]() {
-                return is_any_video_stream_focused();
+                return is_any_keyboard_focus_active();
             },
             [this]() {
                 std::lock_guard<std::mutex> lk(m_btGrabMtx);

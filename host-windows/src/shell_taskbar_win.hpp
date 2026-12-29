@@ -2082,6 +2082,18 @@ inline RECT make_padded_systray_crop_union(const RECT& monRect, const RECT& syst
     return (padded.right > padded.left && padded.bottom > padded.top) ? padded : systrayRect;
 }
 
+inline bool should_shrink_settled_systray_union(const RECT& settledUnion, const RECT& curSystray) {
+    if (settledUnion.right <= settledUnion.left || settledUnion.bottom <= settledUnion.top ||
+        curSystray.right <= curSystray.left || curSystray.bottom <= curSystray.top) {
+        return false;
+    }
+    const LONG settledW = settledUnion.right - settledUnion.left;
+    const LONG settledH = settledUnion.bottom - settledUnion.top;
+    const LONG curW = curSystray.right - curSystray.left;
+    const LONG curH = curSystray.bottom - curSystray.top;
+    return (settledW - curW) > 140 || (settledH - curH) > 64;
+}
+
 inline bool crop_shell_flyout_gpu_texture(
     ID3D11Device* dev,
     ID3D11DeviceContext* ctx,

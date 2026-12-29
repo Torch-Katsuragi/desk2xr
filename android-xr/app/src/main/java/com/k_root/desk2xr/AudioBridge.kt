@@ -170,6 +170,10 @@ object AudioBridge {
         appContextRef = context.applicationContext
     }
 
+    private fun isPerAppSpatialRoutingSupportedNow(): Boolean {
+        return FullSpaceSessionController.isFullSpaceActive && isSpatialAudioActiveNow()
+    }
+
     private fun isSpatialAudioActiveNow(): Boolean {
         val ctx = appContextRef
         if (FullSpaceSessionController.isFullSpaceActive) {
@@ -335,7 +339,7 @@ object AudioBridge {
     fun onFullSpaceRoutingChanged() {
         for (s in sessions.values) {
             s.checkPanelAnchorChanged()
-            s.enqueueRouteControlUpdate()
+            s.enqueueRouteControlUpdate(force = true)
         }
     }
 
@@ -1451,6 +1455,7 @@ object AudioBridge {
         fun checkPanelAnchorChanged() {
             val primaryId = primaryMonitorByHost[hostKey].orEmpty()
             val preferLauncher = shouldPreferLauncherForUnmatchedAudio()
+            val inFullSpace = FullSpaceSessionController.isFullSpaceActive
             for (slot in routeSlots.values) {
                 val winId = slot.targetWindowId
                 val desired = preferredPanelActivity(winId)
@@ -1461,7 +1466,15 @@ object AudioBridge {
                     winId,
                     preferLauncherWhenNoMonitor = preferLauncher
                 )
-                if (desired !== current || desiredSig != slot.boundSpatialSig) {
+                val needRebind = if (inFullSpace) {
+                    desired !== current || desiredSig != slot.boundSpatialSig
+                } else {
+                    // In Home Space, AudioTrack.Builder.setContext(panelCtx) does not pin
+                    // playback to an unfocused Activity; recreating the track on unrelated
+                    // window changes moves audio onto whichever Home Space window has focus.
+                    desiredSig != slot.boundSpatialSig
+                }
+                if (needRebind) {
                     slot.rebindTrackFlag.set(true)
                 }
             }
@@ -1486,7 +1499,7 @@ object AudioBridge {
             val hasMonitor = StreamWindowRegistry.openMonitorCountForHost(hostKey) > 0
             val json = buildRouteControlJson(
                 enabled = perAppSpatialAudioOn,
-                spatial = isSpatialAudioActiveNow(),
+                spatial = isPerAppSpatialRoutingSupportedNow(),
                 onlyOpenWindows = perAppOnlyOpenWindowsOn,
                 hasMonitor = hasMonitor,
                 orderedWindows = orderedWins,

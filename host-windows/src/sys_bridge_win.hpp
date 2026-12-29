@@ -806,8 +806,7 @@ inline bool is_exe_basename_lock_cover(const wchar_t* path) {
             _wcsicmp(base, L"LogonUI.exe") == 0);
 }
 
-inline bool is_exe_basename_security_or_lock_ui(const wchar_t* path) {
-    if (is_exe_basename_lock_cover(path)) return true;
+inline bool is_exe_basename_credential_ui(const wchar_t* path) {
     if (!path || !*path) return false;
     const wchar_t* base = path;
     for (const wchar_t* p = path; *p; ++p) {
@@ -815,14 +814,53 @@ inline bool is_exe_basename_security_or_lock_ui(const wchar_t* path) {
             base = p + 1;
         }
     }
-    return (_wcsicmp(base, L"consent.exe") == 0 ||
-            _wcsicmp(base, L"CredentialUIBroker.exe") == 0);
+    return (_wcsicmp(base, L"CredentialUIBroker.exe") == 0);
+}
+
+inline bool is_exe_basename_security_or_lock_ui(const wchar_t* path) {
+    if (is_exe_basename_lock_cover(path)) return true;
+    if (is_exe_basename_credential_ui(path)) return true;
+    if (!path || !*path) return false;
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            base = p + 1;
+        }
+    }
+    return (_wcsicmp(base, L"consent.exe") == 0);
+}
+
+inline bool is_credential_ui_class_w(const wchar_t* cls) {
+    if (!cls || !*cls) return false;
+    return (_wcsicmp(cls, L"Credential Dialog Xaml Host") == 0);
 }
 
 inline bool is_security_or_lock_ui_class_w(const wchar_t* cls) {
+    if (is_credential_ui_class_w(cls)) return true;
     if (!cls || !*cls) return false;
-    return (_wcsicmp(cls, L"LogonUI Logon Window") == 0 ||
-            _wcsicmp(cls, L"Credential Dialog Xaml Host") == 0);
+    return (_wcsicmp(cls, L"LogonUI Logon Window") == 0);
+}
+
+inline bool is_hwnd_credential_ui(HWND hw) {
+    if (!hw || !IsWindow(hw)) return false;
+    wchar_t clsBuf[96]{};
+    if (GetClassNameW(hw, clsBuf, ARRAYSIZE(clsBuf)) > 0 &&
+        is_credential_ui_class_w(clsBuf)) {
+        return true;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD cch = ARRAYSIZE(exePath);
+    bool match = false;
+    if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
+        match = is_exe_basename_credential_ui(exePath);
+    }
+    CloseHandle(hProc);
+    return match;
 }
 
 inline bool is_hwnd_security_or_lock_ui(HWND hw) {
@@ -928,21 +966,21 @@ inline bool is_hwnd_uncloaked_default_desktop_security_prompt(HWND hw) {
     if (!GetWindowRect(hw, &rc) || (rc.right - rc.left) < 120 || (rc.bottom - rc.top) < 80) {
         return false;
     }
-    return is_hwnd_default_desktop_security_prompt(hw, false);
+    return is_hwnd_default_desktop_security_prompt(hw, false) || is_hwnd_credential_ui(hw);
 }
 
-inline bool is_default_desktop_security_prompt_active_on_current_thread_desktop() {
+inline HWND find_active_default_desktop_security_prompt_hwnd() {
     HWND fg = GetForegroundWindow();
     if (fg) {
-        if (is_hwnd_uncloaked_default_desktop_security_prompt(fg)) return true;
+        if (is_hwnd_uncloaked_default_desktop_security_prompt(fg)) return fg;
         HWND root = GetAncestor(fg, GA_ROOT);
-        if (root && root != fg && is_hwnd_uncloaked_default_desktop_security_prompt(root)) return true;
+        if (root && root != fg && is_hwnd_uncloaked_default_desktop_security_prompt(root)) return root;
     }
     HDESK curDesk = GetThreadDesktop(GetCurrentThreadId());
-    if (!curDesk) return false;
+    if (!curDesk) return nullptr;
     struct ScanCtx {
         int checkedVisible = 0;
-        bool found = false;
+        HWND found = nullptr;
     } ctx{};
     EnumDesktopWindows(curDesk, [](HWND cand, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<ScanCtx*>(lp);
@@ -950,12 +988,16 @@ inline bool is_default_desktop_security_prompt_active_on_current_thread_desktop(
         if (c->checkedVisible >= 80) return FALSE;
         ++c->checkedVisible;
         if (is_hwnd_uncloaked_default_desktop_security_prompt(cand)) {
-            c->found = true;
+            c->found = cand;
             return FALSE;
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
     return ctx.found;
+}
+
+inline bool is_default_desktop_security_prompt_active_on_current_thread_desktop() {
+    return find_active_default_desktop_security_prompt_hwnd() != nullptr;
 }
 
 struct SysBridgeDesktopPollState {
@@ -2496,6 +2538,7 @@ inline int run_system_agent() {
         bool isSecureQueried = false;
         DWORD deskErr = ERROR_SUCCESS;
         bool queryOk = detail::query_current_input_desktop_name(activeDesk, isSecureQueried, &deskErr);
+        static HWND lastRecenteredSecHwnd = nullptr;
         if (queryOk && !isSecureQueried) {
             if (!pollAttachedDefault) {
                 std::wstring td;
@@ -2506,10 +2549,41 @@ inline int run_system_agent() {
             if (pollAttachedDefault && detail::is_lock_cover_active_on_current_thread_desktop()) {
                 isSecureQueried = true;
                 activeDesk = L"Default:LockApp";
-            } else if (pollAttachedDefault && detail::is_default_desktop_security_prompt_active_on_current_thread_desktop()) {
-                isSecureQueried = true;
-                activeDesk = L"Default:SecurityPrompt";
+                lastRecenteredSecHwnd = nullptr;
+            } else if (pollAttachedDefault) {
+                HWND secHw = detail::find_active_default_desktop_security_prompt_hwnd();
+                if (secHw) {
+                    isSecureQueried = true;
+                    activeDesk = L"Default:SecurityPrompt";
+                    if (secHw != lastRecenteredSecHwnd) {
+                        lastRecenteredSecHwnd = secHw;
+                        RECT wrc{};
+                        HMONITOR priMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+                        MONITORINFO pmi{};
+                        pmi.cbSize = sizeof(pmi);
+                        if (priMon && GetWindowRect(secHw, &wrc) && GetMonitorInfoW(priMon, &pmi)) {
+                            const LONG cx = (wrc.left + wrc.right) / 2;
+                            const LONG cy = (wrc.top + wrc.bottom) / 2;
+                            POINT cpt{ cx, cy };
+                            if (!PtInRect(&pmi.rcMonitor, cpt)) {
+                                const LONG ww = wrc.right - wrc.left;
+                                const LONG wh = wrc.bottom - wrc.top;
+                                const LONG nx = pmi.rcWork.left + std::max<LONG>(0, ((pmi.rcWork.right - pmi.rcWork.left) - ww) / 2);
+                                const LONG ny = pmi.rcWork.top + std::max<LONG>(0, ((pmi.rcWork.bottom - pmi.rcWork.top) - wh) / 2);
+                                SetWindowPos(secHw, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                                DESK2XR_LOG_INFO("[sys_bridge] Recentered Default:SecurityPrompt hwnd=%p from (%ld,%ld) to (%ld,%ld)",
+                                                 secHw, wrc.left, wrc.top, nx, ny);
+                            }
+                        }
+                    }
+                } else {
+                    lastRecenteredSecHwnd = nullptr;
+                }
+            } else {
+                lastRecenteredSecHwnd = nullptr;
             }
+        } else {
+            lastRecenteredSecHwnd = nullptr;
         }
         bool isSecure = deskPollState.step(queryOk, deskErr, isSecureQueried, activeDesk, debouncedDeskName);
 

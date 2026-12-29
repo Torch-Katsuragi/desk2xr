@@ -255,6 +255,7 @@ open class LauncherActivity : AppCompatActivity() {
         refreshToggleStates()
         updateHostTabsUi()
         refreshControlCenterUi()
+        syncLauncherDefaultFocus()
     }
     internal val loadedHostVolumes = HashSet<String>()
     internal val loadedHostMicGains = HashSet<String>()
@@ -267,6 +268,7 @@ open class LauncherActivity : AppCompatActivity() {
         updatePcKbControlUi()
         updateHostTabsUi()
         refreshControlCenterUi()
+        syncLauncherDefaultFocus()
     }
     internal val xrViewListener: () -> Unit = {
         updateXrViewControlUi()
@@ -384,6 +386,7 @@ open class LauncherActivity : AppCompatActivity() {
             if (isAppSettingsOpen) {
                 rebuildAppSettingsPage(preserveNavigation = true)
             }
+            syncLauncherDefaultFocus()
         }
         if (!prefs.getBoolean("initial_setup_v1_completed", false)) {
             openInitialSetupWizard(0)
@@ -798,6 +801,7 @@ open class LauncherActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        PcKeyboardBridge.setLauncherDefaultFocus(PcKeyboardBridge.LauncherDefaultFocus())
         super.onPause()
     }
 
@@ -825,6 +829,7 @@ open class LauncherActivity : AppCompatActivity() {
             } else if (StreamWindowRegistry.isEmbeddedShellKeyboardActive && !inDock) {
                 StreamWindowRegistry.notifyNonStreamWindowFocused()
             }
+            syncLauncherDefaultFocus()
         }
         return handled
     }
@@ -916,6 +921,64 @@ open class LauncherActivity : AppCompatActivity() {
         }, 120L)
     }
 
+    private fun computeLauncherDefaultFocus(): PcKeyboardBridge.LauncherDefaultFocus {
+        val eligible = hasWindowFocus() &&
+            isActivityVisible &&
+            !isOnboardingShown &&
+            !isInitialSetupOpen &&
+            !isAppSettingsOpen &&
+            !isControlCenterMode &&
+            openStageMonitorId == null &&
+            currentFocus !is EditText &&
+            !StreamWindowRegistry.hasAnyFocusedStreamSession()
+        if (!eligible || !isCurrentHostConnected) {
+            return PcKeyboardBridge.LauncherDefaultFocus()
+        }
+        val hostKey = currentHostKey()
+        if (hostKey.isEmpty()) {
+            return PcKeyboardBridge.LauncherDefaultFocus()
+        }
+        val isLocalKbHost = PcKeyboardBridge.isRunning && PcKeyboardBridge.currentHostId == hostKey
+        return if (stageMode == "monitors") {
+            val priMon = StreamWindowRegistry.findPrimaryMonitorSessionForHost(hostKey)
+                ?: return PcKeyboardBridge.LauncherDefaultFocus()
+            if (isLocalKbHost) {
+                PcKeyboardBridge.LauncherDefaultFocus(
+                    hostKey = hostKey,
+                    mode = PcKeyboardBridge.LauncherDefaultFocusMode.LOCAL_MONITOR
+                )
+            } else {
+                PcKeyboardBridge.LauncherDefaultFocus(
+                    hostKey = hostKey,
+                    mode = PcKeyboardBridge.LauncherDefaultFocusMode.REMOTE_MONITOR,
+                    targetSessionRef = java.lang.ref.WeakReference(priMon)
+                )
+            }
+        } else {
+            if (isLocalKbHost) {
+                PcKeyboardBridge.LauncherDefaultFocus(
+                    hostKey = hostKey,
+                    mode = PcKeyboardBridge.LauncherDefaultFocusMode.LOCAL_SHELL_PARK
+                )
+            } else {
+                val dockSess = if (::embeddedTaskbarDock.isInitialized) embeddedTaskbarDock.activeShellSession() else null
+                if (dockSess != null) {
+                    PcKeyboardBridge.LauncherDefaultFocus(
+                        hostKey = hostKey,
+                        mode = PcKeyboardBridge.LauncherDefaultFocusMode.REMOTE_SHELL_PARK,
+                        targetSessionRef = java.lang.ref.WeakReference(dockSess)
+                    )
+                } else {
+                    PcKeyboardBridge.LauncherDefaultFocus()
+                }
+            }
+        }
+    }
+
+    internal fun syncLauncherDefaultFocus() {
+        PcKeyboardBridge.setLauncherDefaultFocus(computeLauncherDefaultFocus())
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
@@ -925,17 +988,20 @@ open class LauncherActivity : AppCompatActivity() {
                 if (keepStreamFocus ||
                     FullSpaceSessionController.shouldSuppressAutoWindowFocus(FullSpaceSessionController.LAUNCHER_TARGET_KEY_PUBLIC)
                 ) {
+                    syncLauncherDefaultFocus()
                     return
                 }
             }
             StreamWindowRegistry.notifyNonStreamWindowFocused()
             ClipboardSyncCoordinator.checkLocalXrClipboardNow(this)
         }
+        syncLauncherDefaultFocus()
     }
 
     override fun onStop() {
         super.onStop()
         isActivityVisible = false
+        PcKeyboardBridge.setLauncherDefaultFocus(PcKeyboardBridge.LauncherDefaultFocus())
         if (::controlCenterView.isInitialized) {
             controlCenterView.setActive(false)
         }
@@ -2261,10 +2327,19 @@ open class LauncherActivity : AppCompatActivity() {
                 return true
             }
         }
-        if (currentFocus !is android.widget.EditText &&
-            StreamWindowRegistry.routeExternalHardwareKeyEvent(event)
-        ) {
-            return true
+        if (currentFocus !is android.widget.EditText) {
+            if (StreamWindowRegistry.routeExternalHardwareKeyEvent(event)) {
+                return true
+            }
+            val ldf = computeLauncherDefaultFocus()
+            if (ldf.mode == PcKeyboardBridge.LauncherDefaultFocusMode.REMOTE_MONITOR ||
+                ldf.mode == PcKeyboardBridge.LauncherDefaultFocusMode.REMOTE_SHELL_PARK
+            ) {
+                val target = ldf.targetSession()
+                if (target != null && target.dispatchExternalHardwareKey(event)) {
+                    return true
+                }
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -2484,6 +2559,7 @@ open class LauncherActivity : AppCompatActivity() {
         savedInitialSetupPage = startPage
         isInitialSetupOpen = true
         initialSetupOverlay.showWizard(startPage)
+        syncLauncherDefaultFocus()
     }
 
     internal fun completeInitialSetupWizard(launchQr: Boolean) {
@@ -2496,6 +2572,7 @@ open class LauncherActivity : AppCompatActivity() {
             initialSetupOverlay.visibility = View.GONE
         }
         updatePcKbControlUi()
+        syncLauncherDefaultFocus()
         if (launchQr) {
             launchQrScanner()
         }
@@ -3968,6 +4045,7 @@ open class LauncherActivity : AppCompatActivity() {
     internal fun openDefaultVirtualPresetSettings() {
         StreamWindowRegistry.closeAllSettingsOverlays()
         openStageMonitorId = MonitorSettingsPageController.PRESET_STAGE_ID
+        syncLauncherDefaultFocus()
         monitorPreviewImage.setImageDrawable(null)
         monitorSettingsCtrl.bindDefaultVirtualPreset(resetScroll = true) {
             if (isAppSettingsOpen) {
@@ -3992,6 +4070,7 @@ open class LauncherActivity : AppCompatActivity() {
 
         StreamWindowRegistry.closeAllSettingsOverlays()
         openStageMonitorId = monitor.id
+        syncLauncherDefaultFocus()
         val cachedBmp = displayCanvas.getThumbnail(monitor.id)
         monitorPreviewImage.setImageBitmap(cachedBmp)
         if (cachedBmp == null) {
@@ -4029,11 +4108,13 @@ open class LauncherActivity : AppCompatActivity() {
             if (isAppSettingsOpen) {
                 rebuildAppSettingsPage(preserveNavigation = true)
             }
+            syncLauncherDefaultFocus()
             return
         }
         if (clearCoordinator && prevId != null) {
             MonitorSettingsCoordinator.clearIfMatches(prevId)
         }
+        syncLauncherDefaultFocus()
     }
 
     internal fun closeAllMonitorSettings() {
@@ -4524,6 +4605,7 @@ open class LauncherActivity : AppCompatActivity() {
         if (::controlCenterToggleBtn.isInitialized) {
             controlCenterToggleBtn.invalidate()
         }
+        syncLauncherDefaultFocus()
     }
 
     internal fun refreshControlCenterUi() {

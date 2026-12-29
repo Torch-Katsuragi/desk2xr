@@ -979,6 +979,33 @@ object StreamWindowRegistry {
         return hostActs.maxByOrNull { it.second.registeredOpenOrder }?.second?.ownerHomeActivity
     }
 
+    fun hasAnyFocusedStreamSession(): Boolean {
+        if (isEmbeddedShellKeyboardActive) {
+            val emb = embeddedShellSessionRef?.get()
+            if (isAlive(emb) && emb!!.isEligibleForKeyboardInput()) return true
+        }
+        val prefUri = lastInteractedUri
+        if (prefUri.isNotEmpty()) {
+            val preferred = active[prefUri]?.get()
+            if (isAlive(preferred) && preferred!!.isEligibleForKeyboardInput()) return true
+        }
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
+            if (isAlive(act) && act.isEffectiveWindowFocused) return true
+        }
+        return false
+    }
+
+    fun findPrimaryMonitorSessionForHost(hostKey: String): StreamPanelSession? {
+        if (hostKey.isEmpty()) return null
+        val monitors = active.values.asSequence()
+            .mapNotNull { it.get() }
+            .filter { isAlive(it) && it.matchesHostKey(hostKey) && it.isMonitorStream() }
+            .toList()
+        if (monitors.isEmpty()) return null
+        return monitors.firstOrNull { it.isPrimaryMonitor() } ?: monitors.first()
+    }
+
     fun findFocusedRemoteStream(excludeHostKey: String): StreamPanelSession? {
         if (PcKeyboardBridge.isExternalEditorActiveNow()) return null
         if (isEmbeddedShellKeyboardActive) {

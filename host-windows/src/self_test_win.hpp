@@ -455,6 +455,18 @@ inline int run_self_test() {
             std::fprintf(stderr, "FAIL [kb_bridge]: global Win+H intercept callback/teardown failed\n");
             return 9;
         }
+        // Launcher default focus editor-state flags round-trip & park guard sanity check
+        const uint16_t flagsBoth = KDK_EDITOR_FLAG_LAUNCHER_LOCAL_PASS | KDK_EDITOR_FLAG_LAUNCHER_PARK_SHELL;
+        auto pkt = serialize_kdk_packet(KDK_CMD_EDITOR_STATE, flagsBoth, {});
+        if (pkt.size() != 12) {
+            std::fprintf(stderr, "FAIL [kb_bridge]: KDK_CMD_EDITOR_STATE packet size mismatch\n");
+            return 9;
+        }
+        uint16_t parsedArg = static_cast<uint16_t>(pkt[6]) | (static_cast<uint16_t>(pkt[7]) << 8);
+        if (parsedArg != flagsBoth || PcKeyboardBridgeSession::is_launcher_local_focus_active()) {
+            std::fprintf(stderr, "FAIL [kb_bridge]: launcher default focus flags/inactive check failed\n");
+            return 9;
+        }
     }
     std::printf("PASS [kb_bridge]: KDK1, UHID HID mapping, and global Win+H intercept verified\n");
 
@@ -2896,9 +2908,18 @@ inline int run_self_test() {
                                  !is_security_prompt_title_w(nullptr);
             bool secUiClsOk = detail::is_security_or_lock_ui_class_w(L"LogonUI Logon Window") &&
                               detail::is_security_or_lock_ui_class_w(L"Credential Dialog Xaml Host") &&
+                              detail::is_credential_ui_class_w(L"Credential Dialog Xaml Host") &&
+                              !detail::is_credential_ui_class_w(L"LogonUI Logon Window") &&
                               !detail::is_security_or_lock_ui_class_w(L"Chrome_WidgetWin_1") &&
                               !detail::is_security_or_lock_ui_class_w(L"TaskManagerWindow") &&
                               !detail::is_security_or_lock_ui_class_w(nullptr);
+            bool credExeOk = detail::is_exe_basename_credential_ui(L"C:\\Windows\\System32\\CredentialUIBroker.exe") &&
+                             !detail::is_exe_basename_credential_ui(L"C:\\Windows\\System32\\consent.exe") &&
+                             !detail::is_exe_basename_credential_ui(nullptr);
+            if (!credExeOk) {
+                std::fprintf(stderr, "FAIL [SysBridge]: CredentialUIBroker basename classification failed\n");
+                return 89;
+            }
             bool deskNameOk = detail::is_default_interactive_desktop_name(L"Default") &&
                               detail::is_default_interactive_desktop_name(L"default") &&
                               !detail::is_default_interactive_desktop_name(L"Winlogon") &&
@@ -3712,6 +3733,15 @@ inline int run_self_test() {
                                  (2560.0 * 1600.0);
         const bool compactOk = (cw1 >= 256u && cw1 <= 700u && ch1 == 256u && areaRatio < 0.06);
         const bool stableOk = ok1 && ok2 && (cw1 == cw2) && (ch1 == ch2);
+
+        const RECT oversizedUnion{ 1700, 1400, 2560, 1600 };
+        const bool shrinkOk = !should_shrink_settled_systray_union(padded1, sysRc1) &&
+                              !should_shrink_settled_systray_union(padded1, sysRc2) &&
+                              should_shrink_settled_systray_union(oversizedUnion, sysRc1);
+        if (!shrinkOk) {
+            std::fprintf(stderr, "FAIL [ShellSystrayGpuCropAndIdlePacing]: should_shrink_settled_systray_union failed\n");
+            return 103;
+        }
 
         const float cropW = static_cast<float>(cropRc1.right - cropRc1.left);
         const float cropH = static_cast<float>(cropRc1.bottom - cropRc1.top);
