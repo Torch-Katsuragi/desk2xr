@@ -890,8 +890,6 @@ public:
         if (gp.buttons & 0x1000u) m_state.controllers[1].buttonsMask |= kVrBtnA;
         if (gp.buttons & 0x2000u) m_state.controllers[1].buttonsMask |= kVrBtnB;
         if (gp.buttons & 0x0010u) m_state.controllers[0].buttonsMask |= kVrBtnB; // Start -> menu
-        m_state.controllers[0].valid = 1u;
-        m_state.controllers[1].valid = 1u;
         m_shmWriter.write_state(m_state);
     }
 

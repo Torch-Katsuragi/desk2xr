@@ -919,7 +919,7 @@ public:
         pose.vecPosition[1] = static_cast<double>(rawPos[1]);
         pose.vecPosition[2] = static_cast<double>(rawPos[2]);
         pose.qRotation = shm_quat_to_openvr(rawQuatArr);
-        pose.result = vr::TrackingResult_Running_OK;
+        pose.result = (st.valid != 0u) ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange;
         pose.poseIsValid = (st.valid != 0u);
         pose.deviceIsConnected = hmdConnected;
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));

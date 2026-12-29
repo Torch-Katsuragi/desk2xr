@@ -638,10 +638,10 @@ internal class FullSpaceVrPoseBridge(
                 val lRay = leftRayOverride
                 val rRay = rightRayOverride
                 val lPkt = leftHandMapper.encode(leftHandProvider(), nowUptime, tx, suppressLeftAll, suppressLeftIndex, lRay, aimMode, curVrHmdPose, headPose)
-                    ?: (if (!suppressLeftIndex && lRay != null) leftHandMapper.encodeSystemRayOnly(nowUptime, tx, lRay) else null)
+                    ?: (if (!suppressLeftIndex && lRay != null && lRay.isPinching) leftHandMapper.encodeSystemRayOnly(nowUptime, tx, lRay) else null)
                     ?: leftHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose)
                 val rPkt = rightHandMapper.encode(rightHandProvider(), nowUptime, tx, suppressRightAll, suppressRightIndex, rRay, aimMode, curVrHmdPose, headPose)
-                    ?: (if (!suppressRightIndex && rRay != null) rightHandMapper.encodeSystemRayOnly(nowUptime, tx, rRay) else null)
+                    ?: (if (!suppressRightIndex && rRay != null && rRay.isPinching) rightHandMapper.encodeSystemRayOnly(nowUptime, tx, rRay) else null)
                     ?: rightHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose)
                 val handTurnRadS = rightHandMapper.smoothTurnRadPerSec
                 if (abs(handTurnRadS) > 1e-4f) {

@@ -294,8 +294,17 @@ internal object FullSpaceVrSurfaceController {
                 session = session,
                 executor = mainExecutor,
                 inputEventListener = { xrEv ->
-                    val side = if (xrEv.pointerType == InputEvent.Pointer.LEFT) 0 else 1
-                    val pinArr = if (side == 0) leftPinching else rightPinching
+                    val handSide = when {
+                        xrEv.source == InputEvent.Source.MOUSE || xrEv.source == InputEvent.Source.HEAD -> -1
+                        xrEv.pointerType == InputEvent.Pointer.LEFT -> 0
+                        xrEv.pointerType == InputEvent.Pointer.RIGHT -> 1
+                        else -> -1
+                    }
+                    val pinArr = when (handSide) {
+                        0 -> leftPinching
+                        1 -> rightPinching
+                        else -> null
+                    }
                     val ox = xrEv.origin.x; val oy = xrEv.origin.y; val oz = xrEv.origin.z
                     val dx = xrEv.direction.x; val dy = xrEv.direction.y; val dz = xrEv.direction.z
                     if (ox.isFinite() && oy.isFinite() && oz.isFinite() &&
@@ -309,48 +318,54 @@ internal object FullSpaceVrSurfaceController {
                             } else {
                                 ""
                             }
-                            Log.i(TAG, "SurfaceEntity InputEvent #$logIdx side=$side action=${xrEv.action} " +
+                            Log.i(TAG, "SurfaceEntity InputEvent #$logIdx src=${xrEv.source} ptr=${xrEv.pointerType} side=$handSide action=${xrEv.action} " +
                                 "orig=(${"%.3f".format(ox)},${"%.3f".format(oy)},${"%.3f".format(oz)}) " +
                                 "dir=(${"%.3f".format(dx)},${"%.3f".format(dy)},${"%.3f".format(dz)})$hitStr")
                         }
                         val actAimPose = Pose(xrEv.origin, quatFromForward(xrEv.direction))
-                        val percAimPose = runCatching { activityToPerceptionSpaceProvider(actAimPose) }.getOrNull()
+                        val percAimPose = if (handSide >= 0) {
+                            runCatching { activityToPerceptionSpaceProvider(actAimPose) }.getOrNull()
+                        } else {
+                            null
+                        }
                         val nowUp = SystemClock.uptimeMillis()
                         when (xrEv.action) {
                             InputEvent.Action.DOWN -> {
-                                pinArr[0] = true
+                                if (pinArr != null) pinArr[0] = true
                                 if (!FullSpaceSessionController.shouldSuppressBareHandPanelClickForPalmGesture(nowUp)) {
-                                    Log.i(TAG, "SurfaceEntity InputEvent DOWN side=$side -> focus VR")
+                                    Log.i(TAG, "SurfaceEntity InputEvent DOWN src=${xrEv.source} ptr=${xrEv.pointerType} side=$handSide -> focus VR")
                                     onVrBackgroundTapped?.invoke()
                                 }
-                                if (percAimPose != null) {
-                                    poseBridge?.updateSystemPointerRay(side, percAimPose, true, nowUp)
+                                if (handSide >= 0 && percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(handSide, percAimPose, true, nowUp)
                                 }
                                 onVrSurfaceHoverChanged?.invoke(true)
                             }
                             InputEvent.Action.MOVE -> {
-                                if (percAimPose != null) {
-                                    poseBridge?.updateSystemPointerRay(side, percAimPose, pinArr[0], nowUp)
+                                if (handSide >= 0 && percAimPose != null && pinArr != null) {
+                                    poseBridge?.updateSystemPointerRay(handSide, percAimPose, pinArr[0], nowUp)
                                 }
                                 onVrSurfaceHoverChanged?.invoke(true)
                             }
                             InputEvent.Action.UP, InputEvent.Action.CANCEL -> {
-                                pinArr[0] = false
-                                if (percAimPose != null) {
-                                    poseBridge?.updateSystemPointerRay(side, percAimPose, false, nowUp)
+                                if (pinArr != null) pinArr[0] = false
+                                if (handSide >= 0 && percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(handSide, percAimPose, false, nowUp)
                                 }
                                 onVrSurfaceHoverChanged?.invoke(true)
                             }
                             InputEvent.Action.HOVER_ENTER, InputEvent.Action.HOVER_MOVE -> {
-                                pinArr[0] = false
-                                if (percAimPose != null) {
-                                    poseBridge?.updateSystemPointerRay(side, percAimPose, false, nowUp)
+                                if (pinArr != null) pinArr[0] = false
+                                if (handSide >= 0 && percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(handSide, percAimPose, false, nowUp)
                                 }
                                 onVrSurfaceHoverChanged?.invoke(true)
                             }
                             InputEvent.Action.HOVER_EXIT -> {
-                                pinArr[0] = false
-                                poseBridge?.clearSystemPointerRay(side)
+                                if (pinArr != null) pinArr[0] = false
+                                if (handSide >= 0) {
+                                    poseBridge?.clearSystemPointerRay(handSide)
+                                }
                                 onVrSurfaceHoverChanged?.invoke(false)
                             }
                             else -> Unit

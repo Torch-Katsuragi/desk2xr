@@ -97,6 +97,7 @@ internal class FullSpaceVrHandInputMapper(
     private var lastTrackedUptimeMs: Long = 0L
     private val lastSentAngles = REST_ANGLES.copyOf()
     private var restBlend: Float = 0f
+    private var wasPoseInvalid: Boolean = false
 
     private fun clearFingerGesture() {
         activeGesture = FingerGesture.NONE
@@ -131,6 +132,7 @@ internal class FullSpaceVrHandInputMapper(
         lastTrackedUptimeMs = 0L
         System.arraycopy(REST_ANGLES, 0, lastSentAngles, 0, 20)
         restBlend = 0f
+        wasPoseInvalid = false
     }
 
     private fun computeRestPoseInVr(vrHmdPose: Pose): Pose {
@@ -178,49 +180,73 @@ internal class FullSpaceVrHandInputMapper(
     }
 
     /**
-     * Smoothly lowers an untracked hand down to a natural relaxed hip-side resting pose
-     * while keeping the virtual controller connected so keyboard bindings continue working.
+     * Holds the last tracked pose briefly during short occlusions, then reports poseIsValid = false
+     * (valid = 0) while keeping the virtual controller connected so WASD/Esc/Tab/R keep working.
      */
     fun encodeUntrackedFallback(nowMs: Long, vrHmdPose: Pose): ByteArray {
         clearFingerGesture()
         val restPose = computeRestPoseInVr(vrHmdPose)
         val prevPos = lastTrackedVrPos
         val prevQuat = lastTrackedVrQuat
+        val hasPrev = prevPos != null && prevQuat != null && lastTrackedUptimeMs != 0L
+        val lostMs = if (!hasPrev) {
+            HAND_LOST_GRACE_MS + HAND_LOST_LOWER_MS
+        } else {
+            (nowMs - lastTrackedUptimeMs).coerceAtLeast(0L)
+        }
         val outPos: Vector3
         val outQuat: Quaternion
         val outAngles = FloatArray(20)
-        val lostMs: Long
-        if (prevPos == null || prevQuat == null || lastTrackedUptimeMs == 0L) {
-            lostMs = HAND_LOST_GRACE_MS + HAND_LOST_LOWER_MS
-            restBlend = 1f
-            outPos = restPose.translation
-            outQuat = restPose.rotation
+        val poseValid: Boolean
+        val confidence: Float
+        if (hasPrev && lostMs < HAND_LOST_HOLD_MS) {
+            poseValid = true
+            confidence = 0.5f
+            restBlend = 0f
+            outPos = prevPos!!
+            outQuat = prevQuat!!
+            System.arraycopy(lastSentAngles, 0, outAngles, 0, 20)
+        } else if (hasPrev && lostMs < HAND_LOST_RELAX_END_MS) {
+            val u = ((lostMs - HAND_LOST_HOLD_MS).toFloat() / (HAND_LOST_RELAX_END_MS - HAND_LOST_HOLD_MS).toFloat()).coerceIn(0f, 1f)
+            val s = u * u * (3f - 2f * u)
+            poseValid = true
+            confidence = lerpF(0.5f, 0.25f, s)
+            restBlend = 0f
+            outPos = prevPos!!
+            outQuat = prevQuat!!
+            for (i in 0 until 20) {
+                outAngles[i] = lerpF(lastSentAngles[i], REST_ANGLES[i], s)
+            }
+        } else if (hasPrev && lostMs < HAND_LOST_GRACE_MS) {
+            poseValid = true
+            confidence = 0.2f
+            restBlend = 0f
+            outPos = prevPos!!
+            outQuat = prevQuat!!
             System.arraycopy(REST_ANGLES, 0, outAngles, 0, 20)
         } else {
-            lostMs = (nowMs - lastTrackedUptimeMs).coerceAtLeast(0L)
-            restBlend = if (lostMs < HAND_LOST_GRACE_MS) {
-                0f
-            } else {
-                val u = ((lostMs - HAND_LOST_GRACE_MS).toFloat() / HAND_LOST_LOWER_MS.toFloat()).coerceIn(0f, 1f)
-                u * u * (3f - 2f * u)
-            }
-            if (restBlend >= 0.5f) {
-                smAimBlend = 0f
-                prePinchHoldUntilMs = 0L
-                lastRayOrigin = null
-                lastRayDir = null
-                triggerClicked = false
-            }
-            outPos = lerpVec3(prevPos, restPose.translation, restBlend)
-            outQuat = qSlerp(prevQuat, restPose.rotation, restBlend)
-            for (i in 0 until 20) {
-                outAngles[i] = lerpF(lastSentAngles[i], REST_ANGLES[i], restBlend)
+            poseValid = false
+            confidence = 0.0f
+            restBlend = 0f
+            smAimBlend = 0f
+            prePinchHoldUntilMs = 0L
+            lastRayOrigin = null
+            lastRayDir = null
+            triggerClicked = false
+            smInit = false
+            smAnglesInit = false
+            outPos = prevPos ?: restPose.translation
+            outQuat = prevQuat ?: restPose.rotation
+            System.arraycopy(REST_ANGLES, 0, outAngles, 0, 20)
+            System.arraycopy(REST_ANGLES, 0, lastSentAngles, 0, 20)
+            if (!wasPoseInvalid) {
+                wasPoseInvalid = true
+                Log.i(TAG, "hand side=$side untracked->POSE_INVALID lostMs=$lostMs")
             }
         }
-        val clearClicks = lostMs >= HAND_LOST_CLICK_CLEAR_MS || restBlend > 0.05f
         val out = ByteBuffer.allocate(PAYLOAD_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         out.put(side.toByte())
-        out.put(1.toByte()) // valid (keep connected so WASD/Esc/Tab/R keep working)
+        out.put((if (poseValid) 1 else 0).toByte()) // valid (false after grace so VR apps can release arm IK while keeping buttons/sticks active)
         out.putShort((FLAG_RAW_POSE or FLAG_FINGER_ANGLES).toShort())
         out.putFloat(outPos.x); out.putFloat(outPos.y); out.putFloat(outPos.z)
         out.putFloat(outQuat.x); out.putFloat(outQuat.y); out.putFloat(outQuat.z); out.putFloat(outQuat.w)
@@ -230,8 +256,10 @@ internal class FullSpaceVrHandInputMapper(
         out.putFloat(0f) // gripVal
         out.putFloat(0f) // thumbstick x
         out.putFloat(0f) // thumbstick y
-        out.putInt(BTN_TOUCH_VALID)
-        out.putFloat(if (restBlend > 0.5f) 0.25f else 0.5f) // handConfidence
+        // Keep thumb capacitive touch active (with trigger/grip zeroed) so VRChat's Knuckles
+        // gesture classifier evaluates Gesture = 0 (Neutral) rather than HandOpen (2) or HandGun (6).
+        out.putInt(BTN_TOUCH_VALID or BTN_THUMB_TOUCH)
+        out.putFloat(confidence) // handConfidence
         writeFingerAngles(
             out = out,
             thumbTuckDeg = outAngles[0],
@@ -268,6 +296,9 @@ internal class FullSpaceVrHandInputMapper(
         rayOverride: SystemRayOverride,
     ): ByteArray? {
         clearFingerGesture()
+        if (!rayOverride.isPinching) {
+            return null
+        }
         if ((nowMs - rayOverride.uptimeMs) !in 0L..SYSTEM_RAY_ONLY_MAX_AGE_MS) {
             return null
         }
@@ -286,6 +317,15 @@ internal class FullSpaceVrHandInputMapper(
         lastTrackedVrQuat = vrAim.rotation
         lastTrackedUptimeMs = nowMs
         restBlend = 0f
+        wasPoseInvalid = false
+        lastSentAngles[0] = POINT_THUMB_TUCK_DEG; lastSentAngles[1] = POINT_THUMB_OPPOSE_DEG
+        lastSentAngles[2] = POINT_THUMB_CURL1_DEG; lastSentAngles[3] = POINT_THUMB_CURL2_DEG
+        lastSentAngles[4] = 0f; lastSentAngles[5] = 0f; lastSentAngles[6] = 0f
+        lastSentAngles[7] = POINT_MID_MCP_DEG; lastSentAngles[8] = POINT_MID_PIP_DEG; lastSentAngles[9] = POINT_MID_DIP_DEG
+        lastSentAngles[10] = POINT_RNG_MCP_DEG; lastSentAngles[11] = POINT_RNG_PIP_DEG; lastSentAngles[12] = POINT_RNG_DIP_DEG
+        lastSentAngles[13] = POINT_PNK_MCP_DEG; lastSentAngles[14] = POINT_PNK_PIP_DEG; lastSentAngles[15] = POINT_PNK_DIP_DEG
+        lastSentAngles[16] = POINT_INDEX_SPLAY_DEG; lastSentAngles[17] = 0f
+        lastSentAngles[18] = 0f; lastSentAngles[19] = 0f
         val triggerVal = if (rayOverride.isPinching) 1.0f else 0.0f
         val buttonsMask = BTN_TOUCH_VALID or (
             if (rayOverride.isPinching) {
@@ -936,6 +976,10 @@ internal class FullSpaceVrHandInputMapper(
         lastTrackedVrPos = vrRaw.translation
         lastTrackedVrQuat = vrRaw.rotation
         lastTrackedUptimeMs = nowMs
+        if (wasPoseInvalid) {
+            wasPoseInvalid = false
+            Log.i(TAG, "hand side=$side POSE_INVALID->TRACKED")
+        }
         lastSentAngles[0] = outThumbTuck; lastSentAngles[1] = outThumbOppose
         lastSentAngles[2] = outThumbCurl1; lastSentAngles[3] = outThumbCurl2
         lastSentAngles[4] = outIdxMcp; lastSentAngles[5] = outIdxPip; lastSentAngles[6] = outIdxDip
@@ -1386,22 +1430,24 @@ internal class FullSpaceVrHandInputMapper(
         private const val ANGLE_EMA_ALPHA = 0.55f
         private const val PINCH_TIP_FWD_OFFSET_M = 0.085f
         private const val SYSTEM_RAY_MAX_AGE_MS = 8000L
-        private const val SYSTEM_RAY_ONLY_MAX_AGE_MS = 600L
-        private const val HAND_LOST_GRACE_MS = 350L
+        private const val SYSTEM_RAY_ONLY_MAX_AGE_MS = 250L
+        private const val HAND_LOST_HOLD_MS = 120L
+        private const val HAND_LOST_RELAX_END_MS = 260L
+        private const val HAND_LOST_GRACE_MS = 380L
         private const val HAND_LOST_LOWER_MS = 450L
         private const val HAND_LOST_CLICK_CLEAR_MS = 120L
         private const val REST_RECOVER_STEP = 0.14f
         private val REST_ANGLES = floatArrayOf(
-            6f, 8f, 10f, 8f,
+            16f, 14f, 14f, 12f,
             14f, 18f, 12f,
             18f, 22f, 14f,
             22f, 26f, 16f,
             24f, 28f, 18f,
             0f, 0f, 0f, 0f,
         )
-        private const val PRE_PINCH_START_M = 0.056f
-        private const val PRE_PINCH_FULL_M = 0.026f
-        private const val PRE_PINCH_RELEASE_WIDE_M = 0.068f
+        private const val PRE_PINCH_START_M = 0.068f
+        private const val PRE_PINCH_FULL_M = 0.032f
+        private const val PRE_PINCH_RELEASE_WIDE_M = 0.082f
         private const val PRE_PINCH_HOLD_MS = 260L
         private const val AIM_BLEND_ENGAGE_ALPHA = 0.28f
         private const val AIM_BLEND_RELEASE_ALPHA = 0.16f

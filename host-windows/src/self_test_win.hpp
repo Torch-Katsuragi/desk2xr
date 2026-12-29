@@ -6231,7 +6231,24 @@ inline int run_self_test() {
                                 devFmt.Format.wBitsPerSample == 16u && !is_waveformat_ieee_float(&devFmt.Format) &&
                                 mixFmt.Format.nSamplesPerSec == 48000u && mixFmt.Format.nChannels == 2u &&
                                 mixFmt.Format.wBitsPerSample == 32u && is_waveformat_ieee_float(&mixFmt.Format));
-            ipcHardeningAndLumOk = secOk && exeDirOk && clampedLowOk && keptLowOk && fmtOk;
+            // Verify keyboard movement/buttons keep poseIsValid=false when hands are untracked.
+            VrHostController uvCtrl;
+            uvCtrl.configure("", true);
+            uvCtrl.start_session(VrQualityTier::Light);
+            uvCtrl.set_vr_focused(true);
+            VrControllerState emptyHand{};
+            emptyHand.valid = 0u;
+            uvCtrl.update_controller_input(0u, emptyHand);
+            uvCtrl.update_controller_input(1u, emptyHand);
+            uvCtrl.on_pc_key_for_vr('W', true, 60000ULL);
+            uvCtrl.on_pc_key_for_vr(VK_SPACE, true, 60001ULL);
+            const auto uvSt = uvCtrl.latest_state();
+            const bool untrackedValidOk = (uvSt.controllers[0].thumbstick[1] > 0.55f) &&
+                                          ((uvSt.controllers[1].buttonsMask & kVrBtnA) != 0u) &&
+                                          (uvSt.controllers[0].valid == 0u) &&
+                                          (uvSt.controllers[1].valid == 0u);
+            uvCtrl.stop_session();
+            ipcHardeningAndLumOk = secOk && exeDirOk && clampedLowOk && keptLowOk && fmtOk && untrackedValidOk;
         }
 
         if (!diagOk || !keysOk || !focusResetOk || !danceOk || !skelOk || !skelParentOk || !mat34Ok || !hookVkOk || !keyWireOk || !compactOk || !safeMicDefaultOk || !micGateOk || !touchCtrlOk || !sessionGenOk || !tabDoubleTapOk || !fingerSkelOk || !ipcHardeningAndLumOk) {

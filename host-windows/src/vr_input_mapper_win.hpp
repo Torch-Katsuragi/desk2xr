@@ -199,7 +199,6 @@ public:
         if (leftActive) {
             ctrls[0].thumbstick[0] = std::clamp(m_leftStickX, -1.0f, 1.0f);
             ctrls[0].thumbstick[1] = std::clamp(m_leftStickY, -1.0f, 1.0f);
-            ctrls[0].valid = 1u;
             m_appliedLeftStick = true;
         } else if (m_appliedLeftStick) {
             ctrls[0].thumbstick[0] = 0.0f;
@@ -211,7 +210,6 @@ public:
         const bool rightActive = (std::fabs(effectiveRightX) > 1e-4f);
         if (rightActive) {
             ctrls[1].thumbstick[0] = std::clamp(effectiveRightX, -1.0f, 1.0f);
-            ctrls[1].valid = 1u;
             m_appliedRightStick = true;
         } else if (m_appliedRightStick) {
             ctrls[1].thumbstick[0] = 0.0f;
@@ -226,7 +224,6 @@ public:
         if (m_leftTrigPulseUntilMs != 0ULL) {
             effLeftButtons |= kVrBtnTriggerClick;
             ctrls[0].triggerVal = 1.0f;
-            ctrls[0].valid = 1u;
             m_appliedLeftTrig = true;
         } else if (m_appliedLeftTrig) {
             ctrls[0].triggerVal = 0.0f;
@@ -237,8 +234,6 @@ public:
         ctrls[1].buttonsMask = (ctrls[1].buttonsMask & ~m_appliedRightButtons) | m_rightButtons;
         m_appliedLeftButtons = effLeftButtons;
         m_appliedRightButtons = m_rightButtons;
-        if (effLeftButtons != 0u) ctrls[0].valid = 1u;
-        if (m_rightButtons != 0u) ctrls[1].valid = 1u;
     }
 
 private:
