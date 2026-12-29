@@ -149,6 +149,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - Submitted PRs may be adopted partially, refactored, or re-implemented before merging to preserve simplicity and architectural fit, with contributor credit in release notes and Acknowledgments.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines.
 
+## Special Thanks
+
+See [`special-thanks/`](special-thanks/README.md) for contributor credits, including [Oberg](special-thanks/Oberg.md) and [@NV7150](special-thanks/NV7150.md).
+
 ## License
 
 GNU General Public License v3.0 or later (`GPL-3.0-or-later`) — see [LICENSE](LICENSE) for details.

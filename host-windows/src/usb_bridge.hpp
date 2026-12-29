@@ -599,25 +599,49 @@ private:
 
         if (!foundSerial.empty()) {
             cleanedWirelessReverse_ = false;
-            std::string remoteSpec = "tcp:49152";
-            std::string localSpec = "tcp:" + std::to_string(port_);
-            std::string exactEntry = remoteSpec + " " + localSpec;
+            constexpr int kDefaultPort = 49152;
+            const std::string localSpec = "tcp:" + std::to_string(port_);
+            std::vector<std::string> remoteSpecs;
+            remoteSpecs.push_back(localSpec);
+            if (port_ != kDefaultPort) {
+                remoteSpecs.push_back("tcp:" + std::to_string(kDefaultPort));
+            }
             const bool newlyAttached = (activeUsbSerial_ != foundSerial);
             std::string revList;
             bool revTimedOut = false;
-            if (!newlyAttached &&
-                adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 3000)) {
-                if (revList.find(exactEntry) != std::string::npos) {
-                    reverseActive = true;
-                }
+            bool haveRevList = false;
+            if (!newlyAttached) {
+                haveRevList = adb_transport_query(foundSerial, "reverse:list-forward", revList, lastErr, true, revTimedOut, 3000);
             }
-            if (!reverseActive && !revTimedOut) {
-                std::string revOut;
-                std::string fwdCmd = "reverse:forward:" + remoteSpec + ";" + localSpec;
-                if (adb_transport_query(foundSerial, fwdCmd, revOut, lastErr, false, revTimedOut, 3000)) {
-                    reverseActive = true;
-                    lastErr.clear();
+            if (!revTimedOut) {
+                bool realPortOk = false;
+                for (size_t i = 0; i < remoteSpecs.size(); ++i) {
+                    const std::string& remoteSpec = remoteSpecs[i];
+                    const std::string exactEntry = remoteSpec + " " + localSpec;
+                    bool portOk = haveRevList && (revList.find(exactEntry) != std::string::npos);
+                    if (!portOk && !revTimedOut) {
+                        std::string revOut;
+                        std::string fwdCmd = "reverse:forward:" + remoteSpec + ";" + localSpec;
+                        std::string portErr;
+                        if (adb_transport_query(foundSerial, fwdCmd, revOut, portErr, false, revTimedOut, 3000)) {
+                            portOk = true;
+                            if (i == 0) {
+                                lastErr.clear();
+                            }
+                        } else if (i == 0) {
+                            lastErr = portErr;
+                        } else {
+                            DESK2XR_LOG_WARN("[usb] Fallback adb reverse %s -> %s failed: %s", remoteSpec.c_str(), localSpec.c_str(), portErr.c_str());
+                        }
+                    }
+                    if (i == 0) {
+                        realPortOk = portOk;
+                        if (!realPortOk) {
+                            break;
+                        }
+                    }
                 }
+                reverseActive = realPortOk;
             }
             if (reverseActive) {
                 activeUsbSerial_ = foundSerial;
@@ -627,14 +651,23 @@ private:
             }
         } else {
             if ((!activeUsbSerial_.empty() || !cleanedWirelessReverse_) && !wirelessSerials.empty()) {
+                constexpr int kDefaultPort = 49152;
+                std::vector<std::string> cleanupSpecs;
+                cleanupSpecs.push_back("tcp:" + std::to_string(kDefaultPort));
+                if (port_ != kDefaultPort) {
+                    cleanupSpecs.push_back("tcp:" + std::to_string(port_));
+                }
                 for (const auto& ws : wirelessSerials) {
                     std::string revList, kErr;
                     bool kTo = false;
-                    if (adb_transport_query(ws, "reverse:list-forward", revList, kErr, true, kTo, 1500) &&
-                        revList.find("tcp:49152") != std::string::npos) {
-                        std::string kOut;
-                        if (adb_transport_query(ws, "reverse:killforward:tcp:49152", kOut, kErr, false, kTo, 1500)) {
-                            DESK2XR_LOG_INFO("[usb] Removed stale reverse tcp:49152 from wireless ADB transport (%s)", ws.c_str());
+                    if (adb_transport_query(ws, "reverse:list-forward", revList, kErr, true, kTo, 1500)) {
+                        for (const auto& spec : cleanupSpecs) {
+                            if (revList.find(spec) != std::string::npos) {
+                                std::string kOut;
+                                if (adb_transport_query(ws, "reverse:killforward:" + spec, kOut, kErr, false, kTo, 1500)) {
+                                    DESK2XR_LOG_INFO("[usb] Removed stale reverse %s from wireless ADB transport (%s)", spec.c_str(), ws.c_str());
+                                }
+                            }
                         }
                     }
                 }

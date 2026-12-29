@@ -25,7 +25,7 @@ Desk2XR へのコントリビュートに関心をお寄せいただきありが
 ### Review, Re-Implementation & Contributor Credit
 
 - Maintainers prioritize architectural simplicity, minimal UI surface, low latency, and strict **Android XR Home Space** coexistence (never locking users into an isolated Full Space environment).
-- Submitted PRs may be merged as-is, adopted partially, refactored, or cleanly re-implemented to fit the codebase. **Whenever your PR's fix, feature, or idea is adopted — even if re-implemented — we will credit your GitHub handle in the release notes and `README.md` Acknowledgments** (unless you ask not to be listed).
+- Submitted PRs may be merged as-is, adopted partially, refactored, or cleanly re-implemented to fit the codebase. **Whenever your PR's fix, feature, or idea is adopted — even if re-implemented — we will credit your GitHub handle in the release notes, `README.md` Special Thanks, and `special-thanks/`** (unless you ask not to be listed).
 
 ### License
 
@@ -56,7 +56,7 @@ In addition, contributions must **not** include third-party copyleft-only code (
 ### レビュー・再実装・クレジット方針
 
 - メンテナは「シンプルさ」「UI の最小限維持」「低遅延」「Android XR Home Space 共存（Full Space へのロックイン禁止）」を最優先にしています。
-- いただいた PR はそのままマージするほか、アイデアや一部のみを採用したり、コードベースに合わせて整理・再実装して取り込む場合がありますが、**修正・機能・アイデアを採用した際は（再実装であっても）リリースノートおよび `README.md` の謝辞欄に GitHub ハンドルを必ず明記して感謝を表します**（非掲載希望の場合はお知らせください）。
+- いただいた PR はそのままマージするほか、アイデアや一部のみを採用したり、コードベースに合わせて整理・再実装して取り込む場合がありますが、**修正・機能・アイデアを採用した際は（再実装であっても）リリースノート、`README.md` の Special Thanks、および `special-thanks/` に GitHub ハンドルを必ず明記して感謝を表します**（非掲載希望の場合はお知らせください）。
 
 ### ライセンス
 

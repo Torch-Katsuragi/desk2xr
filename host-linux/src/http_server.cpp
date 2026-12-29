@@ -188,24 +188,33 @@ bool spawnDetached(const std::vector<std::string>& args) {
 }
 
 void runAdbReverseForSerial(const std::string& serial, uint16_t tcpPort) {
-    pid_t pid = ::fork();
-    if (pid < 0) return;
-    if (pid == 0) {
-        int devNull = ::open("/dev/null", O_RDWR);
-        if (devNull >= 0) {
-            ::dup2(devNull, STDIN_FILENO);
-            ::dup2(devNull, STDOUT_FILENO);
-            ::dup2(devNull, STDERR_FILENO);
-            if (devNull > 2) ::close(devNull);
+    auto runOne = [&](uint16_t remotePort) -> bool {
+        pid_t pid = ::fork();
+        if (pid < 0) return false;
+        if (pid == 0) {
+            int devNull = ::open("/dev/null", O_RDWR);
+            if (devNull >= 0) {
+                ::dup2(devNull, STDIN_FILENO);
+                ::dup2(devNull, STDOUT_FILENO);
+                ::dup2(devNull, STDERR_FILENO);
+                if (devNull > 2) ::close(devNull);
+            }
+            std::string remote = "tcp:" + std::to_string(remotePort);
+            std::string local = "tcp:" + std::to_string(tcpPort);
+            const char* argv[] = {"adb", "-s", serial.c_str(), "reverse", remote.c_str(), local.c_str(), nullptr};
+            ::execvp("adb", const_cast<char* const*>(argv));
+            _exit(127);
         }
-        std::string remote = "tcp:" + std::to_string(DESK2XR_DEFAULT_TCP_PORT);
-        std::string local = "tcp:" + std::to_string(tcpPort);
-        const char* argv[] = {"adb", "-s", serial.c_str(), "reverse", remote.c_str(), local.c_str(), nullptr};
-        ::execvp("adb", const_cast<char* const*>(argv));
-        _exit(127);
+        int status = 0;
+        if (::waitpid(pid, &status, 0) < 0) return false;
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    };
+    if (!runOne(tcpPort)) {
+        return;
     }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
+    if (tcpPort != DESK2XR_DEFAULT_TCP_PORT) {
+        (void)runOne(DESK2XR_DEFAULT_TCP_PORT);
+    }
 }
 
 void dispatchKdiInput(
