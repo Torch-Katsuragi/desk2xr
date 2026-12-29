@@ -109,6 +109,13 @@ Source: "..\build\tsbridge\desk2xr-tsbridge.exe"; DestDir: "{app}\tsbridge"; Fla
 #if FileExists("..\build\tsbridge\NOTICE.txt")
 Source: "..\build\tsbridge\NOTICE.txt"; DestDir: "{app}\tsbridge"; Flags: ignoreversion; Check: ShouldInstallBundledTsBridge
 #endif
+#if FileExists("..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll")
+Source: "..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll"; DestDir: "{app}\vrdriver\desk2xr\bin\win64"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\build\vrdriver\desk2xr\driver.vrdrivermanifest"; DestDir: "{app}\vrdriver\desk2xr"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\build\vrdriver\desk2xr\resources\settings\default.vrsettings"; DestDir: "{app}\vrdriver\desk2xr\resources\settings"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\build\vrdriver\desk2xr\resources\rendermodels\desk2xr_hand\desk2xr_hand.obj"; DestDir: "{app}\vrdriver\desk2xr\resources\rendermodels\desk2xr_hand"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\build\vrdriver\desk2xr\resources\rendermodels\desk2xr_hand\desk2xr_hand.json"; DestDir: "{app}\vrdriver\desk2xr\resources\rendermodels\desk2xr_hand"; Flags: ignoreversion; Check: not IsArm64
+#endif
 Source: "..\..\scripts\Update-VirtualDisplayDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\scripts\Install-ViGEmBusDriver.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
@@ -145,6 +152,7 @@ Filename: "taskkill.exe"; Parameters: "/IM desk2xr-tsbridge.exe /F"; Flags: runh
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "UninstallSysService"
 Filename: "taskkill.exe"; Parameters: "/IM desk2xr-host.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHost"
 Filename: "taskkill.exe"; Parameters: "/IM Desk2XRHost.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHostLegacy"
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--unregister-vr-driver"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterVrDriver"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--restore-displays"; Flags: runhidden; RunOnceId: "RestoreDisplays"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwTcp"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwUdp"

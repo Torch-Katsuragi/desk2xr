@@ -43,6 +43,10 @@ inline constexpr uint16_t D2X_TYPE_CTRL_WINDOWS_EPOCH     = 5u;
 inline constexpr uint16_t D2X_TYPE_CTRL_IDLE_KEEPALIVE    = 6u;
 inline constexpr uint16_t D2X_TYPE_CTRL_STREAM_FPS_CAP    = 7u;
 inline constexpr uint16_t D2X_TYPE_CTRL_HOST_NOTIFICATION = 8u;
+inline constexpr uint16_t D2X_TYPE_CTRL_VR_SESSION_CONFIG = 16u;
+inline constexpr uint16_t D2X_TYPE_CTRL_VR_HMD_HAND_POSE  = 17u;
+inline constexpr uint16_t D2X_TYPE_CTRL_VR_INPUT_STATE    = 18u;
+inline constexpr uint16_t D2X_TYPE_CTRL_VR_FRAME_POSE_TAG = 19u;
 inline constexpr uint16_t D2X_FB_FLAG_DECODER_BACKLOG    = 0x0002u;
 inline constexpr uint16_t D2X_FB_FLAG_IDLE_KEEPALIVE_ACK = 0x0004u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_OK            = 0u;
@@ -67,7 +71,7 @@ inline constexpr uint8_t  D2X_ACT_ENTER        = 13u;
 inline constexpr uint8_t  D2X_ACT_BACKSPACE    = 14u;
 inline constexpr uint8_t  D2X_ACT_VOICE_TYPING = 15u;
 inline constexpr uint8_t  D2X_ACT_LOCK_PC      = 16u;
-inline constexpr size_t   D2X_V2_MAX_PAYLOAD = 256u;
+inline constexpr size_t   D2X_V2_MAX_PAYLOAD = 1024u;
 
 #pragma pack(push, 1)
 struct KdePacket {
@@ -150,6 +154,41 @@ struct D2xGamepadPayload {
     uint16_t reserved;
 };
 static_assert(sizeof(D2xGamepadPayload) == 16, "D2xGamepadPayload must be 16 bytes");
+
+struct D2xVrSessionConfigPayload {
+    uint8_t  quality_tier; // 0=Light, 1=Standard, 2=Native, 3=Smooth90
+    uint8_t  cutout_mode;  // 0=Off, 1=Desk, 2=Floor
+    uint8_t  test_pattern; // 0=live SteamVR, 1=synthetic stereo grid
+    uint8_t  dance_lock;   // 0=normal, 1=locked
+    float    vr_luminance; // 0.20..1.00
+    uint16_t target_fps;   // optional override (0 = tier default)
+    uint16_t reserved;
+};
+static_assert(sizeof(D2xVrSessionConfigPayload) == 12, "D2xVrSessionConfigPayload must be 12 bytes");
+
+struct D2xVrHmdPosePayload {
+    uint32_t pose_seq;
+    uint64_t client_time_ns;
+    float    hmd_pos[3];
+    float    hmd_quat[4];
+    float    hmd_ang_vel[3];
+    float    hmd_lin_vel[3];
+};
+static_assert(sizeof(D2xVrHmdPosePayload) == 64, "D2xVrHmdPosePayload must be 64 bytes");
+
+struct D2xVrInputStatePayload {
+    uint8_t  side; // 0=left, 1=right
+    uint8_t  flags;
+    uint16_t reserved;
+    float    aim_pose[7];
+    float    grip_pose[7];
+    float    trigger_val;
+    float    grip_val;
+    float    thumbstick[2];
+    uint32_t buttons_mask;
+    float    hand_confidence;
+};
+static_assert(sizeof(D2xVrInputStatePayload) == 84, "D2xVrInputStatePayload must be 84 bytes");
 
 struct D2xGamepadFeedbackPayload {
     uint8_t slot;

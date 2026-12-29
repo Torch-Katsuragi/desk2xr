@@ -556,6 +556,8 @@ public:
             set_default_endpoint_all_roles(prevDefaultMic);
         }
 
+        align_virtual_mic_endpoint_formats(renId, capId, "broadcast_audio");
+
         winrt::com_ptr<IMMDevice> dev;
         if (FAILED(en->GetDevice(renId.c_str(), dev.put())) || !dev) return false;
         winrt::com_ptr<IAudioClient> client;
@@ -567,8 +569,7 @@ public:
         if (SUCCEEDED(hr)) {
             m_dstRate = wf->nSamplesPerSec;
             m_dstCh = wf->nChannels;
-            m_isFloat = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-                        (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->wBitsPerSample == 32);
+            m_isFloat = is_waveformat_ieee_float(wf);
         }
         CoTaskMemFree(wf);
         if (FAILED(hr)) return false;
@@ -661,8 +662,7 @@ public:
         if (SUCCEEDED(hr)) {
             m_dstRate = wf->nSamplesPerSec;
             m_dstCh = wf->nChannels;
-            m_isFloat = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-                        (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->wBitsPerSample == 32);
+            m_isFloat = is_waveformat_ieee_float(wf);
         }
         CoTaskMemFree(wf);
         if (FAILED(hr)) return false;

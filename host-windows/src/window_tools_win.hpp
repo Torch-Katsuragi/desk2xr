@@ -2309,6 +2309,9 @@ inline bool is_windows_shell_surface_window(HWND hw) {
             }
         }
     }
+    if (is_hwnd_default_desktop_security_prompt(hw, true)) {
+        return true;
+    }
     return false;
 }
 

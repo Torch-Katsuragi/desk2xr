@@ -175,6 +175,7 @@ internal class AudioIconButtonView(
                 invalidate()
             }
         }
+    private var hovered: Boolean = false
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -190,6 +191,14 @@ internal class AudioIconButtonView(
         isFocusable = true
     }
 
+    override fun onHoverChanged(hovered: Boolean) {
+        super.onHoverChanged(hovered)
+        if (this.hovered != hovered) {
+            this.hovered = hovered
+            invalidate()
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
@@ -198,25 +207,26 @@ internal class AudioIconButtonView(
         val corner = context.dpPx(10).toFloat()
         val rect = RectF(context.dpPx(1).toFloat(), context.dpPx(1).toFloat(), w - context.dpPx(1), h - context.dpPx(1))
 
+        val effectiveActive = iconActive && hasActiveVolume()
         val fgColor: Int
         when {
-            iconActive && activeOnOtherHost -> {
-                bgPaint.color = Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH)
+            effectiveActive && activeOnOtherHost -> {
+                bgPaint.color = Color.parseColor(if (hovered) "#2F323A" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
                 borderPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
                 borderPaint.strokeWidth = context.dpPx(1).toFloat() * 1.5f
                 fgColor = Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
             }
-            iconActive -> {
-                bgPaint.color = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+            effectiveActive -> {
+                bgPaint.color = Color.parseColor(if (hovered) "#F2F4F8" else MonochromeTokens.ACCENT_LIGHT)
                 borderPaint.color = Color.TRANSPARENT
                 borderPaint.strokeWidth = 0f
                 fgColor = Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
             }
             else -> {
-                bgPaint.color = Color.parseColor(MonochromeTokens.SURFACE_CONTAINER_HIGH)
-                borderPaint.color = Color.parseColor(MonochromeTokens.BORDER_SUBTLE)
+                bgPaint.color = Color.parseColor(if (hovered) "#2F323A" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
+                borderPaint.color = Color.parseColor(if (hovered) "#525763" else MonochromeTokens.BORDER_SUBTLE)
                 borderPaint.strokeWidth = context.dpPx(1).toFloat()
-                fgColor = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
+                fgColor = Color.parseColor(if (hovered) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_SECONDARY)
             }
         }
         bgPaint.style = Paint.Style.FILL
@@ -229,11 +239,11 @@ internal class AudioIconButtonView(
         val cx = w * 0.5f
         val cy = h * 0.5f
         if (isMic) {
-            drawMicVector(canvas, cx, cy, box, fgColor, iconActive, iconPaint)
+            drawMicVector(canvas, cx, cy, box, fgColor, effectiveActive, iconPaint)
         } else {
             drawSpeakerVector(
                 canvas, cx, cy, box, fgColor,
-                active = iconActive && hasActiveVolume(),
+                active = effectiveActive,
                 p = iconPaint
             )
         }
@@ -613,7 +623,12 @@ internal class QuickValueBarRow(
  * immediately when hovering or pinching bound quick-action buttons, supports wheel + horizontal button drag
  * (hand-gesture friendly!), and renders live Windows 11-style thick/thin waveform bars for Speaker & Mic.
  */
-internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
+internal class QuickAdjustHudOverlay(
+    context: Context,
+    barWidthDp: Int = 200,
+    bottomMarginDp: Int = 22,
+    showGuide: Boolean = true,
+) : FrameLayout(context) {
     private val pillCard: LinearLayout
     val barRow: QuickValueBarRow
     private val guideView: TextView
@@ -623,6 +638,7 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
     private var isHudHovered: Boolean = false
     private var isTargetDragging: Boolean = false
     private var isBarDragging: Boolean = false
+    var onInteraction: (() -> Unit)? = null
 
     init {
         visibility = GONE
@@ -646,20 +662,22 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
                 LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                bottomMargin = context.dpPx(22)
+                bottomMargin = context.dpPx(bottomMarginDp)
                 leftMargin = context.dpPx(16)
                 rightMargin = context.dpPx(16)
             }
         }
 
-        barRow = QuickValueBarRow(context, barWidthDp = 200)
+        barRow = QuickValueBarRow(context, barWidthDp = barWidthDp)
         barRow.sliderBar.onUserInteraction = {
+            onInteraction?.invoke()
             cancelAutoHide()
             scheduleAutoHideIfIdle(1400L)
         }
 
         val sep = View(context).apply {
             setBackgroundColor(Color.parseColor("#343844"))
+            visibility = if (showGuide) VISIBLE else GONE
             layoutParams = LinearLayout.LayoutParams(context.dpPx(1), context.dpPx(16)).apply {
                 leftMargin = context.dpPx(10)
                 rightMargin = context.dpPx(10)
@@ -671,6 +689,7 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
             textSize = 11.5f
             setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
             isSingleLine = true
+            visibility = if (showGuide) VISIBLE else GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -681,6 +700,7 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
                     isHudHovered = true
+                    onInteraction?.invoke()
                     cancelAutoHide()
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
@@ -695,6 +715,19 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
         pillCard.addView(sep)
         pillCard.addView(guideView)
         addView(pillCard)
+    }
+
+    fun hideImmediately() {
+        animate().cancel()
+        removeCallbacks(hideRunnable)
+        hoveredTarget = null
+        isHudHovered = false
+        isTargetDragging = false
+        isBarDragging = false
+        barRow.sliderBar.meterLevelProvider = null
+        activeSettingKey = ""
+        visibility = GONE
+        alpha = 0f
     }
 
     private fun cancelAutoHide() {
@@ -814,6 +847,7 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
                     val keyNow = settingKey(ev)
                     val wasHoveredHere = (hoveredTarget === targetView)
                     hoveredTarget = targetView
+                    onInteraction?.invoke()
                     if (!wasHoveredHere || visibility != VISIBLE || activeSettingKey != keyNow) {
                         presentForEvent(ev, keepOpen = true)
                     } else {
@@ -834,6 +868,7 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
                     val rawDelta = if (vScroll != 0f) vScroll else hScroll
                     if (rawDelta == 0f || !rawDelta.isFinite()) return@setOnGenericMotionListener false
 
+                    onInteraction?.invoke()
                     val minV = minProvider(ev)
                     val maxV = maxOf(maxProvider(ev), minV + 1)
                     val stepV = stepProvider(ev).coerceAtLeast(1)
@@ -863,19 +898,21 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
         targetView.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    onInteraction?.invoke()
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     dragStartVal = getCurrentValue(ev)
                     lastScrubVal = dragStartVal
                     isScrubbing = false
                     isTargetDragging = false
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
                     presentForEvent(ev, curValOverride = dragStartVal, keepOpen = true)
                     false
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
-                    if (!isScrubbing && abs(dx) >= touchSlop && abs(dx) > abs(dy) * 1.1f) {
+                    if (!isScrubbing && abs(dx) >= touchSlop && abs(dx) >= abs(dy) * 0.8f) {
                         isScrubbing = true
                         isTargetDragging = true
                         v.cancelLongPress()
@@ -917,6 +954,7 @@ internal class QuickAdjustHudOverlay(context: Context) : FrameLayout(context) {
                         return@setOnTouchListener true
                     }
                     isTargetDragging = false
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
                     v.post {
                         if (visibility == VISIBLE) {
                             presentForEvent(null, keepOpen = hoveredTarget === targetView)

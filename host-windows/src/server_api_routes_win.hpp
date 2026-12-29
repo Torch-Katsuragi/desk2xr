@@ -263,6 +263,82 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         return true;
     }
 
+    if (method == "GET" && path == "/api/vr/status") {
+        send_http_json(s, 200, "OK", m_vrHost.status_json());
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/vr/config") {
+        if (body.find("\"enabled\"") != std::string::npos) {
+            bool en = extract_json_bool(body, "enabled", pcvr_experimental_enabled());
+            set_pcvr_experimental_enabled(en);
+        }
+        auto rcfg = m_vrHost.runtime_config();
+        bool changed = false;
+        if (body.find("\"quality_tier\"") != std::string::npos) {
+            rcfg.qualityTier = vr_quality_tier_from_u32(
+                static_cast<uint32_t>(std::clamp(extract_json_int(body, "quality_tier", static_cast<int>(rcfg.qualityTier)), 0, 3)));
+            changed = true;
+        }
+        if (body.find("\"vr_luminance\"") != std::string::npos) {
+            std::string lumStr = extract_json_string(body, "vr_luminance");
+            if (lumStr.empty()) {
+                size_t p = body.find("\"vr_luminance\"");
+                if (p != std::string::npos) {
+                    size_t col = body.find(':', p);
+                    if (col != std::string::npos) {
+                        rcfg.vrLuminance = std::clamp(std::strtof(body.c_str() + col + 1, nullptr), 0.05f, 1.00f);
+                        changed = true;
+                    }
+                }
+            } else {
+                rcfg.vrLuminance = std::clamp(std::strtof(lumStr.c_str(), nullptr), 0.05f, 1.00f);
+                changed = true;
+            }
+        }
+        if (body.find("\"cutout_mode\"") != std::string::npos) {
+            rcfg.cutoutMode = static_cast<uint32_t>(
+                std::clamp(extract_json_int(body, "cutout_mode", static_cast<int>(rcfg.cutoutMode)), 0, 2));
+            changed = true;
+        }
+        if (body.find("\"test_pattern\"") != std::string::npos) {
+            rcfg.testPattern = extract_json_bool(body, "test_pattern", rcfg.testPattern);
+            changed = true;
+        }
+        if (body.find("\"dance_lock\"") != std::string::npos) {
+            rcfg.danceLock = extract_json_bool(body, "dance_lock", rcfg.danceLock);
+            changed = true;
+        }
+        if (changed) {
+            m_vrHost.update_runtime_config(rcfg);
+        }
+        if (body.find("\"vr_focused\"") != std::string::npos) {
+            m_vrHost.set_vr_focused(extract_json_bool(body, "vr_focused", true));
+        }
+        if (body.find("\"mic_muted\"") != std::string::npos) {
+            m_vrHost.set_mic_muted(extract_json_bool(body, "mic_muted", true));
+        }
+        if (body.find("\"vr_text_mode\"") != std::string::npos) {
+            m_vrHost.set_vr_text_mode(extract_json_bool(body, "vr_text_mode", false));
+        }
+        send_http_json(s, 200, "OK", m_vrHost.status_json());
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/vr/launch") {
+        bool regDrv = extract_json_bool(body, "register_driver", true);
+        bool launchSteamVr = extract_json_bool(body, "launch_steamvr", true);
+        bool launchVrChat = extract_json_bool(body, "launch_vrchat", false);
+        std::string err;
+        bool ok = m_vrHost.launch_steamvr_and_app(regDrv, launchSteamVr, launchVrChat, err);
+        std::ostringstream oss;
+        oss << "{\"ok\":" << (ok ? "true" : "false")
+            << ",\"error\":\"" << json_escape(err) << "\","
+            << "\"mic_muted\":" << (m_vrHost.is_mic_muted() ? "true" : "false") << "}";
+        send_http_json(s, ok ? 200 : 400, ok ? "OK" : "Bad Request", oss.str());
+        return true;
+    }
+
     if (method == "GET" && path == "/api/host/logs") {
         int maxLines = std::atoi(get_query_param(target, "lines").c_str());
         if (maxLines <= 0) maxLines = 200;

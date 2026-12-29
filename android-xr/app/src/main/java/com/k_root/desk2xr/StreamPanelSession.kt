@@ -603,6 +603,11 @@ class StreamPanelSession(
             stoppedAtUptimeMs = 0L
         } else if (!isFullSpacePanel) {
             ownerHomeActivity?.title = if (hostName.isNotEmpty()) "[$hostName] $srcLabel" else srcLabel
+            FullSpaceSessionController.clearHostHiddenOnNewWindow(hostKeyForRegistry())
+            val savedOpacity = MonitorControlPrefs.getHostPanelOpacity(hostActivity, hostKeyForRegistry())
+            if (savedOpacity < 0.995f) {
+                applyHomeWindowOpacity(savedOpacity)
+            }
         } else {
             isActivityStarted = true
             stoppedAtUptimeMs = 0L
@@ -648,6 +653,45 @@ class StreamPanelSession(
     }
 
     fun hostKeyForRegistry(): String = hostKey.ifEmpty { hostIp }
+
+    private var lastAppliedHomeOpacity: Float = 1.0f
+    private var isHomeWindowHidden: Boolean = false
+
+    fun applyHomeWindowOpacity(alpha: Float) {
+        if (isFullSpacePanel || isHomeWindowHidden) return
+        val clamped = alpha.coerceIn(0.05f, 1.0f)
+        if (kotlin.math.abs(clamped - lastAppliedHomeOpacity) < 0.005f) return
+        val win = ownerHomeActivity?.window ?: return
+        lastAppliedHomeOpacity = clamped
+        val lp = win.attributes
+        lp.alpha = clamped
+        win.attributes = lp
+    }
+
+    fun applyHomeWindowHidden(hidden: Boolean, showAlpha: Float) {
+        if (isFullSpacePanel) return
+        isHomeWindowHidden = hidden
+        val win = ownerHomeActivity?.window ?: return
+        val lp = win.attributes
+        if (hidden) {
+            lp.alpha = 0f
+            lp.flags = lp.flags or android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            win.attributes = lp
+            lastAppliedHomeOpacity = 0f
+            setDynamicHostFpsCap(5)
+        } else {
+            val clamped = showAlpha.coerceIn(0.05f, 1.0f)
+            lp.alpha = clamped
+            lp.flags = lp.flags and (
+                android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                ).inv()
+            win.attributes = lp
+            lastAppliedHomeOpacity = clamped
+            setDynamicHostFpsCap(0)
+        }
+    }
 
     fun sourceIdForRegistry(): String = srcId
 

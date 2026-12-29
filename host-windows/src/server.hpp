@@ -35,6 +35,8 @@
 #include "discovery.hpp"
 #include "tsbridge_win.hpp"
 #include "usb_bridge.hpp"
+#include "vr_host_win.hpp"
+#include "vr_shader_win.hpp"
 #include "qos_win.hpp"
 #include "updater_win.hpp"
 #include "logger_win.hpp"
@@ -71,6 +73,17 @@ public:
           }) {
         ScreenToolsManager::instance().set_data_dir(exeDir);
         m_recommendedCodec = detect_recommended_codec();
+        std::string vrDriverRoot = exeDir;
+        if (SteamVrPathHelper::resolve_driver_dir(vrDriverRoot).empty()) {
+            const std::string procExeDir = SteamVrPathHelper::current_exe_dir();
+            if (!procExeDir.empty() && !SteamVrPathHelper::resolve_driver_dir(procExeDir).empty()) {
+                vrDriverRoot = procExeDir;
+            }
+        }
+        m_vrHost.configure(vrDriverRoot, m_cfg.pcvr_experimental_enabled);
+        m_vrHost.set_mic_mute_sink([](bool muted) {
+            XrAudioTapRegistry::set_vr_mic_muted(muted);
+        });
         SysBridgeClient::instance().set_secure_desktop_control_allowed(m_cfg.allow_lock_screen_input);
         m_displayMgr.set_on_system_shutdown_callback([this](bool queryPhase, bool confirmedEnd) {
             notify_system_session_ending(queryPhase, confirmedEnd);
@@ -269,6 +282,20 @@ public:
         return m_tsBridge.trigger_logout(outErr);
     }
 
+    bool pcvr_experimental_enabled() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_cfg.pcvr_experimental_enabled;
+    }
+
+    void set_pcvr_experimental_enabled(bool enabled) {
+        {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            m_cfg.pcvr_experimental_enabled = enabled;
+            save_host_config(m_cfg);
+        }
+        m_vrHost.set_experimental_enabled(enabled);
+    }
+
     std::string build_pairing_qr_uri() {
         std::string otk;
         {
@@ -330,6 +357,7 @@ public:
         stop_bt_evdev_grab();
         ScreenToolsManager::instance().stop();
         HostUpdater::instance().stop();
+        m_vrHost.stop_session();
         m_tsBridge.stop();
         m_usbBridge.stop();
         m_mdns.stop();
@@ -601,12 +629,19 @@ private:
             auto addrs = get_effective_ipv4_addresses();
             bool usbWired = is_client_wired_usb(clientIp);
             auto upd = HostUpdater::instance().snapshot();
+            const bool vrExp = pcvr_experimental_enabled();
+            const bool vrStreaming = vrExp && m_vrHost.is_vr_streaming_active();
+            const std::string vrAppName = vrStreaming ? m_vrHost.detect_active_vr_app_name() : std::string();
             std::ostringstream oss;
             oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","
                 << upd.to_json_fields() << ","
                 << "\"port\":" << m_tcpPort << ","
                 << "\"recommended_codec\":\"" << json_escape(m_recommendedCodec) << "\","
+                << "\"pcvr_experimental\":" << (vrExp ? "true" : "false") << ","
+                << "\"vr_streaming\":" << (vrStreaming ? "true" : "false") << ","
+                << "\"vr_app_name\":\"" << json_escape(vrAppName) << "\","
+                << "\"vr_session_active\":" << (m_vrHost.is_session_active() ? "true" : "false") << ","
                 << "\"usb_wired\":" << (usbWired ? "true" : "false") << ","
                 << "\"addresses\":" << ipv4_list_to_json(addrs) << ","
                 << "\"requires_pair\":true}";
@@ -782,9 +817,589 @@ private:
         }
     }
 
+    void handle_vr_stream_session(SOCKET s, const std::string& target, const std::string& clientIp,
+                                  const std::string& authToken, bool reqAesGcm, bool reqProtoV2) {
+        if (!pcvr_experimental_enabled()) {
+            send_http_json(s, 403, "Forbidden", "{\"ok\":false,\"error\":\"pcvr_experimental_disabled\"}");
+            return;
+        }
+
+        const int tierReq = std::clamp(std::atoi(get_query_param(target, "tier").c_str()), 0, 3);
+        const std::string lumStr = get_query_param(target, "luminance");
+        const float lumReq = lumStr.empty() ? 1.0f : std::clamp(std::strtof(lumStr.c_str(), nullptr), 0.05f, 1.00f);
+        const int cutoutReq = std::clamp(std::atoi(get_query_param(target, "cutout").c_str()), 0, 2);
+        const bool testPatternReq = (get_query_param(target, "test_pattern") == "1" ||
+                                     ascii_lower_copy(get_query_param(target, "test_pattern")) == "true");
+        const std::string codecReq = get_query_param(target, "codec");
+        VideoCodecPref codecPref = codecReq.empty() ? VideoCodecPref::HEVC_10 : codec_pref_from_string(codecReq);
+        const int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
+        const uint32_t bitrate = (brReq >= 4000000 && brReq <= 120000000) ? static_cast<uint32_t>(brReq) : 36000000u;
+
+        VrRuntimeConfig initCfg{};
+        initCfg.qualityTier = vr_quality_tier_from_u32(static_cast<uint32_t>(tierReq));
+        initCfg.vrLuminance = lumReq;
+        initCfg.cutoutMode = static_cast<uint32_t>(cutoutReq);
+        initCfg.testPattern = testPatternReq;
+        m_vrHost.update_runtime_config(initCfg);
+        uint64_t vrSessionGen = 0ULL;
+        if (!m_vrHost.start_session(initCfg.qualityTier, &vrSessionGen)) {
+            send_http_json(s, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"vr_session_start_failed\"}");
+            return;
+        }
+
+        struct VrSessionStopGuard {
+            VrHostController* host;
+            uint64_t sessionGen;
+            ~VrSessionStopGuard() {
+                if (host) {
+                    host->stop_session(sessionGen);
+                }
+            }
+        } vrStopGuard{ &m_vrHost, vrSessionGen };
+        m_vrHost.start_pc_keyboard_hook();
+
+        uint64_t udpKey = 0;
+        fill_crypto_random(&udpKey, sizeof(udpKey));
+        if (udpKey == 0) udpKey = 0x565244324B5831ULL;
+
+        std::string encNonceHex;
+        std::array<uint8_t, 32> aesKey{};
+        bool encEnabled = false;
+        bool useProtoV2 = false;
+        V2SessionCiphers tcpV2;
+        if (reqAesGcm && !authToken.empty()) {
+            encNonceHex = random_hex(16);
+            if (derive_input_aes256_key(authToken, encNonceHex, aesKey)) {
+                encEnabled = true;
+                if (reqProtoV2 && tcpV2.init(authToken, encNonceHex, D2X_DIR_C2H)) {
+                    useProtoV2 = true;
+                }
+            }
+        }
+
+        std::ostringstream okHdrOss;
+        okHdrOss << "HTTP/1.1 200 OK\r\n"
+                 << "Content-Type: application/x-desk2xr-vr\r\n"
+                 << "Cache-Control: no-cache\r\n"
+                 << "X-Desk2XR-Tcp-Input: 1\r\n"
+                 << "X-Desk2XR-Udp-Input: " << m_udpPort << ","
+                 << std::hex << std::setw(16) << std::setfill('0') << udpKey << std::dec << "\r\n"
+                 << "X-Desk2XR-Vr-Stream: 1\r\n";
+        if (encEnabled) {
+            okHdrOss << "X-Desk2XR-Input-Nonce: " << encNonceHex << "\r\n";
+        }
+        if (useProtoV2) {
+            okHdrOss << "X-Desk2XR-Proto: 2\r\n";
+        }
+        okHdrOss << "\r\n";
+        const std::string okHdrStr = okHdrOss.str();
+        if (!send_all(s, okHdrStr.data(), okHdrStr.size())) {
+            std::fill(aesKey.begin(), aesKey.end(), 0);
+            return;
+        }
+
+        int nodelay = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        DWORD sndTimeout = 4000;
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeout), sizeof(sndTimeout));
+
+        std::atomic<bool> sessionAlive{ true };
+        std::atomic<bool> forceIdr{ true };
+        std::atomic<bool> clientFocused{ true };
+        std::atomic<bool> cursorLocked{ false };
+        std::atomic<bool> dynamicContent{ true };
+        auto udpTarget = std::make_shared<UdpStreamTarget>();
+        udpTarget->key = udpKey;
+        udpTarget->authToken = authToken;
+        udpTarget->useProtoV2.store(useProtoV2, std::memory_order_relaxed);
+        udpTarget->streamSessionId = m_nextStreamSessionId.fetch_add(1, std::memory_order_relaxed);
+        if (encEnabled) {
+            std::lock_guard<std::mutex> clk(udpTarget->udpCryptoMtx);
+            if (udpTarget->udpCipher.init(aesKey)) {
+                udpTarget->encEnabled = true;
+            }
+            if (useProtoV2) {
+                udpTarget->udpV2.init(authToken, encNonceHex, D2X_DIR_C2H);
+            }
+        }
+        std::fill(aesKey.begin(), aesKey.end(), 0);
+
+        const std::string streamKey = clientIp + "|vr|main";
+        {
+            std::lock_guard<std::mutex> lk(m_sessionsMutex);
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientFocused, &cursorLocked, udpTarget, nullptr, &dynamicContent });
+        }
+        struct ActiveStreamGuard {
+            Desk2XRHostServer* self;
+            std::string key;
+            std::atomic<bool>* alive;
+            ~ActiveStreamGuard() {
+                if (!self) return;
+                std::lock_guard<std::mutex> lk(self->m_sessionsMutex);
+                self->m_activeStreams.erase(
+                    std::remove_if(self->m_activeStreams.begin(), self->m_activeStreams.end(),
+                        [&](const ActiveStream& a) { return a.key == key && a.alive == alive; }),
+                    self->m_activeStreams.end());
+            }
+        } activeGuard{ this, streamKey, &sessionAlive };
+
+        std::thread ctrlThread([&]() {
+            DWORD rcvTimeout = 200;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+            while (sessionAlive.load(std::memory_order_acquire) && !m_stop.load(std::memory_order_acquire)) {
+                uint32_t magic = 0;
+                int n = recv(s, reinterpret_cast<char*>(&magic), sizeof(magic), 0);
+                if (n == SOCKET_ERROR) {
+                    int err = WSAGetLastError();
+                    if (err == WSAETIMEDOUT) continue;
+                    sessionAlive.store(false, std::memory_order_release);
+                    break;
+                }
+                if (n <= 0) {
+                    sessionAlive.store(false, std::memory_order_release);
+                    break;
+                }
+                if (n < static_cast<int>(sizeof(magic))) {
+                    if (!recv_exact(s, reinterpret_cast<uint8_t*>(&magic) + n, sizeof(magic) - static_cast<size_t>(n))) {
+                        sessionAlive.store(false, std::memory_order_release);
+                        break;
+                    }
+                }
+                if (magic == KDE2_MAGIC && useProtoV2) {
+                    Kde2Header k2h{};
+                    k2h.magic = magic;
+                    if (!recv_exact(s, reinterpret_cast<uint8_t*>(&k2h) + sizeof(magic), sizeof(Kde2Header) - sizeof(magic))) {
+                        sessionAlive.store(false, std::memory_order_release);
+                        break;
+                    }
+                    if (k2h.ver != D2X_PROTO_VER_2 || k2h.payload_len > D2X_V2_MAX_PAYLOAD) {
+                        sessionAlive.store(false, std::memory_order_release);
+                        break;
+                    }
+                    std::vector<uint8_t> ctAndTag(static_cast<size_t>(k2h.payload_len) + 16u);
+                    if (!recv_exact(s, ctAndTag.data(), ctAndTag.size())) {
+                        sessionAlive.store(false, std::memory_order_release);
+                        break;
+                    }
+                    if (auto* ch = tcpV2.channel(k2h.chan)) {
+                        std::vector<uint8_t> plain;
+                        if (ch->decrypt_kde2(k2h, ctAndTag.data(), ctAndTag.data() + k2h.payload_len, plain)) {
+                            if (k2h.chan == D2X_CHAN_CONTROL &&
+                                k2h.type == D2X_TYPE_CTRL_VR_HMD_HAND_POSE &&
+                                plain.size() == sizeof(D2xVrHmdPosePayload)) {
+                                D2xVrHmdPosePayload vp{};
+                                std::memcpy(&vp, plain.data(), sizeof(vp));
+                                m_vrHost.update_hmd_pose(
+                                    vp.pose_seq, vp.hmd_pos, vp.hmd_quat, vp.hmd_ang_vel, vp.hmd_lin_vel);
+                            } else if (k2h.chan == D2X_CHAN_CONTROL &&
+                                       k2h.type == D2X_TYPE_CTRL_VR_INPUT_STATE) {
+                                if (plain.size() == sizeof(VrHandSkeletonWirePayload)) {
+                                    VrHandSkeletonWirePayload wp{};
+                                    std::memcpy(&wp, plain.data(), sizeof(wp));
+                                    VrControllerState cs{};
+                                    cs.valid = wp.valid ? 1u : 0u;
+                                    std::memcpy(cs.aimPose, wp.aimPose, sizeof(cs.aimPose));
+                                    std::memcpy(cs.gripPose, wp.gripPose, sizeof(cs.gripPose));
+                                    cs.triggerVal = wp.triggerVal;
+                                    cs.gripVal = wp.gripVal;
+                                    cs.thumbstick[0] = wp.thumbstick[0];
+                                    cs.thumbstick[1] = wp.thumbstick[1];
+                                    cs.buttonsMask = wp.buttonsMask;
+                                    cs.handConfidence = wp.handConfidence;
+                                    cs.bonesValid = static_cast<uint32_t>(wp.flags & (kVrBoneFlagBonesValid | kVrBoneFlagSystemRayValid | kVrBoneFlagRawPose | kVrBoneFlagFingerAngles));
+                                    if ((cs.bonesValid & kVrBoneFlagFingerAngles) != 0u) {
+                                        vr_unpack_finger_angles(wp.bones, cs.fingerAngles);
+                                    } else if ((cs.bonesValid & kVrBoneFlagBonesValid) != 0u) {
+                                        for (uint32_t bi = 0; bi < kVrHandBoneCount; ++bi) {
+                                            vr_unpack_compact_bone(wp.bones[bi], cs.bones[bi]);
+                                        }
+                                    }
+                                    m_vrHost.update_controller_input(wp.side, cs);
+                                } else if (plain.size() == sizeof(D2xVrInputStatePayload)) {
+                                    D2xVrInputStatePayload ip{};
+                                    std::memcpy(&ip, plain.data(), sizeof(ip));
+                                    VrControllerState cs{};
+                                    cs.valid = 1u;
+                                    std::memcpy(cs.aimPose, ip.aim_pose, sizeof(cs.aimPose));
+                                    std::memcpy(cs.gripPose, ip.grip_pose, sizeof(cs.gripPose));
+                                    cs.triggerVal = ip.trigger_val;
+                                    cs.gripVal = ip.grip_val;
+                                    cs.thumbstick[0] = ip.thumbstick[0];
+                                    cs.thumbstick[1] = ip.thumbstick[1];
+                                    cs.buttonsMask = ip.buttons_mask;
+                                    cs.handConfidence = ip.hand_confidence;
+                                    m_vrHost.update_controller_input(ip.side, cs);
+                                } else if (plain.size() == sizeof(VrKeyEventWirePayload)) {
+                                    VrKeyEventWirePayload kp{};
+                                    std::memcpy(&kp, plain.data(), sizeof(kp));
+                                    m_vrHost.on_pc_key_for_vr(kp.vk, kp.down != 0u, 0ULL, (kp.flags & kVrKeyFlagExtended) != 0u);
+                                } else if (plain.size() == sizeof(VrTurnImpulseWirePayload)) {
+                                    VrTurnImpulseWirePayload tp{};
+                                    std::memcpy(&tp, plain.data(), sizeof(tp));
+                                    if (tp.magic == kVrTurnImpulseMagic) {
+                                        m_vrHost.on_pc_turn_delta_for_vr(tp.dx, tp.dy);
+                                    }
+                                }
+                            } else if (k2h.chan == D2X_CHAN_CONTROL &&
+                                       k2h.type == D2X_TYPE_CTRL_VR_SESSION_CONFIG &&
+                                       plain.size() == sizeof(D2xVrSessionConfigPayload)) {
+                                D2xVrSessionConfigPayload vc{};
+                                std::memcpy(&vc, plain.data(), sizeof(vc));
+                                VrRuntimeConfig nextCfg = m_vrHost.runtime_config();
+                                nextCfg.qualityTier = vr_quality_tier_from_u32(vc.quality_tier);
+                                nextCfg.cutoutMode = std::min<uint32_t>(vc.cutout_mode, 2u);
+                                nextCfg.testPattern = (vc.test_pattern != 0u);
+                                nextCfg.danceLock = (vc.dance_lock != 0u);
+                                nextCfg.vrLuminance = std::clamp(vc.vr_luminance, 0.05f, 1.00f);
+                                m_vrHost.update_runtime_config(nextCfg);
+                                if ((vc.reserved & kVrCfgFlagFocusedValid) != 0u) {
+                                    m_vrHost.set_vr_focused((vc.reserved & kVrCfgFlagFocusedValue) != 0u);
+                                }
+                                if ((vc.reserved & kVrCfgFlagMicMutedValid) != 0u) {
+                                    m_vrHost.set_mic_muted((vc.reserved & kVrCfgFlagMicMutedValue) != 0u);
+                                }
+                                if ((vc.reserved & kVrCfgFlagTextModeValid) != 0u) {
+                                    m_vrHost.set_vr_text_mode((vc.reserved & kVrCfgFlagTextModeValue) != 0u);
+                                }
+                                forceIdr.store(true, std::memory_order_release);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (magic == KDI1_MAGIC) {
+                    KdiPacket pkt{};
+                    pkt.magic = magic;
+                    if (!recv_exact(s, reinterpret_cast<uint8_t*>(&pkt) + sizeof(magic), sizeof(KdiPacket) - sizeof(magic))) {
+                        sessionAlive.store(false, std::memory_order_release);
+                        break;
+                    }
+                    if (pkt.cmd == KDI_CMD_REQUEST_IDR) {
+                        forceIdr.store(true, std::memory_order_release);
+                    }
+                    continue;
+                }
+                sessionAlive.store(false, std::memory_order_release);
+                break;
+            }
+        });
+
+        struct SharedTexEntry {
+            winrt::com_ptr<ID3D11Texture2D> tex;
+        };
+
+        winrt::com_ptr<ID3D11Device> d3dDev;
+        winrt::com_ptr<ID3D11DeviceContext> d3dCtx;
+        UINT d3dFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hrD3d = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, d3dFlags,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            d3dDev.put(), &obtained, d3dCtx.put());
+
+        VrSbsGpuProcessor sbsProc;
+        std::unordered_map<uint64_t, SharedTexEntry> sharedTexCache;
+        VideoEncoderNVENC nvenc;
+        VideoEncoderMF mfenc;
+        bool useNvenc = false;
+
+        auto openCachedShared = [&](uint64_t hVal) -> SharedTexEntry* {
+            if (hVal == 0 || !d3dDev) return nullptr;
+            auto it = sharedTexCache.find(hVal);
+            if (it != sharedTexCache.end()) return &it->second;
+            SharedTexEntry entry;
+            HANDLE rawH = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(hVal));
+            HRESULT hr = d3dDev->OpenSharedResource(rawH, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(entry.tex.put()));
+            if (FAILED(hr) || !entry.tex) return nullptr;
+            if (sharedTexCache.size() > 24) {
+                sbsProc.clear_srv_cache();
+                sharedTexCache.clear();
+            }
+            auto [insIt, ok] = sharedTexCache.emplace(hVal, std::move(entry));
+            return ok ? &insIt->second : nullptr;
+        };
+
+        auto initVrEncoder = [&](const VrQualityTierSpec& spec) -> bool {
+            nvenc.shutdown();
+            mfenc.shutdown();
+            useNvenc = false;
+            if (!d3dDev || !d3dCtx) return false;
+            if (nvenc.init(d3dDev.get(), d3dCtx.get(), spec.sbsWidth, spec.sbsHeight, spec.fps, bitrate, codecPref, spec.sbsWidth)) {
+                useNvenc = true;
+                DESK2XR_LOG_INFO("[vr] Encoder initialized: %s (%ux%u @ %ufps)",
+                                 nvenc.encoder_name().c_str(), spec.sbsWidth, spec.sbsHeight, spec.fps);
+                return true;
+            }
+            if (mfenc.init(d3dDev.get(), d3dCtx.get(), spec.sbsWidth, spec.sbsHeight, spec.fps, bitrate, codecPref, nullptr, spec.sbsWidth)) {
+                useNvenc = false;
+                DESK2XR_LOG_INFO("[vr] Encoder initialized: %s (%ux%u @ %ufps)",
+                                 mfenc.encoder_name().c_str(), spec.sbsWidth, spec.sbsHeight, spec.fps);
+                return true;
+            }
+            return false;
+        };
+
+        VrRuntimeConfig activeCfg = m_vrHost.runtime_config();
+        VrQualityTierSpec activeSpec = vr_quality_tier_spec(activeCfg.qualityTier);
+        bool pipelineReady = SUCCEEDED(hrD3d) && d3dDev && d3dCtx &&
+                             sbsProc.init(d3dDev.get(), d3dCtx.get()) &&
+                             initVrEncoder(activeSpec);
+        if (!pipelineReady) {
+            DESK2XR_LOG_ERR("[vr] Failed to initialize D3D11/VrSbsGpuProcessor/encoder (hr=0x%08lX)",
+                            static_cast<unsigned long>(hrD3d));
+            sessionAlive.store(false, std::memory_order_release);
+        }
+
+        uint32_t frameId = 0;
+        uint64_t lastPresentSeq = 0;
+        bool pendingResChanged = true;
+        bool loggedFirstSteamVrFrame = false;
+        auto lastPerfLogAt = std::chrono::steady_clock::now();
+        uint32_t perfFrames = 0;
+        uint64_t perfBytes = 0;
+        uint32_t lastComposedLayers = 0;
+        const std::string codecLogName = codecReq.empty() ? "hevc10" : codecReq;
+        try {
+        while (pipelineReady && sessionAlive.load(std::memory_order_acquire) && !m_stop.load(std::memory_order_acquire)) {
+            VrRuntimeConfig curCfg = m_vrHost.runtime_config();
+            if (curCfg.qualityTier != activeCfg.qualityTier) {
+                activeCfg.qualityTier = curCfg.qualityTier;
+                activeSpec = vr_quality_tier_spec(activeCfg.qualityTier);
+                if (!initVrEncoder(activeSpec)) {
+                    break;
+                }
+                pendingResChanged = true;
+                forceIdr.store(true, std::memory_order_release);
+            }
+            activeCfg = curCfg;
+
+            const uint32_t frameBudgetMs = std::max<uint32_t>(8u, 1000u / std::max<uint32_t>(30u, activeSpec.fps));
+            VrIpcPresentPayload present{};
+            uint64_t newPresentSeq = lastPresentSeq;
+            const bool gotPresent = !activeCfg.testPattern &&
+                                    m_vrHost.wait_for_present(lastPresentSeq, 100u, present, newPresentSeq);
+            if (gotPresent) {
+                lastPresentSeq = newPresentSeq;
+            }
+
+            const VrStateSlot st = m_vrHost.latest_state();
+            ID3D11Texture2D* sbsTex = nullptr;
+            bool usedTestPattern = false;
+            uint32_t composeLayerCount = 0;
+            ID3D11Texture2D* firstLayerSrcTex = nullptr;
+
+            if (activeCfg.testPattern) {
+                usedTestPattern = true;
+                lastComposedLayers = 0u;
+                sbsTex = sbsProc.render_test_pattern_sbs(
+                    activeSpec.sbsWidth, activeSpec.sbsHeight,
+                    activeCfg.vrLuminance, activeCfg.cutoutMode,
+                    &st.hmdPose[3], frameId);
+                std::this_thread::sleep_for(std::chrono::milliseconds(frameBudgetMs));
+            } else if (gotPresent && (present.layerCount > 0u || (present.leftHandle != 0 && present.rightHandle != 0))) {
+                // Swap textures are D3D11_RESOURCE_MISC_SHARED (no keyed mutex); vr_driver_dll.cpp owns syncTexture synchronization.
+                VrSbsLayerInput layerInputs[kVrMaxSubmitLayers]{};
+                if (present.layerCount > 0u) {
+                    const uint32_t n = std::min<uint32_t>(present.layerCount, kVrMaxSubmitLayers);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const auto& lp = present.layers[i];
+                        if (lp.leftHandle == 0 || lp.rightHandle == 0) continue;
+                        SharedTexEntry* le = openCachedShared(lp.leftHandle);
+                        SharedTexEntry* re = openCachedShared(lp.rightHandle);
+                        if (le && re && le->tex && re->tex) {
+                            auto& dst = layerInputs[composeLayerCount++];
+                            dst.leftTex = le->tex.get();
+                            dst.rightTex = re->tex.get();
+                            std::memcpy(dst.leftBounds, lp.leftBounds, sizeof(dst.leftBounds));
+                            std::memcpy(dst.rightBounds, lp.rightBounds, sizeof(dst.rightBounds));
+                        }
+                    }
+                } else {
+                    SharedTexEntry* le = openCachedShared(present.leftHandle);
+                    SharedTexEntry* re = openCachedShared(present.rightHandle);
+                    if (le && re && le->tex && re->tex) {
+                        auto& dst = layerInputs[composeLayerCount++];
+                        dst.leftTex = le->tex.get();
+                        dst.rightTex = re->tex.get();
+                    }
+                }
+                if (composeLayerCount > 0u) {
+                    firstLayerSrcTex = layerInputs[0].leftTex;
+                    sbsTex = sbsProc.compose_sbs_layers(
+                        layerInputs, composeLayerCount,
+                        activeSpec.sbsWidth, activeSpec.sbsHeight,
+                        activeCfg.vrLuminance, activeCfg.cutoutMode);
+                    lastComposedLayers = composeLayerCount;
+                    if (sbsTex && !loggedFirstSteamVrFrame) {
+                        loggedFirstSteamVrFrame = true;
+                        D3D11_TEXTURE2D_DESC srcDesc{};
+                        if (firstLayerSrcTex) firstLayerSrcTex->GetDesc(&srcDesc);
+                        unsigned avgR = 0, avgG = 0, avgB = 0;
+                        D3D11_TEXTURE2D_DESC stDesc{};
+                        stDesc.Width = 16u;
+                        stDesc.Height = 16u;
+                        stDesc.MipLevels = 1u;
+                        stDesc.ArraySize = 1u;
+                        stDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        stDesc.SampleDesc.Count = 1u;
+                        stDesc.Usage = D3D11_USAGE_STAGING;
+                        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        winrt::com_ptr<ID3D11Texture2D> sampleTex;
+                        if (SUCCEEDED(d3dDev->CreateTexture2D(&stDesc, nullptr, sampleTex.put())) && sampleTex) {
+                            const UINT sx = (activeSpec.sbsWidth >= 64u) ? (activeSpec.sbsWidth / 4u - 8u) : 0u;
+                            const UINT sy = (activeSpec.sbsHeight >= 32u) ? (activeSpec.sbsHeight / 2u - 8u) : 0u;
+                            D3D11_BOX box{ sx, sy, 0u, sx + 16u, sy + 16u, 1u };
+                            d3dCtx->CopySubresourceRegion(sampleTex.get(), 0u, 0u, 0u, 0u, sbsTex, 0u, &box);
+                            D3D11_MAPPED_SUBRESOURCE map{};
+                            if (SUCCEEDED(d3dCtx->Map(sampleTex.get(), 0u, D3D11_MAP_READ, 0u, &map))) {
+                                uint64_t sumR = 0, sumG = 0, sumB = 0;
+                                const uint8_t* base = static_cast<const uint8_t*>(map.pData);
+                                for (UINT y = 0; y < 16u; ++y) {
+                                    const uint8_t* row = base + static_cast<size_t>(y) * map.RowPitch;
+                                    for (UINT x = 0; x < 16u; ++x) {
+                                        sumB += row[x * 4u + 0u];
+                                        sumG += row[x * 4u + 1u];
+                                        sumR += row[x * 4u + 2u];
+                                    }
+                                }
+                                d3dCtx->Unmap(sampleTex.get(), 0u);
+                                avgR = static_cast<unsigned>(sumR / 256u);
+                                avgG = static_cast<unsigned>(sumG / 256u);
+                                avgB = static_cast<unsigned>(sumB / 256u);
+                            }
+                        }
+                        DESK2XR_LOG_INFO("[vr] First live SteamVR frame received (tier=%u, %ux%u, layers=%u, src=%ux%u fmt=%u, sample_rgb=%u,%u,%u, codec=%s)",
+                                         static_cast<unsigned>(activeSpec.tier),
+                                         activeSpec.sbsWidth, activeSpec.sbsHeight,
+                                         static_cast<unsigned>(composeLayerCount),
+                                         srcDesc.Width, srcDesc.Height,
+                                         static_cast<unsigned>(srcDesc.Format),
+                                         avgR, avgG, avgB,
+                                         codecLogName.c_str());
+                    }
+                }
+            } else {
+                // Idle SteamVR: send lightweight keepalive header instead of strobing the test pattern.
+                KdvVrHeader ka{};
+                ka.magic = KDVR_MAGIC;
+                ka.flags = KDVR_FLAG_IDLE_KEEPALIVE;
+                ka.quality_tier = static_cast<uint8_t>(activeSpec.tier);
+                ka.pose_seq = st.poseSeq;
+                ka.pts_us = vr_monotonic_now_ns() / 1000ULL;
+                if (!send_all(s, &ka, sizeof(ka))) {
+                    sessionAlive.store(false, std::memory_order_release);
+                    break;
+                }
+                continue;
+            }
+
+            if (sbsTex) {
+                if (forceIdr.exchange(false, std::memory_order_acq_rel)) {
+                    if (useNvenc) nvenc.force_keyframe();
+                    else mfenc.force_keyframe();
+                }
+                const uint64_t ptsUs = vr_monotonic_now_ns() / 1000ULL;
+                EncodedFrame ef{};
+                const bool encOk = useNvenc
+                    ? nvenc.encode_bgra(sbsTex, activeSpec.sbsWidth, activeSpec.sbsHeight, ptsUs, ef)
+                    : mfenc.encode_bgra(sbsTex, activeSpec.sbsWidth, activeSpec.sbsHeight, ptsUs, ef);
+
+                if (encOk && !ef.data.empty()) {
+                    uint8_t codecId = 0u;
+                    if (ef.is_av1) codecId = 3u;
+                    else if (ef.is_hevc && ef.is_10bit) codecId = 2u;
+                    else if (ef.is_hevc) codecId = 1u;
+
+                    uint16_t flags = 0u;
+                    if (ef.is_keyframe) flags |= KDVR_FLAG_KEYFRAME;
+                    if (pendingResChanged) {
+                        flags |= KDVR_FLAG_RES_CHANGED;
+                        pendingResChanged = false;
+                    }
+                    if (usedTestPattern) flags |= KDVR_FLAG_TEST_PATTERN;
+
+                    KdvVrHeader hdr{};
+                    hdr.magic = KDVR_MAGIC;
+                    hdr.flags = flags;
+                    hdr.width = ef.width;
+                    hdr.height = ef.height;
+                    hdr.codec_id = codecId;
+                    hdr.quality_tier = static_cast<uint8_t>(activeSpec.tier);
+                    hdr.frame_id = ++frameId;
+                    hdr.pose_seq = gotPresent ? present.poseSeq : st.poseSeq;
+                    float renderedPos[3]{};
+                    float renderedQuat[4]{};
+                    if (gotPresent && vr_mat34_to_pose(present.hmdPoseMat34, renderedPos, renderedQuat)) {
+                        hdr.hmd_pos[0] = renderedPos[0];
+                        hdr.hmd_pos[1] = renderedPos[1];
+                        hdr.hmd_pos[2] = renderedPos[2];
+                        hdr.hmd_quat[0] = renderedQuat[0];
+                        hdr.hmd_quat[1] = renderedQuat[1];
+                        hdr.hmd_quat[2] = renderedQuat[2];
+                        hdr.hmd_quat[3] = renderedQuat[3];
+                    } else {
+                        hdr.hmd_quat[0] = st.hmdPose[3];
+                        hdr.hmd_quat[1] = st.hmdPose[4];
+                        hdr.hmd_quat[2] = st.hmdPose[5];
+                        hdr.hmd_quat[3] = st.hmdPose[6];
+                        hdr.hmd_pos[0] = st.hmdPose[0];
+                        hdr.hmd_pos[1] = st.hmdPose[1];
+                        hdr.hmd_pos[2] = st.hmdPose[2];
+                    }
+                    hdr.pts_us = ptsUs;
+                    hdr.payload_len = static_cast<uint32_t>(ef.data.size());
+
+                    if (!send_two_buffers(s, &hdr, sizeof(hdr), ef.data.data(), ef.data.size())) {
+                        sessionAlive.store(false, std::memory_order_release);
+                        break;
+                    }
+                    ++perfFrames;
+                    perfBytes += sizeof(hdr) + ef.data.size();
+                    const auto nowPerf = std::chrono::steady_clock::now();
+                    const double elapsedSec = std::chrono::duration<double>(nowPerf - lastPerfLogAt).count();
+                    if (elapsedSec >= 5.0) {
+                        const double fps = static_cast<double>(perfFrames) / elapsedSec;
+                        const double mbps = (static_cast<double>(perfBytes) * 8.0) / (elapsedSec * 1000000.0);
+                        DESK2XR_LOG_INFO("[vr] perf fps=%.1f mbps=%.2f layers=%u test_pattern=%u",
+                                         fps, mbps, static_cast<unsigned>(lastComposedLayers),
+                                         usedTestPattern ? 1u : 0u);
+                        lastPerfLogAt = nowPerf;
+                        perfFrames = 0;
+                        perfBytes = 0;
+                    }
+                }
+            }
+        }
+        } catch (const winrt::hresult_error& e) {
+            DESK2XR_LOG_ERR("[vr] stream hresult exception: hr=0x%08lX %s",
+                            static_cast<unsigned long>(e.code()),
+                            wide_to_utf8(e.message().c_str()).c_str());
+        } catch (const std::exception& e) {
+            DESK2XR_LOG_ERR("[vr] stream exception: %s", e.what());
+        } catch (...) {
+            DESK2XR_LOG_ERR("[vr] stream unknown exception");
+        }
+
+        sessionAlive.store(false, std::memory_order_release);
+        if (ctrlThread.joinable()) ctrlThread.join();
+
+        // Explicit teardown order: shared handles & GPU shader -> encoders -> D3D11 device.
+        sbsProc.shutdown();
+        sharedTexCache.clear();
+        nvenc.shutdown();
+        mfenc.shutdown();
+        d3dCtx = nullptr;
+        d3dDev = nullptr;
+    }
+
     void handle_stream_session(SOCKET s, const std::string& target, const std::string& clientIp,
                                const std::string& authToken = "", bool reqAesGcm = false, bool reqProtoV2 = false) {
         std::string type = get_query_param(target, "type");
+        if (type == "vr") {
+            handle_vr_stream_session(s, target, clientIp, authToken, reqAesGcm, reqProtoV2);
+            return;
+        }
         std::string id = url_decode_query_value(get_query_param(target, "id"));
         std::string shellMode = ascii_lower_copy(url_decode_query_value(get_query_param(target, "mode")));
         std::string codecReq = get_query_param(target, "codec");
@@ -1529,6 +2144,9 @@ private:
                 std::memcpy(&gp, plain.data(), sizeof(gp));
                 m_lastGamepadStreamId.store(streamSessionId, std::memory_order_relaxed);
                 m_gamepadCtrl.apply_snapshot(gp, std::chrono::steady_clock::now());
+                if (m_vrHost.is_session_active()) {
+                    m_vrHost.apply_gamepad_to_vr(gp);
+                }
             } else if (chan == D2X_CHAN_CONTROL &&
                        msgType == D2X_TYPE_CTRL_SET_WIN_H_HOOK &&
                        !plain.empty()) {
@@ -1566,6 +2184,9 @@ private:
                     m_touchInjector.cancel_session(streamSessionId);
                     udpTarget->relMouse.release_all();
                     lockCleared = streamCursorLocked.exchange(false, std::memory_order_acq_rel);
+                } else if (m_vrHost.is_session_active()) {
+                    // Focusing a desktop monitor/window immediately zeroes PCVR WASD inputs.
+                    m_vrHost.set_vr_focused(false);
                 }
                 bool prevFocused = false;
                 {
@@ -4045,6 +4666,7 @@ private:
     MdnsAdvertiser m_mdns;
     UsbBridgeWatcher m_usbBridge;
     TsBridgeSupervisor m_tsBridge;
+    VrHostController m_vrHost;
     WgcThumbnailManager m_thumbMgr;
     TouchInjector m_touchInjector;
     DeckModifierController m_deckCtrl;

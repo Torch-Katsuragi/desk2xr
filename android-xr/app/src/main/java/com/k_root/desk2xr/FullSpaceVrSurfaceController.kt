@@ -1,0 +1,1117 @@
+@file:OptIn(androidx.xr.scenecore.ExperimentalSurfaceEntityPixelDimensionsApi::class)
+
+package com.k_root.desk2xr
+
+import android.media.MediaCodec
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import android.view.Choreographer
+import android.view.KeyEvent
+import android.view.Surface
+import androidx.xr.arcore.ArDevice
+import androidx.xr.arcore.Hand
+import androidx.xr.runtime.Session
+import androidx.xr.runtime.math.FloatSize2d
+import androidx.xr.runtime.math.Pose
+import androidx.xr.runtime.math.Quaternion
+import androidx.xr.runtime.math.Vector3
+import androidx.xr.scenecore.InputEvent
+import androidx.xr.scenecore.InteractableComponent
+import androidx.xr.scenecore.Space
+import androidx.xr.scenecore.SurfaceEntity
+import androidx.xr.scenecore.scene
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.tan
+
+/**
+ * Manages a SceneCore Full Space SIDE_BY_SIDE SurfaceEntity receiving /stream?type=vr
+ * (zero-copy MediaCodec into SurfaceEntity.surface) as a background layer behind
+ * floating PanelEntity desktop windows.
+ *
+ * Each decoded video frame is anchored in ActivitySpace at the EXACT pose that rendered
+ * that frame (matched by presentationTimeUs -> KdvVrHeader mHmdPose), allowing the
+ * headset compositor / spatial coprocessor to perform native ATW reprojection across
+ * the overscanned quad without anti-ATW dragging or snap-back wobble.
+ */
+internal object FullSpaceVrSurfaceController {
+    private const val TAG = "Desk2XR-VrSurface"
+    private const val HEADER_BYTES = 64
+    private const val QUAD_DISTANCE_M = 6.0f
+    private const val OVERSCAN_SCALE = 1.12f
+    private const val EYE_ASPECT = 1.6f // 16:10 optical panel aspect
+    private const val DIAGONAL_FOV_DEG = 70.0
+    private const val PTS_RING_SIZE = 64
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val active = AtomicBoolean(false)
+
+    @Volatile
+    private var surfaceEntity: SurfaceEntity? = null
+    @Volatile
+    private var surfaceInteractable: InteractableComponent? = null
+    @Volatile
+    private var poseBridge: FullSpaceVrPoseBridge? = null
+    @Volatile
+    private var currentSocket: Socket? = null
+    @Volatile
+    private var streamThread: Thread? = null
+    @Volatile
+    private var lastStatus: String = "idle"
+    @Volatile
+    private var currentConfig = RuntimeVrCfg()
+    @Volatile
+    private var onStoppedCallback: (() -> Unit)? = null
+    @Volatile
+    private var onVrEscapePressedCallback: (() -> Unit)? = null
+    @Volatile
+    private var onVrVSyncTickCallback: (() -> Unit)? = null
+    @Volatile
+    private var vrEscapeHeld: Boolean = false
+    @Volatile
+    private var vrVisualHidden: Boolean = false
+    private val poseOkCount = AtomicInteger(0)
+    private val poseNullCount = AtomicInteger(0)
+    private val metaHitCount = AtomicInteger(0)
+    private val statsDecFramesAtomic = AtomicInteger(0)
+    private val statsDroppedFramesAtomic = AtomicInteger(0)
+    private val maxErrMdeg = AtomicInteger(0)
+    private val inputEventLogCount = AtomicInteger(0)
+    private val decoderLock = Any()
+    private var pendingFrame: PendingDecodedFrame? = null
+    @Volatile
+    private var activeDecoder: MediaCodec? = null
+    @Volatile
+    private var choreographerCallback: Choreographer.FrameCallback? = null
+    @Volatile
+    private var activePercToActProvider: ((Pose) -> Pose?)? = null
+    @Volatile
+    private var activeHeadActProvider: (() -> Pose?)? = null
+    @Volatile
+    private var activeMpuProvider: (() -> Float)? = null
+
+    private data class PendingDecodedFrame(
+        val outIdx: Int,
+        val ptsUs: Long,
+        val meta: FrameRenderMeta?,
+        val decoder: MediaCodec,
+    )
+
+    private data class RuntimeVrCfg(
+        val qualityTier: Int = MonitorControlPrefs.PCVR_TIER_STANDARD,
+        val vrLuminance: Float = 1.0f,
+        val cutoutMode: Int = MonitorControlPrefs.PCVR_CUTOUT_OFF,
+        val testPattern: Boolean = false,
+        val danceLock: Boolean = false,
+        val vrFocused: Boolean = true,
+        val micMuted: Boolean = true, // safe default
+        val seatedMode: Boolean = true, // seated default
+        val vrTextMode: Boolean = false,
+        val handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+    )
+
+    private data class FrameRenderMeta(
+        val ptsUs: Long,
+        val poseSeq: Int,
+        val vrPos: Vector3,
+        val vrQuat: Quaternion,
+        val isTestPattern: Boolean,
+    )
+
+    fun isActive(): Boolean = active.get()
+    fun isVrFocused(): Boolean = active.get() && currentConfig.vrFocused
+    fun isVrTextMode(): Boolean = active.get() && currentConfig.vrTextMode
+    fun isVrVisualHidden(): Boolean = active.get() && vrVisualHidden
+    fun statusText(): String = lastStatus
+
+    fun getStickGuideState(side: Int): FullSpaceVrHandInputMapper.StickGuideState? =
+        if (active.get()) poseBridge?.getStickGuideState(side) else null
+
+    fun setVrVisualHidden(hidden: Boolean) {
+        if (!active.get()) {
+            vrVisualHidden = false
+            return
+        }
+        if (vrVisualHidden == hidden) return
+        vrVisualHidden = hidden
+        val ent = surfaceEntity
+        if (ent != null) {
+            val applyVis = Runnable {
+                if (surfaceEntity === ent) {
+                    runCatching { ent.setEnabled(!hidden) }
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                applyVis.run()
+            } else {
+                mainHandler.post(applyVis)
+            }
+        }
+        Log.i(TAG, "VR Surface visual hidden=$hidden")
+    }
+
+    fun sendVrKeyEvent(vk: Int, down: Boolean, isExt: Boolean = false) {
+        if (vk == 0x1B) {
+            if (down) {
+                if (!vrEscapeHeld && !currentConfig.vrTextMode) {
+                    vrEscapeHeld = true
+                    onVrEscapePressedCallback?.invoke()
+                }
+            } else {
+                vrEscapeHeld = false
+            }
+        }
+        poseBridge?.sendVrKeyEvent(vk, down, isExt)
+    }
+
+    fun sendVrTurnDelta(dx: Int, dy: Int) {
+        poseBridge?.sendVrTurnDelta(dx, dy)
+    }
+
+    fun androidKeyCodeToWinVk(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_W -> 0x57
+        KeyEvent.KEYCODE_A -> 0x41
+        KeyEvent.KEYCODE_S -> 0x53
+        KeyEvent.KEYCODE_D -> 0x44
+        KeyEvent.KEYCODE_Q -> 0x51
+        KeyEvent.KEYCODE_E -> 0x45
+        KeyEvent.KEYCODE_R -> 0x52
+        KeyEvent.KEYCODE_C -> 0x43
+        KeyEvent.KEYCODE_Z -> 0x5A
+        KeyEvent.KEYCODE_M -> 0x4D
+        KeyEvent.KEYCODE_V -> 0x56
+        KeyEvent.KEYCODE_SPACE -> 0x20
+        KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+        KeyEvent.KEYCODE_ESCAPE -> 0x1B
+        KeyEvent.KEYCODE_TAB -> 0x09
+        KeyEvent.KEYCODE_ENTER -> 0x0D
+        else -> 0
+    }
+
+    fun start(
+        session: Session,
+        arDeviceProvider: () -> ArDevice?,
+        headPoseInActivitySpaceProvider: () -> Pose?,
+        perceptionToActivitySpaceProvider: (Pose) -> Pose?,
+        activityToPerceptionSpaceProvider: (Pose) -> Pose?,
+        metersPerUnitProvider: () -> Float,
+        leftHandProvider: () -> Hand.State?,
+        rightHandProvider: () -> Hand.State?,
+        hostIp: String,
+        hostPort: Int,
+        authToken: String,
+        isUsbWired: Boolean,
+        qualityTier: Int,
+        vrLuminance: Float,
+        cutoutMode: Int,
+        testPattern: Boolean = false,
+        danceLock: Boolean = false,
+        micMuted: Boolean = true,
+        seatedMode: Boolean = true,
+        handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+        codec: String = "hevc",
+        onVrBackgroundTapped: (() -> Unit)? = null,
+        onVrSurfaceHoverChanged: ((Boolean) -> Unit)? = null,
+        onVrEscapePressed: (() -> Unit)? = null,
+        onVrVSyncTick: (() -> Unit)? = null,
+        onStatusChanged: ((String) -> Unit)? = null,
+        onStopped: (() -> Unit)? = null,
+    ) {
+        stop()
+        if (!active.compareAndSet(false, true)) return
+        onStoppedCallback = onStopped
+        onVrEscapePressedCallback = onVrEscapePressed
+        onVrVSyncTickCallback = onVrVSyncTick
+        vrEscapeHeld = false
+        vrVisualHidden = false
+        currentConfig = RuntimeVrCfg(
+            qualityTier = qualityTier.coerceIn(0, 3),
+            vrLuminance = vrLuminance.coerceIn(0.05f, 1.00f),
+            cutoutMode = cutoutMode.coerceIn(0, 2),
+            testPattern = testPattern,
+            danceLock = danceLock,
+            vrFocused = true,
+            micMuted = micMuted,
+            seatedMode = seatedMode,
+            handAimMode = handAimMode.coerceIn(0, 2),
+        )
+        AudioBridge.pcvrMicMutedGate = micMuted
+        notifyStatus("connecting", onStatusChanged)
+
+        val mpu = metersPerUnitProvider().takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
+        val (quadWMeters, quadHMeters) = computeOverscanQuadMeters()
+        val quadWUnits = quadWMeters / mpu
+        val quadHUnits = quadHMeters / mpu
+        val distUnits = QUAD_DISTANCE_M / mpu
+        val initialPose = computeHeadLockedPose(headPoseInActivitySpaceProvider(), distUnits)
+
+        val createdEntity = try {
+            SurfaceEntity.create(
+                session = session,
+                pose = initialPose,
+                shape = SurfaceEntity.Shape.Quad(FloatSize2d(quadWUnits, quadHUnits)),
+                stereoMode = SurfaceEntity.StereoMode.SIDE_BY_SIDE,
+                mediaBlendingMode = SurfaceEntity.MediaBlendingMode.OPAQUE,
+                superSampling = SurfaceEntity.SuperSampling.NONE,
+                surfaceProtection = SurfaceEntity.SurfaceProtection.NONE,
+                parent = session.scene.activitySpace,
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "SurfaceEntity.create failed: ${t.message}", t)
+            active.set(false)
+            fireOnStoppedOnce()
+            notifyStatus("error: ${t.message}", onStatusChanged)
+            return
+        }
+        Log.i(TAG, "SurfaceEntity created (OPAQUE, ATW-anchored, seated=$seatedMode) mpu=$mpu dist=$distUnits quad=${quadWUnits}x${quadHUnits}")
+        surfaceEntity = createdEntity
+        val leftPinching = BooleanArray(1)
+        val rightPinching = BooleanArray(1)
+        val mainExecutor = java.util.concurrent.Executor { r -> mainHandler.post(r) }
+        val interactable = runCatching {
+            InteractableComponent.create(
+                session = session,
+                executor = mainExecutor,
+                inputEventListener = { xrEv ->
+                    val side = if (xrEv.pointerType == InputEvent.Pointer.LEFT) 0 else 1
+                    val pinArr = if (side == 0) leftPinching else rightPinching
+                    val ox = xrEv.origin.x; val oy = xrEv.origin.y; val oz = xrEv.origin.z
+                    val dx = xrEv.direction.x; val dy = xrEv.direction.y; val dz = xrEv.direction.z
+                    if (ox.isFinite() && oy.isFinite() && oz.isFinite() &&
+                        dx.isFinite() && dy.isFinite() && dz.isFinite()
+                    ) {
+                        val hitPos = xrEv.hitInfoList.firstOrNull()?.hitPosition
+                        val logIdx = inputEventLogCount.incrementAndGet()
+                        if (logIdx <= 5) {
+                            val hitStr = if (hitPos != null && hitPos.x.isFinite() && hitPos.y.isFinite() && hitPos.z.isFinite()) {
+                                " hit=(${"%.3f".format(hitPos.x)},${"%.3f".format(hitPos.y)},${"%.3f".format(hitPos.z)})"
+                            } else {
+                                ""
+                            }
+                            Log.i(TAG, "SurfaceEntity InputEvent #$logIdx side=$side action=${xrEv.action} " +
+                                "orig=(${"%.3f".format(ox)},${"%.3f".format(oy)},${"%.3f".format(oz)}) " +
+                                "dir=(${"%.3f".format(dx)},${"%.3f".format(dy)},${"%.3f".format(dz)})$hitStr")
+                        }
+                        val actAimPose = Pose(xrEv.origin, quatFromForward(xrEv.direction))
+                        val percAimPose = runCatching { activityToPerceptionSpaceProvider(actAimPose) }.getOrNull()
+                        val nowUp = SystemClock.uptimeMillis()
+                        when (xrEv.action) {
+                            InputEvent.Action.DOWN -> {
+                                pinArr[0] = true
+                                if (!FullSpaceSessionController.shouldSuppressBareHandPanelClickForPalmGesture(nowUp)) {
+                                    Log.i(TAG, "SurfaceEntity InputEvent DOWN side=$side -> focus VR")
+                                    onVrBackgroundTapped?.invoke()
+                                }
+                                if (percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(side, percAimPose, true, nowUp)
+                                }
+                                onVrSurfaceHoverChanged?.invoke(true)
+                            }
+                            InputEvent.Action.MOVE -> {
+                                if (percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(side, percAimPose, pinArr[0], nowUp)
+                                }
+                                onVrSurfaceHoverChanged?.invoke(true)
+                            }
+                            InputEvent.Action.UP, InputEvent.Action.CANCEL -> {
+                                pinArr[0] = false
+                                if (percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(side, percAimPose, false, nowUp)
+                                }
+                                onVrSurfaceHoverChanged?.invoke(true)
+                            }
+                            InputEvent.Action.HOVER_ENTER, InputEvent.Action.HOVER_MOVE -> {
+                                pinArr[0] = false
+                                if (percAimPose != null) {
+                                    poseBridge?.updateSystemPointerRay(side, percAimPose, false, nowUp)
+                                }
+                                onVrSurfaceHoverChanged?.invoke(true)
+                            }
+                            InputEvent.Action.HOVER_EXIT -> {
+                                pinArr[0] = false
+                                poseBridge?.clearSystemPointerRay(side)
+                                onVrSurfaceHoverChanged?.invoke(false)
+                            }
+                            else -> Unit
+                        }
+                    }
+                },
+            )
+        }.getOrNull()
+        val addedInteractable = interactable != null && runCatching { createdEntity.addComponent(interactable) }.getOrDefault(false)
+        if (addedInteractable) {
+            surfaceInteractable = interactable
+        }
+        Log.i(TAG, "SurfaceEntity InteractableComponent attached=$addedInteractable")
+        val targetSurface = try {
+            createdEntity.getSurface()
+        } catch (t: Throwable) {
+            Log.e(TAG, "SurfaceEntity.surface failed: ${t.message}", t)
+            runCatching { createdEntity.parent = null }
+            surfaceEntity = null
+            active.set(false)
+            fireOnStoppedOnce()
+            notifyStatus("error: ${t.message}", onStatusChanged)
+            return
+        }
+
+        poseOkCount.set(0)
+        poseNullCount.set(0)
+        metaHitCount.set(0)
+        statsDecFramesAtomic.set(0)
+        statsDroppedFramesAtomic.set(0)
+        maxErrMdeg.set(0)
+        inputEventLogCount.set(0)
+        activePercToActProvider = perceptionToActivitySpaceProvider
+        activeHeadActProvider = headPoseInActivitySpaceProvider
+        activeMpuProvider = metersPerUnitProvider
+        startChoreographerLoop(createdEntity)
+
+        streamThread = Thread({
+            runVrStreamLoop(
+                arDeviceProvider = arDeviceProvider,
+                headPoseInActivitySpaceProvider = headPoseInActivitySpaceProvider,
+                perceptionToActivitySpaceProvider = perceptionToActivitySpaceProvider,
+                metersPerUnitProvider = metersPerUnitProvider,
+                leftHandProvider = leftHandProvider,
+                rightHandProvider = rightHandProvider,
+                entity = createdEntity,
+                surface = targetSurface,
+                hostIp = hostIp,
+                hostPort = hostPort,
+                authToken = authToken,
+                isUsbWired = isUsbWired,
+                codec = codec,
+                onStatusChanged = onStatusChanged,
+            )
+        }, "Desk2XR-VrStream").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun recenter() {
+        poseBridge?.recenter()
+    }
+
+    fun setSeatedMode(seated: Boolean) {
+        currentConfig = currentConfig.copy(seatedMode = seated)
+        poseBridge?.setSeatedMode(seated)
+    }
+
+    fun setHandAimMode(mode: Int) {
+        val clamped = mode.coerceIn(0, 2)
+        currentConfig = currentConfig.copy(handAimMode = clamped)
+        poseBridge?.handAimMode = clamped
+    }
+
+    fun setSuppressHandClicks(suppress: Boolean) {
+        poseBridge?.suppressVrHandClicks = suppress
+    }
+
+    fun setPalmSuppressHandSide(side: Int, indexOnly: Boolean = false) {
+        poseBridge?.palmSuppressHandSide = side
+        poseBridge?.palmSuppressIndexOnly = indexOnly
+    }
+
+    fun setVrFocused(focused: Boolean, force: Boolean = false) {
+        val prev = currentConfig.vrFocused
+        val prevText = currentConfig.vrTextMode
+        if (!force && prev == focused && (focused || !prevText)) return
+        val next = currentConfig.copy(vrFocused = focused, vrTextMode = if (focused) prevText else false)
+        currentConfig = next
+        sendConfigAsync(next)
+    }
+
+    fun setVrTextMode(enabled: Boolean, force: Boolean = false) {
+        val prev = currentConfig.vrTextMode
+        if (!force && prev == enabled) return
+        val next = currentConfig.copy(vrTextMode = enabled)
+        currentConfig = next
+        sendConfigAsync(next)
+    }
+
+    fun setDanceLock(locked: Boolean) {
+        val next = currentConfig.copy(danceLock = locked)
+        currentConfig = next
+        sendConfigAsync(next)
+    }
+
+    fun setMicMuted(muted: Boolean) {
+        val next = currentConfig.copy(micMuted = muted)
+        currentConfig = next
+        if (active.get()) {
+            AudioBridge.pcvrMicMutedGate = muted
+        }
+        sendConfigAsync(next)
+    }
+
+    fun updateRuntimeConfig(
+        qualityTier: Int,
+        vrLuminance: Float,
+        cutoutMode: Int,
+        testPattern: Boolean = false,
+        danceLock: Boolean = currentConfig.danceLock,
+        micMuted: Boolean = currentConfig.micMuted,
+    ) {
+        val next = currentConfig.copy(
+            qualityTier = qualityTier.coerceIn(0, 3),
+            vrLuminance = vrLuminance.coerceIn(0.05f, 1.00f),
+            cutoutMode = cutoutMode.coerceIn(0, 2),
+            testPattern = testPattern,
+            danceLock = danceLock,
+            micMuted = micMuted,
+        )
+        currentConfig = next
+        if (active.get()) {
+            AudioBridge.pcvrMicMutedGate = micMuted
+        }
+        sendConfigAsync(next)
+    }
+
+    private fun sendConfigAsync(cfg: RuntimeVrCfg) {
+        val bridge = poseBridge ?: return
+        Thread({
+            bridge.sendSessionConfig(
+                qualityTier = cfg.qualityTier,
+                cutoutMode = cfg.cutoutMode,
+                testPattern = cfg.testPattern,
+                danceLock = cfg.danceLock,
+                vrLuminance = cfg.vrLuminance,
+                vrFocused = cfg.vrFocused,
+                micMuted = cfg.micMuted,
+                vrTextMode = cfg.vrTextMode,
+            )
+        }, "Desk2XR-VrCfgSend").start()
+    }
+
+    private fun releaseDecoderLocked(mc: MediaCodec?) {
+        pendingFrame?.let { pf ->
+            runCatching { pf.decoder.releaseOutputBuffer(pf.outIdx, false) }
+        }
+        pendingFrame = null
+        if (mc != null) {
+            runCatching { mc.flush() }
+            runCatching { mc.stop() }
+            runCatching { mc.release() }
+        }
+        if (activeDecoder === mc) {
+            activeDecoder = null
+        }
+    }
+
+    private fun detachAndDisposeSurfaceEntity(ent: SurfaceEntity?, comp: InteractableComponent?) {
+        if (ent == null) return
+        val detachAction = Runnable {
+            if (comp != null) runCatching { ent.removeComponent(comp) }
+            runCatching { ent.setEnabled(false) }
+            runCatching { ent.parent = null }
+            @Suppress("DEPRECATION")
+            runCatching { ent.dispose() }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            detachAction.run()
+        } else {
+            mainHandler.post(detachAction)
+        }
+    }
+
+    fun stop() {
+        val wasActive = active.getAndSet(false)
+        onVrEscapePressedCallback = null
+        onVrVSyncTickCallback = null
+        vrEscapeHeld = false
+        vrVisualHidden = false
+        AudioBridge.pcvrMicMutedGate = false
+        stopChoreographerLoop()
+        poseBridge?.stop()
+        poseBridge = null
+        try {
+            currentSocket?.close()
+        } catch (_: Throwable) {}
+        currentSocket = null
+        val t = streamThread
+        t?.interrupt()
+        if (t != null && Thread.currentThread() !== t) {
+            try {
+                t.join(2500L)
+            } catch (_: InterruptedException) {}
+        }
+        streamThread = null
+        synchronized(decoderLock) {
+            releaseDecoderLocked(activeDecoder)
+        }
+        activePercToActProvider = null
+        activeHeadActProvider = null
+        activeMpuProvider = null
+        val comp = surfaceInteractable
+        surfaceInteractable = null
+        val ent = surfaceEntity
+        surfaceEntity = null
+        detachAndDisposeSurfaceEntity(ent, comp)
+        if (wasActive) {
+            lastStatus = "stopped"
+        }
+        fireOnStoppedOnce()
+    }
+
+    private fun fireOnStoppedOnce() {
+        val cb = onStoppedCallback ?: return
+        onStoppedCallback = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cb()
+        } else {
+            mainHandler.post { cb() }
+        }
+    }
+
+    private fun computeOverscanQuadMeters(): Pair<Float, Float> {
+        val halfDiagRad = Math.toRadians(DIAGONAL_FOV_DEG * 0.5)
+        val tanHalfDiag = tan(halfDiagRad).toFloat() * OVERSCAN_SCALE
+        val denom = kotlin.math.sqrt(EYE_ASPECT * EYE_ASPECT + 1f)
+        val halfW = QUAD_DISTANCE_M * tanHalfDiag * (EYE_ASPECT / denom)
+        val halfH = QUAD_DISTANCE_M * tanHalfDiag * (1f / denom)
+        return (halfW * 2f) to (halfH * 2f)
+    }
+
+    private fun quatFromForward(fwdRaw: Vector3): Quaternion {
+        val len = kotlin.math.sqrt(fwdRaw.x * fwdRaw.x + fwdRaw.y * fwdRaw.y + fwdRaw.z * fwdRaw.z)
+        if (!len.isFinite() || len < 1e-5f) return Quaternion.Identity
+        val fx = fwdRaw.x / len; val fy = fwdRaw.y / len; val fz = fwdRaw.z / len
+        val dot = (-fz).coerceIn(-1f, 1f)
+        if (dot > 0.9999f) return Quaternion.Identity
+        if (dot < -0.9999f) return Quaternion(0f, 1f, 0f, 0f)
+        val cx = fy; val cy = -fx; val cz = 0f
+        val qw = 1f + dot
+        val norm = kotlin.math.sqrt(cx * cx + cy * cy + cz * cz + qw * qw)
+        if (!norm.isFinite() || norm < 1e-6f) return Quaternion.Identity
+        return Quaternion(cx / norm, cy / norm, cz / norm, qw / norm)
+    }
+
+    private fun computeHeadLockedPose(headPoseInActivitySpace: Pose?, distUnits: Float): Pose {
+        val base = headPoseInActivitySpace ?: return Pose(Vector3(0f, 0f, -distUnits), Quaternion.Identity)
+        val forward = base.rotation * Vector3(0f, 0f, -distUnits)
+        val targetPos = Vector3(
+            base.translation.x + forward.x,
+            base.translation.y + forward.y,
+            base.translation.z + forward.z,
+        )
+        return Pose(targetPos, base.rotation)
+    }
+
+    private fun notifyStatus(status: String, cb: ((String) -> Unit)?) {
+        lastStatus = status
+        if (cb != null) {
+            mainHandler.post { cb(status) }
+        }
+    }
+
+    private fun startChoreographerLoop(entity: SurfaceEntity) {
+        stopChoreographerLoop()
+        val loggedFirst = AtomicBoolean(false)
+        val cb = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!active.get() || surfaceEntity !== entity) {
+                    choreographerCallback = null
+                    return
+                }
+                Choreographer.getInstance().postFrameCallback(this)
+                onVrVSyncTickCallback?.invoke()
+                val pf: PendingDecodedFrame
+                synchronized(decoderLock) {
+                    val taken = pendingFrame ?: return
+                    pendingFrame = null
+                    pf = taken
+                }
+                if (vrVisualHidden) {
+                    synchronized(decoderLock) {
+                        if (activeDecoder === pf.decoder) {
+                            runCatching { pf.decoder.releaseOutputBuffer(pf.outIdx, false) }
+                        }
+                    }
+                    return
+                }
+                val bridge = poseBridge
+                val meta = pf.meta
+                val renderPercPose: Pose? = if (bridge != null && meta != null && !meta.isTestPattern) {
+                    bridge.vrPoseToPerceptionPose(meta.vrPos, meta.vrQuat, meta.poseSeq)
+                        ?: bridge.lookupPose(meta.poseSeq)
+                } else if (bridge != null && meta != null) {
+                    bridge.lookupPose(meta.poseSeq)
+                } else {
+                    null
+                }
+                if (bridge != null && meta != null) {
+                    metaHitCount.incrementAndGet()
+                    val sentQ = bridge.lookupVrQuat(meta.poseSeq)
+                    if (sentQ != null) {
+                        val mq = meta.vrQuat
+                        val dot = abs(sentQ.x * mq.x + sentQ.y * mq.y + sentQ.z * mq.z + sentQ.w * mq.w).coerceIn(0f, 1f)
+                        val errMdeg = Math.toDegrees((2.0 * acos(dot.toDouble()))).times(1000.0).toInt()
+                        while (true) {
+                            val cur = maxErrMdeg.get()
+                            if (errMdeg <= cur || maxErrMdeg.compareAndSet(cur, errMdeg)) break
+                        }
+                    }
+                }
+                val percToAct = activePercToActProvider
+                val headActFallback = activeHeadActProvider
+                val mpuFn = activeMpuProvider
+                val headAct = (if (renderPercPose != null && percToAct != null) {
+                    runCatching { percToAct(renderPercPose) }.getOrNull()
+                } else null) ?: runCatching { headActFallback?.invoke() }.getOrNull()
+                if (headAct != null) {
+                    val liveMpu = runCatching { mpuFn?.invoke() ?: 1f }.getOrDefault(1f)
+                        .takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
+                    val quadPose = computeHeadLockedPose(headAct, QUAD_DISTANCE_M / liveMpu)
+                    runCatching { entity.setPose(quadPose, Space.ACTIVITY) }
+                    poseOkCount.incrementAndGet()
+                } else {
+                    poseNullCount.incrementAndGet()
+                }
+                // Release decoded buffer right after setPose in the same Choreographer VSync frame.
+                synchronized(decoderLock) {
+                    if (active.get() && activeDecoder === pf.decoder) {
+                        runCatching { pf.decoder.releaseOutputBuffer(pf.outIdx, true) }
+                    }
+                }
+                statsDecFramesAtomic.incrementAndGet()
+                if (loggedFirst.compareAndSet(false, true)) {
+                    Log.i(TAG, "First VR frame rendered (Choreographer VSync): testPattern=${meta?.isTestPattern} metaHit=${meta != null}")
+                }
+            }
+        }
+        choreographerCallback = cb
+        val postStart = Runnable {
+            if (active.get() && choreographerCallback === cb) {
+                Choreographer.getInstance().postFrameCallback(cb)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            postStart.run()
+        } else {
+            mainHandler.post(postStart)
+        }
+    }
+
+    private fun stopChoreographerLoop() {
+        val cb = choreographerCallback ?: return
+        choreographerCallback = null
+        val removeAct = Runnable {
+            runCatching { Choreographer.getInstance().removeFrameCallback(cb) }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            removeAct.run()
+        } else {
+            mainHandler.post(removeAct)
+        }
+    }
+
+    private fun runVrStreamLoop(
+        arDeviceProvider: () -> ArDevice?,
+        headPoseInActivitySpaceProvider: () -> Pose?,
+        perceptionToActivitySpaceProvider: (Pose) -> Pose?,
+        metersPerUnitProvider: () -> Float,
+        leftHandProvider: () -> Hand.State?,
+        rightHandProvider: () -> Hand.State?,
+        entity: SurfaceEntity,
+        surface: Surface,
+        hostIp: String,
+        hostPort: Int,
+        authToken: String,
+        isUsbWired: Boolean,
+        codec: String,
+        onStatusChanged: ((String) -> Unit)?,
+    ) {
+        var decoder: MediaCodec? = null
+        var decoderCodecId = -1
+        var decoderW = 0
+        var decoderH = 0
+        val tcpWriteLock = Any()
+        val ptsRing = arrayOfNulls<FrameRenderMeta>(PTS_RING_SIZE)
+        var ptsRingIdx = 0
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+
+        try {
+            val cfg = currentConfig
+            val path = "/stream?type=vr&tier=${cfg.qualityTier}&luminance=${cfg.vrLuminance}" +
+                "&cutout=${cfg.cutoutMode}&test_pattern=${if (cfg.testPattern) 1 else 0}&codec=$codec"
+            val sock = Desk2XRNet.connectTcp(hostIp, hostPort, 4000) { s ->
+                currentSocket = s
+                s.tcpNoDelay = true
+                s.soTimeout = 2000
+            }
+            currentSocket = sock
+            sock.tcpNoDelay = true
+            sock.soTimeout = 2000
+
+            val out: OutputStream = sock.getOutputStream()
+            val req = buildString {
+                append("GET ").append(path).append(" HTTP/1.1\r\n")
+                append("Host: ").append(hostIp).append(':').append(hostPort).append("\r\n")
+                append("Authorization: Bearer ").append(authToken).append("\r\n")
+                append("X-Desk2XR-Input-Enc: aes256gcm\r\n")
+                append("X-Desk2XR-Proto: 2\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(req.toByteArray(Charsets.UTF_8))
+            out.flush()
+
+            val bis = BufferedInputStream(sock.getInputStream(), 256 * 1024)
+            val (statusLine, headers) = readHttpHeaders(bis)
+            if (!statusLine.contains(" 200 ")) {
+                throw IllegalStateException("VR stream HTTP rejected: $statusLine")
+            }
+
+            var udpPort = hostPort + 1
+            var udpSessionKey = 0L
+            headers["x-desk2xr-udp-input"]?.split(',')?.let { parts ->
+                if (parts.size == 2) {
+                    udpPort = parts[0].trim().toIntOrNull() ?: udpPort
+                    udpSessionKey = parts[1].trim().toULongOrNull(16)?.toLong() ?: 0L
+                }
+            }
+            val nonceHex = headers["x-desk2xr-input-nonce"].orEmpty()
+            val ctrlKey = StreamWireCodec.deriveV2ChannelAesKey(
+                authToken, nonceHex, Desk2XRProtocol.DIR_C2H, Desk2XRProtocol.CHAN_CONTROL
+            )
+
+            val bridge = FullSpaceVrPoseBridge(
+                arDeviceProvider = arDeviceProvider,
+                leftHandProvider = leftHandProvider,
+                rightHandProvider = rightHandProvider,
+                hostIp = hostIp,
+                udpPort = udpPort,
+                isUsbWired = isUsbWired,
+                udpSessionKey = udpSessionKey,
+                ctrlKey = ctrlKey,
+                tcpOutputStream = out,
+                tcpWriteLock = tcpWriteLock,
+                initialSeatedMode = cfg.seatedMode,
+                initialHandAimMode = cfg.handAimMode,
+            )
+            poseBridge = bridge
+            bridge.start()
+            bridge.sendSessionConfig(
+                qualityTier = cfg.qualityTier,
+                cutoutMode = cfg.cutoutMode,
+                testPattern = cfg.testPattern,
+                danceLock = cfg.danceLock,
+                vrLuminance = cfg.vrLuminance,
+                vrFocused = cfg.vrFocused,
+                micMuted = cfg.micMuted,
+                vrTextMode = cfg.vrTextMode,
+            )
+            notifyStatus("streaming", onStatusChanged)
+
+            val hdrBytes = ByteArray(HEADER_BYTES)
+            val hdrBuf = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val bufInfo = MediaCodec.BufferInfo()
+            var payloadBuf = ByteArray(128 * 1024)
+            var statsStartMs = System.currentTimeMillis()
+            var statsRxFrames = 0
+            var statsBytes = 0L
+
+            while (active.get() && !Thread.currentThread().isInterrupted) {
+                readExact(bis, hdrBytes, HEADER_BYTES)
+                hdrBuf.rewind()
+                val magic = hdrBuf.int
+                if (magic != Desk2XRProtocol.KDVR_MAGIC) {
+                    throw IllegalStateException("Bad KDVR magic: 0x${magic.toString(16)}")
+                }
+                val flags = hdrBuf.short.toInt() and 0xFFFF
+                val width = hdrBuf.short.toInt() and 0xFFFF
+                val height = hdrBuf.short.toInt() and 0xFFFF
+                val codecId = hdrBuf.get().toInt() and 0xFF
+                hdrBuf.get() // quality_tier
+                hdrBuf.int   // frame_id
+                val framePoseSeq = hdrBuf.int
+                val hqx = hdrBuf.float; val hqy = hdrBuf.float; val hqz = hdrBuf.float; val hqw = hdrBuf.float
+                val hpx = hdrBuf.float; val hpy = hdrBuf.float; val hpz = hdrBuf.float
+                val ptsUs = hdrBuf.long
+                val payloadLen = hdrBuf.int
+                hdrBuf.int // reserved
+
+                if (payloadLen < 0 || payloadLen > 8 * 1024 * 1024) {
+                    throw IllegalStateException("Invalid KDVR payload length: $payloadLen")
+                }
+                if (payloadLen == 0 || (flags and Desk2XRProtocol.KDVR_FLAG_IDLE_KEEPALIVE) != 0) {
+                    continue
+                }
+                if (payloadBuf.size < payloadLen) {
+                    payloadBuf = ByteArray(payloadLen + 32 * 1024)
+                }
+                readExact(bis, payloadBuf, payloadLen)
+
+                val needNewDecoder = (decoder == null) ||
+                    (codecId != decoderCodecId) ||
+                    (width != decoderW) ||
+                    (height != decoderH) ||
+                    ((flags and Desk2XRProtocol.KDVR_FLAG_RES_CHANGED) != 0)
+                if (needNewDecoder && width >= 64 && height >= 64) {
+                    var aborted = false
+                    synchronized(decoderLock) {
+                        releaseDecoderLocked(decoder)
+                        decoder = null
+                        if (!active.get()) {
+                            aborted = true
+                        } else {
+                            val tierTargetFps = when (currentConfig.qualityTier) {
+                                MonitorControlPrefs.PCVR_TIER_SMOOTH_90 -> 90
+                                MonitorControlPrefs.PCVR_TIER_LIGHT -> 60
+                                else -> 72
+                            }
+                            val created = createLowLatencyDecoder(codecId, width, height, surface, tierTargetFps)
+                            decoder = created
+                            activeDecoder = created
+                        }
+                    }
+                    if (aborted) break
+                    decoderCodecId = codecId
+                    decoderW = width
+                    decoderH = height
+                }
+                statsRxFrames++
+                statsBytes += (HEADER_BYTES + payloadLen).toLong()
+
+                val isTestPat = (flags and Desk2XRProtocol.KDVR_FLAG_TEST_PATTERN) != 0
+                ptsRing[ptsRingIdx] = FrameRenderMeta(
+                    ptsUs = ptsUs,
+                    poseSeq = framePoseSeq,
+                    vrPos = Vector3(hpx, hpy, hpz),
+                    vrQuat = Quaternion(hqx, hqy, hqz, hqw),
+                    isTestPattern = isTestPat,
+                )
+                ptsRingIdx = (ptsRingIdx + 1) % PTS_RING_SIZE
+
+                val mc = decoder ?: continue
+                synchronized(decoderLock) {
+                    if (!active.get() || activeDecoder !== mc) return@synchronized
+                    val inIdx = mc.dequeueInputBuffer(2_000L)
+                    if (inIdx >= 0) {
+                        mc.getInputBuffer(inIdx)?.apply {
+                            clear()
+                            put(payloadBuf, 0, payloadLen)
+                        }
+                        val isKey = (flags and Desk2XRProtocol.KDVR_FLAG_KEYFRAME) != 0
+                        val mcFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        mc.queueInputBuffer(inIdx, 0, payloadLen, ptsUs, mcFlags)
+                    }
+                }
+
+                // Drain all ready outputs; keep only the newest decoded frame for the next Choreographer VSync tick.
+                var latestOutIdx = -1
+                var latestPtsUs = 0L
+                for (drainIter in 0 until 16) {
+                    val outIdx = synchronized(decoderLock) { mc.dequeueOutputBuffer(bufInfo, 0L) }
+                    if (outIdx >= 0) {
+                        if (latestOutIdx >= 0) {
+                            synchronized(decoderLock) {
+                                runCatching { mc.releaseOutputBuffer(latestOutIdx, false) }
+                            }
+                            statsDroppedFramesAtomic.incrementAndGet()
+                        }
+                        latestOutIdx = outIdx
+                        latestPtsUs = bufInfo.presentationTimeUs
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+
+                if (latestOutIdx >= 0) {
+                    var matchedMeta: FrameRenderMeta? = null
+                    for (i in 0 until PTS_RING_SIZE) {
+                        val m = ptsRing[i]
+                        if (m != null && m.ptsUs == latestPtsUs) {
+                            matchedMeta = m
+                            break
+                        }
+                    }
+                    synchronized(decoderLock) {
+                        pendingFrame?.let { prev ->
+                            runCatching { prev.decoder.releaseOutputBuffer(prev.outIdx, false) }
+                            statsDroppedFramesAtomic.incrementAndGet()
+                        }
+                        pendingFrame = PendingDecodedFrame(latestOutIdx, latestPtsUs, matchedMeta, mc)
+                    }
+                }
+
+                val nowStatsMs = System.currentTimeMillis()
+                val elapsedMs = nowStatsMs - statsStartMs
+                if (elapsedMs >= 5000L) {
+                    val sec = elapsedMs / 1000.0
+                    val rxFps = statsRxFrames / sec
+                    val decFps = statsDecFramesAtomic.getAndSet(0) / sec
+                    val dropped = statsDroppedFramesAtomic.getAndSet(0)
+                    val mbps = (statsBytes * 8.0) / (sec * 1_000_000.0)
+                    val pOk = poseOkCount.getAndSet(0)
+                    val pNull = poseNullCount.getAndSet(0)
+                    val mHit = metaHitCount.getAndSet(0)
+                    val errDeg = maxErrMdeg.getAndSet(0) / 1000.0
+                    Log.i(
+                        TAG,
+                        "VR STATS ${width}x${height} | rx=${"%.1f".format(rxFps)}fps dec=${"%.1f".format(decFps)}fps " +
+                            "drop=$dropped | ${"%.2f".format(mbps)} Mbps | poseOk=$pOk poseNull=$pNull metaHit=$mHit errDeg=${"%.2f".format(errDeg)}"
+                    )
+                    statsStartMs = nowStatsMs
+                    statsRxFrames = 0
+                    statsBytes = 0L
+                }
+            }
+        } catch (t: Throwable) {
+            if (active.get()) {
+                Log.w(TAG, "VR stream ended: ${t.message}")
+                notifyStatus("error: ${t.message}", onStatusChanged)
+            }
+        } finally {
+            stopChoreographerLoop()
+            synchronized(decoderLock) {
+                releaseDecoderLocked(decoder)
+                decoder = null
+            }
+            poseBridge?.stop()
+            poseBridge = null
+            runCatching { currentSocket?.close() }
+            currentSocket = null
+            if (active.getAndSet(false)) {
+                AudioBridge.pcvrMicMutedGate = false
+                vrVisualHidden = false
+                onVrEscapePressedCallback = null
+                onVrVSyncTickCallback = null
+                activePercToActProvider = null
+                activeHeadActProvider = null
+                activeMpuProvider = null
+                val comp = surfaceInteractable
+                surfaceInteractable = null
+                val ent = surfaceEntity
+                surfaceEntity = null
+                detachAndDisposeSurfaceEntity(ent, comp)
+                fireOnStoppedOnce()
+            }
+        }
+    }
+
+    private fun createLowLatencyDecoder(
+        codecId: Int,
+        width: Int,
+        height: Int,
+        surface: Surface,
+        targetFps: Int = 72,
+    ): MediaCodec {
+        val mime = when (codecId) {
+            1, 2 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            3 -> "video/av01"
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        val (mc, decName) = if (codecId == 1 || codecId == 2) {
+            pickPreferredHevcDecoder(mime)
+        } else {
+            val created = MediaCodec.createDecoderByType(mime)
+            created to created.name
+        }
+        val normFps = targetFps.coerceIn(30, 120)
+        val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_FRAME_RATE, normFps)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(normFps, 90))
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            if (decName.contains("qti", ignoreCase = true) || decName.contains("qcom", ignoreCase = true)) {
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.qti-ext-dec-picture-order.enable", if (decName.startsWith("c2.", ignoreCase = true)) 1 else 0)
+                setInteger("vendor.qti-ext-dec-frame-drop.enable", 1)
+                setInteger("vendor.qti-ext-output-sw-fence-enable.value", 1)
+                setInteger("vendor.qti-ext-output-fence.enable", 1)
+                setInteger("vendor.qti-ext-output-fence.fence_type", 1)
+            }
+        }
+        mc.configure(fmt, surface, null, 0)
+        mc.start()
+        runCatching {
+            mc.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_LOW_LATENCY, 1)
+                putInt("priority", 0)
+            })
+        }
+        return mc
+    }
+
+    private fun pickPreferredHevcDecoder(mime: String): Pair<MediaCodec, String> {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val preferred = list.codecInfos.firstOrNull {
+                !it.isEncoder && it.name.equals("c2.qti.hevc.decoder.low_latency", ignoreCase = true)
+            }
+            if (preferred != null) {
+                MediaCodec.createByCodecName(preferred.name) to preferred.name
+            } else {
+                val created = MediaCodec.createDecoderByType(mime)
+                created to created.name
+            }
+        } catch (_: Throwable) {
+            val created = MediaCodec.createDecoderByType(mime)
+            created to created.name
+        }
+    }
+
+    private fun readHttpHeaders(input: InputStream): Pair<String, Map<String, String>> {
+        val baos = ByteArrayOutputStream(512)
+        var state = 0
+        while (baos.size() < 16384) {
+            val b = input.read()
+            if (b < 0) throw EOFException("EOF while reading VR HTTP headers")
+            baos.write(b)
+            state = when {
+                b == '\r'.code && (state == 0 || state == 2) -> state + 1
+                b == '\n'.code && (state == 1 || state == 3) -> state + 1
+                else -> 0
+            }
+            if (state == 4) break
+        }
+        val lines = baos.toString("UTF-8").split("\r\n")
+        val statusLine = lines.firstOrNull().orEmpty()
+        val map = LinkedHashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val ln = lines[i]
+            val idx = ln.indexOf(':')
+            if (idx > 0) {
+                map[ln.substring(0, idx).trim().lowercase()] = ln.substring(idx + 1).trim()
+            }
+        }
+        return statusLine to map
+    }
+
+    private fun readExact(input: InputStream, dst: ByteArray, len: Int) {
+        var off = 0
+        while (off < len) {
+            val n = input.read(dst, off, len - off)
+            if (n < 0) throw EOFException("EOF in VR stream ($off/$len)")
+            off += n
+        }
+    }
+}

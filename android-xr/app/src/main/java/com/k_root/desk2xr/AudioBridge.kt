@@ -118,6 +118,9 @@ object AudioBridge {
         private set
 
     @Volatile
+    var pcvrMicMutedGate: Boolean = false
+
+    @Volatile
     var autoNormalizeOn: Boolean = true
         private set
 
@@ -1119,6 +1122,10 @@ object AudioBridge {
                             val bOff = 8 + f * 2
                             frame[bOff] = (pcm and 0xFF).toByte()
                             frame[bOff + 1] = ((pcm ushr 8) and 0xFF).toByte()
+                        }
+                        if (pcvrMicMutedGate) {
+                            liveMicMeterLevel = 0f
+                            continue
                         }
                         val outRms = sqrt(outSumSq / gotFrames.toFloat())
                         liveMicMeterLevel = computePerceptualMeterLevel(outRms, outPeak)

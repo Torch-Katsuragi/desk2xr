@@ -241,6 +241,9 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
             if (!softKbPinnedOpen && !videoView.isFocused) {
                 videoView.requestFocus()
             }
+            if (isFullSpacePanel) {
+                FullSpaceSessionController.notifyStreamPanelExplicitInteraction(streamUriStr)
+            }
             markThisStreamInteracted()
             if (srcType == "shell") {
                 StreamWindowRegistry.notifyShellUserLaunchInteraction(hostKeyForRegistry())
@@ -568,6 +571,7 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 val hwMouse = isHardwareMouseEvent(ev)
                 refreshSurfacePointerIcon(ev)
                 if (hwMouse && !PcKeyboardBridge.isExternalEditorActiveNow() &&
+                    !PcKeyboardBridge.vrKeyboardFocused &&
                     (!isCrossStreamSelected || !isEffectiveWindowFocused)) {
                     markThisStreamInteracted(switchLauncherTab = false)
                 }
@@ -595,6 +599,9 @@ internal fun StreamPanelSession.attachVideoInputListeners(targetView: View) {
                 val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
                 if (vScroll != 0f || hScroll != 0f) {
                     StreamWindowRegistry.notifyHostStreamFocused(hostKeyForRegistry())
+                    if (isFullSpacePanel) {
+                        FullSpaceSessionController.notifyStreamPanelExplicitInteraction(streamUriStr)
+                    }
                     if (!isCrossStreamSelected || !isEffectiveWindowFocused || srcType == "window") {
                         markThisStreamInteracted(switchLauncherTab = false)
                     }
@@ -1091,6 +1098,15 @@ internal fun StreamPanelSession.dispatchKeyEvent(event: KeyEvent): Boolean {
     }
     if (touchInputEnabled && GamepadRouter.handleKeyEvent(hostActivity, event)) {
         return true
+    }
+    if (FullSpaceVrSurfaceController.isVrFocused()) {
+        val vrVk = FullSpaceVrSurfaceController.androidKeyCodeToWinVk(event.keyCode)
+        if (vrVk != 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+            if ((event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) || event.action == KeyEvent.ACTION_UP) {
+                FullSpaceVrSurfaceController.sendVrKeyEvent(vrVk, event.action == KeyEvent.ACTION_DOWN)
+            }
+            return true
+        }
     }
     if (touchInputEnabled && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
         val dev = event.device

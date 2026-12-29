@@ -52,7 +52,19 @@ public:
         if (cb) cb(monoSamples, sampleCount);
     }
 
+    static void set_vr_mic_muted(bool muted) noexcept {
+        vr_mic_muted_flag().store(muted, std::memory_order_release);
+    }
+
+    static bool is_vr_mic_muted() noexcept {
+        return vr_mic_muted_flag().load(std::memory_order_acquire);
+    }
+
 private:
+    static std::atomic<bool>& vr_mic_muted_flag() noexcept {
+        static std::atomic<bool> f{ false };
+        return f;
+    }
     static std::mutex& mutex() {
         static std::mutex m;
         return m;
@@ -463,6 +475,136 @@ static const CLSID CLSID_PolicyConfigClient = {
     0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 }
 };
 
+static const GUID kWaveSubFormatPcm = {
+    0x00000001u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
+};
+
+static const GUID kWaveSubFormatIeeeFloat = {
+    0x00000003u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
+};
+
+inline bool is_waveformat_ieee_float(const WAVEFORMATEX* wf) noexcept {
+    if (!wf) return false;
+    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22u) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
+        return std::memcmp(&ext->SubFormat, &kWaveSubFormatIeeeFloat, sizeof(GUID)) == 0;
+    }
+    return false;
+}
+
+inline void build_48k_stereo_pcm16_and_float_formats(
+    WAVEFORMATEXTENSIBLE& outDevPcm16,
+    WAVEFORMATEXTENSIBLE& outMixFloat
+) noexcept {
+    std::memset(&outDevPcm16, 0, sizeof(outDevPcm16));
+    outDevPcm16.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    outDevPcm16.Format.nChannels = 2;
+    outDevPcm16.Format.nSamplesPerSec = 48000;
+    outDevPcm16.Format.wBitsPerSample = 16;
+    outDevPcm16.Format.nBlockAlign = 4;
+    outDevPcm16.Format.nAvgBytesPerSec = 48000 * 4;
+    outDevPcm16.Format.cbSize = 22;
+    outDevPcm16.Samples.wValidBitsPerSample = 16;
+    outDevPcm16.dwChannelMask = 0x3; // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+    outDevPcm16.SubFormat = kWaveSubFormatPcm;
+
+    std::memset(&outMixFloat, 0, sizeof(outMixFloat));
+    outMixFloat.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    outMixFloat.Format.nChannels = 2;
+    outMixFloat.Format.nSamplesPerSec = 48000;
+    outMixFloat.Format.wBitsPerSample = 32;
+    outMixFloat.Format.nBlockAlign = 8;
+    outMixFloat.Format.nAvgBytesPerSec = 48000 * 8;
+    outMixFloat.Format.cbSize = 22;
+    outMixFloat.Samples.wValidBitsPerSample = 32;
+    outMixFloat.dwChannelMask = 0x3;
+    outMixFloat.SubFormat = kWaveSubFormatIeeeFloat;
+}
+
+// Aligns a raw WaveRT loopback virtual microphone's Render and Capture formats so Windows
+// does not expose e.g. 48kHz stereo on Render while reading 44.1kHz mono on Capture.
+inline bool align_virtual_mic_endpoint_formats(
+    const std::wstring& renId,
+    const std::wstring& capId,
+    const char* logTag = "audio"
+) {
+    if (renId.empty() || capId.empty()) return false;
+    winrt::com_ptr<IPolicyConfig> pc;
+    if (FAILED(CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL, __uuidof(IPolicyConfig), pc.put_void())) || !pc) {
+        return false;
+    }
+
+    WAVEFORMATEX* renDev = nullptr;
+    WAVEFORMATEX* renMix = nullptr;
+    WAVEFORMATEX* capDev = nullptr;
+    WAVEFORMATEX* capMix = nullptr;
+    struct WaveFmtGuard {
+        WAVEFORMATEX** p;
+        ~WaveFmtGuard() { if (p && *p) { CoTaskMemFree(*p); *p = nullptr; } }
+    } g1{ &renDev }, g2{ &renMix }, g3{ &capDev }, g4{ &capMix };
+
+    if (FAILED(pc->GetDeviceFormat(renId.c_str(), 0, &renDev)) || !renDev ||
+        FAILED(pc->GetMixFormat(renId.c_str(), &renMix)) || !renMix ||
+        FAILED(pc->GetDeviceFormat(capId.c_str(), 0, &capDev)) || !capDev ||
+        FAILED(pc->GetMixFormat(capId.c_str(), &capMix)) || !capMix) {
+        return false;
+    }
+
+    auto sameFmt = [](const WAVEFORMATEX* a, const WAVEFORMATEX* b) noexcept -> bool {
+        return a->nChannels == b->nChannels &&
+               a->nSamplesPerSec == b->nSamplesPerSec &&
+               a->wBitsPerSample == b->wBitsPerSample;
+    };
+    if (sameFmt(renMix, capMix) && sameFmt(renDev, capDev)) {
+        return false;
+    }
+
+    const uint32_t oldRenHz = renMix->nSamplesPerSec;
+    const uint16_t oldRenCh = renMix->nChannels;
+    const uint32_t oldCapHz = capMix->nSamplesPerSec;
+    const uint16_t oldCapCh = capMix->nChannels;
+
+    // 1. Prefer aligning Capture to match Render (e.g. 48kHz 2ch).
+    HRESULT hrCap = pc->SetDeviceFormat(capId.c_str(), renDev, renMix);
+    if (SUCCEEDED(hrCap)) {
+        DESK2XR_LOG_INFO("[%s] Aligned virtual mic format (cap->ren): ren=%uHz/%uch cap=%uHz/%uch -> %uHz/%uch",
+                         logTag, oldRenHz, oldRenCh, oldCapHz, oldCapCh, oldRenHz, oldRenCh);
+        Sleep(60);
+        return true;
+    }
+
+    // 2. Fallback: force canonical 48kHz 2ch PCM16/Float32 on both sides.
+    WAVEFORMATEXTENSIBLE canonDev{};
+    WAVEFORMATEXTENSIBLE canonMix{};
+    build_48k_stereo_pcm16_and_float_formats(canonDev, canonMix);
+    HRESULT hrCanonCap = pc->SetDeviceFormat(capId.c_str(), &canonDev.Format, &canonMix.Format);
+    HRESULT hrCanonRen = pc->SetDeviceFormat(renId.c_str(), &canonDev.Format, &canonMix.Format);
+    if (SUCCEEDED(hrCanonCap) && SUCCEEDED(hrCanonRen)) {
+        DESK2XR_LOG_INFO("[%s] Aligned virtual mic format (canonical 48k/2ch): was ren=%uHz/%uch cap=%uHz/%uch",
+                         logTag, oldRenHz, oldRenCh, oldCapHz, oldCapCh);
+        Sleep(60);
+        return true;
+    }
+
+    // 3. Fallback: align Render to match Capture (resampling handled on our host).
+    HRESULT hrRen = pc->SetDeviceFormat(renId.c_str(), capDev, capMix);
+    if (SUCCEEDED(hrRen)) {
+        DESK2XR_LOG_INFO("[%s] Aligned virtual mic format (ren->cap): ren=%uHz/%uch cap=%uHz/%uch -> %uHz/%uch",
+                         logTag, oldRenHz, oldRenCh, oldCapHz, oldCapCh, oldCapHz, oldCapCh);
+        Sleep(60);
+        return true;
+    }
+
+    DESK2XR_LOG_WARN("[%s] Failed to align virtual mic format (ren=%uHz/%uch cap=%uHz/%uch hrCap=0x%08lX hrCanon=0x%08lX/0x%08lX hrRen=0x%08lX)",
+                     logTag, oldRenHz, oldRenCh, oldCapHz, oldCapCh,
+                     static_cast<unsigned long>(hrCap),
+                     static_cast<unsigned long>(hrCanonCap),
+                     static_cast<unsigned long>(hrCanonRen),
+                     static_cast<unsigned long>(hrRen));
+    return false;
+}
+
 inline std::wstring get_endpoint_friendly_name(IMMDevice* dev) {
     if (!dev) return {};
     winrt::com_ptr<IPropertyStore> ps;
@@ -753,6 +895,9 @@ public:
                 }
             }
             m_micInjectRenderId = micRenId;
+            if (!micRenId.empty() && !micCapId.empty()) {
+                align_virtual_mic_endpoint_formats(micRenId, micCapId, "audio");
+            }
             if (!micCapId.empty()) {
                 std::wstring curMic = get_default_endpoint_id(en.get(), eCapture);
                 if (curMic == micCapId || is_steam_virtual_endpoint_id(en.get(), curMic)) {
@@ -2084,8 +2229,7 @@ private:
                                     renderClient->GetBufferSize(&bufFrames);
                                     dstRate = wf->nSamplesPerSec;
                                     dstCh = wf->nChannels;
-                                    isFloat = (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-                                        (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->wBitsPerSample == 32);
+                                    isFloat = is_waveformat_ieee_float(wf);
                                     if (SUCCEEDED(renderClient->Start())) {
                                         DESK2XR_LOG_INFO("[audio] Virtual mic render injection started (%u Hz, %u ch)",
                                                          dstRate, static_cast<unsigned>(dstCh));
@@ -2136,6 +2280,7 @@ private:
                 continue;
             }
             if (!enableMic) continue;
+            if (hdr.type == KDA_TYPE_MIC_PCM16 && XrAudioTapRegistry::is_vr_mic_muted()) continue;
             if (hdr.type == KDA_TYPE_MIC_PCM16 && hdr.payload_len >= 2) {
                 XrAudioTapRegistry::notify_legacy_mic_pcm16_mono(
                     reinterpret_cast<const int16_t*>(payload.data()),

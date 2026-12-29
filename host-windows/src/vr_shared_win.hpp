@@ -1,0 +1,1005 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <sddl.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace desk2xr {
+
+static constexpr const wchar_t* kVrStateShmLocalName = L"Local\\Desk2XRVrStateShm_v1";
+static constexpr const wchar_t* kVrIpcPipeName       = L"\\\\.\\pipe\\Desk2XRVrIpc";
+
+// Grants SYSTEM, Administrators, and Interactive Users full access, Authenticated Users RW,
+// with a Medium Integrity mandatory label so non-elevated SteamVR/vrserver can always connect
+// even if the host process starts elevated.
+static constexpr const wchar_t* kVrIpcMediumIntegritySddl =
+    L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)";
+
+struct VrScopedIpcSecurity {
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    bool valid = false;
+
+    explicit VrScopedIpcSecurity(const wchar_t* sddl = kVrIpcMediumIntegritySddl) {
+        if (sddl && ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+            valid = true;
+        }
+    }
+    ~VrScopedIpcSecurity() {
+        if (sd) LocalFree(sd);
+    }
+    VrScopedIpcSecurity(const VrScopedIpcSecurity&) = delete;
+    VrScopedIpcSecurity& operator=(const VrScopedIpcSecurity&) = delete;
+};
+
+static constexpr uint32_t kVrStateShmMagic   = 0x44325652u; // "D2VR"
+static constexpr uint32_t kVrStateShmVersion = 1u;
+static constexpr uint32_t kVrShmSlotCount    = 2u;
+static constexpr uint32_t kVrHandBoneCount   = 26u;
+static constexpr uint32_t kVrOpenVrBoneCount = 31u;
+static constexpr uint32_t kVrMaxTrackers     = 8u;
+static constexpr uint32_t kVrMaxSubmitLayers = 4u;
+
+// Virtual controller button bitmask shared between host, client, and OpenVR driver.
+static constexpr uint32_t kVrBtnTriggerClick    = 1u << 0;
+static constexpr uint32_t kVrBtnGripClick       = 1u << 1;
+static constexpr uint32_t kVrBtnThumbstickClick = 1u << 2;
+static constexpr uint32_t kVrBtnA               = 1u << 3;
+static constexpr uint32_t kVrBtnB               = 1u << 4;
+static constexpr uint32_t kVrBtnSystem          = 1u << 5;
+static constexpr uint32_t kVrBtnMenu            = 1u << 6;
+static constexpr uint32_t kVrBtnTriggerTouch    = 1u << 7;
+static constexpr uint32_t kVrBtnGripTouch       = 1u << 8;
+static constexpr uint32_t kVrBtnThumbTouch      = 1u << 9;
+static constexpr uint32_t kVrBtnTouchValid      = 1u << 10;
+
+// Bitflags in VrControllerState::bonesValid (and low bits of VrHandSkeletonWirePayload::flags).
+static constexpr uint32_t kVrBoneFlagBonesValid     = 1u << 0;
+static constexpr uint32_t kVrBoneFlagSystemRayValid = 1u << 1;
+static constexpr uint32_t kVrBoneFlagRawPose        = 1u << 2;
+static constexpr uint32_t kVrBoneFlagFingerAngles   = 1u << 3;
+
+static constexpr uint16_t kVrTurnImpulseMagic = 0x5452u; // "TR"
+
+// Bitflags packed into D2xVrSessionConfigPayload::reserved.
+static constexpr uint16_t kVrCfgFlagFocusedValid  = 1u << 0;
+static constexpr uint16_t kVrCfgFlagFocusedValue  = 1u << 1;
+static constexpr uint16_t kVrCfgFlagMicMutedValid = 1u << 2;
+static constexpr uint16_t kVrCfgFlagMicMutedValue = 1u << 3;
+static constexpr uint16_t kVrCfgFlagTextModeValid = 1u << 4;
+static constexpr uint16_t kVrCfgFlagTextModeValue = 1u << 5;
+
+static constexpr uint8_t kVrKeyFlagExtended = 1u << 0;
+
+static constexpr uint32_t kVrIpcMagic   = 0x49563244u; // "D2VI"
+static constexpr uint16_t kVrIpcVersion = 1u;
+
+enum class VrQualityTier : uint8_t {
+    Light    = 0, // 2560x800 @ 72Hz (per-eye 1280x800)
+    Standard = 1, // 3200x1000 @ 72Hz (per-eye 1600x1000, default)
+    Native   = 2, // 3840x1200 @ 72Hz (per-eye 1920x1200)
+    Smooth90 = 3, // 2560x800 @ 90Hz (per-eye 1280x800)
+};
+
+struct VrQualityTierSpec {
+    VrQualityTier tier;
+    uint32_t sbsWidth;
+    uint32_t sbsHeight;
+    uint32_t eyeWidth;
+    uint32_t eyeHeight;
+    uint32_t fps;
+    float    overscanScale;
+};
+
+inline constexpr VrQualityTierSpec vr_quality_tier_spec(VrQualityTier tier) noexcept {
+    switch (tier) {
+    case VrQualityTier::Light:
+        return { VrQualityTier::Light, 2560u, 800u, 1280u, 800u, 72u, 1.12f };
+    case VrQualityTier::Native:
+        return { VrQualityTier::Native, 3840u, 1200u, 1920u, 1200u, 72u, 1.12f };
+    case VrQualityTier::Smooth90:
+        return { VrQualityTier::Smooth90, 2560u, 800u, 1280u, 800u, 90u, 1.12f };
+    case VrQualityTier::Standard:
+    default:
+        return { VrQualityTier::Standard, 3200u, 1000u, 1600u, 1000u, 72u, 1.12f };
+    }
+}
+
+inline constexpr VrQualityTier vr_quality_tier_from_u32(uint32_t v) noexcept {
+    if (v <= 3u) return static_cast<VrQualityTier>(v);
+    return VrQualityTier::Standard;
+}
+
+// Unified coordinate convention:
+// - Internal / OpenXR / OpenVR world: right-handed (+X right, +Y up, -Z forward, meters).
+// - External left-handed (Unity / OSC): left-handed (+X right, +Y up, +Z forward, meters).
+// - Camera / OpenCV normalized space: (+X right, +Y down, +Z forward).
+// - Quaternions in VrQuat / SHM arrays are stored as {x, y, z, w}.
+//   NOTE: OpenVR vr::HmdQuaternion_t uses {w, x, y, z} ordering.
+
+struct VrVec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+struct VrQuat {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 1.0f;
+};
+
+inline VrQuat vr_quat_normalize(VrQuat q) noexcept {
+    const float lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!(lenSq > 1e-12f)) {
+        return { 0.0f, 0.0f, 0.0f, 1.0f };
+    }
+    const float invLen = 1.0f / std::sqrt(lenSq);
+    return { q.x * invLen, q.y * invLen, q.z * invLen, q.w * invLen };
+}
+
+inline constexpr VrQuat vr_quat_conj(VrQuat q) noexcept {
+    return { -q.x, -q.y, -q.z, q.w };
+}
+
+inline constexpr VrQuat vr_quat_mul(VrQuat a, VrQuat b) noexcept {
+    return {
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+}
+
+inline constexpr VrVec3 vr_quat_rotate(VrQuat q, VrVec3 v) noexcept {
+    const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+    const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+    const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+    return {
+        v.x + q.w * tx + (q.y * tz - q.z * ty),
+        v.y + q.w * ty + (q.z * tx - q.x * tz),
+        v.z + q.w * tz + (q.x * ty - q.y * tx)
+    };
+}
+
+// Standard OpenXR (XR_EXT_hand_tracking) <-> OpenVR (reference hand skeleton) basis conversion constants.
+// OpenXR: -Z distal, +Y dorsal, +X right.
+// OpenVR wrist: -Z distal, +Y radial/thumb, palm inward (+X left, -X right).
+//   Left  wrist: v_ovr = RotZ(+90 deg) * v_oxr
+//   Right wrist: v_ovr = RotZ(-90 deg) * v_oxr
+// OpenVR finger bone local frame:
+//   Left  finger: +X distal, +Y palm, +Z ulnar (positive Z curls inward)
+//   Right finger: -X distal, +Y dorsal, +Z radial (positive Z curls inward)
+static constexpr float kVrSqrtHalf = 0.7071067811865475f;
+static constexpr VrQuat kVrOxrToOvrWristLeft   = { 0.0f, 0.0f,  kVrSqrtHalf, kVrSqrtHalf };
+static constexpr VrQuat kVrOxrToOvrWristRight  = { 0.0f, 0.0f, -kVrSqrtHalf, kVrSqrtHalf };
+static constexpr VrQuat kVrOvrBoneFromOxrLeft  = { -kVrSqrtHalf, 0.0f,  kVrSqrtHalf, 0.0f };
+static constexpr VrQuat kVrOvrBoneFromOxrRight = {  0.0f, -kVrSqrtHalf, 0.0f, kVrSqrtHalf };
+
+inline VrQuat vr_openxr_wrist_to_openvr(VrQuat oxrWristQuat, bool isRight) noexcept {
+    const VrQuat qWConv = isRight ? kVrOxrToOvrWristRight : kVrOxrToOvrWristLeft;
+    return vr_quat_normalize(vr_quat_mul(oxrWristQuat, vr_quat_conj(qWConv)));
+}
+
+// Knuckles-compatible /pose/raw -> /pose/tip offset (-40 deg pitch around X, -/+5 deg yaw around Y).
+inline VrQuat vr_knuckles_tip_offset(bool isRight) noexcept {
+    const VrQuat qPitch{ -0.34202014f, 0.0f, 0.0f, 0.93969262f };
+    const VrQuat qYaw{ 0.0f, isRight ? 0.04361939f : -0.04361939f, 0.0f, 0.99904822f };
+    return vr_quat_normalize(vr_quat_mul(qYaw, qPitch));
+}
+
+inline VrVec3 vr_knuckles_tip_origin(bool isRight) noexcept {
+    return { isRight ? -0.006f : 0.006f, -0.015f, 0.020f };
+}
+
+inline VrQuat vr_quat_from_axis_angle_deg(float ax, float ay, float az, float deg) noexcept {
+    const float half = deg * 0.5f * (3.14159265f / 180.0f);
+    const float s = std::sin(half);
+    return { ax * s, ay * s, az * s, std::cos(half) };
+}
+
+// Standard Touch controller /pose/raw -> /pose/tip offset (-37.4 deg pitch around X, 0 yaw).
+inline VrQuat vr_touch_tip_offset() noexcept {
+    return { -0.32061298f, 0.0f, 0.0f, 0.94721028f };
+}
+
+inline VrVec3 vr_touch_tip_origin(bool isRight) noexcept {
+    return { isRight ? -0.016694f : 0.016694f, -0.025220f, 0.024687f };
+}
+
+// Converts a row-major OpenVR HmdMatrix34_t (m[r*4 + c]) into position {x,y,z}
+// and unit quaternion {x,y,z,w}. Returns false on non-finite or uninitialized matrices.
+inline bool vr_mat34_to_pose(const float m[12], float outPos[3], float outQuat[4]) noexcept {
+    if (!m || !outPos || !outQuat) return false;
+    for (int i = 0; i < 12; ++i) {
+        if (!std::isfinite(m[i])) return false;
+    }
+    const float r00 = m[0], r01 = m[1], r02 = m[2];
+    const float r10 = m[4], r11 = m[5], r12 = m[6];
+    const float r20 = m[8], r21 = m[9], r22 = m[10];
+
+    const float c0 = std::sqrt(r00 * r00 + r10 * r10 + r20 * r20);
+    const float c1 = std::sqrt(r01 * r01 + r11 * r11 + r21 * r21);
+    const float c2 = std::sqrt(r02 * r02 + r12 * r12 + r22 * r22);
+    if (c0 < 0.5f || c0 > 1.5f || c1 < 0.5f || c1 > 1.5f || c2 < 0.5f || c2 > 1.5f) {
+        return false;
+    }
+
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+    const float tr = r00 + r11 + r22;
+    if (tr > 0.0f) {
+        const float S = 2.0f * std::sqrt(tr + 1.0f);
+        qw = 0.25f * S;
+        qx = (r21 - r12) / S;
+        qy = (r02 - r20) / S;
+        qz = (r10 - r01) / S;
+    } else if (r00 > r11 && r00 > r22) {
+        const float S = 2.0f * std::sqrt(1.0f + r00 - r11 - r22);
+        qw = (r21 - r12) / S;
+        qx = 0.25f * S;
+        qy = (r01 + r10) / S;
+        qz = (r02 + r20) / S;
+    } else if (r11 > r22) {
+        const float S = 2.0f * std::sqrt(1.0f + r11 - r00 - r22);
+        qw = (r02 - r20) / S;
+        qx = (r01 + r10) / S;
+        qy = 0.25f * S;
+        qz = (r12 + r21) / S;
+    } else {
+        const float S = 2.0f * std::sqrt(1.0f + r22 - r00 - r11);
+        qw = (r10 - r01) / S;
+        qx = (r02 + r20) / S;
+        qy = (r12 + r21) / S;
+        qz = 0.25f * S;
+    }
+
+    const VrQuat nq = vr_quat_normalize({ qx, qy, qz, qw });
+    outPos[0] = m[3];
+    outPos[1] = m[7];
+    outPos[2] = m[11];
+    outQuat[0] = nq.x;
+    outQuat[1] = nq.y;
+    outQuat[2] = nq.z;
+    outQuat[3] = nq.w;
+    return true;
+}
+
+inline constexpr VrVec3 vr_rh_to_lh_pos(VrVec3 p) noexcept {
+    return { p.x, p.y, -p.z };
+}
+
+inline constexpr VrVec3 vr_lh_to_rh_pos(VrVec3 p) noexcept {
+    return { p.x, p.y, -p.z };
+}
+
+inline VrQuat vr_rh_to_lh_quat(VrQuat q) noexcept {
+    return vr_quat_normalize({ -q.x, -q.y, q.z, q.w });
+}
+
+inline VrQuat vr_lh_to_rh_quat(VrQuat q) noexcept {
+    return vr_quat_normalize({ -q.x, -q.y, q.z, q.w });
+}
+
+inline constexpr VrVec3 vr_opencv_to_world_rh(VrVec3 p) noexcept {
+    return { p.x, -p.y, -p.z };
+}
+
+inline constexpr VrVec3 vr_world_rh_to_opencv(VrVec3 p) noexcept {
+    return { p.x, -p.y, -p.z };
+}
+
+inline uint64_t vr_monotonic_now_ns() noexcept {
+    static const double s_nsPerTick = []() -> double {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            return 1e9 / static_cast<double>(freq.QuadPart);
+        }
+        return 1.0;
+    }();
+    LARGE_INTEGER cnt{};
+    if (!QueryPerformanceCounter(&cnt)) {
+        return GetTickCount64() * 1000000ULL;
+    }
+    return static_cast<uint64_t>(static_cast<double>(cnt.QuadPart) * s_nsPerTick);
+}
+
+struct VrBonePose {
+    float pos[3];  // {x, y, z} in meters
+    float quat[4]; // {x, y, z, w}
+};
+
+struct VrHandFingerAngles {
+    float thumbTuckDeg;    // CMC +Z adduction across palm [-15, 50]
+    float thumbOpposeDeg;  // CMC +Y palmar opposition [-15, 50]
+    float thumbCurl1Deg;   // MCP +Z curl [-10, 75]
+    float thumbCurl2Deg;   // IP  +Z curl [-15, 85]
+    float curlDeg[4][3];   // [0=index,1=middle,2=ring,3=pinky][0=MCP,1=PIP,2=DIP]
+    float splayDeg[4];     // [0=index,1=middle,2=ring,3=pinky] +Y toward thumb [-25, 25]
+};
+
+struct VrControllerState {
+    uint32_t           valid;
+    float              aimPose[7];    // pos3 + quat4(x, y, z, w)
+    float              gripPose[7];   // pos3 + quat4(x, y, z, w)
+    float              triggerVal;
+    float              gripVal;
+    float              thumbstick[2];
+    uint32_t           buttonsMask;
+    float              handConfidence;
+    uint32_t           bonesValid;
+    VrBonePose         bones[kVrHandBoneCount];
+    VrHandFingerAngles fingerAngles;
+};
+
+struct VrTrackerState {
+    uint32_t active;
+    uint32_t roleId;
+    float    pose[7];    // pos3 + quat4(x, y, z, w)
+    float    confidence;
+};
+
+struct VrSessionFlags {
+    uint32_t hmdConnected;
+    uint32_t danceLockActive;
+    uint32_t targetFps;
+    float    vrLuminance;
+    uint32_t qualityTier;
+    uint32_t cutoutMode; // 0=Off, 1=Desk, 2=Floor
+    uint32_t eyeWidth;
+    uint32_t eyeHeight;
+    uint32_t vrFocused;  // 1 when PCVR space has input focus (0 resets WASD immediately)
+    uint32_t micMuted;   // 1 by default for safe startup
+};
+
+struct VrStateSlot {
+    uint64_t          hostMonotonicNs;
+    uint32_t          poseSeq;
+    uint32_t          reserved0;
+    float             hmdPose[13]; // pos3 + quat4(x, y, z, w) + angVel3 + linVel3
+    VrControllerState controllers[2];
+    VrTrackerState    trackers[kVrMaxTrackers];
+    VrSessionFlags    sessionFlags;
+};
+
+struct Desk2XRVrStateShmHeader {
+    uint32_t             magic;
+    uint32_t             version;
+    uint32_t             structSize;
+    uint32_t             hostPid;
+    alignas(4) std::atomic<uint32_t> seq;         // even = stable, odd = writer active
+    alignas(4) std::atomic<uint32_t> activeSlot;  // 0 or 1
+    alignas(8) std::atomic<uint64_t> lastWriteNs; // monotonic nanoseconds
+    uint32_t             reserved[8];
+};
+
+struct Desk2XRVrStateShmLayout {
+    Desk2XRVrStateShmHeader header;
+    VrStateSlot             slots[kVrShmSlotCount];
+};
+
+static_assert(std::is_standard_layout_v<VrStateSlot>, "VrStateSlot must be standard layout");
+static_assert(std::is_trivially_copyable_v<VrStateSlot>, "VrStateSlot must be trivially copyable");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "uint32_t atomic must be lock-free");
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "uint64_t atomic must be lock-free");
+
+inline VrStateSlot vr_make_default_state_slot(VrQualityTier tier = VrQualityTier::Standard) noexcept {
+    VrStateSlot s{};
+    const auto spec = vr_quality_tier_spec(tier);
+    s.hmdPose[6] = 1.0f; // identity quat {0, 0, 0, 1}
+    s.hmdPose[1] = 1.55f; // nominal eye height meters
+    for (int i = 0; i < 2; ++i) {
+        s.controllers[i].aimPose[6] = 1.0f;
+        s.controllers[i].gripPose[6] = 1.0f;
+        for (uint32_t b = 0; b < kVrHandBoneCount; ++b) {
+            s.controllers[i].bones[b].quat[3] = 1.0f;
+        }
+    }
+    for (uint32_t t = 0; t < kVrMaxTrackers; ++t) {
+        s.trackers[t].pose[6] = 1.0f;
+    }
+    s.sessionFlags.targetFps = spec.fps;
+    s.sessionFlags.vrLuminance = 1.0f;
+    s.sessionFlags.qualityTier = static_cast<uint32_t>(spec.tier);
+    s.sessionFlags.cutoutMode = 0u;
+    s.sessionFlags.eyeWidth = spec.eyeWidth;
+    s.sessionFlags.eyeHeight = spec.eyeHeight;
+    s.sessionFlags.vrFocused = 1u;
+    s.sessionFlags.micMuted = 1u;
+    return s;
+}
+
+inline VrBonePose vr_sanitize_bone_pose(const VrBonePose& b) noexcept {
+    VrBonePose out{};
+    const bool posFinite = std::isfinite(b.pos[0]) && std::isfinite(b.pos[1]) && std::isfinite(b.pos[2]);
+    if (posFinite) {
+        out.pos[0] = std::clamp(b.pos[0], -2.0f, 2.0f);
+        out.pos[1] = std::clamp(b.pos[1], -2.0f, 2.0f);
+        out.pos[2] = std::clamp(b.pos[2], -2.0f, 2.0f);
+    }
+    const bool qFinite = std::isfinite(b.quat[0]) && std::isfinite(b.quat[1]) &&
+                         std::isfinite(b.quat[2]) && std::isfinite(b.quat[3]);
+    const VrQuat q = qFinite ? vr_quat_normalize({ b.quat[0], b.quat[1], b.quat[2], b.quat[3] })
+                             : VrQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+    out.quat[0] = q.x;
+    out.quat[1] = q.y;
+    out.quat[2] = q.z;
+    out.quat[3] = q.w;
+    return out;
+}
+
+// Maps OpenXR 26-joint hand array in wrist-local space
+// (0=Palm, 1=Wrist, 2..5=Thumb, 6..10=Index, 11..15=Middle, 16..20=Ring, 21..25=Little)
+// to OpenVR 31-bone parent-local skeleton layout
+// (0=Root, 1=Wrist, 2..5=Thumb, 6..10=Index, 11..15=Middle, 16..20=Ring, 21..25=Pinky,
+// 26..30=AuxThumb..AuxPinky) with exact OpenXR -> OpenVR bone-axis basis conversion.
+// wristInRawQuat places OpenVR Wrist (bone 1) inside controller /pose/raw (bone 0).
+inline void vr_map_26_to_31_skeleton(
+    const VrBonePose in26[kVrHandBoneCount],
+    bool isRight,
+    VrBonePose out31[kVrOpenVrBoneCount],
+    VrQuat wristInRawQuat = { 0.0f, 0.0f, 0.0f, 1.0f }) noexcept {
+    const VrBonePose identity{ { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } };
+    for (uint32_t i = 0; i < kVrOpenVrBoneCount; ++i) {
+        out31[i] = identity;
+    }
+    if (!in26) return;
+
+    const VrQuat qWConv = isRight ? kVrOxrToOvrWristRight : kVrOxrToOvrWristLeft;
+    const VrQuat qFConv = isRight ? kVrOvrBoneFromOxrRight : kVrOvrBoneFromOxrLeft;
+    const VrQuat wInRaw = vr_quat_normalize(wristInRawQuat);
+
+    VrVec3 posOvr[kVrHandBoneCount]{};
+    VrQuat rotOvr[kVrHandBoneCount]{};
+    for (uint32_t i = 0; i < kVrHandBoneCount; ++i) {
+        const VrBonePose s = vr_sanitize_bone_pose(in26[i]);
+        posOvr[i] = vr_quat_rotate(qWConv, { s.pos[0], s.pos[1], s.pos[2] });
+        const VrQuat sQuat{ s.quat[0], s.quat[1], s.quat[2], s.quat[3] };
+        rotOvr[i] = vr_quat_normalize(vr_quat_mul(qWConv, vr_quat_mul(sQuat, qFConv)));
+    }
+
+    // 0: Root anchored at controller /pose/raw; 1: Wrist offset inside /pose/raw.
+    out31[0] = identity;
+    out31[1].pos[0] = 0.0f; out31[1].pos[1] = 0.0f; out31[1].pos[2] = 0.0f;
+    out31[1].quat[0] = wInRaw.x;
+    out31[1].quat[1] = wInRaw.y;
+    out31[1].quat[2] = wInRaw.z;
+    out31[1].quat[3] = wInRaw.w;
+
+    // Parent indices in wrist-local array for OpenVR finger bones 2..25.
+    static constexpr uint32_t kParentIdx[kVrHandBoneCount] = {
+        0,  // 0: Palm (unused)
+        0,  // 1: Wrist (root)
+        1, 2, 3, 4,          // 2..5: Thumb
+        1, 6, 7, 8, 9,       // 6..10: Index
+        1, 11, 12, 13, 14,   // 11..15: Middle
+        1, 16, 17, 18, 19,   // 16..20: Ring
+        1, 21, 22, 23, 24,   // 21..25: Pinky
+    };
+
+    for (uint32_t i = 2; i < kVrHandBoneCount; ++i) {
+        if (kParentIdx[i] == 1u) {
+            out31[i].pos[0] = posOvr[i].x;
+            out31[i].pos[1] = posOvr[i].y;
+            out31[i].pos[2] = posOvr[i].z;
+            out31[i].quat[0] = rotOvr[i].x;
+            out31[i].quat[1] = rotOvr[i].y;
+            out31[i].quat[2] = rotOvr[i].z;
+            out31[i].quat[3] = rotOvr[i].w;
+        } else {
+            const uint32_t p = kParentIdx[i];
+            const VrQuat pInv = vr_quat_conj(rotOvr[p]);
+            const VrVec3 diff{
+                posOvr[i].x - posOvr[p].x,
+                posOvr[i].y - posOvr[p].y,
+                posOvr[i].z - posOvr[p].z,
+            };
+            const VrVec3 localPos = vr_quat_rotate(pInv, diff);
+            const VrQuat localQuat = vr_quat_normalize(vr_quat_mul(pInv, rotOvr[i]));
+            out31[i].pos[0] = localPos.x;
+            out31[i].pos[1] = localPos.y;
+            out31[i].pos[2] = localPos.z;
+            out31[i].quat[0] = localQuat.x;
+            out31[i].quat[1] = localQuat.y;
+            out31[i].quat[2] = localQuat.z;
+            out31[i].quat[3] = localQuat.w;
+        }
+    }
+
+    // 26..30: Aux distal bones (parented to Root in OpenVR) transformed from wrist space to /pose/raw space.
+    static constexpr uint32_t kAuxTipIdx[5] = { 5u, 10u, 15u, 20u, 25u };
+    for (uint32_t f = 0; f < 5u; ++f) {
+        const uint32_t tipIdx = kAuxTipIdx[f];
+        const VrVec3 ap = vr_quat_rotate(wInRaw, posOvr[tipIdx]);
+        const VrQuat aq = vr_quat_normalize(vr_quat_mul(wInRaw, rotOvr[tipIdx]));
+        out31[26u + f].pos[0] = ap.x;
+        out31[26u + f].pos[1] = ap.y;
+        out31[26u + f].pos[2] = ap.z;
+        out31[26u + f].quat[0] = aq.x;
+        out31[26u + f].quat[1] = aq.y;
+        out31[26u + f].quat[2] = aq.z;
+        out31[26u + f].quat[3] = aq.w;
+    }
+}
+
+#pragma pack(push, 1)
+// Compact wire bone (12 bytes): position in millimeters (int16 x3) + quaternion (int16 x3 xyz * 32767, w>=0 reconstructed).
+struct VrCompactBone {
+    int16_t posMm[3];
+    int16_t quatXyz[3];
+};
+static_assert(sizeof(VrCompactBone) == 12, "VrCompactBone must be 12 bytes");
+
+struct VrHandSkeletonWirePayload {
+    uint8_t       side;           // 0=left, 1=right
+    uint8_t       valid;          // 1 if tracking valid
+    uint16_t      flags;          // bit0 = bones valid, bit1 = system ray active, bit2 = aimPose is final /pose/raw, bit3 = finger angles packed in bones[0..3]
+    float         aimPose[7];     // pos3 + quat4(x,y,z,w)
+    float         gripPose[7];    // pos3 + quat4(x,y,z,w)
+    float         triggerVal;
+    float         gripVal;
+    float         thumbstick[2];
+    uint32_t      buttonsMask;
+    float         handConfidence;
+    VrCompactBone bones[kVrHandBoneCount]; // 312 bytes
+};
+static_assert(sizeof(VrHandSkeletonWirePayload) == 396, "VrHandSkeletonWirePayload must be 396 bytes");
+
+struct VrKeyEventWirePayload {
+    uint16_t vk;
+    uint8_t  down;
+    uint8_t  flags; // reserved (0)
+};
+static_assert(sizeof(VrKeyEventWirePayload) == 4, "VrKeyEventWirePayload must be 4 bytes");
+
+struct VrTurnImpulseWirePayload {
+    uint16_t magic; // kVrTurnImpulseMagic (0x5452)
+    int16_t  dx;    // horizontal mouse delta
+    int16_t  dy;    // vertical mouse delta (reserved)
+    uint16_t flags; // reserved (0)
+};
+static_assert(sizeof(VrTurnImpulseWirePayload) == 8, "VrTurnImpulseWirePayload must be 8 bytes");
+#pragma pack(pop)
+
+inline void vr_pack_compact_bone(const VrBonePose& src, VrCompactBone& dst) noexcept {
+    const VrBonePose s = vr_sanitize_bone_pose(src);
+    for (int i = 0; i < 3; ++i) {
+        dst.posMm[i] = static_cast<int16_t>(std::clamp(std::lround(s.pos[i] * 1000.0f), -32767L, 32767L));
+    }
+    const float sign = (s.quat[3] < 0.0f) ? -1.0f : 1.0f;
+    for (int i = 0; i < 3; ++i) {
+        dst.quatXyz[i] = static_cast<int16_t>(std::clamp(std::lround(s.quat[i] * sign * 32767.0f), -32767L, 32767L));
+    }
+}
+
+inline void vr_unpack_compact_bone(const VrCompactBone& src, VrBonePose& dst) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        dst.pos[i] = static_cast<float>(src.posMm[i]) / 1000.0f;
+    }
+    const float x = static_cast<float>(src.quatXyz[0]) / 32767.0f;
+    const float y = static_cast<float>(src.quatXyz[1]) / 32767.0f;
+    const float z = static_cast<float>(src.quatXyz[2]) / 32767.0f;
+    const float wSq = std::max(0.0f, 1.0f - (x * x + y * y + z * z));
+    const VrQuat q = vr_quat_normalize({ x, y, z, std::sqrt(wSq) });
+    dst.quat[0] = q.x;
+    dst.quat[1] = q.y;
+    dst.quat[2] = q.z;
+    dst.quat[3] = q.w;
+}
+
+inline void vr_pack_finger_angles(const VrHandFingerAngles& a, VrCompactBone out4[4]) noexcept {
+    auto enc = [](float deg) noexcept -> int16_t {
+        if (!std::isfinite(deg)) return 0;
+        return static_cast<int16_t>(std::clamp(std::lround(deg * 10.0f), -32767L, 32767L));
+    };
+    std::memset(out4, 0, sizeof(VrCompactBone) * 4u);
+    out4[0].posMm[0]   = enc(a.thumbTuckDeg);
+    out4[0].posMm[1]   = enc(a.thumbOpposeDeg);
+    out4[0].posMm[2]   = enc(a.thumbCurl1Deg);
+    out4[0].quatXyz[0] = enc(a.thumbCurl2Deg);
+    out4[0].quatXyz[1] = enc(a.splayDeg[0]);
+    out4[0].quatXyz[2] = enc(a.splayDeg[1]);
+    for (int j = 0; j < 3; ++j) {
+        out4[1].posMm[j]   = enc(a.curlDeg[0][j]);
+        out4[1].quatXyz[j] = enc(a.curlDeg[1][j]);
+        out4[2].posMm[j]   = enc(a.curlDeg[2][j]);
+        out4[2].quatXyz[j] = enc(a.curlDeg[3][j]);
+    }
+    out4[3].posMm[0] = enc(a.splayDeg[2]);
+    out4[3].posMm[1] = enc(a.splayDeg[3]);
+}
+
+inline void vr_unpack_finger_angles(const VrCompactBone in4[4], VrHandFingerAngles& out) noexcept {
+    auto dec = [](int16_t v, float lo, float hi) noexcept -> float {
+        return std::clamp(static_cast<float>(v) * 0.1f, lo, hi);
+    };
+    out = {};
+    out.thumbTuckDeg   = dec(in4[0].posMm[0], -20.0f, 55.0f);
+    out.thumbOpposeDeg = dec(in4[0].posMm[1], -20.0f, 55.0f);
+    out.thumbCurl1Deg  = dec(in4[0].posMm[2], -15.0f, 75.0f);
+    out.thumbCurl2Deg  = dec(in4[0].quatXyz[0], -15.0f, 85.0f);
+    out.splayDeg[0]    = dec(in4[0].quatXyz[1], -25.0f, 25.0f);
+    out.splayDeg[1]    = dec(in4[0].quatXyz[2], -25.0f, 25.0f);
+    out.curlDeg[0][0]  = dec(in4[1].posMm[0], -15.0f, 95.0f);
+    out.curlDeg[0][1]  = dec(in4[1].posMm[1],   0.0f, 105.0f);
+    out.curlDeg[0][2]  = dec(in4[1].posMm[2],   0.0f, 85.0f);
+    out.curlDeg[1][0]  = dec(in4[1].quatXyz[0], -15.0f, 95.0f);
+    out.curlDeg[1][1]  = dec(in4[1].quatXyz[1],   0.0f, 105.0f);
+    out.curlDeg[1][2]  = dec(in4[1].quatXyz[2],   0.0f, 85.0f);
+    out.curlDeg[2][0]  = dec(in4[2].posMm[0], -15.0f, 95.0f);
+    out.curlDeg[2][1]  = dec(in4[2].posMm[1],   0.0f, 105.0f);
+    out.curlDeg[2][2]  = dec(in4[2].posMm[2],   0.0f, 85.0f);
+    out.curlDeg[3][0]  = dec(in4[2].quatXyz[0], -15.0f, 95.0f);
+    out.curlDeg[3][1]  = dec(in4[2].quatXyz[1],   0.0f, 105.0f);
+    out.curlDeg[3][2]  = dec(in4[2].quatXyz[2],   0.0f, 85.0f);
+    out.splayDeg[2]    = dec(in4[3].posMm[0], -25.0f, 25.0f);
+    out.splayDeg[3]    = dec(in4[3].posMm[1], -25.0f, 25.0f);
+}
+
+inline VrHandFingerAngles vr_make_neutral_finger_angles() noexcept {
+    VrHandFingerAngles a{};
+    a.thumbTuckDeg = 5.0f;
+    a.thumbOpposeDeg = 8.0f;
+    a.thumbCurl1Deg = 12.0f;
+    a.thumbCurl2Deg = 8.0f;
+    for (int f = 0; f < 4; ++f) {
+        a.curlDeg[f][0] = 20.0f;
+        a.curlDeg[f][1] = 15.0f;
+        a.curlDeg[f][2] = 10.0f;
+        a.splayDeg[f] = 0.0f;
+    }
+    return a;
+}
+
+// Reconstructs a 31-bone OpenVR parent-local hand skeleton from 20 anatomical flexion/splay angles
+// using the exact standard reference rest hierarchy (zero quaternion-twist artifacts).
+inline void vr_build_31_skeleton_from_angles(
+    const VrHandFingerAngles& a,
+    bool isRight,
+    VrBonePose out31[kVrOpenVrBoneCount]) noexcept {
+    if (!out31) return;
+    auto setBone = [&](uint32_t idx, float px, float py, float pz, VrQuat q) noexcept {
+        const VrQuat nq = vr_quat_normalize(q);
+        out31[idx].pos[0] = px;
+        out31[idx].pos[1] = py;
+        out31[idx].pos[2] = pz;
+        out31[idx].quat[0] = nq.x;
+        out31[idx].quat[1] = nq.y;
+        out31[idx].quat[2] = nq.z;
+        out31[idx].quat[3] = nq.w;
+    };
+
+    const float sx = isRight ? -1.0f : 1.0f;
+    const VrQuat id{ 0.0f, 0.0f, 0.0f, 1.0f };
+
+    // 0: Root (identity at /pose/raw)
+    setBone(0u, 0.0f, 0.0f, 0.0f, id);
+
+    // 1: Wrist offset in /pose/raw (qHandInRaw(-53 deg X, +-5 deg Y) * RotY(180 deg))
+    const VrQuat wristQ = isRight
+        ? VrQuat{ -0.019463f, 0.894083f, -0.445773f, -0.039036f }
+        : VrQuat{  0.019463f, 0.894083f, -0.445773f,  0.039036f };
+    setBone(1u, isRight ? 0.0412f : -0.0412f, 0.0412f, 0.1580f, wristQ);
+
+    // 2..5: Thumb chain
+    const VrQuat thumbRestQ = isRight
+        ? VrQuat{ -0.276387f, 0.773036f, -0.182029f, 0.541194f }
+        : VrQuat{  0.541194f, 0.182029f,  0.773036f, 0.276387f };
+    const float thTuck = std::clamp(a.thumbTuckDeg, -20.0f, 55.0f);
+    const float thOpp  = std::clamp(a.thumbOpposeDeg, -20.0f, 55.0f);
+    const float thC1   = std::clamp(a.thumbCurl1Deg, -15.0f, 75.0f);
+    const float thC2   = std::clamp(a.thumbCurl2Deg, -15.0f, 85.0f);
+    const VrQuat th0Q = vr_quat_mul(
+        thumbRestQ,
+        vr_quat_mul(
+            vr_quat_from_axis_angle_deg(0.0f, 1.0f, 0.0f, thOpp),
+            vr_quat_from_axis_angle_deg(0.0f, 0.0f, 1.0f, thTuck)));
+    setBone(2u, isRight ? 0.017914f : -0.017914f, 0.029178f, 0.025298f, th0Q);
+    setBone(3u, sx * 0.040406f, 0.0f, 0.0f, vr_quat_from_axis_angle_deg(0.0f, 0.0f, 1.0f, thC1));
+    setBone(4u, sx * 0.032517f, 0.0f, 0.0f, vr_quat_from_axis_angle_deg(0.0f, 0.0f, 1.0f, thC2));
+    setBone(5u, sx * 0.030464f, 0.0f, 0.0f, id);
+
+    // 6..25: Index, Middle, Ring, Pinky chains (meta, _0 MCP, _1 PIP, _2 DIP, _end)
+    static constexpr float kMetaPosL[4][3] = {
+        { -0.001557f,  0.021073f, 0.014787f },
+        {  0.002177f,  0.007120f, 0.016319f },
+        {  0.000513f, -0.006545f, 0.016348f },
+        { -0.002478f, -0.018981f, 0.015214f },
+    };
+    static constexpr VrQuat kMetaQuatL[4] = {
+        {  0.531056f, -0.351434f,  0.539578f,  0.550753f },
+        {  0.561750f, -0.419737f,  0.472988f,  0.533423f },
+        {  0.550143f, -0.495548f,  0.429888f,  0.516692f },
+        { -0.515327f,  0.615016f, -0.346746f, -0.485758f },
+    };
+    static constexpr VrQuat kMetaQuatR[4] = {
+        { -0.550753f, 0.539578f, 0.351434f, 0.531056f },
+        { -0.533423f, 0.472988f, 0.419737f, 0.561750f },
+        { -0.516692f, 0.429888f, 0.495548f, 0.550143f },
+        { -0.485758f, 0.346746f, 0.615016f, 0.515327f },
+    };
+    static constexpr float kPhalanxLen[4][4] = {
+        { 0.073798f, 0.043287f, 0.028275f, 0.022822f },
+        { 0.070886f, 0.043109f, 0.033266f, 0.025892f },
+        { 0.065975f, 0.040331f, 0.028489f, 0.022430f },
+        { 0.062856f, 0.029874f, 0.017979f, 0.018018f },
+    };
+
+    for (uint32_t f = 0; f < 4u; ++f) {
+        const uint32_t b = 6u + 5u * f;
+        const float mx = isRight ? -kMetaPosL[f][0] : kMetaPosL[f][0];
+        const VrQuat mq = isRight ? kMetaQuatR[f] : kMetaQuatL[f];
+        const float c0 = std::clamp(a.curlDeg[f][0], -15.0f, 95.0f);
+        const float c1 = std::clamp(a.curlDeg[f][1],   0.0f, 105.0f);
+        const float c2 = std::clamp(a.curlDeg[f][2],   0.0f, 85.0f);
+        const float sp = std::clamp(a.splayDeg[f],   -25.0f, 25.0f);
+        const VrQuat mcpQ = vr_quat_mul(
+            vr_quat_from_axis_angle_deg(0.0f, 1.0f, 0.0f, sp),
+            vr_quat_from_axis_angle_deg(0.0f, 0.0f, 1.0f, c0));
+        setBone(b + 0u, mx, kMetaPosL[f][1], kMetaPosL[f][2], mq);
+        setBone(b + 1u, sx * kPhalanxLen[f][0], 0.0f, 0.0f, mcpQ);
+        setBone(b + 2u, sx * kPhalanxLen[f][1], 0.0f, 0.0f, vr_quat_from_axis_angle_deg(0.0f, 0.0f, 1.0f, c1));
+        setBone(b + 3u, sx * kPhalanxLen[f][2], 0.0f, 0.0f, vr_quat_from_axis_angle_deg(0.0f, 0.0f, 1.0f, c2));
+        setBone(b + 4u, sx * kPhalanxLen[f][3], 0.0f, 0.0f, id);
+    }
+
+    // Compute exact root-space forward kinematics for bones 0..25 to populate DIP-matched aux[26..30].
+    static constexpr uint32_t kParentIdx[26] = {
+        0u, 0u,
+        1u, 2u, 3u, 4u,
+        1u, 6u, 7u, 8u, 9u,
+        1u, 11u, 12u, 13u, 14u,
+        1u, 16u, 17u, 18u, 19u,
+        1u, 21u, 22u, 23u, 24u
+    };
+    VrVec3 wPos[26]{};
+    VrQuat wQuat[26]{};
+    wPos[0] = { 0.0f, 0.0f, 0.0f };
+    wQuat[0] = id;
+    for (uint32_t i = 1u; i < 26u; ++i) {
+        const uint32_t p = kParentIdx[i];
+        const VrVec3 lp{ out31[i].pos[0], out31[i].pos[1], out31[i].pos[2] };
+        const VrQuat lq{ out31[i].quat[0], out31[i].quat[1], out31[i].quat[2], out31[i].quat[3] };
+        const VrVec3 rp = vr_quat_rotate(wQuat[p], lp);
+        wPos[i] = { wPos[p].x + rp.x, wPos[p].y + rp.y, wPos[p].z + rp.z };
+        wQuat[i] = vr_quat_normalize(vr_quat_mul(wQuat[p], lq));
+    }
+    static constexpr uint32_t kAuxDipIdx[5] = { 4u, 9u, 14u, 19u, 24u };
+    for (uint32_t f = 0; f < 5u; ++f) {
+        const uint32_t d = kAuxDipIdx[f];
+        setBone(26u + f, wPos[d].x, wPos[d].y, wPos[d].z, wQuat[d]);
+    }
+}
+
+class VrShmWriter {
+public:
+    ~VrShmWriter() { close(); }
+
+    bool open(const wchar_t* name = kVrStateShmLocalName) {
+        close();
+        if (!name || !name[0]) return false;
+        const DWORD sizeLo = static_cast<DWORD>(sizeof(Desk2XRVrStateShmLayout) & 0xFFFFFFFFULL);
+        const DWORD sizeHi = static_cast<DWORD>((static_cast<uint64_t>(sizeof(Desk2XRVrStateShmLayout)) >> 32) & 0xFFFFFFFFULL);
+        VrScopedIpcSecurity sec;
+        HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, sec.valid ? &sec.sa : nullptr, PAGE_READWRITE, sizeHi, sizeLo, name);
+        if (!h && sec.valid) {
+            h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, sizeHi, sizeLo, name);
+        }
+        if (!h) return false;
+        void* view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Desk2XRVrStateShmLayout));
+        if (!view) {
+            CloseHandle(h);
+            return false;
+        }
+        auto* layout = static_cast<Desk2XRVrStateShmLayout*>(view);
+        if (layout->header.magic != kVrStateShmMagic ||
+            layout->header.version != kVrStateShmVersion ||
+            layout->header.structSize != sizeof(Desk2XRVrStateShmLayout)) {
+            std::memset(layout, 0, sizeof(*layout));
+            layout->header.magic = kVrStateShmMagic;
+            layout->header.version = kVrStateShmVersion;
+            layout->header.structSize = sizeof(Desk2XRVrStateShmLayout);
+            layout->header.seq.store(0u, std::memory_order_relaxed);
+            layout->header.activeSlot.store(0u, std::memory_order_relaxed);
+            layout->header.lastWriteNs.store(0ULL, std::memory_order_relaxed);
+            const VrStateSlot initSlot = vr_make_default_state_slot();
+            layout->slots[0] = initSlot;
+            layout->slots[1] = initSlot;
+        }
+        layout->header.hostPid = GetCurrentProcessId();
+        m_handle = h;
+        m_layout = layout;
+        return true;
+    }
+
+    void close() {
+        if (m_layout) {
+            UnmapViewOfFile(m_layout);
+            m_layout = nullptr;
+        }
+        if (m_handle) {
+            CloseHandle(m_handle);
+            m_handle = nullptr;
+        }
+    }
+
+    bool is_open() const noexcept { return m_layout != nullptr; }
+
+    void write_state(const VrStateSlot& state) noexcept {
+        if (!m_layout) return;
+        const uint32_t curSlot = m_layout->header.activeSlot.load(std::memory_order_relaxed) & 1u;
+        const uint32_t nextSlot = curSlot ^ 1u;
+        const uint64_t nowNs = state.hostMonotonicNs != 0ULL ? state.hostMonotonicNs : vr_monotonic_now_ns();
+
+        // Enter odd sequence (writer active) before mutating the inactive slot.
+        uint32_t s = m_layout->header.seq.load(std::memory_order_relaxed);
+        if ((s & 1u) != 0u) {
+            s += 1u;
+            m_layout->header.seq.store(s, std::memory_order_release);
+        }
+        m_layout->header.seq.store(s + 1u, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
+
+        std::memcpy(&m_layout->slots[nextSlot], &state, sizeof(VrStateSlot));
+        m_layout->slots[nextSlot].hostMonotonicNs = nowNs;
+        m_layout->header.activeSlot.store(nextSlot, std::memory_order_release);
+        m_layout->header.lastWriteNs.store(nowNs, std::memory_order_release);
+
+        // Publish even sequence (stable snapshot ready).
+        std::atomic_thread_fence(std::memory_order_release);
+        m_layout->header.seq.store(s + 2u, std::memory_order_release);
+    }
+
+private:
+    HANDLE m_handle = nullptr;
+    Desk2XRVrStateShmLayout* m_layout = nullptr;
+};
+
+class VrShmReader {
+public:
+    ~VrShmReader() { close(); }
+
+    bool open(const wchar_t* name = kVrStateShmLocalName) {
+        if (m_layout) return true;
+        if (!name || !name[0]) return false;
+        HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+        if (!h) return false;
+        const void* view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(Desk2XRVrStateShmLayout));
+        if (!view) {
+            CloseHandle(h);
+            return false;
+        }
+        const auto* layout = static_cast<const Desk2XRVrStateShmLayout*>(view);
+        if (layout->header.magic != kVrStateShmMagic ||
+            layout->header.version != kVrStateShmVersion ||
+            layout->header.structSize != sizeof(Desk2XRVrStateShmLayout)) {
+            UnmapViewOfFile(view);
+            CloseHandle(h);
+            return false;
+        }
+        m_handle = h;
+        m_layout = layout;
+        return true;
+    }
+
+    void close() {
+        if (m_layout) {
+            UnmapViewOfFile(m_layout);
+            m_layout = nullptr;
+        }
+        if (m_handle) {
+            CloseHandle(m_handle);
+            m_handle = nullptr;
+        }
+    }
+
+    bool is_open() const noexcept { return m_layout != nullptr; }
+
+    bool read_latest(VrStateSlot& out, uint32_t* outSeq = nullptr, const wchar_t* name = kVrStateShmLocalName) {
+        if (!m_layout && !open(name)) return false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const uint32_t s1 = m_layout->header.seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u) {
+                YieldProcessor();
+                continue;
+            }
+            const uint32_t slot = m_layout->header.activeSlot.load(std::memory_order_acquire) & 1u;
+            std::memcpy(&out, &m_layout->slots[slot], sizeof(VrStateSlot));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t s2 = m_layout->header.seq.load(std::memory_order_acquire);
+            if (s1 == s2) {
+                if (outSeq) *outSeq = s2;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    HANDLE m_handle = nullptr;
+    const Desk2XRVrStateShmLayout* m_layout = nullptr;
+};
+
+#pragma pack(push, 1)
+enum class VrIpcMsgType : uint16_t {
+    Hello            = 1,
+    SessionConfig    = 2,
+    SwapSetCreated   = 3,
+    SwapSetDestroyed = 4,
+    PresentFrame     = 5,
+    Ack              = 6,
+    Shutdown         = 7,
+};
+
+struct VrIpcHeader {
+    uint32_t magic;      // kVrIpcMagic ("D2VI")
+    uint16_t version;    // kVrIpcVersion (1)
+    uint16_t type;       // VrIpcMsgType
+    uint32_t payloadLen;
+    uint32_t seq;
+};
+static_assert(sizeof(VrIpcHeader) == 16, "VrIpcHeader must be 16 bytes");
+
+struct VrIpcHelloPayload {
+    uint32_t driverPid;
+    uint32_t protocolVersion;
+    uint32_t reserved[2];
+};
+static_assert(sizeof(VrIpcHelloPayload) == 16, "VrIpcHelloPayload must be 16 bytes");
+
+struct VrIpcSwapSetPayload {
+    uint32_t ownerPid;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t sampleCount;
+    uint32_t textureFlags;
+    uint64_t handles[3];
+};
+static_assert(sizeof(VrIpcSwapSetPayload) == 48, "VrIpcSwapSetPayload must be 48 bytes");
+
+struct VrIpcSwapSetDestroyedPayload {
+    uint64_t handle;
+    uint32_t ownerPid;
+    uint32_t allForPid; // 1 when DestroyAllSwapTextureSets(ownerPid) was called
+};
+static_assert(sizeof(VrIpcSwapSetDestroyedPayload) == 16, "VrIpcSwapSetDestroyedPayload must be 16 bytes");
+
+struct VrIpcLayerPair {
+    uint64_t leftHandle;
+    uint64_t rightHandle;
+    float    leftBounds[4];  // uMin, uMax, vMin, vMax
+    float    rightBounds[4]; // uMin, uMax, vMin, vMax
+};
+static_assert(sizeof(VrIpcLayerPair) == 48, "VrIpcLayerPair must be 48 bytes");
+
+struct VrIpcPresentPayload {
+    uint64_t       leftHandle;
+    uint64_t       rightHandle;
+    uint64_t       syncHandle;
+    uint32_t       poseSeq;
+    uint32_t       frameIndex;
+    float          hmdPoseMat34[12];
+    float          predictionSec;
+    uint32_t       layerCount;
+    VrIpcLayerPair layers[kVrMaxSubmitLayers];
+};
+static_assert(sizeof(VrIpcPresentPayload) == 88 + 48 * kVrMaxSubmitLayers, "VrIpcPresentPayload size mismatch");
+#pragma pack(pop)
+
+} // namespace desk2xr

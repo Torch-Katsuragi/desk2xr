@@ -268,6 +268,15 @@ object Desk2XRProtocol {
     const val TYPE_CTRL_IDLE_KEEPALIVE = 6
     const val TYPE_CTRL_STREAM_FPS_CAP = 7
     const val TYPE_CTRL_HOST_NOTIFICATION = 8
+    const val TYPE_CTRL_VR_SESSION_CONFIG = 16
+    const val TYPE_CTRL_VR_HMD_HAND_POSE = 17
+    const val TYPE_CTRL_VR_INPUT_STATE = 18
+    const val TYPE_CTRL_VR_FRAME_POSE_TAG = 19
+    const val KDVR_MAGIC = 0x4B445652
+    const val KDVR_FLAG_KEYFRAME = 0x0001
+    const val KDVR_FLAG_RES_CHANGED = 0x0002
+    const val KDVR_FLAG_IDLE_KEEPALIVE = 0x0004
+    const val KDVR_FLAG_TEST_PATTERN = 0x0008
     const val GAMEPAD_STATUS_OK = 0
     const val GAMEPAD_STATUS_VIGEM_MISSING = 1
     const val XUSB_DPAD_UP = 0x0001
@@ -2091,6 +2100,192 @@ object Desk2XRProtocol {
             conn.responseCode in 200..299
         } catch (_: Exception) {
             false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    data class HostVrStatus(
+        val ok: Boolean = false,
+        val experimentalEnabled: Boolean = false,
+        val sessionActive: Boolean = false,
+        val driverPresent: Boolean = false,
+        val steamvrDetected: Boolean = false,
+        val pipeConnected: Boolean = false,
+        val qualityTier: Int = 1,
+        val vrLuminance: Float = 1.0f,
+        val cutoutMode: Int = 0,
+        val testPattern: Boolean = false,
+        val danceLock: Boolean = false,
+        val vrFocused: Boolean = true,
+        val micMuted: Boolean = true,
+        val vrStreaming: Boolean = false,
+        val vrAppName: String = "",
+        val error: String = "",
+    )
+
+    data class HostVrDetectInfo(
+        val pcvrExperimental: Boolean,
+        val vrStreaming: Boolean,
+        val vrAppName: String,
+        val vrSessionActive: Boolean,
+    )
+
+    private fun parseHostVrStatus(j: JSONObject): HostVrStatus = HostVrStatus(
+        ok = j.optBoolean("ok", true),
+        experimentalEnabled = j.optBoolean("experimental_enabled", false),
+        sessionActive = j.optBoolean("session_active", false),
+        driverPresent = j.optBoolean("driver_present", false),
+        steamvrDetected = j.optBoolean("steamvr_detected", false),
+        pipeConnected = j.optBoolean("pipe_connected", false),
+        qualityTier = j.optInt("quality_tier", 1).coerceIn(0, 3),
+        vrLuminance = j.optDouble("vr_luminance", 1.0).toFloat().coerceIn(0.05f, 1.00f),
+        cutoutMode = j.optInt("cutout_mode", 0).coerceIn(0, 2),
+        testPattern = j.optBoolean("test_pattern", false),
+        danceLock = j.optBoolean("dance_lock", false),
+        vrFocused = j.optBoolean("vr_focused", true),
+        micMuted = j.optBoolean("mic_muted", true),
+        vrStreaming = j.optBoolean("vr_streaming", false),
+        vrAppName = j.optString("vr_app_name", ""),
+        error = j.optString("error", ""),
+    )
+
+    fun fetchHostVrDetect(ip: String, port: Int, timeoutMs: Int = 1500): HostVrDetectInfo? {
+        if (ip.isEmpty()) return null
+        val url = URL("http://$ip:$port/api/info")
+        val conn = try {
+            Desk2XRNet.openHttpUrl(url.toString()).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Connection", "close")
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val text = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: return null
+            val j = JSONObject(text)
+            HostVrDetectInfo(
+                pcvrExperimental = j.optBoolean("pcvr_experimental", false),
+                vrStreaming = j.optBoolean("vr_streaming", false),
+                vrAppName = j.optString("vr_app_name", ""),
+                vrSessionActive = j.optBoolean("vr_session_active", false),
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun fetchHostVrStatus(ip: String, port: Int, token: String): HostVrStatus {
+        val url = URL("http://$ip:$port/api/vr/status")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "GET"
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code !in 200..299) return HostVrStatus(ok = false, error = "HTTP $code")
+            parseHostVrStatus(JSONObject(text))
+        } catch (e: Exception) {
+            HostVrStatus(ok = false, error = e.message.orEmpty())
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun setHostVrExperimental(ip: String, port: Int, token: String, enabled: Boolean): HostVrStatus =
+        setHostVrConfig(ip, port, token, enabled = enabled)
+
+    fun setHostVrConfig(
+        ip: String,
+        port: Int,
+        token: String,
+        enabled: Boolean? = null,
+        qualityTier: Int? = null,
+        vrLuminance: Float? = null,
+        cutoutMode: Int? = null,
+        testPattern: Boolean? = null,
+        danceLock: Boolean? = null,
+        vrFocused: Boolean? = null,
+        micMuted: Boolean? = null,
+    ): HostVrStatus {
+        val url = URL("http://$ip:$port/api/vr/config")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 8000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                if (enabled != null) put("enabled", enabled)
+                if (qualityTier != null) put("quality_tier", qualityTier.coerceIn(0, 3))
+                if (vrLuminance != null) put("vr_luminance", vrLuminance.coerceIn(0.05f, 1.00f).toDouble())
+                if (cutoutMode != null) put("cutout_mode", cutoutMode.coerceIn(0, 2))
+                if (testPattern != null) put("test_pattern", testPattern)
+                if (danceLock != null) put("dance_lock", danceLock)
+                if (vrFocused != null) put("vr_focused", vrFocused)
+                if (micMuted != null) put("mic_muted", micMuted)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code !in 200..299) return HostVrStatus(ok = false, error = "HTTP $code: $text")
+            parseHostVrStatus(JSONObject(text))
+        } catch (e: Exception) {
+            HostVrStatus(ok = false, error = e.message.orEmpty())
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun launchHostVr(
+        ip: String,
+        port: Int,
+        token: String,
+        registerDriver: Boolean = true,
+        launchSteamVr: Boolean = true,
+        launchVrChat: Boolean = false,
+    ): Pair<Boolean, String> {
+        val url = URL("http://$ip:$port/api/vr/launch")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 10000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("register_driver", registerDriver)
+                put("launch_steamvr", launchSteamVr)
+                put("launch_vrchat", launchVrChat)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            val j = runCatching { JSONObject(text) }.getOrNull()
+            val ok = (code in 200..299) && (j?.optBoolean("ok", false) == true)
+            ok to (j?.optString("error").orEmpty().ifEmpty { if (ok) "ok" else "HTTP $code" })
+        } catch (e: Exception) {
+            false to e.message.orEmpty()
         } finally {
             try { conn.disconnect() } catch (_: Exception) {}
         }

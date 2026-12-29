@@ -1,0 +1,20 @@
+{
+  "components": {
+    "body": {
+      "filename": "desk2xr_hand.obj",
+      "component_local": { "origin": [0.0, 0.0, 0.0], "rotate_xyz": [0.0, 0.0, 0.0] }
+    },
+    "tip": {
+      "component_local": { "origin": [0.0, 0.0, 0.0], "rotate_xyz": [-40.0, 0.0, 0.0] }
+    },
+    "grip": {
+      "component_local": { "origin": [0.0, 0.0, 0.0], "rotate_xyz": [0.0, 0.0, 0.0] }
+    },
+    "handgrip": {
+      "component_local": { "origin": [0.0, 0.0, 0.0], "rotate_xyz": [0.0, 0.0, 0.0] }
+    },
+    "base": {
+      "component_local": { "origin": [0.0, 0.0, 0.0], "rotate_xyz": [0.0, 0.0, 0.0] }
+    }
+  }
+}

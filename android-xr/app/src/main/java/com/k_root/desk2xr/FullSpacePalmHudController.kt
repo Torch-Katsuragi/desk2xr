@@ -24,8 +24,9 @@ internal data class PalmHudDynamicState(
     val launcherVisibleInFront: Boolean,
     val speakerOn: Boolean,
     val micOn: Boolean,
-    val groupMoveActive: Boolean,
+    val monitorsStashed: Boolean,
     val followActive: Boolean,
+    val controlCenterOpen: Boolean = false,
 )
 
 /**
@@ -451,12 +452,13 @@ internal class FullSpacePalmHudController(
             PalmBarAction.LAUNCHER_TOGGLE -> if (dyn.launcherVisibleInFront) strings.palmHudHide else strings.palmHudHome
             PalmBarAction.PRESETS -> strings.palmHudPresets
             PalmBarAction.START_MENU -> strings.palmHudStart
-            PalmBarAction.GROUP_MOVE -> strings.palmHudGroupMove
+            PalmBarAction.STASH_ALL_MONITORS -> if (dyn.monitorsStashed) strings.palmHudRestoreMonitors else strings.palmHudStashMonitors
             PalmBarAction.SPEAKER_MUTE -> if (dyn.speakerOn) strings.palmHudMute else strings.palmHudUnmute
             PalmBarAction.MIC_MUTE -> if (dyn.micOn) strings.palmHudMicOff else strings.palmHudMicOn
             PalmBarAction.FOLLOW_TOGGLE -> strings.palmHudFollow
             PalmBarAction.HOME_SPACE -> strings.palmHudHomeSpace
             PalmBarAction.SOFT_KB -> strings.palmHudKeyboard
+            PalmBarAction.CONTROL_CENTER -> strings.palmHudControlCenter
         }
 
         private fun drawActionGlyph(
@@ -473,9 +475,9 @@ internal class FullSpacePalmHudController(
                 PalmBarAction.LAUNCHER_TOGGLE -> drawHomeGlyph(canvas, cx, cy, s, color, hideMode = dyn.launcherVisibleInFront)
                 PalmBarAction.PRESETS -> drawPresetsGlyph(canvas, cx, cy, s, color)
                 PalmBarAction.START_MENU -> drawStartMenuGlyph(canvas, cx, cy, s, color)
-                PalmBarAction.GROUP_MOVE -> {
-                    drawGroupMoveGlyph(canvas, cx, cy, s, color)
-                    if (dyn.groupMoveActive) drawActiveDot(canvas, cx, cy, cursorR, pxPerMeter)
+                PalmBarAction.STASH_ALL_MONITORS -> {
+                    drawStashMonitorsGlyph(canvas, cx, cy, s, color, restoreMode = dyn.monitorsStashed)
+                    if (dyn.monitorsStashed) drawActiveDot(canvas, cx, cy, cursorR, pxPerMeter)
                 }
                 PalmBarAction.SPEAKER_MUTE -> drawSpeakerGlyph(canvas, cx, cy, s, color, muted = !dyn.speakerOn)
                 PalmBarAction.MIC_MUTE -> drawMicGlyph(canvas, cx, cy, s, color, muted = !dyn.micOn)
@@ -485,6 +487,10 @@ internal class FullSpacePalmHudController(
                 }
                 PalmBarAction.HOME_SPACE -> drawSwapGlyph(canvas, cx, cy, s, color)
                 PalmBarAction.SOFT_KB -> drawKeyboardGlyph(canvas, cx, cy, s, color)
+                PalmBarAction.CONTROL_CENTER -> {
+                    drawControlCenterGlyph(canvas, cx, cy, s, color)
+                    if (dyn.controlCenterOpen) drawActiveDot(canvas, cx, cy, cursorR, pxPerMeter)
+                }
             }
         }
 
@@ -544,21 +550,28 @@ internal class FullSpacePalmHudController(
             canvas.drawRoundRect(rect, r, r, glyphFill)
         }
 
-        private fun drawGroupMoveGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int) {
+        private fun drawStashMonitorsGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int, restoreMode: Boolean) {
             glyphStroke.color = color
             glyphStroke.strokeWidth = (s * 0.105f).coerceAtLeast(1.5f)
-            val arm = s * 0.38f
-            val head = s * 0.12f
-            canvas.drawLine(cx - arm, cy, cx + arm, cy, glyphStroke)
-            canvas.drawLine(cx, cy - arm, cx, cy + arm, glyphStroke)
-            canvas.drawLine(cx - arm, cy, cx - arm + head, cy - head, glyphStroke)
-            canvas.drawLine(cx - arm, cy, cx - arm + head, cy + head, glyphStroke)
-            canvas.drawLine(cx + arm, cy, cx + arm - head, cy - head, glyphStroke)
-            canvas.drawLine(cx + arm, cy, cx + arm - head, cy + head, glyphStroke)
-            canvas.drawLine(cx, cy - arm, cx - head, cy - arm + head, glyphStroke)
-            canvas.drawLine(cx, cy - arm, cx + head, cy - arm + head, glyphStroke)
-            canvas.drawLine(cx, cy + arm, cx - head, cy + arm - head, glyphStroke)
-            canvas.drawLine(cx, cy + arm, cx + head, cy + arm - head, glyphStroke)
+            // Back stacked monitor silhouette
+            val bw = s * 0.30f
+            val bh = s * 0.20f
+            rect.set(cx - bw + s * 0.08f, cy - bh - s * 0.12f, cx + bw + s * 0.08f, cy + bh - s * 0.12f)
+            canvas.drawRoundRect(rect, s * 0.05f, s * 0.05f, glyphStroke)
+            // Front monitor frame
+            rect.set(cx - bw - s * 0.06f, cy - bh + s * 0.02f, cx + bw - s * 0.06f, cy + bh + s * 0.02f)
+            canvas.drawRoundRect(rect, s * 0.05f, s * 0.05f, glyphStroke)
+            // Down (stash) or up (restore) chevron beneath/inside
+            val ax = cx - s * 0.06f
+            val ay = cy + s * 0.34f
+            val ch = s * 0.11f
+            if (restoreMode) {
+                canvas.drawLine(ax - ch, ay + ch * 0.45f, ax, ay - ch * 0.45f, glyphStroke)
+                canvas.drawLine(ax + ch, ay + ch * 0.45f, ax, ay - ch * 0.45f, glyphStroke)
+            } else {
+                canvas.drawLine(ax - ch, ay - ch * 0.45f, ax, ay + ch * 0.45f, glyphStroke)
+                canvas.drawLine(ax + ch, ay - ch * 0.45f, ax, ay + ch * 0.45f, glyphStroke)
+            }
         }
 
         private fun drawSpeakerGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int, muted: Boolean) {
@@ -615,6 +628,22 @@ internal class FullSpacePalmHudController(
                 canvas.drawCircle(cx + s * rx, cy + s * 0.04f, dr, glyphFill)
             }
             canvas.drawLine(cx - s * 0.19f, cy + s * 0.17f, cx + s * 0.19f, cy + s * 0.17f, glyphStroke)
+        }
+
+        private fun drawControlCenterGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int) {
+            glyphStroke.color = color
+            glyphStroke.strokeWidth = (s * 0.10f).coerceAtLeast(1.5f)
+            glyphFill.color = color
+            val hw = s * 0.40f
+            val kr = (s * 0.10f).coerceAtLeast(2.0f)
+            val rows = floatArrayOf(-0.24f, 0f, 0.24f)
+            val knobs = floatArrayOf(-0.14f, 0.16f, -0.04f)
+            for (i in rows.indices) {
+                val ry = cy + s * rows[i]
+                val kx = cx + s * knobs[i]
+                canvas.drawLine(cx - hw, ry, cx + hw, ry, glyphStroke)
+                canvas.drawCircle(kx, ry, kr, glyphFill)
+            }
         }
 
         private fun drawFollowGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int) {

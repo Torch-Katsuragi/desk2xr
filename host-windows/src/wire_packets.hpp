@@ -46,12 +46,34 @@ struct KuiPacket {
     KdiPacket kdi;
 };
 static_assert(sizeof(KuiPacket) == 32, "KuiPacket must be 32 bytes");
+
+struct KdvVrHeader {
+    uint32_t magic;        // 0x4B445652 ("KDVR")
+    uint16_t flags;        // KDVR_FLAG_*
+    uint16_t width;        // total SBS width
+    uint16_t height;       // SBS height
+    uint8_t  codec_id;     // 0=h264, 1=hevc, 2=hevc10, 3=av1
+    uint8_t  quality_tier; // 0=Light, 1=Standard, 2=Native, 3=Smooth90
+    uint32_t frame_id;     // monotonic >= 1
+    uint32_t pose_seq;     // source HMD poseSeq used for rendering
+    float    hmd_quat[4];  // {x, y, z, w} source HMD orientation
+    float    hmd_pos[3];   // {x, y, z} source HMD position (meters)
+    uint64_t pts_us;
+    uint32_t payload_len;
+    uint32_t reserved;
+};
+static_assert(sizeof(KdvVrHeader) == 64, "KdvVrHeader must be 64 bytes");
 #pragma pack(pop)
 
 inline constexpr uint32_t KDV1_MAGIC = 0x4B445631u;
 inline constexpr uint32_t KDV2_MAGIC = 0x4B445632u;
+inline constexpr uint32_t KDVR_MAGIC = 0x4B445652u;
 inline constexpr uint32_t KDI1_MAGIC = 0x4B444931u;
 inline constexpr uint32_t KUI1_MAGIC = 0x4B554931u;
+inline constexpr uint16_t KDVR_FLAG_KEYFRAME       = 0x0001u;
+inline constexpr uint16_t KDVR_FLAG_RES_CHANGED    = 0x0002u;
+inline constexpr uint16_t KDVR_FLAG_IDLE_KEEPALIVE = 0x0004u;
+inline constexpr uint16_t KDVR_FLAG_TEST_PATTERN   = 0x0008u;
 inline constexpr uint16_t KDV_FLAG_IDLE_KEEPALIVE          = 0x0004u;
 inline constexpr uint16_t KDV_FLAG_AV1                     = 0x0100u;
 inline constexpr uint16_t KDV_FLAG_CURSOR_LOCKED           = 0x0200u;

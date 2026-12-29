@@ -53,7 +53,7 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
         return cachedDiscAddrs;
     };
 
-    char buf[512];
+    char buf[1500];
     while (!m_stop.load()) {
         sockaddr_in from{};
         int fromLen = sizeof(from);
@@ -89,7 +89,67 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                         const uint8_t* tag = ct + u2h.payload_len;
                         std::vector<uint8_t> plain;
                         if (ch->decrypt_kue2(u2h, ct, tag, plain)) {
-                            if (u2h.chan == D2X_CHAN_FEEDBACK &&
+                            if (u2h.chan == D2X_CHAN_CONTROL &&
+                                u2h.type == D2X_TYPE_CTRL_VR_HMD_HAND_POSE &&
+                                plain.size() == sizeof(D2xVrHmdPosePayload)) {
+                                if (pcvr_experimental_enabled()) {
+                                    D2xVrHmdPosePayload vp{};
+                                    std::memcpy(&vp, plain.data(), sizeof(vp));
+                                    m_vrHost.update_hmd_pose(
+                                        vp.pose_seq, vp.hmd_pos, vp.hmd_quat, vp.hmd_ang_vel, vp.hmd_lin_vel);
+                                }
+                            } else if (u2h.chan == D2X_CHAN_CONTROL &&
+                                       u2h.type == D2X_TYPE_CTRL_VR_INPUT_STATE) {
+                                if (pcvr_experimental_enabled()) {
+                                    if (plain.size() == sizeof(VrHandSkeletonWirePayload)) {
+                                        VrHandSkeletonWirePayload wp{};
+                                        std::memcpy(&wp, plain.data(), sizeof(wp));
+                                        VrControllerState cs{};
+                                        cs.valid = wp.valid ? 1u : 0u;
+                                        std::memcpy(cs.aimPose, wp.aimPose, sizeof(cs.aimPose));
+                                        std::memcpy(cs.gripPose, wp.gripPose, sizeof(cs.gripPose));
+                                        cs.triggerVal = wp.triggerVal;
+                                        cs.gripVal = wp.gripVal;
+                                        cs.thumbstick[0] = wp.thumbstick[0];
+                                        cs.thumbstick[1] = wp.thumbstick[1];
+                                        cs.buttonsMask = wp.buttonsMask;
+                                        cs.handConfidence = wp.handConfidence;
+                                        cs.bonesValid = static_cast<uint32_t>(wp.flags & (kVrBoneFlagBonesValid | kVrBoneFlagSystemRayValid | kVrBoneFlagRawPose | kVrBoneFlagFingerAngles));
+                                        if ((cs.bonesValid & kVrBoneFlagFingerAngles) != 0u) {
+                                            vr_unpack_finger_angles(wp.bones, cs.fingerAngles);
+                                        } else if ((cs.bonesValid & kVrBoneFlagBonesValid) != 0u) {
+                                            for (uint32_t bi = 0; bi < kVrHandBoneCount; ++bi) {
+                                                vr_unpack_compact_bone(wp.bones[bi], cs.bones[bi]);
+                                            }
+                                        }
+                                        m_vrHost.update_controller_input(wp.side, cs);
+                                    } else if (plain.size() == sizeof(D2xVrInputStatePayload)) {
+                                        D2xVrInputStatePayload ip{};
+                                        std::memcpy(&ip, plain.data(), sizeof(ip));
+                                        VrControllerState cs{};
+                                        cs.valid = 1u;
+                                        std::memcpy(cs.aimPose, ip.aim_pose, sizeof(cs.aimPose));
+                                        std::memcpy(cs.gripPose, ip.grip_pose, sizeof(cs.gripPose));
+                                        cs.triggerVal = ip.trigger_val;
+                                        cs.gripVal = ip.grip_val;
+                                        cs.thumbstick[0] = ip.thumbstick[0];
+                                        cs.thumbstick[1] = ip.thumbstick[1];
+                                        cs.buttonsMask = ip.buttons_mask;
+                                        cs.handConfidence = ip.hand_confidence;
+                                        m_vrHost.update_controller_input(ip.side, cs);
+                                    } else if (plain.size() == sizeof(VrKeyEventWirePayload)) {
+                                        VrKeyEventWirePayload kp{};
+                                        std::memcpy(&kp, plain.data(), sizeof(kp));
+                                        m_vrHost.on_pc_key_for_vr(kp.vk, kp.down != 0u, 0ULL, (kp.flags & kVrKeyFlagExtended) != 0u);
+                                    } else if (plain.size() == sizeof(VrTurnImpulseWirePayload)) {
+                                        VrTurnImpulseWirePayload tp{};
+                                        std::memcpy(&tp, plain.data(), sizeof(tp));
+                                        if (tp.magic == kVrTurnImpulseMagic) {
+                                            m_vrHost.on_pc_turn_delta_for_vr(tp.dx, tp.dy);
+                                        }
+                                    }
+                                }
+                            } else if (u2h.chan == D2X_CHAN_FEEDBACK &&
                                 u2h.type == D2X_TYPE_FEEDBACK_METRICS &&
                                 plain.size() == sizeof(D2xFeedbackPayload)) {
                                 D2xFeedbackPayload fb{};

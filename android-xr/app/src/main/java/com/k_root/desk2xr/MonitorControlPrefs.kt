@@ -7,15 +7,19 @@ enum class PalmBarAction(val id: String) {
     LAUNCHER_TOGGLE("launcher"),
     PRESETS("presets"),
     START_MENU("start_menu"),
-    GROUP_MOVE("group_move"),
+    STASH_ALL_MONITORS("stash_all_monitors"),
     SPEAKER_MUTE("speaker_mute"),
     MIC_MUTE("mic_mute"),
     FOLLOW_TOGGLE("follow"),
     HOME_SPACE("home_space"),
-    SOFT_KB("soft_kb");
+    SOFT_KB("soft_kb"),
+    CONTROL_CENTER("control_center");
 
     companion object {
-        fun fromId(id: String): PalmBarAction? = entries.firstOrNull { it.id == id }
+        fun fromId(id: String): PalmBarAction? = when (id) {
+            "group_move" -> STASH_ALL_MONITORS
+            else -> entries.firstOrNull { it.id == id }
+        }
     }
 }
 
@@ -33,9 +37,9 @@ data class PalmBarLayout(
 
         val DEFAULT = PalmBarLayout(
             slots = listOf(
-                PalmBarAction.GROUP_MOVE,
-                PalmBarAction.PRESETS,
                 PalmBarAction.LAUNCHER_TOGGLE,
+                PalmBarAction.PRESETS,
+                PalmBarAction.STASH_ALL_MONITORS,
                 PalmBarAction.START_MENU,
                 PalmBarAction.SPEAKER_MUTE,
             ),
@@ -277,6 +281,7 @@ object MonitorControlPrefs {
     private const val KEY_FULL_SPACE_PALM_HAND_MODE = "full_space_palm_hand_mode"
     private const val KEY_FULL_SPACE_PALM_BAR_SLOTS = "full_space_palm_bar_slots"
     private const val KEY_FULL_SPACE_PALM_BAR_CENTER = "full_space_palm_bar_center"
+    private const val KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2 = "full_space_palm_bar_default_v2"
 
     const val BT_WIN_REMAP_OFF = 0
     const val BT_WIN_REMAP_RIGHT_CTRL = 1
@@ -336,12 +341,38 @@ object MonitorControlPrefs {
     }
 
     fun getFullSpacePalmBarLayout(context: Context): PalmBarLayout {
-        val raw = prefs(context).getString(KEY_FULL_SPACE_PALM_BAR_SLOTS, null)
-        if (raw.isNullOrBlank()) return PalmBarLayout.DEFAULT
+        val p = prefs(context)
+        val raw = p.getString(KEY_FULL_SPACE_PALM_BAR_SLOTS, null)
+        val migratedV2 = p.getBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, false)
+        if (raw.isNullOrBlank()) {
+            if (!migratedV2) {
+                p.edit().putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true).apply()
+            }
+            return PalmBarLayout.DEFAULT
+        }
         val parsed = raw.split(',').mapNotNull { PalmBarAction.fromId(it.trim()) }
         if (parsed.isEmpty()) return PalmBarLayout.DEFAULT
-        val rawCenter = prefs(context).getInt(KEY_FULL_SPACE_PALM_BAR_CENTER, parsed.size / 2)
-        return PalmBarLayout.sanitize(parsed, rawCenter)
+        val rawCenter = p.getInt(KEY_FULL_SPACE_PALM_BAR_CENTER, parsed.size / 2)
+        val clean = PalmBarLayout.sanitize(parsed, rawCenter)
+        if (!migratedV2) {
+            val prevDefaultSlots = listOf(
+                PalmBarAction.STASH_ALL_MONITORS,
+                PalmBarAction.PRESETS,
+                PalmBarAction.LAUNCHER_TOGGLE,
+                PalmBarAction.START_MENU,
+                PalmBarAction.SPEAKER_MUTE,
+            )
+            if (clean.slots == prevDefaultSlots && clean.centerIndex == 2) {
+                p.edit()
+                    .remove(KEY_FULL_SPACE_PALM_BAR_SLOTS)
+                    .remove(KEY_FULL_SPACE_PALM_BAR_CENTER)
+                    .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true)
+                    .apply()
+                return PalmBarLayout.DEFAULT
+            }
+            p.edit().putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true).apply()
+        }
+        return clean
     }
 
     fun setFullSpacePalmBarLayout(context: Context, layout: PalmBarLayout) {
@@ -349,6 +380,100 @@ object MonitorControlPrefs {
         prefs(context).edit()
             .putString(KEY_FULL_SPACE_PALM_BAR_SLOTS, clean.slots.joinToString(",") { it.id })
             .putInt(KEY_FULL_SPACE_PALM_BAR_CENTER, clean.centerIndex)
+            .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true)
             .apply()
+    }
+
+    private const val KEY_EXPERIMENTAL_PCVR_ENABLED = "experimental_pcvr_enabled"
+    private const val KEY_PCVR_QUALITY_TIER = "pcvr_quality_tier"
+    private const val KEY_PCVR_LUMINANCE = "pcvr_luminance"
+    private const val KEY_PCVR_CUTOUT_MODE = "pcvr_cutout_mode"
+    private const val KEY_PCVR_DANCE_LOCK = "pcvr_dance_lock"
+    private const val KEY_PCVR_MIC_MUTED = "pcvr_mic_muted"
+    private const val KEY_PCVR_SEATED_MODE = "pcvr_seated_mode"
+    private const val KEY_PCVR_HAND_AIM_MODE = "pcvr_hand_aim_mode"
+
+    const val PCVR_TIER_LIGHT = 0
+    const val PCVR_TIER_STANDARD = 1
+    const val PCVR_TIER_NATIVE = 2
+    const val PCVR_TIER_SMOOTH_90 = 3
+
+    const val PCVR_CUTOUT_OFF = 0
+    const val PCVR_CUTOUT_DESK = 1
+    const val PCVR_CUTOUT_FLOOR = 2
+
+    const val PCVR_HAND_AIM_PRE_PINCH = 0
+    const val PCVR_HAND_AIM_REAL_1TO1 = 1
+    const val PCVR_HAND_AIM_PINCH_RAY = 2
+
+    fun isExperimentalPcvrEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_EXPERIMENTAL_PCVR_ENABLED, false)
+
+    fun setExperimentalPcvrEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_EXPERIMENTAL_PCVR_ENABLED, enabled).apply()
+    }
+
+    fun getPcvrQualityTier(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_QUALITY_TIER, PCVR_TIER_STANDARD).coerceIn(0, 3)
+
+    fun setPcvrQualityTier(context: Context, tier: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_QUALITY_TIER, tier.coerceIn(0, 3)).apply()
+    }
+
+    fun getPcvrLuminance(context: Context): Float =
+        prefs(context).getFloat(KEY_PCVR_LUMINANCE, 1.0f).coerceIn(0.05f, 1.00f)
+
+    fun setPcvrLuminance(context: Context, luminance: Float) {
+        prefs(context).edit().putFloat(KEY_PCVR_LUMINANCE, luminance.coerceIn(0.05f, 1.00f)).apply()
+    }
+
+    fun getPcvrCutoutMode(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_CUTOUT_MODE, PCVR_CUTOUT_OFF).coerceIn(0, 2)
+
+    fun setPcvrCutoutMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_CUTOUT_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun isPcvrDanceLockEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PCVR_DANCE_LOCK, false)
+
+    fun setPcvrDanceLockEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PCVR_DANCE_LOCK, enabled).apply()
+    }
+
+    // Safe default: PCVR microphone always starts muted until explicitly unmuted.
+    fun isPcvrMicMuted(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PCVR_MIC_MUTED, true)
+
+    fun setPcvrMicMuted(context: Context, muted: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PCVR_MIC_MUTED, muted).apply()
+    }
+
+    // Default to seated mode: eye height stays locked to natural standing height while looking around.
+    fun isPcvrSeatedMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PCVR_SEATED_MODE, true)
+
+    fun setPcvrSeatedMode(context: Context, seated: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PCVR_SEATED_MODE, seated).apply()
+    }
+
+    // Default to Pre-Pinch: 1:1 real-hand tracking while open, smooth laser alignment when index and thumb approach.
+    fun getPcvrHandAimMode(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_HAND_AIM_MODE, PCVR_HAND_AIM_PRE_PINCH).coerceIn(0, 2)
+
+    fun setPcvrHandAimMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_HAND_AIM_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    private const val KEY_HOST_PANEL_OPACITY_PREFIX = "host_panel_opacity_"
+
+    fun getHostPanelOpacity(context: Context, hostKey: String): Float {
+        if (hostKey.isEmpty()) return 1.0f
+        return prefs(context).getFloat("$KEY_HOST_PANEL_OPACITY_PREFIX$hostKey", 1.0f).coerceIn(0.05f, 1.0f)
+    }
+
+    fun setHostPanelOpacity(context: Context, hostKey: String, alpha: Float) {
+        if (hostKey.isEmpty()) return
+        prefs(context).edit().putFloat("$KEY_HOST_PANEL_OPACITY_PREFIX$hostKey", alpha.coerceIn(0.05f, 1.0f)).apply()
     }
 }

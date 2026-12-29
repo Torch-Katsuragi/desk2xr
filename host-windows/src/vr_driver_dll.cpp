@@ -1,0 +1,1237 @@
+// Desk2XR OpenVR Direct Mode Virtual HMD Driver (driver_desk2xr.dll).
+// Communicates with desk2xr-host.exe via Local\Desk2XRVrStateShm_v1 (SeqLock)
+// and \\.\pipe\Desk2XRVrIpc (named pipe). Remains completely dormant until the
+// host explicitly publishes hmdConnected == 1.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000006
+#endif
+
+#define VR_API_EXPORT
+#include "openvr_driver.h"
+#include "vr_shared_win.hpp"
+
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using namespace desk2xr;
+
+constexpr const char* kHmdSerial = "DESK2XR-HMD-001";
+constexpr const char* kCtrlLeftSerial = "DESK2XR-CTRL-L";
+constexpr const char* kCtrlRightSerial = "DESK2XR-CTRL-R";
+constexpr uint32_t    kSwapTextureCount = 3u;
+constexpr uint32_t    kDefaultKeyedMutexTimeoutMs = 50u;
+constexpr float       kNominalDiagonalFovDeg = 70.0f;
+constexpr float       kDefaultIpdMeters = 0.063f;
+constexpr float       kVrQuadDistanceMeters = 6.0f;
+
+inline uint32_t round_even(uint32_t v) noexcept {
+    if (v < 2u) return 2u;
+    return (v + 1u) & ~1u;
+}
+
+inline vr::HmdQuaternion_t shm_quat_to_openvr(const float q[4]) noexcept {
+    // SHM stores {x, y, z, w}; OpenVR vr::HmdQuaternion_t stores {w, x, y, z}.
+    const VrQuat n = vr_quat_normalize({ q[0], q[1], q[2], q[3] });
+    return { static_cast<double>(n.w), static_cast<double>(n.x),
+             static_cast<double>(n.y), static_cast<double>(n.z) };
+}
+
+class VrDriverIpcClient {
+public:
+    ~VrDriverIpcClient() { disconnect(); }
+
+    void disconnect() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_pipe);
+            m_pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    bool ensure_connected() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_pipe != INVALID_HANDLE_VALUE) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < m_nextRetryAt) return false;
+        m_nextRetryAt = now + std::chrono::milliseconds(500);
+
+        HANDLE h = CreateFileW(
+            kVrIpcPipeName,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        DWORD mode = PIPE_READMODE_BYTE;
+        SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
+        m_pipe = h;
+
+        VrIpcHelloPayload hello{};
+        hello.driverPid = GetCurrentProcessId();
+        hello.protocolVersion = kVrIpcVersion;
+        if (!send_locked(VrIpcMsgType::Hello, &hello, sizeof(hello))) {
+            CloseHandle(m_pipe);
+            m_pipe = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        return true;
+    }
+
+    bool send(VrIpcMsgType type, const void* payload, uint32_t len) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (m_pipe == INVALID_HANDLE_VALUE) return false;
+        if (!send_locked(type, payload, len)) {
+            CloseHandle(m_pipe);
+            m_pipe = INVALID_HANDLE_VALUE;
+            m_nextRetryAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool write_all_locked(const void* data, DWORD len) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        DWORD total = 0;
+        while (total < len) {
+            DWORD written = 0;
+            if (!WriteFile(m_pipe, p + total, len - total, &written, nullptr) || written == 0) {
+                return false;
+            }
+            total += written;
+        }
+        return true;
+    }
+
+    bool send_locked(VrIpcMsgType type, const void* payload, uint32_t len) {
+        VrIpcHeader hdr{};
+        hdr.magic = kVrIpcMagic;
+        hdr.version = kVrIpcVersion;
+        hdr.type = static_cast<uint16_t>(type);
+        hdr.payloadLen = len;
+        hdr.seq = ++m_seq;
+        if (!write_all_locked(&hdr, sizeof(hdr))) return false;
+        if (len > 0 && payload != nullptr) {
+            if (!write_all_locked(payload, len)) return false;
+        }
+        return true;
+    }
+
+    std::mutex m_mtx;
+    HANDLE m_pipe = INVALID_HANDLE_VALUE;
+    uint32_t m_seq = 0;
+    std::chrono::steady_clock::time_point m_nextRetryAt{};
+};
+
+class Desk2XRHmdDriver final
+    : public vr::ITrackedDeviceServerDriver,
+      public vr::IVRDisplayComponent,
+      public vr::IVRDriverDirectModeComponent {
+public:
+    Desk2XRHmdDriver(VrDriverIpcClient* ipc)
+        : m_ipc(ipc) {}
+
+    ~Desk2XRHmdDriver() {
+        Deactivate();
+    }
+
+    bool is_activated() const noexcept {
+        return m_activated.load(std::memory_order_acquire);
+    }
+
+    uint32_t object_id() const noexcept {
+        return m_objectId;
+    }
+
+    VrQualityTierSpec current_tier_spec() const noexcept {
+        return vr_quality_tier_spec(vr_quality_tier_from_u32(m_tierId.load(std::memory_order_acquire)));
+    }
+
+    void apply_tier_from_shm(const VrStateSlot& slot) noexcept {
+        const VrQualityTierSpec spec = vr_quality_tier_spec(vr_quality_tier_from_u32(slot.sessionFlags.qualityTier));
+        m_tierId.store(static_cast<uint32_t>(spec.tier), std::memory_order_release);
+        m_targetFps.store(
+            (slot.sessionFlags.targetFps >= 60u && slot.sessionFlags.targetFps <= 120u)
+                ? slot.sessionFlags.targetFps
+                : spec.fps,
+            std::memory_order_release);
+    }
+
+    void update_from_shm(const VrStateSlot& slot) {
+        apply_tier_from_shm(slot);
+        m_lastPoseSeq.store(slot.poseSeq, std::memory_order_release);
+
+        if (!m_activated.load(std::memory_order_acquire) || m_objectId == vr::k_unTrackedDeviceIndexInvalid) {
+            return;
+        }
+
+        const bool connected = (slot.sessionFlags.hmdConnected != 0u);
+        const uint64_t nowNs = vr_monotonic_now_ns();
+        const bool seqChanged = (slot.poseSeq != m_lastSubmittedPoseSeq);
+        const bool connChanged = (connected != m_lastConnectedState);
+        const bool keepaliveDue = (m_lastPoseSubmitNs == 0ULL) || ((nowNs - m_lastPoseSubmitNs) >= 20000000ULL);
+        if (!seqChanged && !connChanged && !keepaliveDue) {
+            return;
+        }
+        m_lastSubmittedPoseSeq = slot.poseSeq;
+        m_lastConnectedState = connected;
+        m_lastPoseSubmitNs = nowNs;
+
+        vr::DriverPose_t pose{};
+        pose.poseTimeOffset = 0.0;
+        pose.qWorldFromDriverRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.qDriverFromHeadRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.vecPosition[0] = static_cast<double>(slot.hmdPose[0]);
+        pose.vecPosition[1] = static_cast<double>(slot.hmdPose[1]);
+        pose.vecPosition[2] = static_cast<double>(slot.hmdPose[2]);
+        pose.qRotation = shm_quat_to_openvr(&slot.hmdPose[3]);
+        // Rely on exact sampled pose + client-side display reprojection instead of noisy extrapolation.
+        pose.vecAngularVelocity[0] = 0.0;
+        pose.vecAngularVelocity[1] = 0.0;
+        pose.vecAngularVelocity[2] = 0.0;
+        pose.vecVelocity[0] = 0.0;
+        pose.vecVelocity[1] = 0.0;
+        pose.vecVelocity[2] = 0.0;
+        pose.result = vr::TrackingResult_Running_OK;
+        pose.poseIsValid = true;
+        pose.willDriftInYaw = false;
+        pose.shouldApplyHeadModel = false;
+        pose.deviceIsConnected = connected;
+
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));
+    }
+
+    // ---------------- ITrackedDeviceServerDriver ----------------
+
+    vr::EVRInitError Activate(uint32_t unObjectId) override {
+        m_objectId = unObjectId;
+        m_propContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
+
+        if (!ensure_d3d_device()) {
+            m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+            return vr::VRInitError_Driver_Failed;
+        }
+
+        uint64_t adapterLuid = 0ULL;
+        {
+            std::lock_guard<std::mutex> lk(m_d3dMtx);
+            if (m_d3dDevice) {
+                ComPtr<IDXGIDevice> dxgiDev;
+                if (SUCCEEDED(m_d3dDevice.As(&dxgiDev)) && dxgiDev) {
+                    ComPtr<IDXGIAdapter> adapter;
+                    if (SUCCEEDED(dxgiDev->GetAdapter(adapter.GetAddressOf())) && adapter) {
+                        DXGI_ADAPTER_DESC adDesc{};
+                        if (SUCCEEDED(adapter->GetDesc(&adDesc))) {
+                            std::memcpy(&adapterLuid, &adDesc.AdapterLuid, sizeof(adapterLuid));
+                        }
+                    }
+                }
+            }
+        }
+
+        const float fps = static_cast<float>(m_targetFps.load(std::memory_order_acquire));
+        auto* props = vr::VRProperties();
+        props->SetStringProperty(m_propContainer, vr::Prop_ModelNumber_String, "Desk2XR Virtual HMD");
+        props->SetStringProperty(m_propContainer, vr::Prop_SerialNumber_String, kHmdSerial);
+        props->SetStringProperty(m_propContainer, vr::Prop_ManufacturerName_String, "Desk2XR");
+        props->SetStringProperty(m_propContainer, vr::Prop_RenderModelName_String, "{desk2xr}desk2xr_hand");
+        props->SetFloatProperty(m_propContainer, vr::Prop_DisplayFrequency_Float, fps);
+        props->SetFloatProperty(m_propContainer, vr::Prop_SecondsFromVsyncToPhotons_Float, 0.0f);
+        props->SetFloatProperty(m_propContainer, vr::Prop_UserIpdMeters_Float, kDefaultIpdMeters);
+        props->SetBoolProperty(m_propContainer, vr::Prop_IsOnDesktop_Bool, false);
+        props->SetUint64Property(m_propContainer, vr::Prop_CurrentUniverseId_Uint64, 2);
+        props->SetBoolProperty(m_propContainer, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
+        props->SetBoolProperty(m_propContainer, vr::Prop_HasDriverDirectModeComponent_Bool, true);
+        if (adapterLuid != 0ULL) {
+            props->SetUint64Property(m_propContainer, vr::Prop_GraphicsAdapterLuid_Uint64, adapterLuid);
+        }
+
+        m_activated.store(true, std::memory_order_release);
+        start_vsync_thread();
+        return vr::VRInitError_None;
+    }
+
+    void Deactivate() override {
+        if (!m_activated.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        stop_vsync_thread();
+        destroy_all_swap_sets_locked_wrapper();
+        {
+            std::lock_guard<std::mutex> lk(m_d3dMtx);
+            m_openedSyncMutexes.clear();
+            m_d3dCtx.Reset();
+            m_d3dDevice.Reset();
+        }
+        m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+        m_propContainer = vr::k_ulInvalidPropertyContainer;
+    }
+
+    void EnterStandby() override {}
+
+    void* GetComponent(const char* pchComponentNameAndVersion) override {
+        if (!pchComponentNameAndVersion) return nullptr;
+        if (std::strcmp(pchComponentNameAndVersion, vr::IVRDisplayComponent_Version) == 0) {
+            return static_cast<vr::IVRDisplayComponent*>(this);
+        }
+        if (std::strcmp(pchComponentNameAndVersion, vr::IVRDriverDirectModeComponent_Version) == 0) {
+            return static_cast<vr::IVRDriverDirectModeComponent*>(this);
+        }
+        return nullptr;
+    }
+
+    void DebugRequest(const char* pchRequest, char* pchResponseBuffer, uint32_t unResponseBufferSize) override {
+        (void)pchRequest;
+        if (pchResponseBuffer && unResponseBufferSize > 0) {
+            pchResponseBuffer[0] = '\0';
+        }
+    }
+
+    vr::DriverPose_t GetPose() override {
+        vr::DriverPose_t pose{};
+        pose.qWorldFromDriverRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.qDriverFromHeadRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.qRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.result = vr::TrackingResult_Running_OK;
+        pose.poseIsValid = true;
+        pose.deviceIsConnected = m_activated.load(std::memory_order_acquire);
+        return pose;
+    }
+
+    // ---------------- IVRDisplayComponent ----------------
+
+    void GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) override {
+        const VrQualityTierSpec spec = current_tier_spec();
+        if (pnX) *pnX = 0;
+        if (pnY) *pnY = 0;
+        if (pnWidth) *pnWidth = spec.eyeWidth * 2u;
+        if (pnHeight) *pnHeight = spec.eyeHeight;
+    }
+
+    bool IsDisplayOnDesktop() override { return false; }
+    bool IsDisplayRealDisplay() override { return false; }
+
+    void GetRecommendedRenderTargetSize(uint32_t* pnWidth, uint32_t* pnHeight) override {
+        const VrQualityTierSpec spec = current_tier_spec();
+        const float os = spec.overscanScale;
+        if (pnWidth) *pnWidth = round_even(static_cast<uint32_t>(std::lround(spec.eyeWidth * os)));
+        if (pnHeight) *pnHeight = round_even(static_cast<uint32_t>(std::lround(spec.eyeHeight * os)));
+    }
+
+    void GetEyeOutputViewport(vr::EVREye eEye, uint32_t* pnX, uint32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) override {
+        const VrQualityTierSpec spec = current_tier_spec();
+        if (pnY) *pnY = 0;
+        if (pnWidth) *pnWidth = spec.eyeWidth;
+        if (pnHeight) *pnHeight = spec.eyeHeight;
+        if (pnX) *pnX = (eEye == vr::Eye_Left) ? 0u : spec.eyeWidth;
+    }
+
+    void GetProjectionRaw(vr::EVREye eEye, float* pfLeft, float* pfRight, float* pfTop, float* pfBottom) override {
+        constexpr double kPi = 3.14159265358979323846;
+        const VrQualityTierSpec spec = current_tier_spec();
+        const float aspect = static_cast<float>(spec.eyeWidth) / static_cast<float>(spec.eyeHeight);
+        const float halfDiagRad = static_cast<float>((kNominalDiagonalFovDeg * 0.5) * (kPi / 180.0));
+        const float tanHalfDiag = std::tan(halfDiagRad) * spec.overscanScale;
+        const float denom = std::sqrt(aspect * aspect + 1.0f);
+        const float tanHalfH = tanHalfDiag * (aspect / denom);
+        const float tanHalfV = tanHalfDiag * (1.0f / denom);
+        // Compensate stereo convergence for the finite flat quad distance so infinity stays parallel.
+        const float ipdShift = (kDefaultIpdMeters * 0.5f) / kVrQuadDistanceMeters;
+        const float eyeShift = (eEye == vr::Eye_Left) ? ipdShift : -ipdShift;
+        if (pfLeft) *pfLeft = -tanHalfH + eyeShift;
+        if (pfRight) *pfRight = tanHalfH + eyeShift;
+        if (pfTop) *pfTop = -tanHalfV;
+        if (pfBottom) *pfBottom = tanHalfV;
+    }
+
+    vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye eEye, float fU, float fV) override {
+        (void)eEye;
+        vr::DistortionCoordinates_t out{};
+        out.rfRed[0] = out.rfGreen[0] = out.rfBlue[0] = fU;
+        out.rfRed[1] = out.rfGreen[1] = out.rfBlue[1] = fV;
+        return out;
+    }
+
+    bool ComputeInverseDistortion(vr::HmdVector2_t* pResult, vr::EVREye eEye, uint32_t unChannel, float fU, float fV) override {
+        (void)eEye;
+        (void)unChannel;
+        if (!pResult) return false;
+        pResult->v[0] = fU;
+        pResult->v[1] = fV;
+        return true;
+    }
+
+    // ---------------- IVRDriverDirectModeComponent ----------------
+
+    void CreateSwapTextureSet(
+        uint32_t unPid,
+        const SwapTextureSetDesc_t* pSwapTextureSetDesc,
+        SwapTextureSet_t* pOutSwapTextureSet) override {
+        if (!pOutSwapTextureSet) return;
+        std::memset(pOutSwapTextureSet, 0, sizeof(*pOutSwapTextureSet));
+        if (!pSwapTextureSetDesc || !ensure_d3d_device()) return;
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = pSwapTextureSetDesc->nWidth;
+        desc.Height = pSwapTextureSetDesc->nHeight;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = static_cast<DXGI_FORMAT>(pSwapTextureSetDesc->nFormat);
+        desc.SampleDesc.Count = std::max<uint32_t>(1u, pSwapTextureSetDesc->nSampleCount);
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        SwapTextureSetRecord rec{};
+        rec.ownerPid = unPid;
+        rec.width = pSwapTextureSetDesc->nWidth;
+        rec.height = pSwapTextureSetDesc->nHeight;
+        rec.format = pSwapTextureSetDesc->nFormat;
+        rec.sampleCount = desc.SampleDesc.Count;
+        rec.nextIndex = 0u;
+
+        {
+            std::lock_guard<std::mutex> lk(m_d3dMtx);
+            if (!m_d3dDevice) return;
+            for (uint32_t i = 0; i < kSwapTextureCount; ++i) {
+                HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, nullptr, rec.textures[i].GetAddressOf());
+                if (FAILED(hr) || !rec.textures[i]) return;
+                ComPtr<IDXGIResource> dxgiRes;
+                hr = rec.textures[i].As(&dxgiRes);
+                if (FAILED(hr) || !dxgiRes) return;
+                HANDLE sharedHandle = nullptr;
+                hr = dxgiRes->GetSharedHandle(&sharedHandle);
+                if (FAILED(hr) || !sharedHandle) return;
+                rec.handles[i] = static_cast<vr::SharedTextureHandle_t>(reinterpret_cast<uintptr_t>(sharedHandle));
+                pOutSwapTextureSet->rSharedTextureHandles[i] = rec.handles[i];
+            }
+        }
+        pOutSwapTextureSet->unTextureFlags = 0u;
+
+        const vr::SharedTextureHandle_t primaryKey = rec.handles[0];
+        VrIpcSwapSetPayload ipcMsg{};
+        ipcMsg.ownerPid = rec.ownerPid;
+        ipcMsg.width = rec.width;
+        ipcMsg.height = rec.height;
+        ipcMsg.format = rec.format;
+        ipcMsg.sampleCount = rec.sampleCount;
+        ipcMsg.textureFlags = 0u;
+        for (uint32_t i = 0; i < kSwapTextureCount; ++i) {
+            ipcMsg.handles[i] = static_cast<uint64_t>(rec.handles[i]);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m_swapMtx);
+            m_swapSets[primaryKey] = std::move(rec);
+        }
+        if (m_ipc) {
+            m_ipc->ensure_connected();
+            m_ipc->send(VrIpcMsgType::SwapSetCreated, &ipcMsg, sizeof(ipcMsg));
+        }
+    }
+
+    void DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) override {
+        if (!sharedTextureHandle) return;
+        uint32_t ownerPid = 0;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(m_swapMtx);
+            for (auto it = m_swapSets.begin(); it != m_swapSets.end(); ++it) {
+                for (uint32_t i = 0; i < kSwapTextureCount; ++i) {
+                    if (it->second.handles[i] == sharedTextureHandle) {
+                        ownerPid = it->second.ownerPid;
+                        m_swapSets.erase(it);
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+        }
+        if (found && m_ipc) {
+            VrIpcSwapSetDestroyedPayload msg{};
+            msg.handle = static_cast<uint64_t>(sharedTextureHandle);
+            msg.ownerPid = ownerPid;
+            msg.allForPid = 0u;
+            m_ipc->send(VrIpcMsgType::SwapSetDestroyed, &msg, sizeof(msg));
+        }
+    }
+
+    void DestroyAllSwapTextureSets(uint32_t unPid) override {
+        {
+            std::lock_guard<std::mutex> lk(m_swapMtx);
+            for (auto it = m_swapSets.begin(); it != m_swapSets.end();) {
+                if (it->second.ownerPid == unPid) {
+                    it = m_swapSets.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (m_ipc) {
+            VrIpcSwapSetDestroyedPayload msg{};
+            msg.handle = 0ULL;
+            msg.ownerPid = unPid;
+            msg.allForPid = 1u;
+            m_ipc->send(VrIpcMsgType::SwapSetDestroyed, &msg, sizeof(msg));
+        }
+    }
+
+    void GetNextSwapTextureSetIndex(vr::SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2]) override {
+        if (!pIndices) return;
+        std::lock_guard<std::mutex> lk(m_swapMtx);
+        for (int eye = 0; eye < 2; ++eye) {
+            if (eye == 1 && sharedTextureHandles && sharedTextureHandles[1] == sharedTextureHandles[0]) {
+                (*pIndices)[1] = (*pIndices)[0];
+                continue;
+            }
+            const vr::SharedTextureHandle_t h = sharedTextureHandles ? sharedTextureHandles[eye] : 0;
+            uint32_t nextIdx = 0u;
+            if (h != 0) {
+                auto it = m_swapSets.find(h);
+                if (it != m_swapSets.end()) {
+                    nextIdx = (it->second.nextIndex + 1u) % kSwapTextureCount;
+                    it->second.nextIndex = nextIdx;
+                } else {
+                    for (auto& kv : m_swapSets) {
+                        bool match = false;
+                        for (uint32_t j = 0; j < kSwapTextureCount; ++j) {
+                            if (kv.second.handles[j] == h) {
+                                match = true;
+                                break;
+                            }
+                        }
+                        if (match) {
+                            nextIdx = (kv.second.nextIndex + 1u) % kSwapTextureCount;
+                            kv.second.nextIndex = nextIdx;
+                            break;
+                        }
+                    }
+                }
+            }
+            (*pIndices)[eye] = nextIdx;
+        }
+    }
+
+    void SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) override {
+        std::lock_guard<std::mutex> lk(m_layerMtx);
+        if (m_layerCount < kVrMaxSubmitLayers) {
+            m_layers[m_layerCount][0] = perEye[0];
+            m_layers[m_layerCount][1] = perEye[1];
+            ++m_layerCount;
+        }
+    }
+
+    void Present(vr::SharedTextureHandle_t syncTexture) override {
+        ComPtr<IDXGIKeyedMutex> km = acquire_cached_sync_mutex(syncTexture);
+        bool locked = false;
+        if (km) {
+            locked = (km->AcquireSync(0, 100) == S_OK);
+        }
+
+        VrIpcPresentPayload msg{};
+        msg.syncHandle = static_cast<uint64_t>(syncTexture);
+        msg.poseSeq = m_lastPoseSeq.load(std::memory_order_acquire);
+        msg.frameIndex = ++m_frameIndex;
+        {
+            std::lock_guard<std::mutex> lk(m_layerMtx);
+            const uint32_t count = std::min<uint32_t>(m_layerCount, kVrMaxSubmitLayers);
+            msg.layerCount = count;
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& l = m_layers[i][0];
+                const auto& r = m_layers[i][1];
+                msg.layers[i].leftHandle = static_cast<uint64_t>(l.hTexture);
+                msg.layers[i].rightHandle = static_cast<uint64_t>(r.hTexture);
+                msg.layers[i].leftBounds[0] = l.bounds.uMin;
+                msg.layers[i].leftBounds[1] = l.bounds.uMax;
+                msg.layers[i].leftBounds[2] = l.bounds.vMin;
+                msg.layers[i].leftBounds[3] = l.bounds.vMax;
+                msg.layers[i].rightBounds[0] = r.bounds.uMin;
+                msg.layers[i].rightBounds[1] = r.bounds.uMax;
+                msg.layers[i].rightBounds[2] = r.bounds.vMin;
+                msg.layers[i].rightBounds[3] = r.bounds.vMax;
+            }
+            if (count > 0) {
+                msg.leftHandle = static_cast<uint64_t>(m_layers[0][0].hTexture);
+                msg.rightHandle = static_cast<uint64_t>(m_layers[0][1].hTexture);
+                msg.predictionSec = m_layers[0][0].flHmdPosePredictionTimeInSecondsFromNow;
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        msg.hmdPoseMat34[r * 4 + c] = m_layers[0][0].mHmdPose.m[r][c];
+                    }
+                }
+            }
+            m_layerCount = 0u;
+        }
+        if (m_ipc) {
+            m_ipc->ensure_connected();
+            m_ipc->send(VrIpcMsgType::PresentFrame, &msg, sizeof(msg));
+        }
+
+        if (km && locked) {
+            {
+                std::lock_guard<std::mutex> lk(m_d3dMtx);
+                if (m_d3dCtx) {
+                    m_d3dCtx->Flush();
+                }
+            }
+            km->ReleaseSync(0);
+        }
+        m_lastPresentTime = std::chrono::steady_clock::now();
+    }
+
+    void PostPresent(const Throttling_t* pThrottling) override {
+        (void)pThrottling;
+        // m_vsyncThread already drives exact target-Hz VsyncEvent pacing.
+    }
+
+    void GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) override {
+        if (!pFrameTiming) return;
+        const uint32_t sz = pFrameTiming->m_nSize;
+        pFrameTiming->m_nReprojectionFlags = 0u;
+        if (sz >= sizeof(vr::DriverDirectMode_FrameTiming)) {
+            pFrameTiming->m_nNumFramePresents = 1u;
+            pFrameTiming->m_nNumMisPresented = 0u;
+            pFrameTiming->m_nNumDroppedFrames = 0u;
+        }
+    }
+
+private:
+    struct SwapTextureSetRecord {
+        uint32_t ownerPid = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        uint32_t sampleCount = 1;
+        uint32_t nextIndex = 0;
+        vr::SharedTextureHandle_t handles[kSwapTextureCount]{};
+        ComPtr<ID3D11Texture2D> textures[kSwapTextureCount];
+    };
+
+    bool ensure_d3d_device() {
+        std::lock_guard<std::mutex> lk(m_d3dMtx);
+        if (m_d3dDevice) return true;
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            flags,
+            levels,
+            ARRAYSIZE(levels),
+            D3D11_SDK_VERSION,
+            m_d3dDevice.GetAddressOf(),
+            &obtained,
+            m_d3dCtx.GetAddressOf());
+        return SUCCEEDED(hr) && m_d3dDevice != nullptr;
+    }
+
+    ComPtr<IDXGIKeyedMutex> acquire_cached_sync_mutex(vr::SharedTextureHandle_t syncTexture) {
+        if (!syncTexture) return nullptr;
+        std::lock_guard<std::mutex> lk(m_d3dMtx);
+        auto it = m_openedSyncMutexes.find(syncTexture);
+        if (it != m_openedSyncMutexes.end()) {
+            return it->second;
+        }
+        if (!m_d3dDevice) return nullptr;
+        ComPtr<IDXGIKeyedMutex> km;
+        HANDLE rawHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(syncTexture));
+        HRESULT hr = m_d3dDevice->OpenSharedResource(rawHandle, __uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(km.GetAddressOf()));
+        if (SUCCEEDED(hr) && km) {
+            m_openedSyncMutexes[syncTexture] = km;
+            return km;
+        }
+        return nullptr;
+    }
+
+    void destroy_all_swap_sets_locked_wrapper() {
+        std::lock_guard<std::mutex> lk(m_swapMtx);
+        m_swapSets.clear();
+    }
+
+    void start_vsync_thread() {
+        m_vsyncStop.store(false, std::memory_order_release);
+        m_vsyncThread = std::thread([this]() {
+            auto nextTick = std::chrono::steady_clock::now();
+            while (!m_vsyncStop.load(std::memory_order_acquire)) {
+                const uint32_t fps = std::max<uint32_t>(30u, m_targetFps.load(std::memory_order_acquire));
+                const auto period = std::chrono::nanoseconds(1000000000ULL / fps);
+                nextTick += period;
+                if (m_activated.load(std::memory_order_acquire) && vr::VRServerDriverHost()) {
+                    vr::VRServerDriverHost()->VsyncEvent(0.0);
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (nextTick > now) {
+                    std::this_thread::sleep_until(nextTick);
+                } else {
+                    nextTick = now;
+                }
+            }
+        });
+    }
+
+    void stop_vsync_thread() {
+        m_vsyncStop.store(true, std::memory_order_release);
+        if (m_vsyncThread.joinable()) {
+            m_vsyncThread.join();
+        }
+    }
+
+    VrDriverIpcClient* m_ipc = nullptr;
+    std::atomic<uint32_t> m_tierId{ static_cast<uint32_t>(VrQualityTier::Standard) };
+    std::atomic<uint32_t> m_targetFps{ 72u };
+    std::atomic<uint32_t> m_lastPoseSeq{ 0u };
+    uint32_t m_lastSubmittedPoseSeq = 0u;
+    uint64_t m_lastPoseSubmitNs = 0ULL;
+    bool m_lastConnectedState = false;
+    std::atomic<bool> m_activated{ false };
+    uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+    vr::PropertyContainerHandle_t m_propContainer = vr::k_ulInvalidPropertyContainer;
+
+    std::mutex m_d3dMtx;
+    ComPtr<ID3D11Device> m_d3dDevice;
+    ComPtr<ID3D11DeviceContext> m_d3dCtx;
+    std::unordered_map<vr::SharedTextureHandle_t, ComPtr<IDXGIKeyedMutex>> m_openedSyncMutexes;
+
+    std::mutex m_swapMtx;
+    std::unordered_map<vr::SharedTextureHandle_t, SwapTextureSetRecord> m_swapSets;
+
+    std::mutex m_layerMtx;
+    SubmitLayerPerEye_t m_layers[kVrMaxSubmitLayers][2]{};
+    uint32_t m_layerCount = 0;
+
+    uint32_t m_frameIndex = 0;
+    std::chrono::steady_clock::time_point m_lastPresentTime{};
+
+    std::atomic<bool> m_vsyncStop{ false };
+    std::thread m_vsyncThread;
+};
+
+class Desk2XRControllerDriver final : public vr::ITrackedDeviceServerDriver {
+public:
+    explicit Desk2XRControllerDriver(bool isRight)
+        : m_isRight(isRight),
+          m_serial(isRight ? kCtrlRightSerial : kCtrlLeftSerial) {}
+
+    ~Desk2XRControllerDriver() {
+        Deactivate();
+    }
+
+    bool is_activated() const noexcept {
+        return m_activated.load(std::memory_order_acquire);
+    }
+
+    vr::EVRInitError Activate(uint32_t unObjectId) override {
+        m_objectId = unObjectId;
+        m_propContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
+
+        auto* props = vr::VRProperties();
+        props->SetStringProperty(
+            m_propContainer, vr::Prop_ModelNumber_String,
+            m_isRight ? "Desk2XR Virtual Controller Right" : "Desk2XR Virtual Controller Left");
+        props->SetStringProperty(m_propContainer, vr::Prop_SerialNumber_String, m_serial);
+        props->SetStringProperty(m_propContainer, vr::Prop_ManufacturerName_String, "Desk2XR");
+        props->SetStringProperty(m_propContainer, vr::Prop_RenderModelName_String, "{desk2xr}desk2xr_hand");
+        props->SetStringProperty(m_propContainer, vr::Prop_ControllerType_String, "knuckles");
+        props->SetStringProperty(
+            m_propContainer, vr::Prop_InputProfilePath_String,
+            "{indexcontroller}/input/index_controller_profile.json");
+        props->SetInt32Property(
+            m_propContainer, vr::Prop_ControllerRoleHint_Int32,
+            m_isRight ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+
+        auto* inp = vr::VRDriverInput();
+        inp->CreateScalarComponent(m_propContainer, "/input/thumbstick/x", &m_thumbX, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/thumbstick/y", &m_thumbY, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        inp->CreateBooleanComponent(m_propContainer, "/input/thumbstick/click", &m_thumbClick);
+        inp->CreateBooleanComponent(m_propContainer, "/input/thumbstick/touch", &m_thumbTouch);
+        inp->CreateScalarComponent(m_propContainer, "/input/trigger/value", &m_triggerValue, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(m_propContainer, "/input/trigger/click", &m_triggerClick);
+        inp->CreateBooleanComponent(m_propContainer, "/input/trigger/touch", &m_triggerTouch);
+        inp->CreateScalarComponent(m_propContainer, "/input/grip/value", &m_gripValue, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/grip/force", &m_gripForce, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateBooleanComponent(m_propContainer, "/input/grip/touch", &m_gripTouch);
+        inp->CreateBooleanComponent(m_propContainer, "/input/a/click", &m_btnAClick);
+        inp->CreateBooleanComponent(m_propContainer, "/input/a/touch", &m_btnATouch);
+        inp->CreateBooleanComponent(m_propContainer, "/input/b/click", &m_btnBClick);
+        inp->CreateBooleanComponent(m_propContainer, "/input/b/touch", &m_btnBTouch);
+        inp->CreateBooleanComponent(m_propContainer, "/input/system/click", &m_btnSysClick);
+        inp->CreateBooleanComponent(m_propContainer, "/input/system/touch", &m_btnSysTouch);
+        inp->CreateScalarComponent(m_propContainer, "/input/trackpad/x", &m_trackpadX, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/trackpad/y", &m_trackpadY, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedTwoSided);
+        inp->CreateBooleanComponent(m_propContainer, "/input/trackpad/touch", &m_trackpadTouch);
+        inp->CreateScalarComponent(m_propContainer, "/input/trackpad/force", &m_trackpadForce, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/finger/index", &m_fingerIndex, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/finger/middle", &m_fingerMiddle, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/finger/ring", &m_fingerRing, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateScalarComponent(m_propContainer, "/input/finger/pinky", &m_fingerPinky, vr::VRScalarType_Absolute, vr::VRScalarUnits_NormalizedOneSided);
+        inp->CreateHapticComponent(m_propContainer, "/output/haptic", &m_hapticHandle);
+
+        VrBonePose gripPose31[kVrOpenVrBoneCount]{};
+        vr_build_31_skeleton_from_angles(vr_make_neutral_finger_angles(), m_isRight, gripPose31);
+        vr::VRBoneTransform_t gripBones[kVrOpenVrBoneCount]{};
+        for (uint32_t i = 0u; i < kVrOpenVrBoneCount; ++i) {
+            gripBones[i].position = { gripPose31[i].pos[0], gripPose31[i].pos[1], gripPose31[i].pos[2], 1.0f };
+            gripBones[i].orientation = { gripPose31[i].quat[3], gripPose31[i].quat[0], gripPose31[i].quat[1], gripPose31[i].quat[2] };
+        }
+        // Use VRSkeletalTracking_Partial so VRChat streams live finger curl/splay without
+        // hijacking controller UI interactions into native hand-tracking gestures.
+        inp->CreateSkeletonComponent(
+            m_propContainer,
+            m_isRight ? "/input/skeleton/right" : "/input/skeleton/left",
+            m_isRight ? "/skeleton/hand/right" : "/skeleton/hand/left",
+            "/pose/raw",
+            vr::VRSkeletalTracking_Partial,
+            gripBones,
+            kVrOpenVrBoneCount,
+            &m_skeletonHandle);
+
+        m_lastLoggedBtnMask = 0u;
+        m_activated.store(true, std::memory_order_release);
+        return vr::VRInitError_None;
+    }
+
+    void Deactivate() override {
+        m_activated.store(false, std::memory_order_release);
+        m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+        m_propContainer = vr::k_ulInvalidPropertyContainer;
+        m_triggerValue = vr::k_ulInvalidInputComponentHandle;
+        m_triggerClick = vr::k_ulInvalidInputComponentHandle;
+        m_triggerTouch = vr::k_ulInvalidInputComponentHandle;
+        m_gripValue = vr::k_ulInvalidInputComponentHandle;
+        m_gripForce = vr::k_ulInvalidInputComponentHandle;
+        m_gripTouch = vr::k_ulInvalidInputComponentHandle;
+        m_thumbX = vr::k_ulInvalidInputComponentHandle;
+        m_thumbY = vr::k_ulInvalidInputComponentHandle;
+        m_thumbClick = vr::k_ulInvalidInputComponentHandle;
+        m_thumbTouch = vr::k_ulInvalidInputComponentHandle;
+        m_trackpadX = vr::k_ulInvalidInputComponentHandle;
+        m_trackpadY = vr::k_ulInvalidInputComponentHandle;
+        m_trackpadTouch = vr::k_ulInvalidInputComponentHandle;
+        m_trackpadForce = vr::k_ulInvalidInputComponentHandle;
+        m_fingerIndex = vr::k_ulInvalidInputComponentHandle;
+        m_fingerMiddle = vr::k_ulInvalidInputComponentHandle;
+        m_fingerRing = vr::k_ulInvalidInputComponentHandle;
+        m_fingerPinky = vr::k_ulInvalidInputComponentHandle;
+        m_btnAClick = vr::k_ulInvalidInputComponentHandle;
+        m_btnATouch = vr::k_ulInvalidInputComponentHandle;
+        m_btnBClick = vr::k_ulInvalidInputComponentHandle;
+        m_btnBTouch = vr::k_ulInvalidInputComponentHandle;
+        m_btnSysClick = vr::k_ulInvalidInputComponentHandle;
+        m_btnSysTouch = vr::k_ulInvalidInputComponentHandle;
+        m_hapticHandle = vr::k_ulInvalidInputComponentHandle;
+        m_skeletonHandle = vr::k_ulInvalidInputComponentHandle;
+        m_lastLoggedBtnMask = 0u;
+    }
+
+    void EnterStandby() override {}
+
+    void* GetComponent(const char* pchComponentNameAndVersion) override {
+        (void)pchComponentNameAndVersion;
+        return nullptr;
+    }
+
+    void DebugRequest(const char* pchRequest, char* pchResponseBuffer, uint32_t unResponseBufferSize) override {
+        (void)pchRequest;
+        if (pchResponseBuffer && unResponseBufferSize > 0) {
+            pchResponseBuffer[0] = '\0';
+        }
+    }
+
+    vr::DriverPose_t GetPose() override {
+        vr::DriverPose_t pose{};
+        pose.qWorldFromDriverRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.qDriverFromHeadRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.qRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.result = vr::TrackingResult_Running_OK;
+        pose.poseIsValid = true;
+        pose.deviceIsConnected = m_activated.load(std::memory_order_acquire);
+        return pose;
+    }
+
+    void update_from_shm(const VrControllerState& st, bool hmdConnected, bool danceLock) {
+        if (!m_activated.load(std::memory_order_acquire) || m_objectId == vr::k_unTrackedDeviceIndexInvalid) {
+            return;
+        }
+        const bool isRawPose = (st.bonesValid & kVrBoneFlagRawPose) != 0u;
+        const VrQuat inQuat = vr_quat_normalize({
+            st.aimPose[3], st.aimPose[4], st.aimPose[5], st.aimPose[6]
+        });
+        const float ax = std::isfinite(st.aimPose[0]) ? st.aimPose[0] : 0.0f;
+        const float ay = std::isfinite(st.aimPose[1]) ? st.aimPose[1] : 0.0f;
+        const float az = std::isfinite(st.aimPose[2]) ? st.aimPose[2] : 0.0f;
+        VrQuat rawQuat{};
+        float rawPos[3]{};
+        if (isRawPose) {
+            rawQuat = inQuat;
+            rawPos[0] = ax;
+            rawPos[1] = ay;
+            rawPos[2] = az;
+        } else {
+            const VrQuat qTip = vr_knuckles_tip_offset(m_isRight);
+            rawQuat = vr_quat_normalize(vr_quat_mul(inQuat, vr_quat_conj(qTip)));
+            const VrVec3 tipOff = vr_quat_rotate(rawQuat, vr_knuckles_tip_origin(m_isRight));
+            rawPos[0] = ax - tipOff.x;
+            rawPos[1] = ay - tipOff.y;
+            rawPos[2] = az - tipOff.z;
+        }
+        const float rawQuatArr[4]{ rawQuat.x, rawQuat.y, rawQuat.z, rawQuat.w };
+
+        vr::DriverPose_t pose{};
+        pose.poseTimeOffset = 0.0;
+        pose.qWorldFromDriverRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.qDriverFromHeadRotation = { 1.0, 0.0, 0.0, 0.0 };
+        pose.vecPosition[0] = static_cast<double>(rawPos[0]);
+        pose.vecPosition[1] = static_cast<double>(rawPos[1]);
+        pose.vecPosition[2] = static_cast<double>(rawPos[2]);
+        pose.qRotation = shm_quat_to_openvr(rawQuatArr);
+        pose.result = vr::TrackingResult_Running_OK;
+        pose.poseIsValid = (st.valid != 0u);
+        pose.deviceIsConnected = hmdConnected;
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));
+
+        auto* inp = vr::VRDriverInput();
+        const bool hasFingerAngles = (st.bonesValid & kVrBoneFlagFingerAngles) != 0u;
+        const VrHandFingerAngles neutralAngles = vr_make_neutral_finger_angles();
+        if (danceLock) {
+            inp->UpdateScalarComponent(m_triggerValue, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(m_triggerClick, false, 0.0);
+            inp->UpdateBooleanComponent(m_triggerTouch, false, 0.0);
+            inp->UpdateScalarComponent(m_gripValue, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_gripForce, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(m_gripTouch, false, 0.0);
+            inp->UpdateScalarComponent(m_thumbX, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_thumbY, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(m_thumbClick, false, 0.0);
+            inp->UpdateBooleanComponent(m_thumbTouch, false, 0.0);
+            inp->UpdateScalarComponent(m_trackpadX, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_trackpadY, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(m_trackpadTouch, false, 0.0);
+            inp->UpdateScalarComponent(m_trackpadForce, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerIndex, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerMiddle, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerRing, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerPinky, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(m_btnAClick, false, 0.0);
+            inp->UpdateBooleanComponent(m_btnATouch, false, 0.0);
+            inp->UpdateBooleanComponent(m_btnBClick, false, 0.0);
+            inp->UpdateBooleanComponent(m_btnBTouch, false, 0.0);
+            inp->UpdateBooleanComponent(m_btnSysClick, false, 0.0);
+            inp->UpdateBooleanComponent(m_btnSysTouch, false, 0.0);
+            m_lastLoggedBtnMask = 0u;
+        } else {
+            const uint32_t bm = st.buttonsMask;
+            const bool trigClick = (bm & kVrBtnTriggerClick) != 0u;
+            const float trig = std::clamp(trigClick ? std::max(st.triggerVal, 1.0f) : st.triggerVal, 0.0f, 1.0f);
+            const bool gripClick = (bm & kVrBtnGripClick) != 0u;
+            const float grip = std::clamp(gripClick ? std::max(st.gripVal, 1.0f) : st.gripVal, 0.0f, 1.0f);
+            const float tx = std::clamp(st.thumbstick[0], -1.0f, 1.0f);
+            const float ty = std::clamp(st.thumbstick[1], -1.0f, 1.0f);
+            const bool stickActive = (std::fabs(tx) > 0.02f || std::fabs(ty) > 0.02f || (bm & kVrBtnThumbstickClick) != 0u);
+            const bool hasExplicitTouch = (bm & kVrBtnTouchValid) != 0u;
+            const bool trigTouch = hasExplicitTouch
+                ? (((bm & kVrBtnTriggerTouch) != 0u) || trig > 0.50f)
+                : (trig > 0.05f || trigClick);
+            const bool gripTouch = hasExplicitTouch
+                ? (((bm & kVrBtnGripTouch) != 0u) || grip > 0.50f)
+                : (grip > 0.05f || gripClick);
+            const bool thumbTouch = hasExplicitTouch
+                ? (((bm & kVrBtnThumbTouch) != 0u) || stickActive)
+                : stickActive;
+            const auto fingerCurlNorm = [&](int f) noexcept -> float {
+                if (!hasFingerAngles) return 0.0f;
+                const float sum = st.fingerAngles.curlDeg[f][0] + st.fingerAngles.curlDeg[f][1] + st.fingerAngles.curlDeg[f][2];
+                return std::clamp(sum / 240.0f, 0.0f, 1.0f);
+            };
+            inp->UpdateScalarComponent(m_triggerValue, trig, 0.0);
+            inp->UpdateBooleanComponent(m_triggerClick, trigClick || trig > 0.85f, 0.0);
+            inp->UpdateBooleanComponent(m_triggerTouch, trigTouch, 0.0);
+            inp->UpdateScalarComponent(m_gripValue, grip, 0.0);
+            inp->UpdateScalarComponent(m_gripForce, gripClick ? 1.0f : std::clamp((grip - 0.6f) * 2.5f, 0.0f, 1.0f), 0.0);
+            inp->UpdateBooleanComponent(m_gripTouch, gripTouch, 0.0);
+            inp->UpdateScalarComponent(m_thumbX, tx, 0.0);
+            inp->UpdateScalarComponent(m_thumbY, ty, 0.0);
+            inp->UpdateBooleanComponent(m_thumbClick, (bm & kVrBtnThumbstickClick) != 0u, 0.0);
+            inp->UpdateBooleanComponent(m_thumbTouch, thumbTouch, 0.0);
+            inp->UpdateScalarComponent(m_trackpadX, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_trackpadY, 0.0f, 0.0);
+            inp->UpdateBooleanComponent(m_trackpadTouch, thumbTouch, 0.0);
+            inp->UpdateScalarComponent(m_trackpadForce, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerIndex, hasFingerAngles ? fingerCurlNorm(0) : trig, 0.0);
+            inp->UpdateScalarComponent(m_fingerMiddle, hasFingerAngles ? fingerCurlNorm(1) : grip, 0.0);
+            inp->UpdateScalarComponent(m_fingerRing, hasFingerAngles ? fingerCurlNorm(2) : grip, 0.0);
+            inp->UpdateScalarComponent(m_fingerPinky, hasFingerAngles ? fingerCurlNorm(3) : grip, 0.0);
+            inp->UpdateBooleanComponent(m_btnAClick, (bm & kVrBtnA) != 0u, 0.0);
+            inp->UpdateBooleanComponent(m_btnATouch, (bm & kVrBtnA) != 0u, 0.0);
+            inp->UpdateBooleanComponent(m_btnBClick, (bm & kVrBtnB) != 0u, 0.0);
+            inp->UpdateBooleanComponent(m_btnBTouch, (bm & kVrBtnB) != 0u, 0.0);
+            inp->UpdateBooleanComponent(m_btnSysClick, (bm & kVrBtnSystem) != 0u, 0.0);
+            inp->UpdateBooleanComponent(m_btnSysTouch, (bm & kVrBtnSystem) != 0u, 0.0);
+            const uint32_t logBits = bm & (kVrBtnA | kVrBtnB | kVrBtnThumbstickClick);
+            if (logBits != m_lastLoggedBtnMask) {
+                m_lastLoggedBtnMask = logBits;
+                if (vr::VRDriverLog()) {
+                    char msg[128]{};
+                    std::snprintf(
+                        msg, sizeof(msg),
+                        "[desk2xr] ctrl %s btn=0x%X (A=%d B=%d stick=%d)\n",
+                        m_isRight ? "R" : "L",
+                        logBits,
+                        (logBits & kVrBtnA) ? 1 : 0,
+                        (logBits & kVrBtnB) ? 1 : 0,
+                        (logBits & kVrBtnThumbstickClick) ? 1 : 0);
+                    vr::VRDriverLog()->Log(msg);
+                }
+            }
+        }
+        if (m_skeletonHandle != vr::k_ulInvalidInputComponentHandle) {
+            const VrHandFingerAngles& useAngles = (!danceLock && hasFingerAngles) ? st.fingerAngles : neutralAngles;
+            VrBonePose pose31[kVrOpenVrBoneCount]{};
+            vr_build_31_skeleton_from_angles(useAngles, m_isRight, pose31);
+            vr::VRBoneTransform_t ovrBones[kVrOpenVrBoneCount]{};
+            for (uint32_t i = 0u; i < kVrOpenVrBoneCount; ++i) {
+                ovrBones[i].position = { pose31[i].pos[0], pose31[i].pos[1], pose31[i].pos[2], 1.0f };
+                ovrBones[i].orientation = { pose31[i].quat[3], pose31[i].quat[0], pose31[i].quat[1], pose31[i].quat[2] };
+            }
+            inp->UpdateSkeletonComponent(m_skeletonHandle, vr::VRSkeletalMotionRange_WithoutController, ovrBones, kVrOpenVrBoneCount);
+            inp->UpdateSkeletonComponent(m_skeletonHandle, vr::VRSkeletalMotionRange_WithController, ovrBones, kVrOpenVrBoneCount);
+        }
+    }
+
+private:
+    bool m_isRight = false;
+    const char* m_serial = nullptr;
+    std::atomic<bool> m_activated{ false };
+    uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
+    vr::PropertyContainerHandle_t m_propContainer = vr::k_ulInvalidPropertyContainer;
+
+    vr::VRInputComponentHandle_t m_triggerValue = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_triggerClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_triggerTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_gripValue = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_gripForce = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_gripTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_thumbX = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_thumbY = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_thumbClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_thumbTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_trackpadX = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_trackpadY = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_trackpadTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_trackpadForce = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerIndex = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerMiddle = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerRing = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_fingerPinky = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnAClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnATouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnBClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnBTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnSysClick = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_btnSysTouch = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_hapticHandle = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t m_skeletonHandle = vr::k_ulInvalidInputComponentHandle;
+    uint32_t m_lastLoggedBtnMask = 0u;
+};
+
+class Desk2XRServerProvider final : public vr::IServerTrackedDeviceProvider {
+public:
+    vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
+        VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
+        m_hmdAdded = false;
+        m_ctrlsAdded = false;
+        m_ipc = std::make_unique<VrDriverIpcClient>();
+        m_hmd = std::make_unique<Desk2XRHmdDriver>(m_ipc.get());
+        m_ctrlLeft = std::make_unique<Desk2XRControllerDriver>(false);
+        m_ctrlRight = std::make_unique<Desk2XRControllerDriver>(true);
+        // Stay dormant when SHM is absent or hmdConnected == 0; if the host already
+        // published hmdConnected == 1 before SteamVR started, register immediately
+        // during Init() so vrserver does not report Error 108 before the first RunFrame.
+        sync_from_shm();
+        return vr::VRInitError_None;
+    }
+
+    void Cleanup() override {
+        stop_shm_watch_thread();
+        std::lock_guard<std::mutex> lk(m_syncMtx);
+        if (m_ctrlLeft) {
+            m_ctrlLeft->Deactivate();
+            m_ctrlLeft.reset();
+        }
+        if (m_ctrlRight) {
+            m_ctrlRight->Deactivate();
+            m_ctrlRight.reset();
+        }
+        if (m_hmd) {
+            m_hmd->Deactivate();
+            m_hmd.reset();
+        }
+        if (m_ipc) {
+            m_ipc->disconnect();
+            m_ipc.reset();
+        }
+        m_shmReader.close();
+        m_hmdAdded = false;
+        m_ctrlsAdded = false;
+        VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+    }
+
+    const char* const* GetInterfaceVersions() override {
+        return vr::k_InterfaceVersions;
+    }
+
+    void RunFrame() override {
+        sync_from_shm();
+        if (m_hmdAdded && !m_shmWatchRunning.load(std::memory_order_acquire)) {
+            start_shm_watch_thread();
+        }
+    }
+
+    bool ShouldBlockStandbyMode() override { return false; }
+    void EnterStandby() override {}
+    void LeaveStandby() override {}
+
+private:
+    void start_shm_watch_thread() {
+        bool expected = false;
+        if (!m_shmWatchRunning.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        m_shmWatchStop.store(false, std::memory_order_release);
+        m_shmWatchThread = std::thread([this]() {
+            uint32_t lastShmSeq = 0u;
+            while (!m_shmWatchStop.load(std::memory_order_acquire)) {
+                VrStateSlot slot{};
+                uint32_t shmSeq = 0u;
+                bool readOk = false;
+                {
+                    std::lock_guard<std::mutex> lk(m_syncMtx);
+                    if (m_hmdAdded && m_shmReader.read_latest(slot, &shmSeq)) {
+                        if (shmSeq != lastShmSeq) {
+                            lastShmSeq = shmSeq;
+                            readOk = true;
+                            const bool connected = (slot.sessionFlags.hmdConnected != 0u);
+                            const bool danceLock = (slot.sessionFlags.danceLockActive != 0u);
+                            if (m_hmd && m_hmd->is_activated()) {
+                                m_hmd->update_from_shm(slot);
+                            }
+                            if (m_ctrlsAdded) {
+                                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], connected, danceLock || !connected);
+                                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], connected, danceLock || !connected);
+                            }
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(readOk ? 1 : 2));
+            }
+            m_shmWatchRunning.store(false, std::memory_order_release);
+        });
+    }
+
+    void stop_shm_watch_thread() {
+        m_shmWatchStop.store(true, std::memory_order_release);
+        if (m_shmWatchThread.joinable()) {
+            m_shmWatchThread.join();
+        }
+        m_shmWatchRunning.store(false, std::memory_order_release);
+    }
+
+    void sync_from_shm() {
+        std::lock_guard<std::mutex> lk(m_syncMtx);
+        VrStateSlot slot{};
+        if (!m_shmReader.read_latest(slot)) {
+            return;
+        }
+        const bool connected = (slot.sessionFlags.hmdConnected != 0u);
+        const bool danceLock = (slot.sessionFlags.danceLockActive != 0u);
+        if (connected) {
+            if (!m_hmdAdded && m_hmd && vr::VRServerDriverHost()) {
+                m_hmd->apply_tier_from_shm(slot);
+                if (vr::VRServerDriverHost()->TrackedDeviceAdded(
+                        kHmdSerial, vr::TrackedDeviceClass_HMD, m_hmd.get())) {
+                    m_hmdAdded = true;
+                    if (m_ipc) m_ipc->ensure_connected();
+                }
+            }
+            if (m_hmdAdded && !m_ctrlsAdded && vr::VRServerDriverHost()) {
+                const bool lOk = m_ctrlLeft && vr::VRServerDriverHost()->TrackedDeviceAdded(
+                    kCtrlLeftSerial, vr::TrackedDeviceClass_Controller, m_ctrlLeft.get());
+                const bool rOk = m_ctrlRight && vr::VRServerDriverHost()->TrackedDeviceAdded(
+                    kCtrlRightSerial, vr::TrackedDeviceClass_Controller, m_ctrlRight.get());
+                m_ctrlsAdded = (lOk || rOk);
+            }
+            if (m_hmdAdded && m_hmd) {
+                m_hmd->update_from_shm(slot);
+            }
+            if (m_ctrlsAdded) {
+                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], true, danceLock);
+                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], true, danceLock);
+            }
+        } else if (m_hmdAdded && m_hmd && m_hmd->is_activated()) {
+            m_hmd->update_from_shm(slot);
+            if (m_ctrlsAdded) {
+                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], false, true);
+                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], false, true);
+            }
+        }
+    }
+
+    std::mutex m_syncMtx;
+    std::atomic<bool> m_shmWatchStop{ false };
+    std::atomic<bool> m_shmWatchRunning{ false };
+    std::thread m_shmWatchThread;
+    VrShmReader m_shmReader;
+    std::unique_ptr<VrDriverIpcClient> m_ipc;
+    std::unique_ptr<Desk2XRHmdDriver> m_hmd;
+    std::unique_ptr<Desk2XRControllerDriver> m_ctrlLeft;
+    std::unique_ptr<Desk2XRControllerDriver> m_ctrlRight;
+    bool m_hmdAdded = false;
+    bool m_ctrlsAdded = false;
+};
+
+Desk2XRServerProvider g_serverProvider;
+
+} // namespace
+
+VR_INTERFACE void* HmdDriverFactory(const char* pInterfaceName, int* pReturnCode) {
+    if (pInterfaceName && std::strcmp(vr::IServerTrackedDeviceProvider_Version, pInterfaceName) == 0) {
+        if (pReturnCode) *pReturnCode = vr::VRInitError_None;
+        return static_cast<vr::IServerTrackedDeviceProvider*>(&g_serverProvider);
+    }
+    if (pReturnCode) *pReturnCode = vr::VRInitError_Init_InterfaceNotFound;
+    return nullptr;
+}

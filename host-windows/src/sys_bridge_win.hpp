@@ -25,6 +25,7 @@
 #include <winrt/base.h>
 
 #include "logger_win.hpp"
+#include "sources.hpp"
 #include "text_json_win.hpp"
 #include "vdd_config_win.hpp"
 #include "vcam_shared_win.hpp"
@@ -843,7 +844,8 @@ inline bool is_hwnd_security_or_lock_ui(HWND hw) {
         match = is_exe_basename_security_or_lock_ui(exePath);
     }
     CloseHandle(hProc);
-    return match;
+    if (match) return true;
+    return is_hwnd_default_desktop_security_prompt(hw, false);
 }
 
 inline bool is_default_interactive_desktop_name(const std::wstring& deskName) {
@@ -914,6 +916,46 @@ inline bool is_lock_cover_active_on_current_thread_desktop() {
         }
     }
     return false;
+}
+
+inline bool is_hwnd_uncloaked_default_desktop_security_prompt(HWND hw) {
+    if (!hw || !IsWindow(hw) || !IsWindowVisible(hw) || IsIconic(hw)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    RECT rc{};
+    if (!GetWindowRect(hw, &rc) || (rc.right - rc.left) < 120 || (rc.bottom - rc.top) < 80) {
+        return false;
+    }
+    return is_hwnd_default_desktop_security_prompt(hw, false);
+}
+
+inline bool is_default_desktop_security_prompt_active_on_current_thread_desktop() {
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        if (is_hwnd_uncloaked_default_desktop_security_prompt(fg)) return true;
+        HWND root = GetAncestor(fg, GA_ROOT);
+        if (root && root != fg && is_hwnd_uncloaked_default_desktop_security_prompt(root)) return true;
+    }
+    HDESK curDesk = GetThreadDesktop(GetCurrentThreadId());
+    if (!curDesk) return false;
+    struct ScanCtx {
+        int checkedVisible = 0;
+        bool found = false;
+    } ctx{};
+    EnumDesktopWindows(curDesk, [](HWND cand, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<ScanCtx*>(lp);
+        if (!IsWindowVisible(cand) || IsIconic(cand)) return TRUE;
+        if (c->checkedVisible >= 80) return FALSE;
+        ++c->checkedVisible;
+        if (is_hwnd_uncloaked_default_desktop_security_prompt(cand)) {
+            c->found = true;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
 }
 
 struct SysBridgeDesktopPollState {
@@ -1552,7 +1594,8 @@ private:
                 } else if (req.cmd == 2 && req.hwndVal != 0) {
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
                     const bool secureOrLocked = !is_default_interactive_desktop_name(curDesk) ||
-                                                is_lock_cover_active_on_current_thread_desktop();
+                                                is_lock_cover_active_on_current_thread_desktop() ||
+                                                is_default_desktop_security_prompt_active_on_current_thread_desktop();
                     if (secureOrLocked) {
                         if (HostLogger::instance().should_log_throttled("sys_focus_blocked_secure", 2000)) {
                             DESK2XR_LOG_INFO("[sys_bridge] Blocked focus cmd=2 for hwnd=0x%llX during secure/lock desktop (desk=%s)",
@@ -2463,6 +2506,9 @@ inline int run_system_agent() {
             if (pollAttachedDefault && detail::is_lock_cover_active_on_current_thread_desktop()) {
                 isSecureQueried = true;
                 activeDesk = L"Default:LockApp";
+            } else if (pollAttachedDefault && detail::is_default_desktop_security_prompt_active_on_current_thread_desktop()) {
+                isSecureQueried = true;
+                activeDesk = L"Default:SecurityPrompt";
             }
         }
         bool isSecure = deskPollState.step(queryOk, deskErr, isSecureQueried, activeDesk, debouncedDeskName);

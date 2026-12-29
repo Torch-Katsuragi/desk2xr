@@ -1421,8 +1421,9 @@ internal fun StreamPanelSession.selectLowLatencyDecoder(mime: String): Pair<Medi
 internal fun StreamPanelSession.applyLowLatencyFormat(fmt: MediaFormat, decoderName: String) {
     fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
     fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
-    fmt.setInteger(MediaFormat.KEY_FRAME_RATE, reqFps.coerceIn(30, 120))
-    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+    val normFps = reqFps.coerceIn(30, 120)
+    fmt.setInteger(MediaFormat.KEY_FRAME_RATE, normFps)
+    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(normFps, 90))
     fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
     fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
     fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
@@ -1794,6 +1795,7 @@ internal fun StreamPanelSession.releaseCodec() {
         try { dt.join(200) } catch (_: Exception) {}
     }
     synchronized(codecLock) {
+        try { codec?.flush() } catch (_: Exception) {}
         try { codec?.stop() } catch (_: Exception) {}
         try { codec?.release() } catch (_: Exception) {}
         codec = null

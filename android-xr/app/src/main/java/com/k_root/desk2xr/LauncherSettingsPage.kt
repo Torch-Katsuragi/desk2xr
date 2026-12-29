@@ -409,6 +409,113 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
             }
+            val pcvrStr = PcvrI18n.s(this@rebuildAppSettingsPage)
+            pane.addSection(pcvrStr.secExperimental) {
+                val act = this@rebuildAppSettingsPage
+                val isJa = AppI18n.resolvedCode(act).startsWith("ja")
+                val pcvrOn = MonitorControlPrefs.isExperimentalPcvrEnabled(act)
+                addSwitchRow(
+                    title = pcvrStr.enableTitle,
+                    summary = if (pcvrOn) pcvrStr.summaryOn else pcvrStr.summaryOff,
+                    checked = pcvrOn,
+                ) { next ->
+                    MonitorControlPrefs.setExperimentalPcvrEnabled(act, next)
+                    if (!next) {
+                        FullSpaceSessionController.stopPcvrSession()
+                    }
+                    val host = currentHost
+                    val ip = lastConnectedIp
+                    if (host != null && ip.isNotEmpty()) {
+                        val tok = currentToken().orEmpty()
+                        if (tok.isNotEmpty()) {
+                            scope.launch(Dispatchers.IO) {
+                                Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, enabled = next)
+                            }
+                        }
+                    }
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                if (pcvrOn) {
+                    val host = currentHost
+                    val ip = lastConnectedIp
+                    val tok = if (host != null) currentToken().orEmpty() else ""
+                    val vrActive = FullSpaceSessionController.isPcvrSessionActive()
+                    addInfoRow(
+                        title = if (isJa) "自動検知" else "Auto-detect",
+                        value = if (isJa) "PCでVR起動すると確認表示" else "Prompts when PC VR starts",
+                    )
+                    if (vrActive) {
+                        addActionRow(
+                            title = pcvrStr.stopBtn,
+                            summary = AppI18n.fmt(pcvrStr.statusFmt, FullSpaceSessionController.getPcvrSessionStatus()),
+                        ) {
+                            FullSpaceSessionController.stopPcvrSession()
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    val curTier = MonitorControlPrefs.getPcvrQualityTier(act)
+                    val testPatternPref = act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
+                        .getBoolean("pcvr_test_pattern", false)
+                    addInfoRow(title = pcvrStr.tierLabel, value = "")
+                    for ((tier, label) in listOf(
+                        MonitorControlPrefs.PCVR_TIER_LIGHT to pcvrStr.tierLight,
+                        MonitorControlPrefs.PCVR_TIER_STANDARD to pcvrStr.tierStandard,
+                        MonitorControlPrefs.PCVR_TIER_NATIVE to pcvrStr.tierNative,
+                        MonitorControlPrefs.PCVR_TIER_SMOOTH_90 to pcvrStr.tierSmooth90,
+                    )) {
+                        addRadioRow(title = label, selected = (curTier == tier)) {
+                            MonitorControlPrefs.setPcvrQualityTier(act, tier)
+                            FullSpaceSessionController.updatePcvrRuntimeConfig(
+                                qualityTier = tier,
+                                vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
+                                cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                                testPattern = testPatternPref,
+                            )
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    addSwitchRow(
+                        title = pcvrStr.testPatternTitle,
+                        summary = pcvrStr.testPatternSummary,
+                        checked = testPatternPref,
+                    ) { next ->
+                        act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
+                            .edit().putBoolean("pcvr_test_pattern", next).apply()
+                        FullSpaceSessionController.updatePcvrRuntimeConfig(
+                            qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
+                            vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
+                            cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                            testPattern = next,
+                        )
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    if (testPatternPref && !vrActive && host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                        addActionRow(
+                            title = if (isJa) "テストパターンを開始" else "Start Test Pattern",
+                            summary = AppI18n.fmt(pcvrStr.statusFmt, FullSpaceSessionController.getPcvrSessionStatus()),
+                        ) {
+                            scope.launch(Dispatchers.IO) {
+                                Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, enabled = true, testPattern = true)
+                                withContext(Dispatchers.Main) {
+                                    FullSpaceSessionController.startPcvrSession(
+                                        act = act,
+                                        hostIp = ip,
+                                        hostPort = host.port,
+                                        authToken = tok,
+                                        isUsbWired = host.isUsbWired || ip == "127.0.0.1",
+                                        testPattern = true,
+                                    ) {
+                                        if (isAppSettingsOpen) {
+                                            rebuildAppSettingsPage(preserveNavigation = true)
+                                        }
+                                    }
+                                    rebuildAppSettingsPage(preserveNavigation = true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             pane.addSection(s.appSettingsSecKeyboard) {
                 addSwitchRow(
                     title = kbs.autoSoftKbTitle,
@@ -1620,24 +1727,26 @@ private fun palmBarActionLabel(action: PalmBarAction, hs: HandGestureSettingsStr
     PalmBarAction.LAUNCHER_TOGGLE -> hs.palmActLauncher
     PalmBarAction.PRESETS -> hs.palmActPresets
     PalmBarAction.START_MENU -> hs.palmActStartMenu
-    PalmBarAction.GROUP_MOVE -> hs.palmActGroupMove
+    PalmBarAction.STASH_ALL_MONITORS -> hs.palmActStashMonitors
     PalmBarAction.SPEAKER_MUTE -> hs.palmActSpeakerMute
     PalmBarAction.MIC_MUTE -> hs.palmActMicMute
     PalmBarAction.FOLLOW_TOGGLE -> hs.palmActFollow
     PalmBarAction.HOME_SPACE -> hs.palmActHomeSpace
     PalmBarAction.SOFT_KB -> hs.palmActSoftKb
+    PalmBarAction.CONTROL_CENTER -> hs.palmActControlCenter
 }
 
 private fun palmBarActionShortHud(action: PalmBarAction, hs: HandGestureSettingsStrings): String = when (action) {
     PalmBarAction.LAUNCHER_TOGGLE -> hs.palmHudHome
     PalmBarAction.PRESETS -> hs.palmHudPresets
     PalmBarAction.START_MENU -> hs.palmHudStart
-    PalmBarAction.GROUP_MOVE -> hs.palmHudGroupMove
+    PalmBarAction.STASH_ALL_MONITORS -> hs.palmHudStashMonitors
     PalmBarAction.SPEAKER_MUTE -> hs.palmHudMute
     PalmBarAction.MIC_MUTE -> hs.palmHudMicOff
     PalmBarAction.FOLLOW_TOGGLE -> hs.palmHudFollow
     PalmBarAction.HOME_SPACE -> hs.palmHudHomeSpace
     PalmBarAction.SOFT_KB -> hs.palmHudKeyboard
+    PalmBarAction.CONTROL_CENTER -> hs.palmHudControlCenter
 }
 
 private fun formatPalmBarSummary(layout: PalmBarLayout, hs: HandGestureSettingsStrings): String =

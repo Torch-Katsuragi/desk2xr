@@ -1098,7 +1098,12 @@ private:
                 AudioBlock blk;
                 m_mixer.pop_mixed_20ms(nowUs, blk);
                 if (needBroadcastMic) {
-                    m_broadcastAudio.write_20ms_block(blk);
+                    if (XrAudioTapRegistry::is_vr_mic_muted()) {
+                        AudioBlock silentBlk{};
+                        m_broadcastAudio.write_20ms_block(silentBlk);
+                    } else {
+                        m_broadcastAudio.write_20ms_block(blk);
+                    }
                 }
                 if (needPcMon) {
                     m_pcMonitor.write_20ms_block(blk);

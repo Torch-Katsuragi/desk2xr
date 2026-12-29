@@ -22,6 +22,12 @@ $VcamDll = Join-Path $RepoRoot "host-windows\build\desk2xr-vcam.dll"
 if (Test-Path $VcamDll) {
     Copy-Item $VcamDll (Join-Path $StageDir "desk2xr-vcam.dll") -Force
 }
+$VrDriverBuildDir = Join-Path $RepoRoot "host-windows\build\vrdriver\desk2xr"
+if (Test-Path (Join-Path $VrDriverBuildDir "driver.vrdrivermanifest")) {
+    $StageVrDir = Join-Path $StageDir "vrdriver\desk2xr"
+    New-Item -ItemType Directory -Path $StageVrDir -Force | Out-Null
+    Copy-Item (Join-Path $VrDriverBuildDir "*") $StageVrDir -Recurse -Force
+}
 Copy-Item (Join-Path $RepoRoot "scripts\Update-VirtualDisplayDriver.ps1") (Join-Path $StageDir "Update-VirtualDisplayDriver.ps1") -Force
 Copy-Item (Join-Path $RepoRoot "scripts\Install-ViGEmBusDriver.ps1") (Join-Path $StageDir "Install-ViGEmBusDriver.ps1") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE.txt") -Force

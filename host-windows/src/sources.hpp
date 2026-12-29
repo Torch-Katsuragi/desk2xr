@@ -5,12 +5,14 @@
 #endif
 #include <windows.h>
 #include <dwmapi.h>
+#include <tlhelp32.h>
 #include <winrt/Windows.Foundation.Metadata.h>
 
 #include "text_json_win.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cwctype>
 #include <set>
 #include <string>
 #include <vector>
@@ -469,6 +471,147 @@ inline bool is_xr_view_preview_hwnd(HWND hwnd) {
     return _wcsicmp(clsBuf, L"Desk2XR_XrViewWindowClass") == 0;
 }
 
+inline const wchar_t* path_basename_w(const wchar_t* path) {
+    if (!path || !*path) return L"";
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
+inline bool is_exe_basename_elevated_prompt_host_w(const wchar_t* path) {
+    const wchar_t* base = path_basename_w(path);
+    if (!*base) return false;
+    return (_wcsicmp(base, L"PickerHost.exe") == 0 ||
+            _wcsicmp(base, L"rundll32.exe") == 0 ||
+            _wcsicmp(base, L"dllhost.exe") == 0);
+}
+
+inline bool is_security_prompt_module_basename_w(const wchar_t* path) {
+    const wchar_t* base = path_basename_w(path);
+    if (!*base) return false;
+    return (_wcsicmp(base, L"FirewallUX.dll") == 0 ||
+            _wcsicmp(base, L"FirewallControlPanel.dll") == 0 ||
+            _wcsicmp(base, L"FirewallAPI.dll") == 0 ||
+            _wcsicmp(base, L"AuthBroker.dll") == 0 ||
+            _wcsicmp(base, L"Windows.Security.Credentials.UI.CredentialPicker.dll") == 0);
+}
+
+inline bool is_security_prompt_title_w(const wchar_t* title) {
+    if (!title || !*title) return false;
+    std::wstring low;
+    for (const wchar_t* p = title; *p; ++p) {
+        wchar_t ch = *p;
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        low.push_back(ch);
+    }
+    static constexpr const wchar_t* kPatterns[] = {
+        L"windows security",
+        L"windows defender",
+        L"microsoft defender",
+        L"firewall",
+        L"user account control",
+        L"windows \u30bb\u30ad\u30e5\u30ea\u30c6\u30a3",
+        L"\u30d5\u30a1\u30a4\u30a2\u30a6\u30a9\u30fc\u30eb",
+        L"\u30e6\u30fc\u30b6\u30fc \u30a2\u30ab\u30a6\u30f3\u30c8\u5236\u5fa1",
+        L"\u30d1\u30d6\u30ea\u30c3\u30af \u30cd\u30c3\u30c8\u30ef\u30fc\u30af",
+        L"\u30d1\u30d6\u30ea\u30c3\u30af\u30cd\u30c3\u30c8\u30ef\u30fc\u30af"
+    };
+    for (const wchar_t* pat : kPatterns) {
+        if (low.find(pat) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+inline bool is_process_elevated_or_protected_for_prompt(DWORD pid, bool allowMediumTokenDeniedHeuristic) {
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return allowMediumTokenDeniedHeuristic && (GetLastError() == ERROR_ACCESS_DENIED);
+    }
+    bool result = false;
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) {
+        if (allowMediumTokenDeniedHeuristic && (GetLastError() == ERROR_ACCESS_DENIED)) {
+            result = true;
+        }
+        CloseHandle(hProc);
+        return result;
+    }
+    TOKEN_ELEVATION te{};
+    DWORD retLen = 0;
+    if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &retLen) && te.TokenIsElevated != 0) {
+        result = true;
+    }
+    if (!result) {
+        alignas(8) uint8_t ilBuf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+        retLen = 0;
+        if (GetTokenInformation(hTok, TokenIntegrityLevel, ilBuf, sizeof(ilBuf), &retLen)) {
+            const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(ilBuf);
+            if (tml->Label.Sid && IsValidSid(tml->Label.Sid)) {
+                const PUCHAR cntPtr = GetSidSubAuthorityCount(tml->Label.Sid);
+                if (cntPtr && *cntPtr > 0) {
+                    const DWORD rid = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*cntPtr - 1));
+                    if (rid >= SECURITY_MANDATORY_HIGH_RID) {
+                        result = true;
+                    }
+                }
+            }
+        }
+    }
+    CloseHandle(hTok);
+    CloseHandle(hProc);
+    return result;
+}
+
+inline bool process_has_security_prompt_module(DWORD pid) {
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (hSnap == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    bool found = false;
+    if (Module32FirstW(hSnap, &me)) {
+        do {
+            if (is_security_prompt_module_basename_w(me.szModule)) {
+                found = true;
+                break;
+            }
+        } while (Module32NextW(hSnap, &me));
+    }
+    CloseHandle(hSnap);
+    return found;
+}
+
+inline bool is_hwnd_default_desktop_security_prompt(HWND hw, bool allowMediumTokenDeniedHeuristic) {
+    if (!hw || !IsWindow(hw)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD cch = ARRAYSIZE(exePath);
+    const bool pathOk = (QueryFullProcessImageNameW(hProc, 0, exePath, &cch) != FALSE);
+    CloseHandle(hProc);
+    if (!pathOk || !is_exe_basename_elevated_prompt_host_w(exePath)) return false;
+
+    wchar_t titleBuf[256]{};
+    GetWindowTextW(hw, titleBuf, ARRAYSIZE(titleBuf));
+    const bool titleHit = is_security_prompt_title_w(titleBuf);
+    const bool elevatedOrProtected = is_process_elevated_or_protected_for_prompt(pid, allowMediumTokenDeniedHeuristic);
+    if (titleHit && elevatedOrProtected) return true;
+
+    const bool moduleHit = process_has_security_prompt_module(pid);
+    return (titleHit && moduleHit) || (elevatedOrProtected && moduleHit);
+}
+
 inline bool is_security_or_lock_ui_window(HWND hwnd, const std::string& procName) {
     const std::string procLow = ascii_lower_copy(procName);
     if (procLow == "lockapp.exe" ||
@@ -482,6 +625,13 @@ inline bool is_security_or_lock_ui_window(HWND hwnd, const std::string& procName
         if (GetClassNameW(hwnd, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
             if (_wcsicmp(clsBuf, L"LogonUI Logon Window") == 0 ||
                 _wcsicmp(clsBuf, L"Credential Dialog Xaml Host") == 0) {
+                return true;
+            }
+        }
+        if (procLow == "pickerhost.exe" ||
+            procLow == "rundll32.exe" ||
+            procLow == "dllhost.exe") {
+            if (is_hwnd_default_desktop_security_prompt(hwnd, true)) {
                 return true;
             }
         }

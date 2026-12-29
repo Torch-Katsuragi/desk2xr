@@ -42,6 +42,8 @@
 #include "kb_bridge_win.hpp"
 #include "xr_media_hub_win.hpp"
 #include "usb_bridge.hpp"
+#include "vr_host_win.hpp"
+#include "vr_shader_win.hpp"
 #include "qos_win.hpp"
 #include "updater_win.hpp"
 #include "logger_win.hpp"
@@ -2865,6 +2867,33 @@ inline int run_self_test() {
                               !detail::is_exe_basename_security_or_lock_ui(L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe") &&
                               !detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\System32\\Taskmgr.exe") &&
                               !detail::is_exe_basename_security_or_lock_ui(nullptr);
+            bool promptHostExeOk = is_exe_basename_elevated_prompt_host_w(L"C:\\Windows\\System32\\PickerHost.exe") &&
+                                   is_exe_basename_elevated_prompt_host_w(L"C:/Windows/System32/rundll32.exe") &&
+                                   is_exe_basename_elevated_prompt_host_w(L"C:\\Windows\\System32\\dllhost.exe") &&
+                                   !is_exe_basename_elevated_prompt_host_w(L"C:\\Windows\\explorer.exe") &&
+                                   !is_exe_basename_elevated_prompt_host_w(L"C:\\Windows\\System32\\notepad.exe") &&
+                                   !is_exe_basename_elevated_prompt_host_w(nullptr);
+            bool promptModOk = is_security_prompt_module_basename_w(L"FirewallUX.dll") &&
+                               is_security_prompt_module_basename_w(L"C:\\Windows\\System32\\FirewallControlPanel.dll") &&
+                               is_security_prompt_module_basename_w(L"FirewallAPI.dll") &&
+                               is_security_prompt_module_basename_w(L"AuthBroker.dll") &&
+                               is_security_prompt_module_basename_w(L"Windows.Security.Credentials.UI.CredentialPicker.dll") &&
+                               !is_security_prompt_module_basename_w(L"comdlg32.dll") &&
+                               !is_security_prompt_module_basename_w(L"shell32.dll") &&
+                               !is_security_prompt_module_basename_w(nullptr);
+            bool promptTitleOk = is_security_prompt_title_w(L"Windows Security") &&
+                                 is_security_prompt_title_w(L"Windows Defender Firewall") &&
+                                 is_security_prompt_title_w(L"Microsoft Defender") &&
+                                 is_security_prompt_title_w(L"User Account Control") &&
+                                 is_security_prompt_title_w(L"Windows \u30bb\u30ad\u30e5\u30ea\u30c6\u30a3\u306e\u91cd\u8981\u306a\u8b66\u544a") &&
+                                 is_security_prompt_title_w(L"\u30d5\u30a1\u30a4\u30a2\u30a6\u30a9\u30fc\u30eb") &&
+                                 is_security_prompt_title_w(L"\u30e6\u30fc\u30b6\u30fc \u30a2\u30ab\u30a6\u30f3\u30c8\u5236\u5fa1") &&
+                                 is_security_prompt_title_w(L"\u30d1\u30d6\u30ea\u30c3\u30af \u30cd\u30c3\u30c8\u30ef\u30fc\u30af") &&
+                                 is_security_prompt_title_w(L"\u30d1\u30d6\u30ea\u30c3\u30af\u30cd\u30c3\u30c8\u30ef\u30fc\u30af") &&
+                                 !is_security_prompt_title_w(L"Open") &&
+                                 !is_security_prompt_title_w(L"\u540d\u524d\u3092\u4ed8\u3051\u3066\u4fdd\u5b58") &&
+                                 !is_security_prompt_title_w(L"Save As") &&
+                                 !is_security_prompt_title_w(nullptr);
             bool secUiClsOk = detail::is_security_or_lock_ui_class_w(L"LogonUI Logon Window") &&
                               detail::is_security_or_lock_ui_class_w(L"Credential Dialog Xaml Host") &&
                               !detail::is_security_or_lock_ui_class_w(L"Chrome_WidgetWin_1") &&
@@ -2900,12 +2929,12 @@ inline int run_self_test() {
                                 !should_hold_cached_secure_frame(false, 0);
             if (!(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 &&
                   h1 && h2 && h3 && h4 && h5 && exeOk && liveUnlockedOk &&
-                  secUiExeOk && secUiClsOk && deskNameOk && onDeskOk && zWalkMissingTargetOk &&
+                  secUiExeOk && promptHostExeOk && promptModOk && promptTitleOk && secUiClsOk && deskNameOk && onDeskOk && zWalkMissingTargetOk &&
                   antiOccExclOk && cachedHoldOk)) {
-                std::fprintf(stderr, "FAIL [SysBridgeDesktopPollState]: %d%d%d%d%d%d%d%d%d%d handoff=%d%d%d%d%d exe=%d unlocked=%d secUi=%d%d desk=%d onDesk=%d zMiss=%d antiOcc=%d hold=%d\n",
+                std::fprintf(stderr, "FAIL [SysBridgeDesktopPollState]: %d%d%d%d%d%d%d%d%d%d handoff=%d%d%d%d%d exe=%d unlocked=%d secUi=%d%d%d%d%d desk=%d onDesk=%d zMiss=%d antiOcc=%d hold=%d\n",
                              ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10,
                              h1, h2, h3, h4, h5, exeOk, liveUnlockedOk,
-                             secUiExeOk, secUiClsOk, deskNameOk, onDeskOk, zWalkMissingTargetOk,
+                             secUiExeOk, promptHostExeOk, promptModOk, promptTitleOk, secUiClsOk, deskNameOk, onDeskOk, zWalkMissingTargetOk,
                              antiOccExclOk, cachedHoldOk);
                 return 97;
             }
@@ -5251,6 +5280,971 @@ inline int run_self_test() {
             return 122;
         }
         std::printf("PASS [WindowWorkspaceTabState]: HWND+PID+CreateTime keying, DPI/clamp math, planner, and live Win32 restore/minimize verified\n");
+    }
+
+    // [VrSharedAndIpc] Coordinate math, SeqLock concurrency, IPC named pipe, driver DLL factory, and default-OFF gate
+    {
+        // 1. Coordinate round-trip tests
+        bool coordOk = true;
+        const VrVec3 samplePos[] = {
+            { 0.0f, 1.65f, 0.0f },
+            { 1.25f, -0.45f, -2.75f },
+            { -0.33f, 2.1f, 0.88f },
+        };
+        for (const auto& p : samplePos) {
+            const VrVec3 rtLh = vr_lh_to_rh_pos(vr_rh_to_lh_pos(p));
+            const VrVec3 rtCv = vr_opencv_to_world_rh(vr_world_rh_to_opencv(p));
+            if (std::fabs(rtLh.x - p.x) >= 1e-6f || std::fabs(rtLh.y - p.y) >= 1e-6f || std::fabs(rtLh.z - p.z) >= 1e-6f ||
+                std::fabs(rtCv.x - p.x) >= 1e-6f || std::fabs(rtCv.y - p.y) >= 1e-6f || std::fabs(rtCv.z - p.z) >= 1e-6f) {
+                coordOk = false;
+            }
+        }
+        const VrQuat sampleQuats[] = {
+            vr_quat_normalize({ 0.1f, 0.2f, -0.3f, 0.9f }),
+            vr_quat_normalize({ -0.5f, 0.5f, -0.5f, 0.5f }),
+            vr_quat_normalize({ 0.0f, 0.70710678f, 0.0f, 0.70710678f }),
+        };
+        for (const auto& q : sampleQuats) {
+            const VrQuat lh = vr_rh_to_lh_quat(q);
+            const VrQuat rt = vr_lh_to_rh_quat(lh);
+            const float normLh = std::sqrt(lh.x * lh.x + lh.y * lh.y + lh.z * lh.z + lh.w * lh.w);
+            if (std::fabs(normLh - 1.0f) >= 1e-6f ||
+                std::fabs(rt.x - q.x) >= 1e-6f || std::fabs(rt.y - q.y) >= 1e-6f ||
+                std::fabs(rt.z - q.z) >= 1e-6f || std::fabs(rt.w - q.w) >= 1e-6f) {
+                coordOk = false;
+            }
+        }
+
+        // 2. SeqLock concurrent read/write integrity test
+        const std::wstring testShmName = L"Local\\Desk2XRVrStateShm_SelfTest_" + std::to_wstring(GetCurrentProcessId());
+        VrShmWriter writer;
+        bool shmOpenOk = writer.open(testShmName.c_str());
+        std::atomic<bool> writerDone{ false };
+        std::atomic<uint64_t> tornCount{ 0 };
+        std::atomic<uint64_t> readsOk{ 0 };
+        constexpr uint32_t kWriteCount = 20000u;
+
+        if (shmOpenOk) {
+            std::thread r1([&]() {
+                VrShmReader reader;
+                if (!reader.open(testShmName.c_str())) {
+                    tornCount.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                VrStateSlot snap{};
+                while (!writerDone.load(std::memory_order_acquire)) {
+                    if (reader.read_latest(snap, nullptr, testShmName.c_str())) {
+                        const uint32_t k = snap.poseSeq;
+                        if (k == 0u) continue;
+                        const float fk = static_cast<float>(k);
+                        const bool match = (snap.hmdPose[0] == fk) &&
+                                           (snap.hmdPose[1] == fk + 1.0f) &&
+                                           (snap.controllers[0].triggerVal == fk * 0.25f) &&
+                                           (snap.controllers[0].bones[25].pos[2] == fk + 25.0f) &&
+                                           (snap.trackers[0].roleId == k) &&
+                                           (snap.trackers[0].pose[0] == fk * 2.0f);
+                        if (!match) {
+                            tornCount.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            readsOk.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+            std::thread r2([&]() {
+                VrShmReader reader;
+                if (!reader.open(testShmName.c_str())) {
+                    tornCount.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                VrStateSlot snap{};
+                while (!writerDone.load(std::memory_order_acquire)) {
+                    if (reader.read_latest(snap, nullptr, testShmName.c_str())) {
+                        const uint32_t k = snap.poseSeq;
+                        if (k == 0u) continue;
+                        const float fk = static_cast<float>(k);
+                        const bool match = (snap.hmdPose[0] == fk) &&
+                                           (snap.hmdPose[1] == fk + 1.0f) &&
+                                           (snap.controllers[0].triggerVal == fk * 0.25f) &&
+                                           (snap.controllers[0].bones[25].pos[2] == fk + 25.0f) &&
+                                           (snap.trackers[0].roleId == k) &&
+                                           (snap.trackers[0].pose[0] == fk * 2.0f);
+                        if (!match) {
+                            tornCount.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            readsOk.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+
+            VrStateSlot slot = vr_make_default_state_slot();
+            for (uint32_t k = 1u; k <= kWriteCount; ++k) {
+                const float fk = static_cast<float>(k);
+                slot.poseSeq = k;
+                slot.hmdPose[0] = fk;
+                slot.hmdPose[1] = fk + 1.0f;
+                slot.controllers[0].triggerVal = fk * 0.25f;
+                slot.controllers[0].bones[25].pos[2] = fk + 25.0f;
+                slot.trackers[0].roleId = k;
+                slot.trackers[0].pose[0] = fk * 2.0f;
+                writer.write_state(slot);
+            }
+            writerDone.store(true, std::memory_order_release);
+            r1.join();
+            r2.join();
+        }
+        VrShmReader finalReader;
+        VrStateSlot finalSnap{};
+        const bool shmFinalOk = shmOpenOk &&
+            finalReader.read_latest(finalSnap, nullptr, testShmName.c_str()) &&
+            finalSnap.poseSeq == kWriteCount &&
+            tornCount.load() == 0;
+        writer.close();
+
+        // 3. VrIpcServer named pipe round-trip test
+        const std::wstring testPipeName = L"\\\\.\\pipe\\Desk2XRVrIpc_SelfTest_" + std::to_wstring(GetCurrentProcessId());
+        VrIpcServer ipcSrv;
+        bool ipcStarted = ipcSrv.start(testPipeName.c_str());
+        bool ipcRoundTripOk = false;
+        if (ipcStarted) {
+            HANDLE clientPipe = INVALID_HANDLE_VALUE;
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                clientPipe = CreateFileW(testPipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (clientPipe != INVALID_HANDLE_VALUE) break;
+                Sleep(15);
+            }
+            if (clientPipe != INVALID_HANDLE_VALUE) {
+                auto sendMsg = [&](VrIpcMsgType type, const void* payload, uint32_t len, uint32_t seq) -> bool {
+                    VrIpcHeader hdr{};
+                    hdr.magic = kVrIpcMagic;
+                    hdr.version = kVrIpcVersion;
+                    hdr.type = static_cast<uint16_t>(type);
+                    hdr.payloadLen = len;
+                    hdr.seq = seq;
+                    DWORD written = 0;
+                    if (!WriteFile(clientPipe, &hdr, sizeof(hdr), &written, nullptr) || written != sizeof(hdr)) return false;
+                    if (len > 0 && (!WriteFile(clientPipe, payload, len, &written, nullptr) || written != len)) return false;
+                    return true;
+                };
+                VrIpcHelloPayload hello{};
+                hello.driverPid = 12345u;
+                hello.protocolVersion = kVrIpcVersion;
+                VrIpcSwapSetPayload ss{};
+                ss.ownerPid = 6789u;
+                ss.width = 1600u;
+                ss.height = 1000u;
+                ss.format = 28u;
+                ss.sampleCount = 1u;
+                ss.handles[0] = 0x1111ULL;
+                ss.handles[1] = 0x2222ULL;
+                ss.handles[2] = 0x3333ULL;
+                VrIpcPresentPayload pres{};
+                pres.leftHandle = 0x1111ULL;
+                pres.rightHandle = 0x2222ULL;
+                pres.syncHandle = 0x1111ULL;
+                pres.poseSeq = 77u;
+                pres.frameIndex = 42u;
+                pres.layerCount = 2u;
+                pres.layers[0].leftHandle = 0x1111ULL;
+                pres.layers[0].rightHandle = 0x2222ULL;
+                pres.layers[0].leftBounds[0] = 0.0f; pres.layers[0].leftBounds[1] = 1.0f;
+                pres.layers[0].leftBounds[2] = 0.0f; pres.layers[0].leftBounds[3] = 1.0f;
+                pres.layers[1].leftHandle = 0x3333ULL;
+                pres.layers[1].rightHandle = 0x3333ULL;
+                const bool sentOk =
+                    sendMsg(VrIpcMsgType::Hello, &hello, sizeof(hello), 1u) &&
+                    sendMsg(VrIpcMsgType::SwapSetCreated, &ss, sizeof(ss), 2u) &&
+                    sendMsg(VrIpcMsgType::PresentFrame, &pres, sizeof(pres), 3u);
+                if (sentOk) {
+                    for (int i = 0; i < 40; ++i) {
+                        const auto snap = ipcSrv.snapshot();
+                        if (snap.presentCount >= 1u && snap.swapSetCount == 1u && snap.driverPid == 12345u) {
+                            ipcRoundTripOk =
+                                (snap.swapSets[0].handles[2] == 0x3333ULL) &&
+                                (snap.lastPresent.poseSeq == 77u) &&
+                                (snap.lastPresent.frameIndex == 42u) &&
+                                (snap.lastPresent.layerCount == 2u) &&
+                                (snap.lastPresent.layers[1].leftHandle == 0x3333ULL);
+                            break;
+                        }
+                        Sleep(10);
+                    }
+                }
+                CloseHandle(clientPipe);
+            }
+            ipcSrv.stop();
+        }
+
+        // 4. driver_desk2xr.dll LoadLibrary + HmdDriverFactory check
+        bool dllOk = false;
+        {
+            wchar_t exePathBuf[MAX_PATH]{};
+            DWORD n = GetModuleFileNameW(nullptr, exePathBuf, MAX_PATH);
+            std::wstring exeDirW(exePathBuf, n);
+            size_t sl = exeDirW.find_last_of(L"\\/");
+            if (sl != std::wstring::npos) exeDirW.resize(sl);
+            std::wstring dllPathW = exeDirW + L"\\driver_desk2xr.dll";
+            HMODULE hDll = LoadLibraryW(dllPathW.c_str());
+            if (hDll) {
+                using FactoryFn = void* (*)(const char*, int*);
+                auto fn = reinterpret_cast<FactoryFn>(GetProcAddress(hDll, "HmdDriverFactory"));
+                if (fn) {
+                    int rcOk = -1;
+                    void* ifaceOk = fn("IServerTrackedDeviceProvider_004", &rcOk);
+                    int rcBad = -1;
+                    void* ifaceBad = fn("NonExistentInterface_999", &rcBad);
+                    dllOk = (ifaceOk != nullptr && rcOk == 0 && ifaceBad == nullptr && rcBad == 105);
+                }
+                FreeLibrary(hDll);
+            }
+        }
+
+        // 5. Default-OFF Experimental gate & vrpathreg command quoting
+        const bool defaultOffOk = !HostConfig{}.pcvr_experimental_enabled;
+        const std::string cmdAdd = SteamVrPathHelper::build_vrpathreg_command(
+            "C:\\Steam\\vrpathreg.exe", "C:\\Desk2XR\\vrdriver\\desk2xr", true);
+        const std::string cmdRm = SteamVrPathHelper::build_vrpathreg_command(
+            "C:\\Steam\\vrpathreg.exe", "C:\\Desk2XR\\vrdriver\\desk2xr", false);
+        const bool cmdOk =
+            cmdAdd == "\"C:\\Steam\\vrpathreg.exe\" adddriver \"C:\\Desk2XR\\vrdriver\\desk2xr\"" &&
+            cmdRm  == "\"C:\\Steam\\vrpathreg.exe\" removedriver \"C:\\Desk2XR\\vrdriver\\desk2xr\"";
+
+        if (!coordOk || !shmFinalOk || !ipcRoundTripOk || !dllOk || !defaultOffOk || !cmdOk) {
+            std::fprintf(stderr,
+                "FAIL [VrSharedAndIpc]: coord=%d shm=%d(torn=%llu reads=%llu finalSeq=%u) ipc=%d dll=%d defOff=%d cmd=%d\n",
+                coordOk ? 1 : 0, shmFinalOk ? 1 : 0,
+                static_cast<unsigned long long>(tornCount.load()),
+                static_cast<unsigned long long>(readsOk.load()),
+                finalSnap.poseSeq,
+                ipcRoundTripOk ? 1 : 0, dllOk ? 1 : 0,
+                defaultOffOk ? 1 : 0, cmdOk ? 1 : 0);
+            return 123;
+        }
+        std::printf("PASS [VrSharedAndIpc]: coord round-trip, SeqLock (%llu reads, 0 torn), IPC pipe, driver_desk2xr.dll factory, and default-OFF gate verified\n",
+            static_cast<unsigned long long>(readsOk.load()));
+    }
+
+    // [VrShaderAndWire] KdvVrHeader / control payload structs, D3D11 SBS shader luminance/cutout/disparity, and direct MF encode
+    {
+        bool wireOk =
+            sizeof(KdvVrHeader) == 64u &&
+            sizeof(D2xVrSessionConfigPayload) == 12u &&
+            sizeof(D2xVrHmdPosePayload) == 64u &&
+            sizeof(D2xVrInputStatePayload) == 84u &&
+            D2X_V2_MAX_PAYLOAD >= 1024u;
+
+        bool shaderOk = false;
+        bool lumOk = false;
+        bool cutoutOk = false;
+        bool disparityOk = false;
+        bool multiLayerOk = false;
+        bool encOk = false;
+        size_t encBytes = 0;
+
+        winrt::com_ptr<ID3D11Device> dev;
+        winrt::com_ptr<ID3D11DeviceContext> ctx;
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
+            D3D11_SDK_VERSION, dev.put(), &obtained, ctx.put());
+        if (SUCCEEDED(hr) && dev && ctx) {
+            constexpr uint32_t kTestW = 2560u;
+            constexpr uint32_t kTestH = 800u;
+            VrSbsGpuProcessor proc;
+            if (proc.init(dev.get(), ctx.get())) {
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = kTestW;
+                sd.Height = kTestH;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                sd.SampleDesc.Count = 1;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                winrt::com_ptr<ID3D11Texture2D> staging;
+                if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, staging.put())) && staging) {
+                    auto sampleStats = [&](ID3D11Texture2D* tex, uint64_t& outMidSum, uint64_t& outBottomSum, uint64_t& outLrDiff) -> bool {
+                        outMidSum = 0; outBottomSum = 0; outLrDiff = 0;
+                        ctx->CopyResource(staging.get(), tex);
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        if (FAILED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+                        const uint8_t* base = static_cast<const uint8_t*>(map.pData);
+                        const uint32_t halfW = kTestW / 2u;
+                        for (uint32_t y = 200u; y < 560u; y += 4u) {
+                            const uint8_t* row = base + static_cast<size_t>(y) * map.RowPitch;
+                            for (uint32_t x = 0; x < halfW; x += 4u) {
+                                const uint32_t lOff = x * 4u;
+                                const uint32_t rOff = (halfW + x) * 4u;
+                                const int lSum = static_cast<int>(row[lOff]) + row[lOff + 1] + row[lOff + 2];
+                                const int rSum = static_cast<int>(row[rOff]) + row[rOff + 1] + row[rOff + 2];
+                                outMidSum += static_cast<uint64_t>(lSum + rSum);
+                                outLrDiff += static_cast<uint64_t>(std::abs(lSum - rSum));
+                            }
+                        }
+                        const uint8_t* botRow = base + static_cast<size_t>(kTestH - 2u) * map.RowPitch;
+                        for (uint32_t x = 0; x < kTestW; x += 4u) {
+                            const uint32_t off = x * 4u;
+                            outBottomSum += static_cast<uint64_t>(botRow[off]) + botRow[off + 1] + botRow[off + 2];
+                        }
+                        ctx->Unmap(staging.get(), 0);
+                        return true;
+                    };
+
+                    const float idQuat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    uint64_t midFull = 0, botFull = 0, diffFull = 0;
+                    uint64_t midDim = 0, botDim = 0, diffDim = 0;
+                    ID3D11Texture2D* texFull = proc.render_test_pattern_sbs(kTestW, kTestH, 1.0f, 1u, idQuat, 1u);
+                    bool s1 = texFull && sampleStats(texFull, midFull, botFull, diffFull);
+                    ID3D11Texture2D* texDim = proc.render_test_pattern_sbs(kTestW, kTestH, 0.25f, 2u, idQuat, 1u);
+                    bool s2 = texDim && sampleStats(texDim, midDim, botDim, diffDim);
+                    if (s1 && s2) {
+                        shaderOk = (midFull > 10000ULL);
+                        disparityOk = (diffFull > 1000ULL);
+                        cutoutOk = (botFull == 0ULL && botDim == 0ULL);
+                        lumOk = (midDim > 0ULL && midDim * 2ULL < midFull);
+                    }
+
+                    // Multi-layer check: Layer 0 cyan + Layer 1 transparent (RGBA 0,0,0,0) must preserve Layer 0
+                    {
+                        D3D11_TEXTURE2D_DESC td{};
+                        td.Width = 64u; td.Height = 64u; td.MipLevels = 1u; td.ArraySize = 1u;
+                        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1u;
+                        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        std::vector<uint32_t> cyanBuf(64u * 64u, 0xFF00FFFFu);
+                        std::vector<uint32_t> emptyBuf(64u * 64u, 0x00000000u);
+                        D3D11_SUBRESOURCE_DATA initCyan{ cyanBuf.data(), 64u * 4u, 0u };
+                        D3D11_SUBRESOURCE_DATA initEmpty{ emptyBuf.data(), 64u * 4u, 0u };
+                        winrt::com_ptr<ID3D11Texture2D> layer0Tex, layer1Tex;
+                        if (SUCCEEDED(dev->CreateTexture2D(&td, &initCyan, layer0Tex.put())) &&
+                            SUCCEEDED(dev->CreateTexture2D(&td, &initEmpty, layer1Tex.put()))) {
+                            VrSbsLayerInput ml[2]{};
+                            ml[0].leftTex = layer0Tex.get(); ml[0].rightTex = layer0Tex.get();
+                            ml[1].leftTex = layer1Tex.get(); ml[1].rightTex = layer1Tex.get();
+                            uint64_t mlMid = 0, mlBot = 0, mlDiff = 0;
+                            ID3D11Texture2D* mlOut = proc.compose_sbs_layers(ml, 2u, kTestW, kTestH, 1.0f, 0u);
+                            if (mlOut && sampleStats(mlOut, mlMid, mlBot, mlDiff)) {
+                                multiLayerOk = (mlMid > 1000000ULL && mlDiff == 0ULL);
+                            }
+                        }
+                    }
+
+                    // Feed shader BGRA output directly into MF encoder (same size bypasses m_ostProc)
+                    ID3D11Texture2D* encSrc = proc.render_test_pattern_sbs(kTestW, kTestH, 1.0f, 0u, idQuat, 2u);
+                    if (encSrc) {
+                        VideoEncoderMF mf;
+                        if (mf.init(dev.get(), ctx.get(), kTestW, kTestH, 72u, 18000000u, VideoCodecPref::HEVC_8, nullptr, kTestW)) {
+                            EncodedFrame ef{};
+                            for (uint32_t fi = 0; fi < 4u && !encOk; ++fi) {
+                                mf.force_keyframe();
+                                if (mf.encode_bgra(encSrc, kTestW, kTestH, static_cast<uint64_t>(fi + 1u) * 13888ULL, ef) &&
+                                    !ef.data.empty()) {
+                                    encOk = true;
+                                    encBytes = ef.data.size();
+                                }
+                            }
+                            mf.shutdown();
+                        }
+                    }
+                }
+                proc.shutdown();
+            }
+            ctx = nullptr;
+            dev = nullptr;
+        }
+
+        if (!wireOk || !shaderOk || !disparityOk || !cutoutOk || !lumOk || !multiLayerOk || !encOk) {
+            std::fprintf(stderr,
+                "FAIL [VrShaderAndWire]: wire=%d shader=%d disp=%d cut=%d lum=%d ml=%d enc=%d(bytes=%zu)\n",
+                wireOk ? 1 : 0, shaderOk ? 1 : 0, disparityOk ? 1 : 0,
+                cutoutOk ? 1 : 0, lumOk ? 1 : 0, multiLayerOk ? 1 : 0, encOk ? 1 : 0, encBytes);
+            return 124;
+        }
+        std::printf("PASS [VrShaderAndWire]: KdvVrHeader/payloads, D3D11 SBS disparity+luminance+cutout+multilayer, and direct MF encode (%zu B) verified\n", encBytes);
+    }
+
+    // [VrControlsAndLaunch] WASD unit-circle normalization, focus/dance-lock safety guards, 26->31 skeleton, safe mic mute default
+    {
+        VrWasdController wasd;
+        bool micToggled = false;
+        wasd.set_vr_focused(true);
+        wasd.set_dance_lock(false);
+        const bool cW = wasd.on_key_event('W', true, &micToggled);
+        const bool cD = wasd.on_key_event('D', true, &micToggled);
+        const float diagMag = std::hypot(wasd.left_stick_x(), wasd.left_stick_y());
+        const bool walkDiagOk = cW && cD && diagMag > 0.59f && diagMag <= 0.61f;
+        const bool cShift = wasd.on_key_event(0xA0, true, &micToggled);
+        const float sprintDiagMag = std::hypot(wasd.left_stick_x(), wasd.left_stick_y());
+        const bool sprintDiagOk = cShift && sprintDiagMag > 0.99f && sprintDiagMag <= 1.0001f &&
+                                  (wasd.left_buttons() & kVrBtnThumbstickClick) != 0u;
+        wasd.on_key_event(0xA0, false, &micToggled);
+        const float afterShiftMag = std::hypot(wasd.left_stick_x(), wasd.left_stick_y());
+        const bool diagOk = walkDiagOk && sprintDiagOk && afterShiftMag > 0.59f && afterShiftMag <= 0.61f;
+
+        bool cSpace = wasd.on_key_event(0x20, true); // Space -> Right A
+        bool cQ = wasd.on_key_event('Q', true);      // Q -> Right stick -1
+        bool cM = wasd.on_key_event('M', true, &micToggled);
+        const bool keysOk = cSpace && cQ && cM && micToggled &&
+                            (wasd.right_buttons() & kVrBtnA) != 0u &&
+                            wasd.right_stick_x() < -0.99f;
+
+        // Focus loss MUST immediately zero all axes and buttons
+        wasd.set_vr_focused(false);
+        const bool focusResetOk =
+            wasd.left_stick_x() == 0.0f && wasd.left_stick_y() == 0.0f &&
+            wasd.right_stick_x() == 0.0f && wasd.left_buttons() == 0u && wasd.right_buttons() == 0u;
+
+        // Dance lock zeroes buttons/axes/triggers/grips while preserving 26-joint bones
+        wasd.set_vr_focused(true);
+        wasd.on_key_event('W', true);
+        wasd.set_dance_lock(true);
+        VrControllerState ctrls[2]{};
+        ctrls[0].triggerVal = 0.8f;
+        ctrls[0].gripVal = 0.9f;
+        ctrls[0].buttonsMask = kVrBtnTriggerClick | kVrBtnA;
+        ctrls[0].bonesValid = 1u;
+        ctrls[0].bones[5].pos[1] = 0.123f;
+        wasd.apply_to_controllers(ctrls, true);
+        const bool danceOk =
+            ctrls[0].triggerVal == 0.0f && ctrls[0].gripVal == 0.0f &&
+            ctrls[0].thumbstick[0] == 0.0f && ctrls[0].thumbstick[1] == 0.0f &&
+            ctrls[0].buttonsMask == 0u &&
+            ctrls[0].bonesValid == 1u &&
+            std::fabs(ctrls[0].bones[5].pos[1] - 0.123f) < 1e-6f;
+
+        // 26 -> 31 OpenVR skeleton mapping (OpenXR -> OpenVR basis + parent-local conversion) + compact bone round-trip
+        VrBonePose in26[kVrHandBoneCount]{};
+        for (uint32_t i = 0; i < kVrHandBoneCount; ++i) {
+            in26[i].pos[0] = 0.01f * static_cast<float>(i);
+            in26[i].pos[1] = 0.005f * static_cast<float>(i);
+            in26[i].quat[0] = 0.1f; in26[i].quat[1] = -0.2f; in26[i].quat[2] = 0.05f; in26[i].quat[3] = 0.97f;
+        }
+        in26[1].pos[0] = 0.0f; in26[1].pos[1] = 0.0f; in26[1].pos[2] = 0.0f;
+        in26[1].quat[0] = 0.0f; in26[1].quat[1] = 0.0f; in26[1].quat[2] = 0.0f; in26[1].quat[3] = 1.0f;
+        in26[10].quat[0] = std::numeric_limits<float>::quiet_NaN(); // ensure NaN sanitized
+        VrBonePose out31[kVrOpenVrBoneCount]{};
+        const VrQuat testWInRaw = vr_quat_normalize({ 0.0f, 0.0f, 0.2f, 0.98f });
+        vr_map_26_to_31_skeleton(in26, true, out31, testWInRaw);
+        bool skelOk = true;
+        for (uint32_t i = 0; i < kVrOpenVrBoneCount; ++i) {
+            const float qn = std::sqrt(
+                out31[i].quat[0] * out31[i].quat[0] + out31[i].quat[1] * out31[i].quat[1] +
+                out31[i].quat[2] * out31[i].quat[2] + out31[i].quat[3] * out31[i].quat[3]);
+            if (!std::isfinite(out31[i].pos[0]) || !std::isfinite(qn) || std::fabs(qn - 1.0f) >= 1e-5f) {
+                skelOk = false;
+            }
+        }
+        // Verify exact OpenXR -> OpenVR basis conversion for both Left and Right hands:
+        // straight middle finger along OpenXR -Z with 45 deg inward curl (RotX(-45 deg)).
+        bool skelParentOk = true;
+        for (int sideIdx = 0; sideIdx < 2; ++sideIdx) {
+            const bool isR = (sideIdx == 1);
+            VrBonePose hand[kVrHandBoneCount]{};
+            for (uint32_t i = 0; i < kVrHandBoneCount; ++i) {
+                hand[i].quat[3] = 1.0f;
+            }
+            hand[11].pos[2] = -0.02f; // middle metacarpal
+            hand[12].pos[2] = -0.09f; // middle proximal
+            const float s22 = std::sin(-0.78539816f * 0.5f);
+            const float c22 = std::cos(-0.78539816f * 0.5f);
+            hand[12].quat[0] = s22; hand[12].quat[3] = c22; // -45 deg around OpenXR +X (curl into palm)
+            hand[13].pos[1] = -0.04f * kVrSqrtHalf;
+            hand[13].pos[2] = -0.09f - 0.04f * kVrSqrtHalf;
+            hand[13].quat[0] = s22; hand[13].quat[3] = c22;
+            VrBonePose m31[kVrOpenVrBoneCount]{};
+            vr_map_26_to_31_skeleton(hand, isR, m31);
+            const float expectedPx = isR ? -0.07f : 0.07f;
+            const bool txOk = std::fabs(m31[12].pos[0] - expectedPx) < 1e-4f &&
+                              std::fabs(m31[12].pos[1]) < 1e-4f &&
+                              std::fabs(m31[12].pos[2]) < 1e-4f;
+            // Positive Z local curl on both Left and Right hands (+45 deg -> z=sin(22.5)=0.3827, w=cos(22.5)=0.9239)
+            const bool curlOk = (m31[12].quat[2] > 0.35f) && (m31[12].quat[3] > 0.90f);
+            // Verify wrist recovery: rawQuat * wristInRawQuat == wristWorldOvr
+            const VrQuat oxrWrist = isR ? kVrOxrToOvrWristRight : kVrOxrToOvrWristLeft;
+            const VrQuat wristOvr = vr_openxr_wrist_to_openvr(oxrWrist, isR);
+            const VrQuat qTip = vr_knuckles_tip_offset(isR);
+            const VrQuat rawQ = vr_quat_normalize(vr_quat_mul(wristOvr, vr_quat_conj(qTip)));
+            const VrQuat wInR = vr_quat_normalize(vr_quat_mul(vr_quat_conj(rawQ), wristOvr));
+            const VrQuat recW = vr_quat_normalize(vr_quat_mul(rawQ, wInR));
+            const bool wristOk = (std::fabs(wristOvr.w - 1.0f) < 1e-5f) && (std::fabs(recW.w - 1.0f) < 1e-5f);
+            if (!txOk || !curlOk || !wristOk) {
+                skelParentOk = false;
+            }
+        }
+
+        // vr_mat34_to_pose round-trip and zero-matrix rejection
+        bool mat34Ok = false;
+        {
+            const float zeroM[12]{};
+            float zp[3]{}, zq[4]{};
+            const bool zeroRejected = !vr_mat34_to_pose(zeroM, zp, zq);
+
+            const float idM[12] = {
+                1.0f, 0.0f, 0.0f, 0.25f,
+                0.0f, 1.0f, 0.0f, 1.58f,
+                0.0f, 0.0f, 1.0f, -0.75f
+            };
+            float ip[3]{}, iq[4]{};
+            const bool idOk = vr_mat34_to_pose(idM, ip, iq) &&
+                std::fabs(ip[0] - 0.25f) < 1e-5f && std::fabs(ip[1] - 1.58f) < 1e-5f && std::fabs(ip[2] + 0.75f) < 1e-5f &&
+                std::fabs(iq[3] - 1.0f) < 1e-5f;
+
+            // 90 deg rotation around +Y: (x,y,z) -> (z,y,-x)
+            const float rotYM[12] = {
+                0.0f, 0.0f, 1.0f, 1.0f,
+                0.0f, 1.0f, 0.0f, 2.0f,
+                -1.0f, 0.0f, 0.0f, 3.0f
+            };
+            float rp[3]{}, rq[4]{};
+            const bool ryOk = vr_mat34_to_pose(rotYM, rp, rq);
+            const VrVec3 rv = vr_quat_rotate({ rq[0], rq[1], rq[2], rq[3] }, { 0.0f, 0.0f, -1.0f });
+            const bool ryDirOk = ryOk && std::fabs(rv.x + 1.0f) < 1e-5f && std::fabs(rv.y) < 1e-5f && std::fabs(rv.z) < 1e-5f;
+
+            // Arbitrary axis-angle rotation round-trip
+            const VrQuat aq = vr_quat_normalize({ 0.2f, -0.35f, 0.15f, 0.90f });
+            const VrVec3 ex = vr_quat_rotate(aq, { 1.0f, 0.0f, 0.0f });
+            const VrVec3 ey = vr_quat_rotate(aq, { 0.0f, 1.0f, 0.0f });
+            const VrVec3 ez = vr_quat_rotate(aq, { 0.0f, 0.0f, 1.0f });
+            const float arbM[12] = {
+                ex.x, ey.x, ez.x, -0.4f,
+                ex.y, ey.y, ez.y, 1.42f,
+                ex.z, ey.z, ez.z, 0.8f
+            };
+            float ap[3]{}, aqo[4]{};
+            const bool arbOk = vr_mat34_to_pose(arbM, ap, aqo);
+            const float aDot = std::fabs(aqo[0] * aq.x + aqo[1] * aq.y + aqo[2] * aq.z + aqo[3] * aq.w);
+            mat34Ok = zeroRejected && idOk && ryDirOk && arbOk && std::fabs(aDot - 1.0f) < 1e-5f;
+        }
+
+        // Verify hook VK coverage and that Shift is never swallowed.
+        const bool hookVkOk =
+            VrHostController::is_vr_hook_vk('C') &&
+            VrHostController::is_vr_hook_vk('Z') &&
+            VrHostController::is_vr_hook_vk(VK_LEFT) &&
+            VrHostController::is_vr_hook_vk(VK_RIGHT) &&
+            VrHostController::is_vr_hook_vk(VK_ESCAPE) &&
+            VrHostController::is_vr_hook_vk(VK_TAB) &&
+            VrHostController::should_consume_hook_vk('W') &&
+            !VrHostController::should_consume_hook_vk(VK_SHIFT) &&
+            !VrHostController::should_consume_hook_vk(VK_LSHIFT) &&
+            !VrHostController::should_consume_hook_vk(VK_RSHIFT);
+
+        // Verify 4-byte VrKeyEventWirePayload dispatch through VrHostController::on_pc_key_for_vr.
+        bool keyWireOk = (sizeof(VrKeyEventWirePayload) == 4u);
+        if (keyWireOk) {
+            VrHostController hostCtrlKey;
+            hostCtrlKey.configure("", true);
+            const bool stOk = hostCtrlKey.start_session(VrQualityTier::Light);
+            hostCtrlKey.set_vr_focused(true);
+            VrKeyEventWirePayload wDown{ 'W', 1u, 0u };
+            const bool consDown = hostCtrlKey.on_pc_key_for_vr(wDown.vk, wDown.down != 0u);
+            const float walkFwdY = hostCtrlKey.latest_state().controllers[0].thumbstick[1];
+            const bool walkFwdOk = (walkFwdY > 0.58f && walkFwdY < 0.62f);
+            hostCtrlKey.on_pc_key_for_vr(VK_LSHIFT, true);
+            const bool movedFwd = walkFwdOk && (hostCtrlKey.latest_state().controllers[0].thumbstick[1] > 0.99f);
+            hostCtrlKey.on_pc_key_for_vr(VK_LSHIFT, false);
+            VrKeyEventWirePayload wUp{ 'W', 0u, 0u };
+            hostCtrlKey.on_pc_key_for_vr(wUp.vk, wUp.down != 0u);
+            const bool released = (std::fabs(hostCtrlKey.latest_state().controllers[0].thumbstick[1]) < 1e-4f);
+            hostCtrlKey.set_vr_focused(false);
+            const bool ignoredUnfocused = !hostCtrlKey.on_pc_key_for_vr(wDown.vk, true) &&
+                (std::fabs(hostCtrlKey.latest_state().controllers[0].thumbstick[1]) < 1e-4f);
+            hostCtrlKey.stop_session();
+            keyWireOk = stOk && consDown && movedFwd && released && ignoredUnfocused;
+        }
+
+        // Verify 8-byte VrTurnImpulseWirePayload + auto-expiry + focus/dance guards.
+        bool turnWireOk = (sizeof(VrTurnImpulseWirePayload) == 8u);
+        if (turnWireOk) {
+            VrHostController hostCtrlTurn;
+            hostCtrlTurn.configure("", true);
+            const bool stOk = hostCtrlTurn.start_session(VrQualityTier::Light);
+            hostCtrlTurn.set_vr_focused(true);
+            const uint64_t t0 = 10000ULL;
+            const bool turnCons = hostCtrlTurn.on_pc_turn_delta_for_vr(18, 0, t0);
+            const bool turnActive = (hostCtrlTurn.latest_state().controllers[1].thumbstick[0] > 0.6f);
+            VrWasdController tw;
+            tw.set_vr_focused(true);
+            VrControllerState tcs[2]{};
+            tw.on_mouse_turn_delta(-18, t0);
+            tw.apply_to_controllers(tcs, false, t0);
+            const bool leftTurnOk = (tcs[1].thumbstick[0] < -0.6f);
+            tw.apply_to_controllers(tcs, false, t0 + 70ULL);
+            const bool expiredZero = (std::fabs(tcs[1].thumbstick[0]) < 1e-4f);
+            tw.on_mouse_turn_delta(18, t0 + 100ULL);
+            tw.set_dance_lock(true);
+            const bool danceZero = (std::fabs(tw.mouse_turn_x()) < 1e-4f);
+            hostCtrlTurn.set_vr_focused(false);
+            const bool unfocusedIgnored = !hostCtrlTurn.on_pc_turn_delta_for_vr(18, 0, t0 + 20ULL);
+            hostCtrlTurn.stop_session();
+            turnWireOk = stOk && turnCons && turnActive && leftTurnOk && expiredZero && danceZero && unfocusedIgnored;
+        }
+
+        // Verify 2D-compatible keybind pulses (Esc Quick Menu, R Action Menu, V Mic) and C/Z/Space posture offsets.
+        bool desktopBindOk = false;
+        {
+            VrHostController hc;
+            hc.configure("", true);
+            const bool stOk = hc.start_session(VrQualityTier::Light);
+            hc.set_vr_focused(true);
+            const float standY = hc.latest_state().hmdPose[1];
+            const uint64_t t0 = 20000ULL;
+            // Esc tap -> Left B active during 150ms pulse even after immediate release
+            hc.on_pc_key_for_vr(VK_ESCAPE, true, t0);
+            hc.on_pc_key_for_vr(VK_ESCAPE, false, t0 + 10ULL);
+            const bool escActive = (hc.latest_state().controllers[0].buttonsMask & kVrBtnB) != 0u;
+            VrWasdController pw;
+            pw.set_vr_focused(true);
+            VrControllerState pcs[2]{};
+            pw.on_key_event(VK_ESCAPE, true, nullptr, t0);
+            pw.on_key_event(VK_ESCAPE, false, nullptr, t0 + 10ULL);
+            pw.apply_to_controllers(pcs, false, t0 + 100ULL);
+            const bool escHeld100 = (pcs[0].buttonsMask & kVrBtnB) != 0u;
+            pw.apply_to_controllers(pcs, false, t0 + 160ULL);
+            const bool escCleared = (pcs[0].buttonsMask & kVrBtnB) == 0u;
+            // R tap -> Action Menu long-press (Left B sustained at 550ms, cleared at 660ms)
+            pw.on_key_event('R', true, nullptr, t0 + 200ULL);
+            pw.on_key_event('R', false, nullptr, t0 + 210ULL);
+            pw.apply_to_controllers(pcs, false, t0 + 750ULL);
+            const bool rHeld550 = (pcs[0].buttonsMask & kVrBtnB) != 0u;
+            pw.apply_to_controllers(pcs, false, t0 + 860ULL);
+            const bool rCleared = (pcs[0].buttonsMask & kVrBtnB) == 0u;
+            // Holding R past 700ms keeps Left B active until R is released
+            pw.on_key_event('R', true, nullptr, t0 + 900ULL);
+            pw.apply_to_controllers(pcs, false, t0 + 1600ULL);
+            const bool rSustainedHold = (pcs[0].buttonsMask & kVrBtnB) != 0u;
+            pw.on_key_event('R', false, nullptr, t0 + 1610ULL);
+            pw.apply_to_controllers(pcs, false, t0 + 1610ULL);
+            const bool rHoldReleased = (pcs[0].buttonsMask & kVrBtnB) == 0u;
+            // V tap -> Left A active at +100ms and cleared at +160ms
+            pw.on_key_event('V', true, nullptr, t0 + 1700ULL);
+            pw.on_key_event('V', false, nullptr, t0 + 1710ULL);
+            pw.apply_to_controllers(pcs, false, t0 + 1800ULL);
+            const bool vActive = (pcs[0].buttonsMask & kVrBtnA) != 0u;
+            pw.apply_to_controllers(pcs, false, t0 + 1860ULL);
+            const bool vCleared = (pcs[0].buttonsMask & kVrBtnA) == 0u;
+            // C crouch (-0.45m), Z prone (-0.92m), Space stand up (0m)
+            hc.on_pc_key_for_vr('C', true, t0 + 200ULL);
+            const bool crouchOk = std::fabs((standY - hc.latest_state().hmdPose[1]) - 0.45f) < 0.02f;
+            hc.on_pc_key_for_vr('Z', true, t0 + 300ULL);
+            const bool proneOk = std::fabs((standY - hc.latest_state().hmdPose[1]) - 0.92f) < 0.02f;
+            hc.on_pc_key_for_vr(VK_SPACE, true, t0 + 400ULL);
+            const bool standOk = std::fabs(standY - hc.latest_state().hmdPose[1]) < 0.02f;
+            hc.stop_session();
+            desktopBindOk = stOk && escActive && escHeld100 && escCleared &&
+                            rHeld550 && rCleared && rSustainedHold && rHoldReleased &&
+                            vActive && vCleared &&
+                            crouchOk && proneOk && standOk &&
+                            VrHostController::is_vr_hook_vk('R');
+        }
+
+        // Verify Enter -> Left Trigger pulse (Action Menu confirm) and VR text-mode safety.
+        bool menuAnchorAndTextOk = false;
+        {
+            VrWasdController ew;
+            ew.set_vr_focused(true);
+            VrControllerState ecs[2]{};
+            const uint64_t t0 = 30000ULL;
+            ew.on_key_event(VK_RETURN, true, nullptr, t0);
+            ew.on_key_event(VK_RETURN, false, nullptr, t0 + 10ULL);
+            ew.apply_to_controllers(ecs, false, t0 + 100ULL);
+            const bool enterActive = (ecs[0].triggerVal >= 0.99f) &&
+                                     ((ecs[0].buttonsMask & kVrBtnTriggerClick) != 0u);
+            ew.apply_to_controllers(ecs, false, t0 + 160ULL);
+            const bool enterCleared = (std::fabs(ecs[0].triggerVal) < 1e-4f) &&
+                                      ((ecs[0].buttonsMask & kVrBtnTriggerClick) == 0u);
+
+            VrHostController mc;
+            mc.configure("", true);
+            const bool stOk = mc.start_session(VrQualityTier::Light);
+            mc.set_vr_focused(true);
+            // VR Text Mode zeroes WASD immediately and resets on focus loss.
+            mc.on_pc_key_for_vr('W', true, 31000ULL);
+            const bool walkingBefore = (mc.latest_state().controllers[0].thumbstick[1] > 0.55f);
+            mc.set_vr_text_mode(true);
+            const bool textModeOn = mc.is_vr_text_mode();
+            const bool zeroedOnText = (std::fabs(mc.latest_state().controllers[0].thumbstick[1]) < 1e-4f);
+            mc.set_vr_focused(false);
+            const bool textClearedOnBlur = !mc.is_vr_text_mode();
+            mc.stop_session();
+
+            // Posture offset (crouch/prone/jump) shifts both HMD and valid controllers together.
+            bool postureHandsOk = false;
+            {
+                VrHostController pc;
+                pc.configure("", true);
+                if (pc.start_session(VrQualityTier::Light)) {
+                    pc.set_vr_focused(true);
+                    const float hmdPos[3] = { 0.0f, 1.58f, 0.0f };
+                    const float hmdQuat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    pc.update_hmd_pose(1u, hmdPos, hmdQuat, nullptr, nullptr);
+                    VrControllerState lCtrl{};
+                    lCtrl.valid = 1u;
+                    lCtrl.aimPose[1] = 1.25f;
+                    lCtrl.gripPose[1] = 1.25f;
+                    VrControllerState rCtrl = lCtrl;
+                    pc.update_controller_input(0u, lCtrl);
+                    pc.update_controller_input(1u, rCtrl);
+
+                    pc.on_pc_key_for_vr('C', true, 32000ULL);
+                    const auto cState = pc.latest_state();
+                    const bool crouchOk =
+                        (std::fabs(cState.hmdPose[1] - 1.13f) < 0.01f) &&
+                        (std::fabs(cState.controllers[0].aimPose[1] - 0.80f) < 0.01f) &&
+                        (std::fabs(cState.controllers[0].gripPose[1] - 0.80f) < 0.01f) &&
+                        (std::fabs(cState.controllers[1].aimPose[1] - 0.80f) < 0.01f);
+
+                    lCtrl.aimPose[1] = 1.30f;
+                    lCtrl.gripPose[1] = 1.30f;
+                    pc.update_controller_input(0u, lCtrl);
+                    const bool crouchUpdateOk = (std::fabs(pc.latest_state().controllers[0].aimPose[1] - 0.85f) < 0.01f);
+
+                    lCtrl.aimPose[1] = 0.80f;
+                    lCtrl.gripPose[1] = 0.80f;
+                    pc.update_controller_input(0u, lCtrl);
+                    pc.on_pc_key_for_vr('Z', true, 32100ULL);
+                    const bool proneClampOk = (pc.latest_state().controllers[0].aimPose[1] >= 0.039f) &&
+                                              (std::fabs(pc.latest_state().hmdPose[1] - 0.66f) < 0.01f);
+
+                    pc.on_pc_key_for_vr(VK_SPACE, true, 32200ULL);
+                    const auto sState = pc.latest_state();
+                    const bool standOk =
+                        (std::fabs(sState.hmdPose[1] - 1.58f) < 0.01f) &&
+                        (std::fabs(sState.controllers[0].aimPose[1] - 0.80f) < 0.01f);
+                    pc.stop_session();
+                    postureHandsOk = crouchOk && crouchUpdateOk && proneClampOk && standOk;
+                }
+            }
+
+            menuAnchorAndTextOk = enterActive && enterCleared &&
+                                  VrHostController::is_vr_hook_vk(VK_RETURN) &&
+                                  stOk && walkingBefore && textModeOn && zeroedOnText && textClearedOnBlur &&
+                                  postureHandsOk;
+        }
+        keyWireOk = keyWireOk && turnWireOk && desktopBindOk && menuAnchorAndTextOk;
+
+        VrCompactBone cb{};
+        vr_pack_compact_bone(in26[3], cb);
+        VrBonePose ub{};
+        vr_unpack_compact_bone(cb, ub);
+        const bool compactOk = (sizeof(VrHandSkeletonWirePayload) == 396u) &&
+                               (std::fabs(ub.pos[0] - in26[3].pos[0]) < 0.002f);
+
+        const VrStateSlot defSlot = vr_make_default_state_slot();
+        const bool safeMicDefaultOk = (defSlot.sessionFlags.micMuted == 1u);
+
+        // Verify VrHostController mic-mute sink gates XrAudioTapRegistry cleanly across session lifecycle.
+        bool micGateOk = false;
+        {
+            XrAudioTapRegistry::set_vr_mic_muted(false);
+            VrHostController hostCtrl;
+            hostCtrl.configure("", true);
+            hostCtrl.set_mic_mute_sink([](bool muted) {
+                XrAudioTapRegistry::set_vr_mic_muted(muted);
+            });
+            const bool beforeOk = !XrAudioTapRegistry::is_vr_mic_muted();
+            const bool started = hostCtrl.start_session(VrQualityTier::Light);
+            const bool onStartOk = started && XrAudioTapRegistry::is_vr_mic_muted();
+            const bool keyConsumed = hostCtrl.on_pc_key_for_vr('M', true);
+            const bool afterToggleOk = keyConsumed && !XrAudioTapRegistry::is_vr_mic_muted();
+            hostCtrl.set_mic_muted(true);
+            const bool reMutedOk = XrAudioTapRegistry::is_vr_mic_muted();
+            hostCtrl.stop_session();
+            const bool afterStopOk = !XrAudioTapRegistry::is_vr_mic_muted();
+            micGateOk = beforeOk && onStartOk && afterToggleOk && reMutedOk && afterStopOk;
+        }
+
+        // Verify Touch tip offset/origin math and non-overlapping touch bitmask flags.
+        bool touchCtrlOk = false;
+        {
+            const VrQuat qTip = vr_touch_tip_offset();
+            const VrVec3 tipFwd = vr_quat_rotate(qTip, { 0.0f, 0.0f, -1.0f });
+            const float expRad = 37.4f * 3.14159265f / 180.0f;
+            const bool tipDirOk =
+                std::fabs(tipFwd.x) < 1e-4f &&
+                std::fabs(tipFwd.y + std::sin(expRad)) < 1e-4f &&
+                std::fabs(tipFwd.z + std::cos(expRad)) < 1e-4f;
+            const VrQuat aimQ = vr_quat_normalize({ 0.1f, -0.25f, 0.05f, 0.96f });
+            const VrQuat rawQ = vr_quat_normalize(vr_quat_mul(aimQ, vr_quat_conj(qTip)));
+            const VrQuat recAim = vr_quat_normalize(vr_quat_mul(rawQ, qTip));
+            const float dotAim = std::fabs(recAim.x * aimQ.x + recAim.y * aimQ.y + recAim.z * aimQ.z + recAim.w * aimQ.w);
+            const VrVec3 origL = vr_touch_tip_origin(false);
+            const VrVec3 origR = vr_touch_tip_origin(true);
+            const bool mirrorOk = std::fabs(origL.x + origR.x) < 1e-6f &&
+                                  std::fabs(origL.y - origR.y) < 1e-6f &&
+                                  std::fabs(origL.z - origR.z) < 1e-6f;
+            const VrVec3 aimPos{ 0.3f, 1.2f, -0.4f };
+            const VrVec3 tipOffR = vr_quat_rotate(rawQ, origR);
+            const VrVec3 rawPos{ aimPos.x - tipOffR.x, aimPos.y - tipOffR.y, aimPos.z - tipOffR.z };
+            const VrVec3 recTip{ rawPos.x + tipOffR.x, rawPos.y + tipOffR.y, rawPos.z + tipOffR.z };
+            const bool posOk = std::fabs(recTip.x - aimPos.x) < 1e-5f &&
+                               std::fabs(recTip.y - aimPos.y) < 1e-5f &&
+                               std::fabs(recTip.z - aimPos.z) < 1e-5f;
+            const uint32_t touchBits = kVrBtnTriggerTouch | kVrBtnGripTouch | kVrBtnThumbTouch | kVrBtnTouchValid;
+            const uint32_t btnBits = kVrBtnTriggerClick | kVrBtnGripClick | kVrBtnThumbstickClick | kVrBtnA | kVrBtnB | kVrBtnSystem | kVrBtnMenu;
+            const bool bitsOk = ((touchBits & btnBits) == 0u) && ((touchBits & 0x3Fu) == 0u);
+            touchCtrlOk = tipDirOk && (std::fabs(dotAim - 1.0f) < 1e-5f) && mirrorOk && posOk && bitsOk;
+        }
+
+        // Verify generation-guarded stop_session ignores stale stream disconnects.
+        bool sessionGenOk = false;
+        {
+            VrHostController gc;
+            gc.configure("", true);
+            uint64_t gen1 = 0ULL, gen2 = 0ULL;
+            const bool s1 = gc.start_session(VrQualityTier::Light, &gen1);
+            const bool s2 = gc.start_session(VrQualityTier::Light, &gen2);
+            gc.set_vr_focused(true);
+            gc.stop_session(gen1);
+            const bool keptAlive = gc.on_pc_key_for_vr('W', true, 40000ULL) &&
+                                   (gc.latest_state().controllers[0].thumbstick[1] > 0.55f);
+            gc.stop_session(gen2);
+            const bool stoppedCurrent = !gc.on_pc_key_for_vr('W', true, 40010ULL);
+            sessionGenOk = s1 && s2 && (gen2 > gen1) && keptAlive && stoppedCurrent;
+        }
+
+        // Verify Tab double-tap Main Menu waveform and wide-FOV overscan constant.
+        bool tabDoubleTapOk = false;
+        {
+            VrWasdController tw;
+            tw.set_vr_focused(true);
+            VrControllerState tcs[2]{};
+            const uint64_t t0 = 50000ULL;
+            tw.on_key_event(VK_TAB, true, nullptr, t0);
+            tw.on_key_event(VK_TAB, false, nullptr, t0 + 10ULL);
+            tw.apply_to_controllers(tcs, false, t0 + 40ULL);
+            const bool tap1 = (tcs[0].buttonsMask & kVrBtnB) != 0u;
+            tw.apply_to_controllers(tcs, false, t0 + 120ULL);
+            const bool gap = (tcs[0].buttonsMask & kVrBtnB) == 0u;
+            tw.apply_to_controllers(tcs, false, t0 + 200ULL);
+            const bool tap2 = (tcs[0].buttonsMask & kVrBtnB) != 0u;
+            tw.apply_to_controllers(tcs, false, t0 + 270ULL);
+            const bool done = (tcs[0].buttonsMask & kVrBtnB) == 0u;
+            const bool overscanOk = (std::fabs(vr_quality_tier_spec(VrQualityTier::Standard).overscanScale - 1.12f) < 1e-4f);
+            const bool rawPoseFlagOk = ((kVrBoneFlagRawPose & (kVrBoneFlagBonesValid | kVrBoneFlagSystemRayValid)) == 0u);
+            tabDoubleTapOk = tap1 && gap && tap2 && done && overscanOk && rawPoseFlagOk;
+        }
+
+        // Verify 20-angle wire pack/unpack, exact 31-bone reconstruction, and inward curl sign.
+        bool fingerSkelOk = false;
+        {
+            const uint32_t allFlags = kVrBoneFlagBonesValid | kVrBoneFlagSystemRayValid | kVrBoneFlagRawPose;
+            const bool flagOk = ((kVrBoneFlagFingerAngles & allFlags) == 0u);
+            VrHandFingerAngles src{};
+            src.thumbTuckDeg = 18.5f;
+            src.thumbOpposeDeg = 24.2f;
+            src.thumbCurl1Deg = 31.0f;
+            src.thumbCurl2Deg = 42.7f;
+            for (int f = 0; f < 4; ++f) {
+                src.curlDeg[f][0] = 10.0f + f * 12.0f;
+                src.curlDeg[f][1] = 20.0f + f * 8.0f;
+                src.curlDeg[f][2] = 15.0f + f * 6.0f;
+                src.splayDeg[f] = -8.0f + f * 5.0f;
+            }
+            VrCompactBone packed[4]{};
+            vr_pack_finger_angles(src, packed);
+            VrHandFingerAngles dst{};
+            vr_unpack_finger_angles(packed, dst);
+            bool rtOk = std::fabs(dst.thumbTuckDeg - src.thumbTuckDeg) < 0.15f &&
+                        std::fabs(dst.thumbOpposeDeg - src.thumbOpposeDeg) < 0.15f &&
+                        std::fabs(dst.thumbCurl1Deg - src.thumbCurl1Deg) < 0.15f &&
+                        std::fabs(dst.thumbCurl2Deg - src.thumbCurl2Deg) < 0.15f;
+            for (int f = 0; f < 4; ++f) {
+                for (int j = 0; j < 3; ++j) {
+                    rtOk = rtOk && (std::fabs(dst.curlDeg[f][j] - src.curlDeg[f][j]) < 0.15f);
+                }
+                rtOk = rtOk && (std::fabs(dst.splayDeg[f] - src.splayDeg[f]) < 0.15f);
+            }
+
+            bool bothHandsOk = true;
+            for (int side = 0; side < 2; ++side) {
+                const bool isR = (side == 1);
+                VrHandFingerAngles flat{};
+                VrHandFingerAngles curled{};
+                curled.curlDeg[0][0] = 70.0f;
+                curled.curlDeg[0][1] = 70.0f;
+                curled.curlDeg[0][2] = 70.0f;
+                VrBonePose bFlat[kVrOpenVrBoneCount]{};
+                VrBonePose bCurled[kVrOpenVrBoneCount]{};
+                vr_build_31_skeleton_from_angles(flat, isR, bFlat);
+                vr_build_31_skeleton_from_angles(curled, isR, bCurled);
+                for (uint32_t i = 0u; i < kVrOpenVrBoneCount; ++i) {
+                    const float qn = std::sqrt(
+                        bFlat[i].quat[0] * bFlat[i].quat[0] + bFlat[i].quat[1] * bFlat[i].quat[1] +
+                        bFlat[i].quat[2] * bFlat[i].quat[2] + bFlat[i].quat[3] * bFlat[i].quat[3]);
+                    if (!std::isfinite(qn) || std::fabs(qn - 1.0f) > 1e-4f) bothHandsOk = false;
+                }
+                // Check exact DIP-matched aux[27] FK for index finger
+                static constexpr uint32_t kP[26] = { 0,0, 1,2,3,4, 1,6,7,8,9, 1,11,12,13,14, 1,16,17,18,19, 1,21,22,23,24 };
+                VrVec3 wp[26]{};
+                VrQuat wq[26]{};
+                wq[0] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                for (uint32_t i = 1u; i < 26u; ++i) {
+                    const uint32_t p = kP[i];
+                    const VrVec3 rp = vr_quat_rotate(wq[p], { bCurled[i].pos[0], bCurled[i].pos[1], bCurled[i].pos[2] });
+                    wp[i] = { wp[p].x + rp.x, wp[p].y + rp.y, wp[p].z + rp.z };
+                    wq[i] = vr_quat_normalize(vr_quat_mul(wq[p], { bCurled[i].quat[0], bCurled[i].quat[1], bCurled[i].quat[2], bCurled[i].quat[3] }));
+                }
+                static constexpr uint32_t kAuxD[5] = { 4u, 9u, 14u, 19u, 24u };
+                for (uint32_t f = 0u; f < 5u; ++f) {
+                    const uint32_t d = kAuxD[f];
+                    const float err = std::fabs(bCurled[26u + f].pos[0] - wp[d].x) +
+                                      std::fabs(bCurled[26u + f].pos[1] - wp[d].y) +
+                                      std::fabs(bCurled[26u + f].pos[2] - wp[d].z);
+                    if (err > 1e-4f) bothHandsOk = false;
+                }
+                // Verify curling index moves aux[27] inward toward the palm axis of wrist bone [1].
+                const VrVec3 palmDir = vr_quat_rotate(
+                    { bFlat[1].quat[0], bFlat[1].quat[1], bFlat[1].quat[2], bFlat[1].quat[3] },
+                    { isR ? 1.0f : -1.0f, 0.0f, 0.0f });
+                const VrVec3 delta{
+                    bCurled[27].pos[0] - bFlat[27].pos[0],
+                    bCurled[27].pos[1] - bFlat[27].pos[1],
+                    bCurled[27].pos[2] - bFlat[27].pos[2]
+                };
+                const float palmProj = delta.x * palmDir.x + delta.y * palmDir.y + delta.z * palmDir.z;
+                if (!(palmProj > 0.02f)) bothHandsOk = false;
+            }
+            fingerSkelOk = flagOk && rtOk && bothHandsOk;
+        }
+
+        // Verify Medium-Integrity VR IPC security descriptor, exe-dir resolver, and 0.05f luminance clamp.
+        bool ipcHardeningAndLumOk = false;
+        {
+            VrScopedIpcSecurity vrSec;
+            const bool secOk = vrSec.valid && vrSec.sa.lpSecurityDescriptor != nullptr;
+            const bool exeDirOk = !SteamVrPathHelper::current_exe_dir().empty();
+            VrHostController lumCtrl;
+            lumCtrl.configure("", true);
+            VrRuntimeConfig lowCfg{};
+            lowCfg.vrLuminance = 0.01f;
+            lumCtrl.update_runtime_config(lowCfg);
+            const bool clampedLowOk = std::fabs(lumCtrl.runtime_config().vrLuminance - 0.05f) < 1e-4f;
+            lowCfg.vrLuminance = 0.08f;
+            lumCtrl.update_runtime_config(lowCfg);
+            const bool keptLowOk = std::fabs(lumCtrl.runtime_config().vrLuminance - 0.08f) < 1e-4f;
+            WAVEFORMATEXTENSIBLE devFmt{}, mixFmt{};
+            build_48k_stereo_pcm16_and_float_formats(devFmt, mixFmt);
+            const bool fmtOk = (devFmt.Format.nSamplesPerSec == 48000u && devFmt.Format.nChannels == 2u &&
+                                devFmt.Format.wBitsPerSample == 16u && !is_waveformat_ieee_float(&devFmt.Format) &&
+                                mixFmt.Format.nSamplesPerSec == 48000u && mixFmt.Format.nChannels == 2u &&
+                                mixFmt.Format.wBitsPerSample == 32u && is_waveformat_ieee_float(&mixFmt.Format));
+            ipcHardeningAndLumOk = secOk && exeDirOk && clampedLowOk && keptLowOk && fmtOk;
+        }
+
+        if (!diagOk || !keysOk || !focusResetOk || !danceOk || !skelOk || !skelParentOk || !mat34Ok || !hookVkOk || !keyWireOk || !compactOk || !safeMicDefaultOk || !micGateOk || !touchCtrlOk || !sessionGenOk || !tabDoubleTapOk || !fingerSkelOk || !ipcHardeningAndLumOk) {
+            std::fprintf(stderr,
+                "FAIL [VrControlsAndLaunch]: diag=%d keys=%d focus=%d dance=%d skel=%d skelP=%d mat34=%d hookVk=%d keyWire=%d compact=%d micDef=%d micGate=%d touchCtrl=%d sessionGen=%d tabDbl=%d fingerSkel=%d ipcLum=%d\n",
+                diagOk ? 1 : 0, keysOk ? 1 : 0, focusResetOk ? 1 : 0, danceOk ? 1 : 0,
+                skelOk ? 1 : 0, skelParentOk ? 1 : 0, mat34Ok ? 1 : 0, hookVkOk ? 1 : 0,
+                keyWireOk ? 1 : 0, compactOk ? 1 : 0, safeMicDefaultOk ? 1 : 0, micGateOk ? 1 : 0,
+                touchCtrlOk ? 1 : 0, sessionGenOk ? 1 : 0, tabDoubleTapOk ? 1 : 0, fingerSkelOk ? 1 : 0,
+                ipcHardeningAndLumOk ? 1 : 0);
+            return 125;
+        }
+        std::printf("PASS [VrControlsAndLaunch]: WASD norm/focus-reset, hook VK guard, remote key wire (4B), dance-lock, mat34->pose, parent-local 26->31 skeleton, compact wire (396B), default mic-mute, and audio gate verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

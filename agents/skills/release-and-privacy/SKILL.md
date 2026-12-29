@@ -54,3 +54,9 @@ Verify:
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
   ```
 - Keep the 10 READMEs (`README.md` and `docs/readme/README.{ja,ko,zh-CN,zh-TW,de,fr,es,pt,ru}.md`) and 10 store listings (`docs/store/listing-{en-US,ja-JP,ko-KR,zh-CN,zh-TW,de-DE,fr-FR,es-ES,pt-BR,ru-RU}.txt`) aligned when shipping user-facing features.
+
+## 5. Branching & Release Strategy (Modified Trunk-Based)
+
+- **Main trunk development**: Avoid long-lived monolithic feature branches. Integrate work onto `main` as small, verified commits or short-lived pull requests, and target all external pull requests at `main`.
+- **Experimental feature flags**: Gate in-progress major features behind default-OFF experimental flags (with zero-interference guards when disabled) so `main` always stays buildable, passes `--self-test`, and remains releasable.
+- **Tag-based releases & on-demand patch branches**: Cut normal releases (`v0.x.y`) directly from verified commits on `main`. Do not maintain a permanent `stable` branch; only create an on-demand `release/v0.x` branch from an existing release tag when an urgent patch must be cherry-picked without shipping newer work on `main`.

@@ -13,6 +13,7 @@ android-xr/local.properties
 *.keystore
 *.exe
 *.obj
+!host-windows/vrdriver/**/*.obj
 *.pdb
 *.ilk
 *.exp
@@ -25,6 +26,7 @@ ar_only_active.json
 keystore.properties
 android-xr/keystore.properties
 .privacy-terms.local
+.cpg.yaml
 *.log
 
 # IDE / OS

@@ -27,6 +27,12 @@ jobs:
           if (-not (Test-Path "host-windows\build\desk2xr-host-arm64.exe")) {
             throw "desk2xr-host-arm64.exe was not produced"
           }
+          if (-not (Test-Path "host-windows\build\driver_desk2xr.dll")) {
+            throw "driver_desk2xr.dll was not produced"
+          }
+          if (-not (Test-Path "host-windows\build\vrdriver\desk2xr\driver.vrdrivermanifest")) {
+            throw "vrdriver/desk2xr/driver.vrdrivermanifest was not staged"
+          }
       - name: Package Windows Release Artifacts
         shell: pwsh
         run: |

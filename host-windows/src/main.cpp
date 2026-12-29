@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
     bool stopServiceFlag = false;
     bool launchUserHostFlag = false;
     bool openLogFlag = false;
+    bool unregisterVrDriverFlag = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -203,6 +204,8 @@ int main(int argc, char** argv) {
             launchUserHostFlag = true;
         } else if (arg == "--open-log") {
             openLogFlag = true;
+        } else if (arg == "--unregister-vr-driver") {
+            unregisterVrDriverFlag = true;
         } else if (arg == "--pin" && i + 1 < argc) {
             pinOverride = argv[++i];
         }
@@ -211,7 +214,7 @@ int main(int argc, char** argv) {
     const bool isNormalHostMode = !(
         serviceFlag || systemAgentFlag || installServiceFlag || launchUserHostFlag ||
         stopServiceFlag || uninstallServiceFlag || installFlag || uninstallFlag ||
-        restoreDisplays || openLogFlag || selfTest || e2eTest
+        restoreDisplays || openLogFlag || unregisterVrDriverFlag || selfTest || e2eTest
     );
     HANDLE singletonMutex = nullptr;
     if (isNormalHostMode) {
@@ -301,6 +304,9 @@ int main(int argc, char** argv) {
         std::wstring logPath = desk2xr::HostLogger::instance().log_path_w();
         std::wstring quoted = L"\"" + logPath + L"\"";
         ShellExecuteW(nullptr, L"open", L"notepad.exe", quoted.c_str(), nullptr, SW_SHOWNORMAL);
+        rc = 0;
+    } else if (unregisterVrDriverFlag) {
+        desk2xr::SteamVrPathHelper::unregister_driver(get_exe_dir());
         rc = 0;
     } else if (e2eTest) {
         rc = desk2xr::run_e2e_test();

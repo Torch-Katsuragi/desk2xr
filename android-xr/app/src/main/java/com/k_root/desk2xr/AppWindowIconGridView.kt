@@ -48,6 +48,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         val taskbarItem: ShellTaskbarItem?,
         val windows: List<WindowItem>,
         val isSecureDesktop: Boolean = false,
+        val isVrSpace: Boolean = false,
     ) {
         val primaryWindow: WindowItem? get() = windows.firstOrNull { !it.minimized } ?: windows.firstOrNull()
         val isPinned: Boolean get() = taskbarItem?.pinned == true || (taskbarItem != null && !taskbarItem.running)
@@ -245,6 +246,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     var onContextMenuAction: ((ContextMenuRequest) -> Unit)? = null
     var onHoverWindowChanged: ((WindowItem?) -> Unit)? = null
     var onSecureDesktopTap: (() -> Unit)? = null
+    var onVrSpaceTap: (() -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var bottomDockInsetPx: Int = 0
@@ -524,6 +526,9 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     private var curAccentColor: Int = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
     private var curSecureDesktopActive: Boolean = false
     private var curSecureDesktopOpen: Boolean = false
+    private var curVrSpaceActive: Boolean = false
+    private var curVrSpaceOpen: Boolean = false
+    private var curVrSpaceAppName: String = ""
     private var lastColumns: Int = -1
     private var lastRenderSig: String = ""
 
@@ -582,6 +587,9 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         curOpenIds = emptySet()
         curSecureDesktopActive = false
         curSecureDesktopOpen = false
+        curVrSpaceActive = false
+        curVrSpaceOpen = false
+        curVrSpaceAppName = ""
         lastRenderSig = ""
         gridContainer.removeAllViews()
     }
@@ -597,6 +605,9 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         taskbarItems: List<ShellTaskbarItem> = emptyList(),
         secureDesktopActive: Boolean = false,
         isSecureDesktopOpen: Boolean = false,
+        vrSpaceActive: Boolean = false,
+        isVrSpaceOpen: Boolean = false,
+        vrSpaceAppName: String = "",
     ) {
         val cols = computeColumns(width)
         val appTbItems = taskbarItems.filter { it.kind == "app" }
@@ -605,6 +616,9 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                 .append('|').append(accentColor).append('|').append(cols)
                 .append('|').append(if (secureDesktopActive) '1' else '0')
                 .append(':').append(if (isSecureDesktopOpen) '1' else '0')
+                .append('|').append(if (vrSpaceActive) '1' else '0')
+                .append(':').append(if (isVrSpaceOpen) '1' else '0')
+                .append(':').append(vrSpaceAppName)
                 .append('|')
             for (tb in appTbItems) {
                 append("tb:").append(tb.appId).append(':').append(tb.name)
@@ -630,7 +644,10 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         curTaskbarItems = appTbItems
         curSecureDesktopActive = secureDesktopActive
         curSecureDesktopOpen = isSecureDesktopOpen
-        curEntries = buildGroupedEntries(windows, appTbItems, secureDesktopActive)
+        curVrSpaceActive = vrSpaceActive
+        curVrSpaceOpen = isVrSpaceOpen
+        curVrSpaceAppName = vrSpaceAppName
+        curEntries = buildGroupedEntries(windows, appTbItems, secureDesktopActive, vrSpaceActive, vrSpaceAppName)
         curOpenIds = openWindowIds
         curAccentColor = accentColor
         if (sig == lastRenderSig && gridContainer.childCount > 0) return
@@ -647,6 +664,8 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         windows: List<WindowItem>,
         appTaskbarItems: List<ShellTaskbarItem>,
         secureDesktopActive: Boolean,
+        vrSpaceActive: Boolean,
+        vrSpaceAppName: String,
     ): List<AppGroupEntry> {
         val dedupedTaskbarItems = ArrayList<ShellTaskbarItem>(appTaskbarItems.size)
         val tbIndexByAppId = HashMap<String, Int>()
@@ -676,7 +695,11 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
 
         val windowsById = windows.associateBy { it.id }
         val consumedWinIds = HashSet<String>()
-        val entries = ArrayList<AppGroupEntry>(dedupedTaskbarItems.size + windows.size + if (secureDesktopActive) 1 else 0)
+        val entries = ArrayList<AppGroupEntry>(
+            dedupedTaskbarItems.size + windows.size +
+                (if (secureDesktopActive) 1 else 0) +
+                (if (vrSpaceActive) 1 else 0)
+        )
 
         if (secureDesktopActive) {
             entries.add(
@@ -686,6 +709,19 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     taskbarItem = null,
                     windows = emptyList(),
                     isSecureDesktop = true,
+                )
+            )
+        }
+
+        if (vrSpaceActive) {
+            val appLabel = vrSpaceAppName.ifBlank { "SteamVR" }
+            entries.add(
+                AppGroupEntry(
+                    groupKey = "__special_vr_space__",
+                    displayLabel = "VR: $appLabel",
+                    taskbarItem = null,
+                    windows = emptyList(),
+                    isVrSpace = true,
                 )
             )
         }
@@ -732,7 +768,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             for (i in entries.indices) {
                 val e = entries[i]
                 val tb = e.taskbarItem ?: continue
-                if (e.isSecureDesktop || e.windows.isNotEmpty() || !tb.running) continue
+                if (e.isSecureDesktop || e.isVrSpace || e.windows.isNotEmpty() || !tb.running) continue
                 val tbLabelKey = normalizeAppMatchKey(e.displayLabel)
                 val tbNameKey = normalizeAppMatchKey(tb.name)
                 val isMatch = (winKey.length >= 2 && (tbLabelKey == winKey || tbNameKey == winKey)) ||
@@ -1026,6 +1062,15 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     ImageView(context).apply {
                         scaleType = ImageView.ScaleType.FIT_CENTER
                         setImageDrawable(buildSecureDesktopBadgeDrawable(badgeTint))
+                    },
+                    LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
+                )
+            } else if (entry.isVrSpace) {
+                val badgeTint = if (curVrSpaceOpen) curAccentColor else Color.parseColor("#38BDF8")
+                headerRow.addView(
+                    ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setImageDrawable(buildVrHeadsetBadgeDrawable(badgeTint))
                     },
                     LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
                 )
@@ -1717,30 +1762,118 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
 
+    private fun buildVrHeadsetBadgeDrawable(tintColor: Int): Drawable =
+        object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = tintColor
+                style = Paint.Style.FILL
+            }
+            private val cutoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#1A1E28")
+                style = Paint.Style.FILL
+            }
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                if (w <= 0f || h <= 0f) return
+                val u = minOf(w, h) / 48f
+                val ox = b.left + (w - 48f * u) * 0.5f
+                val oy = b.top + (h - 48f * u) * 0.5f
+
+                // Side head-strap bars
+                val leftStrap = RectF(ox + 3f * u, oy + 19f * u, ox + 7.5f * u, oy + 29f * u)
+                val rightStrap = RectF(ox + 40.5f * u, oy + 19f * u, ox + 45f * u, oy + 29f * u)
+                canvas.drawRoundRect(leftStrap, 1.6f * u, 1.6f * u, fillPaint)
+                canvas.drawRoundRect(rightStrap, 1.6f * u, 1.6f * u, fillPaint)
+
+                // Visor silhouette with nose-bridge arch
+                val visor = Path().apply {
+                    moveTo(ox + 13f * u, oy + 13f * u)
+                    lineTo(ox + 35f * u, oy + 13f * u)
+                    quadTo(ox + 40f * u, oy + 13f * u, ox + 40f * u, oy + 18f * u)
+                    lineTo(ox + 40f * u, oy + 30f * u)
+                    quadTo(ox + 40f * u, oy + 35f * u, ox + 35f * u, oy + 35f * u)
+                    lineTo(ox + 29f * u, oy + 35f * u)
+                    cubicTo(
+                        ox + 26.5f * u, oy + 35f * u,
+                        ox + 25.5f * u, oy + 29.5f * u,
+                        ox + 24f * u, oy + 29.5f * u
+                    )
+                    cubicTo(
+                        ox + 22.5f * u, oy + 29.5f * u,
+                        ox + 21.5f * u, oy + 35f * u,
+                        ox + 19f * u, oy + 35f * u
+                    )
+                    lineTo(ox + 13f * u, oy + 35f * u)
+                    quadTo(ox + 8f * u, oy + 35f * u, ox + 8f * u, oy + 30f * u)
+                    lineTo(ox + 8f * u, oy + 18f * u)
+                    quadTo(ox + 8f * u, oy + 13f * u, ox + 13f * u, oy + 13f * u)
+                    close()
+                }
+                canvas.drawPath(visor, fillPaint)
+
+                // Dual lens cutouts
+                val leftLens = RectF(ox + 12.2f * u, oy + 18.2f * u, ox + 21.8f * u, oy + 27.6f * u)
+                val rightLens = RectF(ox + 26.2f * u, oy + 18.2f * u, ox + 35.8f * u, oy + 27.6f * u)
+                canvas.drawRoundRect(leftLens, 4.2f * u, 4.2f * u, cutoutPaint)
+                canvas.drawRoundRect(rightLens, 4.2f * u, 4.2f * u, cutoutPaint)
+
+                // Subtle specular dots inside each lens
+                canvas.drawCircle(ox + 15.6f * u, oy + 21.6f * u, 1.5f * u, fillPaint)
+                canvas.drawCircle(ox + 29.6f * u, oy + 21.6f * u, 1.5f * u, fillPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                fillPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+
     private fun buildAppGroupTile(entry: AppGroupEntry): FrameLayout {
         val isSec = entry.isSecureDesktop
-        val anyOpen = if (isSec) curSecureDesktopOpen else entry.windows.any { it.id in curOpenIds }
-        val allMinimized = !isSec && entry.windows.isNotEmpty() && entry.windows.all { it.minimized }
-        val isMulti = !isSec && entry.windows.size >= 2
+        val isVr = entry.isVrSpace
+        val isSpecial = isSec || isVr
+        val anyOpen = when {
+            isSec -> curSecureDesktopOpen
+            isVr -> curVrSpaceOpen
+            else -> entry.windows.any { it.id in curOpenIds }
+        }
+        val allMinimized = !isSpecial && entry.windows.isNotEmpty() && entry.windows.all { it.minimized }
+        val isMulti = !isSpecial && entry.windows.size >= 2
         val density = resources.displayMetrics.density
         val baseFill = Color.parseColor(
             when {
                 isSec && !anyOpen -> "#2A2116"
+                isVr && !anyOpen -> "#132333"
                 anyOpen -> "#262D3D"
                 else -> "#16181E"
             }
         )
         val hoverFill = Color.parseColor(
-            if (isSec && !anyOpen) "#3A2D1C" else "#2B3242"
+            when {
+                isSec && !anyOpen -> "#3A2D1C"
+                isVr && !anyOpen -> "#1B334B"
+                else -> "#2B3242"
+            }
         )
         val idleStroke = when {
             anyOpen -> curAccentColor
             isSec -> Color.parseColor("#F59E0B")
+            isVr -> Color.parseColor("#38BDF8")
             else -> Color.parseColor("#E6ECF5")
         }
         val hoverStroke = when {
             anyOpen -> curAccentColor
             isSec -> Color.parseColor("#FCD34D")
+            isVr -> Color.parseColor("#7DD3FC")
             else -> Color.parseColor("#FFFFFF")
         }
         val closedStrokePx = max(2, (1.25f * density + 0.5f).toInt())
@@ -1771,6 +1904,15 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                 ImageView(context).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
                     setImageDrawable(buildSecureDesktopBadgeDrawable(iconTint))
+                    layoutParams = LayoutParams(dp(44), dp(44), Gravity.CENTER)
+                }
+            )
+        } else if (isVr) {
+            val iconTint = if (anyOpen) curAccentColor else Color.parseColor("#38BDF8")
+            tile.addView(
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageDrawable(buildVrHeadsetBadgeDrawable(iconTint))
                     layoutParams = LayoutParams(dp(44), dp(44), Gravity.CENTER)
                 }
             )
@@ -1855,10 +1997,11 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             )
         }
 
-        if (isSec || entry.isRunning) {
+        if (isSpecial || entry.isRunning) {
             val mainPillColor = when {
                 anyOpen -> curAccentColor
                 isSec -> Color.parseColor("#F59E0B")
+                isVr -> Color.parseColor("#38BDF8")
                 else -> Color.parseColor("#E6ECF5")
             }
             if (isMulti) {
@@ -1906,7 +2049,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                         }
                     },
                     LayoutParams(
-                        dp(if (anyOpen) 20 else if (isSec) 16 else 14),
+                        dp(if (anyOpen) 20 else if (isSpecial) 16 else 14),
                         dp(3),
                         Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                     ).apply {
@@ -1962,6 +2105,10 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     hideHoverPreviewImmediate()
                     onSecureDesktopTap?.invoke()
                 }
+                isVr -> {
+                    hideHoverPreviewImmediate()
+                    onVrSpaceTap?.invoke()
+                }
                 entry.windows.isEmpty() -> {
                     hideHoverPreviewImmediate()
                     entry.taskbarItem?.let { onPinnedTaskbarAppTap?.invoke(it) }
@@ -1985,7 +2132,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             }
         }
         tile.setOnLongClickListener {
-            if (isSec) return@setOnLongClickListener true
+            if (isSpecial) return@setOnLongClickListener true
             showContextMenuForGroup(tile, entry, getCachedIconForGroup(curHostKey, entry))
             true
         }
@@ -1993,7 +2140,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
                 (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
             ) {
-                if (!isSec) {
+                if (!isSpecial) {
                     showContextMenuForGroup(tile, entry, getCachedIconForGroup(curHostKey, entry))
                 }
                 return@setOnTouchListener true

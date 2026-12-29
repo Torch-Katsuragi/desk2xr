@@ -799,6 +799,33 @@ internal fun LauncherActivity.toggleSecureDesktopWindowFromAppsTab() {
     }
 }
 
+internal fun LauncherActivity.toggleVrSpaceFromAppsTab() {
+    val h = currentHost ?: return
+    val hKey = currentHostKey()
+    val ip = lastConnectedIp.ifEmpty { h.ip }
+    if (ip.isEmpty()) return
+    if (FullSpaceSessionController.isPcvrSessionActiveForHost(hKey, ip)) {
+        markVrPromptDismissedForHost(hKey)
+        FullSpaceSessionController.stopPcvrSession()
+        refreshVrTileInAppGrid()
+        return
+    }
+    val tok = currentToken().orEmpty()
+    if (tok.isEmpty()) return
+    MonitorControlPrefs.setExperimentalPcvrEnabled(this, true)
+    MonitorControlPrefs.setPcvrMicMuted(this, true)
+    FullSpaceSessionController.startPcvrSession(
+        act = this,
+        hostIp = ip,
+        hostPort = h.port,
+        authToken = tok,
+        isUsbWired = h.isUsbWired || ip == "127.0.0.1",
+        testPattern = false,
+        hostKey = hKey,
+    )
+    refreshVrTileInAppGrid()
+}
+
 internal fun LauncherActivity.armShellAppAutoOpenWatch(
     hostKey: String,
     forceOpenEvenWithMonitor: Boolean = false,

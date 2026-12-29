@@ -402,12 +402,17 @@ object StreamWindowRegistry {
     fun notifyNonStreamWindowFocused() {
         lastInteractedUri = ""
         isEmbeddedShellKeyboardActive = false
+        val onMain = Looper.myLooper() == Looper.getMainLooper()
         for (ref in active.values) {
             val act = ref.get() ?: continue
             if (isAlive(act)) {
-                mainHandler.post {
-                    if (isAlive(act)) {
-                        act.pushWindowFocusState(forceUnfocused = true)
+                if (onMain) {
+                    act.pushWindowFocusState(forceUnfocused = true)
+                } else {
+                    mainHandler.post {
+                        if (isAlive(act)) {
+                            act.pushWindowFocusState(forceUnfocused = true)
+                        }
                     }
                 }
             }
@@ -637,6 +642,48 @@ object StreamWindowRegistry {
 
     fun notifyMultiPcBorderChanged() {
         notifyListeners()
+    }
+
+    fun applyHostOpacity(hostKey: String, alpha: Float) {
+        if (hostKey.isEmpty()) return
+        val clamped = alpha.coerceIn(0.05f, 1.0f)
+        for (ref in active.values) {
+            val s = ref.get() ?: continue
+            if (isAlive(s) && !s.isFullSpacePanel && s.hostKeyForRegistry() == hostKey) {
+                mainHandler.post {
+                    if (isAlive(s)) s.applyHomeWindowOpacity(clamped)
+                }
+            }
+        }
+    }
+
+    fun setHostHidden(hostKey: String, hidden: Boolean, showAlpha: Float) {
+        if (hostKey.isEmpty()) return
+        val clamped = showAlpha.coerceIn(0.05f, 1.0f)
+        for (ref in active.values) {
+            val s = ref.get() ?: continue
+            if (isAlive(s) && !s.isFullSpacePanel && s.hostKeyForRegistry() == hostKey) {
+                mainHandler.post {
+                    if (isAlive(s)) s.applyHomeWindowHidden(hidden, clamped)
+                }
+            }
+        }
+    }
+
+    fun currentFocusedHostPair(): Pair<String, String>? {
+        val last = active[lastInteractedUri]?.get()
+        if (last != null && isAlive(last)) {
+            val hk = last.hostKeyForRegistry()
+            if (hk.isNotEmpty()) return hk to last.params.hostName.ifBlank { last.params.ip }
+        }
+        for (ref in active.values) {
+            val s = ref.get() ?: continue
+            if (isAlive(s) && s.isEffectiveWindowFocused) {
+                val hk = s.hostKeyForRegistry()
+                if (hk.isNotEmpty()) return hk to s.params.hostName.ifBlank { s.params.ip }
+            }
+        }
+        return null
     }
 
     fun broadcastWinHInterceptSetting(enabled: Boolean) {

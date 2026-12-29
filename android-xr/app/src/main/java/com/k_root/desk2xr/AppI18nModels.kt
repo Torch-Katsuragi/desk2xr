@@ -47,21 +47,23 @@ class HandGestureSettingsStrings(
     val palmBarAddLeftBtn: String = "+ Left",
     val palmBarAddRightBtn: String = "+ Right",
     val palmBarResetTitle: String = "Reset to Default Layout",
-    val palmBarResetSummary: String = "Group Move • Presets • [Home] • Start • Speaker",
+    val palmBarResetSummary: String = "Home • Presets • [Hide All] • Start • Speaker",
     val palmActLauncher: String = "Home Panel",
     val palmActPresets: String = "Presets",
     val palmActStartMenu: String = "Start / OS Launcher",
-    val palmActGroupMove: String = "Group Move",
+    val palmActStashMonitors: String = "Stash / Restore All Monitors",
     val palmActSpeakerMute: String = "Speaker Mute",
     val palmActMicMute: String = "Mic Mute",
     val palmActFollow: String = "Follow Mode",
     val palmActHomeSpace: String = "Return to Home Space",
     val palmActSoftKb: String = "XR Keyboard",
+    val palmActControlCenter: String = "Control Center",
     val palmHudHome: String = "Home",
     val palmHudHide: String = "Hide",
     val palmHudPresets: String = "Presets",
     val palmHudStart: String = "Start",
-    val palmHudGroupMove: String = "Group Move",
+    val palmHudStashMonitors: String = "Hide All",
+    val palmHudRestoreMonitors: String = "Restore",
     val palmHudMute: String = "Mute",
     val palmHudUnmute: String = "Unmute",
     val palmHudMicOff: String = "Mic Off",
@@ -69,6 +71,7 @@ class HandGestureSettingsStrings(
     val palmHudKeyboard: String = "Keyboard",
     val palmHudFollow: String = "Follow",
     val palmHudHomeSpace: String = "Home Space",
+    val palmHudControlCenter: String = "Control",
 )
 
 class NotificationRelaySettingsStrings(
@@ -209,6 +212,7 @@ class SetupWizardStrings(
     val quickAdjustGuideHint: String = "↔ Drag / Wheel",
     val sidebarFullSpaceOffBtn: String = "Full Space: OFF",
     val sidebarFullSpaceOnBtn: String = "Full Space: ON",
+    val sidebarControlCenterBtn: String = "Control Center",
     val xrChromeMonitorSettings: String = "Monitor settings",
     val xrChromeAppSettings: String = "App settings",
     val xrChromeDisableSpatialAudio: String = "Disable spatial audio",
@@ -1121,6 +1125,7 @@ class AppStrings(
     val sidebarXrViewOffBtn: String get() = settingsExtra.setupExtra.sidebarXrViewOffBtn
     val sidebarFullSpaceOffBtn: String get() = settingsExtra.setupExtra.sidebarFullSpaceOffBtn
     val sidebarFullSpaceOnBtn: String get() = settingsExtra.setupExtra.sidebarFullSpaceOnBtn
+    val sidebarControlCenterBtn: String get() = settingsExtra.setupExtra.sidebarControlCenterBtn
     val xrChromeMonitorSettings: String get() = settingsExtra.setupExtra.xrChromeMonitorSettings
     val xrChromeAppSettings: String get() = settingsExtra.setupExtra.xrChromeAppSettings
     val xrChromeDisableSpatialAudio: String get() = settingsExtra.setupExtra.xrChromeDisableSpatialAudio

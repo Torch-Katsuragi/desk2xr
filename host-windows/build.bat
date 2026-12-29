@@ -55,6 +55,7 @@ if errorlevel 1 (
 set "CL_COMMON=/nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" /I"%~dp0..\host-common""
 set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib shlwapi.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib cfgmgr32.lib wtsapi32.lib userenv.lib windowscodecs.lib"
 set "VCAM_LIBS=mfplat.lib mf.lib mfuuid.lib strmiids.lib windowsapp.lib ole32.lib advapi32.lib"
+set "VR_LIBS=d3d11.lib dxgi.lib advapi32.lib"
 set "LINK_COMMON=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /PDBALTPATH:%%_PDB%%"
 
 set "ARM64_ERR=0"
@@ -80,6 +81,21 @@ if errorlevel 1 (
 )
 cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /LD /DWIN32_LEAN_AND_MEAN /I"%~dp0src" "%~dp0src\vcam_source_dll.cpp" /Fe:"desk2xr-vcam.dll" %VCAM_LIBS% /link /DEF:"%~dp0src\vcam_source.def" /PDBALTPATH:%%_PDB%%
 set "X64_ERR=%errorlevel%"
+if "%X64_ERR%"=="0" (
+    cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /LD /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" /I"%~dp0third_party\openvr" "%~dp0src\vr_driver_dll.cpp" /Fe:"driver_desk2xr.dll" %VR_LIBS% /link /DEF:"%~dp0src\vr_driver.def" /PDBALTPATH:%%_PDB%%
+    set "X64_ERR=%errorlevel%"
+)
+if "%X64_ERR%"=="0" (
+    if not exist "vrdriver\desk2xr\bin\win64" mkdir "vrdriver\desk2xr\bin\win64"
+    if not exist "vrdriver\desk2xr\resources\settings" mkdir "vrdriver\desk2xr\resources\settings"
+    if not exist "vrdriver\desk2xr\resources\rendermodels\desk2xr_hand" mkdir "vrdriver\desk2xr\resources\rendermodels\desk2xr_hand"
+    copy /y "driver_desk2xr.dll" "vrdriver\desk2xr\bin\win64\driver_desk2xr.dll" >nul
+    copy /y "%~dp0vrdriver\driver.vrdrivermanifest" "vrdriver\desk2xr\driver.vrdrivermanifest" >nul
+    copy /y "%~dp0vrdriver\resources\settings\default.vrsettings" "vrdriver\desk2xr\resources\settings\default.vrsettings" >nul
+    copy /y "%~dp0vrdriver\resources\rendermodels\desk2xr_hand\desk2xr_hand.obj" "vrdriver\desk2xr\resources\rendermodels\desk2xr_hand\desk2xr_hand.obj" >nul
+    copy /y "%~dp0vrdriver\resources\rendermodels\desk2xr_hand\desk2xr_hand.json" "vrdriver\desk2xr\resources\rendermodels\desk2xr_hand\desk2xr_hand.json" >nul
+    set "X64_ERR=%errorlevel%"
+)
 endlocal & set "ERR=%X64_ERR%"
 if not "%ERR%"=="0" (
     popd

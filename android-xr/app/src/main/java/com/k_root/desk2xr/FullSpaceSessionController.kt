@@ -5,17 +5,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.Gravity
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PointerIcon
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -435,6 +442,41 @@ object FullSpaceSessionController {
 
     @Volatile
     private var arDevice: ArDevice? = null
+    private var pcvrPromptEntity: PanelEntity? = null
+    private var pcvrHomePromptDialog: AlertDialog? = null
+    private var pcvrPromptHostKey: String = ""
+    private var pcvrPromptOnDismissed: ((String) -> Unit)? = null
+    private val hostOpacityByKey = ConcurrentHashMap<String, Float>()
+    private val hiddenHostKeys = ConcurrentHashMap.newKeySet<String>()
+    private val zeroedOpacityHostKeys = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var vrOpacityZeroedBySlider: Boolean = false
+    private var pcvrPendingStartRunnable: Runnable? = null
+    private var pcvrFocusLoopRunnable: Runnable? = null
+    private var pcvrLast2dActiveUptimeMs: Long = 0L
+    private var pcvrLastVrFocusedState: Boolean = true
+    private var pcvrVrTextMode: Boolean = false
+    private var pcvrVrHostKey: String = ""
+    private var pcvrVrHostIp: String = ""
+    private var pcvrVrHostPort: Int = 0
+    private var pcvrVrAuthToken: String = ""
+    private var pcvrVrHostName: String = ""
+    @Volatile
+    private var pcvrSurfaceHovered: Boolean = false
+    @Volatile
+    private var last2dPanelHoverUptimeMs: Long = 0L
+    private val pcvrHiddenPanelUris = LinkedHashSet<String>()
+    private var pcvrHidLauncherPanel = false
+    private var pcvrPanelsVisibleInVr = true
+    private val stashedMonitorUris = LinkedHashSet<String>()
+    private var stashedLauncherWasVisible = false
+    private var monitorsStashed = false
+
+    @Volatile
+    private var latestLeftHandState: androidx.xr.arcore.Hand.State? = null
+
+    @Volatile
+    private var latestRightHandState: androidx.xr.arcore.Hand.State? = null
 
     @Volatile
     private var headTrackingConfigured = false
@@ -468,6 +510,7 @@ object FullSpaceSessionController {
     private val rightHandDetector = FullSpaceHandGestureDetector()
     private val palmGestureDetector = FullSpacePalmGestureDetector()
     private var palmHudController: FullSpacePalmHudController? = null
+    private var vrStickGuideController: FullSpaceVrStickGuideController? = null
 
     @Volatile
     private var activeHandHoveredSession: WeakReference<StreamPanelSession>? = null
@@ -660,6 +703,15 @@ object FullSpaceSessionController {
             val nowMs = SystemClock.uptimeMillis()
 
             for ((_, entry) in panels.entries) {
+                val isHidden = !runCatching { entry.entity.isEnabled() }.getOrDefault(true)
+                if (isHidden) {
+                    entry.offViewSinceMs = nowMs
+                    if (entry.lastFpsCapSent != 5) {
+                        entry.lastFpsCapSent = 5
+                        entry.streamSession.setDynamicHostFpsCap(5)
+                    }
+                    continue
+                }
                 if (!throttleOn || headPose == null || headFwd == null || activePanelManipulationCount > 0) {
                     entry.offViewSinceMs = 0L
                     if (entry.lastFpsCapSent != 0) {
@@ -973,6 +1025,22 @@ object FullSpaceSessionController {
     }
 
     private fun teardownSessionOnly() {
+        dismissPcvrImmersionPrompt(notifyDismiss = false)
+        stopPcvrFocusLoop()
+        pcvrPendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pcvrPendingStartRunnable = null
+        pcvrVrTextMode = false
+        pcvrVrHostPort = 0
+        pcvrVrAuthToken = ""
+        pcvrVrHostName = ""
+        hiddenHostKeys.clear()
+        zeroedOpacityHostKeys.clear()
+        vrOpacityZeroedBySlider = false
+        PcKeyboardBridge.setVrKeyboardFocus(false)
+        restorePcvrHiddenDesktopPanels(xrSession)
+        FullSpaceVrSurfaceController.stop()
+        vrStickGuideController?.dispose()
+        vrStickGuideController = null
         mainHandler.removeCallbacks(entryWatchdogRunnable)
         mainHandler.removeCallbacks(poseWaitFallbackRunnable)
         mainHandler.removeCallbacks(exitWatchdogRunnable)
@@ -1361,11 +1429,12 @@ object FullSpaceSessionController {
     }
 
     fun notifyStreamPanelHandHovered(session: StreamPanelSession) {
+        val now = SystemClock.uptimeMillis()
+        last2dPanelHoverUptimeMs = now
         if (isFullSpaceActive && middlePinchRcEnabledCached) {
             activeHandHoveredSession = WeakReference(session)
         }
         if (isFullSpaceActive && handTrackingConfigured && (middlePinchRcEnabledCached || palmGestureEnabledCached)) {
-            val now = SystemClock.uptimeMillis()
             if ((now - lastAnyHandTrackingSampleUptimeMs) >= 3500L &&
                 (now - lastHandTrackerReconfigureUptimeMs) >= 5000L
             ) {
@@ -1389,6 +1458,7 @@ object FullSpaceSessionController {
             leftHandJob = owner.lifecycleScope.launch(Dispatchers.Main.immediate) {
                 runCatching {
                     Hand.left(session).state.collect { state ->
+                        latestLeftHandState = state
                         handleHandGestureSample(HandSide.LEFT, leftHandDetector, state)
                     }
                 }.onFailure { t ->
@@ -1400,6 +1470,7 @@ object FullSpaceSessionController {
             rightHandJob = owner.lifecycleScope.launch(Dispatchers.Main.immediate) {
                 runCatching {
                     Hand.right(session).state.collect { state ->
+                        latestRightHandState = state
                         handleHandGestureSample(HandSide.RIGHT, rightHandDetector, state)
                     }
                 }.onFailure { t ->
@@ -1459,7 +1530,9 @@ object FullSpaceSessionController {
     fun toggleSummonLauncherInFront(forceShow: Boolean = false) {
         val session = xrSession ?: return
         if (!isFullSpaceActive) return
-        if (!forceShow && isLauncherCurrentlyInFrontOfHead(session) && panels.isNotEmpty()) {
+        if (monitorsStashed) {
+            restoreStashedMonitors(session, restoreLauncher = false)
+        } else if (!forceShow && isLauncherCurrentlyInFrontOfHead(session) && panels.isNotEmpty()) {
             hideLauncherPanel()
             return
         }
@@ -1630,19 +1703,334 @@ object FullSpaceSessionController {
         }
     }
 
-    private fun toggleGroupMoveFromPalmGesture() {
-        if (groupPlacements.isNotEmpty()) {
-            for (hk in groupPlacements.keys.toList()) {
-                toggleGroupPlacementMode(hk)
+    fun getHostOpacity(hostKey: String, context: Context? = launcherRef?.get()): Float {
+        if (hostKey.isEmpty()) return 1.0f
+        hostOpacityByKey[hostKey]?.let { return it }
+        val loaded = if (context != null) {
+            MonitorControlPrefs.getHostPanelOpacity(context, hostKey)
+        } else {
+            1.0f
+        }
+        hostOpacityByKey[hostKey] = loaded
+        return loaded
+    }
+
+    fun setHostOpacity(hostKey: String, alpha: Float, context: Context? = launcherRef?.get()) {
+        if (hostKey.isEmpty()) return
+        val clamped = alpha.coerceIn(0.05f, 1.0f)
+        hostOpacityByKey[hostKey] = clamped
+        if (context != null) {
+            MonitorControlPrefs.setHostPanelOpacity(context, hostKey, clamped)
+        }
+        xrSession?.let { applySceneAlphaIfNeeded(it) }
+        StreamWindowRegistry.applyHostOpacity(hostKey, clamped)
+    }
+
+    fun clearHostHiddenOnNewWindow(hostKey: String) {
+        if (hostKey.isEmpty()) return
+        hiddenHostKeys.remove(hostKey)
+        zeroedOpacityHostKeys.remove(hostKey)
+    }
+
+    fun isHostHidden(hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        if (hiddenHostKeys.contains(hostKey)) return true
+        if (isFullSpaceActive && monitorsStashed) {
+            val hostPanels = panels.values.filter { it.spec.hostKey == hostKey }
+            if (hostPanels.isNotEmpty() && hostPanels.none { runCatching { it.entity.isEnabled() }.getOrDefault(false) }) {
+                return true
             }
+        }
+        return false
+    }
+
+    fun setHostHidden(
+        hostKey: String,
+        hidden: Boolean,
+        context: Context? = launcherRef?.get(),
+        zeroedBySlider: Boolean = false,
+        restoreOpacityIfZeroed: Boolean = true,
+    ) {
+        if (hostKey.isEmpty()) return
+        if (hidden) {
+            hiddenHostKeys.add(hostKey)
+            if (zeroedBySlider) {
+                zeroedOpacityHostKeys.add(hostKey)
+            }
+            if (isFullSpaceActive) {
+                for (entry in panels.values) {
+                    if (entry.spec.hostKey != hostKey) continue
+                    runCatching { entry.chrome.closeMenu() }
+                    runCatching { entry.entity.setEnabled(false) }
+                    entry.offViewSinceMs = SystemClock.uptimeMillis()
+                    if (entry.lastFpsCapSent != 5) {
+                        entry.lastFpsCapSent = 5
+                        entry.streamSession.setDynamicHostFpsCap(5)
+                    }
+                }
+                xrSession?.let { applySceneAlphaIfNeeded(it) }
+            }
+            StreamWindowRegistry.setHostHidden(hostKey, true, getHostOpacity(hostKey, context))
+            refreshControlCenterUi()
+        } else {
+            hiddenHostKeys.remove(hostKey)
+            val wasZeroed = zeroedOpacityHostKeys.remove(hostKey)
+            if (wasZeroed && restoreOpacityIfZeroed) {
+                setHostOpacity(hostKey, 1.0f, context)
+            }
+            val showAlpha = getHostOpacity(hostKey, context)
+            if (isFullSpaceActive) {
+                for ((uri, entry) in panels.entries) {
+                    if (entry.spec.hostKey != hostKey) continue
+                    stashedMonitorUris.remove(uri)
+                    runCatching { entry.entity.setEnabled(true) }
+                    entry.offViewSinceMs = 0L
+                    if (entry.lastFpsCapSent != 0) {
+                        entry.lastFpsCapSent = 0
+                        entry.streamSession.setDynamicHostFpsCap(0)
+                    }
+                }
+                if (monitorsStashed && stashedMonitorUris.isEmpty() && !stashedLauncherWasVisible) {
+                    monitorsStashed = false
+                }
+                if (panels.values.any { it.spec.hostKey == hostKey }) {
+                    pcvrPanelsVisibleInVr = true
+                }
+                xrSession?.let { applySceneAlphaIfNeeded(it) }
+            }
+            StreamWindowRegistry.setHostHidden(hostKey, false, showAlpha)
+            refreshControlCenterUi()
+        }
+    }
+
+    fun isControlCenterVisible(): Boolean = launcherRef?.get()?.isControlCenterMode == true
+
+    internal fun activePanelHostsForControlCenter(): List<ControlCenterHostItem> {
+        val out = ArrayList<ControlCenterHostItem>()
+        for (entry in panels.values) {
+            val sp = entry.spec
+            if (sp.hostKey.isEmpty()) continue
+            out.add(
+                ControlCenterHostItem(
+                    hostKey = sp.hostKey,
+                    hostName = sp.hostName.ifBlank { sp.ip },
+                    ip = sp.ip,
+                    port = sp.port,
+                    token = sp.token,
+                    isVrHost = false,
+                    isUsbWired = sp.isUsbWired,
+                )
+            )
+        }
+        return out
+    }
+
+    internal fun getVrHostEndpointForControlCenter(): ControlCenterHostItem? {
+        if (pcvrVrHostIp.isEmpty() || pcvrVrHostPort <= 0) return null
+        return ControlCenterHostItem(
+            hostKey = pcvrVrHostKey.ifEmpty { pcvrVrHostIp },
+            hostName = pcvrVrHostName.ifBlank { pcvrVrHostIp },
+            ip = pcvrVrHostIp,
+            port = pcvrVrHostPort,
+            token = pcvrVrAuthToken,
+            isVrHost = true,
+        )
+    }
+
+    internal fun isVrFocusedForControlCenter(): Boolean = pcvrLastVrFocusedState
+
+    internal fun isVrVisualHiddenForControlCenter(): Boolean = FullSpaceVrSurfaceController.isVrVisualHidden()
+
+    internal fun setVrVisualHiddenFromControlCenter(
+        hidden: Boolean,
+        zeroedBySlider: Boolean = false,
+        restoreLuminanceIfZeroed: Boolean = true,
+    ): Boolean {
+        if (!FullSpaceVrSurfaceController.isActive()) return false
+        val act = launcherRef?.get()
+        if (hidden) {
+            if (zeroedBySlider) {
+                vrOpacityZeroedBySlider = true
+            }
+            FullSpaceVrSurfaceController.setVrVisualHidden(true)
+            if (pcvrLastVrFocusedState) {
+                releaseVrKeyboardFocus(act)
+            }
+            refreshControlCenterUi()
+            return false
+        } else {
+            val wasZeroed = vrOpacityZeroedBySlider
+            vrOpacityZeroedBySlider = false
+            var restoredFull = false
+            if (wasZeroed && restoreLuminanceIfZeroed && act != null) {
+                MonitorControlPrefs.setPcvrLuminance(act, 1.0f)
+                FullSpaceVrSurfaceController.updateRuntimeConfig(
+                    qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
+                    vrLuminance = 1.0f,
+                    cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                    testPattern = false,
+                )
+                restoredFull = true
+            }
+            FullSpaceVrSurfaceController.setVrVisualHidden(false)
+            refreshControlCenterUi()
+            return restoredFull
+        }
+    }
+
+    internal fun isVrTextModeForControlCenter(): Boolean = pcvrVrTextMode
+
+    internal fun isAll2dShownForControlCenter(): Boolean = !monitorsStashed && pcvrPanelsVisibleInVr
+
+    internal fun toggleVrFocusFromUi() {
+        val act = launcherRef?.get()
+        if (pcvrLastVrFocusedState) {
+            releaseVrKeyboardFocus(act)
+        } else {
+            focusVrForKeyboard(act)
+        }
+    }
+
+    internal fun toggleStashMonitorsFromControlCenter() {
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        if (monitorsStashed) {
+            restoreStashedMonitors(session, restoreLauncher = true)
+        } else {
+            stashAllMonitors(session, includeLauncher = false)
+        }
+    }
+
+    internal fun resolveFocused2dTargetForControlCenter(): Pair<String, String>? {
+        val lastUri = StreamWindowRegistry.currentLastInteractedUri()
+        panels[lastUri]?.spec?.let { sp ->
+            if (sp.hostKey.isNotEmpty()) return sp.hostKey to sp.hostName.ifBlank { sp.ip }
+        }
+        panels.values.firstOrNull { it.streamSession.isEffectiveWindowFocused }?.spec?.let { sp ->
+            if (sp.hostKey.isNotEmpty()) return sp.hostKey to sp.hostName.ifBlank { sp.ip }
+        }
+        return null
+    }
+
+    internal fun togglePcKbFromControlCenter(act: LauncherActivity, host: ControlCenterHostItem) {
+        if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly && PcKeyboardBridge.currentHostId == host.hostKey) {
+            HostDisplayProfileStore.setSavedKbShareEnabled(act, host.hostKey, false)
+            PcKeyboardBridge.stop(restoreKeyboard = true)
+            refreshControlCenterUi()
             return
         }
-        val lastUri = StreamWindowRegistry.currentLastInteractedUri()
-        val hostKey = panels[lastUri]?.spec?.hostKey
-            ?: panels.values.firstOrNull { it.streamSession.isEffectiveWindowFocused }?.spec?.hostKey
-            ?: currentLauncher()?.currentHostKey().orEmpty()
-        if (hostKey.isNotEmpty()) {
-            toggleGroupPlacementMode(hostKey)
+        if (host.ip.isEmpty() || host.port <= 0 || host.token.isEmpty()) return
+        if (!XrDeveloperModeHelper.isAnyDebuggingEnabled(act)) return
+        val isUsb = host.isUsbWired || host.ip == "127.0.0.1"
+        act.scope.launch(Dispatchers.Main) {
+            val adbPort = if (!isUsb && XrDeveloperModeHelper.isWirelessDebuggingEnabled(act)) {
+                withContext(Dispatchers.IO) {
+                    XrDeveloperModeHelper.discoverLocalAdbPort(act, "_adb-tls-connect._tcp.", 700L)
+                }
+            } else {
+                0
+            }
+            if (act.isFinishing || act.isDestroyed) return@launch
+            PcKeyboardBridge.saveCurrentImeIfExternal(act)
+            PcKeyboardBridge.start(
+                host.ip,
+                host.port,
+                host.token,
+                act,
+                host.hostKey,
+                clipOnly = false,
+                hostName = host.hostName,
+                adbPort = adbPort,
+            )
+            if (isUsb) {
+                PcKeyboardBridge.trySelectImeSilently(act)
+            }
+            refreshControlCenterUi()
+        }
+    }
+
+    private fun refreshControlCenterUi() {
+        launcherRef?.get()?.let { act ->
+            mainHandler.post { act.refreshControlCenterUi() }
+        }
+    }
+
+    private fun stashAllMonitors(session: Session, includeLauncher: Boolean = true) {
+        if (!monitorsStashed) {
+            stashedMonitorUris.clear()
+            for ((uri, entry) in panels.entries) {
+                if (runCatching { entry.entity.isEnabled() }.getOrDefault(false)) {
+                    stashedMonitorUris.add(uri)
+                }
+            }
+            val mp = runCatching { activeLauncherPanelEntity(session) }.getOrNull()
+            stashedLauncherWasVisible = includeLauncher && mp != null && runCatching { mp.isEnabled() }.getOrDefault(false)
+            if (stashedMonitorUris.isEmpty() && !stashedLauncherWasVisible) {
+                // If everything was already hidden, keep nothing to stash unless panels exist.
+                return
+            }
+        }
+        activeManipulationTokens.clear()
+        lastManipulationHeartbeatUptimeMs = 0L
+        activePanelManipulationCount = 0
+        runCatching { launcherChrome?.closeMenu() }
+        for (entry in panels.values) {
+            runCatching { entry.chrome.closeMenu() }
+        }
+        for (uri in stashedMonitorUris) {
+            panels[uri]?.let { entry ->
+                runCatching { entry.entity.setEnabled(false) }
+                entry.offViewSinceMs = SystemClock.uptimeMillis()
+                if (entry.lastFpsCapSent != 5) {
+                    entry.lastFpsCapSent = 5
+                    entry.streamSession.setDynamicHostFpsCap(5)
+                }
+            }
+        }
+        if (includeLauncher && stashedLauncherWasVisible) {
+            runCatching { activeLauncherPanelEntity(session).setEnabled(false) }
+        }
+        monitorsStashed = true
+        pcvrPanelsVisibleInVr = false
+        refreshControlCenterUi()
+        if (FullSpaceVrSurfaceController.isActive()) {
+            focusVrForKeyboard(currentLauncher())
+        }
+        updateSpatialOverlapAlpha(session)
+    }
+
+    private fun restoreStashedMonitors(session: Session, restoreLauncher: Boolean = true) {
+        for (uri in stashedMonitorUris) {
+            panels[uri]?.let { entry ->
+                if (hiddenHostKeys.contains(entry.spec.hostKey)) return@let
+                runCatching { entry.entity.setEnabled(true) }
+                entry.offViewSinceMs = 0L
+                if (entry.lastFpsCapSent != 0) {
+                    entry.lastFpsCapSent = 0
+                    entry.streamSession.setDynamicHostFpsCap(0)
+                }
+            }
+        }
+        if (restoreLauncher && stashedLauncherWasVisible) {
+            runCatching { activeLauncherPanelEntity(session).setEnabled(true) }
+        }
+        stashedMonitorUris.clear()
+        stashedLauncherWasVisible = false
+        monitorsStashed = false
+        pcvrHiddenPanelUris.clear()
+        pcvrHidLauncherPanel = false
+        pcvrPanelsVisibleInVr = true
+        refreshControlCenterUi()
+        updateSpatialOverlapAlpha(session)
+    }
+
+    private fun toggleStashAllMonitorsFromPalmGesture() {
+        val session = xrSession ?: return
+        if (!isFullSpaceActive) return
+        if (monitorsStashed) {
+            restoreStashedMonitors(session, restoreLauncher = true)
+        } else {
+            stashAllMonitors(session, includeLauncher = true)
         }
     }
 
@@ -1656,7 +2044,7 @@ object FullSpaceSessionController {
                 }
             }
             PalmBarAction.START_MENU -> triggerStartMenuFromPalmGesture()
-            PalmBarAction.GROUP_MOVE -> toggleGroupMoveFromPalmGesture()
+            PalmBarAction.STASH_ALL_MONITORS -> toggleStashAllMonitorsFromPalmGesture()
             PalmBarAction.SPEAKER_MUTE -> mainHandler.post { currentLauncher()?.onSpkButtonClicked() }
             PalmBarAction.MIC_MUTE -> mainHandler.post { currentLauncher()?.onMicButtonClicked() }
             PalmBarAction.FOLLOW_TOGGLE -> {
@@ -1676,6 +2064,18 @@ object FullSpaceSessionController {
             }
             PalmBarAction.HOME_SPACE -> switchToHomeSpace()
             PalmBarAction.SOFT_KB -> toggleSoftKeyboardFromPalmGesture()
+            PalmBarAction.CONTROL_CENTER -> {
+                val session = xrSession ?: return
+                val act = launcherRef?.get() ?: return
+                mainHandler.post {
+                    if (isLauncherCurrentlyInFrontOfHead(session) && act.isControlCenterMode) {
+                        toggleSummonLauncherInFront(forceShow = false)
+                    } else {
+                        act.setControlCenterMode(true)
+                        toggleSummonLauncherInFront(forceShow = true)
+                    }
+                }
+            }
         }
     }
 
@@ -1802,15 +2202,19 @@ object FullSpaceSessionController {
                 }
                 val launcherInFront = isLauncherCurrentlyInFrontOfHead(session)
                 val hud = palmHudController
-                if (palmGestureDetector.state != FullSpacePalmGestureDetector.PalmState.IDLE || hud != null) {
+                val leftStickGuideActive = FullSpaceVrSurfaceController.getStickGuideState(0)?.active == true
+                if (leftStickGuideActive && palmGestureDetector.state == FullSpacePalmGestureDetector.PalmState.ARMED) {
+                    hud?.hide()
+                } else if (palmGestureDetector.state != FullSpacePalmGestureDetector.PalmState.IDLE || hud != null) {
                     val activeHud = hud ?: FullSpacePalmHudController(act).also { palmHudController = it }
                     val curHostKey = act.currentHostKey()
                     val dyn = PalmHudDynamicState(
                         launcherVisibleInFront = launcherInFront,
                         speakerOn = AudioBridge.isSpeakerOn(curHostKey),
                         micOn = AudioBridge.isMicOn(curHostKey),
-                        groupMoveActive = groupPlacements.isNotEmpty(),
+                        monitorsStashed = monitorsStashed,
                         followActive = followedTargets.isNotEmpty(),
+                        controlCenterOpen = launcherInFront && act.isControlCenterMode,
                     )
                     activeHud.update(
                         session = session,
@@ -1821,11 +2225,29 @@ object FullSpaceSessionController {
                         nowUptimeMs = now,
                     )
                 }
+                val palmPinchingOrRecent =
+                    (palmGestureDetector.state == FullSpacePalmGestureDetector.PalmState.PINCHING) ||
+                        (palmGestureDetector.lastFiredUptimeMs > 0L && (now - palmGestureDetector.lastFiredUptimeMs) in 0L..260L)
+                val palmArmedOnly =
+                    (palmGestureDetector.state == FullSpacePalmGestureDetector.PalmState.ARMED) && !palmPinchingOrRecent
+                if (FullSpaceVrSurfaceController.isActive()) {
+                    val secSideInt = if (handSide == HandSide.LEFT) 0 else 1
+                    FullSpaceVrSurfaceController.setPalmSuppressHandSide(
+                        if (palmPinchingOrRecent || palmArmedOnly) secSideInt else -1,
+                        indexOnly = palmArmedOnly,
+                    )
+                }
                 if (palmGestureDetector.isActiveOrRecent(now, graceMs = 150L)) {
                     detector.reset()
                     return
                 }
             }
+        } else if (!palmGestureEnabledCached && FullSpaceVrSurfaceController.isActive()) {
+            FullSpaceVrSurfaceController.setPalmSuppressHandSide(-1)
+        }
+        if (FullSpaceVrSurfaceController.isActive() && !isDesk2xrGestureModeActiveInPcvr(now)) {
+            detector.reset()
+            return
         }
         if (!middlePinchRcEnabledCached) return
         val hovered = activeHandHoveredSession?.get()
@@ -1857,7 +2279,9 @@ object FullSpaceSessionController {
         lastPalmStateLogged = FullSpacePalmGestureDetector.PalmState.IDLE
         palmHudController?.dispose()
         palmHudController = null
+        vrStickGuideController?.hideAll()
         activeHandHoveredSession = null
+        FullSpaceVrSurfaceController.setPalmSuppressHandSide(-1)
         resumeReconfigureRunnable?.let { mainHandler.removeCallbacks(it) }
         resumeReconfigureRunnable = null
         handConfigureInFlight = false
@@ -2122,6 +2546,667 @@ object FullSpaceSessionController {
                 }, 650L)
             }
         }
+    }
+
+    fun isPcvrSessionActive(): Boolean = FullSpaceVrSurfaceController.isActive()
+
+    fun isPcvrSessionActiveForHost(hostKey: String, hostIp: String): Boolean {
+        if (!isPcvrSessionActive()) return false
+        if (hostKey.isNotEmpty() && pcvrVrHostKey.isNotEmpty() && pcvrVrHostKey == hostKey) return true
+        if (hostIp.isNotEmpty() && pcvrVrHostIp.isNotEmpty() && pcvrVrHostIp == hostIp) return true
+        return false
+    }
+
+    fun isPcvrPromptShowing(): Boolean =
+        pcvrPromptEntity != null || (pcvrHomePromptDialog?.isShowing == true)
+
+    fun getPcvrSessionStatus(): String = FullSpaceVrSurfaceController.statusText()
+
+    private fun setPcvrDesktopPanelsHidden(session: Session, hide: Boolean, clearRecords: Boolean = false) {
+        if (hide) {
+            stashAllMonitors(session)
+        } else {
+            restoreStashedMonitors(session, restoreLauncher = true)
+            if (clearRecords) {
+                pcvrHiddenPanelUris.clear()
+                pcvrHidLauncherPanel = false
+            }
+        }
+    }
+
+    private fun restorePcvrHiddenDesktopPanels(session: Session? = xrSession) {
+        if (session != null) {
+            if (monitorsStashed || pcvrHiddenPanelUris.isNotEmpty() || pcvrHidLauncherPanel) {
+                restoreStashedMonitors(session, restoreLauncher = true)
+            }
+        } else {
+            stashedMonitorUris.clear()
+            stashedLauncherWasVisible = false
+            monitorsStashed = false
+            pcvrHiddenPanelUris.clear()
+            pcvrHidLauncherPanel = false
+            pcvrPanelsVisibleInVr = false
+        }
+    }
+
+    fun stopPcvrSession() {
+        val prevKey = pcvrVrHostKey
+        val prevIp = pcvrVrHostIp
+        val prevPort = pcvrVrHostPort
+        val prevToken = pcvrVrAuthToken
+        val prevName = pcvrVrHostName
+        launcherRef?.get()?.let { act ->
+            if (prevKey.isNotEmpty() && prevIp.isNotEmpty() && prevPort > 0 && prevToken.isNotEmpty() &&
+                MonitorControlPrefs.isPcvrMicMuted(act) && AudioBridge.isMicOn(prevKey)
+            ) {
+                AudioBridge.updateConfig(
+                    ip = prevIp,
+                    port = prevPort,
+                    token = prevToken,
+                    spk = AudioBridge.isSpeakerOn(prevKey),
+                    mic = false,
+                    mutePc = AudioBridge.mutePcOn,
+                    context = act,
+                    hostId = prevKey,
+                    hostName = prevName,
+                )
+            }
+        }
+        pcvrPendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pcvrPendingStartRunnable = null
+        stopPcvrFocusLoop()
+        pcvrVrTextMode = false
+        vrOpacityZeroedBySlider = false
+        PcKeyboardBridge.setVrKeyboardFocus(false)
+        pcvrSurfaceHovered = false
+        pcvrVrHostKey = ""
+        pcvrVrHostIp = ""
+        pcvrVrHostPort = 0
+        pcvrVrAuthToken = ""
+        pcvrVrHostName = ""
+        FullSpaceVrSurfaceController.setPalmSuppressHandSide(-1)
+        FullSpaceVrSurfaceController.stop()
+        vrStickGuideController?.dispose()
+        vrStickGuideController = null
+        restorePcvrHiddenDesktopPanels(xrSession)
+        refreshControlCenterUi()
+        launcherRef?.get()?.let { act ->
+            if (prevKey.isNotEmpty()) {
+                act.markVrPromptDismissedForHost(prevKey)
+            }
+            mainHandler.post { act.refreshVrTileInAppGrid() }
+        }
+    }
+
+    internal fun toggleVrTextModeFromInput() {
+        if (!FullSpaceVrSurfaceController.isActive()) return
+        val runToggle = {
+            if (FullSpaceVrSurfaceController.isActive()) {
+                pcvrVrTextMode = !pcvrVrTextMode
+                FullSpaceVrSurfaceController.setVrTextMode(pcvrVrTextMode, force = true)
+                refreshControlCenterUi()
+                Log.i(TAG, "VR keyboard mode -> ${if (pcvrVrTextMode) "TYPE" else "MOVE"}")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runToggle()
+        } else {
+            mainHandler.post(runToggle)
+        }
+    }
+
+    internal fun notifyStreamPanelExplicitInteraction(uriStr: String) {
+        if (!FullSpaceVrSurfaceController.isActive()) return
+        if (!pcvrLastVrFocusedState && !PcKeyboardBridge.vrKeyboardFocused) return
+        val runRelease = {
+            if (FullSpaceVrSurfaceController.isActive()) {
+                releaseVrKeyboardFocus(launcherRef?.get())
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runRelease()
+        } else {
+            mainHandler.post(runRelease)
+        }
+    }
+
+    internal fun notifyLauncherPanelHovered() {
+        last2dPanelHoverUptimeMs = SystemClock.uptimeMillis()
+    }
+
+    internal fun notifyLauncherExplicitInteraction() {
+        val now = SystemClock.uptimeMillis()
+        last2dPanelHoverUptimeMs = now
+        if (!FullSpaceVrSurfaceController.isActive()) return
+        if (!pcvrLastVrFocusedState && !PcKeyboardBridge.vrKeyboardFocused) return
+        val runRelease = {
+            if (FullSpaceVrSurfaceController.isActive()) {
+                StreamWindowRegistry.clearInteractedStreamFocus()
+                releaseVrKeyboardFocus(launcherRef?.get())
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runRelease()
+        } else {
+            mainHandler.post(runRelease)
+        }
+    }
+
+    internal fun focusVrForKeyboardFromInput() {
+        if (!FullSpaceVrSurfaceController.isActive()) return
+        val runFocus = {
+            if (FullSpaceVrSurfaceController.isActive()) {
+                focusVrForKeyboard(launcherRef?.get())
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runFocus()
+        } else {
+            mainHandler.post(runFocus)
+        }
+    }
+
+    internal fun isAny2dPanelRecentlyHovered(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        return (now - last2dPanelHoverUptimeMs) <= 250L ||
+            (activeHandHoveredSession?.get()?.isHandRayHovering == true)
+    }
+
+    private fun isDesk2xrGestureModeActiveInPcvr(nowUptimeMs: Long = SystemClock.uptimeMillis()): Boolean {
+        if (!FullSpaceVrSurfaceController.isActive()) return true
+        val hovered2d = activeHandHoveredSession?.get()
+        val fresh2dHandHover = hovered2d != null && hovered2d.isHandRayHovering &&
+            (nowUptimeMs - hovered2d.lastHandHoverUptimeMs <= 450L)
+        val pointerHovered2d = (nowUptimeMs - last2dPanelHoverUptimeMs) <= 220L || fresh2dHandHover
+        return !pcvrLastVrFocusedState || pointerHovered2d
+    }
+
+    private fun summonHomeMonitorForVrEscape(session: Session) {
+        if (!isFullSpaceActive || !FullSpaceVrSurfaceController.isActive()) return
+        val anyStreamVisible = panels.values.any {
+            runCatching { it.entity.isEnabled() }.getOrDefault(false)
+        }
+        val mainPanel = runCatching { activeLauncherPanelEntity(session) }.getOrNull() ?: return
+        val launcherVisible = runCatching { mainPanel.isEnabled() }.getOrDefault(false)
+        val allHidden = monitorsStashed || !pcvrPanelsVisibleInVr || (!anyStreamVisible && !launcherVisible)
+        if (!allHidden || launcherVisible) return
+        try {
+            mainPanel.setEnabled(true)
+            val mpu = activitySpaceMetersPerUnit(session)
+            val sc = resolveLauncherScale(session)
+            val mpSize = runCatching { mainPanel.size }.getOrDefault(FloatSize2d(0.55f, 0.38f))
+            val headAct = queryLiveHeadPoseInActivitySpace(session)
+            if (headAct != null) {
+                val headYaw = extractHorizontalYaw(headAct.rotation)
+                val forward = headYaw * Vector3(0f, 0f, -1.38f / mpu)
+                val right = headYaw * Vector3(0.28f / mpu, 0f, 0f)
+                val targetPos = headAct.translation + forward + right
+                val targetRot = yawFacingPoint(targetPos, headAct.translation, headYaw)
+                mainPanel.setScale(sc, Space.ACTIVITY)
+                mainPanel.setPose(Pose(targetPos, targetRot), Space.ACTIVITY)
+            } else {
+                mainPanel.setScale(sc, Space.ACTIVITY)
+            }
+            syncReformBounds(launcherMovable, launcherResizable, mpSize.width, mpSize.height)
+            launcherChrome?.updateForParentSize(mpSize.width, mpSize.height)
+            updateSpatialOverlapAlpha(session)
+            Log.i(TAG, "Esc in VR with all 2D panels hidden -> restored Home monitor alongside Quick Menu")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to summon Home monitor on VR Esc: ${t.message}")
+        }
+    }
+
+    private fun focusVrForKeyboard(act: LauncherActivity?) {
+        if (!FullSpaceVrSurfaceController.isActive()) return
+        StreamWindowRegistry.clearInteractedStreamFocus()
+        BtKeyboardGrabBridge.releaseIfActive(act)
+        if (act != null && !PcKeyboardBridge.isRunning) {
+            val nonVrPanel = panels.values.firstOrNull {
+                it.spec.ip.isNotEmpty() && it.spec.token.isNotEmpty() &&
+                    it.spec.ip != pcvrVrHostIp && it.spec.type != "shell"
+            }
+            if (nonVrPanel != null) {
+                val sp = nonVrPanel.spec
+                Log.i(TAG, "Auto-starting PcKeyboardBridge for VR WASD from host=${sp.hostName} (${sp.ip})")
+                PcKeyboardBridge.start(
+                    sp.ip, sp.port, sp.token, act, sp.hostKey,
+                    clipOnly = false, hostName = sp.hostName, adbPort = 0,
+                )
+            }
+        }
+        pcvrLastVrFocusedState = true
+        leftHandDetector.reset()
+        rightHandDetector.reset()
+        PcKeyboardBridge.setVrKeyboardFocus(true)
+        FullSpaceVrSurfaceController.setVrFocused(true, force = true)
+        FullSpaceVrSurfaceController.setSuppressHandClicks(isDesk2xrGestureModeActiveInPcvr())
+        refreshControlCenterUi()
+        Log.i(TAG, "VR keyboard focus -> VR (kbRunning=${PcKeyboardBridge.isRunning}, kbHost=${PcKeyboardBridge.currentHostName})")
+    }
+
+    private fun releaseVrKeyboardFocus(act: LauncherActivity? = launcherRef?.get()) {
+        val now = SystemClock.uptimeMillis()
+        last2dPanelHoverUptimeMs = now
+        pcvrLast2dActiveUptimeMs = now
+        pcvrLastVrFocusedState = false
+        pcvrVrTextMode = false
+        vrOpacityZeroedBySlider = false
+        PcKeyboardBridge.setVrKeyboardFocus(false)
+        FullSpaceVrSurfaceController.setVrFocused(false, force = true)
+        FullSpaceVrSurfaceController.setSuppressHandClicks(true)
+        refreshControlCenterUi()
+        Log.i(TAG, "VR keyboard focus -> 2D")
+    }
+
+    private fun updateVrStickGuideOnVSync(act: LauncherActivity, session: Session) {
+        if (!isFullSpaceActive || xrSession !== session || !FullSpaceVrSurfaceController.isActive()) {
+            vrStickGuideController?.hideAll()
+            return
+        }
+        val leftGuide = FullSpaceVrSurfaceController.getStickGuideState(0)
+        val rightGuide = FullSpaceVrSurfaceController.getStickGuideState(1)
+        if (leftGuide?.active != true && rightGuide?.active != true) {
+            if (vrStickGuideController?.hasAnyVisible() == true) {
+                vrStickGuideController?.hideAll()
+            }
+            return
+        }
+        val ctrl = vrStickGuideController ?: FullSpaceVrStickGuideController(act).also {
+            vrStickGuideController = it
+        }
+        val headPosePerc = runCatching { arDevice?.state?.value?.devicePose }.getOrNull()
+        ctrl.update(session, headPosePerc, leftGuide, rightGuide)
+    }
+
+    private fun stopPcvrFocusLoop() {
+        val r = pcvrFocusLoopRunnable ?: return
+        pcvrFocusLoopRunnable = null
+        mainHandler.removeCallbacks(r)
+        FullSpaceVrSurfaceController.setSuppressHandClicks(false)
+        FullSpaceVrSurfaceController.setPalmSuppressHandSide(-1)
+    }
+
+    private fun isRayHittingPanelEntity(
+        eye: Vector3,
+        rayDir: Vector3,
+        entity: PanelEntity,
+        marginM: Float,
+    ): Boolean {
+        if (!runCatching { entity.isEnabled() }.getOrDefault(false)) return false
+        val pose = runCatching { entity.getPose(Space.ACTIVITY) }.getOrNull() ?: return false
+        val sz = runCatching { entity.size }.getOrNull() ?: return false
+        val sc = runCatching { entity.getScale(Space.ACTIVITY).coerceAtLeast(0.1f) }.getOrDefault(1f)
+        val halfW = sz.width * 0.5f * sc + marginM
+        val halfH = sz.height * 0.5f * sc + marginM
+        val normal = pose.rotation * Vector3(0f, 0f, 1f)
+        val denom = rayDir.x * normal.x + rayDir.y * normal.y + rayDir.z * normal.z
+        if (abs(denom) < 1e-4f) return false
+        val toCenter = Vector3(
+            pose.translation.x - eye.x,
+            pose.translation.y - eye.y,
+            pose.translation.z - eye.z,
+        )
+        val t = (toCenter.x * normal.x + toCenter.y * normal.y + toCenter.z * normal.z) / denom
+        if (t < 0.25f || t > 5.5f) return false
+        val hit = Vector3(
+            eye.x + rayDir.x * t - pose.translation.x,
+            eye.y + rayDir.y * t - pose.translation.y,
+            eye.z + rayDir.z * t - pose.translation.z,
+        )
+        val right = pose.rotation * Vector3(1f, 0f, 0f)
+        val up = pose.rotation * Vector3(0f, 1f, 0f)
+        val localX = hit.x * right.x + hit.y * right.y + hit.z * right.z
+        val localY = hit.x * up.x + hit.y * up.y + hit.z * up.z
+        return abs(localX) <= halfW && abs(localY) <= halfH
+    }
+
+    private fun isHeadGazingAtAny2dPanel(session: Session): Boolean {
+        val headAct = queryLiveHeadPoseInActivitySpace(session) ?: return false
+        val gazeDir = normalizeVec(headAct.rotation * Vector3(0f, 0f, -1f)) ?: return false
+        val mpu = activitySpaceMetersPerUnit(session)
+        val marginUnits = 0.04f / mpu
+        val eye = headAct.translation
+        val mainPanel = runCatching { activeLauncherPanelEntity(session) }.getOrNull()
+        if (mainPanel != null && isRayHittingPanelEntity(eye, gazeDir, mainPanel, marginUnits)) {
+            return true
+        }
+        for (entry in panels.values) {
+            if (isRayHittingPanelEntity(eye, gazeDir, entry.entity, marginUnits)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun startPcvrFocusLoop(act: LauncherActivity, session: Session) {
+        stopPcvrFocusLoop()
+        val loop = object : Runnable {
+            override fun run() {
+                if (!FullSpaceVrSurfaceController.isActive() || !isFullSpaceActive || xrSession !== session) {
+                    pcvrFocusLoopRunnable = null
+                    FullSpaceVrSurfaceController.setSuppressHandClicks(false)
+                    return
+                }
+                val now = SystemClock.uptimeMillis()
+                // Protect 2D panels from accidental VR trigger/grip when Desk2XR gesture mode is active.
+                FullSpaceVrSurfaceController.setSuppressHandClicks(isDesk2xrGestureModeActiveInPcvr(now))
+                mainHandler.postDelayed(this, 100L)
+            }
+        }
+        pcvrFocusLoopRunnable = loop
+        mainHandler.postDelayed(loop, 100L)
+    }
+
+    fun setPcvrDanceLock(locked: Boolean) {
+        FullSpaceVrSurfaceController.setDanceLock(locked)
+    }
+
+    fun setPcvrMicMuted(muted: Boolean) {
+        FullSpaceVrSurfaceController.setMicMuted(muted)
+    }
+
+    fun updatePcvrRuntimeConfig(
+        qualityTier: Int,
+        vrLuminance: Float,
+        cutoutMode: Int,
+        testPattern: Boolean,
+    ) {
+        FullSpaceVrSurfaceController.updateRuntimeConfig(
+            qualityTier = qualityTier,
+            vrLuminance = vrLuminance,
+            cutoutMode = cutoutMode,
+            testPattern = testPattern,
+        )
+    }
+
+    fun dismissPcvrImmersionPrompt(notifyDismiss: Boolean = false) {
+        val prevKey = pcvrPromptHostKey
+        val cb = pcvrPromptOnDismissed
+        pcvrPromptHostKey = ""
+        pcvrPromptOnDismissed = null
+        val ent = pcvrPromptEntity
+        pcvrPromptEntity = null
+        if (ent != null) {
+            runCatching { ent.parent = null }
+        }
+        val dlg = pcvrHomePromptDialog
+        pcvrHomePromptDialog = null
+        if (dlg != null) {
+            runCatching { dlg.dismiss() }
+        }
+        if (notifyDismiss && prevKey.isNotEmpty() && cb != null) {
+            cb(prevKey)
+        }
+    }
+
+    fun showPcvrImmersionPrompt(
+        act: LauncherActivity,
+        hostKey: String,
+        hostName: String,
+        hostIp: String,
+        hostPort: Int,
+        authToken: String,
+        isUsbWired: Boolean,
+        appName: String,
+        onDismissed: (String) -> Unit,
+    ) {
+        if (act.isFinishing || act.isDestroyed) return
+        if (isPcvrSessionActive()) return
+        if (isPcvrPromptShowing() && pcvrPromptHostKey == hostKey) return
+        dismissPcvrImmersionPrompt(notifyDismiss = false)
+
+        val isJa = AppI18n.resolvedCode(act).startsWith("ja")
+        val appLabel = appName.ifBlank { "SteamVR" }
+        val titleText = if (isJa) "VR 映像を検知しました" else "VR stream detected"
+        val bodyText = if (isJa) {
+            "$hostName ($appLabel)\nFull Space の背景に VR 空間を表示しますか？\n（XR モニタやウィンドウは手前に残ります・マイク初期消音）"
+        } else {
+            "$hostName ($appLabel)\nShow VR space as your Full Space background?\n(Your XR monitors stay floating in front; mic starts muted)"
+        }
+        val acceptText = if (isJa) "VR 空間を表示" else "Show VR Space"
+        val declineText = if (isJa) "今はしない" else "Not now"
+
+        pcvrPromptHostKey = hostKey
+        pcvrPromptOnDismissed = onDismissed
+
+        val onAccept = {
+            dismissPcvrImmersionPrompt(notifyDismiss = false)
+            MonitorControlPrefs.setExperimentalPcvrEnabled(act, true)
+            MonitorControlPrefs.setPcvrMicMuted(act, true)
+            startPcvrSession(
+                act = act,
+                hostIp = hostIp,
+                hostPort = hostPort,
+                authToken = authToken,
+                isUsbWired = isUsbWired,
+                testPattern = false,
+                hostKey = hostKey,
+            )
+        }
+        val onDecline = {
+            dismissPcvrImmersionPrompt(notifyDismiss = true)
+        }
+
+        val session = xrSession
+        if (isFullSpaceActive && session != null) {
+            val mpu = activitySpaceMetersPerUnit(session)
+            val card = LinearLayout(act).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(36, 28, 36, 28)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#EC14171D"))
+                    cornerRadius = 28f
+                    setStroke(2, Color.parseColor("#55A8C7FA"))
+                }
+            }
+            val titleView = TextView(act).apply {
+                text = titleText
+                setTextColor(Color.WHITE)
+                textSize = 22f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            }
+            val bodyView = TextView(act).apply {
+                text = bodyText
+                setTextColor(Color.parseColor("#FFD6DAE3"))
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(0, 14, 0, 22)
+            }
+            val btnRow = LinearLayout(act).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            fun makePromptBtn(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
+                return TextView(act).apply {
+                    text = label
+                    setTextColor(Color.parseColor(fgHex))
+                    textSize = 16f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setPadding(34, 16, 34, 16)
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor(bgHex))
+                        cornerRadius = 18f
+                    }
+                    setOnClickListener { onClick() }
+                }
+            }
+            val declineBtn = makePromptBtn(declineText, "#2C313A", "#FFE3E7EF") { onDecline() }
+            val acceptBtn = makePromptBtn(acceptText, "#A8C7FA", "#FF0E131B") { onAccept() }
+            btnRow.addView(declineBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = 20
+            })
+            btnRow.addView(acceptBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            card.addView(titleView)
+            card.addView(bodyView)
+            card.addView(btnRow)
+
+            val headYaw = queryHeadYawPoseInActivitySpace(session)
+            val dist = 1.15f / mpu
+            val pose = if (headYaw != null) {
+                Pose(headYaw.translation + (headYaw.rotation * Vector3(0f, 0f, -dist)), headYaw.rotation)
+            } else {
+                Pose(Vector3(0f, 0f, -dist), Quaternion.Identity)
+            }
+            try {
+                val ent = PanelEntity.create(
+                    session = session,
+                    view = card,
+                    pixelDimensions = IntSize2d(620, 290),
+                    name = "desk2xr_pcvr_prompt",
+                    pose = pose,
+                    parent = session.scene.activitySpace,
+                )
+                ent.size = FloatSize2d(0.50f / mpu, 0.234f / mpu)
+                runCatching {
+                    val tracker = InteractableComponent.create(
+                        session = session,
+                        executor = act.mainExecutor,
+                        inputEventListener = { xrEv ->
+                            last2dPanelHoverUptimeMs = SystemClock.uptimeMillis()
+                            notifyPointerRay(xrEv.origin, xrEv.direction)
+                        },
+                    )
+                    ent.addComponent(tracker)
+                }
+                pcvrPromptEntity = ent
+                return
+            } catch (t: Throwable) {
+                Log.w(TAG, "Full Space prompt PanelEntity failed, falling back to dialog: ${t.message}")
+            }
+        }
+
+        val dlg = MaterialAlertDialogBuilder(act)
+            .setTitle(titleText)
+            .setMessage(bodyText)
+            .setPositiveButton(acceptText) { _, _ -> onAccept() }
+            .setNegativeButton(declineText) { _, _ -> onDecline() }
+            .setOnCancelListener { onDecline() }
+            .create()
+        pcvrHomePromptDialog = dlg
+        dlg.show()
+    }
+
+    fun startPcvrSession(
+        act: LauncherActivity,
+        hostIp: String,
+        hostPort: Int,
+        authToken: String,
+        isUsbWired: Boolean,
+        testPattern: Boolean,
+        hostKey: String = "",
+        onStatusChanged: ((String) -> Unit)? = null,
+    ): Boolean {
+        dismissPcvrImmersionPrompt(notifyDismiss = false)
+        vrOpacityZeroedBySlider = false
+        pcvrPendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pcvrPendingStartRunnable = null
+
+        val startWhenReady = object : Runnable {
+            var waitedMs = 0L
+            override fun run() {
+                val session = xrSession
+                if (session == null || !isFullSpaceActive) {
+                    if (waitedMs < 3000L && !act.isFinishing && !act.isDestroyed) {
+                        waitedMs += 120L
+                        mainHandler.postDelayed(this, 120L)
+                    } else {
+                        pcvrPendingStartRunnable = null
+                        onStatusChanged?.invoke("waiting_full_space")
+                    }
+                    return
+                }
+                pcvrPendingStartRunnable = null
+                ensureHeadTrackingConfiguredIfPermitted(act, session)
+                pcvrVrHostKey = hostKey
+                pcvrVrHostIp = hostIp
+                pcvrVrHostPort = hostPort
+                pcvrVrAuthToken = authToken
+                pcvrVrHostName = act.discoveredHosts
+                    .firstOrNull { (hostKey.isNotEmpty() && it.hostId == hostKey) || it.ip == hostIp }
+                    ?.name
+                    ?.takeIf { it.isNotBlank() }
+                    ?: act.currentHost?.takeIf { (hostKey.isNotEmpty() && it.hostId == hostKey) || it.ip == hostIp }?.name
+                    ?: hostIp
+                FullSpaceVrSurfaceController.start(
+                    session = session,
+                    arDeviceProvider = { arDevice },
+                    headPoseInActivitySpaceProvider = { queryLiveHeadPoseInActivitySpace(session) },
+                    perceptionToActivitySpaceProvider = { perc -> transformPerceptionPoseToActivitySpace(session, perc) },
+                    activityToPerceptionSpaceProvider = { actPose -> transformActivityPoseToPerceptionSpace(session, actPose) },
+                    metersPerUnitProvider = { activitySpaceMetersPerUnit(session) },
+                    leftHandProvider = { latestLeftHandState },
+                    rightHandProvider = { latestRightHandState },
+                    hostIp = hostIp,
+                    hostPort = hostPort,
+                    authToken = authToken,
+                    isUsbWired = isUsbWired,
+                    qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
+                    vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
+                    cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                    testPattern = testPattern,
+                    danceLock = MonitorControlPrefs.isPcvrDanceLockEnabled(act),
+                    micMuted = MonitorControlPrefs.isPcvrMicMuted(act),
+                    seatedMode = MonitorControlPrefs.isPcvrSeatedMode(act),
+                    handAimMode = MonitorControlPrefs.getPcvrHandAimMode(act),
+                    onVrBackgroundTapped = {
+                        mainHandler.post { focusVrForKeyboard(act) }
+                    },
+                    onVrSurfaceHoverChanged = { hovered ->
+                        pcvrSurfaceHovered = hovered
+                        if (hovered) {
+                            val h2d = activeHandHoveredSession?.get()
+                            if (h2d != null && (SystemClock.uptimeMillis() - h2d.lastHandHoverUptimeMs) > 250L) {
+                                activeHandHoveredSession = null
+                            }
+                        }
+                    },
+                    onVrEscapePressed = {
+                        mainHandler.post {
+                            xrSession?.let { summonHomeMonitorForVrEscape(it) }
+                        }
+                    },
+                    onVrVSyncTick = {
+                        updateVrStickGuideOnVSync(act, session)
+                    },
+                    onStatusChanged = onStatusChanged,
+                    onStopped = {
+                        stopPcvrFocusLoop()
+                        vrStickGuideController?.dispose()
+                        vrStickGuideController = null
+                        PcKeyboardBridge.setVrKeyboardFocus(false)
+                        pcvrSurfaceHovered = false
+                        pcvrVrHostKey = ""
+                        pcvrVrHostIp = ""
+                        pcvrVrHostPort = 0
+                        pcvrVrAuthToken = ""
+                        pcvrVrHostName = ""
+                        restorePcvrHiddenDesktopPanels(xrSession)
+                        refreshControlCenterUi()
+                        launcherRef?.get()?.let { a -> mainHandler.post { a.refreshVrTileInAppGrid() } }
+                    },
+                )
+                if (FullSpaceVrSurfaceController.isActive()) {
+                    pcvrHiddenPanelUris.clear()
+                    pcvrHidLauncherPanel = false
+                    pcvrPanelsVisibleInVr = true
+                    mainHandler.post { act.setControlCenterMode(true) }
+                    focusVrForKeyboard(act)
+                    startPcvrFocusLoop(act, session)
+                    mainHandler.post { act.refreshVrTileInAppGrid() }
+                }
+            }
+        }
+        if (!isFullSpaceActive || xrSession == null) {
+            pcvrPendingStartRunnable = startWhenReady
+            switchToFullSpace()
+            mainHandler.postDelayed(startWhenReady, 180L)
+        } else {
+            startWhenReady.run()
+        }
+        return true
     }
 
     fun toggleSpaceMode() {
@@ -2451,6 +3536,7 @@ object FullSpaceSessionController {
     }
 
     fun switchToHomeSpace() {
+        FullSpaceVrSurfaceController.stop()
         val session = xrSession
         if (!isFullSpaceActive) {
             if (session != null || sessionLifecycleOwner != null) {
@@ -2664,6 +3750,7 @@ object FullSpaceSessionController {
 
     fun notifyPointerRay(origin: Vector3, direction: Vector3? = null) {
         val now = SystemClock.uptimeMillis()
+        last2dPanelHoverUptimeMs = now
         if (origin.x.isFinite() && origin.y.isFinite() && origin.z.isFinite()) {
             lastPointerOriginAct = origin
             lastPointerOriginUptimeMs = now
@@ -2738,6 +3825,9 @@ object FullSpaceSessionController {
     private fun yawFacingPoint(panelPos: Vector3, viewerPos: Vector3, fallback: Quaternion): Quaternion = FullSpaceGeometry.yawFacingPoint(panelPos, viewerPos, fallback)
 
     fun onLauncherFocused() {
+        if (FullSpaceVrSurfaceController.isActive()) {
+            notifyLauncherExplicitInteraction()
+        }
         launcherRef?.get()?.let {
             StreamWindowRegistry.dismissOpenShellFlyoutsOnUserInteraction(it, respectTaskbarTriggerGrace = true)
         }
@@ -2754,6 +3844,10 @@ object FullSpaceSessionController {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { onPanelFocused(targetKey, allowCoplanarTieBreak, notifyLauncherTab) }
             return
+        }
+        if (FullSpaceVrSurfaceController.isActive()) {
+            // Focusing a desktop work panel immediately releases VR keyboard focus and zeroes WASD inputs.
+            releaseVrKeyboardFocus(launcherRef?.get())
         }
         if (targetKey != LAUNCHER_TARGET_KEY && !targetKey.endsWith("/shell/flyout")) {
             launcherRef?.get()?.let {
@@ -2882,10 +3976,12 @@ object FullSpaceSessionController {
         if (runCatching { launcherEnt.isEnabled() }.getOrDefault(false)) {
             setEntityAlphaIfChanged(LAUNCHER_TARGET_KEY, launcherEnt, motionAlpha)
         }
+        val actRef = launcherRef?.get()
         for ((key, entry) in panels.entries) {
             if (!runCatching { entry.entity.isEnabled() }.getOrDefault(false)) continue
             val groupBase = if (groupPlacements.containsKey(entry.spec.hostKey)) GROUP_PLACEMENT_ALPHA else 1.0f
-            val desired = minOf(groupBase, motionAlpha)
+            val hostUserAlpha = getHostOpacity(entry.spec.hostKey, actRef).coerceIn(0.05f, 1.0f)
+            val desired = (minOf(groupBase, motionAlpha) * hostUserAlpha).coerceIn(0.05f, 1.0f)
             setEntityAlphaIfChanged(key, entry.entity, desired)
         }
     }
@@ -4159,7 +5255,17 @@ object FullSpaceSessionController {
                 InteractableComponent.create(
                     session = session,
                     executor = hostAct.mainExecutor,
-                    inputEventListener = { xrEv -> notifyPointerRay(xrEv.origin, xrEv.direction) },
+                    inputEventListener = { xrEv ->
+                        notifyPointerRay(xrEv.origin, xrEv.direction)
+                        if (FullSpaceVrSurfaceController.isActive()) {
+                            when (xrEv.action) {
+                                InputEvent.Action.HOVER_ENTER,
+                                InputEvent.Action.HOVER_MOVE,
+                                InputEvent.Action.MOVE -> notifyLauncherPanelHovered()
+                                else -> Unit
+                            }
+                        }
+                    },
                 )
             }.getOrNull()
             if (rayTracker != null && runCatching { mainPanel.addComponent(rayTracker) }.getOrDefault(false)) {
@@ -4407,6 +5513,9 @@ object FullSpaceSessionController {
     fun showAndRecenterLauncherPanel() {
         val session = xrSession ?: return
         if (!isFullSpaceActive) return
+        if (monitorsStashed) {
+            restoreStashedMonitors(session, restoreLauncher = false)
+        }
         try {
             activeManipulationTokens.clear()
             lastManipulationHeartbeatUptimeMs = 0L
@@ -5048,7 +6157,8 @@ object FullSpaceSessionController {
                 rayTrackerInteractable = attachedRayTracker,
             )
             panels[spec.uriStr] = entry
-            setEntityAlphaIfChanged(spec.uriStr, panelEntity, currentSceneMotionAlpha)
+            clearHostHiddenOnNewWindow(spec.hostKey)
+            applySceneAlphaIfNeeded(session)
             AudioBridge.onFullSpaceRoutingChanged()
             if (spec.type == "shell" && spec.id == "flyout") {
                 mainHandler.post {
@@ -5231,6 +6341,8 @@ object FullSpaceSessionController {
         palmGestureDetector.reset()
         palmHudController?.dispose()
         palmHudController = null
+        vrStickGuideController?.dispose()
+        vrStickGuideController = null
         disposeAllGroupShields()
         val snapshot = panels.values.toList()
         panels.clear()
@@ -6015,6 +7127,25 @@ object FullSpaceSessionController {
 
     private fun resolveBestAnchor(session: Session): Pose =
         resolveDeskWorkspaceAnchor(session, preferLiveHeadYaw = false)
+
+    private fun transformPerceptionPoseToActivitySpace(session: Session, percPose: Pose): Pose? {
+        return try {
+            session.scene.perceptionSpace
+                .getScenePoseFromPerceptionPose(percPose)
+                .transformPoseTo(Pose.Identity, session.scene.activitySpace)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun transformActivityPoseToPerceptionSpace(session: Session, actPose: Pose): Pose? {
+        return try {
+            session.scene.activitySpace
+                .transformPoseTo(actPose, session.scene.perceptionSpace)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     private fun queryLiveHeadPoseInActivitySpace(session: Session): Pose? {
         val act = launcherRef?.get() ?: return null

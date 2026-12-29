@@ -1,0 +1,6 @@
+{
+  "driver_desk2xr": {
+    "enable": true,
+    "loadPriority": -100
+  }
+}
