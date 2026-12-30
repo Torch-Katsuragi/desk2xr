@@ -38,6 +38,8 @@ VersionInfoProductVersion={#MyAppVersion}
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,languages\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "compiler:Default.isl,languages\ChineseTraditional.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
@@ -51,32 +53,348 @@ Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
 Name: "czech"; MessagesFile: "compiler:Languages\Czech.isl"
 Name: "slovak"; MessagesFile: "compiler:Languages\Slovak.isl"
 Name: "hungarian"; MessagesFile: "compiler:Languages\Hungarian.isl"
+Name: "romanian"; MessagesFile: "compiler:Default.isl,languages\Romanian.isl"
 Name: "bulgarian"; MessagesFile: "compiler:Languages\Bulgarian.isl"
+Name: "croatian"; MessagesFile: "compiler:Default.isl,languages\Croatian.isl"
 Name: "slovenian"; MessagesFile: "compiler:Languages\Slovenian.isl"
+Name: "greek"; MessagesFile: "compiler:Default.isl,languages\Greek.isl"
 Name: "swedish"; MessagesFile: "compiler:Languages\Swedish.isl"
 Name: "danish"; MessagesFile: "compiler:Languages\Danish.isl"
 Name: "finnish"; MessagesFile: "compiler:Languages\Finnish.isl"
 Name: "norwegian"; MessagesFile: "compiler:Languages\Norwegian.isl"
+Name: "estonian"; MessagesFile: "compiler:Default.isl,languages\Estonian.isl"
+Name: "lithuanian"; MessagesFile: "compiler:Default.isl,languages\Lithuanian.isl"
+Name: "latvian"; MessagesFile: "compiler:Default.isl,languages\Latvian.isl"
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"
+Name: "hindi"; MessagesFile: "compiler:Default.isl,languages\Hindi.isl"
 Name: "thai"; MessagesFile: "compiler:Languages\Thai.isl"
+Name: "vietnamese"; MessagesFile: "compiler:Default.isl,languages\Vietnamese.isl"
+Name: "indonesian"; MessagesFile: "compiler:Default.isl,languages\Indonesian.isl"
 
 [CustomMessages]
 english.TaskAutoStart=Start automatically when Windows starts (Recommended)
-japanese.TaskAutoStart=Windows 起動時に自動起動する（推奨）
 english.TaskFirewall=Allow Desk2XR ports (TCP 49152 / UDP 49153) in Windows Firewall
-japanese.TaskFirewall=Windows ファイアウォールで Desk2XR 通信 (TCP 49152 / UDP 49153) を許可する
 english.TaskInstallVdd=Also install Virtual Display Driver (MttVDD) for virtual screens & AR-Only mode
-japanese.TaskInstallVdd=仮想モニタードライバ (MttVDD) もセットアップする（AR専用モード・仮想画面追加用）
 english.TaskInstallVigem=Also install ViGEmBus driver (v1.22.0) for Bluetooth gamepad passthrough
+english.GroupNetwork=Network:
+english.GroupVirtualDisplay=Virtual Display:
+english.GroupGamepad=Gamepad Support:
+english.StatusInstallVdd=Setting up Virtual Display Driver (MttVDD)...
+english.StatusInstallVigem=Setting up ViGEmBus Gamepad Driver...
+japanese.TaskAutoStart=Windows 起動時に自動起動する（推奨）
+japanese.TaskFirewall=Windows ファイアウォールで Desk2XR 通信 (TCP 49152 / UDP 49153) を許可する
+japanese.TaskInstallVdd=仮想モニタードライバ (MttVDD) もセットアップする（AR専用モード・仮想画面追加用）
 japanese.TaskInstallVigem=Bluetoothゲームパッド転送用ドライバ (ViGEmBus v1.22.0) もインストールする
+japanese.GroupNetwork=ネットワーク:
+japanese.GroupVirtualDisplay=仮想ディスプレイ:
+japanese.GroupGamepad=ゲームパッド:
+japanese.StatusInstallVdd=仮想モニタードライバ (MttVDD) をセットアップしています...
+japanese.StatusInstallVigem=ViGEmBus ゲームパッドドライバをセットアップしています...
+chinesesimplified.TaskAutoStart=随 Windows 开机自动启动（推荐）
+chinesesimplified.TaskFirewall=在 Windows 防火墙中允许 Desk2XR 端口 (TCP 49152 / UDP 49153)
+chinesesimplified.TaskInstallVdd=同时安装虚拟显示器驱动 (MttVDD)（用于虚拟屏和纯 AR 模式）
+chinesesimplified.TaskInstallVigem=同时安装 ViGEmBus 驱动 (v1.22.0)（用于蓝牙手柄透传）
+chinesesimplified.GroupNetwork=网络:
+chinesesimplified.GroupVirtualDisplay=虚拟显示器:
+chinesesimplified.GroupGamepad=手柄支持:
+chinesesimplified.StatusInstallVdd=正在配置虚拟显示器驱动 (MttVDD)...
+chinesesimplified.StatusInstallVigem=正在配置 ViGEmBus 手柄驱动...
+chinesetraditional.TaskAutoStart=隨 Windows 開機自動啟動（建議）
+chinesetraditional.TaskFirewall=在 Windows 防火牆允許 Desk2XR 連接埠 (TCP 49152 / UDP 49153)
+chinesetraditional.TaskInstallVdd=同時安裝虛擬顯示器驅動程式 (MttVDD)（用於虛擬螢幕與純 AR 模式）
+chinesetraditional.TaskInstallVigem=同時安裝 ViGEmBus 驅動程式 (v1.22.0)（用於藍牙手把透傳）
+chinesetraditional.GroupNetwork=網路:
+chinesetraditional.GroupVirtualDisplay=虛擬顯示器:
+chinesetraditional.GroupGamepad=手把支援:
+chinesetraditional.StatusInstallVdd=正在設定虛擬顯示器驅動程式 (MttVDD)...
+chinesetraditional.StatusInstallVigem=正在設定 ViGEmBus 手把驅動程式...
+korean.TaskAutoStart=Windows 시작 시 자동 실행 (권장)
+korean.TaskFirewall=Windows 방화벽에서 Desk2XR 포트 (TCP 49152 / UDP 49153) 허용
+korean.TaskInstallVdd=가상 모니터 드라이버 (MttVDD) 함께 설치 (가상 화면 및 AR 전용 모드)
+korean.TaskInstallVigem=블루투스 게임패드용 ViGEmBus 드라이버 (v1.22.0) 함께 설치
+korean.GroupNetwork=네트워크:
+korean.GroupVirtualDisplay=가상 디스플레이:
+korean.GroupGamepad=게임패드:
+korean.StatusInstallVdd=가상 모니터 드라이버 (MttVDD) 설정 중...
+korean.StatusInstallVigem=ViGEmBus 게임패드 드라이버 설정 중...
+german.TaskAutoStart=Automatisch mit Windows starten (Empfohlen)
+german.TaskFirewall=Desk2XR-Ports (TCP 49152 / UDP 49153) in der Windows-Firewall erlauben
+german.TaskInstallVdd=Auch Virtual Display Driver (MttVDD) für virtuelle Bildschirme & AR-Only installieren
+german.TaskInstallVigem=Auch ViGEmBus-Treiber (v1.22.0) für Bluetooth-Gamepad installieren
+german.GroupNetwork=Netzwerk:
+german.GroupVirtualDisplay=Virtuelles Display:
+german.GroupGamepad=Gamepad:
+german.StatusInstallVdd=Virtual Display Driver (MttVDD) wird eingerichtet...
+german.StatusInstallVigem=ViGEmBus-Gamepad-Treiber wird eingerichtet...
+french.TaskAutoStart=Démarrer automatiquement avec Windows (Recommandé)
+french.TaskFirewall=Autoriser les ports Desk2XR (TCP 49152 / UDP 49153) dans le pare-feu Windows
+french.TaskInstallVdd=Installer aussi Virtual Display Driver (MttVDD) pour écrans virtuels et mode AR seul
+french.TaskInstallVigem=Installer aussi le pilote ViGEmBus (v1.22.0) pour manette Bluetooth
+french.GroupNetwork=Réseau :
+french.GroupVirtualDisplay=Écran virtuel :
+french.GroupGamepad=Manette :
+french.StatusInstallVdd=Configuration de Virtual Display Driver (MttVDD)...
+french.StatusInstallVigem=Configuration du pilote ViGEmBus...
+spanish.TaskAutoStart=Iniciar automáticamente con Windows (Recomendado)
+spanish.TaskFirewall=Permitir puertos de Desk2XR (TCP 49152 / UDP 49153) en el Firewall de Windows
+spanish.TaskInstallVdd=Instalar también Virtual Display Driver (MttVDD) para pantallas virtuales y modo solo AR
+spanish.TaskInstallVigem=Instalar también el controlador ViGEmBus (v1.22.0) para mando Bluetooth
+spanish.GroupNetwork=Red:
+spanish.GroupVirtualDisplay=Pantalla virtual:
+spanish.GroupGamepad=Mando:
+spanish.StatusInstallVdd=Configurando Virtual Display Driver (MttVDD)...
+spanish.StatusInstallVigem=Configurando controlador ViGEmBus...
+italian.TaskAutoStart=Avvia automaticamente con Windows (Consigliato)
+italian.TaskFirewall=Consenti le porte Desk2XR (TCP 49152 / UDP 49153) in Windows Firewall
+italian.TaskInstallVdd=Installa anche Virtual Display Driver (MttVDD) per schermi virtuali e modalità solo AR
+italian.TaskInstallVigem=Installa anche il driver ViGEmBus (v1.22.0) per controller Bluetooth
+italian.GroupNetwork=Rete:
+italian.GroupVirtualDisplay=Schermo virtuale:
+italian.GroupGamepad=Gamepad:
+italian.StatusInstallVdd=Configurazione di Virtual Display Driver (MttVDD)...
+italian.StatusInstallVigem=Configurazione del driver ViGEmBus...
+portuguese.TaskAutoStart=Iniciar automaticamente com o Windows (Recomendado)
+portuguese.TaskFirewall=Permitir portas do Desk2XR (TCP 49152 / UDP 49153) no Firewall do Windows
+portuguese.TaskInstallVdd=Instalar também o Virtual Display Driver (MttVDD) para telas virtuais e modo AR
+portuguese.TaskInstallVigem=Instalar também o driver ViGEmBus (v1.22.0) para controle Bluetooth
+portuguese.GroupNetwork=Rede:
+portuguese.GroupVirtualDisplay=Monitor virtual:
+portuguese.GroupGamepad=Gamepad:
+portuguese.StatusInstallVdd=Configurando Virtual Display Driver (MttVDD)...
+portuguese.StatusInstallVigem=Configurando driver ViGEmBus...
+dutch.TaskAutoStart=Automatisch starten met Windows (Aanbevolen)
+dutch.TaskFirewall=Desk2XR-poorten (TCP 49152 / UDP 49153) toestaan in Windows Firewall
+dutch.TaskInstallVdd=Ook Virtual Display Driver (MttVDD) installeren voor virtuele schermen & AR-modus
+dutch.TaskInstallVigem=Ook ViGEmBus-stuurprogramma (v1.22.0) installeren voor Bluetooth-gamepad
+dutch.GroupNetwork=Netwerk:
+dutch.GroupVirtualDisplay=Virtueel scherm:
+dutch.GroupGamepad=Gamepad:
+dutch.StatusInstallVdd=Virtual Display Driver (MttVDD) instellen...
+dutch.StatusInstallVigem=ViGEmBus-gamepadstuurprogramma instellen...
+russian.TaskAutoStart=Запускать автоматически вместе с Windows (Рекомендуется)
+russian.TaskFirewall=Разрешить порты Desk2XR (TCP 49152 / UDP 49153) в брандмауэре Windows
+russian.TaskInstallVdd=Также установить Virtual Display Driver (MttVDD) для виртуальных экранов и режима AR
+russian.TaskInstallVigem=Также установить драйвер ViGEmBus (v1.22.0) для Bluetooth-геймпада
+russian.GroupNetwork=Сеть:
+russian.GroupVirtualDisplay=Виртуальный экран:
+russian.GroupGamepad=Геймпад:
+russian.StatusInstallVdd=Настройка Virtual Display Driver (MttVDD)...
+russian.StatusInstallVigem=Настройка драйвера ViGEmBus...
+ukrainian.TaskAutoStart=Запускати автоматично з Windows (Рекомендовано)
+ukrainian.TaskFirewall=Дозволити порти Desk2XR (TCP 49152 / UDP 49153) у брандмауері Windows
+ukrainian.TaskInstallVdd=Також встановити Virtual Display Driver (MttVDD) для віртуальних екранів і режиму AR
+ukrainian.TaskInstallVigem=Також встановити драйвер ViGEmBus (v1.22.0) для Bluetooth-геймпада
+ukrainian.GroupNetwork=Мережа:
+ukrainian.GroupVirtualDisplay=Віртуальний екран:
+ukrainian.GroupGamepad=Геймпад:
+ukrainian.StatusInstallVdd=Налаштування Virtual Display Driver (MttVDD)...
+ukrainian.StatusInstallVigem=Налаштування драйвера ViGEmBus...
+polish.TaskAutoStart=Uruchamiaj automatycznie z systemem Windows (Zalecane)
+polish.TaskFirewall=Zezwól na porty Desk2XR (TCP 49152 / UDP 49153) w zaporze Windows
+polish.TaskInstallVdd=Zainstaluj także Virtual Display Driver (MttVDD) dla ekranów wirtualnych i trybu AR
+polish.TaskInstallVigem=Zainstaluj także sterownik ViGEmBus (v1.22.0) dla gamepada Bluetooth
+polish.GroupNetwork=Sieć:
+polish.GroupVirtualDisplay=Ekran wirtualny:
+polish.GroupGamepad=Gamepad:
+polish.StatusInstallVdd=Konfigurowanie Virtual Display Driver (MttVDD)...
+polish.StatusInstallVigem=Konfigurowanie sterownika ViGEmBus...
+czech.TaskAutoStart=Spouštět automaticky s Windows (Doporučeno)
+czech.TaskFirewall=Povolit porty Desk2XR (TCP 49152 / UDP 49153) v bráně Windows Firewall
+czech.TaskInstallVdd=Nainstalovat také Virtual Display Driver (MttVDD) pro virtuální obrazovky a režim AR
+czech.TaskInstallVigem=Nainstalovat také ovladač ViGEmBus (v1.22.0) pro Bluetooth gamepad
+czech.GroupNetwork=Síť:
+czech.GroupVirtualDisplay=Virtuální displej:
+czech.GroupGamepad=Gamepad:
+czech.StatusInstallVdd=Nastavování Virtual Display Driver (MttVDD)...
+czech.StatusInstallVigem=Nastavování ovladače ViGEmBus...
+slovak.TaskAutoStart=Spúšťať automaticky s Windows (Odporúčané)
+slovak.TaskFirewall=Povoliť porty Desk2XR (TCP 49152 / UDP 49153) vo firewalle Windows
+slovak.TaskInstallVdd=Nainštalovať aj Virtual Display Driver (MttVDD) pre virtuálne obrazovky a režim AR
+slovak.TaskInstallVigem=Nainštalovať aj ovládač ViGEmBus (v1.22.0) pre Bluetooth gamepad
+slovak.GroupNetwork=Sieť:
+slovak.GroupVirtualDisplay=Virtuálny displej:
+slovak.GroupGamepad=Gamepad:
+slovak.StatusInstallVdd=Nastavovanie Virtual Display Driver (MttVDD)...
+slovak.StatusInstallVigem=Nastavovanie ovládača ViGEmBus...
+hungarian.TaskAutoStart=Automatikus indítás Windows-szal (Ajánlott)
+hungarian.TaskFirewall=Desk2XR portok (TCP 49152 / UDP 49153) engedélyezése a Windows tűzfalban
+hungarian.TaskInstallVdd=Virtual Display Driver (MttVDD) telepítése virtuális kijelzőkhöz és AR módhoz
+hungarian.TaskInstallVigem=ViGEmBus illesztőprogram (v1.22.0) telepítése Bluetooth kontrollerhez
+hungarian.GroupNetwork=Hálózat:
+hungarian.GroupVirtualDisplay=Virtuális kijelző:
+hungarian.GroupGamepad=Gamepad:
+hungarian.StatusInstallVdd=Virtual Display Driver (MttVDD) beállítása...
+hungarian.StatusInstallVigem=ViGEmBus gamepad-illesztő beállítása...
+romanian.TaskAutoStart=Pornește automat odată cu Windows (Recomandat)
+romanian.TaskFirewall=Permite porturile Desk2XR (TCP 49152 / UDP 49153) în Firewall Windows
+romanian.TaskInstallVdd=Instalează și Virtual Display Driver (MttVDD) pentru ecrane virtuale și modul AR
+romanian.TaskInstallVigem=Instalează și driverul ViGEmBus (v1.22.0) pentru gamepad Bluetooth
+romanian.GroupNetwork=Rețea:
+romanian.GroupVirtualDisplay=Afișaj virtual:
+romanian.GroupGamepad=Gamepad:
+romanian.StatusInstallVdd=Se configurează Virtual Display Driver (MttVDD)...
+romanian.StatusInstallVigem=Se configurează driverul ViGEmBus...
+bulgarian.TaskAutoStart=Стартирай автоматично с Windows (Препоръчително)
+bulgarian.TaskFirewall=Разреши портовете Desk2XR (TCP 49152 / UDP 49153) в защитната стена на Windows
+bulgarian.TaskInstallVdd=Инсталирай и Virtual Display Driver (MttVDD) за виртуални екрани и режим AR
+bulgarian.TaskInstallVigem=Инсталирай и драйвера ViGEmBus (v1.22.0) за Bluetooth геймпад
+bulgarian.GroupNetwork=Мрежа:
+bulgarian.GroupVirtualDisplay=Виртуален екран:
+bulgarian.GroupGamepad=Геймпад:
+bulgarian.StatusInstallVdd=Настройване на Virtual Display Driver (MttVDD)...
+bulgarian.StatusInstallVigem=Настройване на драйвера ViGEmBus...
+croatian.TaskAutoStart=Pokreni automatski sa sustavom Windows (Preporučeno)
+croatian.TaskFirewall=Dopusti portove Desk2XR (TCP 49152 / UDP 49153) u vatrozidu Windows
+croatian.TaskInstallVdd=Instaliraj i Virtual Display Driver (MttVDD) za virtualne zaslone i AR način
+croatian.TaskInstallVigem=Instaliraj i upravljački program ViGEmBus (v1.22.0) za Bluetooth kontroler
+croatian.GroupNetwork=Mreža:
+croatian.GroupVirtualDisplay=Virtualni zaslon:
+croatian.GroupGamepad=Gamepad:
+croatian.StatusInstallVdd=Postavljanje Virtual Display Driver (MttVDD)...
+croatian.StatusInstallVigem=Postavljanje upravljačkog programa ViGEmBus...
+slovenian.TaskAutoStart=Zaženi samodejno z Windows (Priporočeno)
+slovenian.TaskFirewall=Dovoli vrata Desk2XR (TCP 49152 / UDP 49153) v požarnem zidu Windows
+slovenian.TaskInstallVdd=Namesti tudi Virtual Display Driver (MttVDD) za navidezne zaslone in način AR
+slovenian.TaskInstallVigem=Namesti tudi gonilnik ViGEmBus (v1.22.0) za igralni plošček Bluetooth
+slovenian.GroupNetwork=Omrežje:
+slovenian.GroupVirtualDisplay=Navidezni zaslon:
+slovenian.GroupGamepad=Igralni plošček:
+slovenian.StatusInstallVdd=Nastavljanje Virtual Display Driver (MttVDD)...
+slovenian.StatusInstallVigem=Nastavljanje gonilnika ViGEmBus...
+greek.TaskAutoStart=Αυτόματη εκκίνηση με τα Windows (Συνιστάται)
+greek.TaskFirewall=Να επιτρέπονται οι θύρες Desk2XR (TCP 49152 / UDP 49153) στο Τείχος προστασίας Windows
+greek.TaskInstallVdd=Εγκατάσταση και του Virtual Display Driver (MttVDD) για εικονικές οθόνες & λειτουργία AR
+greek.TaskInstallVigem=Εγκατάσταση και του οδηγού ViGEmBus (v1.22.0) για χειριστήριο Bluetooth
+greek.GroupNetwork=Δίκτυο:
+greek.GroupVirtualDisplay=Εικονική οθόνη:
+greek.GroupGamepad=Χειριστήριο:
+greek.StatusInstallVdd=Ρύθμιση Virtual Display Driver (MttVDD)...
+greek.StatusInstallVigem=Ρύθμιση οδηγού ViGEmBus...
+swedish.TaskAutoStart=Starta automatiskt med Windows (Rekommenderas)
+swedish.TaskFirewall=Tillåt Desk2XR-portar (TCP 49152 / UDP 49153) i Windows-brandväggen
+swedish.TaskInstallVdd=Installera även Virtual Display Driver (MttVDD) för virtuella skärmar och AR-läge
+swedish.TaskInstallVigem=Installera även ViGEmBus-drivrutin (v1.22.0) för Bluetooth-handkontroll
+swedish.GroupNetwork=Nätverk:
+swedish.GroupVirtualDisplay=Virtuell skärm:
+swedish.GroupGamepad=Handkontroll:
+swedish.StatusInstallVdd=Konfigurerar Virtual Display Driver (MttVDD)...
+swedish.StatusInstallVigem=Konfigurerar ViGEmBus-drivrutin...
+danish.TaskAutoStart=Start automatisk med Windows (Anbefalet)
+danish.TaskFirewall=Tillad Desk2XR-porte (TCP 49152 / UDP 49153) i Windows Firewall
+danish.TaskInstallVdd=Installer også Virtual Display Driver (MttVDD) til virtuelle skærme og AR-tilstand
+danish.TaskInstallVigem=Installer også ViGEmBus-driver (v1.22.0) til Bluetooth-controller
+danish.GroupNetwork=Netværk:
+danish.GroupVirtualDisplay=Virtuel skærm:
+danish.GroupGamepad=Gamepad:
+danish.StatusInstallVdd=Opsætter Virtual Display Driver (MttVDD)...
+danish.StatusInstallVigem=Opsætter ViGEmBus-driver...
+finnish.TaskAutoStart=Käynnistä automaattisesti Windowsin kanssa (Suositus)
+finnish.TaskFirewall=Salli Desk2XR-portit (TCP 49152 / UDP 49153) Windowsin palomuurissa
+finnish.TaskInstallVdd=Asenna myös Virtual Display Driver (MttVDD) virtuaalinäytöille ja AR-tilalle
+finnish.TaskInstallVigem=Asenna myös ViGEmBus-ajuri (v1.22.0) Bluetooth-ohjaimelle
+finnish.GroupNetwork=Verkko:
+finnish.GroupVirtualDisplay=Virtuaalinäyttö:
+finnish.GroupGamepad=Peliohjain:
+finnish.StatusInstallVdd=Määritetään Virtual Display Driver (MttVDD)...
+finnish.StatusInstallVigem=Määritetään ViGEmBus-ajuria...
+norwegian.TaskAutoStart=Start automatisk med Windows (Anbefalt)
+norwegian.TaskFirewall=Tillat Desk2XR-porter (TCP 49152 / UDP 49153) i Windows-brannmuren
+norwegian.TaskInstallVdd=Installer også Virtual Display Driver (MttVDD) for virtuelle skjermer og AR-modus
+norwegian.TaskInstallVigem=Installer også ViGEmBus-driver (v1.22.0) for Bluetooth-kontroller
+norwegian.GroupNetwork=Nettverk:
+norwegian.GroupVirtualDisplay=Virtuell skjerm:
+norwegian.GroupGamepad=Gamepad:
+norwegian.StatusInstallVdd=Setter opp Virtual Display Driver (MttVDD)...
+norwegian.StatusInstallVigem=Setter opp ViGEmBus-driver...
+estonian.TaskAutoStart=Käivita koos Windowsiga automaatselt (Soovitatav)
+estonian.TaskFirewall=Luba Desk2XR pordid (TCP 49152 / UDP 49153) Windowsi tulemüüris
+estonian.TaskInstallVdd=Paigalda ka Virtual Display Driver (MttVDD) virtuaalekraanide ja AR-režiimi jaoks
+estonian.TaskInstallVigem=Paigalda ka ViGEmBus draiver (v1.22.0) Bluetooth-mängupuldi jaoks
+estonian.GroupNetwork=Võrk:
+estonian.GroupVirtualDisplay=Virtuaalekraan:
+estonian.GroupGamepad=Mängupult:
+estonian.StatusInstallVdd=Virtual Display Driver (MttVDD) seadistamine...
+estonian.StatusInstallVigem=ViGEmBus draiveri seadistamine...
+lithuanian.TaskAutoStart=Paleisti automatiškai su Windows (Rekomenduojama)
+lithuanian.TaskFirewall=Leisti Desk2XR prievadus (TCP 49152 / UDP 49153) Windows užkardoje
+lithuanian.TaskInstallVdd=Taip pat įdiegti Virtual Display Driver (MttVDD) virtualiems ekranams ir AR režimui
+lithuanian.TaskInstallVigem=Taip pat įdiegti ViGEmBus tvarkyklę (v1.22.0) Bluetooth valdikliui
+lithuanian.GroupNetwork=Tinklas:
+lithuanian.GroupVirtualDisplay=Virtualus ekranas:
+lithuanian.GroupGamepad=Žaidimų pultas:
+lithuanian.StatusInstallVdd=Nustatoma Virtual Display Driver (MttVDD)...
+lithuanian.StatusInstallVigem=Nustatoma ViGEmBus tvarkyklė...
+latvian.TaskAutoStart=Palaist automātiski ar Windows (Ieteicams)
+latvian.TaskFirewall=Atļaut Desk2XR portus (TCP 49152 / UDP 49153) Windows ugunsmūrī
+latvian.TaskInstallVdd=Instalēt arī Virtual Display Driver (MttVDD) virtuālajiem ekrāniem un AR režīmam
+latvian.TaskInstallVigem=Instalēt arī ViGEmBus draiveri (v1.22.0) Bluetooth kontrolierim
+latvian.GroupNetwork=Tīkls:
+latvian.GroupVirtualDisplay=Virtuālais ekrāns:
+latvian.GroupGamepad=Kontrolieris:
+latvian.StatusInstallVdd=Iestata Virtual Display Driver (MttVDD)...
+latvian.StatusInstallVigem=Iestata ViGEmBus draiveri...
+turkish.TaskAutoStart=Windows başladığında otomatik başlat (Önerilen)
+turkish.TaskFirewall=Windows Güvenlik Duvarında Desk2XR bağlantı noktalarına (TCP 49152 / UDP 49153) izin ver
+turkish.TaskInstallVdd=Sanal ekranlar ve yalnızca AR modu için Virtual Display Driver (MttVDD) kur
+turkish.TaskInstallVigem=Bluetooth oyun kumandası için ViGEmBus sürücüsünü (v1.22.0) kur
+turkish.GroupNetwork=Ağ:
+turkish.GroupVirtualDisplay=Sanal Ekran:
+turkish.GroupGamepad=Oyun Kumandası:
+turkish.StatusInstallVdd=Virtual Display Driver (MttVDD) ayarlanıyor...
+turkish.StatusInstallVigem=ViGEmBus sürücüsü ayarlanıyor...
+arabic.TaskAutoStart=التشغيل تلقائياً عند بدء Windows (موصى به)
+arabic.TaskFirewall=السماح بمنافذ Desk2XR (TCP 49152 / UDP 49153) في جدار حماية Windows
+arabic.TaskInstallVdd=تثبيت برنامج تشغيل الشاشة الافتراضية (MttVDD) للشاشات الافتراضية ووضع AR
+arabic.TaskInstallVigem=تثبيت برنامج تشغيل ViGEmBus (v1.22.0) لدعم يد التحكم عبر Bluetooth
+arabic.GroupNetwork=الشبكة:
+arabic.GroupVirtualDisplay=الشاشة الافتراضية:
+arabic.GroupGamepad=يد التحكم:
+arabic.StatusInstallVdd=جارٍ إعداد برنامج تشغيل الشاشة الافتراضية (MttVDD)...
+arabic.StatusInstallVigem=جارٍ إعداد برنامج تشغيل ViGEmBus...
+hindi.TaskAutoStart=Windows शुरू होने पर स्वतः प्रारंभ करें (अनुशंसित)
+hindi.TaskFirewall=Windows फ़ायरवॉल में Desk2XR पोर्ट (TCP 49152 / UDP 49153) की अनुमति दें
+hindi.TaskInstallVdd=वर्चुअल स्क्रीन और AR-Only मोड के लिए Virtual Display Driver (MttVDD) भी इंस्टॉल करें
+hindi.TaskInstallVigem=Bluetooth गेमपैड के लिए ViGEmBus ड्राइवर (v1.22.0) भी इंस्टॉल करें
+hindi.GroupNetwork=नेटवर्क:
+hindi.GroupVirtualDisplay=वर्चुअल डिस्प्ले:
+hindi.GroupGamepad=गेमपैड:
+hindi.StatusInstallVdd=Virtual Display Driver (MttVDD) सेट किया जा रहा है...
+hindi.StatusInstallVigem=ViGEmBus ड्राइवर सेट किया जा रहा है...
+thai.TaskAutoStart=เริ่มอัตโนมัติเมื่อเปิด Windows (แนะนำ)
+thai.TaskFirewall=อนุญาตพอร์ต Desk2XR (TCP 49152 / UDP 49153) ในไฟร์วอลล์ Windows
+thai.TaskInstallVdd=ติดตั้ง Virtual Display Driver (MttVDD) สำหรับจอเสมือนและโหมด AR ด้วย
+thai.TaskInstallVigem=ติดตั้งไดรเวอร์ ViGEmBus (v1.22.0) สำหรับเกมแพด Bluetooth ด้วย
+thai.GroupNetwork=เครือข่าย:
+thai.GroupVirtualDisplay=จอเสมือน:
+thai.GroupGamepad=เกมแพด:
+thai.StatusInstallVdd=กำลังตั้งค่า Virtual Display Driver (MttVDD)...
+thai.StatusInstallVigem=กำลังตั้งค่าไดรเวอร์ ViGEmBus...
+vietnamese.TaskAutoStart=Tự động khởi chạy cùng Windows (Khuyên dùng)
+vietnamese.TaskFirewall=Cho phép cổng Desk2XR (TCP 49152 / UDP 49153) trong Tường lửa Windows
+vietnamese.TaskInstallVdd=Cài thêm Virtual Display Driver (MttVDD) cho màn hình ảo và chế độ chỉ AR
+vietnamese.TaskInstallVigem=Cài thêm trình điều khiển ViGEmBus (v1.22.0) cho tay cầm Bluetooth
+vietnamese.GroupNetwork=Mạng:
+vietnamese.GroupVirtualDisplay=Màn hình ảo:
+vietnamese.GroupGamepad=Tay cầm:
+vietnamese.StatusInstallVdd=Đang thiết lập Virtual Display Driver (MttVDD)...
+vietnamese.StatusInstallVigem=Đang thiết lập trình điều khiển ViGEmBus...
+indonesian.TaskAutoStart=Jalankan otomatis saat Windows dimulai (Disarankan)
+indonesian.TaskFirewall=Izinkan port Desk2XR (TCP 49152 / UDP 49153) di Windows Firewall
+indonesian.TaskInstallVdd=Instal juga Virtual Display Driver (MttVDD) untuk layar virtual & mode AR
+indonesian.TaskInstallVigem=Instal juga driver ViGEmBus (v1.22.0) untuk gamepad Bluetooth
+indonesian.GroupNetwork=Jaringan:
+indonesian.GroupVirtualDisplay=Layar Virtual:
+indonesian.GroupGamepad=Gamepad:
+indonesian.StatusInstallVdd=Menyiapkan Virtual Display Driver (MttVDD)...
+indonesian.StatusInstallVigem=Menyiapkan driver ViGEmBus...
 
 [Tasks]
 Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "Network:"; Check: IsAdminInstallMode
-Name: "installvdd"; Description: "{cm:TaskInstallVdd}"; GroupDescription: "Virtual Display:"; Flags: unchecked
-Name: "installvigem"; Description: "{cm:TaskInstallVigem}"; GroupDescription: "Gamepad Support:"; Flags: unchecked
+Name: "firewall"; Description: "{cm:TaskFirewall}"; GroupDescription: "{cm:GroupNetwork}"; Check: IsAdminInstallMode
+Name: "installvdd"; Description: "{cm:TaskInstallVdd}"; GroupDescription: "{cm:GroupVirtualDisplay}"; Flags: unchecked
+Name: "installvigem"; Description: "{cm:TaskInstallVigem}"; GroupDescription: "{cm:GroupGamepad}"; Flags: unchecked
 
 [InstallDelete]
 Type: filesandordirs; Name: "{userpf}\Desk2XR Host"
@@ -139,8 +457,8 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host App"" dir=in action=allow program=""{app}\desk2xr-host.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host ADB"" dir=in action=allow program=""{app}\adb\adb.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host TSBridge"" dir=in action=allow program=""{app}\tsbridge\desk2xr-tsbridge.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "Setting up Virtual Display Driver (MttVDD)..."
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-ViGEmBusDriver.ps1"""; Tasks: installvigem; StatusMsg: "Setting up ViGEmBus Gamepad Driver..."
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "{cm:StatusInstallVdd}"
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-ViGEmBusDriver.ps1"""; Tasks: installvigem; StatusMsg: "{cm:StatusInstallVigem}"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--show-ui"; Description: "{cm:LaunchProgram,Desk2XR Host}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--launch-user-host --minimized"; Flags: runhidden waituntilterminated; Check: WizardSilent and IsAdminInstallMode

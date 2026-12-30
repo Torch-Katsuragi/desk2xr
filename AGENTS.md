@@ -37,10 +37,10 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `host-windows/src/display_ctrl.hpp`, `display_layout_solver.hpp`, `vdd_config_win.hpp` — Virtual Display Driver (`MttVDD`) toggle, DPI scaling, topology layout solver, XML mode config
 - `host-windows/src/sys_bridge_win.hpp`, `secure_desktop_win.hpp` — Optional `Desk2XRHostService` Session-1 `SYSTEM` bridge & Winlogon transition/recovery state machine
 - `host-windows/src/updater_win.hpp` — WinHTTP `releases/latest` check + BCrypt SHA-256 verification + Inno Setup `/SILENT` auto-update
-- `host-windows/src/gui_win.hpp`, `i18n_win.hpp`, `text_json_win.hpp` — Win32 host tray/status window UI, 24-language localization, UTF-8/JSON helpers
+- `host-windows/src/gui_win.hpp`, `i18n_win.hpp`, `text_json_win.hpp` — Win32 host tray/status window UI, 35-language localization, UTF-8/JSON helpers
 - `host-windows/src/usb_bridge.hpp`, `discovery.hpp`, `tsbridge_win.hpp` — `adb reverse` USB bridge, mDNS/LAN discovery, and built-in `tsnet` sidecar supervisor
 - `host-windows/src/vr_shared_win.hpp`, `vr_host_win.hpp`, `vr_input_mapper_win.hpp`, `vr_shader_win.hpp`, `vr_driver_dll.cpp`, `host-windows/vrdriver/` — Experimental Full Space SteamVR direct-mode virtual HMD/controller driver (`driver_desk2xr.dll`), D3D11 SBS stereo shader pipeline, IPC/SHM bridge, and input mapper
-- `host-windows/installer/desk2xr-host.iss` — Inno Setup 6 wizard (24 languages)
+- `host-windows/installer/desk2xr-host.iss` — Inno Setup 6 wizard (35 languages)
 
 ### macOS Host (`host-macos/`)
 - `host-macos/src/main.swift`, `HttpServer.swift`, `ConfigStore.swift` — Menu bar / daemon host, HTTP/REST & binary streaming server, `HostConfig` persistence

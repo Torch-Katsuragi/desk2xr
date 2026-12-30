@@ -617,9 +617,294 @@ inline const HostStrings& get_host_strings(const std::string& resolvedLang) {
         };
         return s;
     }
-    // Other European / South Asian languages (cs, sk, hu, ro, bg, hr, sl, el, sv, da, fi, nb, et, lt, lv, hi)
-    // share clean English-compatible UI labels with localized Language button/autonym
-    // so every single one of the 35 languages is selectable & persisted cleanly.
+    if (resolvedLang == "cs") {
+        static const HostStrings s = {
+            L"Nelze najít instalační složku.", L"Kopírování spustitelného souboru selhalo.", L"Nainstalováno s automatickým spouštěním.",
+            L"Otevřít QR a stav", L"Obnovit QR", L"Spouštět s Windows", L"Obnovit fyzické monitory", L"Jazyk", L"Ukončit", L"Auto (OS): ",
+            L"Přidat zař.", L"Nový QR", L"QR: Tmavý", L"QR: Velmi tm.", L"QR: Jasný", L"Instalovat", L"Auto-start", L"Auto-start: ZAP", L"Auto-start: VYP",
+            L"VDD: Připrav.", L"Instal. VDD", L"Do lišty", L"Ukončit",
+            L"Streamování (", L" aktiv.)", L"Spárováno: ", L"Spárováno • Připraveno", L"Čekání na párování",
+            L"Klepněte na «QR Pair» v Desk2XR na XREAL AURA\na naskenujte tento QR kód.",
+            L"Streamování do XREAL AURA", L"Spárováno a připraveno", L"Spárované XR zařízení", L"Zařízení: ",
+            L"1. Klepnutím na náhled monitoru v XREAL AURA jej otevřete\n"
+            L"2. Skrytím do lišty zůstane hostitel běžet na pozadí\n"
+            L"3. Pro přidání dalšího zařízení klikněte na «Přidat zař.»",
+            L"(žádné)", L" +", L" další", L"PC: ", L"PIN: ", L"VDD: ", L"Nainstalováno", L"Volitelné",
+            L"Vytvořen nový párovací QR kód.", L"Automatické spuštění zapnuto.", L"Automatické spuštění vypnuto.",
+            L"MttVDD je již nainstalováno.", L"Spuštěn instalační skript VDD.", L"Otevřena stránka stažení VDD.", L"Párování s AURA dokončeno!"
+        };
+        return s;
+    }
+    if (resolvedLang == "sk") {
+        static const HostStrings s = {
+            L"Nepodarilo sa nájsť inštalačný priečinok.", L"Kopírovanie spustiteľného súboru zlyhalo.", L"Nainštalované s automatickým spúšťaním.",
+            L"Otvoriť QR a stav", L"Obnoviť QR", L"Spúšťať s Windows", L"Obnoviť fyzické monitory", L"Jazyk", L"Ukončiť", L"Auto (OS): ",
+            L"Pridať zar.", L"Nový QR", L"QR: Tmavý", L"QR: Veľmi tm.", L"QR: Jasný", L"Inštalovať", L"Auto-štart", L"Auto-štart: ZAP", L"Auto-štart: VYP",
+            L"VDD: Priprav.", L"Inštal. VDD", L"Do lišty", L"Ukončiť",
+            L"Streamovanie (", L" aktív.)", L"Spárované: ", L"Spárované • Pripravené", L"Čakanie na párovanie",
+            L"Ťuknite na «QR Pair» v Desk2XR na XREAL AURA\na naskenujte tento QR kód.",
+            L"Streamovanie do XREAL AURA", L"Spárované a pripravené", L"Spárované XR zariadenie", L"Zariadenie: ",
+            L"1. Ťuknutím na náhľad monitora v XREAL AURA ho otvoríte\n"
+            L"2. Skrytím do lišty zostane hostiteľ bežať na pozadí\n"
+            L"3. Pre pridanie ďalšieho zariadenia kliknite na «Pridať zar.»",
+            L"(žiadne)", L" +", L" ďalšie", L"PC: ", L"PIN: ", L"VDD: ", L"Nainštalované", L"Voliteľné",
+            L"Vytvorený nový párovací QR kód.", L"Automatické spustenie zapnuté.", L"Automatické spustenie vypnuté.",
+            L"MttVDD je už nainštalované.", L"Spustený inštalačný skript VDD.", L"Otvorená stránka stiahnutia VDD.", L"Párovanie s AURA dokončené!"
+        };
+        return s;
+    }
+    if (resolvedLang == "hu") {
+        static const HostStrings s = {
+            L"A telepítési mappa nem található.", L"A futtatható fájl másolása sikertelen.", L"Telepítve automatikus indítással.",
+            L"QR és állapot", L"Új QR kód", L"Indítás Windows-szal", L"Fizikai kijelzők visszaáll.", L"Nyelv", L"Kilépés", L"Auto (OS): ",
+            L"Új eszköz", L"Új QR", L"QR: Sötét", L"QR: Nagyon söt.", L"QR: Világos", L"Telepítés", L"Auto-indítás", L"Auto-ind.: BE", L"Auto-ind.: KI",
+            L"VDD: Kész", L"VDD telepít.", L"Tálcára", L"Kilépés",
+            L"Közvetítés (", L" aktív)", L"Párosítva: ", L"Párosítva • Kész", L"Várakozás párosításra",
+            L"Koppintson a «QR Pair» gombra a XREAL AURA Desk2XR\nalkalmazásában, és olvassa be ezt a QR-kódot.",
+            L"Közvetítés XREAL AURA-ra", L"Párosítva és kész", L"Párosított XR eszköz", L"Eszköz: ",
+            L"1. Koppintson egy monitorra a XREAL AURA-n a megnyitáshoz\n"
+            L"2. A tálcára rejtve a háttérben tovább fut\n"
+            L"3. Új eszköz hozzáadásához kattintson az «Új eszköz» gombra",
+            L"(nincs)", L" +", L" további", L"PC: ", L"PIN: ", L"VDD: ", L"Telepítve", L"Opcionális",
+            L"Új párosítási QR-kód készült.", L"Automatikus indítás bekapcsolva.", L"Automatikus indítás kikapcsolva.",
+            L"Az MttVDD már telepítve van.", L"VDD telepítő szkript elindítva.", L"VDD letöltési oldal megnyitva.", L"Sikeres párosítás AURA-val!"
+        };
+        return s;
+    }
+    if (resolvedLang == "ro") {
+        static const HostStrings s = {
+            L"Nu s-a găsit folderul de instalare.", L"Copierea fișierului executabil a eșuat.", L"Instalat cu pornire automată.",
+            L"Deschide QR și stare", L"Regenerează QR", L"Pornește cu Windows", L"Restaurează monitoarele", L"Limbă", L"Ieșire", L"Auto (OS): ",
+            L"Adaugă disp.", L"QR nou", L"QR: Întunecat", L"QR: Foarte înt.", L"QR: Luminos", L"Instalare", L"Pornire auto", L"Auto: PORNIT", L"Auto: OPRIT",
+            L"VDD: Gata", L"Inst. VDD", L"În bară", L"Ieșire",
+            L"Streaming (", L" activ)", L"Asociat: ", L"Asociat • Pregătit", L"Se așteaptă asocierea",
+            L"Atingeți «QR Pair» în Desk2XR pe XREAL AURA\nși scanați acest cod QR pentru conectare.",
+            L"Streaming către XREAL AURA", L"Asociat și pregătit", L"Dispozitiv XR asociat", L"Dispozitiv: ",
+            L"1. Atingeți un monitor pe XREAL AURA pentru a-l deschide\n"
+            L"2. Ascunderea în bară păstrează gazda activă în fundal\n"
+            L"3. Apăsați «Adaugă disp.» pentru alt dispozitiv",
+            L"(niciuna)", L" +", L" în plus", L"PC: ", L"PIN: ", L"VDD: ", L"Instalat", L"Opțional",
+            L"A fost generat un nou cod QR.", L"Pornirea automată a fost activată.", L"Pornirea automată a fost dezactivată.",
+            L"MttVDD este deja instalat.", L"Scriptul de instalare VDD a pornit.", L"Pagina de descărcare VDD s-a deschis.", L"Asociat cu AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "bg") {
+        static const HostStrings s = {
+            L"Папката за инсталиране не е намерена.", L"Неуспешно копиране на изпълнимия файл.", L"Инсталирано с автоматично стартиране.",
+            L"Отвори QR и статус", L"Нов QR код", L"Старт с Windows", L"Възстанови мониторите", L"Език", L"Изход", L"Авто (ОС): ",
+            L"Добави устр.", L"Нов QR", L"QR: Тъмен", L"QR: Много тъм.", L"QR: Ярък", L"Инсталирай", L"Автостарт", L"Авто: ВКЛ", L"Авто: ИЗКЛ",
+            L"VDD: Готов", L"Инст. VDD", L"В трея", L"Изход",
+            L"Стрийминг (", L" актив.)", L"Сдвоено: ", L"Сдвоено • Готово", L"Изчакване на сдвояване",
+            L"Докоснете «QR Pair» в Desk2XR на XREAL AURA\nи сканирайте този QR код за връзка.",
+            L"Стрийминг към XREAL AURA", L"Сдвоено и готово", L"Сдвоено XR устройство", L"Устройство: ",
+            L"1. Докоснете монитор в XREAL AURA, за да го отворите\n"
+            L"2. Скриването в трея оставя хоста да работи във фон\n"
+            L"3. Натиснете «Добави устр.» за друго устройство",
+            L"(няма)", L" +", L" още", L"ПК: ", L"PIN: ", L"VDD: ", L"Инсталиран", L"По избор",
+            L"Създаден е нов QR код.", L"Автостартът е включен.", L"Автостартът е изключен.",
+            L"MttVDD вече е инсталиран.", L"Скриптът за VDD е стартиран.", L"Страницата за VDD е отворена.", L"Сдвояването с AURA е успешно!"
+        };
+        return s;
+    }
+    if (resolvedLang == "hr") {
+        static const HostStrings s = {
+            L"Nije moguće pronaći mapu instalacije.", L"Kopiranje izvršne datoteke nije uspjelo.", L"Instalirano s automatskim pokretanjem.",
+            L"Otvori QR i status", L"Novi QR kod", L"Pokreni s Windowsom", L"Vrati fizičke monitore", L"Jezik", L"Izlaz", L"Auto (OS): ",
+            L"Dodaj uređen.", L"Novi QR", L"QR: Tamno", L"QR: Vrlo tam.", L"QR: Svijetlo", L"Instaliraj", L"Auto-start", L"Auto: UKLJ", L"Auto: ISKLJ",
+            L"VDD: Spreman", L"Inst. VDD", L"U traku", L"Izlaz",
+            L"Strujanje (", L" aktiv.)", L"Upareno: ", L"Upareno • Spremno", L"Čekanje uparivanja",
+            L"Dodirnite «QR Pair» u Desk2XR na XREAL AURA\ni skenirajte ovaj QR kod za povezivanje.",
+            L"Strujanje na XREAL AURA", L"Upareno i spremno", L"Upareni XR uređaj", L"Uređaj: ",
+            L"1. Dodirnite monitor na XREAL AURA za otvaranje\n"
+            L"2. Skrivanje u traku ostavlja host aktivnim u pozadini\n"
+            L"3. Pritisnite «Dodaj uređaj» za drugi uređaj",
+            L"(nema)", L" +", L" više", L"PC: ", L"PIN: ", L"VDD: ", L"Instalirano", L"Opcionalno",
+            L"Generiran je novi QR kod.", L"Automatsko pokretanje uključeno.", L"Automatsko pokretanje isključeno.",
+            L"MttVDD je već instaliran.", L"Pokrenuta je skripta za VDD.", L"Otvorena je stranica za preuzimanje VDD.", L"Uspješno upareno s AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "sl") {
+        static const HostStrings s = {
+            L"Mape za namestitev ni mogoče najti.", L"Kopiranje izvedljive datoteke ni uspelo.", L"Nameščeno s samodejnim zagonom.",
+            L"Odpri QR in stanje", L"Nov QR koda", L"Zaženi z Windows", L"Obnovi fizične monitorje", L"Jezik", L"Izhod", L"Auto (OS): ",
+            L"Dodaj napr.", L"Nov QR", L"QR: Temno", L"QR: Zelo tem.", L"QR: Svetlo", L"Namesti", L"Samodejni zagon", L"Auto: VKL", L"Auto: IZK",
+            L"VDD: Priprav.", L"Nam. VDD", L"V vrstico", L"Izhod",
+            L"Pretakanje (", L" aktiv.)", L"Povezano: ", L"Povezano • Pripravljeno", L"Čakanje na seznanjanje",
+            L"Tapnite «QR Pair» v Desk2XR na XREAL AURA\nin optično preberite to kodo QR.",
+            L"Pretakanje v XREAL AURA", L"Povezano in pripravljeno", L"Seznanjena XR naprava", L"Naprava: ",
+            L"1. Tapnite monitor na XREAL AURA, da ga odprete\n"
+            L"2. Skrivanje v vrstico ohrani gostitelja v ozadju\n"
+            L"3. Za drugo napravo kliknite «Dodaj napr.»",
+            L"(brez)", L" +", L" več", L"PC: ", L"PIN: ", L"VDD: ", L"Nameščeno", L"Izbirno",
+            L"Ustvarjena je nova koda QR.", L"Samodejni zagon vklopljen.", L"Samodejni zagon izklopljen.",
+            L"MttVDD je že nameščen.", L"Skript za namestitev VDD je zagnan.", L"Odprta je stran za prenos VDD.", L"Seznanjanje z AURA uspelo!"
+        };
+        return s;
+    }
+    if (resolvedLang == "el") {
+        static const HostStrings s = {
+            L"Δεν βρέθηκε ο φάκελος εγκατάστασης.", L"Αποτυχία αντιγραφής εκτελέσιμου.", L"Εγκαταστάθηκε με αυτόματη εκκίνηση.",
+            L"Άνοιγμα QR & κατάστασης", L"Νέο QR", L"Εκκίνηση με τα Windows", L"Επαναφορά οθονών", L"Γλώσσα", L"Έξοδος", L"Αυτόμ. (OS): ",
+            L"Προσθ. συσκ.", L"Νέο QR", L"QR: Σκούρο", L"QR: Πολύ σκ.", L"QR: Φωτεινό", L"Εγκατάσταση", L"Αυτ. εκκίν.", L"Αυτ.: ΝΑΙ", L"Αυτ.: ΟΧΙ",
+            L"VDD: Έτοιμο", L"Εγκ. VDD", L"Στη γραμμή", L"Έξοδος",
+            L"Ροή (", L" ενεργ.)", L"Ζευγ.: ", L"Ζευγοποιημένο • Έτοιμο", L"Αναμονή ζευγοποίησης",
+            L"Πατήστε «QR Pair» στο Desk2XR στο XREAL AURA\nκαι σαρώστε αυτόν τον κωδικό QR.",
+            L"Ροή προς XREAL AURA", L"Ζευγοποιημένο & έτοιμο", L"Συσκευή XR", L"Συσκευή: ",
+            L"1. Πατήστε μια οθόνη στο XREAL AURA για άνοιγμα\n"
+            L"2. Η απόκρυψη κρατά τον διακομιστή στο παρασκήνιο\n"
+            L"3. Πατήστε «Προσθ. συσκ.» για άλλη συσκευή",
+            L"(κανένα)", L" +", L" ακόμα", L"PC: ", L"PIN: ", L"VDD: ", L"Εγκατεστημένο", L"Προαιρετικό",
+            L"Δημιουργήθηκε νέος κωδικός QR.", L"Η αυτόματη εκκίνηση ενεργοποιήθηκε.", L"Η αυτόματη εκκίνηση απενεργοποιήθηκε.",
+            L"Το MttVDD είναι ήδη εγκατεστημένο.", L"Εκκινήθηκε το σενάριο VDD.", L"Άνοιξε η σελίδα λήψης VDD.", L"Επιτυχής ζευγοποίηση με AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "sv") {
+        static const HostStrings s = {
+            L"Kunde inte hitta installationsmappen.", L"Misslyckades med att kopiera programfilen.", L"Installerat med autostart aktiverad.",
+            L"Öppna QR och status", L"Nytt QR", L"Starta med Windows", L"Återställ skärmar", L"Språk", L"Avsluta", L"Auto (OS): ",
+            L"Lägg till", L"Nytt QR", L"QR: Mörk", L"QR: Extra mörk", L"QR: Ljus", L"Installera", L"Autostart", L"Autostart: PÅ", L"Autostart: AV",
+            L"VDD: Redo", L"Inst. VDD", L"Till fältet", L"Avsluta",
+            L"Streamar (", L" aktiva)", L"Parad: ", L"Parad • Redo", L"Väntar på parkoppling",
+            L"Tryck på «QR Pair» i Desk2XR på XREAL AURA\noch skanna denna QR-kod för att ansluta.",
+            L"Streamar till XREAL AURA", L"Parad och redo", L"Parad XR-enhet", L"Enhet: ",
+            L"1. Tryck på en skärm i XREAL AURA för att öppna den\n"
+            L"2. Att dölja till fältet håller värden igång i bakgrunden\n"
+            L"3. Tryck på «Lägg till» för en annan enhet",
+            L"(ingen)", L" +", L" till", L"PC: ", L"PIN: ", L"VDD: ", L"Installerat", L"Valfritt",
+            L"Ny parkopplings-QR skapad.", L"Autostart aktiverad.", L"Autostart inaktiverad.",
+            L"MttVDD är redan installerat.", L"VDD-installationsskript startat.", L"VDD-nedladdningssida öppnad.", L"Parkopplad med AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "da") {
+        static const HostStrings s = {
+            L"Kunne ikke finde installationsmappen.", L"Kopiering af programfil mislykkedes.", L"Installeret med autostart aktiveret.",
+            L"Åbn QR og status", L"Ny QR", L"Start med Windows", L"Gendan skærme", L"Sprog", L"Afslut", L"Auto (OS): ",
+            L"Tilføj enh.", L"Ny QR", L"QR: Mørk", L"QR: Ekstra mørk", L"QR: Lys", L"Installer", L"Autostart", L"Autostart: TIL", L"Autostart: FRA",
+            L"VDD: Klar", L"Inst. VDD", L"Til bakke", L"Afslut",
+            L"Streamer (", L" aktive)", L"Parret: ", L"Parret • Klar", L"Venter på parring",
+            L"Tryk på «QR Pair» i Desk2XR på XREAL AURA\nog scan denne QR-kode for at forbinde.",
+            L"Streamer til XREAL AURA", L"Parret og klar", L"Parret XR-enhed", L"Enhed: ",
+            L"1. Tryk på en skærm på XREAL AURA for at åbne den\n"
+            L"2. Skjuling til bakke holder værten kørende i baggrunden\n"
+            L"3. Tryk på «Tilføj enh.» for en anden enhed",
+            L"(ingen)", L" +", L" mere", L"PC: ", L"PIN: ", L"VDD: ", L"Installeret", L"Valgfrit",
+            L"Ny parrings-QR oprettet.", L"Autostart aktiveret.", L"Autostart deaktiveret.",
+            L"MttVDD er allerede installeret.", L"VDD-installationsscript startet.", L"VDD-downloadside åbnet.", L"Parret med AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "fi") {
+        static const HostStrings s = {
+            L"Asennuskansiota ei löytynyt.", L"Suoritettavan tiedoston kopiointi epäonnistui.", L"Asennettu automaattisella käynnistyksellä.",
+            L"Avaa QR ja tila", L"Luo uusi QR", L"Käynnistä Windowsin kanssa", L"Palauta näytöt", L"Kieli", L"Lopeta", L"Auto (OS): ",
+            L"Lisää laite", L"Uusi QR", L"QR: Tumma", L"QR: Hyvin tum.", L"QR: Kirkas", L"Asenna", L"Autokäynn.", L"Auto: PÄÄLLÄ", L"Auto: POIS",
+            L"VDD: Valmis", L"Asenna VDD", L"Ilmoitusal.", L"Lopeta",
+            L"Suoratoisto (", L" aktiiv.)", L"Yhdistetty: ", L"Paritettu • Valmis", L"Odotetaan paritusta",
+            L"Napauta «QR Pair» Desk2XR:ssä XREAL AURA:ssa\nja skannaa tämä QR-koodi.",
+            L"Suoratoisto XREAL AURA:aan", L"Paritettu ja valmis", L"Paritettu XR-laite", L"Laite: ",
+            L"1. Avaa näyttö napauttamalla sitä XREAL AURA:ssa\n"
+            L"2. Piilotus ilmoitusalueelle pitää isännän taustalla\n"
+            L"3. Lisää toinen laite painamalla «Lisää laite»",
+            L"(ei mitään)", L" +", L" lisää", L"PC: ", L"PIN: ", L"VDD: ", L"Asennettu", L"Valinnainen",
+            L"Uusi paritus-QR luotu.", L"Automaattinen käynnistys päällä.", L"Automaattinen käynnistys pois.",
+            L"MttVDD on jo asennettu.", L"VDD-asennusskripti käynnistetty.", L"VDD-lataussivu avattu.", L"Paritus AURA:n kanssa valmis!"
+        };
+        return s;
+    }
+    if (resolvedLang == "nb") {
+        static const HostStrings s = {
+            L"Fant ikke installasjonsmappen.", L"Kunne ikke kopiere kjørbar fil.", L"Installert med autostart aktivert.",
+            L"Åpne QR og status", L"Ny QR", L"Start med Windows", L"Gjenopprett skjermer", L"Språk", L"Avslutt", L"Auto (OS): ",
+            L"Legg til", L"Ny QR", L"QR: Mørk", L"QR: Ekstra mørk", L"QR: Lys", L"Installer", L"Autostart", L"Autostart: PÅ", L"Autostart: AV",
+            L"VDD: Klar", L"Inst. VDD", L"Til systemf.", L"Avslutt",
+            L"Strømmer (", L" aktive)", L"Paret: ", L"Paret • Klar", L"Venter på paring",
+            L"Trykk «QR Pair» i Desk2XR på XREAL AURA\nog skann denne QR-koden for å koble til.",
+            L"Strømmer til XREAL AURA", L"Paret og klar", L"Paret XR-enhet", L"Enhet: ",
+            L"1. Trykk på en skjerm på XREAL AURA for å åpne den\n"
+            L"2. Skjuling til systemfeltet lar verten kjøre i bakgrunnen\n"
+            L"3. Trykk «Legg til» for en annen enhet",
+            L"(ingen)", L" +", L" flere", L"PC: ", L"PIN: ", L"VDD: ", L"Installert", L"Valgfritt",
+            L"Ny parings-QR opprettet.", L"Autostart aktivert.", L"Autostart deaktivert.",
+            L"MttVDD er allerede installert.", L"VDD-installasjonsskript startet.", L"VDD-nedlastingsside åpnet.", L"Paret med AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "et") {
+        static const HostStrings s = {
+            L"Paigalduskausta ei leitud.", L"Käivitusfaili kopeerimine ebaõnnestus.", L"Paigaldatud automaatkäivitusega.",
+            L"Ava QR ja olek", L"Uus QR", L"Käivita koos Windowsiga", L"Taasta monitorid", L"Keel", L"Välju", L"Auto (OS): ",
+            L"Lisa seade", L"Uus QR", L"QR: Tume", L"QR: Väga tume", L"QR: Hele", L"Paigalda", L"Autokäivit.", L"Auto: SEES", L"Auto: VÄLJAS",
+            L"VDD: Valmis", L"Paig. VDD", L"Salve", L"Välju",
+            L"Voogedastus (", L" aktiiv.)", L"Seotud: ", L"Seotud • Valmis", L"Sidumise ootel",
+            L"Puudutage XREAL AURA Desk2XR rakenduses «QR Pair»\nja skannige see QR-kood.",
+            L"Voogedastus XREAL AURA-sse", L"Seotud ja valmis", L"Seotud XR-seade", L"Seade: ",
+            L"1. Puudutage XREAL AURA-s monitori avamiseks\n"
+            L"2. Salve peitmine jätab hosti taustale tööle\n"
+            L"3. Teise seadme lisamiseks valige «Lisa seade»",
+            L"(puudub)", L" +", L" veel", L"PC: ", L"PIN: ", L"VDD: ", L"Paigaldatud", L"Valikuline",
+            L"Loodi uus sidumise QR-kood.", L"Automaatkäivitus lubatud.", L"Automaatkäivitus keelatud.",
+            L"MttVDD on juba paigaldatud.", L"VDD paigaldusskript käivitatud.", L"VDD allalaadimisleht avatud.", L"AURA-ga sidumine õnnestus!"
+        };
+        return s;
+    }
+    if (resolvedLang == "lt") {
+        static const HostStrings s = {
+            L"Nepavyko rasti diegimo aplanko.", L"Nepavyko nukopijuoti vykdomojo failo.", L"Įdiegta su automatiniu paleidimu.",
+            L"Atverti QR ir būseną", L"Naujas QR", L"Paleisti su Windows", L"Atkurti monitorius", L"Kalba", L"Išeiti", L"Auto (OS): ",
+            L"Pridėti įr.", L"Naujas QR", L"QR: Tamsus", L"QR: Labai tam.", L"QR: Šviesus", L"Įdiegti", L"Autopaleid.", L"Auto: ĮJUNGTA", L"Auto: IŠJUNGTA",
+            L"VDD: Paruošta", L"Įd. VDD", L"Į dėklą", L"Išeiti",
+            L"Transliacija (", L" aktyv.)", L"Susieta: ", L"Susieta • Paruošta", L"Laukiama susiejimo",
+            L"Palieskite «QR Pair» Desk2XR programoje XREAL AURA\nir nuskaitykite šį QR kodą.",
+            L"Transliacija į XREAL AURA", L"Susieta ir paruošta", L"Susietas XR įrenginys", L"Įrenginys: ",
+            L"1. Palieskite monitorių XREAL AURA, kad atvertumėte\n"
+            L"2. Paslėpus dėkle, hostas veikia fone\n"
+            L"3. Norėdami pridėti kitą įrenginį, spauskite «Pridėti įr.»",
+            L"(nėra)", L" +", L" dar", L"PC: ", L"PIN: ", L"VDD: ", L"Įdiegta", L"Pasirinktinai",
+            L"Sugeneruotas naujas QR kodas.", L"Automatinis paleidimas įjungtas.", L"Automatinis paleidimas išjungtas.",
+            L"MttVDD jau įdiegtas.", L"Paleistas VDD diegimo scenarijus.", L"Atvertas VDD atsisiuntimo puslapis.", L"Sėkmingai susieta su AURA!"
+        };
+        return s;
+    }
+    if (resolvedLang == "lv") {
+        static const HostStrings s = {
+            L"Neizdevās atrast instalēšanas mapi.", L"Neizdevās nokopēt izpildāmo failu.", L"Instalēts ar automātisko palaišanu.",
+            L"Atvērt QR un statusu", L"Jauns QR", L"Palaist ar Windows", L"Atjaunot monitorus", L"Valoda", L"Iziet", L"Auto (OS): ",
+            L"Piev. ierīci", L"Jauns QR", L"QR: Tumšs", L"QR: Ļoti tum.", L"QR: Gaišs", L"Instalēt", L"Autopalaide", L"Auto: IESL.", L"Auto: IZSL.",
+            L"VDD: Gatavs", L"Inst. VDD", L"Teknē", L"Iziet",
+            L"Straumēšana (", L" akt.)", L"Sapārots: ", L"Sapārots • Gatavs", L"Gaida sapārošanu",
+            L"Pieskarieties «QR Pair» Desk2XR lietotnē XREAL AURA\nun noskenējiet šo QR kodu.",
+            L"Straumēšana uz XREAL AURA", L"Sapārots un gatavs", L"Sapārota XR ierīce", L"Ierīce: ",
+            L"1. Pieskarieties monitoram XREAL AURA, lai to atvērtu\n"
+            L"2. Paslēpjot teknē, resursdators darbojas fonā\n"
+            L"3. Lai pievienotu citu ierīci, spiediet «Piev. ierīci»",
+            L"(nav)", L" +", L" vēl", L"PC: ", L"PIN: ", L"VDD: ", L"Instalēts", L"Izvēles",
+            L"Izveidots jauns QR kods.", L"Automātiskā palaišana ieslēgta.", L"Automātiskā palaišana izslēgta.",
+            L"MttVDD jau ir instalēts.", L"VDD instalēšanas skripts palaists.", L"VDD lejupielādes lapa atvērta.", L"Sapārošana ar AURA izdevās!"
+        };
+        return s;
+    }
+    if (resolvedLang == "hi") {
+        static const HostStrings s = {
+            L"इंस्टॉल फ़ोल्डर नहीं मिला।", L"निष्पादन योग्य फ़ाइल कॉपी नहीं हो सकी।", L"ऑटो-स्टार्ट के साथ इंस्टॉल हो गया।",
+            L"QR और स्थिति खोलें", L"नया QR बनाएं", L"Windows के साथ शुरू करें", L"मॉनिटर पुनर्स्थापित करें", L"भाषा", L"बाहर निकलें", L"ऑटो (OS): ",
+            L"डिवाइस जोड़ें", L"नया QR", L"QR: धीमा", L"QR: अधिक धीमा", L"QR: तेज़", L"इंस्टॉल", L"ऑटो-स्टार्ट", L"ऑटो: चालू", L"ऑटो: बंद",
+            L"VDD: तैयार", L"VDD इंस्टॉल", L"ट्रे में छुपाएं", L"बाहर निकलें",
+            L"स्ट्रीमिंग (", L" सक्रिय)", L"पेयर्ड: ", L"पेयर्ड • तैयार", L"पेयरिंग की प्रतीक्षा",
+            L"XREAL AURA पर Desk2XR में «QR Pair» दबाएं\nऔर कनेक्ट करने के लिए यह QR कोड स्कैन करें।",
+            L"XREAL AURA पर स्ट्रीमिंग", L"पेयर्ड और तैयार", L"पेयर्ड XR डिवाइस", L"डिवाइस: ",
+            L"1. मॉनिटर खोलने के लिए XREAL AURA पर उस पर टैप करें\n"
+            L"2. ट्रे में छुपाने पर होस्ट बैकग्राउंड में चलता रहता है\n"
+            L"3. अन्य डिवाइस जोड़ने के लिए «डिवाइस जोड़ें» चुनें",
+            L"(कोई नहीं)", L" +", L" और", L"PC: ", L"PIN: ", L"VDD: ", L"इंस्टॉल है", L"वैकल्पिक",
+            L"नया पेयरिंग QR कोड बन गया।", L"ऑटो-स्टार्ट चालू किया गया।", L"ऑटो-स्टार्ट बंद किया गया।",
+            L"MttVDD पहले से इंस्टॉल है।", L"VDD इंस्टॉल स्क्रिप्ट शुरू हुई।", L"VDD डाउनलोड पृष्ठ खोला गया।", L"AURA के साथ पेयरिंग सफल!"
+        };
+        return s;
+    }
     return host_strings_en();
 }
 

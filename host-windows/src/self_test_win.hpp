@@ -330,15 +330,25 @@ inline int run_self_test() {
     std::printf("PASS [QR]: encoded %zu bytes into %dx%d matrix\n", sampleUri.size(), qr.size, qr.size);
 
     const auto& langs = supported_host_languages();
+    if (langs.size() != 35u) {
+        std::fprintf(stderr, "FAIL [i18n]: expected 35 languages, got %zu\n", langs.size());
+        return 6;
+    }
+    const HostStrings& enStrings = host_strings_en();
     for (const auto& opt : langs) {
         const HostStrings& hs = get_host_strings(opt.code);
-        if (!hs.qrScanGuide || !hs.btnExit || !hs.trayLanguage) {
-            std::fprintf(stderr, "FAIL [i18n]: null string for %s\n", opt.code);
+        if (!hs.qrScanGuide || !hs.btnExit || !hs.trayLanguage ||
+            hs.qrScanGuide[0] == L'\0' || hs.btnExit[0] == L'\0' || hs.trayLanguage[0] == L'\0') {
+            std::fprintf(stderr, "FAIL [i18n]: null/empty string for %s\n", opt.code);
+            return 6;
+        }
+        if (std::string(opt.code) != "en" && &hs == &enStrings) {
+            std::fprintf(stderr, "FAIL [i18n]: unexpected English fallback for %s\n", opt.code);
             return 6;
         }
     }
     std::string autoLang = resolve_host_lang("auto");
-    std::printf("PASS [i18n]: %zu languages verified, auto='%s'\n", langs.size(), autoLang.c_str());
+    std::printf("PASS [i18n]: %zu languages verified (no fallbacks), auto='%s'\n", langs.size(), autoLang.c_str());
 
     // Layout solver self-tests
     {
