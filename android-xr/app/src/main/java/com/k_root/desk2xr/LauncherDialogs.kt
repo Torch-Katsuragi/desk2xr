@@ -47,6 +47,7 @@ internal class HostPickerDialog(
     private val getCurrentHost: () -> DiscoveredHost?,
     private val getLastConnectedIp: () -> String,
     private val isCurrentHostConnected: () -> Boolean,
+    private val isHostConnected: (String, String) -> Boolean = { _, _ -> false },
     private val onUpdateHostTabsUi: () -> Unit,
     private val onConnectToHost: (DiscoveredHost) -> Unit,
     private val onRetrySavedHost: (SavedHost) -> Unit,
@@ -59,6 +60,7 @@ internal class HostPickerDialog(
         val disc: DiscoveredHost,
         val paired: Boolean,
         val isCur: Boolean,
+        val isConnected: Boolean,
         val openCnt: Int,
     )
 
@@ -67,6 +69,7 @@ internal class HostPickerDialog(
         val title: String,
         val subtitle: String,
         val dotColorHex: String,
+        val transportKind: TabTransportKind = TabTransportKind.NONE,
         val onForget: (() -> Unit)?,
         val onSelect: () -> Unit,
     )
@@ -143,6 +146,7 @@ internal class HostPickerDialog(
             subtitle: String,
             isActiveHighlight: Boolean,
             dotColorHex: String,
+            transportKind: TabTransportKind = TabTransportKind.NONE,
             onForget: (() -> Unit)? = null,
             onSelect: () -> Unit
         ) {
@@ -176,16 +180,32 @@ internal class HostPickerDialog(
                 }
             }
 
-            val dot = View(activity).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(dotColorHex))
+            if (transportKind != TabTransportKind.NONE) {
+                row.addView(
+                    TabTransportIconView(activity, transportKind, Color.parseColor(dotColorHex)).apply {
+                        layoutParams = LinearLayout.LayoutParams(activity.dpPx(15), activity.dpPx(15)).apply {
+                            rightMargin = activity.dpPx(10)
+                        }
+                    }
+                )
+            } else {
+                val dotSlot = FrameLayout(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(activity.dpPx(15), activity.dpPx(15)).apply {
+                        rightMargin = activity.dpPx(10)
+                    }
                 }
-                layoutParams = LinearLayout.LayoutParams(activity.dpPx(9), activity.dpPx(9)).apply {
-                    rightMargin = activity.dpPx(10)
+                val dot = View(activity).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor(dotColorHex))
+                    }
+                    layoutParams = FrameLayout.LayoutParams(
+                        activity.dpPx(9), activity.dpPx(9), Gravity.CENTER
+                    )
                 }
+                dotSlot.addView(dot)
+                row.addView(dotSlot)
             }
-            row.addView(dot)
 
             val textCol = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -249,18 +269,19 @@ internal class HostPickerDialog(
             for (d in hostsNow) {
                 val paired = !HostStore.findToken(prefs, d).isNullOrEmpty()
                 val isCur = curHost?.hostId == d.hostId && (lastIp == d.ip || lastIp.isEmpty()) && curConnected
+                val isConn = isCur || isHostConnected(d.hostId.ifEmpty { d.ip }, d.ip)
                 val openCnt = StreamWindowRegistry.openCountForHost(d.hostId)
-                merged[d.hostId] = PickerEntry(d.hostId, d.name, d, paired, isCur, openCnt)
+                merged[d.hostId] = PickerEntry(d.hostId, d.name, d, paired, isCur, isConn, openCnt)
             }
 
             val activeEntries = merged.values
-                .filter { it.isCur || it.openCnt > 0 }
+                .filter { it.isConnected || it.isCur || it.openCnt > 0 }
                 .sortedByDescending { recencyRank[it.key] ?: 0L }
-            val unpairedEntries = merged.values.filter { !it.isCur && it.openCnt == 0 && !it.paired }
+            val unpairedEntries = merged.values.filter { !it.isConnected && !it.isCur && it.openCnt == 0 && !it.paired }
 
             val pairedCandidates = ArrayList<CandidateRowSpec>()
             for (e in merged.values) {
-                if (!e.isCur && e.openCnt == 0 && e.paired) {
+                if (!e.isConnected && !e.isCur && e.openCnt == 0 && e.paired) {
                     val d = e.disc
                     val v = AppI18n.localizeVia(uiS, d.via)
                     val routeStr = if (d.ip.isNotEmpty()) "$v • ${d.ip}" else v
@@ -269,7 +290,8 @@ internal class HostPickerDialog(
                             recencyScore = recencyRank[d.hostId] ?: 0L,
                             title = e.name,
                             subtitle = AppI18n.fmt(uiS.pcStatusOnlineReadyFmt, routeStr),
-                            dotColorHex = HostColorStore.colorHexForHost(activity, d.hostId.ifEmpty { d.ip }),
+                            dotColorHex = LauncherTabColors.HOST_READY_ICON_HEX,
+                            transportKind = if (d.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI,
                             onForget = { confirmForgetSavedHost(d.hostId, d.name, d.addresses) },
                             onSelect = { onConnectToHost(d) },
                         )
@@ -284,7 +306,8 @@ internal class HostPickerDialog(
                             recencyScore = recencyRank[sh.hostId] ?: 0L,
                             title = sh.name,
                             subtitle = AppI18n.fmt(uiS.pcStatusOfflineSavedFmt, lastAddr),
-                            dotColorHex = "#64748B",
+                            dotColorHex = MonochromeTokens.TEXT_DISABLED,
+                            transportKind = TabTransportKind.NONE,
                             onForget = { confirmForgetSavedHost(sh.hostId, sh.name, sh.addresses) },
                             onSelect = { onRetrySavedHost(sh) },
                         )
@@ -301,6 +324,7 @@ internal class HostPickerDialog(
                         subtitle = c.subtitle,
                         isActiveHighlight = false,
                         dotColorHex = c.dotColorHex,
+                        transportKind = c.transportKind,
                         onForget = c.onForget,
                         onSelect = c.onSelect
                     )
@@ -317,7 +341,8 @@ internal class HostPickerDialog(
                         title = e.name,
                         subtitle = AppI18n.fmt(uiS.pcStatusUnpairedTapFmt, routeStr),
                         isActiveHighlight = false,
-                        dotColorHex = "#FBBF24",
+                        dotColorHex = LauncherTabColors.HOST_READY_ICON_HEX,
+                        transportKind = if (d.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI,
                         onForget = null
                     ) {
                         onConnectToHost(d)
@@ -345,6 +370,7 @@ internal class HostPickerDialog(
                         subtitle = statusParts.joinToString("  |  "),
                         isActiveHighlight = e.isCur,
                         dotColorHex = HostColorStore.colorHexForHost(activity, d.hostId.ifEmpty { d.ip }),
+                        transportKind = if (d.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI,
                         onForget = null
                     ) {
                         onConnectToHost(d)

@@ -53,7 +53,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -72,45 +75,215 @@ internal fun LauncherActivity.updateHostSelectorUi(connected: Boolean) {
 }
 
 internal fun LauncherActivity.updateLockPcButtonUi() {
-    if (!isLockPcBtnInitialized()) return
-    val s = AppI18n.s(this)
-    val canLock = (currentHost != null && isCurrentHostConnected)
-    lockPcBtn.text = s.sidebarLockPcBtn
-    stylePillButton(
-        lockPcBtn,
-        if (canLock) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A",
-        Color.parseColor(if (canLock) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED),
-        cornerDp = 10,
-        strokeHex = MonochromeTokens.BORDER_SUBTLE
+    refreshControlCenterUi()
+}
+
+internal fun LauncherActivity.notifyAnyHostSecureDesktopState(
+    hostKey: String,
+    hostName: String,
+    ip: String,
+    port: Int,
+    token: String,
+    isUsbWired: Boolean,
+    secureActive: Boolean,
+    fromLivePush: Boolean = true,
+    forceReopen: Boolean = false,
+) {
+    if (hostKey == currentHostKey() || ip == currentHost?.ip) {
+        notifyLauncherHostSecureDesktopState(
+            secureActive = secureActive,
+            monitors = lastMonitors,
+            fromLivePush = fromLivePush,
+            forceReopen = forceReopen,
+        )
+    } else {
+        StreamWindowRegistry.notifyHostSecureDesktopState(
+            context = applicationContext,
+            hostKey = hostKey,
+            hostId = hostKey,
+            hostName = hostName,
+            hostIp = ip,
+            hostPort = port,
+            token = token,
+            isUsbWired = isUsbWired || ip == "127.0.0.1",
+            codec = selectedCodec,
+            bitrateMbps = selectedBitrateMbps,
+            secureActive = secureActive,
+            fromLivePush = fromLivePush,
+            forceReopen = forceReopen,
+        )
+    }
+    refreshControlCenterUi()
+}
+
+internal fun LauncherActivity.bringOrOpenLockScreenForHost(host: ControlCenterHostItem) {
+    if (host.hostKey.isEmpty()) return
+    if (FullSpaceSessionController.isHostHidden(host.hostKey)) {
+        FullSpaceSessionController.setHostHidden(
+            hostKey = host.hostKey,
+            hidden = false,
+            context = this,
+            zeroedBySlider = false,
+            restoreOpacityIfZeroed = true,
+        )
+    }
+    val secureUri = StreamWindowRegistry.buildUri(host.hostKey, "secure", "desktop")
+    if (StreamWindowRegistry.isOpen(this, secureUri)) {
+        StreamWindowRegistry.bringWindowToFront(this, secureUri.toString())
+        return
+    }
+    val monUri = (if (FullSpaceSessionController.isFullSpaceActive) {
+        FullSpaceSessionController.findPrimaryOpenMonitorUriForHost(host.hostKey)
+    } else {
+        null
+    }) ?: StreamWindowRegistry.findPrimaryOpenMonitorUriForHost(host.hostKey)
+    if (!monUri.isNullOrEmpty()) {
+        StreamWindowRegistry.bringWindowToFront(this, monUri)
+        return
+    }
+    StreamWindowRegistry.clearSecureDesktopUserDismissal(host.hostKey)
+    notifyAnyHostSecureDesktopState(
+        hostKey = host.hostKey,
+        hostName = host.hostName,
+        ip = host.ip,
+        port = host.port,
+        token = host.token,
+        isUsbWired = host.isUsbWired,
+        secureActive = true,
+        fromLivePush = true,
+        forceReopen = true,
     )
+    if (FullSpaceSessionController.isFullSpaceActive) {
+        window?.decorView?.post {
+            FullSpaceSessionController.bringPanelInFrontOfUser(secureUri.toString())
+        }
+    }
+}
+
+internal fun LauncherActivity.lockHostPc(
+    hostKey: String,
+    hostName: String,
+    ip: String,
+    port: Int,
+    token: String,
+    isUsbWired: Boolean = false,
+) {
+    val s = AppI18n.s(this)
+    if (ip.isEmpty() || token.isEmpty() || !isHostSessionConnected(hostKey, ip)) {
+        Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+        return
+    }
+    val targetName = hostName.ifBlank { ip }
+    scope.launch {
+        val res = withContext(Dispatchers.IO) {
+            Desk2XRProtocol.lockHostWorkstation(ip, port, token)
+        }
+        if (res == Desk2XRProtocol.LockPcResult.OK) {
+            val hasVisibleMonitor = StreamWindowRegistry.openMonitorCountForHost(hostKey) > 0 &&
+                !FullSpaceSessionController.isHostHidden(hostKey)
+            notifyAnyHostSecureDesktopState(
+                hostKey = hostKey,
+                hostName = targetName,
+                ip = ip,
+                port = port,
+                token = token,
+                isUsbWired = isUsbWired,
+                secureActive = true,
+                fromLivePush = true,
+                forceReopen = !hasVisibleMonitor,
+            )
+            if (hasVisibleMonitor && FullSpaceSessionController.isFullSpaceActive) {
+                FullSpaceSessionController.findPrimaryOpenMonitorUriForHost(hostKey)?.let { monUri ->
+                    FullSpaceSessionController.bringPanelInFrontOfUser(monUri)
+                }
+            }
+        }
+        val uiS = AppI18n.s(this@lockHostPc)
+        val msg = when (res) {
+            Desk2XRProtocol.LockPcResult.OK -> AppI18n.fmt(uiS.pcLockedToastFmt, targetName)
+            Desk2XRProtocol.LockPcResult.UNSUPPORTED_HOST -> uiS.pcLockNeedHostUpdateToast
+            Desk2XRProtocol.LockPcResult.FAILED -> AppI18n.fmt(uiS.pcLockFailedToastFmt, targetName)
+        }
+        Toast.makeText(this@lockHostPc, msg, Toast.LENGTH_SHORT).show()
+    }
+}
+
+internal fun LauncherActivity.lockAllConnectedHosts(hosts: List<ControlCenterHostItem>) {
+    val s = AppI18n.s(this)
+    val connectedTargets = hosts.filter { it.ip.isNotEmpty() && it.token.isNotEmpty() && isHostSessionConnected(it.hostKey, it.ip) }
+    if (connectedTargets.isEmpty()) {
+        Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+        return
+    }
+    val unlockedTargets = connectedTargets.filter { !StreamWindowRegistry.isHostSecureDesktopActive(it.hostKey) }
+    if (unlockedTargets.isEmpty()) {
+        val focusedKey = (StreamWindowRegistry.currentFocusedHostPair()
+            ?: FullSpaceSessionController.resolveFocused2dTargetForControlCenter())?.first.orEmpty()
+        val pick = connectedTargets.firstOrNull { it.hostKey == focusedKey } ?: connectedTargets.first()
+        bringOrOpenLockScreenForHost(pick)
+        return
+    }
+    if (unlockedTargets.size == 1) {
+        val only = unlockedTargets[0]
+        lockHostPc(only.hostKey, only.hostName, only.ip, only.port, only.token, only.isUsbWired)
+        return
+    }
+    scope.launch {
+        val results = unlockedTargets.map { h ->
+            async(Dispatchers.IO) {
+                h to Desk2XRProtocol.lockHostWorkstation(h.ip, h.port, h.token)
+            }
+        }.awaitAll()
+        val okItems = results.filter { it.second == Desk2XRProtocol.LockPcResult.OK }
+        val okCount = okItems.size
+        val anyUnsupported = results.any { it.second == Desk2XRProtocol.LockPcResult.UNSUPPORTED_HOST }
+        for ((h, _) in okItems) {
+            val hasVisibleMonitor = StreamWindowRegistry.openMonitorCountForHost(h.hostKey) > 0 &&
+                !FullSpaceSessionController.isHostHidden(h.hostKey)
+            notifyAnyHostSecureDesktopState(
+                hostKey = h.hostKey,
+                hostName = h.hostName,
+                ip = h.ip,
+                port = h.port,
+                token = h.token,
+                isUsbWired = h.isUsbWired,
+                secureActive = true,
+                fromLivePush = true,
+                forceReopen = !hasVisibleMonitor,
+            )
+            if (hasVisibleMonitor && FullSpaceSessionController.isFullSpaceActive) {
+                FullSpaceSessionController.findPrimaryOpenMonitorUriForHost(h.hostKey)?.let { monUri ->
+                    FullSpaceSessionController.bringPanelInFrontOfUser(monUri)
+                }
+            }
+        }
+        val uiS = AppI18n.s(this@lockAllConnectedHosts)
+        val isJa = AppI18n.resolvedCode(this@lockAllConnectedHosts).startsWith("ja")
+        val msg = when {
+            okCount == unlockedTargets.size -> {
+                if (isJa) "全 ${okCount} 台の PC をロックしました" else "Locked all ${okCount} PCs"
+            }
+            okCount > 0 -> {
+                if (isJa) "${okCount}/${unlockedTargets.size} 台の PC をロックしました" else "Locked ${okCount}/${unlockedTargets.size} PCs"
+            }
+            anyUnsupported -> uiS.pcLockNeedHostUpdateToast
+            else -> if (isJa) "PC のロックに失敗しました" else "Failed to lock PCs"
+        }
+        Toast.makeText(this@lockAllConnectedHosts, msg, Toast.LENGTH_SHORT).show()
+    }
 }
 
 internal fun LauncherActivity.lockCurrentHostPc() {
     val h = currentHost
     val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
     val port = h?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
-    val token = currentToken()
+    val token = currentToken().orEmpty()
     val s = AppI18n.s(this)
-    if (ip.isEmpty() || token.isNullOrEmpty() || !isCurrentHostConnected) {
+    if (ip.isEmpty() || token.isEmpty() || !isCurrentHostConnected) {
         Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
         return
     }
-    val targetName = h?.name ?: ip
-    scope.launch {
-        val res = withContext(Dispatchers.IO) {
-            Desk2XRProtocol.lockHostWorkstation(ip, port, token)
-        }
-        if (res == Desk2XRProtocol.LockPcResult.OK) {
-            notifyLauncherHostSecureDesktopState(true, lastMonitors, fromLivePush = true, forceReopen = true)
-        }
-        val uiS = AppI18n.s(this@lockCurrentHostPc)
-        val msg = when (res) {
-            Desk2XRProtocol.LockPcResult.OK -> AppI18n.fmt(uiS.pcLockedToastFmt, targetName)
-            Desk2XRProtocol.LockPcResult.UNSUPPORTED_HOST -> uiS.pcLockNeedHostUpdateToast
-            Desk2XRProtocol.LockPcResult.FAILED -> AppI18n.fmt(uiS.pcLockFailedToastFmt, targetName)
-        }
-        Toast.makeText(this@lockCurrentHostPc, msg, Toast.LENGTH_SHORT).show()
-    }
+    lockHostPc(currentHostKey(), h?.name ?: ip, ip, port, token, h?.isUsbWired == true)
 }
 
 internal fun LauncherActivity.upsertOnlineHost(host: DiscoveredHost) {
@@ -232,7 +405,7 @@ internal fun LauncherActivity.refreshOnlineHostsQuietly(
                 handleUnexpectedHostDisconnect(lostKey)
             }
             updateHostTabsUi()
-            if (!isManuallyDisconnectedStandby && !isCurrentHostConnected && connectingHostKey.isEmpty()) {
+            if (!isManuallyDisconnectedStandby && !isControlCenterMode && !isCurrentHostConnected && connectingHostKey.isEmpty()) {
                 val autoNext = pickFallbackOnlinePairedHost()
                 if (autoNext != null) {
                     connectToHost(autoNext)
@@ -254,6 +427,18 @@ internal fun LauncherActivity.refreshOnlineHostsQuietly(
     }
 }
 
+internal fun LauncherActivity.isHostSessionConnected(hostKey: String, hostIp: String = ""): Boolean {
+    if (hostKey.isEmpty()) return false
+    if (currentHostKey() == hostKey && isCurrentHostConnected) return true
+    if (hostKey in activatedSessionHostKeys) return true
+    if (StreamWindowRegistry.openCountForHost(hostKey) > 0) return true
+    if (AudioBridge.isActiveForHost(hostKey)) return true
+    if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(hostKey)) return true
+    if (XrViewShareController.isActiveForHost(hostKey)) return true
+    if (FullSpaceSessionController.isPcvrSessionActiveForHost(hostKey, hostIp)) return true
+    return false
+}
+
 internal fun LauncherActivity.updateHostTabsUi() {
     if (!isHostTabsScrollInitialized() || !isHostTabsRowInitialized()) return
     val s = AppI18n.s(this)
@@ -263,7 +448,7 @@ internal fun LauncherActivity.updateHostTabsUi() {
     }
     val curH = currentHost
     val curKey = currentHostKey()
-    if (curH != null && curKey.isNotEmpty() && isCurrentHostConnected) {
+    if (curH != null && curKey.isNotEmpty() && (isCurrentHostConnected || connectingHostKey == curKey)) {
         onlineMap[curKey] = curH
     }
     for (k in onlineMap.keys) {
@@ -274,28 +459,31 @@ internal fun LauncherActivity.updateHostTabsUi() {
     val tabModels = orderedHosts.map { disc ->
         val key = disc.hostId
         val paired = !HostStore.findToken(prefs, disc).isNullOrEmpty()
-        val isCur = (curKey == key && isCurrentHostConnected)
+        val isCur = (curKey == key && (isCurrentHostConnected || connectingHostKey == key))
         val openCnt = StreamWindowRegistry.openCountForHost(key)
         val hasMediaOrInput = AudioBridge.isActiveForHost(key) ||
             (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) ||
             XrViewShareController.isActiveForHost(key)
-        val isSessionActivated = isCur || openCnt > 0 || hasMediaOrInput || (key in activatedSessionHostKeys)
+        val isConnected = isHostSessionConnected(key, disc.ip)
         val labelText = buildString {
             append(disc.name)
             if (!paired) append(" [${s.tabUnpairedSuffix}]")
             if (openCnt > 0) append(" ($openCnt)")
             if (hasMediaOrInput) append(" •")
         }
-        val iconColorHex = when {
-            isCur || openCnt > 0 || paired -> HostColorStore.colorHexForHost(this, key)
-            else -> "#94A3B8"
+        val iconColorHex = if (isConnected) {
+            HostColorStore.colorHexForHost(this, key)
+        } else {
+            LauncherTabColors.HOST_READY_ICON_HEX
         }
         val transportKind = if (disc.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
-        Triple(disc, labelText, Triple(iconColorHex, transportKind, Pair(isCur, isSessionActivated)))
+        Triple(disc, labelText, Triple(iconColorHex, transportKind, Pair(isCur, isConnected)))
     }
 
     val tabsSig = buildString {
         append(isInitialHostSearching).append('|').append(curKey).append('|').append(isCurrentHostConnected)
+            .append('|').append(connectingHostKey)
+            .append('|').append(isControlCenterMode)
             .append('|').append(FullSpaceSessionController.isFullSpaceActive).append('|')
         for ((disc, labelText, meta) in tabModels) {
             val (iconColorHex, transportKind, flags) = meta
@@ -312,6 +500,24 @@ internal fun LauncherActivity.updateHostTabsUi() {
     lastRenderedTabsSig = tabsSig
     hostTabsRow.removeAllViews()
 
+    val ccIconColor = Color.parseColor(
+        if (isControlCenterMode) "#F8FAFC" else MonochromeTokens.TEXT_SECONDARY
+    )
+    hostTabsRow.addView(
+        createBrowserTabView(
+            context = this,
+            labelText = s.sidebarControlCenterBtn,
+            transportKind = TabTransportKind.NONE,
+            iconColorHex = "#F8FAFC",
+            isActive = isControlCenterMode,
+            isClickableTab = !isControlCenterMode,
+            isConnected = true,
+            leadingIconView = createControlCenterTabIconView(this, ccIconColor),
+        ) {
+            setControlCenterMode(true)
+        }
+    )
+
     if (tabModels.isEmpty()) {
         val emptyLabel = if (isInitialHostSearching) s.pcSearchingBtn else s.noOnlinePcTab
         hostTabsRow.addView(
@@ -319,15 +525,17 @@ internal fun LauncherActivity.updateHostTabsUi() {
                 context = this,
                 labelText = emptyLabel,
                 transportKind = TabTransportKind.NONE,
-                iconColorHex = "#94A3B8",
+                iconColorHex = LauncherTabColors.HOST_READY_ICON_HEX,
                 isActive = false,
-                isClickableTab = false
+                isClickableTab = false,
+                isConnected = false,
             ) {}
         )
     } else {
         for ((disc, labelText, meta) in tabModels) {
             val (iconColorHex, transportKind, flags) = meta
-            val (isCur, isSessionActivated) = flags
+            val (isCur, isConnected) = flags
+            val isSelectedTab = !isControlCenterMode && isCur
             val openCnt = StreamWindowRegistry.openCountForHost(disc.hostId)
             val showGroupMove = FullSpaceSessionController.isFullSpaceActive && openCnt > 0
             val isGroupMoving = FullSpaceSessionController.isGroupPlacementActive(disc.hostId)
@@ -337,21 +545,29 @@ internal fun LauncherActivity.updateHostTabsUi() {
                     labelText = labelText,
                     transportKind = transportKind,
                     iconColorHex = iconColorHex,
-                    isActive = isCur,
-                    isClickableTab = !isCur,
-                    onDisconnect = if (isSessionActivated) ({ disconnectHostTab(disc) }) else null,
+                    isActive = isSelectedTab,
+                    isClickableTab = !isSelectedTab,
+                    isConnected = isConnected,
+                    onDisconnect = if (isConnected) ({ disconnectHostTab(disc) }) else null,
                     onGroupMove = if (showGroupMove) ({ FullSpaceSessionController.toggleGroupPlacementMode(disc.hostId) }) else null,
                     isGroupMoveActive = isGroupMoving,
                     groupMoveDesc = s.groupMoveTabDesc,
                 ) {
-                    connectToHost(disc)
+                    if (isCur && isControlCenterMode) {
+                        setControlCenterMode(false)
+                    } else {
+                        connectToHost(disc)
+                    }
                 }
             )
         }
     }
 
     if (isDisplayCanvasInitialized() && curKey.isNotEmpty()) {
-        displayCanvas.setHostAccentColor(HostColorStore.colorIntForHost(this, curKey))
+        displayCanvas.setHostAccentColor(
+            if (isCurrentHostConnected) HostColorStore.colorIntForHost(this, curKey)
+            else Color.parseColor(LauncherTabColors.HOST_READY_ICON_HEX)
+        )
     }
 
     hostTabsRow.addView(
@@ -362,9 +578,14 @@ internal fun LauncherActivity.updateHostTabsUi() {
             onLongPress = { showHostPickerDialog() }
         )
     )
+    refreshControlCenterUi()
 }
 
 internal fun LauncherActivity.refreshOrAutoConnect() {
+    if (isControlCenterMode || isManuallyDisconnectedStandby) {
+        refreshOnlineHostsQuietly(includeSubnetSweep = true)
+        return
+    }
     val h = currentHost
     if (h != null) {
         connectToHost(h)
@@ -387,7 +608,11 @@ internal fun LauncherActivity.autoDiscoverAndLoad() {
             if (fastHost != null) {
                 HostStore.upsertHost(prefs, fastHost, lastSaved.token, setAsLast = true)
                 upsertOnlineHost(fastHost)
-                connectToHost(fastHost)
+                if (!isManuallyDisconnectedStandby && !isControlCenterMode) {
+                    connectToHost(fastHost)
+                } else {
+                    updateHostTabsUi()
+                }
                 refreshOnlineHostsQuietly(includeSubnetSweep = false)
                 return@launch
             }
@@ -409,7 +634,11 @@ internal fun LauncherActivity.autoDiscoverAndLoad() {
 
         val pairedMatch = found.firstOrNull { !HostStore.findToken(prefs, it).isNullOrEmpty() }
         if (pairedMatch != null) {
-            connectToHost(pairedMatch)
+            if (!isManuallyDisconnectedStandby && !isControlCenterMode) {
+                connectToHost(pairedMatch)
+            } else {
+                updateHostTabsUi()
+            }
             return@launch
         }
 
@@ -432,7 +661,12 @@ internal fun LauncherActivity.disconnectHostTab(disc: DiscoveredHost) {
     val targetIp = (if (wasCurrent) currentHost?.ip else null)?.ifEmpty { disc.ip } ?: disc.ip
 
     activatedSessionHostKeys.remove(key)
+    cachedSourcesByHost.remove(key)
+    cachedDisplayStateByHost.remove(key)
+    cachedThumbnailsByHost.remove(key)
+    StreamWindowRegistry.clearHostSecureDesktopState(key)
     autoKbAttemptedTransportIsUsb.remove(key)
+    refreshControlCenterUi()
     explicitPhysicalLitHosts.remove(key)
     autoBlackoutInitializedHosts.remove(key)
     pendingPostUnlockSetupHosts.remove(key)
@@ -444,7 +678,6 @@ internal fun LauncherActivity.disconnectHostTab(disc: DiscoveredHost) {
     StreamWindowRegistry.closeAllForHost(this, key)
     AudioBridge.updatePrimaryMonitorForHost(key, null)
     if (AudioBridge.isActiveForHost(key)) {
-        prefs.edit().putBoolean("speaker_on_$key", false).putBoolean("speaker_on", false).apply()
         AudioBridge.stopHost(key)
     }
     if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForHost(key)) {
@@ -455,6 +688,7 @@ internal fun LauncherActivity.disconnectHostTab(disc: DiscoveredHost) {
     }
 
     if (wasCurrent) {
+        setStageLoading(false)
         isManuallyDisconnectedStandby = true
         isCurrentHostConnected = false
         currentHost = null
@@ -486,6 +720,9 @@ internal fun LauncherActivity.disconnectHostTab(disc: DiscoveredHost) {
         } else {
             "Disconnected from ${disc.name} — select a PC tab above to connect"
         }
+        setControlCenterMode(true)
+    } else if (discoveredHosts.none { isHostSessionConnected(it.hostId, it.ip) }) {
+        isManuallyDisconnectedStandby = true
     }
     updateHostTabsUi()
 
@@ -503,7 +740,12 @@ internal fun LauncherActivity.handleUnexpectedHostDisconnect(lostKey: String) {
     if (lostKey.isEmpty()) return
     val wasCurrent = (currentHostKey() == lostKey)
     activatedSessionHostKeys.remove(lostKey)
+    cachedSourcesByHost.remove(lostKey)
+    cachedDisplayStateByHost.remove(lostKey)
+    cachedThumbnailsByHost.remove(lostKey)
+    StreamWindowRegistry.clearHostSecureDesktopState(lostKey)
     autoKbAttemptedTransportIsUsb.remove(lostKey)
+    refreshControlCenterUi()
     explicitPhysicalLitHosts.remove(lostKey)
     autoBlackoutInitializedHosts.remove(lostKey)
     pendingPostUnlockSetupHosts.remove(lostKey)
@@ -525,6 +767,8 @@ internal fun LauncherActivity.handleUnexpectedHostDisconnect(lostKey: String) {
     }
     discoveredHosts = discoveredHosts.filterNot { it.hostId == lostKey || it.ip == lostKey }
     if (wasCurrent) {
+        setStageLoading(false)
+        currentHost = null
         isCurrentHostConnected = false
         lastMonitors = emptyList()
         lastSources = null
@@ -542,9 +786,13 @@ internal fun LauncherActivity.handleUnexpectedHostDisconnect(lostKey: String) {
         stageTabMonitorsBtn.text = AppI18n.fmt(s.stageTabMonitorsFmt, 0)
         stageTabAppsBtn.text = AppI18n.fmt(s.stageTabAppsFmt, 0)
         updateHostSelectorUi(connected = false)
-        val nextHost = pickFallbackOnlinePairedHost(lostKey)
-        if (nextHost != null) {
-            connectToHost(nextHost)
+        val activeNext = discoveredHosts.firstOrNull {
+            it.hostId.isNotEmpty() && it.hostId != lostKey && isHostSessionConnected(it.hostId, it.ip)
+        }
+        if (activeNext != null) {
+            connectToHost(activeNext)
+        } else {
+            setControlCenterMode(true)
         }
     } else {
         updateHostTabsUi()
@@ -707,27 +955,71 @@ internal fun LauncherActivity.maybeRunDeferredPostUnlockSetup(hostKey: String) {
     }
 }
 
+private val STAGE_TAB_COUNT_REGEX = Regex("%(?:1\\$)?d")
+
+private fun formatLoadingStageTabLabel(fmt: String): String =
+    fmt.replace(STAGE_TAB_COUNT_REGEX, "…")
+
+private suspend fun fetchHostConnectBundle(
+    host: DiscoveredHost,
+    token: String,
+): Triple<SourcesResult, DisplayState?, HostUpdateStatus> = coroutineScope {
+    val dDef = async {
+        runCatching { Desk2XRProtocol.fetchDisplayState(host.ip, host.port, token) }.getOrNull()
+    }
+    val uDef = async {
+        runCatching { Desk2XRProtocol.pingHost(host.ip, host.port, token) }.getOrDefault(host.updateStatus)
+    }
+    val s = try {
+        Desk2XRProtocol.fetchSources(host.ip, host.port, token)
+    } catch (e: Exception) {
+        dDef.cancel()
+        uDef.cancel()
+        throw e
+    }
+    Triple(s, dDef.await(), uDef.await())
+}
+
 internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocus: Boolean = false) {
     isManuallyDisconnectedStandby = false
     val prevConnectedHost = if (isCurrentHostConnected) currentHost else null
     val prevHostKey = currentHostKey()
-    currentHost = host
     val nextKey = host.hostId.ifEmpty { host.ip }
+    val switchingHost = (nextKey != prevHostKey)
+    val targetAlreadyConnected = isHostSessionConnected(nextKey, host.ip)
+    currentHost = host
     val targetStageMode = resolveStageModeForHost(nextKey)
-    if (stageMode != targetStageMode || nextKey != prevHostKey) {
-        stageMode = targetStageMode
-        updateStageModeUi()
-        updateBulkMonitorButton()
-    }
-    if (nextKey != prevHostKey) {
+    if (switchingHost) {
+        closeAllMonitorSettings()
         isHostUpdatePolling = false
         userInitiatedUpdateHostKey = ""
         lastHostTailscaleStatus = null
         hostUpdateStatus = host.updateStatus
         updateHostUpdateBannerUi()
     }
+    if (stageMode != targetStageMode || switchingHost) {
+        stageMode = targetStageMode
+        updateStageModeUi()
+        updateBulkMonitorButton()
+    }
     val token = HostStore.findToken(prefs, host)
     if (token.isNullOrEmpty()) {
+        if (switchingHost) {
+            lastConnectedIp = ""
+            lastMonitors = emptyList()
+            lastSources = null
+            lastDisplayState = null
+            displayCanvas.clearThumbnails()
+            displayCanvas.setState(emptyList(), emptySet(), HostColorStore.colorIntForHost(this, nextKey))
+            appIconGrid.clear()
+            lastRenderedWindowsSig = ""
+            syncEmbeddedTaskbarDockState()
+        }
+        connectingHostKey = ""
+        setStageLoading(false)
+        if (!fromStreamFocus && isControlCenterMode) {
+            setControlCenterMode(false)
+        }
         updateHostSelectorUi(connected = false)
         if (!fromStreamFocus) {
             promptForPin(host)
@@ -737,16 +1029,60 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
 
     val reqGen = ++connectHostGeneration
     connectingHostKey = nextKey
-    if (fromStreamFocus) {
-        if (nextKey != prevHostKey) {
+    val cachedSrc = cachedSourcesByHost[nextKey]
+    val cachedSt = cachedDisplayStateByHost[nextKey]
+    val cachedThumbs = cachedThumbnailsByHost[nextKey]
+    val accentColor = HostColorStore.colorIntForHost(this, nextKey)
+    if (cachedSrc != null) {
+        isCurrentHostConnected = targetAlreadyConnected || fromStreamFocus
+        lastConnectedIp = host.ip
+        lastMonitors = cachedSrc.monitors
+        lastSources = cachedSrc
+        lastDisplayState = cachedSt
+        showOnboardingCard(false)
+        setStageLoading(false)
+        if (!cachedThumbs.isNullOrEmpty()) {
+            displayCanvas.replaceThumbnails(cachedThumbs)
+        } else if (switchingHost) {
             displayCanvas.clearThumbnails()
-            val cachedMons = knownMonitorsByHost[nextKey]
-            if (!cachedMons.isNullOrEmpty()) {
-                lastMonitors = cachedMons
-                displayCanvas.setHostAccentColor(HostColorStore.colorIntForHost(this, nextKey))
-            }
         }
-        updateHostSelectorUi(connected = true)
+        cachedSt?.let { updateDisplayControlUi(it) }
+        renderSources(host.ip, cachedSrc, isFreshSnapshot = false)
+        updateBulkMonitorButton()
+        if (!fromStreamFocus && isControlCenterMode) {
+            setControlCenterMode(false)
+        }
+        updateHostTabsUi()
+        updateAudioControlUi()
+        updatePcKbControlUi()
+        updateXrViewControlUi()
+        updateSpatialAudioButtonUi()
+    } else {
+        if (switchingHost || lastSources == null) {
+            isCurrentHostConnected = fromStreamFocus && targetAlreadyConnected
+            lastConnectedIp = ""
+            lastMonitors = emptyList()
+            lastSources = null
+            lastDisplayState = null
+            displayCanvas.clearThumbnails()
+            displayCanvas.setState(emptyList(), emptySet(), accentColor)
+            appIconGrid.clear()
+            lastRenderedWindowsSig = ""
+            syncEmbeddedTaskbarDockState()
+            val uiS = AppI18n.s(this)
+            stageTabMonitorsBtn.text = formatLoadingStageTabLabel(uiS.stageTabMonitorsFmt)
+            stageTabAppsBtn.text = formatLoadingStageTabLabel(uiS.stageTabAppsFmt)
+            showOnboardingCard(false)
+            setStageLoading(true, AppI18n.fmt(uiS.connectingToFmt, host.name))
+        }
+        if (!fromStreamFocus && isControlCenterMode) {
+            setControlCenterMode(false)
+        }
+        updateHostTabsUi()
+        updateAudioControlUi()
+        updatePcKbControlUi()
+        updateXrViewControlUi()
+        updateSpatialAudioButtonUi()
     }
     statusText.text = AppI18n.fmt(AppI18n.s(this).connectingToFmt, host.name)
     scope.launch {
@@ -775,19 +1111,7 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                                 activeToken = altTok
                             }
                         }
-                        val tok = activeToken
-                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, tok)
-                        val d = try {
-                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, tok)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        val u = try {
-                            Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, tok)
-                        } catch (_: Exception) {
-                            activeHost.updateStatus
-                        }
-                        resultTriple = Triple(s, d, u)
+                        resultTriple = fetchHostConnectBundle(activeHost, activeToken)
                         break
                     } catch (se: SecurityException) {
                         throw se
@@ -804,19 +1128,7 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                                 ) ?: activeToken
                                 activeHost = altHost
                                 activeToken = altTok
-                                val tok = activeToken
-                                val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, tok)
-                                val d = try {
-                                    Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, tok)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                val u = try {
-                                    Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, tok)
-                                } catch (_: Exception) {
-                                    activeHost.updateStatus
-                                }
-                                resultTriple = Triple(s, d, u)
+                                resultTriple = fetchHostConnectBundle(activeHost, activeToken)
                                 break
                             }
                         }
@@ -906,7 +1218,11 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                         } else {
                             restoringHostKeys.add(activeHostKey)
                             isBusyTopology = true
-                            statusText.text = AppI18n.fmt(AppI18n.s(this@connectToHost).restoringSavedProfileFmt, activeHost.name)
+                            val restoreMsg = AppI18n.fmt(AppI18n.s(this@connectToHost).restoringSavedProfileFmt, activeHost.name)
+                            statusText.text = restoreMsg
+                            if (isStageLoading) {
+                                setStageLoading(true, restoreMsg)
+                            }
                             try {
                                 val (rRes, rSt) = withContext(Dispatchers.IO) {
                                     HostDisplayProfileStore.applyProfileToHost(
@@ -960,6 +1276,10 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
             lastMonitors = finalRes.monitors
             recordHostMonitors(activeHostKey, finalRes.monitors)
             lastSources = finalRes
+            cachedSourcesByHost[activeHostKey] = finalRes
+            if (finalSt != null) {
+                cachedDisplayStateByHost[activeHostKey] = finalSt
+            }
             lastConnectedIp = activeHost.ip
             lastSourcesSyncMs = System.currentTimeMillis()
             AudioBridge.updatePrimaryMonitorForHost(
@@ -968,17 +1288,16 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
             )
             currentHostVolumePercent(activeHostKey)
             if (!fromStreamFocus) {
-                val activeOtherAudio = AudioBridge.isActiveForOtherHost(activeHostKey)
                 val hasExplicitHostSpkPref = prefs.contains("speaker_on_$activeHostKey")
                 val savedHostSpk = if (hasExplicitHostSpkPref) {
-                    prefs.getBoolean("speaker_on_$activeHostKey", false)
+                    prefs.getBoolean("speaker_on_$activeHostKey", true)
                 } else {
-                    !activeOtherAudio && prefs.getBoolean("speaker_on", false)
+                    true
                 }
-                val wantSpk = AudioBridge.isSpeakerOn(activeHostKey) || savedHostSpk || (!hasExplicitHostSpkPref && finalSt?.arOnlyMode == true)
+                val wantSpk = AudioBridge.isSpeakerOn(activeHostKey) || savedHostSpk
                 val curMic = AudioBridge.isMicOn(activeHostKey)
-                if (wantSpk) {
-                    prefs.edit().putBoolean("speaker_on_$activeHostKey", true).putBoolean("speaker_on", true).apply()
+                if (wantSpk && currentHostVolumePercent(activeHostKey) == 0 && !hasExplicitHostSpkPref) {
+                    AudioBridge.setVolumePercent(100, activeHostKey, notify = false)
                 }
                 if (wantSpk || curMic) {
                     AudioBridge.updateConfig(
@@ -1008,10 +1327,10 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                 applyLiveHostUpdateStatus(pingUpd, activeHostKey)
                 updateHostUpdateBannerUi()
             }
-            if (activeHostKey != prevHostKey) {
+            if (activeHostKey != nextKey) {
                 displayCanvas.clearThumbnails()
             }
-            seedKnownAppWindowsBaseline(activeHostKey, finalRes.windows)
+            seedKnownAppWindowsBaseline(activeHostKey, finalRes.windows, finalRes.foregroundWindowId)
             renderSources(activeHost.ip, finalRes)
             updateBulkMonitorButton()
             updateHostSelectorUi(connected = true)
@@ -1032,20 +1351,41 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
             )
         } catch (_: SecurityException) {
             if (reqGen != connectHostGeneration) return@launch
+            setStageLoading(false)
             if (!fromStreamFocus) {
+                activatedSessionHostKeys.remove(host.hostId.ifEmpty { host.ip })
                 HostStore.clearToken(prefs, host)
                 updateHostSelectorUi(connected = false)
                 promptForPin(host)
             }
         } catch (e: Exception) {
             if (reqGen != connectHostGeneration) return@launch
+            setStageLoading(false)
             if (fromStreamFocus) {
                 if (prevConnectedHost != null && prevConnectedHost.hostId != host.hostId) {
+                    val prevKey = prevConnectedHost.hostId.ifEmpty { prevConnectedHost.ip }
                     currentHost = prevConnectedHost
+                    val prevSrc = cachedSourcesByHost[prevKey]
+                    val prevSt = cachedDisplayStateByHost[prevKey]
+                    val prevThumbs = cachedThumbnailsByHost[prevKey]
+                    if (prevSrc != null) {
+                        lastConnectedIp = prevConnectedHost.ip
+                        lastMonitors = prevSrc.monitors
+                        lastSources = prevSrc
+                        lastDisplayState = prevSt
+                        if (!prevThumbs.isNullOrEmpty()) {
+                            displayCanvas.replaceThumbnails(prevThumbs)
+                        } else {
+                            displayCanvas.clearThumbnails()
+                        }
+                        prevSt?.let { updateDisplayControlUi(it) }
+                        renderSources(prevConnectedHost.ip, prevSrc, isFreshSnapshot = false)
+                    }
                     updateHostSelectorUi(connected = true)
                 }
                 return@launch
             }
+            activatedSessionHostKeys.remove(host.hostId.ifEmpty { host.ip })
             val keepOnlineTsTab = HostDiscovery.isTailscaleOrCgnatAddress(host.ip) &&
                 EmbeddedTailscaleManager.onlinePeerIps().any { it == host.ip || it in host.addresses }
             if (!keepOnlineTsTab) {
@@ -1079,6 +1419,7 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
         } finally {
             if (reqGen == connectHostGeneration) {
                 connectingHostKey = ""
+                updateHostTabsUi()
             }
         }
     }
@@ -1098,17 +1439,24 @@ internal fun LauncherActivity.syncSourcesQuietly(ensureAppsIsolation: Boolean = 
             }
             val initialHost = host ?: return@launch
             val tok = HostStore.findToken(prefs, initialHost) ?: currentToken() ?: return@launch
+            val startGen = connectHostGeneration
+            val startKey = initialHost.hostId.ifEmpty { initialHost.ip }
             var activeHost = initialHost
             var activeTok = tok
             val (res, st) = withContext(Dispatchers.IO) {
                 try {
-                    val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
-                    val d = try {
-                        Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok)
-                    } catch (_: Exception) {
-                        null
+                    coroutineScope {
+                        val dDef = async {
+                            runCatching { Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok) }.getOrNull()
+                        }
+                        val s = try {
+                            Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
+                        } catch (e: Exception) {
+                            dDef.cancel()
+                            throw e
+                        }
+                        s to dDef.await()
                     }
-                    s to d
                 } catch (_: Exception) {
                     val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
                         ?: return@withContext (null to null)
@@ -1116,16 +1464,32 @@ internal fun LauncherActivity.syncSourcesQuietly(ensureAppsIsolation: Boolean = 
                     val altTok = HostStore.findTokenByIdOrIp(prefs, alt.hostId, alt.ip, saved.addresses) ?: activeTok
                     activeHost = alt
                     activeTok = altTok
-                    val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
-                    val d = try {
-                        Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok)
-                    } catch (_: Exception) {
-                        null
+                    coroutineScope {
+                        val dDef = async {
+                            runCatching { Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeTok) }.getOrNull()
+                        }
+                        val s = try {
+                            Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeTok)
+                        } catch (e: Exception) {
+                            dDef.cancel()
+                            throw e
+                        }
+                        s to dDef.await()
                     }
-                    s to d
                 }
             }
             if (res == null) return@launch
+            val resKey = activeHost.hostId.ifEmpty { activeHost.ip }
+            cachedSourcesByHost[resKey] = res
+            if (st != null) {
+                cachedDisplayStateByHost[resKey] = st
+            }
+            if (connectHostGeneration != startGen ||
+                isManuallyDisconnectedStandby ||
+                (currentHostKey().isNotEmpty() && currentHostKey() != startKey && currentHostKey() != resKey)
+            ) {
+                return@launch
+            }
             val prevIp = lastConnectedIp
             val geomChanged = lastMonitors.size != res.monitors.size ||
                 lastMonitors.zip(res.monitors).any { (a, b) ->
@@ -1236,6 +1600,7 @@ internal fun LauncherActivity.startHeartbeatLoop() {
                 val allSaved = HostStore.loadAll(prefs)
                 val lostBgKeys = ArrayList<String>()
                 val switchedBg = ArrayList<Pair<String, Triple<DiscoveredHost, String, Boolean>>>()
+                val bgSecureUpdates = ArrayList<Pair<Triple<String, SavedHost, String>, Boolean>>()
                 withContext(Dispatchers.IO) {
                     for (bgKey in bgKeys) {
                         val sh = allSaved.firstOrNull { it.hostId == bgKey }
@@ -1244,8 +1609,11 @@ internal fun LauncherActivity.startHeartbeatLoop() {
                             var aliveAddr: String? = null
                             for (addr in sh.addresses) {
                                 try {
-                                    Desk2XRProtocol.pingHost(addr, sh.port, tok)
+                                    val bgPing = Desk2XRProtocol.pingHost(addr, sh.port, tok)
                                     aliveAddr = addr
+                                    bgPing.secureDesktopActive?.let { bgSec ->
+                                        bgSecureUpdates.add(Triple(bgKey, sh, addr) to bgSec)
+                                    }
                                     break
                                 } catch (_: Exception) {
                                 }
@@ -1271,6 +1639,24 @@ internal fun LauncherActivity.startHeartbeatLoop() {
                         }
                     }
                 }
+                for ((triple, bgSec) in bgSecureUpdates) {
+                    val (bgKey, sh, aliveAddr) = triple
+                    StreamWindowRegistry.notifyHostSecureDesktopState(
+                        context = applicationContext,
+                        hostKey = bgKey,
+                        hostId = sh.hostId,
+                        hostName = sh.name,
+                        hostIp = aliveAddr,
+                        hostPort = sh.port,
+                        token = sh.token.orEmpty(),
+                        isUsbWired = (aliveAddr == "127.0.0.1"),
+                        codec = selectedCodec,
+                        bitrateMbps = selectedBitrateMbps,
+                        secureActive = bgSec,
+                        fromLivePush = false,
+                        forceReopen = false,
+                    )
+                }
                 for ((bgKey, infoTuple) in switchedBg) {
                     val (probed, tok, isUsb) = infoTuple
                     StreamWindowRegistry.notifyTransportChanged(bgKey, probed.ip, tok, isUsb)
@@ -1283,13 +1669,13 @@ internal fun LauncherActivity.startHeartbeatLoop() {
             val ip = h?.ip ?: lastConnectedIp
             val token = currentToken()
             if (ip.isEmpty() || token.isNullOrEmpty()) {
-                if (!isManuallyDisconnectedStandby && connectingHostKey.isEmpty()) {
+                if (!isManuallyDisconnectedStandby && !isControlCenterMode && connectingHostKey.isEmpty()) {
                     val saved = HostStore.getLastHost(prefs)
                     if (saved != null && !saved.token.isNullOrEmpty()) {
                         val probed = withContext(Dispatchers.IO) {
                             HostDiscovery.probeSavedHostFast(saved, 900)
                         }
-                        if (probed != null && currentHost == null && !isManuallyDisconnectedStandby && connectingHostKey.isEmpty()) {
+                        if (probed != null && currentHost == null && !isManuallyDisconnectedStandby && !isControlCenterMode && connectingHostKey.isEmpty()) {
                             connectToHost(probed)
                         }
                     }
@@ -1412,25 +1798,32 @@ internal fun LauncherActivity.startHeartbeatLoop() {
 
 internal fun LauncherActivity.refreshThumbnailsNow() {
     if (!isActivityVisible) return
-    val ip = lastConnectedIp
+    val targetHostKey = currentHostKey()
+    val targetIp = lastConnectedIp
+    val targetPort = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
     val mons = lastMonitors
     val token = currentToken()
-    if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) return
+    if (targetIp.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) return
     scope.launch {
         val fetched = withContext(Dispatchers.IO) {
-            val map = HashMap<String, Bitmap>()
-            for (m in mons) {
-                val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                    ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
-                ) ?: continue
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (bmp != null) {
-                    map[m.id] = bmp
-                }
+            coroutineScope {
+                mons.map { m ->
+                    async {
+                        val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
+                            targetIp, targetPort, token, m.id, 256
+                        ) ?: return@async null
+                        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@async null
+                        m.id to bmp
+                    }
+                }.awaitAll().filterNotNull().toMap()
             }
-            map
         }
-        if (fetched.isNotEmpty() && isActivityVisible) {
+        if (fetched.isNotEmpty() && targetHostKey.isNotEmpty()) {
+            cachedThumbnailsByHost.computeIfAbsent(targetHostKey) { HashMap() }.putAll(fetched)
+        }
+        if (fetched.isNotEmpty() && isActivityVisible &&
+            currentHostKey() == targetHostKey && lastConnectedIp == targetIp
+        ) {
             displayCanvas.updateThumbnails(fetched)
         }
     }
@@ -1446,25 +1839,32 @@ internal fun LauncherActivity.startThumbnailLoop() {
             if (tick % 2 == 0 && !isBusyTopology && currentHost != null && !isManuallyDisconnectedStandby) {
                 syncSourcesQuietly()
             }
-            val ip = lastConnectedIp
+            val targetHostKey = currentHostKey()
+            val targetIp = lastConnectedIp
+            val targetPort = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
             val mons = lastMonitors
             val token = currentToken()
-            if (ip.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) continue
+            if (targetIp.isEmpty() || token.isNullOrEmpty() || mons.isEmpty()) continue
 
             val fetched = withContext(Dispatchers.IO) {
-                val map = HashMap<String, Bitmap>()
-                for (m in mons) {
-                    val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
-                        ip, currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT, token, m.id, 256
-                    ) ?: continue
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null) {
-                        map[m.id] = bmp
-                    }
+                coroutineScope {
+                    mons.map { m ->
+                        async {
+                            val bytes = Desk2XRProtocol.fetchMonitorThumbnail(
+                                targetIp, targetPort, token, m.id, 256
+                            ) ?: return@async null
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@async null
+                            m.id to bmp
+                        }
+                    }.awaitAll().filterNotNull().toMap()
                 }
-                map
             }
-            if (fetched.isNotEmpty() && isActivityVisible) {
+            if (fetched.isNotEmpty() && targetHostKey.isNotEmpty()) {
+                cachedThumbnailsByHost.computeIfAbsent(targetHostKey) { HashMap() }.putAll(fetched)
+            }
+            if (fetched.isNotEmpty() && isActivityVisible &&
+                currentHostKey() == targetHostKey && lastConnectedIp == targetIp
+            ) {
                 displayCanvas.updateThumbnails(fetched)
                 val curStageId = openStageMonitorId
                 if (curStageId != null && fetched.containsKey(curStageId)) {

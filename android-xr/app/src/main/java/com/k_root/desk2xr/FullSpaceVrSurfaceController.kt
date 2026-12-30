@@ -456,6 +456,9 @@ internal object FullSpaceVrSurfaceController {
         if (!force && prev == focused && (focused || !prevText)) return
         val next = currentConfig.copy(vrFocused = focused, vrTextMode = if (focused) prevText else false)
         currentConfig = next
+        if (!focused) {
+            poseBridge?.clearKbMouseHandSuppression()
+        }
         sendConfigAsync(next)
     }
 
@@ -549,6 +552,17 @@ internal object FullSpaceVrSurfaceController {
             detachAction.run()
         } else {
             mainHandler.post(detachAction)
+        }
+    }
+
+    fun emergencyReleaseCodec() {
+        runCatching { active.set(false) }
+        runCatching { currentSocket?.close() }
+        runCatching { streamThread?.interrupt() }
+        runCatching {
+            synchronized(decoderLock) {
+                releaseDecoderLocked(activeDecoder)
+            }
         }
     }
 
@@ -1060,9 +1074,6 @@ internal object FullSpaceVrSurfaceController {
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.qti-ext-dec-picture-order.enable", if (decName.startsWith("c2.", ignoreCase = true)) 1 else 0)
                 setInteger("vendor.qti-ext-dec-frame-drop.enable", 1)
-                setInteger("vendor.qti-ext-output-sw-fence-enable.value", 1)
-                setInteger("vendor.qti-ext-output-fence.enable", 1)
-                setInteger("vendor.qti-ext-output-fence.fence_type", 1)
             }
         }
         mc.configure(fmt, surface, null, 0)

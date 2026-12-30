@@ -280,7 +280,24 @@ inline DWORD resolve_same_exe_tree_root(
         if (ppid == 0 || ppid == curPid || visited.count(ppid) != 0) break;
         auto pIt = tree.find(ppid);
         if (pIt == tree.end()) break;
-        if (pIt->second.exeLower != targetExe) break;
+        if (pIt->second.exeLower != targetExe) {
+            // Unify steamwebhelper.exe (Steam Soundtrack / Store / Chat) under parent steam.exe.
+            if (curIt->second.exeLower == L"steamwebhelper.exe" && pIt->second.exeLower == L"steam.exe") {
+                curPid = ppid;
+                visited.insert(curPid);
+                for (int sDepth = 0; sDepth < 16; ++sDepth) {
+                    auto sCurIt = tree.find(curPid);
+                    if (sCurIt == tree.end()) break;
+                    DWORD sPpid = sCurIt->second.parentPid;
+                    if (sPpid == 0 || sPpid == curPid || visited.count(sPpid) != 0) break;
+                    auto sPIt = tree.find(sPpid);
+                    if (sPIt == tree.end() || sPIt->second.exeLower != L"steam.exe") break;
+                    curPid = sPpid;
+                    visited.insert(curPid);
+                }
+            }
+            break;
+        }
         curPid = ppid;
         visited.insert(curPid);
     }
@@ -518,12 +535,29 @@ public:
                 plan.appRoutes.push_back({ routeId, grp.anchorWindowId, "app", grp.rootPid });
             }
             if (!ctrl.dropResidual) {
-                for (size_t i = appCount; i < activeAppGroups.size() && plan.residualRootPids.size() < kMaxResidualAudioRoots; ++i) {
-                    plan.residualRootPids.push_back(activeAppGroups[i].rootPid);
+                auto add_deduped_residual_pid = [&](DWORD candPid) {
+                    if (candPid == 0) return;
+                    for (const auto& r : plan.appRoutes) {
+                        if (is_pid_in_tree_of(candPid, r.rootPid, tree)) return;
+                    }
+                    for (auto& existing : plan.residualRootPids) {
+                        if (existing == candPid || is_pid_in_tree_of(candPid, existing, tree)) {
+                            return;
+                        }
+                        if (is_pid_in_tree_of(existing, candPid, tree)) {
+                            existing = candPid;
+                            return;
+                        }
+                    }
+                    if (plan.residualRootPids.size() < kMaxResidualAudioRoots) {
+                        plan.residualRootPids.push_back(candPid);
+                    }
+                };
+                for (size_t i = appCount; i < activeAppGroups.size(); ++i) {
+                    add_deduped_residual_pid(activeAppGroups[i].rootPid);
                 }
                 for (DWORD rPid : activeResidualRoots) {
-                    if (plan.residualRootPids.size() >= kMaxResidualAudioRoots) break;
-                    plan.residualRootPids.push_back(rPid);
+                    add_deduped_residual_pid(rPid);
                 }
             }
             if (plan.appRoutes.empty()) {
@@ -664,6 +698,7 @@ struct ProcessLoopbackTap {
     size_t pendingPcmOffset = 0;
     int consecutiveSilentBlocks = 0;
     bool dtxMuted = false;
+    uint64_t lastPacketTickMs = 0ULL;
 
     ProcessLoopbackTap() = default;
     ProcessLoopbackTap(const ProcessLoopbackTap&) = delete;
@@ -688,10 +723,12 @@ struct ProcessLoopbackTap {
             pendingPcmOffset = other.pendingPcmOffset;
             consecutiveSilentBlocks = other.consecutiveSilentBlocks;
             dtxMuted = other.dtxMuted;
+            lastPacketTickMs = other.lastPacketTickMs;
             other.pendingFloatOffset = 0;
             other.pendingPcmOffset = 0;
             other.consecutiveSilentBlocks = 0;
             other.dtxMuted = false;
+            other.lastPacketTickMs = 0ULL;
         }
         return *this;
     }
@@ -719,6 +756,7 @@ struct ProcessLoopbackTap {
         sampleEvent = ev;
         rootPid = targetRootPid;
         routeId = targetRouteId;
+        lastPacketTickMs = GetTickCount64();
         pendingFloat.reserve(960 * 4);
         pendingPcm.reserve(960 * 4);
         return true;
@@ -740,6 +778,7 @@ struct ProcessLoopbackTap {
         pendingPcmOffset = 0;
         consecutiveSilentBlocks = 0;
         dtxMuted = false;
+        lastPacketTickMs = 0ULL;
         rootPid = 0;
         routeId = 0;
     }
@@ -756,6 +795,9 @@ struct ProcessLoopbackTap {
             DWORD flags = 0;
             if (FAILED(cap->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr))) {
                 break;
+            }
+            if (numFrames > 0) {
+                lastPacketTickMs = GetTickCount64();
             }
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !pData;
             if (preferFloat) {
@@ -790,6 +832,30 @@ struct ProcessLoopbackTap {
         return (pendingPcm.size() - pendingPcmOffset) >= kChunkSamples;
     }
 
+    size_t pending_chunks(bool preferFloat) const {
+        constexpr size_t kChunkSamples = 480u * 2u;
+        if (preferFloat) return (pendingFloat.size() - pendingFloatOffset) / kChunkSamples;
+        return (pendingPcm.size() - pendingPcmOffset) / kChunkSamples;
+    }
+
+    void trim_pending_to_max_chunks(bool preferFloat, size_t maxChunks) {
+        constexpr size_t kChunkSamples = 480u * 2u;
+        const size_t maxSamples = maxChunks * kChunkSamples;
+        if (preferFloat) {
+            const size_t avail = pendingFloat.size() - pendingFloatOffset;
+            if (avail > maxSamples) {
+                pendingFloatOffset = pendingFloat.size() - maxSamples;
+                compact_if_needed(true);
+            }
+        } else {
+            const size_t avail = pendingPcm.size() - pendingPcmOffset;
+            if (avail > maxSamples) {
+                pendingPcmOffset = pendingPcm.size() - maxSamples;
+                compact_if_needed(false);
+            }
+        }
+    }
+
     void compact_if_needed(bool preferFloat) {
         if (preferFloat) {
             if (pendingFloatOffset > 0 && (pendingFloatOffset >= 480u * 2u * 4u || pendingFloatOffset == pendingFloat.size())) {
@@ -804,6 +870,23 @@ struct ProcessLoopbackTap {
         }
     }
 };
+
+inline bool should_emit_residual_mix_chunk(
+    size_t readyCount,
+    size_t liveActiveCount,
+    size_t maxPendingChunks,
+    uint64_t nowMs,
+    uint64_t lastEmitMs,
+    uint64_t minIntervalMs = 9ULL
+) {
+    if (readyCount == 0u) return false;
+    if (liveActiveCount == 0u || readyCount >= liveActiveCount) return true;
+    if (maxPendingChunks >= 4u &&
+        (lastEmitMs == 0ULL || nowMs < lastEmitMs || (nowMs - lastEmitMs) >= minIntervalMs)) {
+        return true;
+    }
+    return false;
+}
 
 inline bool test_audio_app_router_logic() {
     static_assert(sizeof(Kda2Header) == 12, "Kda2Header must be 12 bytes");
@@ -977,6 +1060,56 @@ inline bool test_audio_app_router_logic() {
         ProcessLoopbackTap tap;
         if (!tap.open(selfPid, 99u)) return false;
         tap.close();
+    }
+
+    // 10) Steam + steamwebhelper tree unification and residual ancestor/descendant dedup
+    {
+        auto steamTree = tree;
+        steamTree[800] = { 800, 100, L"steam.exe" };
+        steamTree[801] = { 801, 800, L"steamwebhelper.exe" };
+        steamTree[802] = { 802, 801, L"steamwebhelper.exe" };
+        steamTree[900] = { 900, 100, L"parent_app.exe" };
+        steamTree[901] = { 901, 900, L"child_audio.exe" };
+        if (resolve_same_exe_tree_root(801, steamTree) != 800 ||
+            resolve_same_exe_tree_root(802, steamTree) != 800) {
+            return false;
+        }
+        AppAudioRoutingPlanner planner;
+        AppAudioRouteControl ctrl;
+        ctrl.enabled = true;
+        ctrl.spatial = true;
+        ctrl.dropResidual = false;
+        ctrl.hasMonitor = false;
+        ctrl.windows = { { "0xC1", 1, 201 } };
+        std::vector<ActiveAudioSessionSample> sessions = {
+            { 203, false, 0.25f, true },
+            { 800, false, 0.25f, true },
+            { 802, false, 0.30f, true },
+        };
+        auto pSteam = planner.compute_plan(ctrl, steamTree, sessions, selfPid, 30000);
+        if (!pSteam.splitMode || pSteam.residualRootPids.size() != 1u || pSteam.residualRootPids[0] != 800u) {
+            return false;
+        }
+        AppAudioRoutingPlanner genPlanner;
+        std::vector<ActiveAudioSessionSample> genSessions = {
+            { 203, false, 0.25f, true },
+            { 901, false, 0.25f, true },
+            { 900, false, 0.25f, true },
+        };
+        auto pGen = genPlanner.compute_plan(ctrl, steamTree, genSessions, selfPid, 31000);
+        if (!pGen.splitMode || pGen.residualRootPids.size() != 1u || pGen.residualRootPids[0] != 900u) {
+            return false;
+        }
+    }
+
+    // 11) Time-aligned residual mix pacing prevents interleaving two out-of-phase taps
+    {
+        if (should_emit_residual_mix_chunk(0u, 2u, 0u, 1000ULL, 990ULL)) return false;
+        if (should_emit_residual_mix_chunk(1u, 2u, 1u, 1000ULL, 995ULL)) return false;
+        if (!should_emit_residual_mix_chunk(2u, 2u, 1u, 1000ULL, 995ULL)) return false;
+        if (!should_emit_residual_mix_chunk(1u, 2u, 4u, 1000ULL, 990ULL)) return false;
+        if (should_emit_residual_mix_chunk(1u, 2u, 4u, 1000ULL, 996ULL)) return false;
+        if (!should_emit_residual_mix_chunk(1u, 1u, 1u, 1000ULL, 995ULL)) return false;
     }
 
     return true;

@@ -68,6 +68,8 @@ object StreamWindowRegistry {
 
     @Volatile
     private var lastInteractedUri: String = ""
+    private val recentlyClosedByUserUptimeMs = ConcurrentHashMap<String, Long>()
+    private val lastInteractedAtUptimeMsByUri = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var activeMouseDragRef: WeakReference<StreamPanelSession>? = null
@@ -234,6 +236,18 @@ object StreamWindowRegistry {
 
     fun clearSecureDesktopUserDismissal(hostKey: String) {
         if (hostKey.isNotEmpty()) {
+            userDismissedSecureByHost.remove(hostKey)
+            secureAutoOpenInFlightUntilMs.remove(hostKey)
+        }
+    }
+
+    fun isHostSecureDesktopActive(hostKey: String): Boolean =
+        hostKey.isNotEmpty() && lastKnownSecureActiveByHost[hostKey] == true
+
+    fun clearHostSecureDesktopState(hostKey: String) {
+        if (hostKey.isNotEmpty()) {
+            lastKnownSecureActiveByHost.remove(hostKey)
+            lastSecureTriggerUptimeByHost.remove(hostKey)
             userDismissedSecureByHost.remove(hostKey)
             secureAutoOpenInFlightUntilMs.remove(hostKey)
         }
@@ -421,17 +435,74 @@ object StreamWindowRegistry {
 
     fun currentLastInteractedUri(): String = lastInteractedUri
 
-    fun notifyStreamWindowInteracted(target: StreamPanelSession, uriStr: String) {
-        isEmbeddedShellKeyboardActive = false
-        if (uriStr.isNotEmpty()) {
-            lastInteractedUri = uriStr
+    fun wasRecentlyClosedByUser(uriStr: String, withinMs: Long = 3500L): Boolean {
+        if (uriStr.isEmpty()) return false
+        val closedAt = recentlyClosedByUserUptimeMs[uriStr] ?: return false
+        val dt = SystemClock.uptimeMillis() - closedAt
+        return dt in 0L..withinMs
+    }
+
+    fun wasRecentlyInteractedInXr(uriStr: String, withinMs: Long = 1600L): Boolean {
+        if (uriStr.isEmpty()) return false
+        val at = lastInteractedAtUptimeMsByUri[uriStr] ?: return false
+        val dt = SystemClock.uptimeMillis() - at
+        return dt in 0L..withinMs
+    }
+
+    fun emergencyReleaseAllCodecs() {
+        val seen = HashSet<StreamPanelSession>()
+        for (ref in active.values) {
+            val s = ref.get() ?: continue
+            if (seen.add(s)) {
+                runCatching { s.releaseCodec() }
+            }
+        }
+        embeddedShellSessionRef?.get()?.let { emb ->
+            if (seen.add(emb)) {
+                runCatching { emb.releaseCodec() }
+            }
+        }
+    }
+
+    fun hasFocusedStreamForHost(hostKey: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        if (isEmbeddedShellKeyboardActive) {
+            val emb = embeddedShellSessionRef?.get()
+            if (isAlive(emb) && emb!!.matchesHostKey(hostKey) && emb.isEffectiveWindowFocused) {
+                return true
+            }
         }
         for (ref in active.values) {
             val act = ref.get() ?: continue
+            if (isAlive(act) && act.matchesHostKey(hostKey) && act.isEffectiveWindowFocused) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun notifyStreamWindowInteracted(target: StreamPanelSession, uriStr: String, fromRemoteOs: Boolean = false) {
+        isEmbeddedShellKeyboardActive = false
+        val prevUri = lastInteractedUri
+        if (uriStr.isNotEmpty()) {
+            lastInteractedUri = uriStr
+            if (!fromRemoteOs) {
+                lastInteractedAtUptimeMsByUri[uriStr] = SystemClock.uptimeMillis()
+            }
+        }
+        if (uriStr.isNotEmpty() && prevUri.isNotEmpty() && prevUri != uriStr) {
+            FullSpaceSessionController.onStreamFocusChanged(prevUri, uriStr, animate = fromRemoteOs)
+        } else if (!fromRemoteOs) {
+            FullSpaceSessionController.cancelFocusFrameAnimation()
+        }
+        val targetHostKey = target.hostKeyForRegistry()
+        for (ref in active.values) {
+            val act = ref.get() ?: continue
             if (act !== target && isAlive(act) && act.isEffectiveWindowFocused) {
+                val sameHost = targetHostKey.isNotEmpty() && act.matchesHostKey(targetHostKey)
                 mainHandler.post {
-                    if (isAlive(act)) {
-                        act.pushWindowFocusState(forceUnfocused = true)
+                    if (isAlive(act) && act !== active[lastInteractedUri]?.get()) {
+                        act.pushWindowFocusState(forceUnfocused = true, skipHostUnfocusPacket = sameHost)
                     }
                 }
             }
@@ -568,6 +639,21 @@ object StreamWindowRegistry {
             }
         }
         return ids.toList().sorted()
+    }
+
+    fun findPrimaryOpenMonitorUriForHost(hostKey: String): String? {
+        if (hostKey.isEmpty()) return null
+        var firstMonUri: String? = null
+        for ((k, ref) in active.entries) {
+            val act = ref.get()
+            if (isAlive(act) && matchesUriOrAct(k, act, hostKey) && act != null && act.isMonitorStream()) {
+                if (act.isPrimaryMonitor()) return k
+                if (firstMonUri == null) firstMonUri = k
+            }
+        }
+        if (firstMonUri != null) return firstMonUri
+        val fallbackId = openMonitorIdsForHost(hostKey).firstOrNull() ?: return null
+        return buildUri(hostKey, "monitor", fallbackId).toString()
     }
 
     fun openWindowIdsForHost(hostKey: String): List<String> {
@@ -1060,9 +1146,43 @@ object StreamWindowRegistry {
         return isPendingLaunch(key)
     }
 
+    fun bringWindowToFront(context: Context, uriStr: String): Boolean {
+        if (uriStr.isEmpty()) return false
+        val hk = extractHostKey(runCatching { Uri.parse(uriStr) }.getOrNull())
+        if (hk.isNotEmpty() && FullSpaceSessionController.isHostHidden(hk)) {
+            FullSpaceSessionController.setHostHidden(
+                hostKey = hk,
+                hidden = false,
+                context = context,
+                zeroedBySlider = false,
+                restoreOpacityIfZeroed = true,
+            )
+        }
+        if (FullSpaceSessionController.isFullSpaceActive && FullSpaceSessionController.hasPanel(uriStr)) {
+            return FullSpaceSessionController.bringPanelInFrontOfUser(uriStr)
+        }
+        val sess = active[uriStr]?.get()?.takeIf { isAlive(it) }
+        val am = context.getSystemService(ActivityManager::class.java) ?: return false
+        for (task in am.appTasks) {
+            val info = runCatching { task.taskInfo }.getOrNull() ?: continue
+            if (info.baseIntent?.component?.className == LauncherActivity::class.java.name) continue
+            val taskUri = info.baseIntent?.data?.buildUpon()?.clearQuery()?.build()?.toString()
+            val matches = (sess != null && sess.taskId > 0 && info.taskId == sess.taskId) || taskUri == uriStr
+            if (matches) {
+                runCatching { task.moveToFront() }
+                lastInteractedUri = uriStr
+                return true
+            }
+        }
+        return false
+    }
+
     fun close(context: Context, uri: Uri, closedRemotely: Boolean = false): Boolean {
         val key = uri.toString()
         pendingLaunches.remove(key)
+        if (!closedRemotely && uriStreamType(key) == "window") {
+            recentlyClosedByUserUptimeMs[key] = SystemClock.uptimeMillis()
+        }
         if (uriStreamType(key) == "secure") {
             val hk = extractHostKey(uri)
             if (hk.isNotEmpty()) {
@@ -1342,6 +1462,9 @@ object StreamWindowRegistry {
     fun reconcileWithSources(context: Context, currentHostKey: String, res: SourcesResult) {
         purgeZombieTasks(context)
         if (currentHostKey.isEmpty()) return
+        if (SpatialAudioPrefs.updateFromSources(context, currentHostKey, res)) {
+            AudioBridge.onFullSpaceRoutingChanged()
+        }
         val validUris = HashSet<String>()
         for (m in res.monitors) {
             validUris.add(buildUri(currentHostKey, "monitor", m.id).toString())

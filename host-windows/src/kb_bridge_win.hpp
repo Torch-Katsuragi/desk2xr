@@ -1074,12 +1074,97 @@ private:
             return false;
         }
 
+        static std::atomic<uintptr_t>& last_known_user_hkl() {
+            static std::atomic<uintptr_t> s{ 0 };
+            return s;
+        }
+
+        static bool is_non_user_hkl_window(HWND hw) {
+            if (!hw || !IsWindow(hw)) return true;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hw, &pid);
+            if (pid == 0 || pid == GetCurrentProcessId()) return true;
+            if (is_shell_or_security_hwnd_for_park(hw)) return true;
+            wchar_t cls[96]{};
+            if (GetClassNameW(hw, cls, ARRAYSIZE(cls)) > 0) {
+                if (_wcsicmp(cls, L"Progman") == 0 ||
+                    _wcsicmp(cls, L"WorkerW") == 0 ||
+                    _wcsicmp(cls, L"Desk2XRImeCaptureWnd") == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static HKL query_hwnd_hkl_direct(HWND hw) {
+            if (!hw || !IsWindow(hw)) return nullptr;
+            DWORD tid = 0;
+            if (hw == GetForegroundWindow()) {
+                GUITHREADINFO gti{};
+                gti.cbSize = sizeof(GUITHREADINFO);
+                if (GetGUIThreadInfo(0, &gti)) {
+                    HWND activeFocus = gti.hwndFocus ? gti.hwndFocus : gti.hwndActive;
+                    if (activeFocus && IsWindow(activeFocus)) {
+                        tid = GetWindowThreadProcessId(activeFocus, nullptr);
+                    }
+                }
+            }
+            if (tid == 0) {
+                tid = GetWindowThreadProcessId(hw, nullptr);
+            }
+            if (tid == 0) return nullptr;
+            return GetKeyboardLayout(tid);
+        }
+
+        static HKL capture_user_hkl_from_hwnd(HWND hw) {
+            if (is_non_user_hkl_window(hw)) return nullptr;
+            HKL h = query_hwnd_hkl_direct(hw);
+            if (h != nullptr) {
+                last_known_user_hkl().store(reinterpret_cast<uintptr_t>(h), std::memory_order_relaxed);
+            }
+            return h;
+        }
+
+        static HKL resolve_preferred_user_hkl(HWND preferredHwnd) {
+            if (HKL h = capture_user_hkl_from_hwnd(preferredHwnd)) return h;
+            if (HKL h = capture_user_hkl_from_hwnd(GetForegroundWindow())) return h;
+            if (HKL saved = reinterpret_cast<HKL>(last_known_user_hkl().load(std::memory_order_relaxed))) {
+                return saved;
+            }
+            HKL found = nullptr;
+            EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                if (!IsWindowVisible(h) || is_non_user_hkl_window(h)) return TRUE;
+                if (HKL got = capture_user_hkl_from_hwnd(h)) {
+                    *reinterpret_cast<HKL*>(lp) = got;
+                    return FALSE;
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&found));
+            return found;
+        }
+
+        static void apply_hkl_to_window(HWND targetHwnd, HKL desiredHkl) {
+            if (desiredHkl == nullptr || !targetHwnd || !IsWindow(targetHwnd)) return;
+            DWORD tid = GetWindowThreadProcessId(targetHwnd, nullptr);
+            if (tid == GetCurrentThreadId()) {
+                if (GetKeyboardLayout(0) != desiredHkl) {
+                    ActivateKeyboardLayout(desiredHkl, 0);
+                }
+                PostMessageW(targetHwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(desiredHkl));
+            } else if (tid != 0 && GetKeyboardLayout(tid) != desiredHkl) {
+                PostMessageW(targetHwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(desiredHkl));
+            }
+        }
+
         static void park_foreground_on_shell_tray() {
             HWND fg = GetForegroundWindow();
             if (is_shell_or_security_hwnd_for_park(fg)) return;
+            HKL userHkl = resolve_preferred_user_hkl(fg);
             HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
             if (tray && IsWindow(tray)) {
+                apply_hkl_to_window(tray, userHkl);
                 SetForegroundWindow(tray);
+                apply_hkl_to_window(tray, userHkl);
             }
         }
 
@@ -1639,8 +1724,22 @@ private:
             return CallNextHookEx(nullptr, nCode, wp, lp);
         }
 
+        static void sync_thread_hkl_from_hwnd(HWND targetHwnd, HWND captureHwnd = nullptr) {
+            HKL targetHkl = resolve_preferred_user_hkl(targetHwnd);
+            if (targetHkl == nullptr) return;
+            if (GetKeyboardLayout(0) != targetHkl) {
+                ActivateKeyboardLayout(targetHkl, 0);
+            }
+            if (captureHwnd && IsWindow(captureHwnd)) {
+                PostMessageW(captureHwnd, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(targetHkl));
+            }
+        }
+
         void claim_foreground_focus() {
             if (!hwnd || !IsWindow(hwnd)) return;
+            HWND curFg = GetForegroundWindow();
+            HKL desiredHkl = resolve_preferred_user_hkl(curFg);
+            sync_thread_hkl_from_hwnd(curFg, hwnd);
             INPUT inp{};
             inp.type = INPUT_KEYBOARD;
             inp.ki.wVk = 0xFC;
@@ -1648,6 +1747,7 @@ private:
             SendInput(1, &inp, sizeof(INPUT));
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
+            apply_hkl_to_window(hwnd, desiredHkl);
         }
 
         void handle_ime_composition(LPARAM lParam) {
@@ -1951,6 +2051,7 @@ private:
                         HWND curFg = GetForegroundWindow();
                         if (curFg && curFg != hw && IsWindow(curFg)) {
                             self->prevNonSelfFg = curFg;
+                            capture_user_hkl_from_hwnd(curFg);
                         }
                         if (self->isStreamFocusedFn && self->isStreamFocusedFn()) {
                             self->uhid.release_keyboard();
@@ -1966,7 +2067,17 @@ private:
                                       is_current_input_desktop_non_default();
                         self->sync_helper_state();
                         if (nowSec != self->wasSecureDesktop) {
+                            const bool returningFromSecure = self->wasSecureDesktop && !nowSec;
                             self->wasSecureDesktop = nowSec;
+                            if (returningFromSecure) {
+                                HKL savedHkl = reinterpret_cast<HKL>(last_known_user_hkl().load(std::memory_order_relaxed));
+                                if (savedHkl != nullptr) {
+                                    apply_hkl_to_window(hw, savedHkl);
+                                    if (curFg && !is_non_user_hkl_window(curFg)) {
+                                        apply_hkl_to_window(curFg, savedHkl);
+                                    }
+                                }
+                            }
                             self->helperHookClient.bump_reset_epoch();
                             self->hookModMask.store(0, std::memory_order_relaxed);
                             self->localPassedModMask.store(0, std::memory_order_relaxed);
@@ -2093,11 +2204,14 @@ private:
 
             prevFg = GetForegroundWindow();
             prevNonSelfFg = prevFg;
+            // Inherit the active foreground user window's input language (HKL) so this new thread never resets it to Preload #1.
+            HKL startHkl = resolve_preferred_user_hkl(prevFg);
+            sync_thread_hkl_from_hwnd(prevFg, nullptr);
             hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 clsName,
                 L"Desk2XR PC Keyboard Bridge",
-                WS_POPUP | WS_VISIBLE,
+                WS_POPUP,
                 0, 0, 1, 1,
                 nullptr, nullptr, hInst, this
             );
@@ -2105,6 +2219,7 @@ private:
             if (hwnd) {
                 SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
                 SetWindowDisplayAffinity(hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 {
                     std::lock_guard<std::mutex> lk(active_mutex());
                     if (active_alive_ptr() == &alive) {
@@ -2114,6 +2229,7 @@ private:
                 }
                 notify_host_gui();
                 ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+                apply_hkl_to_window(hwnd, startHkl);
                 if (!uhidActive) {
                     claim_foreground_focus();
                 }

@@ -1646,11 +1646,13 @@ private:
         std::vector<std::unique_ptr<ProcessLoopbackTap>> residualTaps;
         int residualSilentBlocks = 0;
         bool residualDtxMuted = false;
+        uint64_t lastResidualEmitMs = 0ULL;
         auto close_split_taps = [&]() {
             appTaps.clear();
             residualTaps.clear();
             residualSilentBlocks = 0;
             residualDtxMuted = false;
+            lastResidualEmitMs = 0ULL;
         };
 
         auto push_failed_root = [&](DWORD rootPid) {
@@ -1739,6 +1741,7 @@ private:
                     // Reconcile residual taps.
                     std::vector<std::unique_ptr<ProcessLoopbackTap>> nextResTaps;
                     std::vector<DWORD> okResPids;
+                    bool residualTapAdded = false;
                     for (DWORD rPid : latestPlan.residualRootPids) {
                         std::unique_ptr<ProcessLoopbackTap> found;
                         for (auto& existing : residualTaps) {
@@ -1751,6 +1754,7 @@ private:
                             auto nt = std::make_unique<ProcessLoopbackTap>();
                             if (nt->open(rPid, 0u)) {
                                 found = std::move(nt);
+                                residualTapAdded = true;
                             } else {
                                 push_failed_root(rPid);
                             }
@@ -1773,12 +1777,33 @@ private:
                             break;
                         }
                     } else {
+                        if (residualTapAdded && nextResTaps.size() >= 2u) {
+                            for (auto& rt : nextResTaps) {
+                                if (rt) rt->trim_pending_to_max_chunks(preferFloat, 1u);
+                            }
+                        }
+                        bool routesChanged = (activePlan.appRoutes.size() != okRoutes.size()) ||
+                            (activePlan.residualRootPids != okResPids);
+                        if (!routesChanged) {
+                            for (size_t i = 0; i < okRoutes.size(); ++i) {
+                                if (activePlan.appRoutes[i].rootPid != okRoutes[i].rootPid ||
+                                    activePlan.appRoutes[i].routeId != okRoutes[i].routeId ||
+                                    activePlan.appRoutes[i].windowId != okRoutes[i].windowId) {
+                                    routesChanged = true;
+                                    break;
+                                }
+                            }
+                        }
                         if (!inSplit) {
                             close_global();
                             inSplit = true;
                             residualSilentBlocks = 0;
                             residualDtxMuted = false;
+                            lastResidualEmitMs = 0ULL;
                             DESK2XR_LOG_INFO("[audio] Hybrid switched single -> split (apps=%zu res=%zu)",
+                                             okRoutes.size(), okResPids.size());
+                        } else if (routesChanged) {
+                            DESK2XR_LOG_INFO("[audio] Hybrid split updated (apps=%zu res=%zu)",
                                              okRoutes.size(), okResPids.size());
                         }
                         appTaps = std::move(nextAppTaps);
@@ -1893,14 +1918,25 @@ private:
                         }
                     }
                     while (sessionAlive.load() && !serverStop.load()) {
-                        bool anyChunk = false;
+                        const uint64_t nowTick = GetTickCount64();
+                        size_t readyCount = 0u;
+                        size_t liveActiveCount = 0u;
+                        size_t maxPendingChunks = 0u;
                         for (const auto& rt : residualTaps) {
-                            if (rt && rt->has_chunk(preferFloat)) {
-                                anyChunk = true;
-                                break;
-                            }
+                            if (!rt) continue;
+                            const size_t pc = rt->pending_chunks(preferFloat);
+                            if (pc > maxPendingChunks) maxPendingChunks = pc;
+                            const bool hasChunk = (pc >= 1u);
+                            if (hasChunk) readyCount++;
+                            const bool recentPkt = (rt->lastPacketTickMs != 0ULL &&
+                                                    nowTick >= rt->lastPacketTickMs &&
+                                                    (nowTick - rt->lastPacketTickMs) < 45ULL);
+                            if (hasChunk || recentPkt) liveActiveCount++;
                         }
-                        if (!anyChunk) break;
+                        if (!should_emit_residual_mix_chunk(readyCount, liveActiveCount, maxPendingChunks, nowTick, lastResidualEmitMs)) {
+                            break;
+                        }
+                        lastResidualEmitMs = nowTick;
                         float mixF[kChunkSamples]{};
                         for (auto& rt : residualTaps) {
                             if (!rt || !rt->has_chunk(preferFloat)) continue;

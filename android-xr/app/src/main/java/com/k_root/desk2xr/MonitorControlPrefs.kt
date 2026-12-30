@@ -9,6 +9,7 @@ enum class PalmBarAction(val id: String) {
     START_MENU("start_menu"),
     STASH_ALL_MONITORS("stash_all_monitors"),
     SPEAKER_MUTE("speaker_mute"),
+    VR_TOGGLE("vr_toggle"),
     MIC_MUTE("mic_mute"),
     FOLLOW_TOGGLE("follow"),
     HOME_SPACE("home_space"),
@@ -40,7 +41,6 @@ data class PalmBarLayout(
                 PalmBarAction.LAUNCHER_TOGGLE,
                 PalmBarAction.PRESETS,
                 PalmBarAction.STASH_ALL_MONITORS,
-                PalmBarAction.START_MENU,
                 PalmBarAction.SPEAKER_MUTE,
             ),
             centerIndex = 2,
@@ -282,6 +282,7 @@ object MonitorControlPrefs {
     private const val KEY_FULL_SPACE_PALM_BAR_SLOTS = "full_space_palm_bar_slots"
     private const val KEY_FULL_SPACE_PALM_BAR_CENTER = "full_space_palm_bar_center"
     private const val KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2 = "full_space_palm_bar_default_v2"
+    private const val KEY_FULL_SPACE_PALM_BAR_DEFAULT_V3 = "full_space_palm_bar_default_v3"
 
     const val BT_WIN_REMAP_OFF = 0
     const val BT_WIN_REMAP_RIGHT_CTRL = 1
@@ -344,9 +345,13 @@ object MonitorControlPrefs {
         val p = prefs(context)
         val raw = p.getString(KEY_FULL_SPACE_PALM_BAR_SLOTS, null)
         val migratedV2 = p.getBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, false)
+        val migratedV3 = p.getBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V3, false)
         if (raw.isNullOrBlank()) {
-            if (!migratedV2) {
-                p.edit().putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true).apply()
+            if (!migratedV2 || !migratedV3) {
+                p.edit()
+                    .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true)
+                    .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V3, true)
+                    .apply()
             }
             return PalmBarLayout.DEFAULT
         }
@@ -354,23 +359,34 @@ object MonitorControlPrefs {
         if (parsed.isEmpty()) return PalmBarLayout.DEFAULT
         val rawCenter = p.getInt(KEY_FULL_SPACE_PALM_BAR_CENTER, parsed.size / 2)
         val clean = PalmBarLayout.sanitize(parsed, rawCenter)
-        if (!migratedV2) {
-            val prevDefaultSlots = listOf(
+        if (!migratedV3) {
+            val v1DefaultSlots = listOf(
                 PalmBarAction.STASH_ALL_MONITORS,
                 PalmBarAction.PRESETS,
                 PalmBarAction.LAUNCHER_TOGGLE,
                 PalmBarAction.START_MENU,
                 PalmBarAction.SPEAKER_MUTE,
             )
-            if (clean.slots == prevDefaultSlots && clean.centerIndex == 2) {
+            val v2DefaultSlots = listOf(
+                PalmBarAction.LAUNCHER_TOGGLE,
+                PalmBarAction.PRESETS,
+                PalmBarAction.STASH_ALL_MONITORS,
+                PalmBarAction.START_MENU,
+                PalmBarAction.SPEAKER_MUTE,
+            )
+            if (clean.centerIndex == 2 && (clean.slots == v1DefaultSlots || clean.slots == v2DefaultSlots)) {
                 p.edit()
                     .remove(KEY_FULL_SPACE_PALM_BAR_SLOTS)
                     .remove(KEY_FULL_SPACE_PALM_BAR_CENTER)
                     .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true)
+                    .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V3, true)
                     .apply()
                 return PalmBarLayout.DEFAULT
             }
-            p.edit().putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true).apply()
+            p.edit()
+                .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true)
+                .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V3, true)
+                .apply()
         }
         return clean
     }
@@ -381,6 +397,7 @@ object MonitorControlPrefs {
             .putString(KEY_FULL_SPACE_PALM_BAR_SLOTS, clean.slots.joinToString(",") { it.id })
             .putInt(KEY_FULL_SPACE_PALM_BAR_CENTER, clean.centerIndex)
             .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V2, true)
+            .putBoolean(KEY_FULL_SPACE_PALM_BAR_DEFAULT_V3, true)
             .apply()
     }
 

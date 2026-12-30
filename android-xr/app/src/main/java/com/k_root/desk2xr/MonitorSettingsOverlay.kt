@@ -429,6 +429,23 @@ class MonitorSettingsPageController(
                             streamAct.applyNative1To1FromControl()
                         }
                     }
+                    val spatialOn = if (isWindow) {
+                        FullSpaceSessionController.isAppWindowSpatialAudioEnabled(hostKey, monitor.id, activity)
+                    } else {
+                        FullSpaceSessionController.isHostSpatialAudioEnabled(hostKey, activity)
+                    }
+                    addSwitchRow(
+                        title = if (isWindow) s.monitorSpatialAudioAppTitle else s.monitorSpatialAudioHostTitle,
+                        summary = if (isWindow) s.monitorSpatialAudioAppSummary else s.monitorSpatialAudioHostSummary,
+                        checked = spatialOn
+                    ) { next ->
+                        if (isWindow) {
+                            FullSpaceSessionController.setAppWindowSpatialAudioEnabled(hostKey, monitor.id, next, activity)
+                        } else {
+                            FullSpaceSessionController.setHostSpatialAudioEnabled(hostKey, next, activity)
+                        }
+                        bind(monitor, liveAct, resetScroll = false, explicitSession = snap, sourceType = sourceType)
+                    }
                 }
                 if (!isWindow && monitor.isVirtual && ip.isNotEmpty() && token.isNotEmpty()) {
                     val cannotDeleteLast = snap.arOnlyMode && snap.virtualCount <= 1

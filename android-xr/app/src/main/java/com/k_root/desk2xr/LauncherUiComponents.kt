@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -29,6 +30,9 @@ internal object LauncherTabColors {
     const val TAB_ACTIVE_BORDER = "#4A505E"
     const val TAB_INACTIVE_BG = "#15171C"
     const val TAB_INACTIVE_BORDER = "#282B33"
+    const val HOST_READY_ICON_HEX = "#767C86"
+    const val HOST_READY_TEXT_HEX = "#848A94"
+    const val HOST_CONNECTED_INACTIVE_TEXT_HEX = "#C8D0DC"
 }
 
 internal fun Context.dpPx(v: Int): Int = TypedValue.applyDimension(
@@ -626,9 +630,12 @@ internal class QuickValueBarRow(
 internal class QuickAdjustHudOverlay(
     context: Context,
     barWidthDp: Int = 200,
-    bottomMarginDp: Int = 22,
+    bottomMarginDp: Int = 12,
     showGuide: Boolean = true,
 ) : FrameLayout(context) {
+    private val hudStack: LinearLayout
+    private val hintPill: LinearLayout
+    private val hintLabelView: TextView
     private val pillCard: LinearLayout
     val barRow: QuickValueBarRow
     private val guideView: TextView
@@ -646,17 +653,11 @@ internal class QuickAdjustHudOverlay(
         clipChildren = false
         clipToPadding = false
 
-        pillCard = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isClickable = true
-            setPadding(context.dpPx(18), context.dpPx(10), context.dpPx(16), context.dpPx(10))
-            elevation = context.dpPx(14).toFloat()
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F416181E"))
-                cornerRadius = context.dpPx(18).toFloat()
-                setStroke(context.dpPx(1), Color.parseColor("#454B59"))
-            }
+        hudStack = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LayoutParams(
                 LayoutParams.WRAP_CONTENT,
                 LayoutParams.WRAP_CONTENT,
@@ -666,6 +667,54 @@ internal class QuickAdjustHudOverlay(
                 leftMargin = context.dpPx(16)
                 rightMargin = context.dpPx(16)
             }
+        }
+
+        hintPill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = false
+            isFocusable = false
+            visibility = GONE
+            setPadding(context.dpPx(14), context.dpPx(6), context.dpPx(14), context.dpPx(6))
+            elevation = context.dpPx(14).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F416181E"))
+                cornerRadius = context.dpPx(14).toFloat()
+                setStroke(context.dpPx(1), Color.parseColor("#454B59"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = context.dpPx(6)
+            }
+        }
+
+        hintLabelView = TextView(context).apply {
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = context.dpPx(560)
+        }
+        hintPill.addView(hintLabelView)
+
+        pillCard = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            setPadding(context.dpPx(18), context.dpPx(8), context.dpPx(16), context.dpPx(8))
+            elevation = context.dpPx(14).toFloat()
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F416181E"))
+                cornerRadius = context.dpPx(18).toFloat()
+                setStroke(context.dpPx(1), Color.parseColor("#454B59"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+            )
         }
 
         barRow = QuickValueBarRow(context, barWidthDp = barWidthDp)
@@ -714,7 +763,9 @@ internal class QuickAdjustHudOverlay(
         pillCard.addView(barRow)
         pillCard.addView(sep)
         pillCard.addView(guideView)
-        addView(pillCard)
+        hudStack.addView(hintPill)
+        hudStack.addView(pillCard)
+        addView(hudStack)
     }
 
     fun hideImmediately() {
@@ -725,6 +776,9 @@ internal class QuickAdjustHudOverlay(
         isTargetDragging = false
         isBarDragging = false
         barRow.sliderBar.meterLevelProvider = null
+        hintPill.visibility = GONE
+        pillCard.visibility = VISIBLE
+        pillCard.isClickable = true
         activeSettingKey = ""
         visibility = GONE
         alpha = 0f
@@ -748,15 +802,43 @@ internal class QuickAdjustHudOverlay(
         animate().cancel()
         animate()
             .alpha(0f)
-            .setDuration(190L)
+            .setDuration(170L)
             .withEndAction {
                 if (hoveredTarget == null && !isHudHovered && !isTargetDragging) {
                     visibility = GONE
+                    hintPill.visibility = GONE
+                    pillCard.visibility = VISIBLE
+                    pillCard.isClickable = true
                     barRow.sliderBar.meterLevelProvider = null
                     activeSettingKey = ""
                 }
             }
             .start()
+    }
+
+    fun showHintOnly(
+        hintKey: String,
+        hintText: String,
+        keepOpenWhileHovered: Boolean = true,
+    ) {
+        if (hintText.isBlank()) return
+        activeSettingKey = hintKey
+        barRow.sliderBar.meterLevelProvider = null
+        hintLabelView.text = hintText
+        hintPill.visibility = VISIBLE
+        pillCard.visibility = INVISIBLE
+        pillCard.isClickable = false
+        animate().cancel()
+        if (visibility != VISIBLE) {
+            visibility = VISIBLE
+            alpha = 0f
+        }
+        animate().alpha(1f).setDuration(100L).start()
+        if (keepOpenWhileHovered) {
+            cancelAutoHide()
+        } else {
+            scheduleAutoHideIfIdle(900L)
+        }
     }
 
     fun showOrUpdate(
@@ -769,11 +851,20 @@ internal class QuickAdjustHudOverlay(
         currentVal: Int,
         meterProvider: (() -> Float)? = null,
         formatValue: (Int) -> String = { "${it}%" },
+        hintText: String? = null,
         keepOpenWhileHovered: Boolean = false,
         onInteractiveChange: (newVal: Int, persist: Boolean) -> Unit,
     ) {
         activeSettingKey = settingKey
         guideView.text = AppI18n.s(context).quickAdjustGuideHint
+        if (!hintText.isNullOrBlank()) {
+            hintLabelView.text = hintText
+            hintPill.visibility = VISIBLE
+        } else {
+            hintPill.visibility = GONE
+        }
+        pillCard.visibility = VISIBLE
+        pillCard.isClickable = true
         barRow.configure(
             label = label,
             minVal = minVal,
@@ -798,11 +889,46 @@ internal class QuickAdjustHudOverlay(
             visibility = VISIBLE
             alpha = 0f
         }
-        animate().alpha(1f).setDuration(120L).start()
+        animate().alpha(1f).setDuration(100L).start()
         if (keepOpenWhileHovered) {
             cancelAutoHide()
         } else {
             scheduleAutoHideIfIdle(1300L)
+        }
+    }
+
+    fun bindQuickHint(
+        targetView: View,
+        hintKey: (MotionEvent?) -> String,
+        hintProvider: (MotionEvent?) -> String,
+    ) {
+        targetView.setOnGenericMotionListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    val keyNow = hintKey(ev)
+                    val txt = hintProvider(ev)
+                    hoveredTarget = targetView
+                    onInteraction?.invoke()
+                    if (txt.isNotBlank()) {
+                        if (visibility != VISIBLE || activeSettingKey != keyNow ||
+                            pillCard.visibility == VISIBLE || hintLabelView.text?.toString() != txt
+                        ) {
+                            showHintOnly(keyNow, txt, keepOpenWhileHovered = true)
+                        } else {
+                            cancelAutoHide()
+                        }
+                    }
+                    false
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    if (hoveredTarget === targetView) {
+                        hoveredTarget = null
+                    }
+                    scheduleAutoHideIfIdle(420L)
+                    false
+                }
+                else -> false
+            }
         }
     }
 
@@ -817,6 +943,7 @@ internal class QuickAdjustHudOverlay(
         refProvider: (MotionEvent?) -> Int? = { 100 },
         meterProvider: ((MotionEvent?) -> (() -> Float)?)? = null,
         formatValue: (Int) -> String = { "${it}%" },
+        hintProvider: ((MotionEvent?) -> String)? = null,
         getCurrentValue: (MotionEvent?) -> Int,
         onApplyValue: (MotionEvent?, Int, Boolean) -> Unit,
     ) {
@@ -836,6 +963,7 @@ internal class QuickAdjustHudOverlay(
                 currentVal = curV,
                 meterProvider = meterProvider?.invoke(ev),
                 formatValue = formatValue,
+                hintText = hintProvider?.invoke(ev),
                 keepOpenWhileHovered = keepOpen,
                 onInteractiveChange = { nv, persist -> onApplyValue(ev, nv, persist) }
             )
@@ -845,10 +973,29 @@ internal class QuickAdjustHudOverlay(
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
                     val keyNow = settingKey(ev)
+                    if (!targetView.isEnabled) {
+                        val disabledHint = hintProvider?.invoke(ev).orEmpty()
+                        if (disabledHint.isNotBlank()) {
+                            hoveredTarget = targetView
+                            onInteraction?.invoke()
+                            if (visibility != VISIBLE || activeSettingKey != keyNow ||
+                                pillCard.visibility == VISIBLE || hintLabelView.text?.toString() != disabledHint
+                            ) {
+                                showHintOnly(keyNow, disabledHint, keepOpenWhileHovered = true)
+                            } else {
+                                cancelAutoHide()
+                            }
+                        }
+                        return@setOnGenericMotionListener false
+                    }
                     val wasHoveredHere = (hoveredTarget === targetView)
                     hoveredTarget = targetView
                     onInteraction?.invoke()
-                    if (!wasHoveredHere || visibility != VISIBLE || activeSettingKey != keyNow) {
+                    val nextHint = hintProvider?.invoke(ev)
+                    val hintChanged = !nextHint.isNullOrBlank() && hintLabelView.text?.toString() != nextHint
+                    if (!wasHoveredHere || visibility != VISIBLE || activeSettingKey != keyNow ||
+                        pillCard.visibility != VISIBLE || hintChanged
+                    ) {
                         presentForEvent(ev, keepOpen = true)
                     } else {
                         cancelAutoHide()
@@ -859,10 +1006,11 @@ internal class QuickAdjustHudOverlay(
                     if (hoveredTarget === targetView) {
                         hoveredTarget = null
                     }
-                    scheduleAutoHideIfIdle(950L)
+                    scheduleAutoHideIfIdle(if (pillCard.visibility == VISIBLE) 900L else 420L)
                     false
                 }
                 MotionEvent.ACTION_SCROLL -> {
+                    if (!targetView.isEnabled) return@setOnGenericMotionListener false
                     val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                     val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
                     val rawDelta = if (vScroll != 0f) vScroll else hScroll
@@ -898,6 +1046,7 @@ internal class QuickAdjustHudOverlay(
         targetView.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (!v.isEnabled) return@setOnTouchListener false
                     onInteraction?.invoke()
                     downRawX = ev.rawX
                     downRawY = ev.rawY
@@ -1028,55 +1177,201 @@ internal fun makeReloadCircleButton(context: Context, desc: String, onClick: () 
         setOnClickListener { onClick() }
     }
 
-internal fun createTabTransportIconView(context: Context, kind: TabTransportKind, colorHex: String): View =
-    object : View(context) {
-        private val strokeW = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP, 1.5f, resources.displayMetrics
-        )
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(colorHex)
-            style = Paint.Style.STROKE
-            strokeWidth = strokeW
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
+internal fun drawTabTransportGlyph(
+    canvas: Canvas,
+    w: Float,
+    h: Float,
+    kind: TabTransportKind,
+    strokePaint: Paint,
+    fillPaint: Paint,
+    arcRect: RectF,
+    plugRect: RectF,
+    cornerRadiusPx: Float,
+) {
+    if (w <= 0f || h <= 0f) return
+    val cx = w * 0.5f
+    when (kind) {
+        TabTransportKind.USB -> {
+            val pxOffset = w * 0.14f
+            canvas.drawLine(cx - pxOffset, h * 0.10f, cx - pxOffset, h * 0.31f, strokePaint)
+            canvas.drawLine(cx + pxOffset, h * 0.10f, cx + pxOffset, h * 0.31f, strokePaint)
+            plugRect.set(cx - w * 0.28f, h * 0.31f, cx + w * 0.28f, h * 0.66f)
+            canvas.drawRoundRect(plugRect, cornerRadiusPx, cornerRadiusPx, strokePaint)
+            canvas.drawLine(cx, h * 0.66f, cx, h * 0.92f, strokePaint)
         }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(colorHex)
-            style = Paint.Style.FILL
+        TabTransportKind.WIFI -> {
+            val baseY = h * 0.79f
+            canvas.drawCircle(cx, baseY, w * 0.095f, fillPaint)
+            val r1 = w * 0.26f
+            arcRect.set(cx - r1, baseY - r1, cx + r1, baseY + r1)
+            canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
+            val r2 = w * 0.44f
+            arcRect.set(cx - r2, baseY - r2, cx + r2, baseY + r2)
+            canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
         }
-        private val arcRect = RectF()
-        private val plugRect = RectF()
+        TabTransportKind.NONE -> {}
+    }
+}
 
+internal fun drawVrVisorGlyph(
+    canvas: Canvas,
+    w: Float,
+    h: Float,
+    fillPaint: Paint,
+    strokePaint: Paint,
+    visorPath: Path,
+) {
+    if (w <= 0f || h <= 0f) return
+    val u = minOf(w, h) / 48f
+    val ox = (w - 48f * u) * 0.5f
+    val oy = (h - 48f * u) * 0.5f
+
+    // Minimalist side strap tabs
+    canvas.drawRoundRect(
+        RectF(ox + 3f * u, oy + 19.5f * u, ox + 6.5f * u, oy + 28.5f * u),
+        1.6f * u, 1.6f * u, fillPaint
+    )
+    canvas.drawRoundRect(
+        RectF(ox + 41.5f * u, oy + 19.5f * u, ox + 45f * u, oy + 28.5f * u),
+        1.6f * u, 1.6f * u, fillPaint
+    )
+
+    // Clean hollow XR visor outline with nose-bridge arch (no inner dots or cutouts)
+    visorPath.reset()
+    visorPath.moveTo(ox + 13.5f * u, oy + 14f * u)
+    visorPath.lineTo(ox + 34.5f * u, oy + 14f * u)
+    visorPath.quadTo(ox + 40f * u, oy + 14f * u, ox + 40f * u, oy + 19.5f * u)
+    visorPath.lineTo(ox + 40f * u, oy + 28.5f * u)
+    visorPath.quadTo(ox + 40f * u, oy + 34f * u, ox + 34.5f * u, oy + 34f * u)
+    visorPath.lineTo(ox + 29.5f * u, oy + 34f * u)
+    visorPath.cubicTo(
+        ox + 27.0f * u, oy + 34f * u,
+        ox + 25.8f * u, oy + 28.5f * u,
+        ox + 24f * u, oy + 28.5f * u
+    )
+    visorPath.cubicTo(
+        ox + 22.2f * u, oy + 28.5f * u,
+        ox + 21.0f * u, oy + 34f * u,
+        ox + 18.5f * u, oy + 34f * u
+    )
+    visorPath.lineTo(ox + 13.5f * u, oy + 34f * u)
+    visorPath.quadTo(ox + 8f * u, oy + 34f * u, ox + 8f * u, oy + 28.5f * u)
+    visorPath.lineTo(ox + 8f * u, oy + 19.5f * u)
+    visorPath.quadTo(ox + 8f * u, oy + 14f * u, ox + 13.5f * u, oy + 14f * u)
+    visorPath.close()
+
+    strokePaint.strokeWidth = maxOf(1.35f, 3.2f * u)
+    canvas.drawPath(visorPath, strokePaint)
+}
+
+internal class TabTransportIconView(
+    context: Context,
+    initialKind: TabTransportKind = TabTransportKind.WIFI,
+    initialColor: Int = Color.parseColor(LauncherTabColors.HOST_READY_ICON_HEX),
+) : View(context) {
+    var transportKind: TabTransportKind = initialKind
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+    var iconColor: Int = initialColor
+        set(value) {
+            if (field != value) {
+                field = value
+                strokePaint.color = value
+                fillPaint.color = value
+                invalidate()
+            }
+        }
+
+    private val strokeW = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, 1.5f, resources.displayMetrics
+    )
+    private val cornerR = context.dpPx(2).toFloat()
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = initialColor
+        style = Paint.Style.STROKE
+        strokeWidth = strokeW
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = initialColor
+        style = Paint.Style.FILL
+    }
+    private val arcRect = RectF()
+    private val plugRect = RectF()
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        drawTabTransportGlyph(
+            canvas, width.toFloat(), height.toFloat(),
+            transportKind, strokePaint, fillPaint, arcRect, plugRect, cornerR
+        )
+    }
+}
+
+internal class VrVisorIconView(
+    context: Context,
+    initialColor: Int,
+) : View(context) {
+    var iconColor: Int = initialColor
+        set(value) {
+            if (field != value) {
+                field = value
+                fillPaint.color = value
+                strokePaint.color = value
+                invalidate()
+            }
+        }
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = initialColor
+        style = Paint.Style.FILL
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = initialColor
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val visorPath = Path()
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        drawVrVisorGlyph(
+            canvas, width.toFloat(), height.toFloat(),
+            fillPaint, strokePaint, visorPath
+        )
+    }
+}
+
+internal fun createControlCenterTabIconView(context: Context, colorInt: Int): View =
+    object : View(context) {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            val cx = w * 0.5f
-            when (kind) {
-                TabTransportKind.USB -> {
-                    val pxOffset = w * 0.14f
-                    canvas.drawLine(cx - pxOffset, h * 0.10f, cx - pxOffset, h * 0.31f, strokePaint)
-                    canvas.drawLine(cx + pxOffset, h * 0.10f, cx + pxOffset, h * 0.31f, strokePaint)
-                    plugRect.set(cx - w * 0.28f, h * 0.31f, cx + w * 0.28f, h * 0.66f)
-                    val r = context.dpPx(2).toFloat()
-                    canvas.drawRoundRect(plugRect, r, r, strokePaint)
-                    canvas.drawLine(cx, h * 0.66f, cx, h * 0.92f, strokePaint)
-                }
-                TabTransportKind.WIFI -> {
-                    val baseY = h * 0.79f
-                    canvas.drawCircle(cx, baseY, w * 0.095f, fillPaint)
-                    val r1 = w * 0.26f
-                    arcRect.set(cx - r1, baseY - r1, cx + r1, baseY + r1)
-                    canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
-                    val r2 = w * 0.44f
-                    arcRect.set(cx - r2, baseY - r2, cx + r2, baseY + r2)
-                    canvas.drawArc(arcRect, -135f, 90f, false, strokePaint)
-                }
-                TabTransportKind.NONE -> {}
-            }
+            LauncherControlCenterView.drawSlidersGlyph(
+                canvas,
+                w * 0.5f,
+                h * 0.5f,
+                minOf(w, h) * 0.44f,
+                colorInt,
+                colorInt,
+            )
         }
     }.apply {
+        layoutParams = LinearLayout.LayoutParams(context.dpPx(15), context.dpPx(15)).apply {
+            rightMargin = context.dpPx(7)
+        }
+    }
+
+internal fun createTabTransportIconView(context: Context, kind: TabTransportKind, colorHex: String): View =
+    TabTransportIconView(context, kind, Color.parseColor(colorHex)).apply {
         layoutParams = LinearLayout.LayoutParams(context.dpPx(15), context.dpPx(15)).apply {
             rightMargin = context.dpPx(7)
         }
@@ -1089,6 +1384,8 @@ internal fun createBrowserTabView(
     iconColorHex: String,
     isActive: Boolean,
     isClickableTab: Boolean,
+    isConnected: Boolean = isActive,
+    leadingIconView: View? = null,
     onDisconnect: (() -> Unit)? = null,
     onGroupMove: (() -> Unit)? = null,
     isGroupMoveActive: Boolean = false,
@@ -1233,7 +1530,9 @@ internal fun createBrowserTabView(
         }
     }
 
-    if (transportKind != TabTransportKind.NONE) {
+    if (leadingIconView != null) {
+        container.addView(leadingIconView)
+    } else if (transportKind != TabTransportKind.NONE) {
         container.addView(createTabTransportIconView(context, transportKind, iconColorHex))
     }
 
@@ -1243,7 +1542,11 @@ internal fun createBrowserTabView(
         setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
         setTextColor(
             Color.parseColor(
-                if (isActive) "#F8FAFC" else MonochromeTokens.TEXT_SECONDARY
+                when {
+                    isActive -> "#F8FAFC"
+                    isConnected -> LauncherTabColors.HOST_CONNECTED_INACTIVE_TEXT_HEX
+                    else -> LauncherTabColors.HOST_READY_TEXT_HEX
+                }
             )
         )
         maxLines = 1

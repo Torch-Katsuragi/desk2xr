@@ -2,6 +2,7 @@ package com.k_root.desk2xr
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -81,6 +82,31 @@ object AudioBridge {
     @Volatile
     var defaultVolumePercent: Int = 100
         private set
+
+    @Volatile
+    var masterVolumePercent: Int = 100
+        private set
+
+    @Volatile
+    var masterSpeakerOn: Boolean = true
+        private set
+
+    val isMasterSpeakerActive: Boolean
+        get() = masterSpeakerOn && masterVolumePercent > 0
+
+    @Volatile
+    var masterMicGainPercent: Int = 100
+        private set
+
+    @Volatile
+    var masterMicOn: Boolean = true
+        private set
+
+    val isMasterMicActive: Boolean
+        get() = masterMicOn && masterMicGainPercent > 0
+
+    val isMasterAudioAnyActive: Boolean
+        get() = isMasterSpeakerActive || isMasterMicActive
 
     @Volatile
     var defaultMicGainPercent: Int = 100
@@ -170,8 +196,12 @@ object AudioBridge {
         appContextRef = context.applicationContext
     }
 
-    private fun isPerAppSpatialRoutingSupportedNow(): Boolean {
-        return FullSpaceSessionController.isFullSpaceActive && isSpatialAudioActiveNow()
+    private fun isPerAppSpatialRoutingSupportedForHost(
+        hostKey: String,
+        trackedWindowIds: List<String>,
+    ): Boolean {
+        return FullSpaceSessionController.isFullSpaceActive &&
+            SpatialAudioPrefs.shouldRequestPerAppRoutingForHost(appContextRef, hostKey, trackedWindowIds)
     }
 
     private fun isSpatialAudioActiveNow(): Boolean {
@@ -242,6 +272,97 @@ object AudioBridge {
         }
     }
 
+    fun setMasterVolumePercent(pct: Int, notify: Boolean = true) {
+        masterVolumePercent = pct.coerceIn(0, 200)
+        if (notify) {
+            notifyListeners()
+        }
+    }
+
+    fun setMasterSpeakerOn(on: Boolean, notify: Boolean = true) {
+        masterSpeakerOn = on
+        if (notify) {
+            notifyListeners()
+        }
+    }
+
+    fun toggleMasterSpeaker(prefs: SharedPreferences? = null): Boolean {
+        val nextOn = !isMasterSpeakerActive
+        if (nextOn && masterVolumePercent <= 0) {
+            masterVolumePercent = 100
+            prefs?.edit()?.putInt("audio_master_volume_pct", 100)?.apply()
+        }
+        masterSpeakerOn = nextOn
+        prefs?.edit()?.putBoolean("audio_master_speaker_on", nextOn)?.apply()
+        notifyListeners()
+        return nextOn
+    }
+
+    fun getMasterSpeakerMeterLevel(): Float {
+        if (!isMasterSpeakerActive) return 0f
+        var best = 0f
+        for (k in sessions.keys) {
+            val lvl = getSpeakerMeterLevel(k)
+            if (lvl > best) best = lvl
+        }
+        return best
+    }
+
+    fun setMasterMicGainPercent(pct: Int, notify: Boolean = true) {
+        masterMicGainPercent = pct.coerceIn(0, 200)
+        if (notify) {
+            notifyListeners()
+        }
+    }
+
+    fun setMasterMicOn(on: Boolean, notify: Boolean = true) {
+        masterMicOn = on
+        if (notify) {
+            notifyListeners()
+        }
+    }
+
+    fun toggleMasterMic(prefs: SharedPreferences? = null): Boolean {
+        val nextOn = !isMasterMicActive
+        if (nextOn && masterMicGainPercent <= 0) {
+            masterMicGainPercent = 100
+            prefs?.edit()?.putInt("audio_master_mic_gain_pct", 100)?.apply()
+        }
+        masterMicOn = nextOn
+        prefs?.edit()?.putBoolean("audio_master_mic_on", nextOn)?.apply()
+        notifyListeners()
+        return nextOn
+    }
+
+    fun toggleMasterAudioMute(prefs: SharedPreferences? = null): Boolean {
+        val nextOn = !isMasterAudioAnyActive
+        val ed = prefs?.edit()
+        if (nextOn) {
+            if (masterVolumePercent <= 0) {
+                masterVolumePercent = 100
+                ed?.putInt("audio_master_volume_pct", 100)
+            }
+            if (masterMicGainPercent <= 0) {
+                masterMicGainPercent = 100
+                ed?.putInt("audio_master_mic_gain_pct", 100)
+            }
+        }
+        masterSpeakerOn = nextOn
+        masterMicOn = nextOn
+        ed?.putBoolean("audio_master_speaker_on", nextOn)
+        ed?.putBoolean("audio_master_mic_on", nextOn)
+        ed?.apply()
+        notifyListeners()
+        return nextOn
+    }
+
+    fun getMasterMicMeterLevel(): Float {
+        if (!isMasterMicActive) return 0f
+        val key = activeMicHostKey
+        if (key.isEmpty()) return 0f
+        return getMicMeterLevel(key)
+    }
+
     fun getMicGainPercent(hostKey: String = ""): Int {
         if (hostKey.isNotEmpty()) {
             micGainByHost[hostKey]?.let { return it }
@@ -272,6 +393,7 @@ object AudioBridge {
     }
 
     fun getMicMeterLevel(hostKey: String): Float {
+        if (!isMasterMicActive) return 0f
         if (hostKey.isEmpty()) return 0f
         val s = sessions[hostKey] ?: return 0f
         if (!s.micOn || activeMicHostKey != hostKey) return 0f
@@ -427,9 +549,14 @@ object AudioBridge {
                 put("encoding", s.lastTrackEncoding)
                 put("wireFormat", s.lastWireFormat)
                 put("volumePct", getVolumePercent(k))
+                put("masterSpeakerOn", masterSpeakerOn)
+                put("masterVolumePct", masterVolumePercent)
+                put("masterMicOn", masterMicOn)
+                put("masterMicGainPct", masterMicGainPercent)
                 put("autoNormalizeOn", autoNormalizeOn)
                 put("perAppSpatialAudioOn", perAppSpatialAudioOn)
                 put("perAppOnlyOpenWindowsOn", perAppOnlyOpenWindowsOn)
+                put("hostSpatialOn", FullSpaceSessionController.isHostSpatialAudioEnabled(k, appContextRef))
                 put("agcGain", s.currentAgcGain.toDouble())
                 put("idlePaused", s.isIdlePaused)
                 put("bufferFrames", s.lastTrackBufferFrames)
@@ -758,8 +885,20 @@ object AudioBridge {
                 )
             ) == "0x200"
 
-            val ok = wrapOk && shrinkOk && xfadeOk && prefillOk && cubicOk && unityOk && quietOk && rebaseOk && f32HeadroomOk && routeMapOk && latestWinOk
-            lastSelfTestDiag = "ok=$ok wrapDelta=$wrapDelta shrinkOut=$outFrames xfade0=$s0 prefillGuard=$prefillOk cubic=$cubicOk unity=${String.format("%.3f", unitySt.agcGain)} quiet=${String.format("%.3f", quietSt.agcGain)} rebase=$rebaseOk f32Hdr=$f32HeadroomOk routeMap=$routeMapOk latestWin=$latestWinOk"
+            // 11) Scoped spatial audio routing truth table & canonical app key normalization
+            val routingOk =
+                SpatialAudioPrefs.shouldRequestPerAppRoutingHelper(true, true, true) &&
+                    SpatialAudioPrefs.shouldRequestPerAppRoutingHelper(true, true, false) &&
+                    SpatialAudioPrefs.shouldRequestPerAppRoutingHelper(true, false, true) &&
+                    !SpatialAudioPrefs.shouldRequestPerAppRoutingHelper(true, false, false) &&
+                    !SpatialAudioPrefs.shouldRequestPerAppRoutingHelper(false, true, true)
+            val appKeyOk =
+                SpatialAudioPrefs.canonicalAppKeyForWindow("chrome.exe", "Music") == "proc:chrome" &&
+                    SpatialAudioPrefs.canonicalAppKeyForWindow("Discord.exe", "Voice") == "proc:discord" &&
+                    SpatialAudioPrefs.canonicalAppKeyForWindow("ApplicationFrameHost.exe", "Settings", "Windows.ImmersiveControlPanel") == "tb:windows.immersivecontrolpanel"
+
+            val ok = wrapOk && shrinkOk && xfadeOk && prefillOk && cubicOk && unityOk && quietOk && rebaseOk && f32HeadroomOk && routeMapOk && latestWinOk && routingOk && appKeyOk
+            lastSelfTestDiag = "ok=$ok wrapDelta=$wrapDelta shrinkOut=$outFrames xfade0=$s0 prefillGuard=$prefillOk cubic=$cubicOk unity=${String.format("%.3f", unitySt.agcGain)} quiet=${String.format("%.3f", quietSt.agcGain)} rebase=$rebaseOk f32Hdr=$f32HeadroomOk routeMap=$routeMapOk latestWin=$latestWinOk routing=$routingOk appKey=$appKeyOk"
             Log.i(TAG, "runLowLatencySelfTest: $lastSelfTestDiag")
             ok
         } catch (t: Throwable) {
@@ -1095,6 +1234,8 @@ object AudioBridge {
 
                         val dstKey = activeMicHostKey
                         val userMicGain = userVolumeToLinearGain(getMicGainPercent(dstKey))
+                        val masterMicGain = if (masterMicOn) userVolumeToLinearGain(masterMicGainPercent) else 0f
+                        val effectiveMicGain = userMicGain * masterMicGain
                         val tapListener = xrViewMicTapListener
                         var outSumSq = 0.0f
                         var outPeak = 0.0f
@@ -1113,7 +1254,7 @@ object AudioBridge {
                                 tapBytes[tOff] = (tapPcm and 0xFF).toByte()
                                 tapBytes[tOff + 1] = ((tapPcm ushr 8) and 0xFF).toByte()
                             }
-                            var v = speechSample * userMicGain
+                            var v = speechSample * effectiveMicGain
                             val av = abs(v)
                             if (av > 24000.0f) {
                                 val sgn = if (v >= 0.0f) 1.0f else -1.0f
@@ -1127,7 +1268,7 @@ object AudioBridge {
                             frame[bOff] = (pcm and 0xFF).toByte()
                             frame[bOff + 1] = ((pcm ushr 8) and 0xFF).toByte()
                         }
-                        if (pcvrMicMutedGate) {
+                        if (pcvrMicMutedGate || !isMasterMicActive) {
                             liveMicMeterLevel = 0f
                             continue
                         }
@@ -1495,14 +1636,30 @@ object AudioBridge {
 
         private fun sendRouteControlIfNeeded(force: Boolean = false) {
             if (!running.get() || !muxNegotiated) return
-            val orderedWins = StreamWindowRegistry.openAppWindowsOrderedForHost(hostKey)
+            val openWins = StreamWindowRegistry.openAppWindowsOrderedForHost(hostKey)
             val hasMonitor = StreamWindowRegistry.openMonitorCountForHost(hostKey) > 0
+            val effectiveWins = if (!hasMonitor && !perAppOnlyOpenWindowsOn) {
+                val openIdSet = openWins.map { it.windowId }.toSet()
+                val closedOff = SpatialAudioPrefs.knownClosedWindowsWithSpatialOff(
+                    appContextRef,
+                    hostKey,
+                    openIdSet,
+                )
+                if (closedOff.isEmpty()) {
+                    openWins
+                } else {
+                    openWins + closedOff.map { StreamWindowRegistry.OpenAppWindowOrder(it, 0L) }
+                }
+            } else {
+                openWins
+            }
+            val spatialFlag = isPerAppSpatialRoutingSupportedForHost(hostKey, effectiveWins.map { it.windowId })
             val json = buildRouteControlJson(
                 enabled = perAppSpatialAudioOn,
-                spatial = isPerAppSpatialRoutingSupportedNow(),
+                spatial = spatialFlag,
                 onlyOpenWindows = perAppOnlyOpenWindowsOn,
                 hasMonitor = hasMonitor,
-                orderedWindows = orderedWins,
+                orderedWindows = effectiveWins,
             )
             if (!force && json == lastSentControlJson) return
             val payload = json.toByteArray(Charsets.UTF_8)
@@ -1621,7 +1778,7 @@ object AudioBridge {
             val panelCtx = preferredPanelActivity(winId)
             val primaryId = primaryMonitorByHost[hostKey].orEmpty()
             val inFullSpace = FullSpaceSessionController.isFullSpaceActive
-            val fullSpatialEnabled = FullSpaceSessionController.isSpatialAudioEnabled(panelCtx)
+            val fullSpatialEnabled = FullSpaceSessionController.isSpatialAudioEnabledForRoute(hostKey, winId, panelCtx)
             val attrsBuilder = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -1718,7 +1875,7 @@ object AudioBridge {
                 track.play()
                 Log.i(
                     TAG,
-                    "AudioTrack built host=$hostKey route=${slot.routeId} win='$winId' preferLauncher=$preferLauncher inFull=$inFullSpace fullSpatialOn=$fullSpatialEnabled behavior=$spatialBehaviorUsed anchoredFull=$anchored perfMode=${slot.lastTrackPerfMode} encoding=${slot.lastTrackEncoding} bufFrames=${slot.lastTrackBufferFrames} startThresh=${slot.lastTrackStartThresholdFrames} sig=${slot.boundSpatialSig}"
+                    "AudioTrack built host=$hostKey route=${slot.routeId} win='$winId' appKey='${SpatialAudioPrefs.resolveAppKeyForWindowId(hostKey, winId)}' preferLauncher=$preferLauncher inFull=$inFullSpace fullSpatialOn=$fullSpatialEnabled behavior=$spatialBehaviorUsed anchoredFull=$anchored perfMode=${slot.lastTrackPerfMode} encoding=${slot.lastTrackEncoding} bufFrames=${slot.lastTrackBufferFrames} startThresh=${slot.lastTrackStartThresholdFrames} sig=${slot.boundSpatialSig}"
                 )
                 track
             } catch (t: Throwable) {
@@ -1979,6 +2136,7 @@ object AudioBridge {
                             val useAutoNorm = (audioRouteMode != "split") && autoNormalizeOn
                             decodeWireStereoToFloat(activeType, payloadBuf, activePlen, floatPayloadBuf)
                             val vol = getVolumePercent(hostKey)
+                            val masterGain = if (masterSpeakerOn) userVolumeToLinearGain(masterVolumePercent) else 0f
                             val (spkLvl, rawPeak) = processStereoFloatLoudnessAndLimit(
                                 floatPayloadBuf,
                                 inFrames,
@@ -1986,7 +2144,8 @@ object AudioBridge {
                                 useAutoNorm,
                                 slot.dspState,
                                 activeTapBuf,
-                                workPeakEnv
+                                workPeakEnv,
+                                masterGain = masterGain
                             )
                             slot.currentAgcGain = slot.dspState.agcGain
                             val nowMs = SystemClock.uptimeMillis()
@@ -2228,7 +2387,8 @@ object AudioBridge {
         autoNorm: Boolean,
         st: HostAudioDspState,
         tapPcm16Out: ByteArray?,
-        workPeakEnv: FloatArray
+        workPeakEnv: FloatArray,
+        masterGain: Float = 1.0f
     ): Pair<Float, Float> {
         if (frames <= 0) return 0f to 0f
 
@@ -2244,7 +2404,7 @@ object AudioBridge {
             if (pAbs > rawBlockPeak) rawBlockPeak = pAbs
         }
 
-        if (volPct <= 0) {
+        if (volPct <= 0 || masterGain <= 0f) {
             java.util.Arrays.fill(dstFloat, 0, frames * 2, 0f)
             if (tapPcm16Out != null) {
                 java.util.Arrays.fill(tapPcm16Out, 0, frames * 4, 0.toByte())
@@ -2284,7 +2444,7 @@ object AudioBridge {
         }
 
         val effAgc = if (autoNorm) st.agcGain else 1.0f
-        val targetTotalGain = (userVolumeToLinearGain(volPct) * UNITY_HEADROOM_GAIN * effAgc).coerceIn(0f, 16.0f)
+        val targetTotalGain = (userVolumeToLinearGain(volPct) * masterGain * UNITY_HEADROOM_GAIN * effAgc).coerceIn(0f, 16.0f)
         val startGain = if (st.prevBlockGain >= 0f) st.prevBlockGain else targetTotalGain
         val gainStep = (targetTotalGain - startGain) / frames.toFloat()
         st.prevBlockGain = targetTotalGain

@@ -109,6 +109,8 @@ internal class MultiPcBorderDrawable(
     private val surfaceProvider: () -> View?,
     private val deckProvider: () -> View?,
     val drawXrSystemRim: Boolean = false,
+    var isFocused: Boolean = false,
+    var cornerRadiusScale: Float = 1.0f,
 ) : Drawable() {
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -129,7 +131,19 @@ internal class MultiPcBorderDrawable(
     }
     private val outerHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = (if (isColored) 1.3f else 1.5f) * density
+        strokeWidth = 1.1f * density
+    }
+    private val focusedMultiPcWhiteOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(128, 255, 255, 255)
+    }
+    private val focusedSinglePcWhiteFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(128, 255, 255, 255)
+    }
+    private val focusedWhiteStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(128, 255, 255, 255)
     }
     private val maskPath = Path().apply {
         fillType = Path.FillType.EVEN_ODD
@@ -155,10 +169,10 @@ internal class MultiPcBorderDrawable(
         outerHighlightPaint.shader = LinearGradient(
             l, t, r, b,
             intArrayOf(
-                Color.argb(216, 245, 246, 252),
-                Color.argb(106, 216, 218, 224),
-                Color.argb(184, 245, 246, 252),
-                Color.argb(106, 216, 218, 224),
+                Color.argb(88, 210, 214, 224),
+                Color.argb(44, 185, 190, 202),
+                Color.argb(74, 210, 214, 224),
+                Color.argb(44, 185, 190, 202),
             ),
             floatArrayOf(0f, 0.36f, 0.68f, 1f),
             Shader.TileMode.CLAMP,
@@ -196,12 +210,12 @@ internal class MultiPcBorderDrawable(
 
         val minEdge = minOf(bw, bh)
         val outerR = if (drawXrSystemRim) {
-            32f * density
+            32f * density * cornerRadiusScale
         } else {
             maxOf(minEdge * 0.0345f, 41.5f * density)
         }
         val innerR = if (drawXrSystemRim) {
-            (outerR - pad).coerceAtLeast(16f * density)
+            (outerR - pad).coerceAtLeast(16f * density * cornerRadiusScale)
         } else {
             (outerR - pad).coerceAtLeast(6f * density)
         }
@@ -221,7 +235,7 @@ internal class MultiPcBorderDrawable(
             val rimR = (outR - pad).coerceAtLeast(rimL)
             val rimB = (outB - pad).coerceAtLeast(rimT)
             val rimInnerRect = RectF(rimL, rimT, rimR, rimB)
-            val rimInnerR = (outerR - pad).coerceAtLeast(16f * density)
+            val rimInnerR = (outerR - pad).coerceAtLeast(16f * density * cornerRadiusScale)
 
             val hasLetterboxGap = inL > rimL + 1f || inT > rimT + 1f || inR < rimR - 1f || inB < rimB - 1f
             if (hasLetterboxGap) {
@@ -235,16 +249,24 @@ internal class MultiPcBorderDrawable(
             ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
             ringPath.addRoundRect(rimInnerRect, rimInnerR, rimInnerR, Path.Direction.CW)
             canvas.drawPath(ringPath, if (isColored) borderPaint else bezelFillPaint)
+            if (isFocused) {
+                canvas.drawPath(
+                    ringPath,
+                    if (isColored) focusedMultiPcWhiteOverlayPaint else focusedSinglePcWhiteFillPaint,
+                )
+            }
 
-            keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
-            val keyR = (innerR - 0.5f).coerceAtLeast(1f)
-            canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
+            if (!isFocused) {
+                keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
+                val keyR = (innerR - 0.5f).coerceAtLeast(1f)
+                canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
 
-            val sw = outerHighlightPaint.strokeWidth
-            val inset = sw * 0.5f
-            ensureRimGradient(outL, outT, outR, outB)
-            keyRect.set(outL + inset, outT + inset, outR - inset, outB - inset)
-            canvas.drawRoundRect(keyRect, (outerR - inset).coerceAtLeast(2f), (outerR - inset).coerceAtLeast(2f), outerHighlightPaint)
+                val sw = outerHighlightPaint.strokeWidth
+                val inset = sw * 0.5f
+                ensureRimGradient(outL, outT, outR, outB)
+                keyRect.set(outL + inset, outT + inset, outR - inset, outB - inset)
+                canvas.drawRoundRect(keyRect, (outerR - inset).coerceAtLeast(2f), (outerR - inset).coerceAtLeast(2f), outerHighlightPaint)
+            }
             return
         }
 
@@ -253,6 +275,13 @@ internal class MultiPcBorderDrawable(
             maskPath.addRect(fullRect, Path.Direction.CW)
             maskPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
             canvas.drawPath(maskPath, maskPaint)
+            if (isFocused) {
+                val inset = pad * 0.5f
+                focusedWhiteStrokePaint.strokeWidth = pad
+                keyRect.set(inL + inset, inT + inset, inR - inset, inB - inset)
+                val r = (innerR - inset).coerceAtLeast(1f)
+                canvas.drawRoundRect(keyRect, r, r, focusedWhiteStrokePaint)
+            }
             return
         }
 
@@ -279,10 +308,15 @@ internal class MultiPcBorderDrawable(
         }
         ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
         canvas.drawPath(ringPath, borderPaint)
+        if (isFocused) {
+            canvas.drawPath(ringPath, focusedMultiPcWhiteOverlayPaint)
+        }
 
-        keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
-        val keyR = (innerR - 0.5f).coerceAtLeast(1f)
-        canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
+        if (!isFocused) {
+            keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)
+            val keyR = (innerR - 0.5f).coerceAtLeast(1f)
+            canvas.drawRoundRect(keyRect, keyR, keyR, innerKeylinePaint)
+        }
     }
 
     override fun setAlpha(alpha: Int) {

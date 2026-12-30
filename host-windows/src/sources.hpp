@@ -471,6 +471,17 @@ inline bool is_xr_view_preview_hwnd(HWND hwnd) {
     return _wcsicmp(clsBuf, L"Desk2XR_XrViewWindowClass") == 0;
 }
 
+inline bool is_host_gui_hwnd(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t clsBuf[64]{};
+    if (GetClassNameW(hwnd, clsBuf, ARRAYSIZE(clsBuf)) <= 0) return false;
+    return _wcsicmp(clsBuf, L"Desk2XRHostWindowClass") == 0;
+}
+
+inline bool is_streamable_self_window_hwnd(HWND hwnd) {
+    return is_xr_view_preview_hwnd(hwnd) || is_host_gui_hwnd(hwnd);
+}
+
 inline const wchar_t* path_basename_w(const wchar_t* path) {
     if (!path || !*path) return L"";
     const wchar_t* base = path;
@@ -654,7 +665,7 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
 
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        if (c->selfPid != 0 && pid == c->selfPid && !is_xr_view_preview_hwnd(hwnd)) return TRUE;
+        if (c->selfPid != 0 && pid == c->selfPid && !is_streamable_self_window_hwnd(hwnd)) return TRUE;
 
         LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return TRUE;
@@ -711,7 +722,37 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
     return list;
 }
 
-inline std::string compute_windows_epoch_signature(const std::vector<WindowSource>& wins) {
+inline std::string resolve_foreground_enumerated_window_id(const std::vector<WindowSource>& wins) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindow(fg) || wins.empty()) return "";
+    auto findByHwnd = [&](HWND cand) -> std::string {
+        if (!cand || !IsWindow(cand)) return "";
+        for (const auto& w : wins) {
+            if (w.hwnd == cand) return w.id;
+        }
+        return "";
+    };
+    std::string id = findByHwnd(fg);
+    if (!id.empty()) return id;
+    HWND root = GetAncestor(fg, GA_ROOT);
+    id = findByHwnd(root);
+    if (!id.empty()) return id;
+    HWND rootOwner = GetAncestor(fg, GA_ROOTOWNER);
+    id = findByHwnd(rootOwner);
+    if (!id.empty()) return id;
+    HWND cur = root ? root : fg;
+    for (int hop = 0; hop < 4 && cur; ++hop) {
+        cur = GetWindow(cur, GW_OWNER);
+        id = findByHwnd(cur);
+        if (!id.empty()) return id;
+    }
+    return "";
+}
+
+inline std::string compute_windows_epoch_signature(
+    const std::vector<WindowSource>& wins,
+    const std::string& foregroundWinId = ""
+) {
     std::vector<std::pair<std::string, bool>> sorted;
     sorted.reserve(wins.size());
     for (const auto& w : wins) {
@@ -724,11 +765,15 @@ inline std::string compute_windows_epoch_signature(const std::vector<WindowSourc
         return a.second < b.second;
     });
     std::string sig;
-    sig.reserve(sorted.size() * 14u);
+    sig.reserve(sorted.size() * 14u + foregroundWinId.size() + 8u);
     for (const auto& entry : sorted) {
         sig += entry.first;
         sig.push_back(entry.second ? 'm' : 'v');
         sig.push_back(';');
+    }
+    if (!foregroundWinId.empty()) {
+        sig += "|fg:";
+        sig += foregroundWinId;
     }
     return sig;
 }
@@ -759,7 +804,8 @@ struct TopLevelWindowsEpochTracker {
     }
 
     uint32_t observe(const std::vector<WindowSource>& wins) {
-        const std::string sig = compute_windows_epoch_signature(wins);
+        const std::string fgId = resolve_foreground_enumerated_window_id(wins);
+        const std::string sig = compute_windows_epoch_signature(wins, fgId);
         const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mtx);
         return observe_signature_locked(sig, now);

@@ -76,14 +76,13 @@ class FullSpaceWindowChrome(
     private val onParentPoseDragged: ((Pose, Boolean) -> Unit)? = null,
     private val onChromeInteracted: (() -> Unit)? = null,
     private val onManipulationActiveChanged: ((Boolean) -> Unit)? = null,
-    private val isKeyboardOpen: () -> Boolean = { false },
-    private val onToggleKeyboardClick: (() -> Unit)? = null,
+    private val getStereo3dMode: (() -> Int)? = null,
+    private val onStereo3dMenuClick: (() -> Unit)? = null,
 ) {
     companion object {
         private const val COLLAPSED_W_DP = 64f
         private const val COLLAPSED_H_DP = 6f
         private const val EXPANDED_W_DP = 256f
-        private const val EXPANDED_W_WITH_KB_DP = 312f
         private const val EXPANDED_H_DP = 64f
         private const val BUTTON_SIZE_DP = 48f
         private const val BUTTON_GAP_DP = 8f
@@ -112,7 +111,7 @@ class FullSpaceWindowChrome(
     }
 
     private enum class ChromeGlyph {
-        KEYBOARD,
+        STEREO_3D,
         FOLLOW,
         MINIMIZE,
         CLOSE,
@@ -174,15 +173,16 @@ class FullSpaceWindowChrome(
     private var dragDownParentRot = Quaternion.Identity
     private var suppressClicksUntilUptimeMs = 0L
 
-    private val hasKeyboardBtn = (!isLauncher && onToggleKeyboardClick != null)
+    private val hasStereo3dMenu = (!isLauncher && onStereo3dMenuClick != null)
     private val collapsedW = dp(COLLAPSED_W_DP)
     private val collapsedH = dp(COLLAPSED_H_DP)
-    private val expandedW = dp(if (hasKeyboardBtn) EXPANDED_W_WITH_KB_DP else EXPANDED_W_DP)
+    private val expandedW = dp(EXPANDED_W_DP)
     private val expandedH = dp(EXPANDED_H_DP)
-    private val outerW = dp((if (hasKeyboardBtn) EXPANDED_W_WITH_KB_DP else EXPANDED_W_DP) + 16f)
+    private val outerW = dp(EXPANDED_W_DP + 16f)
     private val outerH = dp(EXPANDED_H_DP + 14f)
     private val menuCardW = dp(MENU_WIDTH_DP)
-    private val menuCardH = dp(MENU_ITEM_HEIGHT_DP * MENU_ITEM_COUNT + MENU_VERT_PAD_DP * 2f)
+    private val menuItemCountTotal = MENU_ITEM_COUNT + if (hasStereo3dMenu) 1 else 0
+    private val menuCardH = dp(MENU_ITEM_HEIGHT_DP * menuItemCountTotal + MENU_VERT_PAD_DP * 2f)
 
     private val capsuleBgDrawable: PillBackgroundDrawable
     private val rootContainer: FrameLayout
@@ -190,7 +190,6 @@ class FullSpaceWindowChrome(
     private val buttonsRow: LinearLayout
     private val appIconBtn: FrameLayout
     private val appIconBg: GradientDrawable
-    private val keyboardBtn: ChromeIconButton?
     private val followBtn: ChromeIconButton
     private val minimizeBtn: ChromeIconButton
     private val closeBtn: ChromeIconButton
@@ -199,6 +198,7 @@ class FullSpaceWindowChrome(
     private val menuCard: LinearLayout
     private var spatialAudioRowIcon: MenuIconView? = null
     private var spatialAudioRowLabel: TextView? = null
+    private var stereo3dRowLabel: TextView? = null
     private var infoRowLabel: TextView? = null
     private var closeRowLabel: TextView? = null
     private var tidyRowLabel: TextView? = null
@@ -280,15 +280,21 @@ class FullSpaceWindowChrome(
         fillPaint.color = color
 
         when (glyph) {
-            ChromeGlyph.KEYBOARD -> {
-                tmpRect.set(cx - s * 0.42f, cy - s * 0.26f, cx + s * 0.42f, cy + s * 0.26f)
-                canvas.drawRoundRect(tmpRect, s * 0.08f, s * 0.08f, strokePaint)
-                val dotR = (s * 0.042f).coerceAtLeast(1.2f)
-                for (rx in floatArrayOf(-0.24f, -0.08f, 0.08f, 0.24f)) {
-                    canvas.drawCircle(cx + s * rx, cy - s * 0.08f, dotR, fillPaint)
-                    canvas.drawCircle(cx + s * rx, cy + s * 0.04f, dotR, fillPaint)
-                }
-                canvas.drawLine(cx - s * 0.18f, cy + s * 0.16f, cx + s * 0.18f, cy + s * 0.16f, strokePaint)
+            ChromeGlyph.STEREO_3D -> {
+                tmpRect.set(cx - s * 0.46f, cy - s * 0.30f, cx + s * 0.46f, cy + s * 0.30f)
+                canvas.drawRoundRect(tmpRect, s * 0.12f, s * 0.12f, strokePaint)
+                val savedAlign = fillPaint.textAlign
+                val savedSize = fillPaint.textSize
+                val savedTypeface = fillPaint.typeface
+                fillPaint.textAlign = Paint.Align.CENTER
+                fillPaint.textSize = s * 0.40f
+                fillPaint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+                val fm = fillPaint.fontMetrics
+                val baseY = cy - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText("3D", cx, baseY, fillPaint)
+                fillPaint.textAlign = savedAlign
+                fillPaint.textSize = savedSize
+                fillPaint.typeface = savedTypeface
             }
             ChromeGlyph.FOLLOW -> {
                 // Three framing corner brackets + centered mini monitor + person indicator at bottom-right.
@@ -591,20 +597,6 @@ class FullSpaceWindowChrome(
             }
         }
 
-        keyboardBtn = if (hasKeyboardBtn) {
-            ChromeIconButton(
-                glyph = ChromeGlyph.KEYBOARD,
-                iconDp = 24f,
-                desc = "Keyboard",
-                isToggledOn = isKeyboardOpen,
-                onClick = {
-                    closeMenu()
-                    onToggleKeyboardClick?.invoke()
-                },
-            )
-        } else {
-            null
-        }
         followBtn = ChromeIconButton(
             glyph = ChromeGlyph.FOLLOW,
             iconDp = 24f,
@@ -635,10 +627,6 @@ class FullSpaceWindowChrome(
         )
 
         buttonsRow.addView(appIconBtn)
-        keyboardBtn?.let { kb ->
-            buttonsRow.addView(makeSpacer(BUTTON_GAP_DP))
-            buttonsRow.addView(kb)
-        }
         buttonsRow.addView(makeSpacer(BUTTON_GAP_DP))
         buttonsRow.addView(followBtn)
         buttonsRow.addView(makeSpacer(BUTTON_GAP_DP))
@@ -764,6 +752,18 @@ class FullSpaceWindowChrome(
         closeRowLabel = closeTv
 
         menuCard.addView(infoRow)
+        if (hasStereo3dMenu) {
+            val (s3dRow, _, s3dTv) = buildMenuRow(
+                iconView = MenuIconView(ChromeGlyph.STEREO_3D),
+                label = AppI18nStereo3d.s(context).chromeMenu3dOff,
+            ) {
+                closeMenu()
+                setExpanded(false)
+                onStereo3dMenuClick?.invoke()
+            }
+            stereo3dRowLabel = s3dTv
+            menuCard.addView(s3dRow)
+        }
         menuCard.addView(spatialRow)
         menuCard.addView(tidyRow)
         menuCard.addView(homeRow)
@@ -836,6 +836,15 @@ class FullSpaceWindowChrome(
             else -> s.xrChromeMonitorSettings
         }
         spatialAudioRowLabel?.text = if (spatialOn) s.xrChromeDisableSpatialAudio else s.xrChromeEnableSpatialAudio
+        stereo3dRowLabel?.let { lbl ->
+            val st3d = AppI18nStereo3d.s(context)
+            val curMode = getStereo3dMode?.invoke() ?: Desk2XRProtocol.STEREO_3D_NONE
+            lbl.text = if (curMode == Desk2XRProtocol.STEREO_3D_NONE) {
+                st3d.chromeMenu3dOff
+            } else {
+                AppI18n.fmt(st3d.chromeMenu3dOnFmt, AppI18nStereo3d.chipLabel(context, curMode))
+            }
+        }
         spatialAudioRowIcon?.apply {
             glyph = if (spatialOn) ChromeGlyph.SPATIAL_AUDIO_ON else ChromeGlyph.SPATIAL_AUDIO_OFF
             invalidate()
@@ -846,7 +855,6 @@ class FullSpaceWindowChrome(
     }
 
     fun refreshDynamicStates() {
-        keyboardBtn?.refreshStyle()
         followBtn.refreshStyle()
         refreshAppIconHalo()
         refreshMenuLabels()
@@ -855,7 +863,6 @@ class FullSpaceWindowChrome(
     private fun isAnyPillPartHovered(): Boolean =
         containerSelfHovered ||
             appBtnHovered ||
-            (keyboardBtn?.isHoveredNow == true) ||
             followBtn.isHoveredNow ||
             minimizeBtn.isHoveredNow ||
             closeBtn.isHoveredNow

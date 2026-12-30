@@ -944,6 +944,7 @@ enum class VrIpcMsgType : uint16_t {
     PresentFrame     = 5,
     Ack              = 6,
     Shutdown         = 7,
+    SceneAppChanged  = 8,
 };
 
 struct VrIpcHeader {
@@ -979,6 +980,12 @@ struct VrIpcSwapSetDestroyedPayload {
     uint32_t allForPid; // 1 when DestroyAllSwapTextureSets(ownerPid) was called
 };
 static_assert(sizeof(VrIpcSwapSetDestroyedPayload) == 16, "VrIpcSwapSetDestroyedPayload must be 16 bytes");
+
+struct VrIpcSceneAppPayload {
+    uint32_t scenePid;
+    uint32_t reserved;
+};
+static_assert(sizeof(VrIpcSceneAppPayload) == 8, "VrIpcSceneAppPayload must be 8 bytes");
 
 struct VrIpcLayerPair {
     uint64_t leftHandle;

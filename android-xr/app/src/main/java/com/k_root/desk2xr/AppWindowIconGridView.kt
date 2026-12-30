@@ -57,7 +57,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     }
 
     data class ContextMenuRequest(
-        val action: String, // "jumplist_item" | "launch_app" | "toggle_pin" | "close_all" | "close_window"
+        val action: String, // "jumplist_item" | "launch_app" | "toggle_pin" | "toggle_spatial_audio" | "close_all" | "close_window"
         val entry: AppGroupEntry,
         val itemToken: String = "",
         val windowId: String = "",
@@ -244,6 +244,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     var onCloseWindow: ((WindowItem) -> Unit)? = null
     var onPinnedTaskbarAppTap: ((ShellTaskbarItem) -> Unit)? = null
     var onContextMenuAction: ((ContextMenuRequest) -> Unit)? = null
+    var onToggleAppSpatialAudio: ((AppGroupEntry) -> Unit)? = null
     var onHoverWindowChanged: ((WindowItem?) -> Unit)? = null
     var onSecureDesktopTap: (() -> Unit)? = null
     var onVrSpaceTap: (() -> Unit)? = null
@@ -614,6 +615,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         val sig = buildString {
             append(hostKey).append('|').append(ip).append('|').append(port)
                 .append('|').append(accentColor).append('|').append(cols)
+                .append("|sp:").append(SpatialAudioPrefs.revision)
                 .append('|').append(if (secureDesktopActive) '1' else '0')
                 .append(':').append(if (isSecureDesktopOpen) '1' else '0')
                 .append('|').append(if (vrSpaceActive) '1' else '0')
@@ -1049,6 +1051,46 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         hoverPreviewRow.removeAllViews()
         thumbImageViewsByWinId.clear()
 
+        fun makeSpatialToggleBtn(targetEntry: AppGroupEntry): FrameLayout {
+            val spatialOn = SpatialAudioPrefs.isAppSpatialAudioEnabledForEntry(context, curHostKey, targetEntry)
+            val s = AppI18n.s(context)
+            val btnBg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.TRANSPARENT)
+            }
+            val iconTint = if (spatialOn) Color.parseColor("#9ECAFF") else Color.parseColor("#F59E0B")
+            val iconIv = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageDrawable(buildSpatialAudioIconDrawable(spatialOn, iconTint))
+                layoutParams = LayoutParams(dp(15), dp(15), Gravity.CENTER)
+            }
+            return FrameLayout(context).apply {
+                background = btnBg
+                isClickable = true
+                isFocusable = true
+                contentDescription = if (spatialOn) s.appMenuSpatialAudioOn else s.appMenuSpatialAudioOff
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+                addView(iconIv)
+                setOnHoverListener { _, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                            btnBg.setColor(Color.parseColor("#334155"))
+                        }
+                        MotionEvent.ACTION_HOVER_EXIT -> {
+                            btnBg.setColor(Color.TRANSPARENT)
+                        }
+                    }
+                    false
+                }
+                setOnClickListener {
+                    onToggleAppSpatialAudio?.invoke(targetEntry)
+                    rebuildHoverPreviewCardContents()
+                    activeHoverTileRef?.get()?.let { t -> positionFloatingCard(hoverPreviewCard, t) }
+                }
+            }
+        }
+
         if (hoveredEntryWindows.isEmpty()) {
             // Compact pinned inactive app chip or special Lock / UAC chip
             val headerRow = LinearLayout(context).apply {
@@ -1095,6 +1137,11 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     ellipsize = TextUtils.TruncateAt.END
                 }
             )
+            if (!entry.isSecureDesktop && !entry.isVrSpace) {
+                val spBtn = makeSpatialToggleBtn(entry)
+                (spBtn.layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
+                headerRow.addView(spBtn)
+            }
             hoverPreviewCard.addView(headerRow)
             return
         }
@@ -1197,6 +1244,11 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     rebuildHoverPreviewCardContents()
                     activeHoverTileRef?.get()?.let { t -> positionFloatingCard(hoverPreviewCard, t) }
                 }
+            }
+            if (!entry.isSecureDesktop && !entry.isVrSpace) {
+                val spBtn = makeSpatialToggleBtn(entry)
+                (spBtn.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(2)
+                hdr.addView(spBtn)
             }
             hdr.addView(closeBtn)
             slot.addView(hdr)
@@ -1386,6 +1438,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         fun addMenuRow(
             label: String,
             prefixIcon: Bitmap? = null,
+            prefixDrawable: Drawable? = null,
             symbol: String = "",
             isBold: Boolean = false,
             textColor: Int = Color.parseColor("#F1F5F9"),
@@ -1414,6 +1467,14 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     ImageView(context).apply {
                         scaleType = ImageView.ScaleType.FIT_CENTER
                         setImageBitmap(prefixIcon)
+                    },
+                    LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
+                )
+            } else if (prefixDrawable != null) {
+                row.addView(
+                    ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setImageDrawable(prefixDrawable)
                     },
                     LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
                 )
@@ -1517,6 +1578,23 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                         action = "toggle_pin",
                         entry = entry,
                         windowId = entry.primaryWindow?.id.orEmpty(),
+                    )
+                )
+            }
+        }
+
+        if (!entry.isSecureDesktop && !entry.isVrSpace) {
+            val spatialOn = SpatialAudioPrefs.isAppSpatialAudioEnabledForEntry(context, curHostKey, entry)
+            val tint = if (spatialOn) Color.parseColor("#9ECAFF") else Color.parseColor("#F59E0B")
+            addMenuRow(
+                label = if (spatialOn) s.appMenuSpatialAudioOn else s.appMenuSpatialAudioOff,
+                prefixDrawable = buildSpatialAudioIconDrawable(spatialOn, tint),
+                textColor = if (spatialOn) Color.parseColor("#F1F5F9") else Color.parseColor("#FBBF24"),
+            ) {
+                onContextMenuAction?.invoke(
+                    ContextMenuRequest(
+                        action = "toggle_spatial_audio",
+                        entry = entry,
                     )
                 )
             }
@@ -1768,9 +1846,11 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                 color = tintColor
                 style = Paint.Style.FILL
             }
-            private val cutoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#1A1E28")
-                style = Paint.Style.FILL
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = tintColor
+                style = Paint.Style.STROKE
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
             }
 
             override fun draw(canvas: Canvas) {
@@ -1782,55 +1862,108 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                 val ox = b.left + (w - 48f * u) * 0.5f
                 val oy = b.top + (h - 48f * u) * 0.5f
 
-                // Side head-strap bars
-                val leftStrap = RectF(ox + 3f * u, oy + 19f * u, ox + 7.5f * u, oy + 29f * u)
-                val rightStrap = RectF(ox + 40.5f * u, oy + 19f * u, ox + 45f * u, oy + 29f * u)
+                // Minimalist side strap tabs
+                val leftStrap = RectF(ox + 3f * u, oy + 19.5f * u, ox + 6.5f * u, oy + 28.5f * u)
+                val rightStrap = RectF(ox + 41.5f * u, oy + 19.5f * u, ox + 45f * u, oy + 28.5f * u)
                 canvas.drawRoundRect(leftStrap, 1.6f * u, 1.6f * u, fillPaint)
                 canvas.drawRoundRect(rightStrap, 1.6f * u, 1.6f * u, fillPaint)
 
-                // Visor silhouette with nose-bridge arch
+                // Clean hollow XR visor outline with nose-bridge arch (no inner dots or cutouts)
                 val visor = Path().apply {
-                    moveTo(ox + 13f * u, oy + 13f * u)
-                    lineTo(ox + 35f * u, oy + 13f * u)
-                    quadTo(ox + 40f * u, oy + 13f * u, ox + 40f * u, oy + 18f * u)
-                    lineTo(ox + 40f * u, oy + 30f * u)
-                    quadTo(ox + 40f * u, oy + 35f * u, ox + 35f * u, oy + 35f * u)
-                    lineTo(ox + 29f * u, oy + 35f * u)
+                    moveTo(ox + 13.5f * u, oy + 14f * u)
+                    lineTo(ox + 34.5f * u, oy + 14f * u)
+                    quadTo(ox + 40f * u, oy + 14f * u, ox + 40f * u, oy + 19.5f * u)
+                    lineTo(ox + 40f * u, oy + 28.5f * u)
+                    quadTo(ox + 40f * u, oy + 34f * u, ox + 34.5f * u, oy + 34f * u)
+                    lineTo(ox + 29.5f * u, oy + 34f * u)
                     cubicTo(
-                        ox + 26.5f * u, oy + 35f * u,
-                        ox + 25.5f * u, oy + 29.5f * u,
-                        ox + 24f * u, oy + 29.5f * u
+                        ox + 27.0f * u, oy + 34f * u,
+                        ox + 25.8f * u, oy + 28.5f * u,
+                        ox + 24f * u, oy + 28.5f * u
                     )
                     cubicTo(
-                        ox + 22.5f * u, oy + 29.5f * u,
-                        ox + 21.5f * u, oy + 35f * u,
-                        ox + 19f * u, oy + 35f * u
+                        ox + 22.2f * u, oy + 28.5f * u,
+                        ox + 21.0f * u, oy + 34f * u,
+                        ox + 18.5f * u, oy + 34f * u
                     )
-                    lineTo(ox + 13f * u, oy + 35f * u)
-                    quadTo(ox + 8f * u, oy + 35f * u, ox + 8f * u, oy + 30f * u)
-                    lineTo(ox + 8f * u, oy + 18f * u)
-                    quadTo(ox + 8f * u, oy + 13f * u, ox + 13f * u, oy + 13f * u)
+                    lineTo(ox + 13.5f * u, oy + 34f * u)
+                    quadTo(ox + 8f * u, oy + 34f * u, ox + 8f * u, oy + 28.5f * u)
+                    lineTo(ox + 8f * u, oy + 19.5f * u)
+                    quadTo(ox + 8f * u, oy + 14f * u, ox + 13.5f * u, oy + 14f * u)
                     close()
                 }
-                canvas.drawPath(visor, fillPaint)
-
-                // Dual lens cutouts
-                val leftLens = RectF(ox + 12.2f * u, oy + 18.2f * u, ox + 21.8f * u, oy + 27.6f * u)
-                val rightLens = RectF(ox + 26.2f * u, oy + 18.2f * u, ox + 35.8f * u, oy + 27.6f * u)
-                canvas.drawRoundRect(leftLens, 4.2f * u, 4.2f * u, cutoutPaint)
-                canvas.drawRoundRect(rightLens, 4.2f * u, 4.2f * u, cutoutPaint)
-
-                // Subtle specular dots inside each lens
-                canvas.drawCircle(ox + 15.6f * u, oy + 21.6f * u, 1.5f * u, fillPaint)
-                canvas.drawCircle(ox + 29.6f * u, oy + 21.6f * u, 1.5f * u, fillPaint)
+                strokePaint.strokeWidth = max(1.6f, 3.2f * u)
+                canvas.drawPath(visor, strokePaint)
             }
 
             override fun setAlpha(alpha: Int) {
                 fillPaint.alpha = alpha
+                strokePaint.alpha = alpha
             }
 
             override fun setColorFilter(colorFilter: ColorFilter?) {
                 fillPaint.colorFilter = colorFilter
+                strokePaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+
+    private fun buildSpatialAudioIconDrawable(enabled: Boolean, tintColor: Int): Drawable =
+        object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = tintColor
+                style = Paint.Style.FILL
+            }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = tintColor
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val tmpRect = RectF()
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                if (w <= 0f || h <= 0f) return
+                val s = minOf(w, h)
+                val cx = b.left + w * 0.5f
+                val cy = b.top + h * 0.5f
+
+                // Listener silhouette on lower-left + concentric wave arcs on upper-right
+                val headX = cx - s * 0.12f
+                val headY = cy - s * 0.12f
+                canvas.drawCircle(headX, headY, s * 0.14f, fillPaint)
+                tmpRect.set(headX - s * 0.26f, cy + s * 0.08f, headX + s * 0.26f, cy + s * 0.52f)
+                canvas.drawArc(tmpRect, 180f, 180f, true, fillPaint)
+
+                strokePaint.strokeWidth = max(1.2f, s * 0.075f)
+                val wCx = headX + s * 0.20f
+                val wCy = headY - s * 0.02f
+                val r1 = s * 0.18f
+                tmpRect.set(wCx - r1, wCy - r1, wCx + r1, wCy + r1)
+                canvas.drawArc(tmpRect, -65f, 95f, false, strokePaint)
+                val r2 = s * 0.34f
+                tmpRect.set(wCx - r2, wCy - r2, wCx + r2, wCy + r2)
+                canvas.drawArc(tmpRect, -65f, 95f, false, strokePaint)
+
+                if (!enabled) {
+                    strokePaint.strokeWidth = max(1.4f, s * 0.09f)
+                    canvas.drawLine(cx + s * 0.06f, cy - s * 0.36f, cx + s * 0.42f, cy + s * 0.04f, strokePaint)
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                strokePaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                fillPaint.colorFilter = colorFilter
+                strokePaint.colorFilter = colorFilter
             }
 
             @Deprecated("Deprecated in Java")
@@ -1979,6 +2112,36 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                 entry = entry,
                 targetImageViews = listOf(iv),
                 fallbackViewsToHide = listOf(fallbackTv),
+            )
+        }
+
+        if (!isSpecial && !SpatialAudioPrefs.isAppSpatialAudioEnabledForEntry(context, curHostKey, entry)) {
+            val badge = FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(6).toFloat()
+                    setColor(Color.parseColor("#D9141720"))
+                    setStroke(max(1, dp(1)), Color.parseColor("#475569"))
+                }
+                addView(
+                    ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setImageDrawable(
+                            buildSpatialAudioIconDrawable(
+                                enabled = false,
+                                tintColor = Color.parseColor("#F59E0B"),
+                            )
+                        )
+                        layoutParams = LayoutParams(dp(12), dp(12), Gravity.CENTER)
+                    }
+                )
+            }
+            tile.addView(
+                badge,
+                LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.START).apply {
+                    topMargin = dp(5)
+                    marginStart = dp(5)
+                }
             )
         }
 

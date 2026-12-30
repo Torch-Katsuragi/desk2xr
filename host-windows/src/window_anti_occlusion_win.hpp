@@ -192,7 +192,7 @@ inline bool is_eligible_anti_occlusion_window(
 
     DWORD pid = 0;
     GetWindowThreadProcessId(hw, &pid);
-    if (pid == 0 || (selfPid != 0 && pid == selfPid && !is_xr_view_preview_hwnd(hw))) {
+    if (pid == 0 || (selfPid != 0 && pid == selfPid && !is_streamable_self_window_hwnd(hw))) {
         return false;
     }
 

@@ -268,10 +268,18 @@ object Desk2XRProtocol {
     const val TYPE_CTRL_IDLE_KEEPALIVE = 6
     const val TYPE_CTRL_STREAM_FPS_CAP = 7
     const val TYPE_CTRL_HOST_NOTIFICATION = 8
+    const val TYPE_CTRL_STEREO_HINT = 9
     const val TYPE_CTRL_VR_SESSION_CONFIG = 16
     const val TYPE_CTRL_VR_HMD_HAND_POSE = 17
     const val TYPE_CTRL_VR_INPUT_STATE = 18
     const val TYPE_CTRL_VR_FRAME_POSE_TAG = 19
+    const val STEREO_3D_NONE = 0
+    const val STEREO_3D_HALF_SBS = 1
+    const val STEREO_3D_FULL_SBS = 2
+    const val STEREO_3D_HALF_TB = 3
+    const val STEREO_3D_FULL_TB = 4
+    const val STEREO_HINT_FLAG_TITLE = 1
+    const val STEREO_HINT_FLAG_FULL_ASPECT = 2
     const val KDVR_MAGIC = 0x4B445652
     const val KDVR_FLAG_KEYFRAME = 0x0001
     const val KDVR_FLAG_RES_CHANGED = 0x0002
@@ -2218,6 +2226,7 @@ object Desk2XRProtocol {
         danceLock: Boolean? = null,
         vrFocused: Boolean? = null,
         micMuted: Boolean? = null,
+        appAudioMuted: Boolean? = null,
     ): HostVrStatus {
         val url = URL("http://$ip:$port/api/vr/config")
         val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
@@ -2239,6 +2248,7 @@ object Desk2XRProtocol {
                 if (danceLock != null) put("dance_lock", danceLock)
                 if (vrFocused != null) put("vr_focused", vrFocused)
                 if (micMuted != null) put("mic_muted", micMuted)
+                if (appAudioMuted != null) put("app_audio_muted", appAudioMuted)
             }.toString().toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode

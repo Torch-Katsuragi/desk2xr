@@ -404,7 +404,7 @@ inline bool is_window_eligible_for_staging(HWND hw, DWORD selfPid, const std::ve
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(hw, &pid);
-    if (pid == 0 || (selfPid != 0 && pid == selfPid && !is_xr_view_preview_hwnd(hw))) {
+    if (pid == 0 || (selfPid != 0 && pid == selfPid && !is_streamable_self_window_hwnd(hw))) {
         return false;
     }
     wchar_t clsBuf[96]{};

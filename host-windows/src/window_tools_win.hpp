@@ -1428,7 +1428,7 @@ inline bool resize_app_window(
     if (rejectSelfProcess) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        if (pid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(hwnd)) {
+        if (pid == GetCurrentProcessId() && !is_streamable_self_window_hwnd(hwnd)) {
             outErr = "invalid_window";
             return false;
         }
@@ -2155,7 +2155,8 @@ inline bool collect_active_popup_overlay_rects_for_window(
         if (ignoreSelfProcessOverlay) {
             DWORD cPid = 0;
             GetWindowThreadProcessId(cur, &cPid);
-            if (cPid == selfPid && !is_xr_view_preview_hwnd(cur)) continue;
+            if (cPid == selfPid && !is_streamable_self_window_hwnd(cur) &&
+                !(is_streamable_self_window_hwnd(targetHwnd) && is_hwnd_belonging_to_target_window(cur, targetHwnd))) continue;
         }
         wchar_t clsBuf[64]{};
         if (GetClassNameW(cur, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
@@ -2263,7 +2264,7 @@ inline bool is_benign_nonblocking_system_overlay(HWND candRoot) {
     if (is_ime_overlay_window(candRoot)) return true;
     DWORD pid = 0;
     GetWindowThreadProcessId(candRoot, &pid);
-    if (pid == GetCurrentProcessId() && !is_xr_view_preview_hwnd(candRoot)) return true;
+    if (pid == GetCurrentProcessId() && !is_streamable_self_window_hwnd(candRoot)) return true;
     wchar_t clsBuf[64]{};
     if (GetClassNameW(candRoot, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
         if (_wcsicmp(clsBuf, L"IME") == 0 ||

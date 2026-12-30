@@ -37,6 +37,7 @@
 #include "usb_bridge.hpp"
 #include "vr_host_win.hpp"
 #include "vr_shader_win.hpp"
+#include "stereo_detector_win.hpp"
 #include "qos_win.hpp"
 #include "updater_win.hpp"
 #include "logger_win.hpp"
@@ -1575,7 +1576,7 @@ private:
         } xrViewCapGuard{ isWindow ? targetHwnd : nullptr };
 
         bool initialRawSecure = !isWindow &&
-            (isTemporarySecureStream || SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default());
+            (isTemporarySecureStream || SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_or_lock_cover_active());
 
         WgcCapture cap;
         WgcCapture popupMonCap;
@@ -2474,7 +2475,15 @@ private:
                                 !shell_taskbar_detail::is_shell_or_flyout_foreground_window_excluding_desktop(fg) &&
                                 !detail::is_hwnd_security_or_lock_ui(fg)) {
                                 HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-                                if (tray && IsWindow(tray)) SetForegroundWindow(tray);
+                                if (tray && IsWindow(tray)) {
+                                    DWORD fgTid = GetWindowThreadProcessId(fg, nullptr);
+                                    DWORD trayTid = GetWindowThreadProcessId(tray, nullptr);
+                                    HKL fgHkl = (fgTid != 0) ? GetKeyboardLayout(fgTid) : nullptr;
+                                    if (fgHkl != nullptr && trayTid != 0 && GetKeyboardLayout(trayTid) != fgHkl) {
+                                        PostMessageW(tray, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(fgHkl));
+                                    }
+                                    SetForegroundWindow(tray);
+                                }
                             }
                         } else {
                             ensureTargetWindowForeground();
@@ -2639,7 +2648,7 @@ private:
         };
 
         bool sentShutdownFlag = false;
-        bool sawRawSecureActive = (isTemporarySecureStream && (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default()));
+        bool sawRawSecureActive = (isTemporarySecureStream && (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_or_lock_cover_active()));
         bool hasNonSecureSince = false;
         std::chrono::steady_clock::time_point nonSecureSinceTp{};
         auto sendEphemeralClosePacket = [&]() {
@@ -2671,6 +2680,37 @@ private:
         };
         bool hasSentSecureCtrl = false;
         bool lastSentSecureCtrl = false;
+        uint8_t lastSentStereoMode = D2X_STEREO_MODE_NONE;
+        auto pushStereoHintIfChanged = [&](const Stereo3dDetection& det) -> bool {
+            if (isShellTaskbar || isTemporarySecureStream || !useProtoV2 || !tcpH2C.is_ready()) {
+                return true;
+            }
+            if (det.mode == lastSentStereoMode) {
+                return true;
+            }
+            if (auto* ctrlCh = tcpH2C.channel(D2X_CHAN_CONTROL)) {
+                D2xStereoHintPayload sp{};
+                sp.mode = det.mode;
+                sp.confidence = det.confidence;
+                sp.flags = det.flags;
+                sp.reserved = 0u;
+                std::vector<uint8_t> frame;
+                if (ctrlCh->encrypt_kde2(D2X_TYPE_CTRL_STEREO_HINT, 0, h2cControlSeq++,
+                                         reinterpret_cast<const uint8_t*>(&sp), sizeof(sp), frame)) {
+                    if (!send_all(s, frame.data(), frame.size())) {
+                        return false;
+                    }
+                    lastSentStereoMode = det.mode;
+                    idlePolish.note_socket_write(std::chrono::steady_clock::now());
+                    DESK2XR_LOG_INFO("[stream] %s:%s stereo hint mode=%u conf=%u flags=0x%x",
+                                     type.c_str(), id.c_str(),
+                                     static_cast<unsigned>(det.mode),
+                                     static_cast<unsigned>(det.confidence),
+                                     static_cast<unsigned>(det.flags));
+                }
+            }
+            return true;
+        };
         uint32_t lastSentWinEpoch = poll_top_level_windows_epoch_cached(160);
         auto lastWinEpochPollTp = tStart;
         auto lastPopupZSyncTp = tStart;
@@ -2884,7 +2924,7 @@ private:
                 isWindow,
                 SysBridgeClient::instance().is_raw_secure_desktop_active(),
                 loopNowTp,
-                is_input_desktop_non_default
+                is_input_desktop_or_lock_cover_active
             );
 
             if (isShellFlyoutOnly && rawSecureActive) {
@@ -2918,7 +2958,7 @@ private:
                 const bool hostSecureAnyStreamNow = hostSecProbeCache.poll(
                     SysBridgeClient::instance().is_raw_secure_desktop_active(),
                     loopNowTp,
-                    is_input_desktop_non_default
+                    is_input_desktop_or_lock_cover_active
                 );
                 if (!pushSecureDesktopIfChanged(hostSecureAnyStreamNow)) {
                     sessionAlive.store(false);
@@ -3197,7 +3237,7 @@ private:
 
             {
                 auto exitAct = secTrans.check_exit_rebind(
-                    std::chrono::steady_clock::now(), is_input_desktop_non_default, wgcNeedsInitialBind);
+                    std::chrono::steady_clock::now(), is_input_desktop_or_lock_cover_active, wgcNeedsInitialBind);
                 if (exitAct == SecureDesktopTransition::ExitAction::WaitSettle ||
                     exitAct == SecureDesktopTransition::ExitAction::ReturnedToSecure) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -3206,7 +3246,7 @@ private:
                 if (exitAct == SecureDesktopTransition::ExitAction::ReadyToRebind) {
                     needRebind = true;
                 } else if (wgcNeedsInitialBind) {
-                    if (!isWindow && is_input_desktop_non_default()) {
+                    if (!isWindow && is_input_desktop_or_lock_cover_active()) {
                         secTrans.cachedFallbackNonDefaultDesk = true;
                         std::this_thread::sleep_for(std::chrono::milliseconds(16));
                         continue;
@@ -3275,7 +3315,7 @@ private:
                     }
                     bool reconnected = false;
                     for (int retry = 0; retry < 16 && sessionAlive.load() && !m_stop.load(); ++retry) {
-                        if (is_input_desktop_non_default()) {
+                        if (is_input_desktop_or_lock_cover_active()) {
                             secTrans.cachedFallbackNonDefaultDesk = true;
                             wgcNeedsInitialBind = true;
                             reconnected = true;
@@ -3388,7 +3428,7 @@ private:
                     }
                     if (reconnected) continue;
                 } else if (isWindow && IsWindow(targetHwnd)) {
-                    if (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default()) {
+                    if (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_or_lock_cover_active()) {
                         auto winSecNow = std::chrono::steady_clock::now();
                         if (encoderReady && gpu.frameCopy && curW > 0 && curH > 0 &&
                             (winSecNow - lastEncode) >= std::chrono::milliseconds(350)) {
@@ -4285,6 +4325,39 @@ private:
             bool encOk = usedDirectEncTex
                 ? enc.encode_precopied_input(ptsUs, ef)
                 : enc.encode_bgra(encSrcTex, encSrcW, encSrcH, ptsUs, ef);
+            if (encOk && !isShellTaskbar && !isTemporarySecureStream && useProtoV2 && tcpH2C.is_ready()) {
+                const uint64_t stereoNowMs = static_cast<uint64_t>(now_steady_ms());
+                ID3D11Texture2D* stereoSrcTex = usedDirectEncTex ? activeFrameTex : encSrcTex;
+                const uint32_t stereoSrcW = usedDirectEncTex ? w : encSrcW;
+                const uint32_t stereoSrcH = usedDirectEncTex ? h : encSrcH;
+                if (stereoSrcTex && gpu.stereoDetector.should_probe_now(stereoNowMs)) {
+                    std::string titleHint;
+                    HWND titleHwnd = nullptr;
+                    if (isWindow && targetHwnd && IsWindow(targetHwnd)) {
+                        titleHwnd = targetHwnd;
+                    } else if (!isWindow) {
+                        HWND fg = GetForegroundWindow();
+                        if (fg && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == targetHmon) {
+                            titleHwnd = fg;
+                        }
+                    }
+                    if (titleHwnd) {
+                        wchar_t wbuf[256]{};
+                        const int wlen = GetWindowTextW(titleHwnd, wbuf, 255);
+                        if (wlen > 0) {
+                            titleHint = wide_to_utf8(wbuf);
+                        }
+                    }
+                    const Stereo3dDetection det = gpu.stereoDetector.probe(
+                        gpu.d3d.device.get(), gpu.d3d.context.get(),
+                        stereoSrcTex, stereoSrcW, stereoSrcH, titleHint, stereoNowMs);
+                    if (!pushStereoHintIfChanged(det)) {
+                        borrowedFrame.reset();
+                        sessionAlive.store(false);
+                        break;
+                    }
+                }
+            }
             borrowedFrame.reset();
             if (polishGuard.active) {
                 enc.set_polish_mode(false);
@@ -4295,7 +4368,7 @@ private:
                 auto tEnc1 = std::chrono::steady_clock::now();
                 auto tSend0 = std::chrono::steady_clock::now();
                 const bool winSecureNow = (isWindow || isShellTaskbar) &&
-                    (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default());
+                    (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_or_lock_cover_active());
                 uint16_t fl = static_cast<uint16_t>(
                     (ef.is_keyframe ? 1 : 0) |
                     (resChanged ? 2 : 0) |
@@ -4504,7 +4577,7 @@ private:
             std::chrono::steady_clock::now().time_since_epoch()
         ).count();
         snap.raw_secure_desktop = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
-                                  is_input_desktop_non_default();
+                                  is_input_desktop_or_lock_cover_active();
         snap.secure_control_operational = SysBridgeClient::instance().is_secure_desktop_control_allowed() &&
                                           SysBridgeClient::instance().is_available();
 

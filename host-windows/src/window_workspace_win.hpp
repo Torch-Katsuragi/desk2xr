@@ -344,7 +344,7 @@ inline std::vector<LiveWorkspaceWindow> enumerate_workspace_windows(bool include
         GetWindowThreadProcessId(hw, &pid);
         if (pid == 0) return TRUE;
         if (c->selfPid != 0 && pid == c->selfPid) {
-            const bool okSelf = is_xr_view_preview_hwnd(hw) ||
+            const bool okSelf = is_streamable_self_window_hwnd(hw) ||
                 (c->includeSelfTestHwnds && window_workspace_detail::is_self_test_window(hw));
             if (!okSelf) return TRUE;
         }

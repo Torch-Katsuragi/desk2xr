@@ -546,6 +546,16 @@ class DisplayCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun replaceThumbnails(updated: Map<String, Bitmap>) {
+        thumbnails.clear()
+        for ((id, bmp) in updated) {
+            if (!bmp.isRecycled) {
+                thumbnails[id] = bmp
+            }
+        }
+        invalidate()
+    }
+
     fun clearThumbnails() {
         if (thumbnails.isNotEmpty()) {
             thumbnails.clear()

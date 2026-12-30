@@ -27,6 +27,7 @@ internal data class PalmHudDynamicState(
     val monitorsStashed: Boolean,
     val followActive: Boolean,
     val controlCenterOpen: Boolean = false,
+    val vrActive: Boolean = false,
 )
 
 /**
@@ -454,6 +455,7 @@ internal class FullSpacePalmHudController(
             PalmBarAction.START_MENU -> strings.palmHudStart
             PalmBarAction.STASH_ALL_MONITORS -> if (dyn.monitorsStashed) strings.palmHudRestoreMonitors else strings.palmHudStashMonitors
             PalmBarAction.SPEAKER_MUTE -> if (dyn.speakerOn) strings.palmHudMute else strings.palmHudUnmute
+            PalmBarAction.VR_TOGGLE -> if (dyn.vrActive) strings.palmHudExitVr else strings.palmHudEnterVr
             PalmBarAction.MIC_MUTE -> if (dyn.micOn) strings.palmHudMicOff else strings.palmHudMicOn
             PalmBarAction.FOLLOW_TOGGLE -> strings.palmHudFollow
             PalmBarAction.HOME_SPACE -> strings.palmHudHomeSpace
@@ -479,7 +481,14 @@ internal class FullSpacePalmHudController(
                     drawStashMonitorsGlyph(canvas, cx, cy, s, color, restoreMode = dyn.monitorsStashed)
                     if (dyn.monitorsStashed) drawActiveDot(canvas, cx, cy, cursorR, pxPerMeter)
                 }
-                PalmBarAction.SPEAKER_MUTE -> drawSpeakerGlyph(canvas, cx, cy, s, color, muted = !dyn.speakerOn)
+                PalmBarAction.SPEAKER_MUTE -> {
+                    drawSpeakerGlyph(canvas, cx, cy, s, color, muted = !dyn.speakerOn)
+                    if (!dyn.speakerOn) drawActiveDot(canvas, cx, cy, cursorR, pxPerMeter)
+                }
+                PalmBarAction.VR_TOGGLE -> {
+                    drawVrVisorGlyph(canvas, cx, cy, s, color)
+                    if (dyn.vrActive) drawActiveDot(canvas, cx, cy, cursorR, pxPerMeter)
+                }
                 PalmBarAction.MIC_MUTE -> drawMicGlyph(canvas, cx, cy, s, color, muted = !dyn.micOn)
                 PalmBarAction.FOLLOW_TOGGLE -> {
                     drawFollowGlyph(canvas, cx, cy, s, color)
@@ -551,26 +560,22 @@ internal class FullSpacePalmHudController(
         }
 
         private fun drawStashMonitorsGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int, restoreMode: Boolean) {
+            val rx = s * 0.48f
+            val ry = s * 0.30f
+            val sw = (s * 0.095f).coerceAtLeast(1.5f)
             glyphStroke.color = color
-            glyphStroke.strokeWidth = (s * 0.105f).coerceAtLeast(1.5f)
-            // Back stacked monitor silhouette
-            val bw = s * 0.30f
-            val bh = s * 0.20f
-            rect.set(cx - bw + s * 0.08f, cy - bh - s * 0.12f, cx + bw + s * 0.08f, cy + bh - s * 0.12f)
-            canvas.drawRoundRect(rect, s * 0.05f, s * 0.05f, glyphStroke)
-            // Front monitor frame
-            rect.set(cx - bw - s * 0.06f, cy - bh + s * 0.02f, cx + bw - s * 0.06f, cy + bh + s * 0.02f)
-            canvas.drawRoundRect(rect, s * 0.05f, s * 0.05f, glyphStroke)
-            // Down (stash) or up (restore) chevron beneath/inside
-            val ax = cx - s * 0.06f
-            val ay = cy + s * 0.34f
-            val ch = s * 0.11f
+            glyphStroke.strokeWidth = sw
+            glyphFill.color = color
+            path.reset()
+            path.moveTo(cx - rx, cy)
+            path.quadTo(cx, cy - ry * 2f, cx + rx, cy)
+            path.quadTo(cx, cy + ry * 2f, cx - rx, cy)
+            path.close()
+            canvas.drawPath(path, glyphStroke)
+            canvas.drawCircle(cx, cy, s * 0.145f, glyphFill)
             if (restoreMode) {
-                canvas.drawLine(ax - ch, ay + ch * 0.45f, ax, ay - ch * 0.45f, glyphStroke)
-                canvas.drawLine(ax + ch, ay + ch * 0.45f, ax, ay - ch * 0.45f, glyphStroke)
-            } else {
-                canvas.drawLine(ax - ch, ay - ch * 0.45f, ax, ay + ch * 0.45f, glyphStroke)
-                canvas.drawLine(ax + ch, ay - ch * 0.45f, ax, ay + ch * 0.45f, glyphStroke)
+                glyphStroke.strokeWidth = sw * 1.15f
+                canvas.drawLine(cx - s * 0.42f, cy + s * 0.38f, cx + s * 0.42f, cy - s * 0.38f, glyphStroke)
             }
         }
 
@@ -598,6 +603,34 @@ internal class FullSpacePalmHudController(
                 rect.set(cx + s * 0.02f - r2, cy - r2, cx + s * 0.02f + r2, cy + r2)
                 canvas.drawArc(rect, -55f, 110f, false, glyphStroke)
             }
+        }
+
+        private fun drawVrVisorGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int) {
+            glyphStroke.color = color
+            glyphStroke.strokeWidth = (s * 0.10f).coerceAtLeast(1.5f)
+            val hw = s * 0.46f
+            val hh = s * 0.27f
+            val l = cx - hw
+            val r = cx + hw
+            val t = cy - hh
+            val b = cy + hh
+            val cr = s * 0.11f
+            val nw = s * 0.14f
+            val nh = s * 0.13f
+            path.reset()
+            path.moveTo(l + cr, t)
+            path.lineTo(r - cr, t)
+            path.quadTo(r, t, r, t + cr)
+            path.lineTo(r, b - cr)
+            path.quadTo(r, b, r - cr, b)
+            path.lineTo(cx + nw, b)
+            path.quadTo(cx, b - nh * 1.9f, cx - nw, b)
+            path.lineTo(l + cr, b)
+            path.quadTo(l, b, l, b - cr)
+            path.lineTo(l, t + cr)
+            path.quadTo(l, t, l + cr, t)
+            path.close()
+            canvas.drawPath(path, glyphStroke)
         }
 
         private fun drawMicGlyph(canvas: Canvas, cx: Float, cy: Float, s: Float, color: Int, muted: Boolean) {

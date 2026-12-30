@@ -20,6 +20,7 @@
 #include "capture.hpp"
 #include "encoder_nvenc.hpp"
 #include "thumbnail.hpp"
+#include "stereo_detector_win.hpp"
 #include "sys_bridge_win.hpp"
 
 #include <chrono>
@@ -41,6 +42,11 @@ inline bool is_input_desktop_non_default() {
     return GetLastError() == ERROR_ACCESS_DENIED;
 }
 
+inline bool is_input_desktop_or_lock_cover_active() {
+    return is_input_desktop_non_default() ||
+           detail::is_lock_cover_active_on_current_thread_desktop();
+}
+
 inline constexpr int64_t kMaxCachedSecureFrameHoldMs = 2500;
 
 inline bool should_hold_cached_secure_frame(
@@ -54,8 +60,8 @@ inline bool should_hold_cached_secure_frame(
 }
 
 inline bool is_host_currently_locked() {
-    if (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default()) return true;
-    return detail::is_lock_cover_active_on_current_thread_desktop();
+    return SysBridgeClient::instance().is_raw_secure_desktop_active() ||
+           is_input_desktop_or_lock_cover_active();
 }
 
 // Per-session GPU device + staging textures that must be released together whenever the D3D11 device is replaced.
@@ -68,6 +74,7 @@ struct StreamGpuResources {
     GpuNonBlackProbe nonBlackProbe;
     GpuTextureChangeDetector systrayChangeDet;
     GpuTextureChangeDetector popupChangeDet;
+    GpuStereo3dDetector stereoDetector;
 
     void adopt_fresh_device(D3DContext&& fresh, VideoEncoder& enc) {
         enc.shutdown();
@@ -78,6 +85,7 @@ struct StreamGpuResources {
         nonBlackProbe.reset();
         systrayChangeDet.reset();
         popupChangeDet.reset();
+        stereoDetector.reset();
         d3d = std::move(fresh);
     }
 };

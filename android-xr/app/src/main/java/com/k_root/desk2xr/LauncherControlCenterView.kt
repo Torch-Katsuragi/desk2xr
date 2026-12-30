@@ -16,6 +16,7 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -40,7 +41,8 @@ internal data class ControlCenterHostItem(
  * Embedded Control Center view rendered inside LauncherActivity (sharing the Home monitor's
  * window, aspect ratio, and QuickAdjustHudOverlay in BOTH Home Space and Full Space).
  *
- * - Horizontal row of vertical device strips (176x264dp, 2x2 icon tiles 68x60dp)
+ * - Centered Global Action Toolbar (Space Mode / All Stash-Restore eye / Lock All PCs)
+ * - Horizontal row of vertical device strips (176x286dp, 2x2 icon tiles 68x56dp + full-width lock tile)
  * - ZERO permanent sliders: tap icon = ON/OFF toggle, hover/drag/wheel = Home's QuickAdjustHudOverlay
  * - Dedicated VR vertical strip on the right side (shown only while PCVR is active; no 5-button footer)
  */
@@ -53,16 +55,14 @@ internal class LauncherControlCenterView(
     private var active = false
     private var vrLumSyncRunnable: Runnable? = null
 
-    private val titleView: TextView
-    private val summaryView: TextView
-    private val routingCapsule: LinearLayout
-    private val routingSourceDot: View
-    private val routingSourceText: TextView
-    private val routingTargetDot: View
-    private val routingTargetText: TextView
-    private val all2dBtn: HeaderAll2dIconView
+    private val spaceModeBtn: GlobalActionIconView
+    private val stashAllBtn: GlobalActionIconView
+    private val lockAllBtn: GlobalActionIconView
+    private val masterSpkBtn: AudioIconButtonView
+    private val masterMicBtn: AudioIconButtonView
     private val stripsRow: LinearLayout
 
+    private var lastHosts: List<ControlCenterHostItem> = emptyList()
     private var vrStripRefs: VrStripRefs? = null
     private val hostStripRefs = LinkedHashMap<String, HostStripRefs>()
     private var lastStructureSig: String = ""
@@ -73,19 +73,20 @@ internal class LauncherControlCenterView(
         val micTile: AudioIconButtonView,
         val visTile: ControlIconTileView,
         val kbModeTile: ControlIconTileView,
-        val exitTile: ControlIconTileView,
         val readout: TextView,
     )
 
     private class HostStripRefs(
         val strip: LinearLayout,
-        val dot: View,
+        val icon: TabTransportIconView,
         val name: TextView,
         val roleLabel: TextView,
+        val modeBadge: TextView,
         val spkTile: AudioIconButtonView,
         val micTile: AudioIconButtonView,
         val visTile: ControlIconTileView,
         val kbTile: ControlIconTileView,
+        val lockTile: ControlIconTileView,
         val readout: TextView,
     )
 
@@ -99,132 +100,213 @@ internal class LauncherControlCenterView(
 
     init {
         orientation = VERTICAL
-        setPadding(act.dpPx(20), act.dpPx(16), act.dpPx(20), act.dpPx(16))
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor(LauncherTabColors.TAB_DECK_BG))
-            cornerRadius = act.dpPx(14).toFloat()
-            setStroke(act.dpPx(1), Color.parseColor(LauncherTabColors.TAB_DECK_BORDER))
-        }
+        setPadding(act.dpPx(20), act.dpPx(12), act.dpPx(20), act.dpPx(10))
         layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT,
-        ).apply {
-            topMargin = act.dpPx(8)
-        }
+        )
 
-        // Top status bar (40dp)
+        // Centered Global Action Toolbar (40dp)
         val topBar = LinearLayout(act).apply {
             orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(40))
         }
 
-        val leftTitleCol = LinearLayout(act).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
-        }
-        titleView = TextView(act).apply {
-            text = "Control Center"
-            textSize = 15f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
-            isSingleLine = true
-        }
-        summaryView = TextView(act).apply {
-            textSize = 12f
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-            isSingleLine = true
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = act.dpPx(10)
-            }
-        }
-        leftTitleCol.addView(titleView)
-        leftTitleCol.addView(summaryView)
-
-        // KB & Mouse routing capsule
-        routingCapsule = LinearLayout(act).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(act.dpPx(12), act.dpPx(7), act.dpPx(12), act.dpPx(7))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#15171C"))
-                cornerRadius = act.dpPx(12).toFloat()
-                setStroke(act.dpPx(1), Color.parseColor(MonochromeTokens.BORDER_SUBTLE))
-            }
+        spaceModeBtn = GlobalActionIconView(act, GlobalActionIconView.Kind.SPACE_MODE).apply {
+            layoutParams = LayoutParams(act.dpPx(GLOBAL_BTN_W_DP), act.dpPx(GLOBAL_BTN_H_DP))
             setOnClickListener {
-                if (FullSpaceSessionController.isPcvrSessionActive()) {
-                    FullSpaceSessionController.toggleVrFocusFromUi()
-                    mainHandler.post { refresh() }
-                }
+                FullSpaceSessionController.toggleSpaceMode()
+                mainHandler.post { refresh() }
             }
         }
-        val miniKb = MiniKeyboardGlyphView(act).apply {
-            layoutParams = LayoutParams(act.dpPx(14), act.dpPx(14)).apply {
-                marginEnd = act.dpPx(7)
+        stashAllBtn = GlobalActionIconView(act, GlobalActionIconView.Kind.STASH_ALL).apply {
+            layoutParams = LayoutParams(act.dpPx(GLOBAL_BTN_W_DP), act.dpPx(GLOBAL_BTN_H_DP)).apply {
+                marginStart = act.dpPx(GLOBAL_BTN_GAP_DP)
             }
-        }
-        routingSourceDot = makeDot(act, act.dpPx(8))
-        routingSourceText = TextView(act).apply {
-            setTextColor(Color.parseColor(MonochromeTokens.ACCENT_LIGHT))
-            textSize = 12f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = act.dpPx(130)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = act.dpPx(6)
-            }
-        }
-        val arrowText = TextView(act).apply {
-            text = " → "
-            setTextColor(Color.parseColor("#6B7280"))
-            textSize = 11.5f
-        }
-        routingTargetDot = makeDot(act, act.dpPx(8))
-        routingTargetText = TextView(act).apply {
-            setTextColor(Color.parseColor(MonochromeTokens.TEXT_PRIMARY))
-            textSize = 12f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = act.dpPx(130)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = act.dpPx(6)
-            }
-        }
-        routingCapsule.addView(miniKb)
-        routingCapsule.addView(routingSourceDot)
-        routingCapsule.addView(routingSourceText)
-        routingCapsule.addView(arrowText)
-        routingCapsule.addView(routingTargetDot)
-        routingCapsule.addView(routingTargetText)
-
-        all2dBtn = HeaderAll2dIconView(act).apply {
-            layoutParams = LayoutParams(act.dpPx(34), act.dpPx(34)).apply {
-                marginStart = act.dpPx(8)
-            }
-            visibility = View.GONE
             setOnClickListener {
                 FullSpaceSessionController.toggleStashMonitorsFromControlCenter()
                 mainHandler.post { refresh() }
             }
         }
+        lockAllBtn = GlobalActionIconView(act, GlobalActionIconView.Kind.LOCK_ALL).apply {
+            layoutParams = LayoutParams(act.dpPx(GLOBAL_BTN_W_DP), act.dpPx(GLOBAL_BTN_H_DP)).apply {
+                marginStart = act.dpPx(GLOBAL_BTN_GAP_DP)
+            }
+            setOnClickListener {
+                act.lockAllConnectedHosts(lastHosts)
+            }
+        }
+        masterSpkBtn = AudioIconButtonView(
+            context = act,
+            isMic = false,
+            hasActiveVolume = { AudioBridge.masterVolumePercent > 0 },
+        ).apply {
+            layoutParams = LayoutParams(act.dpPx(GLOBAL_BTN_W_DP), act.dpPx(GLOBAL_BTN_H_DP)).apply {
+                marginStart = act.dpPx(GLOBAL_BTN_GAP_DP)
+            }
+            setOnClickListener {
+                AudioBridge.toggleMasterSpeaker(act.prefs)
+                iconActive = AudioBridge.masterSpeakerOn
+                invalidate()
+                refresh()
+            }
+        }
+        masterMicBtn = AudioIconButtonView(
+            context = act,
+            isMic = true,
+            hasActiveVolume = { AudioBridge.masterMicGainPercent > 0 },
+        ).apply {
+            layoutParams = LayoutParams(act.dpPx(GLOBAL_BTN_W_DP), act.dpPx(GLOBAL_BTN_H_DP)).apply {
+                marginStart = act.dpPx(GLOBAL_BTN_GAP_DP)
+            }
+            setOnClickListener {
+                AudioBridge.toggleMasterMic(act.prefs)
+                iconActive = AudioBridge.masterMicOn
+                invalidate()
+                refresh()
+            }
+        }
 
-        topBar.addView(leftTitleCol)
-        topBar.addView(routingCapsule)
-        topBar.addView(all2dBtn)
+        topBar.addView(spaceModeBtn)
+        topBar.addView(stashAllBtn)
+        topBar.addView(lockAllBtn)
+        topBar.addView(masterSpkBtn)
+        topBar.addView(masterMicBtn)
         addView(topBar)
+
+        quickAdjustHud.bindQuickHint(
+            targetView = spaceModeBtn,
+            hintKey = { "cc_global_space" },
+            hintProvider = {
+                val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                if (FullSpaceSessionController.isFullSpaceActive) {
+                    if (ja) "ホームスペースに戻る" else "Switch to Home Space"
+                } else {
+                    if (ja) "フルスペースへ切替" else "Switch to Full Space"
+                }
+            },
+        )
+        quickAdjustHud.bindQuickHint(
+            targetView = stashAllBtn,
+            hintKey = { "cc_global_stash" },
+            hintProvider = {
+                val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                val hasOpen = FullSpaceSessionController.hasAnyOpen2dStreams()
+                val anyVisible = FullSpaceSessionController.hasAnyVisible2dHost()
+                when {
+                    !hasOpen -> if (ja) "表示中の2D画面なし" else "No open 2D screens"
+                    anyVisible -> if (ja) "全画面を退避" else "Stash all screens"
+                    else -> if (ja) "全画面を復旧" else "Restore all screens"
+                }
+            },
+        )
+        quickAdjustHud.bindQuickHint(
+            targetView = lockAllBtn,
+            hintKey = { "cc_global_lock" },
+            hintProvider = {
+                val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                val connected = lastHosts.filter {
+                    act.isHostSessionConnected(it.hostKey, it.ip) && it.token.isNotEmpty()
+                }
+                when {
+                    connected.isEmpty() -> if (ja) "接続中のPCなし" else "No connected PCs"
+                    connected.all { StreamWindowRegistry.isHostSecureDesktopActive(it.hostKey) } ->
+                        if (ja) "すべてロック中 — タップでロック画面を表示" else "All locked — tap to show lock screen"
+                    else -> if (ja) "接続中の全PCをロック" else "Lock all connected PCs"
+                }
+            },
+        )
+        quickAdjustHud.bindQuickControl(
+            targetView = masterSpkBtn,
+            settingKey = { "cc_master_vol" },
+            labelProvider = {
+                if (AppI18n.resolvedCode(act).startsWith("ja")) "マスター音量" else "Master Volume"
+            },
+            minProvider = { 0 },
+            maxProvider = { 200 },
+            stepProvider = { 5 },
+            refProvider = { 100 },
+            meterProvider = { { AudioBridge.getMasterSpeakerMeterLevel() } },
+            formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
+            hintProvider = {
+                val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                if (AudioBridge.isMasterSpeakerActive) {
+                    if (ja) "タップでマスター消音（全端末）" else "Tap to mute master (all PCs)"
+                } else {
+                    if (ja) "タップでマスター音量 ON（全端末）" else "Tap to unmute master (all PCs)"
+                }
+            },
+            getCurrentValue = {
+                if (!AudioBridge.masterSpeakerOn) 0 else AudioBridge.masterVolumePercent
+            },
+            onApplyValue = { _, nextPct, persist ->
+                val clamped = nextPct.coerceIn(0, 200)
+                AudioBridge.setMasterVolumePercent(clamped, notify = true)
+                if (persist) {
+                    act.prefs.edit().putInt("audio_master_volume_pct", clamped).apply()
+                }
+                if (clamped == 0 && persist && AudioBridge.masterSpeakerOn) {
+                    AudioBridge.setMasterSpeakerOn(false, notify = true)
+                    act.prefs.edit().putBoolean("audio_master_speaker_on", false).apply()
+                } else if (clamped > 0 && !AudioBridge.masterSpeakerOn) {
+                    AudioBridge.setMasterSpeakerOn(true, notify = true)
+                    act.prefs.edit().putBoolean("audio_master_speaker_on", true).apply()
+                }
+                masterSpkBtn.iconActive = AudioBridge.masterSpeakerOn
+                masterSpkBtn.invalidate()
+            },
+        )
+        quickAdjustHud.bindQuickControl(
+            targetView = masterMicBtn,
+            settingKey = { "cc_master_mic" },
+            labelProvider = {
+                if (AppI18n.resolvedCode(act).startsWith("ja")) "マスターマイク" else "Master Mic"
+            },
+            minProvider = { 0 },
+            maxProvider = { 200 },
+            stepProvider = { 5 },
+            refProvider = { 100 },
+            meterProvider = { { AudioBridge.getMasterMicMeterLevel() } },
+            formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
+            hintProvider = {
+                val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                if (AudioBridge.isMasterMicActive) {
+                    if (ja) "タップでマスターマイク OFF（全端末）" else "Tap to mute master mic (all PCs)"
+                } else {
+                    if (ja) "タップでマスターマイク ON（全端末）" else "Tap to unmute master mic (all PCs)"
+                }
+            },
+            getCurrentValue = {
+                if (!AudioBridge.masterMicOn) 0 else AudioBridge.masterMicGainPercent
+            },
+            onApplyValue = { _, nextPct, persist ->
+                val clamped = nextPct.coerceIn(0, 200)
+                AudioBridge.setMasterMicGainPercent(clamped, notify = true)
+                if (persist) {
+                    act.prefs.edit().putInt("audio_master_mic_gain_pct", clamped).apply()
+                }
+                if (clamped == 0 && persist && AudioBridge.masterMicOn) {
+                    AudioBridge.setMasterMicOn(false, notify = true)
+                    act.prefs.edit().putBoolean("audio_master_mic_on", false).apply()
+                } else if (clamped > 0 && !AudioBridge.masterMicOn) {
+                    AudioBridge.setMasterMicOn(true, notify = true)
+                    act.prefs.edit().putBoolean("audio_master_mic_on", true).apply()
+                }
+                masterMicBtn.iconActive = AudioBridge.masterMicOn
+                masterMicBtn.invalidate()
+            },
+        )
 
         // Hairline divider
         addView(View(act).apply {
             setBackgroundColor(Color.parseColor("#2B2E36"))
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(1)).apply {
-                topMargin = act.dpPx(12)
+                topMargin = act.dpPx(10)
             }
         })
 
-        // Channel-strip stage + open 68dp bottom air space for Home's QuickAdjustHudOverlay
+        // Channel-strip stage + open 56dp bottom air space for Home's QuickAdjustHudOverlay
         val stageCol = LinearLayout(act).apply {
             orientation = VERTICAL
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
@@ -252,12 +334,13 @@ internal class LauncherControlCenterView(
         addView(stageCol)
     }
 
-    fun isTouchInsideRoutingCapsule(rawX: Float, rawY: Float): Boolean {
-        if (visibility != View.VISIBLE || !routingCapsule.isShown) return false
+    fun isTouchInsideVrStrip(rawX: Float, rawY: Float): Boolean {
+        val strip = vrStripRefs?.strip ?: return false
+        if (visibility != View.VISIBLE || !strip.isShown) return false
         val loc = IntArray(2)
-        routingCapsule.getLocationOnScreen(loc)
-        return rawX >= loc[0] && rawX <= loc[0] + routingCapsule.width &&
-            rawY >= loc[1] && rawY <= loc[1] + routingCapsule.height
+        strip.getLocationOnScreen(loc)
+        return rawX >= loc[0] && rawX <= loc[0] + strip.width &&
+            rawY >= loc[1] && rawY <= loc[1] + strip.height
     }
 
     fun setActive(isActive: Boolean) {
@@ -282,39 +365,70 @@ internal class LauncherControlCenterView(
         val isJa = AppI18n.resolvedCode(act).startsWith("ja")
         val inFull = FullSpaceSessionController.isFullSpaceActive
         val vrActive = inFull && FullSpaceSessionController.isPcvrSessionActive()
+        val showVrCard = vrActive || FullSpaceSessionController.hasDetectedOrActiveVrSpace()
         val vrFocused = vrActive && FullSpaceSessionController.isVrFocusedForControlCenter()
         val vrTextMode = vrActive && FullSpaceSessionController.isVrTextModeForControlCenter()
-        val all2dShown = FullSpaceSessionController.isAll2dShownForControlCenter()
+        val hasAnyOpen2d = FullSpaceSessionController.hasAnyOpen2dStreams()
+        val any2dVisible = FullSpaceSessionController.hasAnyVisible2dHost()
 
-        val hosts = collectHosts(vrActive)
-        titleView.text = if (isJa) "コントロールセンター" else "Control Center"
-        summaryView.text = buildString {
-            append("${hosts.size} PC")
-            if (hosts.size != 1 && !isJa) append('s')
-            if (vrActive) append("  •  VR")
+        val hosts = collectHosts(showVrCard)
+        lastHosts = hosts
+        val connectedLockable = hosts.filter {
+            act.isHostSessionConnected(it.hostKey, it.ip) && it.token.isNotEmpty()
         }
+        val anyConnectedLockable = connectedLockable.isNotEmpty()
+        val allConnectedLocked = anyConnectedLockable &&
+            connectedLockable.all { StreamWindowRegistry.isHostSecureDesktopActive(it.hostKey) }
 
-        all2dBtn.visibility = if (inFull) View.VISIBLE else View.GONE
-        if (inFull) {
-            all2dBtn.isActiveState = all2dShown
-            all2dBtn.contentDescription = if (isJa) {
-                if (all2dShown) "2D画面を隠す" else "2D画面を表示"
-            } else {
-                if (all2dShown) "Hide all 2D monitors" else "Show all 2D monitors"
-            }
+        val spaceLabel = if (isJa) "フルスペース / ホームスペース切替" else "Toggle Full Space / Home Space"
+        spaceModeBtn.activeState = inFull
+        spaceModeBtn.dimmedDisabled = false
+        spaceModeBtn.isEnabled = true
+        spaceModeBtn.contentDescription = spaceLabel
+
+        val stashLabel = when {
+            !hasAnyOpen2d -> if (isJa) "表示中の画面なし" else "No open screens"
+            any2dVisible -> if (isJa) "全画面を退避" else "Stash all screens"
+            else -> if (isJa) "全画面を復旧" else "Restore all screens"
         }
+        stashAllBtn.activeState = hasAnyOpen2d && any2dVisible
+        stashAllBtn.dimmedDisabled = !hasAnyOpen2d
+        stashAllBtn.isEnabled = hasAnyOpen2d
+        stashAllBtn.contentDescription = stashLabel
 
-        val (srcColor, srcLabel) = resolveKbSource(isJa)
-        val (dstColor, dstLabel, dstHostKey) = resolveKbTarget(isJa, vrActive, vrFocused, vrTextMode)
-        applyDotColor(routingSourceDot, srcColor)
-        routingSourceText.text = srcLabel
-        applyDotColor(routingTargetDot, dstColor)
-        routingTargetText.text = dstLabel
-        routingCapsule.isClickable = vrActive
-        routingCapsule.isFocusable = vrActive
+        val lockAllLabel = when {
+            !anyConnectedLockable -> if (isJa) "接続中のPCなし" else "No connected PCs"
+            allConnectedLocked -> if (isJa) "ロック画面を表示" else "Show lock screen"
+            else -> if (isJa) "接続中の全PCをロック" else "Lock all connected PCs"
+        }
+        lockAllBtn.activeState = false
+        lockAllBtn.lockedAccent = allConnectedLocked
+        lockAllBtn.dimmedDisabled = !anyConnectedLockable
+        lockAllBtn.isEnabled = anyConnectedLockable
+        lockAllBtn.contentDescription = lockAllLabel
+
+        val masterActive = AudioBridge.isMasterSpeakerActive
+        masterSpkBtn.iconActive = AudioBridge.masterSpeakerOn
+        masterSpkBtn.contentDescription = if (masterActive) {
+            if (isJa) "マスター音量 ON (${AudioBridge.masterVolumePercent}%)" else "Master Volume ON (${AudioBridge.masterVolumePercent}%)"
+        } else {
+            if (isJa) "マスター音量 OFF (消音)" else "Master Volume OFF (Muted)"
+        }
+        masterSpkBtn.invalidate()
+
+        val masterMicActive = AudioBridge.isMasterMicActive
+        masterMicBtn.iconActive = AudioBridge.masterMicOn
+        masterMicBtn.contentDescription = if (masterMicActive) {
+            if (isJa) "マスターマイク ON (${AudioBridge.masterMicGainPercent}%)" else "Master Mic ON (${AudioBridge.masterMicGainPercent}%)"
+        } else {
+            if (isJa) "マスターマイク OFF (消音)" else "Master Mic OFF (Muted)"
+        }
+        masterMicBtn.invalidate()
+
+        val dstHostKey = resolveFocused2dHostKey(vrActive, vrFocused)
 
         val sig = buildString {
-            append(if (vrActive) "vr=1;" else "vr=0;")
+            append(if (showVrCard) "vr=1;" else "vr=0;")
             append(if (isJa) "ja;" else "en;")
             for (h in hosts) {
                 append(h.hostKey).append('|').append(if (h.isVrHost) '1' else '0').append(',')
@@ -322,7 +436,7 @@ internal class LauncherControlCenterView(
         }
         if (sig != lastStructureSig) {
             lastStructureSig = sig
-            rebuildStrips(isJa, vrActive, hosts)
+            rebuildStrips(isJa, showVrCard, hosts)
         }
 
         val kbSourceHostId = if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly) {
@@ -335,22 +449,76 @@ internal class LauncherControlCenterView(
 
         for (host in hosts) {
             val refs = hostStripRefs[host.hostKey] ?: continue
-            val accent = HostColorStore.colorIntForHost(act, host.hostKey)
+            val isConnected = act.isHostSessionConnected(host.hostKey, host.ip)
+            val hasOpenStreams = FullSpaceSessionController.hasOpen2dStreamsForHost(host.hostKey)
+            val assignedAccent = HostColorStore.colorIntForHost(act, host.hostKey)
+            val displayIconColor = if (isConnected) {
+                assignedAccent
+            } else {
+                Color.parseColor(LauncherTabColors.HOST_READY_ICON_HEX)
+            }
             val isTarget = dstHostKey.isNotEmpty() && dstHostKey == host.hostKey
             val isSource = kbSourceHostId.isNotEmpty() && kbSourceHostId == host.hostKey
-            applyDotColor(refs.dot, accent)
+            val hostHidden = FullSpaceSessionController.isHostHidden(host.hostKey)
+            val isLocked = isConnected && StreamWindowRegistry.isHostSecureDesktopActive(host.hostKey)
+            refs.icon.transportKind = if (host.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI
+            refs.icon.iconColor = displayIconColor
             refs.name.text = host.hostName.ifBlank { host.ip }
+            refs.name.setTextColor(
+                Color.parseColor(
+                    if (isConnected) MonochromeTokens.TEXT_PRIMARY
+                    else LauncherTabColors.HOST_READY_TEXT_HEX
+                )
+            )
             refs.roleLabel.text = when {
+                !isConnected -> {
+                    if (host.token.isEmpty()) (if (isJa) "未ペアリング" else "Unpaired")
+                    else (if (isJa) "接続可能" else "Ready")
+                }
+                isLocked -> if (isJa) "ロック中" else "Locked"
+                hasOpenStreams && hostHidden -> if (isJa) "退避中" else "Stashed"
                 isSource && isTarget -> if (isJa) "KB元 / 操作先" else "KB / Active"
                 isSource -> if (isJa) "KB 入力元" else "KB Source"
                 isTarget -> if (isJa) "操作先" else "Active"
                 else -> "2D"
             }
             refs.roleLabel.setTextColor(
-                if (isTarget) Color.parseColor(MonochromeTokens.TEXT_PRIMARY)
-                else Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
+                Color.parseColor(
+                    when {
+                        isLocked -> COLOR_LOCKED_AMBER
+                        isConnected && isTarget -> MonochromeTokens.TEXT_PRIMARY
+                        isConnected -> MonochromeTokens.TEXT_SECONDARY
+                        else -> LauncherTabColors.HOST_READY_ICON_HEX
+                    }
+                )
             )
-            styleStripCard(refs.strip, if (isTarget) accentWithAlpha(accent, 0xB8) else null, isTarget)
+            if (!isConnected) {
+                refs.modeBadge.visibility = View.GONE
+            } else {
+                val openMon = StreamWindowRegistry.openMonitorCountForHost(host.hostKey)
+                val openApp = StreamWindowRegistry.openAppWindowCountForHost(host.hostKey)
+                val stageMode = act.resolveStageModeForHost(host.hostKey)
+                val badgeText = when {
+                    openApp > 0 && openMon == 0 -> "App"
+                    openMon > 0 && openApp == 0 -> "Monitor"
+                    openMon > 0 && openApp > 0 -> "Mon+App"
+                    stageMode == "apps" -> "App"
+                    else -> "Monitor"
+                }
+                val hasActiveStream = (openMon + openApp) > 0
+                refs.modeBadge.text = badgeText
+                refs.modeBadge.setTextColor(Color.parseColor(if (hasActiveStream) "#D6DCE8" else "#9CA3B2"))
+                (refs.modeBadge.background as? GradientDrawable)?.setStroke(
+                    act.dpPx(1),
+                    Color.parseColor(if (hasActiveStream) "#444B5C" else "#343946"),
+                )
+                refs.modeBadge.visibility = View.VISIBLE
+            }
+            styleStripCard(
+                refs.strip,
+                if (isConnected && isTarget) accentWithAlpha(assignedAccent, 0xB8) else null,
+                isConnected && isTarget,
+            )
 
             val spkOn = AudioBridge.isSpeakerOn(host.hostKey)
             val volPct = AudioBridge.getVolumePercent(host.hostKey).coerceIn(0, 200)
@@ -359,49 +527,96 @@ internal class LauncherControlCenterView(
             refs.micTile.iconActive = AudioBridge.isMicOn(host.hostKey)
             refs.micTile.invalidate()
 
-            val hostHidden = FullSpaceSessionController.isHostHidden(host.hostKey)
             val opa = FullSpaceSessionController.getHostOpacity(host.hostKey, act).coerceIn(0.05f, 1.0f)
             val opaPct = (((opa * 100f).roundToInt() / 5) * 5).coerceIn(5, 100)
-            refs.visTile.activeState = !hostHidden
-            refs.visTile.microLabel = if (hostHidden || opaPct >= 95) "" else "${opaPct}%"
+            if (!isConnected || !hasOpenStreams) {
+                refs.visTile.activeState = false
+                refs.visTile.microLabel = ""
+                refs.visTile.dimmedDisabled = true
+                refs.visTile.isEnabled = false
+            } else {
+                refs.visTile.activeState = !hostHidden
+                refs.visTile.microLabel = if (hostHidden || opaPct >= 95) "" else "${opaPct}%"
+                refs.visTile.dimmedDisabled = false
+                refs.visTile.isEnabled = true
+            }
 
             refs.kbTile.activeState = isSource
             refs.kbTile.dimmedDisabled = !canToggleKb && !isSource
             refs.kbTile.isEnabled = canToggleKb || isSource
 
-            val spkReadout = if (spkOn && volPct > 0) "$volPct%" else if (isJa) "消音" else "Mute"
-            val visReadout = if (hostHidden) (if (isJa) "非表示" else "Hidden") else "${opaPct}%"
-            refs.readout.text = "$spkReadout  •  $visReadout"
+            val canLockHere = isConnected && host.token.isNotEmpty()
+            refs.lockTile.activeState = false
+            refs.lockTile.lockedAccent = isLocked
+            refs.lockTile.dimmedDisabled = !canLockHere
+            refs.lockTile.isEnabled = canLockHere
+            refs.lockTile.contentDescription = if (isLocked) {
+                if (isJa) "ロック画面を表示" else "Show lock screen"
+            } else {
+                AppI18n.s(act).sidebarLockPcBtn
+            }
+
+            if (!isConnected) {
+                refs.readout.text = "—"
+            } else {
+                val spkReadout = if (spkOn && volPct > 0) "$volPct%" else if (isJa) "消音" else "Mute"
+                val visReadout = when {
+                    !hasOpenStreams -> "—"
+                    hostHidden -> if (isJa) "退避中" else "Stashed"
+                    else -> "${opaPct}%"
+                }
+                refs.readout.text = "$spkReadout  •  $visReadout"
+            }
         }
 
-        if (vrActive) {
+        if (showVrCard) {
             vrStripRefs?.let { refs ->
                 val vrEndpoint = FullSpaceSessionController.getVrHostEndpointForControlCenter()
                 val hostTag = vrEndpoint?.hostName?.takeIf { it.isNotBlank() }
-                refs.subLabel.text = when {
-                    !hostTag.isNullOrBlank() -> hostTag
-                    vrTextMode -> if (isJa) "文字入力" else "Type"
-                    else -> if (isJa) "操作" else "Move"
+                refs.subLabel.text = if (vrActive) {
+                    when {
+                        !hostTag.isNullOrBlank() -> hostTag
+                        vrTextMode -> if (isJa) "文字入力" else "Type"
+                        else -> if (isJa) "操作" else "Move"
+                    }
+                } else {
+                    when {
+                        !hostTag.isNullOrBlank() -> if (isJa) "$hostTag • 待機中" else "$hostTag • Ready"
+                        else -> if (isJa) "待機中" else "Ready"
+                    }
                 }
-                styleStripCard(refs.strip, if (vrFocused) Color.parseColor("#B838BDF8") else null, vrFocused)
+                styleStripCard(refs.strip, if (vrActive && vrFocused) Color.parseColor("#B838BDF8") else null, vrActive && vrFocused)
 
                 val vrHk = vrEndpoint?.hostKey.orEmpty()
-                val vrMicActive = !MonitorControlPrefs.isPcvrMicMuted(act) &&
+                val vrMicActive = vrActive && !MonitorControlPrefs.isPcvrMicMuted(act) &&
                     (vrHk.isEmpty() || AudioBridge.isMicOn(vrHk))
                 refs.micTile.iconActive = vrMicActive
+                refs.micTile.isEnabled = vrActive
+                refs.micTile.alpha = if (vrActive) 1.0f else 0.45f
                 refs.micTile.invalidate()
 
-                val vrHidden = FullSpaceSessionController.isVrVisualHiddenForControlCenter()
+                val vrHidden = !vrActive || FullSpaceSessionController.isVrVisualHiddenForControlCenter()
                 val lum = MonitorControlPrefs.getPcvrLuminance(act).coerceIn(0.05f, 1.0f)
                 val lumPct = (((lum * 100f).roundToInt() / 5) * 5).coerceIn(5, 100)
                 refs.visTile.activeState = !vrHidden
+                refs.visTile.dimmedDisabled = false
+                refs.visTile.isEnabled = true
                 refs.visTile.microLabel = if (vrHidden || lumPct >= 95) "" else "${lumPct}%"
 
-                refs.kbModeTile.activeState = vrTextMode
-                refs.kbModeTile.microLabel = if (vrTextMode) {
-                    if (isJa) "文字" else "Type"
+                if (vrActive) {
+                    refs.kbModeTile.dimmedDisabled = false
+                    refs.kbModeTile.isEnabled = true
+                    refs.kbModeTile.activeState = vrTextMode
+                    refs.kbModeTile.microLabel = if (vrTextMode) {
+                        if (isJa) "文字" else "Type"
+                    } else {
+                        if (isJa) "操作" else "Move"
+                    }
                 } else {
-                    if (isJa) "操作" else "Move"
+                    refs.kbModeTile.dimmedDisabled = true
+                    refs.kbModeTile.isEnabled = false
+                    refs.kbModeTile.activeState = false
+                    refs.kbModeTile.microLabel = if (isJa) "操作" else "Move"
                 }
                 refreshVrReadout(isJa)
             }
@@ -491,7 +706,7 @@ internal class LauncherControlCenterView(
             for ((idx, host) in hosts.withIndex()) {
                 val strip = LinearLayout(act).apply {
                     orientation = VERTICAL
-                    setPadding(act.dpPx(14), act.dpPx(14), act.dpPx(14), act.dpPx(12))
+                    setPadding(act.dpPx(14), act.dpPx(12), act.dpPx(14), act.dpPx(10))
                     layoutParams = LayoutParams(act.dpPx(STRIP_W_DP), act.dpPx(STRIP_H_DP)).apply {
                         if (idx > 0) marginStart = act.dpPx(STRIP_GAP_DP)
                     }
@@ -503,8 +718,12 @@ internal class LauncherControlCenterView(
                     gravity = Gravity.CENTER_VERTICAL
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(20))
                 }
-                val dot = makeDot(act, act.dpPx(9)).also {
-                    applyDotColor(it, HostColorStore.colorIntForHost(act, host.hostKey))
+                val icon = TabTransportIconView(
+                    act,
+                    if (host.isUsbWired) TabTransportKind.USB else TabTransportKind.WIFI,
+                    Color.parseColor(LauncherTabColors.HOST_READY_ICON_HEX),
+                ).apply {
+                    layoutParams = LayoutParams(act.dpPx(15), act.dpPx(15))
                 }
                 val name = TextView(act).apply {
                     text = host.hostName.ifBlank { host.ip }
@@ -517,25 +736,48 @@ internal class LauncherControlCenterView(
                         marginStart = act.dpPx(7)
                     }
                 }
-                topRow.addView(dot)
+                topRow.addView(icon)
                 topRow.addView(name)
 
+                val metaRow = LinearLayout(act).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(18)).apply {
+                        topMargin = act.dpPx(3)
+                    }
+                }
                 val roleLabel = TextView(act).apply {
                     text = "2D"
                     setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
                     textSize = 11f
                     isSingleLine = true
                     ellipsize = TextUtils.TruncateAt.END
-                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(16)).apply {
-                        topMargin = act.dpPx(3)
-                    }
+                    layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
                 }
+                val modeBadge = TextView(act).apply {
+                    textSize = 9.5f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(Color.parseColor("#9CA3B2"))
+                    isSingleLine = true
+                    setPadding(act.dpPx(5), act.dpPx(1), act.dpPx(5), act.dpPx(1))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#20232B"))
+                        cornerRadius = act.dpPx(5).toFloat()
+                        setStroke(act.dpPx(1), Color.parseColor("#343946"))
+                    }
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = act.dpPx(6)
+                    }
+                    visibility = View.GONE
+                }
+                metaRow.addView(roleLabel)
+                metaRow.addView(modeBadge)
 
-                // 2x2 icon tile grid (68x60dp, 12dp gap)
+                // 2x2 icon tile grid (68x56dp, 10dp gap) + full-width lock tile (38dp)
                 val gridRow1 = LinearLayout(act).apply {
                     orientation = HORIZONTAL
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = act.dpPx(14)
+                        topMargin = act.dpPx(10)
                     }
                 }
                 val gridRow2 = LinearLayout(act).apply {
@@ -564,7 +806,7 @@ internal class LauncherControlCenterView(
                     setOnClickListener { toggleHostMic(host) }
                 }
                 val visTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.VISIBILITY).apply {
-                    contentDescription = if (isJa) "表示 / 非表示" else "Show / Hide"
+                    contentDescription = if (isJa) "退避 / 復旧" else "Stash / Restore"
                     layoutParams = tileLayoutParams(addStartMargin = false)
                     setOnClickListener {
                         val curHidden = FullSpaceSessionController.isHostHidden(host.hostKey)
@@ -586,6 +828,19 @@ internal class LauncherControlCenterView(
                         mainHandler.post { refresh() }
                     }
                 }
+                val lockTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.LOCK).apply {
+                    contentDescription = s.sidebarLockPcBtn
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(38)).apply {
+                        topMargin = act.dpPx(TILE_GAP_DP)
+                    }
+                    setOnClickListener {
+                        if (StreamWindowRegistry.isHostSecureDesktopActive(host.hostKey)) {
+                            act.bringOrOpenLockScreenForHost(host)
+                        } else {
+                            act.lockHostPc(host.hostKey, host.hostName, host.ip, host.port, host.token, host.isUsbWired)
+                        }
+                    }
+                }
 
                 val readout = TextView(act).apply {
                     textSize = 11f
@@ -593,7 +848,7 @@ internal class LauncherControlCenterView(
                     gravity = Gravity.CENTER
                     isSingleLine = true
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = act.dpPx(14)
+                        topMargin = act.dpPx(8)
                     }
                 }
 
@@ -607,6 +862,14 @@ internal class LauncherControlCenterView(
                     refProvider = { 100 },
                     meterProvider = { { AudioBridge.getSpeakerMeterLevel(host.hostKey) } },
                     formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
+                    hintProvider = {
+                        val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                        if (AudioBridge.isSpeakerOn(host.hostKey)) {
+                            if (ja) "タップでスピーカー OFF" else "Tap to mute speaker"
+                        } else {
+                            if (ja) "タップでスピーカー ON" else "Tap to enable speaker"
+                        }
+                    },
                     getCurrentValue = {
                         if (!AudioBridge.isSpeakerOn(host.hostKey)) 0 else AudioBridge.getVolumePercent(host.hostKey)
                     },
@@ -635,6 +898,14 @@ internal class LauncherControlCenterView(
                     refProvider = { 100 },
                     meterProvider = { { AudioBridge.getMicMeterLevel(host.hostKey) } },
                     formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
+                    hintProvider = {
+                        val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                        if (AudioBridge.isMicOn(host.hostKey)) {
+                            if (ja) "タップでマイク OFF" else "Tap to mute mic"
+                        } else {
+                            if (ja) "タップでマイク ON" else "Tap to enable mic"
+                        }
+                    },
                     getCurrentValue = {
                         if (!AudioBridge.isMicOn(host.hostKey)) 0 else AudioBridge.getMicGainPercent(host.hostKey)
                     },
@@ -680,6 +951,18 @@ internal class LauncherControlCenterView(
                     stepProvider = { 5 },
                     refProvider = { 100 },
                     formatValue = { v -> if (v <= 0) (if (isJa) "非表示" else "Hidden") else "${v}%" },
+                    hintProvider = {
+                        val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                        val conn = act.isHostSessionConnected(host.hostKey, host.ip)
+                        val hasOpen = FullSpaceSessionController.hasOpen2dStreamsForHost(host.hostKey)
+                        when {
+                            !conn -> if (ja) "PC未接続" else "PC disconnected"
+                            !hasOpen -> if (ja) "表示中の画面なし" else "No open screens"
+                            FullSpaceSessionController.isHostHidden(host.hostKey) ->
+                                if (ja) "タップで復旧" else "Tap to restore"
+                            else -> if (ja) "タップで退避" else "Tap to stash"
+                        }
+                    },
                     getCurrentValue = {
                         if (FullSpaceSessionController.isHostHidden(host.hostKey)) 0
                         else (FullSpaceSessionController.getHostOpacity(host.hostKey, act) * 100f)
@@ -715,16 +998,63 @@ internal class LauncherControlCenterView(
                 )
                 quickAdjustHud.bindQuickControl(
                     targetView = kbTile,
-                    settingKey = { "cc_mouse_${host.hostKey}" },
-                    labelProvider = { AppI18n.s(act).pcKbMouseSpeedTitle },
+                    settingKey = { ev ->
+                        if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) "wheel_speed" else "mouse_speed"
+                    },
+                    labelProvider = { ev ->
+                        val st = AppI18n.s(act)
+                        if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) st.pcKbWheelSpeedTitle else st.pcKbMouseSpeedTitle
+                    },
                     minProvider = { 25 },
-                    maxProvider = { 300 },
+                    maxProvider = { ev ->
+                        if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) 250 else 300
+                    },
                     stepProvider = { 5 },
                     refProvider = { 100 },
-                    getCurrentValue = { PcKeyboardBridge.getMouseSpeedPct(act) },
-                    onApplyValue = { _, nextPct, persist ->
-                        val curW = PcKeyboardBridge.getWheelSpeedPct(act)
-                        PcKeyboardBridge.setSensitivityPrefs(act, nextPct, curW, persist = persist)
+                    formatValue = { it.toString() + "%" },
+                    hintProvider = { ev ->
+                        val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                        val isSrc = PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly &&
+                            PcKeyboardBridge.currentHostId == host.hostKey
+                        val canToggle = XrDeveloperModeHelper.isDeveloperOptionsEnabled(act) || PcKeyboardBridge.isRunning
+                        when {
+                            !canToggle && !isSrc -> if (ja) "開発者向けオプションを有効にしてください" else "Enable Developer Options for KB/Mouse share"
+                            isSrc -> if (ja) "タップでKB/マウス共有を停止" else "Tap to stop KB/Mouse share"
+                            ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0 ->
+                                if (ja) "ホイール速度を調整（Shift）" else "Adjust scroll wheel speed (Shift)"
+                            else -> if (ja) "タップでKB/マウス共有を開始（Shiftでホイール速度）" else "Tap to start KB/Mouse share (Shift: wheel speed)"
+                        }
+                    },
+                    getCurrentValue = { ev ->
+                        if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) {
+                            PcKeyboardBridge.getWheelSpeedPct(act)
+                        } else {
+                            PcKeyboardBridge.getMouseSpeedPct(act)
+                        }
+                    },
+                    onApplyValue = { ev, nextPct, persist ->
+                        if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) {
+                            val curM = PcKeyboardBridge.getMouseSpeedPct(act)
+                            PcKeyboardBridge.setSensitivityPrefs(act, curM, nextPct, persist = persist)
+                        } else {
+                            val curW = PcKeyboardBridge.getWheelSpeedPct(act)
+                            PcKeyboardBridge.setSensitivityPrefs(act, nextPct, curW, persist = persist)
+                        }
+                    },
+                )
+
+                quickAdjustHud.bindQuickHint(
+                    targetView = lockTile,
+                    hintKey = { "cc_lock_${host.hostKey}" },
+                    hintProvider = {
+                        val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                        val conn = act.isHostSessionConnected(host.hostKey, host.ip) && host.token.isNotEmpty()
+                        when {
+                            !conn -> if (ja) "PC未接続" else "PC disconnected"
+                            StreamWindowRegistry.isHostSecureDesktopActive(host.hostKey) ->
+                                if (ja) "ロック中 — タップでロック画面を表示" else "Locked — tap to show lock screen"
+                            else -> if (ja) "タップでPCをロック" else "Tap to lock PC"
+                        }
                     },
                 )
 
@@ -734,12 +1064,13 @@ internal class LauncherControlCenterView(
                 gridRow2.addView(kbTile)
 
                 strip.addView(topRow)
-                strip.addView(roleLabel)
+                strip.addView(metaRow)
                 strip.addView(gridRow1)
                 strip.addView(gridRow2)
+                strip.addView(lockTile)
                 strip.addView(readout)
                 stripsRow.addView(strip)
-                hostStripRefs[host.hostKey] = HostStripRefs(strip, dot, name, roleLabel, spkTile, micTile, visTile, kbTile, readout)
+                hostStripRefs[host.hostKey] = HostStripRefs(strip, icon, name, roleLabel, modeBadge, spkTile, micTile, visTile, kbTile, lockTile, readout)
             }
         }
 
@@ -756,7 +1087,7 @@ internal class LauncherControlCenterView(
 
             val vrStrip = LinearLayout(act).apply {
                 orientation = VERTICAL
-                setPadding(act.dpPx(14), act.dpPx(14), act.dpPx(14), act.dpPx(12))
+                setPadding(act.dpPx(14), act.dpPx(12), act.dpPx(14), act.dpPx(10))
                 layoutParams = LayoutParams(act.dpPx(STRIP_W_DP), act.dpPx(STRIP_H_DP))
             }
             styleStripCard(vrStrip, null, false)
@@ -764,10 +1095,20 @@ internal class LauncherControlCenterView(
             val topRow = LinearLayout(act).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, act.dpPx(20))
+                setOnClickListener {
+                    if (FullSpaceSessionController.isPcvrSessionActive()) {
+                        FullSpaceSessionController.toggleVrFocusFromUi()
+                    } else {
+                        FullSpaceSessionController.startDetectedPcvrSession()
+                    }
+                    mainHandler.post { refresh() }
+                }
             }
-            val vrDot = makeDot(act, act.dpPx(9)).also {
-                applyDotColor(it, Color.parseColor(COLOR_VR_CYAN))
+            val vrIcon = VrVisorIconView(act, Color.parseColor(COLOR_VR_CYAN)).apply {
+                layoutParams = LayoutParams(act.dpPx(16), act.dpPx(16))
             }
             val vrTitle = TextView(act).apply {
                 text = if (isJa) "VR 空間" else "VR"
@@ -779,7 +1120,7 @@ internal class LauncherControlCenterView(
                     marginStart = act.dpPx(7)
                 }
             }
-            topRow.addView(vrDot)
+            topRow.addView(vrIcon)
             topRow.addView(vrTitle)
 
             val subLabel = TextView(act).apply {
@@ -795,7 +1136,7 @@ internal class LauncherControlCenterView(
             val gridRow1 = LinearLayout(act).apply {
                 orientation = HORIZONTAL
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = act.dpPx(14)
+                    topMargin = act.dpPx(10)
                 }
             }
             val gridRow2 = LinearLayout(act).apply {
@@ -816,6 +1157,7 @@ internal class LauncherControlCenterView(
                 contentDescription = if (isJa) "VR マイク" else "VR Mic"
                 layoutParams = tileLayoutParams(addStartMargin = true)
                 setOnClickListener {
+                    if (!FullSpaceSessionController.isPcvrSessionActive()) return@setOnClickListener
                     val vrEp = FullSpaceSessionController.getVrHostEndpointForControlCenter()
                     val hk = vrEp?.hostKey.orEmpty()
                     val currentlyActive = !MonitorControlPrefs.isPcvrMicMuted(act) &&
@@ -835,32 +1177,23 @@ internal class LauncherControlCenterView(
                 }
             }
             val vrVisTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.VISIBILITY).apply {
-                contentDescription = if (isJa) "VR 表示 / 非表示" else "VR Show / Hide"
+                contentDescription = if (isJa) "VR 開始 / 停止・明るさ" else "VR Start / Stop & Opacity"
                 layoutParams = tileLayoutParams(addStartMargin = false)
                 setOnClickListener {
-                    val curHidden = FullSpaceSessionController.isVrVisualHiddenForControlCenter()
-                    val restoredFull = FullSpaceSessionController.setVrVisualHiddenFromControlCenter(
-                        hidden = !curHidden,
-                        zeroedBySlider = false,
-                        restoreLuminanceIfZeroed = true,
-                    )
-                    if (restoredFull) scheduleVrLumSync(1.0f)
+                    if (FullSpaceSessionController.isPcvrSessionActive()) {
+                        FullSpaceSessionController.stopPcvrSession(zeroedBySlider = false)
+                    } else {
+                        FullSpaceSessionController.startDetectedPcvrSession()
+                    }
                     refresh()
                 }
             }
             val vrKbModeTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.VR_KB_MODE).apply {
                 contentDescription = if (isJa) "VR キーボードモード" else "VR Keyboard Mode"
-                layoutParams = tileLayoutParams(addStartMargin = true)
-                setOnClickListener {
-                    FullSpaceSessionController.toggleVrTextModeFromInput()
-                    mainHandler.post { refresh() }
-                }
-            }
-            val vrExitTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.EXIT_VR).apply {
-                contentDescription = if (isJa) "VR 終了" else "Exit VR"
                 layoutParams = tileLayoutParams(addStartMargin = false)
                 setOnClickListener {
-                    FullSpaceSessionController.stopPcvrSession()
+                    if (!FullSpaceSessionController.isPcvrSessionActive()) return@setOnClickListener
+                    FullSpaceSessionController.toggleVrTextModeFromInput()
                     mainHandler.post { refresh() }
                 }
             }
@@ -870,7 +1203,7 @@ internal class LauncherControlCenterView(
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = act.dpPx(14)
+                    topMargin = act.dpPx(8)
                 }
             }
 
@@ -887,6 +1220,17 @@ internal class LauncherControlCenterView(
                     if (hk.isNotEmpty()) { { AudioBridge.getMicMeterLevel(hk) } } else null
                 },
                 formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
+                hintProvider = {
+                    val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                    val hk = FullSpaceSessionController.getVrHostEndpointForControlCenter()?.hostKey.orEmpty()
+                    val activeNow = !MonitorControlPrefs.isPcvrMicMuted(act) &&
+                        (hk.isEmpty() || AudioBridge.isMicOn(hk))
+                    if (activeNow) {
+                        if (ja) "タップでVRマイク消音" else "Tap to mute VR mic"
+                    } else {
+                        if (ja) "タップでVRマイクON" else "Tap to unmute VR mic"
+                    }
+                },
                 getCurrentValue = {
                     val hk = FullSpaceSessionController.getVrHostEndpointForControlCenter()?.hostKey.orEmpty()
                     val activeNow = !MonitorControlPrefs.isPcvrMicMuted(act) &&
@@ -895,6 +1239,7 @@ internal class LauncherControlCenterView(
                     else if (hk.isNotEmpty()) AudioBridge.getMicGainPercent(hk) else 100
                 },
                 onApplyValue = { _, nextPct, persist ->
+                    if (!FullSpaceSessionController.isPcvrSessionActive()) return@bindQuickControl
                     val clamped = nextPct.coerceIn(0, 200)
                     val hk = FullSpaceSessionController.getVrHostEndpointForControlCenter()?.hostKey.orEmpty()
                     if (clamped > 0) {
@@ -942,36 +1287,59 @@ internal class LauncherControlCenterView(
                 maxProvider = { 100 },
                 stepProvider = { 5 },
                 refProvider = { 100 },
-                formatValue = { v -> if (v <= 0) (if (isJa) "非表示" else "Hidden") else "${v}%" },
-                getCurrentValue = {
-                    if (FullSpaceSessionController.isVrVisualHiddenForControlCenter()) 0
-                    else (MonitorControlPrefs.getPcvrLuminance(act) * 100f).roundToInt().coerceIn(5, 100)
+                formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
+                hintProvider = {
+                    val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                    if (!FullSpaceSessionController.isPcvrSessionActive()) {
+                        if (ja) "タップでVR空間を開始" else "Tap to enter VR space"
+                    } else {
+                        if (ja) "タップでVR空間を停止 (0%)" else "Tap to stop VR space (0%)"
+                    }
                 },
-                onApplyValue = { _, nextPct, _ ->
+                getCurrentValue = {
+                    if (!FullSpaceSessionController.isPcvrSessionActive() ||
+                        FullSpaceSessionController.isVrVisualHiddenForControlCenter()
+                    ) {
+                        0
+                    } else {
+                        (MonitorControlPrefs.getPcvrLuminance(act) * 100f).roundToInt().coerceIn(5, 100)
+                    }
+                },
+                onApplyValue = { _, nextPct, persist ->
                     val clamped = nextPct.coerceIn(0, 100)
                     if (clamped == 0) {
-                        FullSpaceSessionController.setVrVisualHiddenFromControlCenter(
-                            hidden = true,
-                            zeroedBySlider = true,
-                        )
+                        if (FullSpaceSessionController.isPcvrSessionActive()) {
+                            if (persist) {
+                                FullSpaceSessionController.stopPcvrSession(zeroedBySlider = true)
+                            } else {
+                                FullSpaceSessionController.setVrVisualHiddenFromControlCenter(
+                                    hidden = true,
+                                    zeroedBySlider = true,
+                                )
+                            }
+                        }
                         vrVisTile.activeState = false
                         vrVisTile.microLabel = ""
                     } else {
                         val lum = clamped / 100f
                         MonitorControlPrefs.setPcvrLuminance(act, lum)
-                        FullSpaceVrSurfaceController.updateRuntimeConfig(
-                            qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
-                            vrLuminance = lum,
-                            cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
-                            testPattern = false,
-                        )
-                        if (FullSpaceSessionController.isVrVisualHiddenForControlCenter()) {
-                            FullSpaceSessionController.setVrVisualHiddenFromControlCenter(
-                                hidden = false,
-                                restoreLuminanceIfZeroed = false,
+                        if (FullSpaceSessionController.isPcvrSessionActive()) {
+                            FullSpaceVrSurfaceController.updateRuntimeConfig(
+                                qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
+                                vrLuminance = lum,
+                                cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                                testPattern = false,
                             )
+                            if (FullSpaceSessionController.isVrVisualHiddenForControlCenter()) {
+                                FullSpaceSessionController.setVrVisualHiddenFromControlCenter(
+                                    hidden = false,
+                                    restoreLuminanceIfZeroed = false,
+                                )
+                            }
+                            scheduleVrLumSync(lum)
+                        } else if (persist) {
+                            FullSpaceSessionController.startDetectedPcvrSession()
                         }
-                        scheduleVrLumSync(lum)
                         vrVisTile.activeState = true
                         vrVisTile.microLabel = if (clamped >= 95) "" else "${clamped}%"
                     }
@@ -979,36 +1347,69 @@ internal class LauncherControlCenterView(
                 },
             )
 
-            gridRow1.addView(vrExitTile)
+            quickAdjustHud.bindQuickHint(
+                targetView = vrKbModeTile,
+                hintKey = { "cc_vr_kbmode" },
+                hintProvider = {
+                    val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                    if (!FullSpaceSessionController.isPcvrSessionActive()) {
+                        if (ja) "VR停止中" else "VR stopped"
+                    } else if (FullSpaceSessionController.isVrTextModeForControlCenter()) {
+                        if (ja) "文字入力モード — タップで操作モードへ" else "Type mode — tap for Move mode"
+                    } else {
+                        if (ja) "操作モード — タップで文字入力モードへ" else "Move mode — tap for Type mode"
+                    }
+                },
+            )
+
+            gridRow1.addView(vrKbModeTile)
             gridRow1.addView(vrMicTile)
             gridRow2.addView(vrVisTile)
-            gridRow2.addView(vrKbModeTile)
+            gridRow2.addView(View(act).apply {
+                layoutParams = tileLayoutParams(addStartMargin = true)
+            })
 
             vrStrip.addView(topRow)
             vrStrip.addView(subLabel)
             vrStrip.addView(gridRow1)
             vrStrip.addView(gridRow2)
+            vrStrip.addView(View(act).apply {
+                layoutParams = LayoutParams(1, 0, 1f)
+            })
             vrStrip.addView(vrReadout)
             stripsRow.addView(vrStrip)
-            vrStripRefs = VrStripRefs(vrStrip, subLabel, vrMicTile, vrVisTile, vrKbModeTile, vrExitTile, vrReadout)
+            vrStripRefs = VrStripRefs(vrStrip, subLabel, vrMicTile, vrVisTile, vrKbModeTile, vrReadout)
         }
     }
 
     private fun refreshReadout(host: ControlCenterHostItem) {
         val refs = hostStripRefs[host.hostKey] ?: return
+        if (!act.isHostSessionConnected(host.hostKey, host.ip)) {
+            refs.readout.text = "—"
+            return
+        }
         val isJa = AppI18n.resolvedCode(act).startsWith("ja")
         val spkOn = AudioBridge.isSpeakerOn(host.hostKey)
         val volPct = AudioBridge.getVolumePercent(host.hostKey).coerceIn(0, 200)
+        val hasOpenStreams = FullSpaceSessionController.hasOpen2dStreamsForHost(host.hostKey)
         val hostHidden = FullSpaceSessionController.isHostHidden(host.hostKey)
         val opa = FullSpaceSessionController.getHostOpacity(host.hostKey, act).coerceIn(0.05f, 1.0f)
         val opaPct = (((opa * 100f).roundToInt() / 5) * 5).coerceIn(5, 100)
         val spkReadout = if (spkOn && volPct > 0) "$volPct%" else if (isJa) "消音" else "Mute"
-        val visReadout = if (hostHidden) (if (isJa) "非表示" else "Hidden") else "${opaPct}%"
+        val visReadout = when {
+            !hasOpenStreams -> "—"
+            hostHidden -> if (isJa) "退避中" else "Stashed"
+            else -> "${opaPct}%"
+        }
         refs.readout.text = "$spkReadout  •  $visReadout"
     }
 
     private fun refreshVrReadout(isJa: Boolean) {
         val refs = vrStripRefs ?: return
+        if (!FullSpaceSessionController.isPcvrSessionActive()) {
+            refs.readout.text = if (isJa) "待機中  •  0%" else "Standby  •  0%"
+            return
+        }
         val vrHidden = FullSpaceSessionController.isVrVisualHiddenForControlCenter()
         val lum = MonitorControlPrefs.getPcvrLuminance(act).coerceIn(0.05f, 1.0f)
         val lumPct = (((lum * 100f).roundToInt() / 5) * 5).coerceIn(5, 100)
@@ -1151,64 +1552,128 @@ internal class LauncherControlCenterView(
         }, "Desk2XR-CcVrMic").start()
     }
 
-    private fun resolveKbSource(isJa: Boolean): Pair<Int, String> {
-        if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly) {
-            val id = PcKeyboardBridge.currentHostId
-            val name = PcKeyboardBridge.currentHostName.ifBlank { "PC" }
-            val color = if (id.isNotEmpty()) HostColorStore.colorIntForHost(act, id) else Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
-            return color to name
-        }
-        if (BtKeyboardGrabBridge.isGrabbingActive) {
-            return Color.parseColor(COLOR_XR_DIRECT_EMERALD) to if (isJa) "XR直接 (BT/USB)" else "XR Direct (BT/USB)"
-        }
-        if (BtKeyboardGrabBridge.hasExternalBluetoothKeyboard()) {
-            return Color.parseColor(COLOR_XR_DIRECT_EMERALD) to if (isJa) "XR直接 (BT)" else "XR Direct (BT)"
-        }
-        return Color.parseColor(MonochromeTokens.TEXT_SECONDARY) to if (isJa) "手 / ソフトKB" else "Hand / Soft KB"
-    }
-
-    private fun resolveKbTarget(
-        isJa: Boolean,
-        vrActive: Boolean,
-        vrFocused: Boolean,
-        vrTextMode: Boolean,
-    ): Triple<Int, String, String> {
-        if (vrActive && vrFocused) {
-            return if (vrTextMode) {
-                Triple(Color.parseColor(COLOR_VR_TYPE_AMBER), if (isJa) "VR (文字)" else "VR (Type)", "")
-            } else {
-                Triple(Color.parseColor(COLOR_VR_CYAN), if (isJa) "VR (操作)" else "VR (Move)", "")
-            }
-        }
+    private fun resolveFocused2dHostKey(vrActive: Boolean, vrFocused: Boolean): String {
+        if (vrActive && vrFocused) return ""
         val focused2d = StreamWindowRegistry.currentFocusedHostPair()
             ?: FullSpaceSessionController.resolveFocused2dTargetForControlCenter()
-        if (focused2d != null) {
-            val (hostKey, hostName) = focused2d
-            val color = HostColorStore.colorIntForHost(act, hostKey)
-            return Triple(color, hostName, hostKey)
-        }
-        return Triple(Color.parseColor(MonochromeTokens.TEXT_SECONDARY), "Android XR", "")
+        return focused2d?.first.orEmpty()
     }
 
-    private fun makeDot(context: Context, sizePx: Int): View = View(context).apply {
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
-        }
-        layoutParams = LayoutParams(sizePx, sizePx)
-    }
+    private class GlobalActionIconView(
+        context: Context,
+        private val kind: Kind,
+    ) : View(context) {
+        enum class Kind { SPACE_MODE, STASH_ALL, LOCK_ALL }
 
-    private fun applyDotColor(dot: View?, color: Int) {
-        (dot?.background as? GradientDrawable)?.setColor(color)
+        var activeState: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        var lockedAccent: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        var dimmedDisabled: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        private var hovered: Boolean = false
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val rect = RectF()
+        private val path = Path()
+
+        init {
+            isClickable = true
+            isFocusable = true
+        }
+
+        override fun onHoverChanged(hovered: Boolean) {
+            super.onHoverChanged(hovered)
+            if (this.hovered != hovered) {
+                this.hovered = hovered
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val inset = context.dpPx(1).toFloat()
+            val corner = context.dpPx(10).toFloat()
+            rect.set(inset, inset, w - inset, h - inset)
+
+            val showHover = hovered && !dimmedDisabled
+            val fgColor: Int
+            if (lockedAccent) {
+                bgPaint.color = Color.parseColor(if (showHover) COLOR_LOCKED_BG_HOVER else COLOR_LOCKED_BG)
+                borderPaint.color = Color.parseColor(COLOR_LOCKED_STROKE)
+                borderPaint.strokeWidth = context.dpPx(1).toFloat().coerceAtLeast(1.5f)
+                fgColor = Color.parseColor(COLOR_LOCKED_AMBER)
+            } else if (activeState) {
+                bgPaint.color = Color.parseColor(if (showHover) "#F2F4F8" else MonochromeTokens.ACCENT_LIGHT)
+                borderPaint.strokeWidth = 0f
+                fgColor = Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
+            } else {
+                bgPaint.color = Color.parseColor(if (showHover) "#2F323A" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
+                borderPaint.color = Color.parseColor(if (showHover) "#525763" else MonochromeTokens.BORDER_SUBTLE)
+                borderPaint.strokeWidth = context.dpPx(1).toFloat()
+                fgColor = Color.parseColor(
+                    if (dimmedDisabled) MonochromeTokens.TEXT_DISABLED
+                    else if (showHover) MonochromeTokens.TEXT_PRIMARY
+                    else MonochromeTokens.TEXT_SECONDARY
+                )
+            }
+
+            canvas.drawRoundRect(rect, corner, corner, bgPaint)
+            if (borderPaint.strokeWidth > 0f) {
+                canvas.drawRoundRect(rect, corner, corner, borderPaint)
+            }
+
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val box = minOf(w, h) * 0.62f
+            when (kind) {
+                Kind.SPACE_MODE -> drawSpaceModeGlyph(canvas, cx, cy, box, fgColor, glyphPaint, rect)
+                Kind.STASH_ALL -> drawVisibilityGlyph(
+                    canvas, cx, cy, box, fgColor,
+                    slashed = !activeState && !dimmedDisabled,
+                    glyphPaint, path,
+                )
+                Kind.LOCK_ALL -> drawPadlockGlyph(canvas, cx, cy, box, fgColor, locked = true, glyphPaint, rect)
+            }
+        }
     }
 
     private class ControlIconTileView(
         context: Context,
         private val kind: GlyphKind,
     ) : View(context) {
-        enum class GlyphKind { VISIBILITY, KEYBOARD, VR_KB_MODE, EXIT_VR }
+        enum class GlyphKind { VISIBILITY, KEYBOARD, LOCK, VR_KB_MODE }
 
         var activeState: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+        var lockedAccent: Boolean = false
             set(value) {
                 if (field != value) {
                     field = value
@@ -1266,23 +1731,24 @@ internal class LauncherControlCenterView(
             val corner = context.dpPx(10).toFloat()
             rect.set(inset, inset, w - inset, h - inset)
 
+            val showHover = hovered && !dimmedDisabled
             val fgColor: Int
-            if (kind == GlyphKind.EXIT_VR) {
-                bgPaint.color = Color.parseColor(if (hovered) "#331D20" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
-                borderPaint.color = Color.parseColor(if (hovered) "#6E3338" else MonochromeTokens.BORDER_SUBTLE)
-                borderPaint.strokeWidth = context.dpPx(1).toFloat()
-                fgColor = Color.parseColor(MonochromeTokens.TEXT_DESTRUCTIVE)
+            if (lockedAccent) {
+                bgPaint.color = Color.parseColor(if (showHover) COLOR_LOCKED_BG_HOVER else COLOR_LOCKED_BG)
+                borderPaint.color = Color.parseColor(COLOR_LOCKED_STROKE)
+                borderPaint.strokeWidth = context.dpPx(1).toFloat().coerceAtLeast(1.5f)
+                fgColor = Color.parseColor(COLOR_LOCKED_AMBER)
             } else if (activeState) {
-                bgPaint.color = Color.parseColor(if (hovered) "#F2F4F8" else MonochromeTokens.ACCENT_LIGHT)
+                bgPaint.color = Color.parseColor(if (showHover) "#F2F4F8" else MonochromeTokens.ACCENT_LIGHT)
                 borderPaint.strokeWidth = 0f
                 fgColor = Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
             } else {
-                bgPaint.color = Color.parseColor(if (hovered) "#2F323A" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
-                borderPaint.color = Color.parseColor(if (hovered) "#525763" else MonochromeTokens.BORDER_SUBTLE)
+                bgPaint.color = Color.parseColor(if (showHover) "#2F323A" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
+                borderPaint.color = Color.parseColor(if (showHover) "#525763" else MonochromeTokens.BORDER_SUBTLE)
                 borderPaint.strokeWidth = context.dpPx(1).toFloat()
                 fgColor = Color.parseColor(
                     if (dimmedDisabled) MonochromeTokens.TEXT_DISABLED
-                    else if (hovered) MonochromeTokens.TEXT_PRIMARY
+                    else if (showHover) MonochromeTokens.TEXT_PRIMARY
                     else MonochromeTokens.TEXT_SECONDARY
                 )
             }
@@ -1298,10 +1764,14 @@ internal class LauncherControlCenterView(
             val box = minOf(w, h) * (if (hasLabel) 0.44f else 0.54f)
 
             when (kind) {
-                GlyphKind.VISIBILITY -> drawVisibilityGlyph(canvas, cx, cy, box, fgColor, visible = activeState)
+                GlyphKind.VISIBILITY -> drawVisibilityGlyph(
+                    canvas, cx, cy, box, fgColor,
+                    slashed = !activeState && !dimmedDisabled,
+                    glyphPaint, path,
+                )
                 GlyphKind.KEYBOARD -> drawKeyboardGlyph(canvas, cx, cy, box, fgColor)
+                GlyphKind.LOCK -> drawPadlockGlyph(canvas, cx, cy, box, fgColor, locked = lockedAccent, glyphPaint, rect)
                 GlyphKind.VR_KB_MODE -> drawVrKbModeGlyph(canvas, cx, cy, box, fgColor, textMode = activeState)
-                GlyphKind.EXIT_VR -> drawExitDoorGlyph(canvas, cx, cy, box, fgColor)
             }
 
             if (hasLabel) {
@@ -1310,37 +1780,6 @@ internal class LauncherControlCenterView(
                     TypedValue.COMPLEX_UNIT_SP, 9.5f, context.resources.displayMetrics
                 )
                 canvas.drawText(microLabel, cx, h - context.dpPx(7).toFloat(), labelPaint)
-            }
-        }
-
-        private fun drawVisibilityGlyph(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            box: Float,
-            color: Int,
-            visible: Boolean,
-        ) {
-            val rx = box * 0.48f
-            val ry = box * 0.30f
-            val sw = (box * 0.095f).coerceAtLeast(1.8f)
-            glyphPaint.color = color
-            glyphPaint.strokeWidth = sw
-            glyphPaint.style = Paint.Style.STROKE
-            path.reset()
-            path.moveTo(cx - rx, cy)
-            path.quadTo(cx, cy - ry * 2f, cx + rx, cy)
-            path.quadTo(cx, cy + ry * 2f, cx - rx, cy)
-            path.close()
-            canvas.drawPath(path, glyphPaint)
-
-            glyphPaint.style = Paint.Style.FILL
-            canvas.drawCircle(cx, cy, box * 0.145f, glyphPaint)
-
-            if (!visible) {
-                glyphPaint.style = Paint.Style.STROKE
-                glyphPaint.strokeWidth = sw * 1.15f
-                canvas.drawLine(cx - box * 0.42f, cy + box * 0.38f, cx + box * 0.42f, cy - box * 0.38f, glyphPaint)
             }
         }
 
@@ -1390,131 +1829,6 @@ internal class LauncherControlCenterView(
                 canvas.drawLine(cx + r - tip, cy + tip, cx + r, cy, glyphPaint)
             }
         }
-
-        private fun drawExitDoorGlyph(canvas: Canvas, cx: Float, cy: Float, box: Float, color: Int) {
-            val sw = (box * 0.105f).coerceAtLeast(1.8f)
-            glyphPaint.color = color
-            glyphPaint.style = Paint.Style.STROKE
-            glyphPaint.strokeWidth = sw
-            val l = cx - box * 0.34f
-            val r = cx + box * 0.06f
-            val t = cy - box * 0.34f
-            val b = cy + box * 0.34f
-            path.reset()
-            path.moveTo(r, t)
-            path.lineTo(l, t)
-            path.lineTo(l, b)
-            path.lineTo(r, b)
-            canvas.drawPath(path, glyphPaint)
-            val ay = cy
-            val axStart = cx - box * 0.12f
-            val axEnd = cx + box * 0.38f
-            canvas.drawLine(axStart, ay, axEnd, ay, glyphPaint)
-            canvas.drawLine(axEnd - box * 0.16f, ay - box * 0.16f, axEnd, ay, glyphPaint)
-            canvas.drawLine(axEnd - box * 0.16f, ay + box * 0.16f, axEnd, ay, glyphPaint)
-        }
-    }
-
-    private class HeaderAll2dIconView(context: Context) : View(context) {
-        var isActiveState: Boolean = false
-            set(value) {
-                if (field != value) {
-                    field = value
-                    invalidate()
-                }
-            }
-        private var hovered: Boolean = false
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val rect = RectF()
-
-        init {
-            isClickable = true
-            isFocusable = true
-        }
-
-        override fun onHoverChanged(hovered: Boolean) {
-            super.onHoverChanged(hovered)
-            if (this.hovered != hovered) {
-                this.hovered = hovered
-                invalidate()
-            }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-            val inset = context.dpPx(1).toFloat()
-            val corner = context.dpPx(10).toFloat()
-            rect.set(inset, inset, w - inset, h - inset)
-
-            val fgColor: Int
-            if (isActiveState) {
-                bgPaint.color = Color.parseColor(if (hovered) "#F2F4F8" else MonochromeTokens.ACCENT_LIGHT)
-                borderPaint.strokeWidth = 0f
-                fgColor = Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
-            } else {
-                bgPaint.color = Color.parseColor(if (hovered) "#2F323A" else MonochromeTokens.SURFACE_CONTAINER_HIGH)
-                borderPaint.color = Color.parseColor(if (hovered) "#525763" else MonochromeTokens.BORDER_SUBTLE)
-                borderPaint.strokeWidth = context.dpPx(1).toFloat()
-                fgColor = Color.parseColor(if (hovered) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_SECONDARY)
-            }
-            canvas.drawRoundRect(rect, corner, corner, bgPaint)
-            if (borderPaint.strokeWidth > 0f) {
-                canvas.drawRoundRect(rect, corner, corner, borderPaint)
-            }
-
-            val cx = w * 0.5f
-            val cy = h * 0.5f
-            val s = minOf(w, h) * 0.46f
-            iconPaint.color = fgColor
-            iconPaint.strokeWidth = (s * 0.13f).coerceAtLeast(1.6f)
-            val bw = s * 0.36f
-            val bh = s * 0.25f
-            rect.set(cx - bw + s * 0.10f, cy - bh - s * 0.10f, cx + bw + s * 0.10f, cy + bh - s * 0.10f)
-            canvas.drawRoundRect(rect, s * 0.06f, s * 0.06f, iconPaint)
-            rect.set(cx - bw - s * 0.08f, cy - bh + s * 0.08f, cx + bw - s * 0.08f, cy + bh + s * 0.08f)
-            canvas.drawRoundRect(rect, s * 0.06f, s * 0.06f, iconPaint)
-            if (!isActiveState) {
-                canvas.drawLine(cx - s * 0.42f, cy + s * 0.40f, cx + s * 0.42f, cy - s * 0.40f, iconPaint)
-            }
-        }
-    }
-
-    private class MiniKeyboardGlyphView(context: Context) : View(context) {
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor(MonochromeTokens.TEXT_SECONDARY)
-            style = Paint.Style.FILL
-        }
-        private val rect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 4f || h <= 4f) return
-            strokePaint.strokeWidth = context.dpPx(1).toFloat().coerceAtLeast(1.2f)
-            val padX = w * 0.08f
-            val padY = h * 0.22f
-            rect.set(padX, padY, w - padX, h - padY)
-            canvas.drawRoundRect(rect, w * 0.12f, w * 0.12f, strokePaint)
-            val dr = (w * 0.06f).coerceAtLeast(1.1f)
-            canvas.drawCircle(w * 0.30f, h * 0.42f, dr, dotPaint)
-            canvas.drawCircle(w * 0.50f, h * 0.42f, dr, dotPaint)
-            canvas.drawCircle(w * 0.70f, h * 0.42f, dr, dotPaint)
-            canvas.drawLine(w * 0.32f, h * 0.62f, w * 0.68f, h * 0.62f, strokePaint)
-        }
     }
 
     private class ControlStripScrollView(context: Context) : HorizontalScrollView(context) {
@@ -1556,21 +1870,131 @@ internal class LauncherControlCenterView(
     }
 
     companion object {
+        private const val GLOBAL_BTN_W_DP = 54
+        private const val GLOBAL_BTN_H_DP = 36
+        private const val GLOBAL_BTN_GAP_DP = 14
         private const val STRIP_W_DP = 176
-        private const val STRIP_H_DP = 264
+        private const val STRIP_H_DP = 286
         private const val STRIP_GAP_DP = 14
         private const val VR_DIVIDER_MARGIN_DP = 12
         private const val TILE_W_DP = 68
-        private const val TILE_H_DP = 60
-        private const val TILE_GAP_DP = 12
-        private const val BOTTOM_HUD_SPACE_DP = 68
+        private const val TILE_H_DP = 56
+        private const val TILE_GAP_DP = 10
+        private const val BOTTOM_HUD_SPACE_DP = 76
 
         private const val REFRESH_INTERVAL_MS = 500L
         private const val VR_LUM_DEBOUNCE_MS = 120L
 
         private const val COLOR_VR_CYAN = "#38BDF8"
-        private const val COLOR_VR_TYPE_AMBER = "#F59E0B"
-        private const val COLOR_XR_DIRECT_EMERALD = "#34D399"
+        private const val COLOR_LOCKED_AMBER = "#FBBF24"
+        private const val COLOR_LOCKED_STROKE = "#F59E0B"
+        private const val COLOR_LOCKED_BG = "#2D2310"
+        private const val COLOR_LOCKED_BG_HOVER = "#3D2F16"
+
+        private fun drawVisibilityGlyph(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            box: Float,
+            color: Int,
+            slashed: Boolean,
+            paint: Paint,
+            path: Path,
+        ) {
+            val rx = box * 0.48f
+            val ry = box * 0.30f
+            val sw = (box * 0.095f).coerceAtLeast(1.8f)
+            paint.color = color
+            paint.strokeWidth = sw
+            paint.style = Paint.Style.STROKE
+            path.reset()
+            path.moveTo(cx - rx, cy)
+            path.quadTo(cx, cy - ry * 2f, cx + rx, cy)
+            path.quadTo(cx, cy + ry * 2f, cx - rx, cy)
+            path.close()
+            canvas.drawPath(path, paint)
+
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(cx, cy, box * 0.145f, paint)
+
+            if (slashed) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = sw * 1.15f
+                canvas.drawLine(cx - box * 0.42f, cy + box * 0.38f, cx + box * 0.42f, cy - box * 0.38f, paint)
+            }
+        }
+
+        private fun drawPadlockGlyph(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            box: Float,
+            color: Int,
+            locked: Boolean,
+            paint: Paint,
+            rect: RectF,
+        ) {
+            val sw = (box * 0.10f).coerceAtLeast(1.7f)
+            paint.color = color
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = sw
+            val bw = box * 0.32f
+            val bh = box * 0.24f
+            val bodyTop = cy - box * 0.04f
+            rect.set(cx - bw, bodyTop, cx + bw, bodyTop + bh * 2f)
+            canvas.drawRoundRect(rect, box * 0.08f, box * 0.08f, paint)
+
+            val sr = box * 0.19f
+            val shackleBottom = bodyTop
+            val shackleTop = shackleBottom - sr * 1.45f
+            if (locked) {
+                rect.set(cx - sr, shackleTop, cx + sr, shackleTop + sr * 2f)
+                canvas.drawArc(rect, 180f, 180f, false, paint)
+                canvas.drawLine(cx - sr, shackleTop + sr, cx - sr, shackleBottom, paint)
+                canvas.drawLine(cx + sr, shackleTop + sr, cx + sr, shackleBottom, paint)
+            } else {
+                val lift = box * 0.10f
+                val openTop = shackleTop - lift
+                rect.set(cx - sr, openTop, cx + sr, openTop + sr * 2f)
+                canvas.drawArc(rect, 180f, 180f, false, paint)
+                canvas.drawLine(cx - sr, openTop + sr, cx - sr, shackleBottom, paint)
+                canvas.drawLine(cx + sr, openTop + sr, cx + sr, shackleBottom - lift * 1.15f, paint)
+            }
+
+            paint.style = Paint.Style.FILL
+            canvas.drawCircle(cx, bodyTop + bh, (box * 0.07f).coerceAtLeast(1.6f), paint)
+        }
+
+        private fun drawSpaceModeGlyph(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            box: Float,
+            color: Int,
+            paint: Paint,
+            rect: RectF,
+        ) {
+            val sw = (box * 0.095f).coerceAtLeast(1.6f)
+            paint.color = color
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = sw
+            val outer = box * 0.44f
+            val leg = box * 0.17f
+            // Four corner brackets
+            canvas.drawLine(cx - outer, cy - outer, cx - outer + leg, cy - outer, paint)
+            canvas.drawLine(cx - outer, cy - outer, cx - outer, cy - outer + leg, paint)
+            canvas.drawLine(cx + outer, cy - outer, cx + outer - leg, cy - outer, paint)
+            canvas.drawLine(cx + outer, cy - outer, cx + outer, cy - outer + leg, paint)
+            canvas.drawLine(cx - outer, cy + outer, cx - outer + leg, cy + outer, paint)
+            canvas.drawLine(cx - outer, cy + outer, cx - outer, cy + outer - leg, paint)
+            canvas.drawLine(cx + outer, cy + outer, cx + outer - leg, cy + outer, paint)
+            canvas.drawLine(cx + outer, cy + outer, cx + outer, cy + outer - leg, paint)
+            // Centered rounded display frame
+            val fw = box * 0.23f
+            val fh = box * 0.15f
+            rect.set(cx - fw, cy - fh, cx + fw, cy + fh)
+            canvas.drawRoundRect(rect, box * 0.05f, box * 0.05f, paint)
+        }
 
         fun drawSlidersGlyph(canvas: Canvas, cx: Float, cy: Float, radius: Float, lineColor: Int, knobColor: Int) {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

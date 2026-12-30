@@ -1778,8 +1778,12 @@ inline std::string build_shell_taskbar_json_fields(
     bool secureDesktopActive = false
 ) {
     std::ostringstream oss;
-    HWND fg = GetForegroundWindow();
-    oss << ",\"foreground_window_id\":\"" << (fg ? format_hwnd_hex_id(fg) : std::string()) << "\""
+    std::string fgId = resolve_foreground_enumerated_window_id(wins);
+    if (fgId.empty()) {
+        HWND fg = GetForegroundWindow();
+        if (fg) fgId = format_hwnd_hex_id(fg);
+    }
+    oss << ",\"foreground_window_id\":\"" << json_escape(fgId) << "\""
         << ",\"secure_desktop_active\":" << (secureDesktopActive ? "true" : "false");
 
     MonitorSource shellMon{};

@@ -43,10 +43,18 @@ inline constexpr uint16_t D2X_TYPE_CTRL_WINDOWS_EPOCH     = 5u;
 inline constexpr uint16_t D2X_TYPE_CTRL_IDLE_KEEPALIVE    = 6u;
 inline constexpr uint16_t D2X_TYPE_CTRL_STREAM_FPS_CAP    = 7u;
 inline constexpr uint16_t D2X_TYPE_CTRL_HOST_NOTIFICATION = 8u;
+inline constexpr uint16_t D2X_TYPE_CTRL_STEREO_HINT       = 9u;
 inline constexpr uint16_t D2X_TYPE_CTRL_VR_SESSION_CONFIG = 16u;
 inline constexpr uint16_t D2X_TYPE_CTRL_VR_HMD_HAND_POSE  = 17u;
 inline constexpr uint16_t D2X_TYPE_CTRL_VR_INPUT_STATE    = 18u;
 inline constexpr uint16_t D2X_TYPE_CTRL_VR_FRAME_POSE_TAG = 19u;
+inline constexpr uint8_t  D2X_STEREO_MODE_NONE            = 0u;
+inline constexpr uint8_t  D2X_STEREO_MODE_HALF_SBS        = 1u;
+inline constexpr uint8_t  D2X_STEREO_MODE_FULL_SBS        = 2u;
+inline constexpr uint8_t  D2X_STEREO_MODE_HALF_TB         = 3u;
+inline constexpr uint8_t  D2X_STEREO_MODE_FULL_TB         = 4u;
+inline constexpr uint16_t D2X_STEREO_HINT_FLAG_TITLE       = 0x0001u;
+inline constexpr uint16_t D2X_STEREO_HINT_FLAG_FULL_ASPECT = 0x0002u;
 inline constexpr uint16_t D2X_FB_FLAG_DECODER_BACKLOG    = 0x0002u;
 inline constexpr uint16_t D2X_FB_FLAG_IDLE_KEEPALIVE_ACK = 0x0004u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_OK            = 0u;
@@ -225,6 +233,14 @@ struct D2xWindowsEpochPayload {
     uint32_t epoch;
 };
 static_assert(sizeof(D2xWindowsEpochPayload) == 4, "D2xWindowsEpochPayload must be 4 bytes");
+
+struct D2xStereoHintPayload {
+    uint8_t  mode;        // D2X_STEREO_MODE_*
+    uint8_t  confidence;  // 0..100
+    uint16_t flags;       // D2X_STEREO_HINT_FLAG_*
+    uint32_t reserved;    // 0
+};
+static_assert(sizeof(D2xStereoHintPayload) == 8, "D2xStereoHintPayload must be 8 bytes");
 #pragma pack(pop)
 
 inline bool hmac_sha256_bcrypt(

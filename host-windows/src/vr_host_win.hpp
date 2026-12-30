@@ -9,6 +9,8 @@
 
 #include <windows.h>
 #include <tlhelp32.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
 
 #include "text_json_win.hpp"
 #include "vr_shared_win.hpp"
@@ -27,6 +29,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace desk2xr {
@@ -247,6 +251,7 @@ struct VrIpcStatusSnapshot {
     bool running = false;
     bool connected = false;
     uint32_t driverPid = 0;
+    uint32_t sceneAppPid = 0;
     uint32_t swapSetCount = 0;
     uint64_t presentCount = 0;
     VrIpcPresentPayload lastPresent{};
@@ -298,11 +303,24 @@ public:
         snap.running = m_running.load(std::memory_order_acquire);
         snap.connected = m_connected.load(std::memory_order_acquire);
         snap.driverPid = m_driverPid;
+        snap.sceneAppPid = m_sceneAppPid;
         snap.swapSetCount = static_cast<uint32_t>(m_swapSets.size());
         snap.presentCount = m_presentCount;
         snap.lastPresent = m_lastPresent;
         snap.swapSets = m_swapSets;
         return snap;
+    }
+
+    std::vector<uint32_t> swap_set_owner_pids() const {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        std::vector<uint32_t> out;
+        for (const auto& ss : m_swapSets) {
+            if (ss.ownerPid != 0u &&
+                std::find(out.begin(), out.end(), ss.ownerPid) == out.end()) {
+                out.push_back(ss.ownerPid);
+            }
+        }
+        return out;
     }
 
 private:
@@ -389,6 +407,14 @@ private:
                 }
             }
             break;
+        case VrIpcMsgType::SceneAppChanged:
+            if (payload.size() == sizeof(VrIpcSceneAppPayload)) {
+                VrIpcSceneAppPayload sa{};
+                std::memcpy(&sa, payload.data(), sizeof(sa));
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_sceneAppPid = sa.scenePid;
+            }
+            break;
         default:
             break;
         }
@@ -464,6 +490,10 @@ private:
                     handle_message(hdr, payload);
                 }
                 m_connected.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(m_mtx);
+                    m_sceneAppPid = 0u;
+                }
                 DisconnectNamedPipe(pipe);
             }
             CloseHandle(pipe);
@@ -483,6 +513,7 @@ private:
 
     mutable std::mutex m_mtx;
     uint32_t m_driverPid = 0;
+    uint32_t m_sceneAppPid = 0;
     uint64_t m_presentCount = 0;
     VrIpcPresentPayload m_lastPresent{};
     std::vector<VrIpcSwapSetPayload> m_swapSets;
@@ -514,6 +545,7 @@ public:
 
     ~VrHostController() {
         stop_pc_keyboard_hook();
+        set_app_audio_muted(false);
         stop_session();
     }
 
@@ -634,6 +666,65 @@ public:
         return (nowMs - lastMs) <= 5000;
     }
 
+    static std::unordered_set<DWORD> collect_process_tree_pids(const std::vector<DWORD>& rootPids) {
+        std::unordered_set<DWORD> result;
+        if (rootPids.empty()) return result;
+        std::unordered_map<DWORD, std::vector<DWORD>> children;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID != 0u && pe.th32ParentProcessID != 0u) {
+                        children[pe.th32ParentProcessID].push_back(pe.th32ProcessID);
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        std::vector<DWORD> stack;
+        for (DWORD rp : rootPids) {
+            if (rp != 0u && result.insert(rp).second) {
+                stack.push_back(rp);
+            }
+        }
+        while (!stack.empty()) {
+            const DWORD cur = stack.back();
+            stack.pop_back();
+            auto it = children.find(cur);
+            if (it == children.end()) continue;
+            for (DWORD child : it->second) {
+                if (child != 0u && result.insert(child).second) {
+                    stack.push_back(child);
+                }
+            }
+        }
+        return result;
+    }
+
+    void set_app_audio_muted(bool muted) {
+        size_t count = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_appAudioMtx);
+            m_appAudioMuted = muted;
+            if (muted) {
+                apply_vr_app_audio_mute_locked();
+                count = m_mutedVrAudioPids.size();
+            } else {
+                count = m_mutedVrAudioPids.size();
+                restore_vr_app_audio_mute_locked();
+            }
+        }
+        DESK2XR_LOG_INFO("[vr] per-app VR audio mute -> %s (pids=%zu)",
+                         muted ? "MUTED" : "RESTORED", count);
+    }
+
+    bool is_app_audio_muted() const {
+        std::lock_guard<std::mutex> lk(m_appAudioMtx);
+        return m_appAudioMuted;
+    }
+
     std::string detect_active_vr_app_name() const {
         if (!is_vr_streaming_active()) return {};
         const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -645,23 +736,23 @@ public:
             }
         }
         std::string found = "SteamVR";
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32W pe{};
-            pe.dwSize = sizeof(pe);
-            if (Process32FirstW(snap, &pe)) {
-                do {
-                    const std::string lower = ascii_lower_copy(wide_to_utf8(pe.szExeFile));
-                    if (lower == "vrchat.exe") { found = "VRChat"; break; }
-                    if (lower == "hlvr.exe") { found = "Half-Life: Alyx"; break; }
-                    if (lower == "beat saber.exe") { found = "Beat Saber"; break; }
-                    if (lower == "resonite.exe") { found = "Resonite"; break; }
-                    if (lower == "cluster.exe") { found = "Cluster"; break; }
-                    if (lower == "virtualcast.exe") { found = "VirtualCast"; break; }
-                    if (lower == "bonelab.exe") { found = "BONELAB"; break; }
-                } while (Process32NextW(snap, &pe));
+        const auto rootPids = resolve_active_vr_scene_root_pids();
+        if (!rootPids.empty()) {
+            const std::string base = query_process_exe_basename(rootPids[0]);
+            const std::string lower = ascii_lower_copy(base);
+            if (lower == "vrchat.exe") found = "VRChat";
+            else if (lower == "hlvr.exe") found = "Half-Life: Alyx";
+            else if (lower == "beat saber.exe") found = "Beat Saber";
+            else if (lower == "resonite.exe") found = "Resonite";
+            else if (lower == "cluster.exe") found = "Cluster";
+            else if (lower == "virtualcast.exe") found = "VirtualCast";
+            else if (lower == "bonelab.exe") found = "BONELAB";
+            else if (!base.empty()) {
+                found = base;
+                if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) {
+                    found.resize(found.size() - 4);
+                }
             }
-            CloseHandle(snap);
         }
         {
             std::lock_guard<std::mutex> clk(m_vrAppCacheMtx);
@@ -1073,6 +1164,7 @@ public:
         DESK2XR_LOG_INFO("[vr] session started gen=%llu tier=%u",
                          static_cast<unsigned long long>(startedGen),
                          static_cast<unsigned>(tier));
+        set_app_audio_muted(false);
         notify_mic_mute_sink(std::move(cbCopy), effectiveMuted);
         if (needAutoReg && SteamVrPathHelper::register_driver(exeDirCopy)) {
             std::lock_guard<std::mutex> lk(m_mtx);
@@ -1236,6 +1328,21 @@ public:
         const bool steamvrDetected = !SteamVrPathHelper::detect_vrpathreg_path().empty();
         const auto ipcSnap = m_ipcServer.snapshot();
         const bool vrStreaming = is_vr_streaming_active();
+        bool appAudioMutedNow = false;
+        {
+            std::lock_guard<std::mutex> alk(m_appAudioMtx);
+            if (m_appAudioMuted) {
+                if (!vrStreaming) {
+                    m_appAudioMuted = false;
+                    restore_vr_app_audio_mute_locked();
+                } else {
+                    apply_vr_app_audio_mute_locked();
+                }
+            }
+            appAudioMutedNow = m_appAudioMuted;
+        }
+        const auto vrRootPids = vrStreaming ? resolve_active_vr_scene_root_pids() : std::vector<DWORD>{};
+        const uint32_t vrAppPid = vrRootPids.empty() ? 0u : static_cast<uint32_t>(vrRootPids[0]);
         const std::string vrAppName = vrStreaming ? detect_active_vr_app_name() : std::string();
 
         std::ostringstream oss;
@@ -1247,6 +1354,8 @@ public:
             << ",\"pipe_connected\":" << (ipcSnap.connected ? "true" : "false")
             << ",\"vr_streaming\":" << (vrStreaming ? "true" : "false")
             << ",\"vr_app_name\":\"" << json_escape(vrAppName) << "\""
+            << ",\"vr_app_pid\":" << vrAppPid
+            << ",\"app_audio_muted\":" << (appAudioMutedNow ? "true" : "false")
             << ",\"swap_set_count\":" << ipcSnap.swapSetCount
             << ",\"present_count\":" << ipcSnap.presentCount
             << ",\"quality_tier\":" << static_cast<uint32_t>(rcfg.qualityTier)
@@ -1303,24 +1412,305 @@ private:
         if (cb) cb(effectiveMuted);
     }
 
-    static HWND find_active_vr_app_hwnd() {
-        std::vector<DWORD> pids;
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
+    struct ScopedComInit {
+        HRESULT hr = E_FAIL;
+        ScopedComInit() { hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); }
+        ~ScopedComInit() {
+            if (hr == S_OK || hr == S_FALSE) {
+                CoUninitialize();
+            }
+        }
+        ScopedComInit(const ScopedComInit&) = delete;
+        ScopedComInit& operator=(const ScopedComInit&) = delete;
+    };
+
+    static bool is_steamvr_system_exe_lower(const std::string& lower) {
+        return lower == "vrserver.exe" || lower == "vrcompositor.exe" ||
+               lower == "vrmonitor.exe" || lower == "vrdashboard.exe" ||
+               lower == "vrwebhelper.exe" || lower == "vrstartup.exe" ||
+               lower == "vrmedia.exe" || lower == "steam.exe" ||
+               lower == "steamwebhelper.exe" || lower == "desk2xr-host.exe";
+    }
+
+    static bool is_known_vr_exe_lower(const std::string& lower) {
+        return lower == "vrchat.exe" || lower == "resonite.exe" || lower == "cluster.exe" ||
+               lower == "virtualcast.exe" || lower == "hlvr.exe" ||
+               lower == "beat saber.exe" || lower == "bonelab.exe";
+    }
+
+    static bool is_common_non_vr_exe_lower(const std::string& lower) {
+        return lower == "chrome.exe" || lower == "msedge.exe" || lower == "firefox.exe" ||
+               lower == "discord.exe" || lower == "spotify.exe" || lower == "explorer.exe";
+    }
+
+    static std::string query_process_exe_basename(DWORD pid) {
+        if (pid == 0u) return {};
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) return {};
+        wchar_t buf[MAX_PATH * 2]{};
+        DWORD sz = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+        std::string out;
+        if (QueryFullProcessImageNameW(hProc, 0, buf, &sz) && sz > 0u) {
+            std::wstring w(buf, sz);
+            const size_t pos = w.find_last_of(L"\\/");
+            if (pos != std::wstring::npos) w.erase(0, pos + 1);
+            out = wide_to_utf8(w);
+        }
+        CloseHandle(hProc);
+        return out;
+    }
+
+    static bool process_loads_vr_runtime_dll(DWORD pid) {
+        if (pid == 0u) return false;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (snap == INVALID_HANDLE_VALUE) return false;
+        bool found = false;
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                const std::string lower = ascii_lower_copy(wide_to_utf8(me.szModule));
+                if (lower == "openvr_api.dll" || lower == "steamxr_win64.dll" || lower == "openxr_loader.dll") {
+                    found = true;
+                    break;
+                }
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+        return found;
+    }
+
+    static std::vector<DWORD> list_active_render_audio_pids() {
+        ScopedComInit com;
+        std::vector<DWORD> out;
+        const DWORD selfPid = GetCurrentProcessId();
+        IMMDeviceEnumerator* en = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) || !en) {
+            return out;
+        }
+        IMMDeviceCollection* col = nullptr;
+        if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+            UINT devCount = 0;
+            col->GetCount(&devCount);
+            for (UINT i = 0; i < devCount; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(col->Item(i, &dev)) || !dev) continue;
+                IAudioSessionManager2* mgr = nullptr;
+                if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(&mgr))) && mgr) {
+                    IAudioSessionEnumerator* se = nullptr;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(&se)) && se) {
+                        int sc = 0;
+                        se->GetCount(&sc);
+                        for (int j = 0; j < sc; ++j) {
+                            IAudioSessionControl* ctrl = nullptr;
+                            if (FAILED(se->GetSession(j, &ctrl)) || !ctrl) continue;
+                            AudioSessionState st = AudioSessionStateInactive;
+                            ctrl->GetState(&st);
+                            if (st != AudioSessionStateExpired) {
+                                IAudioSessionControl2* ctrl2 = nullptr;
+                                if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2),
+                                                                   reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+                                    DWORD pid = 0u;
+                                    if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid != 0u && pid != selfPid) {
+                                        if (std::find(out.begin(), out.end(), pid) == out.end()) {
+                                            out.push_back(pid);
+                                        }
+                                    }
+                                    ctrl2->Release();
+                                }
+                            }
+                            ctrl->Release();
+                        }
+                        se->Release();
+                    }
+                    mgr->Release();
+                }
+                dev->Release();
+            }
+            col->Release();
+        }
+        en->Release();
+        return out;
+    }
+
+    std::vector<DWORD> resolve_active_vr_scene_root_pids() const {
+        // Tier 1: OpenVR driver VREvent_SceneApplicationChanged PID.
+        const auto snap = m_ipcServer.snapshot();
+        if (snap.sceneAppPid != 0u) {
+            const std::string lower = ascii_lower_copy(query_process_exe_basename(snap.sceneAppPid));
+            if (!lower.empty() && !is_steamvr_system_exe_lower(lower)) {
+                return { static_cast<DWORD>(snap.sceneAppPid) };
+            }
+        }
+        // Tier 2: Direct-mode swap-set owner PIDs reported by OpenVR driver.
+        const auto owners = m_ipcServer.swap_set_owner_pids();
+        if (!owners.empty()) {
+            std::vector<DWORD> valid;
+            for (uint32_t op : owners) {
+                const std::string lower = ascii_lower_copy(query_process_exe_basename(op));
+                if (!lower.empty() && !is_steamvr_system_exe_lower(lower)) {
+                    valid.push_back(static_cast<DWORD>(op));
+                }
+            }
+            if (!valid.empty()) return valid;
+        }
+        // Tier 3: Active eRender audio sessions loading OpenVR/OpenXR DLLs (works without SteamVR restart).
+        const auto audioPids = list_active_render_audio_pids();
+        if (!audioPids.empty()) {
+            std::vector<DWORD> matched;
+            for (DWORD pid : audioPids) {
+                const std::string lower = ascii_lower_copy(query_process_exe_basename(pid));
+                if (lower.empty() || is_steamvr_system_exe_lower(lower) || is_common_non_vr_exe_lower(lower)) {
+                    continue;
+                }
+                if (is_known_vr_exe_lower(lower) || process_loads_vr_runtime_dll(pid)) {
+                    matched.push_back(pid);
+                }
+            }
+            if (!matched.empty()) return matched;
+        }
+        // Tier 4: Known VR executable fallback.
+        std::vector<DWORD> fallback;
+        HANDLE psnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (psnap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{};
             pe.dwSize = sizeof(pe);
-            if (Process32FirstW(snap, &pe)) {
+            if (Process32FirstW(psnap, &pe)) {
                 do {
                     const std::string lower = ascii_lower_copy(wide_to_utf8(pe.szExeFile));
-                    if (lower == "vrchat.exe" || lower == "resonite.exe" || lower == "cluster.exe" ||
-                        lower == "virtualcast.exe" || lower == "hlvr.exe" ||
-                        lower == "beat saber.exe" || lower == "bonelab.exe") {
-                        pids.push_back(pe.th32ProcessID);
+                    if (is_known_vr_exe_lower(lower)) {
+                        fallback.push_back(pe.th32ProcessID);
                     }
-                } while (Process32NextW(snap, &pe));
+                } while (Process32NextW(psnap, &pe));
             }
-            CloseHandle(snap);
+            CloseHandle(psnap);
         }
+        return fallback;
+    }
+
+    void apply_vr_app_audio_mute_locked() const {
+        const auto rootPids = resolve_active_vr_scene_root_pids();
+        if (rootPids.empty()) return;
+        const auto treePids = collect_process_tree_pids(rootPids);
+        if (treePids.empty()) return;
+
+        ScopedComInit com;
+        IMMDeviceEnumerator* en = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) || !en) {
+            return;
+        }
+        IMMDeviceCollection* col = nullptr;
+        if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+            UINT devCount = 0;
+            col->GetCount(&devCount);
+            for (UINT i = 0; i < devCount; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(col->Item(i, &dev)) || !dev) continue;
+                IAudioSessionManager2* mgr = nullptr;
+                if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(&mgr))) && mgr) {
+                    IAudioSessionEnumerator* se = nullptr;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(&se)) && se) {
+                        int sc = 0;
+                        se->GetCount(&sc);
+                        for (int j = 0; j < sc; ++j) {
+                            IAudioSessionControl* ctrl = nullptr;
+                            if (FAILED(se->GetSession(j, &ctrl)) || !ctrl) continue;
+                            AudioSessionState st = AudioSessionStateInactive;
+                            ctrl->GetState(&st);
+                            if (st != AudioSessionStateExpired) {
+                                IAudioSessionControl2* ctrl2 = nullptr;
+                                if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2),
+                                                                   reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+                                    DWORD pid = 0u;
+                                    if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && treePids.count(pid) > 0) {
+                                        ISimpleAudioVolume* vol = nullptr;
+                                        if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume),
+                                                                           reinterpret_cast<void**>(&vol))) && vol) {
+                                            BOOL wasMuted = FALSE;
+                                            if (SUCCEEDED(vol->GetMute(&wasMuted)) && !wasMuted) {
+                                                if (SUCCEEDED(vol->SetMute(TRUE, nullptr))) {
+                                                    m_mutedVrAudioPids.insert(pid);
+                                                }
+                                            }
+                                            vol->Release();
+                                        }
+                                    }
+                                    ctrl2->Release();
+                                }
+                            }
+                            ctrl->Release();
+                        }
+                        se->Release();
+                    }
+                    mgr->Release();
+                }
+                dev->Release();
+            }
+            col->Release();
+        }
+        en->Release();
+    }
+
+    void restore_vr_app_audio_mute_locked() const {
+        if (m_mutedVrAudioPids.empty()) return;
+        ScopedComInit com;
+        IMMDeviceEnumerator* en = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) || !en) {
+            m_mutedVrAudioPids.clear();
+            return;
+        }
+        IMMDeviceCollection* col = nullptr;
+        if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+            UINT devCount = 0;
+            col->GetCount(&devCount);
+            for (UINT i = 0; i < devCount; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(col->Item(i, &dev)) || !dev) continue;
+                IAudioSessionManager2* mgr = nullptr;
+                if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(&mgr))) && mgr) {
+                    IAudioSessionEnumerator* se = nullptr;
+                    if (SUCCEEDED(mgr->GetSessionEnumerator(&se)) && se) {
+                        int sc = 0;
+                        se->GetCount(&sc);
+                        for (int j = 0; j < sc; ++j) {
+                            IAudioSessionControl* ctrl = nullptr;
+                            if (FAILED(se->GetSession(j, &ctrl)) || !ctrl) continue;
+                            IAudioSessionControl2* ctrl2 = nullptr;
+                            if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2),
+                                                               reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+                                DWORD pid = 0u;
+                                if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && m_mutedVrAudioPids.count(pid) > 0) {
+                                    ISimpleAudioVolume* vol = nullptr;
+                                    if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume),
+                                                                       reinterpret_cast<void**>(&vol))) && vol) {
+                                        vol->SetMute(FALSE, nullptr);
+                                        vol->Release();
+                                    }
+                                }
+                                ctrl2->Release();
+                            }
+                            ctrl->Release();
+                        }
+                        se->Release();
+                    }
+                    mgr->Release();
+                }
+                dev->Release();
+            }
+            col->Release();
+        }
+        en->Release();
+        m_mutedVrAudioPids.clear();
+    }
+
+    HWND find_active_vr_app_hwnd() const {
+        std::vector<DWORD> pids = resolve_active_vr_scene_root_pids();
         if (pids.empty()) return nullptr;
 
         struct EnumCtx {
@@ -1350,7 +1740,7 @@ private:
         return ctx.bestHwnd;
     }
 
-    static bool inject_vr_app_key(uint16_t vk, bool down, bool isExt) {
+    bool inject_vr_app_key(uint16_t vk, bool down, bool isExt) const {
         HWND target = find_active_vr_app_hwnd();
         if (!target) return false;
         if (IsIconic(target)) {
@@ -1435,6 +1825,10 @@ private:
     mutable std::mutex m_vrAppCacheMtx;
     mutable int64_t m_vrAppCacheMs = 0;
     mutable std::string m_vrAppCacheName;
+
+    mutable std::mutex m_appAudioMtx;
+    mutable bool m_appAudioMuted = false;
+    mutable std::unordered_set<DWORD> m_mutedVrAudioPids;
 };
 
 } // namespace desk2xr

@@ -1729,6 +1729,7 @@ private fun palmBarActionLabel(action: PalmBarAction, hs: HandGestureSettingsStr
     PalmBarAction.START_MENU -> hs.palmActStartMenu
     PalmBarAction.STASH_ALL_MONITORS -> hs.palmActStashMonitors
     PalmBarAction.SPEAKER_MUTE -> hs.palmActSpeakerMute
+    PalmBarAction.VR_TOGGLE -> hs.palmActVrToggle
     PalmBarAction.MIC_MUTE -> hs.palmActMicMute
     PalmBarAction.FOLLOW_TOGGLE -> hs.palmActFollow
     PalmBarAction.HOME_SPACE -> hs.palmActHomeSpace
@@ -1742,6 +1743,7 @@ private fun palmBarActionShortHud(action: PalmBarAction, hs: HandGestureSettings
     PalmBarAction.START_MENU -> hs.palmHudStart
     PalmBarAction.STASH_ALL_MONITORS -> hs.palmHudStashMonitors
     PalmBarAction.SPEAKER_MUTE -> hs.palmHudMute
+    PalmBarAction.VR_TOGGLE -> hs.palmHudEnterVr
     PalmBarAction.MIC_MUTE -> hs.palmHudMicOff
     PalmBarAction.FOLLOW_TOGGLE -> hs.palmHudFollow
     PalmBarAction.HOME_SPACE -> hs.palmHudHomeSpace
@@ -1951,7 +1953,7 @@ internal fun LauncherActivity.buildPalmBarCustomizeSubPage(
     }
 
     // Available actions to add
-    val unused = PalmBarAction.entries.filter { it !in layout.slots }
+    val unused = PalmBarAction.entries.filter { it !in layout.slots && it != PalmBarAction.VR_TOGGLE }
     sub.addSection(hs.palmBarSecAvailable) {
         if (unused.isEmpty()) {
             addStaticRow(hs.palmBarAllAdded, null)

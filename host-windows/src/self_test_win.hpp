@@ -3039,12 +3039,209 @@ inline int run_self_test() {
             const std::string sBA = compute_windows_epoch_signature({ wB, wA });
             const std::string sABC = compute_windows_epoch_signature({ wA, wB, wC });
             const std::string sAminB = compute_windows_epoch_signature({ wAmin, wB });
-            if (!encOk || !decOk || sAB != sBA || sAB == sABC || sAB == sAminB) {
-                std::fprintf(stderr, "FAIL [WindowsEpochCtrlV2]: enc=%d dec=%d eq=%d diffAdd=%d diffMin=%d\n",
-                             encOk ? 1 : 0, decOk ? 1 : 0, sAB == sBA ? 1 : 0, sAB != sABC ? 1 : 0, sAB != sAminB ? 1 : 0);
+            const std::string sFgA = compute_windows_epoch_signature({ wA, wB }, "0x100");
+            const std::string sFgABA = compute_windows_epoch_signature({ wB, wA }, "0x100");
+            const std::string sFgB = compute_windows_epoch_signature({ wA, wB }, "0x200");
+            if (!encOk || !decOk || sAB != sBA || sAB == sABC || sAB == sAminB ||
+                sFgA != sFgABA || sFgA == sFgB) {
+                std::fprintf(stderr, "FAIL [WindowsEpochCtrlV2]: enc=%d dec=%d eq=%d diffAdd=%d diffMin=%d fgEq=%d fgDiff=%d\n",
+                             encOk ? 1 : 0, decOk ? 1 : 0, sAB == sBA ? 1 : 0, sAB != sABC ? 1 : 0, sAB != sAminB ? 1 : 0,
+                             sFgA == sFgABA ? 1 : 0, sFgA != sFgB ? 1 : 0);
                 return 99;
             }
-            std::printf("PASS [WindowsEpochCtrlV2]: round-trip + Z-order invariant signature + add/min transitions\n");
+            std::printf("PASS [WindowsEpochCtrlV2]: round-trip + Z-order invariant signature + add/min/fg transitions\n");
+        }
+        // Regression: Stereo3dAnalyzer detects SBS/TB Half/Full, rejects 2D/split/duplicate/mirror/flat, and enforces hysteresis
+        {
+            const uint32_t kW = Stereo3dAnalyzer::kDefaultW;
+            const uint32_t kH = Stereo3dAnalyzer::kDefaultH;
+            auto sampleScene = [](float u, float v, float eyeOffsetX, int frameIdx) -> uint8_t {
+                // Asymmetric textured 3D scene with multiple depth planes (distinct horizontal disparity).
+                const float phase = static_cast<float>(frameIdx) * 0.25f;
+                const float shift = 0.01f * std::sin(phase);
+                // Far background: subtle structured pattern (small disparity).
+                const float bu = (u + shift) + eyeOffsetX * 0.010f;
+                const float bv = v + 0.005f * std::cos(phase);
+                float val = 55.0f + 35.0f * std::sin(bu * 19.0f + bv * 7.0f) * std::cos(bv * 15.0f - bu * 5.0f);
+                // Mid-depth asymmetric tilted block (medium disparity).
+                const float mu = u + eyeOffsetX * 0.025f - 0.32f - 0.03f * std::sin(phase);
+                const float mv = v - 0.38f;
+                if (std::fabs(mu) < 0.14f && std::fabs(mv) < 0.18f) {
+                    val = 165.0f + 55.0f * std::sin(mu * 48.0f + mv * 29.0f);
+                }
+                // Near foreground object on opposite side (larger disparity, breaks symmetry).
+                const float nu = u + eyeOffsetX * 0.055f - 0.72f + 0.02f * std::cos(phase);
+                const float nv = v - 0.62f;
+                const float r2 = nu * nu + nv * nv;
+                if (r2 < 0.022f) {
+                    val = 215.0f - 900.0f * std::fabs(nu) - 600.0f * std::fabs(nv);
+                    val += 25.0f * std::sin(nu * 90.0f);
+                }
+                return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(val)), 0, 255));
+            };
+            auto makeStereoSbs = [&](int frameIdx) {
+                std::vector<uint8_t> img(kW * kH, 0u);
+                const uint32_t hw = kW / 2u;
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const float v = static_cast<float>(y) / static_cast<float>(kH);
+                    for (uint32_t x = 0; x < hw; ++x) {
+                        const float u = static_cast<float>(x) / static_cast<float>(hw);
+                        img[y * kW + x] = sampleScene(u, v, -0.5f, frameIdx);
+                        img[y * kW + hw + x] = sampleScene(u, v, +0.5f, frameIdx);
+                    }
+                }
+                return img;
+            };
+            auto makeStereoTb = [&](int frameIdx) {
+                std::vector<uint8_t> img(kW * kH, 0u);
+                const uint32_t hh = kH / 2u;
+                for (uint32_t y = 0; y < hh; ++y) {
+                    const float v = static_cast<float>(y) / static_cast<float>(hh);
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        const float u = static_cast<float>(x) / static_cast<float>(kW);
+                        img[y * kW + x] = sampleScene(u, v, -0.5f, frameIdx);
+                        img[(hh + y) * kW + x] = sampleScene(u, v, +0.5f, frameIdx);
+                    }
+                }
+                return img;
+            };
+            auto makePlain2d = [&](int frameIdx) {
+                std::vector<uint8_t> img(kW * kH, 0u);
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const float v = static_cast<float>(y) / static_cast<float>(kH);
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        const float u = static_cast<float>(x) / static_cast<float>(kW);
+                        img[y * kW + x] = sampleScene(u, v, 0.0f, frameIdx);
+                    }
+                }
+                return img;
+            };
+            auto makeSplit2d = [&](int frameIdx) {
+                std::vector<uint8_t> img(kW * kH, 0u);
+                const uint32_t hw = kW / 2u;
+                const float ph = static_cast<float>(frameIdx) * 0.25f;
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const float v = static_cast<float>(y) / static_cast<float>(kH);
+                    for (uint32_t x = 0; x < hw; ++x) {
+                        const float u = static_cast<float>(x) / static_cast<float>(hw);
+                        img[y * kW + x] = sampleScene(u, v, 0.0f, frameIdx);
+                        const float alt = 128.0f + 90.0f * std::cos(u * 27.0f + ph) * std::sin(v * 23.0f - ph);
+                        img[y * kW + hw + x] = static_cast<uint8_t>(std::clamp(static_cast<int>(alt), 0, 255));
+                    }
+                }
+                return img;
+            };
+            auto makeDuplicateSbs = [&](int frameIdx) {
+                std::vector<uint8_t> img(kW * kH, 0u);
+                const uint32_t hw = kW / 2u;
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const float v = static_cast<float>(y) / static_cast<float>(kH);
+                    for (uint32_t x = 0; x < hw; ++x) {
+                        const float u = static_cast<float>(x) / static_cast<float>(hw);
+                        const uint8_t px = sampleScene(u, v, 0.0f, frameIdx);
+                        img[y * kW + x] = px;
+                        img[y * kW + hw + x] = px;
+                    }
+                }
+                return img;
+            };
+            auto makeMirrorSbs = [&](int frameIdx) {
+                std::vector<uint8_t> img(kW * kH, 0u);
+                const uint32_t hw = kW / 2u;
+                for (uint32_t y = 0; y < kH; ++y) {
+                    const float v = static_cast<float>(y) / static_cast<float>(kH);
+                    for (uint32_t x = 0; x < hw; ++x) {
+                        const float u = static_cast<float>(x) / static_cast<float>(hw);
+                        const uint8_t px = sampleScene(u, v, 0.0f, frameIdx);
+                        img[y * kW + x] = px;
+                        img[y * kW + kW - 1u - x] = px;
+                    }
+                }
+                return img;
+            };
+
+            auto runFrames = [&](uint32_t srcW, uint32_t srcH, auto fn, int count) {
+                Stereo3dAnalyzer a;
+                Stereo3dDetection d{};
+                for (int i = 0; i < count; ++i) {
+                    auto f = fn(i);
+                    d = a.analyze_frame(f.data(), kW, kH, srcW, srcH, "", static_cast<uint64_t>(i * 500 + 1000));
+                }
+                return d;
+            };
+
+            const Stereo3dDetection dHalfSbs = runFrames(1920u, 1080u, makeStereoSbs, 4);
+            const Stereo3dDetection dFullSbs = runFrames(3840u, 1080u, makeStereoSbs, 4);
+            const Stereo3dDetection dHalfTb  = runFrames(1920u, 1080u, makeStereoTb, 4);
+            const Stereo3dDetection dFullTb  = runFrames(1920u, 2160u, makeStereoTb, 4);
+            const Stereo3dDetection d2d      = runFrames(1920u, 1080u, makePlain2d, 5);
+            const Stereo3dDetection dSplit   = runFrames(1920u, 1080u, makeSplit2d, 5);
+            const Stereo3dDetection dDup     = runFrames(1920u, 1080u, makeDuplicateSbs, 5);
+            const Stereo3dDetection dMirror  = runFrames(1920u, 1080u, makeMirrorSbs, 5);
+            std::vector<uint8_t> blackFrame(kW * kH, 0u);
+            Stereo3dAnalyzer flatA;
+            const Stereo3dDetection dFlat = flatA.analyze_frame(blackFrame.data(), kW, kH, 1920u, 1080u, "", 1000u);
+
+            // Hysteresis: 2 black frames keep active 3D; 5 consecutive 2D frames exit back to NONE.
+            Stereo3dAnalyzer hysA;
+            Stereo3dDetection hRes{};
+            for (int i = 0; i < 4; ++i) {
+                auto f = makeStereoSbs(i);
+                hRes = hysA.analyze_frame(f.data(), kW, kH, 1920u, 1080u, "", static_cast<uint64_t>(1000 + i * 500));
+            }
+            const bool hysEntered = (hRes.mode == D2X_STEREO_MODE_HALF_SBS);
+            for (int i = 0; i < 2; ++i) {
+                hRes = hysA.analyze_frame(blackFrame.data(), kW, kH, 1920u, 1080u, "", static_cast<uint64_t>(3000 + i * 500));
+            }
+            const bool hysHeld = (hRes.mode == D2X_STEREO_MODE_HALF_SBS);
+            for (int i = 0; i < 3; ++i) {
+                auto f = makePlain2d(10 + i);
+                hRes = hysA.analyze_frame(f.data(), kW, kH, 1920u, 1080u, "", static_cast<uint64_t>(4000 + i * 500));
+            }
+            const bool hysExited = (hRes.mode == D2X_STEREO_MODE_NONE);
+
+            // Proto v2 round-trip for D2X_TYPE_CTRL_STEREO_HINT (8 bytes).
+            V2SessionCiphers h2cEnc, h2cDec;
+            bool hintCryptoOk = false;
+            if (h2cEnc.init("stereo_tok", "102030405060708090a0b0c0d0e0f001", D2X_DIR_H2C) &&
+                h2cDec.init("stereo_tok", "102030405060708090a0b0c0d0e0f001", D2X_DIR_H2C)) {
+                D2xStereoHintPayload spIn{ D2X_STEREO_MODE_FULL_SBS, 92u, D2X_STEREO_HINT_FLAG_FULL_ASPECT, 0u };
+                std::vector<uint8_t> spFrame, spOut;
+                auto* encCtrl = h2cEnc.channel(D2X_CHAN_CONTROL);
+                auto* decCtrl = h2cDec.channel(D2X_CHAN_CONTROL);
+                Kde2Header k2h{};
+                if (encCtrl && decCtrl &&
+                    D2X_TYPE_CTRL_STEREO_HINT == 9u &&
+                    sizeof(D2xStereoHintPayload) == 8u &&
+                    encCtrl->encrypt_kde2(D2X_TYPE_CTRL_STEREO_HINT, 0, 1,
+                                          reinterpret_cast<const uint8_t*>(&spIn), sizeof(spIn), spFrame)) {
+                    std::memcpy(&k2h, spFrame.data(), sizeof(k2h));
+                    hintCryptoOk = (k2h.type == D2X_TYPE_CTRL_STEREO_HINT) &&
+                                   decCtrl->decrypt_kde2(k2h, spFrame.data() + sizeof(k2h),
+                                                         spFrame.data() + sizeof(k2h) + k2h.payload_len, spOut) &&
+                                   spOut.size() == sizeof(spIn) &&
+                                   std::memcmp(spOut.data(), &spIn, sizeof(spIn)) == 0;
+                }
+            }
+
+            if (dHalfSbs.mode != D2X_STEREO_MODE_HALF_SBS ||
+                dFullSbs.mode != D2X_STEREO_MODE_FULL_SBS ||
+                dHalfTb.mode != D2X_STEREO_MODE_HALF_TB ||
+                dFullTb.mode != D2X_STEREO_MODE_FULL_TB ||
+                d2d.mode != D2X_STEREO_MODE_NONE ||
+                dSplit.mode != D2X_STEREO_MODE_NONE ||
+                dDup.mode != D2X_STEREO_MODE_NONE ||
+                dMirror.mode != D2X_STEREO_MODE_NONE ||
+                dFlat.mode != D2X_STEREO_MODE_NONE ||
+                !hysEntered || !hysHeld || !hysExited || !hintCryptoOk) {
+                std::fprintf(stderr,
+                    "FAIL [Stereo3dDetector]: hSbs=%u fSbs=%u hTb=%u fTb=%u 2d=%u split=%u dup=%u mir=%u flat=%u hys=%d%d%d crypto=%d\n",
+                    dHalfSbs.mode, dFullSbs.mode, dHalfTb.mode, dFullTb.mode,
+                    d2d.mode, dSplit.mode, dDup.mode, dMirror.mode, dFlat.mode,
+                    hysEntered ? 1 : 0, hysHeld ? 1 : 0, hysExited ? 1 : 0, hintCryptoOk ? 1 : 0);
+                return 100;
+            }
+            std::printf("PASS [Stereo3dDetector]: SBS/TB Half/Full detected, 2D/split/dup/mirror/flat rejected, hysteresis + KDE2 round-trip verified\n");
         }
         // Regression: JumpList CRC-64/MS hash, mnemonic stripping, and live menu JSON structure
         {
@@ -3673,11 +3870,31 @@ inline int run_self_test() {
             ShowWindow(dummySelf, SW_SHOWNOACTIVATE);
         }
 
+        WNDCLASSW wcHost{};
+        wcHost.lpfnWndProc = DefWindowProcW;
+        wcHost.hInstance = wc.hInstance;
+        wcHost.lpszClassName = L"Desk2XRHostWindowClass";
+        const ATOM hostClsAtom = RegisterClassW(&wcHost);
+        HWND hostGuiSelf = CreateWindowExW(
+            WS_EX_LAYERED,
+            L"Desk2XRHostWindowClass",
+            L"Desk2XR Host SelfTest",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            ox + 20, oy + 20, 420, 320,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        if (hostGuiSelf) {
+            SetLayeredWindowAttributes(hostGuiSelf, 0, 1, LWA_ALPHA);
+            ShowWindow(hostGuiSelf, SW_SHOWNOACTIVATE);
+        }
+
         XrViewWindow xrAppTest;
         const bool started = xrAppTest.start([]() {}, true, "", true, false, false, nullptr, nullptr, {}, "en");
         HWND xrHwnd = started ? xrAppTest.preview_hwnd() : nullptr;
 
         bool enumOk = false;
+        bool hostGuiEnumOk = false;
+        bool hostGuiResizeOk = false;
         bool wdaSuspendOk = false;
         bool wdaRestoreOk = false;
         bool resizeSelfOk = false;
@@ -3686,12 +3903,22 @@ inline int run_self_test() {
         if (xrHwnd && IsWindow(xrHwnd)) {
             auto wins = enumerate_windows();
             bool foundXr = false;
+            bool foundHostGui = false;
             bool foundDummy = false;
             for (const auto& w : wins) {
                 if (w.hwnd == xrHwnd) foundXr = true;
+                if (hostGuiSelf && w.hwnd == hostGuiSelf) foundHostGui = true;
                 if (w.hwnd == dummySelf) foundDummy = true;
             }
             enumOk = foundXr && !foundDummy;
+            hostGuiEnumOk = (hostGuiSelf != nullptr) && foundHostGui;
+
+            if (hostGuiSelf && IsWindow(hostGuiSelf)) {
+                int hOutW = 0, hOutH = 0;
+                bool hChg = false, hResz = false;
+                std::string hErr;
+                hostGuiResizeOk = resize_app_window(hostGuiSelf, 500, 400, hOutW, hOutH, hChg, hResz, hErr, true);
+            }
 
             GetWindowDisplayAffinity(xrHwnd, &affInit);
             XrViewWindow::acquire_app_window_capture(xrHwnd);
@@ -3709,17 +3936,20 @@ inline int run_self_test() {
         }
 
         xrAppTest.stop();
+        if (hostGuiSelf) DestroyWindow(hostGuiSelf);
+        if (hostClsAtom != 0) UnregisterClassW(L"Desk2XRHostWindowClass", wc.hInstance);
         if (dummySelf) DestroyWindow(dummySelf);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
-        if (!started || !enumOk || !wdaSuspendOk || !resizeSelfOk || !wdaRestoreOk) {
-            std::fprintf(stderr, "FAIL [XrViewAppWindowCapture]: started=%d enum=%d suspend=%d(init=0x%lX acq=0x%lX) resize=%d restore=%d(rel=0x%lX)\n",
-                         started ? 1 : 0, enumOk ? 1 : 0, wdaSuspendOk ? 1 : 0,
+        if (!started || !enumOk || !hostGuiEnumOk || !hostGuiResizeOk || !wdaSuspendOk || !resizeSelfOk || !wdaRestoreOk) {
+            std::fprintf(stderr, "FAIL [XrViewAppWindowCapture]: started=%d enum=%d hostGuiEnum=%d hostGuiResize=%d suspend=%d(init=0x%lX acq=0x%lX) resize=%d restore=%d(rel=0x%lX)\n",
+                         started ? 1 : 0, enumOk ? 1 : 0, hostGuiEnumOk ? 1 : 0, hostGuiResizeOk ? 1 : 0,
+                         wdaSuspendOk ? 1 : 0,
                          static_cast<unsigned long>(affInit), static_cast<unsigned long>(affAcq),
                          resizeSelfOk ? 1 : 0, wdaRestoreOk ? 1 : 0, static_cast<unsigned long>(affRel));
             return 102;
         }
-        std::printf("PASS [XrViewAppWindowCapture]: enum(xr=1,otherSelf=0), WDA suspend(0x%lX->0->0x%lX), & self-resize verified\n",
+        std::printf("PASS [XrViewAppWindowCapture]: enum(xr=1,hostGui=1,otherSelf=0), hostGuiResize=1, WDA suspend(0x%lX->0->0x%lX), & self-resize verified\n",
                     static_cast<unsigned long>(affInit), static_cast<unsigned long>(affRel));
     }
 
@@ -5996,6 +6226,46 @@ inline int run_self_test() {
             const bool enterCleared = (std::fabs(ecs[0].triggerVal) < 1e-4f) &&
                                       ((ecs[0].buttonsMask & kVrBtnTriggerClick) == 0u);
 
+            // KB&Mouse hand-pose suppression: locomotion/turn suppress both hands while keeping WASD/turn active;
+            // short 350ms active-input debounce releases cleanly so Android XR's motion wake-up is never blocked;
+            // Esc with no locomotion keys held keeps hands tracked.
+            VrWasdController sw;
+            sw.set_vr_focused(true);
+            VrControllerState scs[2]{};
+            scs[0].valid = 1u; scs[1].valid = 1u;
+            scs[0].handConfidence = 1.0f; scs[1].handConfidence = 1.0f;
+            scs[0].bonesValid = kVrBoneFlagFingerAngles; scs[1].bonesValid = kVrBoneFlagFingerAngles;
+            sw.on_key_event('W', true, nullptr, t0);
+            sw.apply_to_controllers(scs, false, t0);
+            const bool holdSuppressed = (scs[0].valid == 0u) && (scs[1].valid == 0u) &&
+                                        (scs[0].thumbstick[1] > 0.5f) &&
+                                        ((scs[0].bonesValid & kVrBoneFlagFingerAngles) == 0u);
+            sw.on_key_event('W', false, nullptr, t0 + 100ULL);
+            scs[0].valid = 1u; scs[1].valid = 1u;
+            sw.apply_to_controllers(scs, false, t0 + 250ULL);
+            const bool coolHeld = (scs[0].valid == 0u) && (scs[1].valid == 0u);
+            scs[0].valid = 1u; scs[1].valid = 1u;
+            sw.apply_to_controllers(scs, false, t0 + 500ULL);
+            const bool coolExpired = (scs[0].valid == 1u) && (scs[1].valid == 1u);
+            sw.on_mouse_turn_delta(20, t0 + 4000ULL);
+            scs[0].valid = 1u; scs[1].valid = 1u;
+            sw.apply_to_controllers(scs, false, t0 + 4150ULL);
+            const bool turnSuppressed = (scs[0].valid == 0u) && (scs[1].valid == 0u);
+            scs[0].valid = 1u; scs[1].valid = 1u;
+            sw.apply_to_controllers(scs, false, t0 + 4450ULL);
+            const bool turnExpired = (scs[0].valid == 1u) && (scs[1].valid == 1u);
+            sw.on_key_event(VK_ESCAPE, true, nullptr, t0 + 8000ULL);
+            sw.on_key_event(VK_ESCAPE, false, nullptr, t0 + 8010ULL);
+            scs[0].valid = 1u; scs[1].valid = 1u;
+            sw.apply_to_controllers(scs, false, t0 + 8020ULL);
+            const bool escNotSuppressed = (scs[0].valid == 1u) && (scs[1].valid == 1u);
+            if (!holdSuppressed || !coolHeld || !coolExpired || !turnSuppressed || !turnExpired || !escNotSuppressed) {
+                std::fprintf(stderr, "FAIL [VrControlsAndLaunch]: kbMouseSuppress=%d%d%d%d%d%d\n",
+                             holdSuppressed ? 1 : 0, coolHeld ? 1 : 0, coolExpired ? 1 : 0,
+                             turnSuppressed ? 1 : 0, turnExpired ? 1 : 0, escNotSuppressed ? 1 : 0);
+                return 101;
+            }
+
             VrHostController mc;
             mc.configure("", true);
             const bool stOk = mc.start_session(VrQualityTier::Light);
@@ -6304,6 +6574,28 @@ inline int run_self_test() {
             return 125;
         }
         std::printf("PASS [VrControlsAndLaunch]: WASD norm/focus-reset, hook VK guard, remote key wire (4B), dance-lock, mat34->pose, parent-local 26->31 skeleton, compact wire (396B), default mic-unmuted, and audio gate verified\n");
+    }
+
+    {
+        static_assert(sizeof(VrIpcSceneAppPayload) == 8, "VrIpcSceneAppPayload size");
+        const DWORD selfPid = GetCurrentProcessId();
+        const auto tree = VrHostController::collect_process_tree_pids({ selfPid });
+        const bool treeOk = (tree.count(selfPid) == 1u);
+        VrHostController vrAudioCtrl;
+        const bool defOk = !vrAudioCtrl.is_app_audio_muted();
+        const std::string initJson = vrAudioCtrl.status_json();
+        const bool jsonOk = (initJson.find("\"app_audio_muted\":false") != std::string::npos) &&
+                            (initJson.find("\"vr_app_pid\":") != std::string::npos);
+        vrAudioCtrl.set_app_audio_muted(true);
+        const bool mutedOk = vrAudioCtrl.is_app_audio_muted();
+        vrAudioCtrl.set_app_audio_muted(false);
+        const bool restoredOk = !vrAudioCtrl.is_app_audio_muted();
+        if (!treeOk || !defOk || !jsonOk || !mutedOk || !restoredOk) {
+            std::fprintf(stderr, "FAIL [VrAppAudioMute]: tree=%d def=%d json=%d muted=%d restored=%d\n",
+                         treeOk ? 1 : 0, defOk ? 1 : 0, jsonOk ? 1 : 0, mutedOk ? 1 : 0, restoredOk ? 1 : 0);
+            return 126;
+        }
+        std::printf("PASS [VrAppAudioMute]: VrIpcSceneAppPayload (8B), process-tree BFS, status_json fields, and mute/restore toggle verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

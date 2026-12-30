@@ -47,12 +47,13 @@ class HandGestureSettingsStrings(
     val palmBarAddLeftBtn: String = "+ Left",
     val palmBarAddRightBtn: String = "+ Right",
     val palmBarResetTitle: String = "Reset to Default Layout",
-    val palmBarResetSummary: String = "Home • Presets • [Hide All] • Start • Speaker",
+    val palmBarResetSummary: String = "Home • Presets • [Hide All] • Speaker",
     val palmActLauncher: String = "Home Panel",
     val palmActPresets: String = "Presets",
     val palmActStartMenu: String = "Start / OS Launcher",
     val palmActStashMonitors: String = "Stash / Restore All Monitors",
     val palmActSpeakerMute: String = "Speaker Mute",
+    val palmActVrToggle: String = "Enter / Exit VR",
     val palmActMicMute: String = "Mic Mute",
     val palmActFollow: String = "Follow Mode",
     val palmActHomeSpace: String = "Return to Home Space",
@@ -66,6 +67,8 @@ class HandGestureSettingsStrings(
     val palmHudRestoreMonitors: String = "Restore",
     val palmHudMute: String = "Mute",
     val palmHudUnmute: String = "Unmute",
+    val palmHudEnterVr: String = "Enter VR",
+    val palmHudExitVr: String = "Exit VR",
     val palmHudMicOff: String = "Mic Off",
     val palmHudMicOn: String = "Mic On",
     val palmHudKeyboard: String = "Keyboard",
@@ -212,7 +215,7 @@ class SetupWizardStrings(
     val quickAdjustGuideHint: String = "↔ Drag / Wheel",
     val sidebarFullSpaceOffBtn: String = "Full Space: OFF",
     val sidebarFullSpaceOnBtn: String = "Full Space: ON",
-    val sidebarControlCenterBtn: String = "Control Center",
+    val sidebarControlCenterBtn: String = "Control",
     val xrChromeMonitorSettings: String = "Monitor settings",
     val xrChromeAppSettings: String = "App settings",
     val xrChromeDisableSpatialAudio: String = "Disable spatial audio",
@@ -289,6 +292,12 @@ class SetupWizardStrings(
     val appMenuSecPinned: String = "Pinned",
     val appMenuSecRecent: String = "Recent",
     val appMenuSecTasks: String = "Tasks",
+    val appMenuSpatialAudioOn: String = "Spatial audio: ON",
+    val appMenuSpatialAudioOff: String = "Spatial audio: OFF",
+    val monitorSpatialAudioHostTitle: String = "Spatial audio (this PC)",
+    val monitorSpatialAudioHostSummary: String = "Anchor this PC's monitor and background audio to its window in Full Space",
+    val monitorSpatialAudioAppTitle: String = "Spatial audio (this app)",
+    val monitorSpatialAudioAppSummary: String = "Anchor this app's audio to its window in Full Space (turn off for non-spatial music)",
 ) {
     @Volatile private var sb: SidebarShortPack? = null
     @Volatile private var xr: XrViewI18nPack? = null
@@ -561,6 +570,8 @@ class AppSettingsStrings(
     val multiPcColorBorderSummary: String = "Assigns each paired PC a unique border color, shown only while monitors from 2 or more PCs are open at once",
     val sidebarBlackoutOffBtn: String = "Show PC Screen",
     val sidebarBlackoutOnBtn: String = "PC Screen: ON",
+    val sidebarSpatialAudioOnBtn: String = "Spatial Audio: ON",
+    val sidebarSpatialAudioOffBtn: String = "Spatial Audio: OFF",
     val sidebarLockPcBtn: String = "Lock PC",
     val quickDeckLockBtn: String = "Lock",
     val monitorLockPcTitle: String = "Lock This PC",
@@ -1032,6 +1043,8 @@ class AppStrings(
     val multiPcColorBorderSummary: String get() = settingsExtra.multiPcColorBorderSummary
     val sidebarBlackoutOffBtn: String get() = settingsExtra.sidebarBlackoutOffBtn
     val sidebarBlackoutOnBtn: String get() = settingsExtra.sidebarBlackoutOnBtn
+    val sidebarSpatialAudioOnBtn: String get() = settingsExtra.sidebarSpatialAudioOnBtn
+    val sidebarSpatialAudioOffBtn: String get() = settingsExtra.sidebarSpatialAudioOffBtn
     val sidebarLockPcBtn: String get() = settingsExtra.sidebarLockPcBtn
     val quickDeckLockBtn: String get() = settingsExtra.quickDeckLockBtn
     val monitorLockPcTitle: String get() = settingsExtra.monitorLockPcTitle
@@ -1223,4 +1236,10 @@ class AppStrings(
     val appMenuSecPinned: String get() = settingsExtra.setupExtra.appMenuSecPinned
     val appMenuSecRecent: String get() = settingsExtra.setupExtra.appMenuSecRecent
     val appMenuSecTasks: String get() = settingsExtra.setupExtra.appMenuSecTasks
+    val appMenuSpatialAudioOn: String get() = settingsExtra.setupExtra.appMenuSpatialAudioOn
+    val appMenuSpatialAudioOff: String get() = settingsExtra.setupExtra.appMenuSpatialAudioOff
+    val monitorSpatialAudioHostTitle: String get() = settingsExtra.setupExtra.monitorSpatialAudioHostTitle
+    val monitorSpatialAudioHostSummary: String get() = settingsExtra.setupExtra.monitorSpatialAudioHostSummary
+    val monitorSpatialAudioAppTitle: String get() = settingsExtra.setupExtra.monitorSpatialAudioAppTitle
+    val monitorSpatialAudioAppSummary: String get() = settingsExtra.setupExtra.monitorSpatialAudioAppSummary
 }

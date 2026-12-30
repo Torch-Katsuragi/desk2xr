@@ -843,6 +843,19 @@ internal fun StreamPanelSession.startStreamLoop() {
                                             .int.toLong() and 0xFFFFFFFFL
                                         StreamWindowRegistry.notifyRemoteWindowsEpoch(hostKeyForRegistry(), epoch)
                                     } else if (chan == Desk2XRProtocol.CHAN_CONTROL &&
+                                        msgType == Desk2XRProtocol.TYPE_CTRL_STEREO_HINT &&
+                                        plain.size >= 8
+                                    ) {
+                                        val sb = ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN)
+                                        val sMode = sb.get().toInt() and 0xFF
+                                        val sConf = sb.get().toInt() and 0xFF
+                                        val sFlags = sb.short.toInt() and 0xFFFF
+                                        mainHandler.post {
+                                            if (!isDisposed) {
+                                                onStereo3dHintChanged?.invoke(sMode, sConf, sFlags)
+                                            }
+                                        }
+                                    } else if (chan == Desk2XRProtocol.CHAN_CONTROL &&
                                         msgType == Desk2XRProtocol.TYPE_CTRL_IDLE_KEEPALIVE
                                     ) {
                                         refreshIdleStatsIfDue()
@@ -983,6 +996,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                         streamWaitBanner?.visibility = View.GONE
                                     }
                                     if (isVideoViewInitialized()) {
+                                        videoView.visibility = if (externalVideoSurface != null) View.INVISIBLE else View.VISIBLE
                                         videoView.alpha = if (groupPlacementVisualActive) 0.58f else if (streamDisconnectedOverlay.get()) 0.45f else 1.0f
                                     }
                                 }
@@ -1018,28 +1032,32 @@ internal fun StreamPanelSession.startStreamLoop() {
                             android.util.Log.i("Desk2XR", "Host delivered fallback codec=$deliveredCodec (requested=$reqCodec) [$hostName $srcType:$srcId]")
                             persistHostCodecFallback(deliveredCodec)
                         }
-                        if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isAv1 != codecIsAv1 || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
-                            if (!surfaceReady && (isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated) {
+                        val needReconfigForSurface = pendingSurfaceSwitch.get()
+                        if ((codec == null || needReconfigForSurface || resChanged || w != codecWidth || h != codecHeight || isAv1 != codecIsAv1 || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
+                            if (!surfaceReady && externalVideoSurface == null && (isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated) {
                                 val waitDeadline = SystemClock.uptimeMillis() + 1500L
-                                while (!surfaceReady && !stopFlag.get() && SystemClock.uptimeMillis() < waitDeadline) {
+                                while (!surfaceReady && externalVideoSurface == null && !stopFlag.get() && SystemClock.uptimeMillis() < waitDeadline) {
                                     Thread.sleep(2L)
                                 }
                             }
-                            val activeSurf = currentSurface
-                            if (!surfaceReady || activeSurf == null || !activeSurf.isValid) {
+                            val activeSurf = resolveActiveDecodeSurface()
+                            if ((!surfaceReady && externalVideoSurface == null) || activeSurf == null || !activeSurf.isValid) {
                                 if (isEphemeralFlyoutStream || isEphemeralSecureStream) {
                                     break
                                 }
                             } else if (isAv1) {
+                                pendingSurfaceSwitch.set(false)
                                 configureAv1Codec(w, h)
                             } else if (isHevc) {
                                 val csd0 = Desk2XRProtocol.extractHevcCsd0(payloadBuf, payloadLen)
                                 if (csd0 != null) {
+                                    pendingSurfaceSwitch.set(false)
                                     configureHevcCodec(w, h, csd0, is10Bit)
                                 }
                             } else {
                                 val (sps, pps) = Desk2XRProtocol.extractSpsPps(payloadBuf, payloadLen)
                                 if (sps != null && pps != null) {
+                                    pendingSurfaceSwitch.set(false)
                                     configureAvcCodec(w, h, sps, pps)
                                 }
                             }
@@ -1432,14 +1450,11 @@ internal fun StreamPanelSession.applyLowLatencyFormat(fmt: MediaFormat, decoderN
         fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
         fmt.setInteger("vendor.qti-ext-dec-picture-order.enable", if (decoderName.startsWith("c2.", ignoreCase = true)) 1 else 0)
         fmt.setInteger("vendor.qti-ext-dec-frame-drop.enable", 1)
-        fmt.setInteger("vendor.qti-ext-output-sw-fence-enable.value", 1)
-        fmt.setInteger("vendor.qti-ext-output-fence.enable", 1)
-        fmt.setInteger("vendor.qti-ext-output-fence.fence_type", 1)
     }
 }
 
 internal fun StreamPanelSession.configureAv1Codec(w: Int, h: Int) {
-    val surf = currentSurface ?: return
+    val surf = resolveActiveDecodeSurface() ?: return
     releaseCodec()
     try {
         val (mc, decName) = selectLowLatencyDecoder("video/av01")
@@ -1477,7 +1492,7 @@ internal fun StreamPanelSession.configureAv1Codec(w: Int, h: Int) {
 }
 
 internal fun StreamPanelSession.configureHevcCodec(w: Int, h: Int, csd0: ByteArray, is10Bit: Boolean) {
-    val surf = currentSurface ?: return
+    val surf = resolveActiveDecodeSurface() ?: return
     releaseCodec()
     try {
         val (mc, decName) = selectLowLatencyDecoder("video/hevc")
@@ -1516,7 +1531,7 @@ internal fun StreamPanelSession.configureHevcCodec(w: Int, h: Int, csd0: ByteArr
 }
 
 internal fun StreamPanelSession.configureAvcCodec(w: Int, h: Int, sps: ByteArray, pps: ByteArray) {
-    val surf = currentSurface ?: return
+    val surf = resolveActiveDecodeSurface() ?: return
     releaseCodec()
     try {
         val (mc, decName) = selectLowLatencyDecoder("video/avc")
@@ -1553,10 +1568,12 @@ internal fun StreamPanelSession.configureAvcCodec(w: Int, h: Int, sps: ByteArray
 
 internal fun StreamPanelSession.onCodecConfigured(w: Int, h: Int) {
     mainHandler.post {
-        applyTargetSurfaceFrameRate(currentSurface)
-        surfaceView?.holder?.setFixedSize(w, h)
-        textureView?.surfaceTexture?.setDefaultBufferSize(w, h)
-        updateSurfaceAspectRatio()
+        applyTargetSurfaceFrameRate(resolveActiveDecodeSurface())
+        if (externalVideoSurface == null) {
+            surfaceView?.holder?.setFixedSize(w, h)
+            textureView?.surfaceTexture?.setDefaultBufferSize(w, h)
+            updateSurfaceAspectRatio()
+        }
         onDecodedSizeChanged?.invoke(w, h)
         if (pendingQualitySwitchToast) {
             pendingQualitySwitchToast = false
@@ -1733,6 +1750,7 @@ internal fun StreamPanelSession.startDrainThreadLocked(mc: MediaCodec) {
                                 streamWaitBanner?.visibility = View.GONE
                             }
                             if (isVideoViewInitialized()) {
+                                videoView.visibility = if (externalVideoSurface != null) View.INVISIBLE else View.VISIBLE
                                 videoView.alpha = if (groupPlacementVisualActive) 0.58f else if (secureDesktopBlockedOverlay.get()) 0.45f else 1.0f
                             }
                             refreshSurfacePointerIcon()

@@ -114,6 +114,7 @@ class StreamPanelSession(
     var onShellViewportChanged: ((ShellViewportUpdate) -> Unit)? = null
     var onSecureDesktopActiveChanged: ((Boolean) -> Unit)? = null
     var onDecodedSizeChanged: ((Int, Int) -> Unit)? = null
+    var onStereo3dHintChanged: ((mode: Int, confidence: Int, flags: Int) -> Unit)? = null
     var onStreamReconnected: (() -> Unit)? = null
     var customViewToNormMapper: ((Float, Float, Int, Int) -> Pair<Float, Float>?)? = null
     var onCustomVoidTapWhileFlyoutOpen: (() -> Unit)? = null
@@ -255,6 +256,46 @@ class StreamPanelSession(
     internal var surfaceEverCreated = false
     @Volatile
     internal var currentSurface: Surface? = null
+    @Volatile
+    internal var externalVideoSurface: Surface? = null
+    internal val pendingSurfaceSwitch = AtomicBoolean(false)
+
+    internal fun resolveActiveDecodeSurface(): Surface? =
+        externalVideoSurface?.takeIf { it.isValid }
+            ?: ownedTextureSurface?.takeIf { it.isValid }
+            ?: surfaceView?.holder?.surface?.takeIf { it.isValid }
+
+    fun setExternalVideoSurface(surf: Surface?) {
+        if (surf == null) {
+            val hadExternal = (externalVideoSurface != null)
+            externalVideoSurface = null
+            currentSurface = resolveActiveDecodeSurface()
+            pendingSurfaceSwitch.set(false)
+            if (hadExternal) {
+                // Release decoder synchronously so no MediaCodec producer remains bound before caller disposes SurfaceEntity.
+                releaseCodec()
+                runOnMain {
+                    if (isVideoViewInitialized()) {
+                        videoView.visibility = View.VISIBLE
+                        videoView.alpha = if (groupPlacementVisualActive) 0.58f
+                        else if (secureDesktopBlockedOverlay.get() || streamDisconnectedOverlay.get()) 0.45f
+                        else 1.0f
+                    }
+                }
+                enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+            }
+            return
+        }
+        externalVideoSurface = surf
+        currentSurface = surf
+        pendingSurfaceSwitch.set(true)
+        runOnMain {
+            if (isVideoViewInitialized()) {
+                videoView.visibility = View.INVISIBLE
+            }
+        }
+        enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
+    }
     @Volatile
     internal var dynamicHostFpsCap: Int = 0
     @Volatile
@@ -751,6 +792,15 @@ class StreamPanelSession(
             .start()
     }
 
+    private var fullSpaceCornerRadiusScale: Float = 1.0f
+
+    internal fun setFullSpaceCornerRadiusScale(scale: Float) {
+        val clamped = scale.coerceIn(0.40f, 2.0f)
+        if (kotlin.math.abs(clamped - fullSpaceCornerRadiusScale) < 0.01f) return
+        fullSpaceCornerRadiusScale = clamped
+        runOnUiThread { updateMultiPcBorderUi() }
+    }
+
     internal val multiPcBorderListener: () -> Unit = {
         runOnUiThread { updateMultiPcBorderUi() }
     }
@@ -782,10 +832,17 @@ class StreamPanelSession(
         val showBorder = HostColorStore.isMultiPcBorderEnabled(hostActivity) &&
             StreamWindowRegistry.activeHostKeys().size >= 2
         val accent = HostColorStore.colorIntForHost(hostActivity, hostKeyForRegistry())
+        val focusedRim = isEffectiveWindowFocused &&
+            !(isEmbeddedInFullSpacePanel && (
+                FullSpaceSessionController.isVrFocusedForControlCenter() ||
+                    FullSpaceSessionController.isFocusFrameAnimatingTo(streamUriStr)
+                ))
         val density = resources.displayMetrics.density
         val existing = rootFrame.foreground as? MultiPcBorderDrawable
         if (existing != null && existing.accentColor == accent && existing.isColored == showBorder && existing.drawXrSystemRim == fullSpaceRim) {
             existing.padPx = pad
+            existing.isFocused = focusedRim
+            existing.cornerRadiusScale = fullSpaceCornerRadiusScale
             existing.invalidateSelf()
         } else {
             rootFrame.foreground = MultiPcBorderDrawable(
@@ -796,6 +853,8 @@ class StreamPanelSession(
                 { if (::videoView.isInitialized) videoView else null },
                 { quickDeckWrap },
                 drawXrSystemRim = fullSpaceRim,
+                isFocused = focusedRim,
+                cornerRadiusScale = fullSpaceCornerRadiusScale,
             )
         }
     }
@@ -1098,6 +1157,8 @@ class StreamPanelSession(
             }
         }
         try { streamSocket?.close() } catch (_: Exception) {}
+        externalVideoSurface = null
+        pendingSurfaceSwitch.set(false)
         releaseCodec()
         try { ownedTextureSurface?.release() } catch (_: Throwable) {}
         ownedTextureSurface = null
@@ -1404,6 +1465,7 @@ class StreamPanelSession(
             PcKeyboardBridge.refreshRemoteStreamFocusState()
             refreshSurfacePointerIcon()
             syncLocalPointerCaptureState()
+            updateMultiPcBorderUi()
             notifyStateChanged()
         }
     }
@@ -1986,7 +2048,7 @@ class StreamPanelSession(
         touchInputEnabled && !isFinishing && !isDestroyed && !isSettingsOverlayVisible() &&
             (isEffectiveWindowFocused || isCrossStreamSelected)
 
-    fun pushWindowFocusState(forceUnfocused: Boolean = false) {
+    fun pushWindowFocusState(forceUnfocused: Boolean = false, skipHostUnfocusPacket: Boolean = false) {
         if (forceUnfocused) {
             isCrossStreamSelected = false
         }
@@ -1994,7 +2056,42 @@ class StreamPanelSession(
             (hasWindowFocus() || isCrossStreamSelected) && !isSettingsOverlayVisible()
         isEffectiveWindowFocused = effectiveFocus && touchInputEnabled
         lastFocusPacketSentUptimeMs = SystemClock.uptimeMillis()
-        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (isEffectiveWindowFocused) 1 else 0, 0f, 0f)
+        if (isEffectiveWindowFocused || !skipHostUnfocusPacket) {
+            enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, if (isEffectiveWindowFocused) 1 else 0, 0f, 0f)
+        }
+        PcKeyboardBridge.refreshRemoteStreamFocusState()
+        val hostKey = hostKeyForRegistry()
+        if (isEffectiveWindowFocused || !StreamWindowRegistry.hasFocusedStreamForHost(hostKey)) {
+            BtKeyboardGrabBridge.updateStreamFocus(
+                context = hostActivity,
+                hostKey = hostKey,
+                hostIp = hostIp,
+                hostPort = hostPort,
+                token = token,
+                focused = isEffectiveWindowFocused,
+            )
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            syncLocalPointerCaptureState()
+            updateMultiPcBorderUi()
+        } else {
+            mainHandler.post {
+                syncLocalPointerCaptureState()
+                updateMultiPcBorderUi()
+            }
+        }
+    }
+
+    internal fun adoptRemoteForegroundFocus() {
+        if (isFinishing || isDestroyed || !touchInputEnabled || isSettingsOverlayVisible()) return
+        isCrossStreamSelected = true
+        isEffectiveWindowFocused = true
+        lastFocusPacketSentUptimeMs = SystemClock.uptimeMillis()
+        // Send focus=1 to the Windows Host BEFORE notifying sibling streams so
+        // anyVideoStreamFocused swaps atomically without dipping to false.
+        enqueueKdi(Desk2XRProtocol.CMD_WINDOW_FOCUS, 1, 0f, 0f)
+        StreamWindowRegistry.notifyStreamWindowInteracted(this, streamUriStr, fromRemoteOs = true)
+        StreamWindowRegistry.notifyHostStreamFocused(hostKeyForRegistry())
         PcKeyboardBridge.refreshRemoteStreamFocusState()
         BtKeyboardGrabBridge.updateStreamFocus(
             context = hostActivity,
@@ -2002,12 +2099,16 @@ class StreamPanelSession(
             hostIp = hostIp,
             hostPort = hostPort,
             token = token,
-            focused = isEffectiveWindowFocused,
+            focused = true,
         )
         if (Looper.myLooper() == Looper.getMainLooper()) {
             syncLocalPointerCaptureState()
+            updateMultiPcBorderUi()
         } else {
-            mainHandler.post { syncLocalPointerCaptureState() }
+            mainHandler.post {
+                syncLocalPointerCaptureState()
+                updateMultiPcBorderUi()
+            }
         }
     }
 
@@ -2196,8 +2297,10 @@ class StreamPanelSession(
                         ownedTextureSurface?.release()
                         val surf = Surface(st)
                         ownedTextureSurface = surf
-                        currentSurface = surf
-                        applyTargetSurfaceFrameRate(surf)
+                        currentSurface = resolveActiveDecodeSurface()
+                        if (externalVideoSurface == null) {
+                            applyTargetSurfaceFrameRate(surf)
+                        }
                         surfaceReady = true
                         surfaceEverCreated = true
                         if (netThread == null && !stopFlag.get()) {
@@ -2211,8 +2314,12 @@ class StreamPanelSession(
 
                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                         surfaceReady = false
-                        currentSurface = null
-                        releaseCodec()
+                        if (externalVideoSurface == null) {
+                            currentSurface = null
+                            releaseCodec()
+                        } else {
+                            currentSurface = resolveActiveDecodeSurface()
+                        }
                         ownedTextureSurface?.release()
                         ownedTextureSurface = null
                         return true

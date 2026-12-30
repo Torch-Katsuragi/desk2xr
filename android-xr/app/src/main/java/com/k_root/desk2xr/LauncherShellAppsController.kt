@@ -387,7 +387,7 @@ internal fun LauncherActivity.setStageMode(mode: String) {
             StreamWindowRegistry.closeMonitorsForHost(this, hKey)
             StreamWindowRegistry.clearSecureDesktopUserDismissal(hKey)
             if (prevMode != "apps") {
-                lastSources?.let { seedKnownAppWindowsBaseline(hKey, it.windows) }
+                lastSources?.let { seedKnownAppWindowsBaseline(hKey, it.windows, it.foregroundWindowId) }
             }
         }
         updateStageModeUi()
@@ -459,7 +459,7 @@ internal fun LauncherActivity.setStageMode(mode: String) {
                                 recordHostMonitors(hKey, freshRes.monitors)
                                 lastSources = freshRes
                                 StreamWindowRegistry.reconcileWithSources(this@setStageMode, hKey, freshRes)
-                                seedKnownAppWindowsBaseline(hKey, freshRes.windows)
+                                seedKnownAppWindowsBaseline(hKey, freshRes.windows, freshRes.foregroundWindowId)
                                 if (FullSpaceSessionController.isFullSpaceActive && prevMode != "apps") {
                                     FullSpaceSessionController.restoreFullSpaceTabWorkspace(
                                         hostKey = hKey,
@@ -591,6 +591,12 @@ internal fun LauncherActivity.syncSidebarAppsModeVisibility() {
     }
     if (isBlackoutBtnSpacerInitialized()) {
         blackoutBtnSpacer.visibility = if (hideBlackoutInApps) View.GONE else View.VISIBLE
+    }
+    if (isSpatialAudioBtnInitialized()) {
+        spatialAudioBtn.visibility = if (hideMonOnly) View.GONE else View.VISIBLE
+    }
+    if (isSpatialAudioBtnSpacerInitialized()) {
+        spatialAudioBtnSpacer.visibility = if (hideMonOnly) View.GONE else View.VISIBLE
     }
     if (isPresetsBtnInitialized()) {
         val s = AppI18n.s(this)
@@ -1058,49 +1064,133 @@ internal fun LauncherActivity.triggerPinnedTaskbarAppFromGrid(item: ShellTaskbar
 internal fun LauncherActivity.seedKnownAppWindowsBaseline(
     hostKey: String,
     windows: List<WindowItem>,
+    foregroundWindowId: String = "",
 ) {
     if (hostKey.isEmpty()) return
     knownAppWindowStatesByHost[hostKey] = windows.associate { it.id to it.minimized }
+    if (foregroundWindowId.isNotEmpty()) {
+        knownForegroundWindowIdByHost[hostKey] = foregroundWindowId
+    }
+}
+
+internal fun LauncherActivity.syncBackgroundHostWindowsForAutoPop(hostKey: String) {
+    if (hostKey.isEmpty() || isFinishing || isDestroyed) return
+    if (!bgWindowSyncInFlightHosts.add(hostKey)) return
+    scope.launch {
+        try {
+            val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == hostKey }
+            val bgHost = discoveredHosts.firstOrNull { it.hostId == hostKey || it.ip == hostKey }
+                ?: StreamWindowRegistry.findDiscoveredHostForActiveStream(hostKey)
+                ?: saved?.let { sh ->
+                    val ip = sh.addresses.firstOrNull().orEmpty()
+                    if (ip.isNotEmpty()) {
+                        DiscoveredHost(
+                            hostId = sh.hostId,
+                            ip = ip,
+                            name = sh.name,
+                            port = sh.port,
+                            addresses = sh.addresses,
+                            via = if (ip == "127.0.0.1") "USB" else "LAN",
+                            isUsbWired = (ip == "127.0.0.1"),
+                            recommendedCodec = "hevc10",
+                        )
+                    } else null
+                } ?: return@launch
+            val bgTok = HostStore.findToken(prefs, bgHost)
+                ?: saved?.token?.takeIf { it.isNotEmpty() }
+                ?: return@launch
+            val freshRes = runCatching {
+                withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.fetchSources(bgHost.ip, bgHost.port, bgTok)
+                }
+            }.getOrNull() ?: return@launch
+            cachedSourcesByHost[hostKey] = freshRes
+            recordHostMonitors(hostKey, freshRes.monitors)
+            handleAppsModeNewWindowsAutoPop(
+                hostKey = hostKey,
+                ip = bgHost.ip,
+                res = freshRes,
+                hostOverride = bgHost,
+                tokenOverride = bgTok,
+            )
+        } finally {
+            bgWindowSyncInFlightHosts.remove(hostKey)
+        }
+    }
 }
 
 internal fun LauncherActivity.handleAppsModeNewWindowsAutoPop(
     hostKey: String,
     ip: String,
     res: SourcesResult,
+    hostOverride: DiscoveredHost? = null,
+    tokenOverride: String? = null,
 ) {
     if (hostKey.isEmpty() || ip.isEmpty()) return
+    val hostInAppsMode = (resolveStageModeForHost(hostKey) == "apps")
     val currentMap = res.windows.associate { it.id to it.minimized }
-    if (stageMode != "apps" || suppressAppsAutoPopDepth > 0 || isBusyTopology) {
-        knownAppWindowStatesByHost[hostKey] = currentMap
-        return
-    }
-    val prevMap = knownAppWindowStatesByHost[hostKey]
-    if (prevMap == null) {
-        knownAppWindowStatesByHost[hostKey] = currentMap
-        return
+    val fgWindow = res.foregroundWindowId.takeIf { it.isNotEmpty() }?.let { fid ->
+        res.windows.firstOrNull { it.id == fid && !it.minimized }
     }
     if (res.secureDesktopActive) {
         return
     }
+    val prevMap = knownAppWindowStatesByHost[hostKey]
+    val prevFgId = knownForegroundWindowIdByHost[hostKey].orEmpty()
     // Update baseline before launching so re-entrant renders never double-pop.
     knownAppWindowStatesByHost[hostKey] = currentMap
+    knownForegroundWindowIdByHost[hostKey] = fgWindow?.id.orEmpty()
+
+    if (prevMap == null || suppressAppsAutoPopDepth > 0 || isBusyTopology) {
+        return
+    }
+
+    val fgChanged = (fgWindow != null && fgWindow.id != prevFgId)
+    val prevFgClosedOrMinimized = prevFgId.isNotEmpty() &&
+        (!currentMap.containsKey(prevFgId) || (prevMap[prevFgId] == false && currentMap[prevFgId] == true))
+    val intentionalFgActivation = fgChanged && !prevFgClosedOrMinimized
+
+    // If Windows intentionally brought an already-open App Window to the foreground,
+    // fire a Full Space shooting-star / meteor trail from the current focused panel to it.
+    if (intentionalFgActivation && fgWindow != null) {
+        val fgUri = StreamWindowRegistry.buildUri(hostKey, "window", fgWindow.id)
+        val fgUriStr = fgUri.toString()
+        if (StreamWindowRegistry.isOpen(this, fgUri)) {
+            if (FullSpaceSessionController.isFullSpaceActive &&
+                !FullSpaceSessionController.isHostHidden(hostKey) &&
+                StreamWindowRegistry.currentLastInteractedUri() != fgUriStr
+            ) {
+                FullSpaceSessionController.focusPanelFromRemoteOs(
+                    hostKey = hostKey,
+                    targetUriStr = fgUriStr,
+                )
+            }
+        }
+    }
+
+    if (!hostInAppsMode) return
 
     val candidates = res.windows.filter { w ->
         if (w.minimized) return@filter false
-        if (StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "window", w.id))) {
+        val wUri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)
+        if (StreamWindowRegistry.isOpen(this, wUri)) {
             return@filter false
         }
         val isBrandNew = !prevMap.containsKey(w.id)
         val isRestoredToFg = prevMap[w.id] == true && !w.minimized && w.id == res.foregroundWindowId
-        isBrandNew || isRestoredToFg
+        val isActivatedExistingFg = intentionalFgActivation && w.id == fgWindow?.id &&
+            !StreamWindowRegistry.wasRecentlyClosedByUser(wUri.toString(), 3500L)
+        isBrandNew || isRestoredToFg || isActivatedExistingFg
     }
     if (candidates.isEmpty()) return
 
     val ordered = candidates.sortedByDescending { it.id == res.foregroundWindowId }
     val batchCap = if (FullSpaceSessionController.isFullSpaceActive) 4 else 2
-    val flyoutUri = StreamWindowRegistry.buildUri(hostKey, "shell", "flyout")
-    if (StreamWindowRegistry.isOpen(this, flyoutUri)) {
-        openOrSyncShellFlyoutWindow(false, 0, 0)
+    if (hostKey == currentHostKey()) {
+        val flyoutUri = StreamWindowRegistry.buildUri(hostKey, "shell", "flyout")
+        if (StreamWindowRegistry.isOpen(this, flyoutUri)) {
+            openOrSyncShellFlyoutWindow(false, 0, 0)
+        }
     }
     for (w in ordered.take(batchCap)) {
         shellAutoOpenedTriedIds.add(w.id)
@@ -1116,9 +1206,23 @@ internal fun LauncherActivity.handleAppsModeNewWindowsAutoPop(
             srcW = winW,
             srcH = winH,
             isResizable = w.resizable,
+            targetHostOverride = hostOverride,
+            targetTokenOverride = tokenOverride,
+            sourcesOverride = res,
         )
+        if (w.id == res.foregroundWindowId &&
+            FullSpaceSessionController.isFullSpaceActive &&
+            !FullSpaceSessionController.isHostHidden(hostKey)
+        ) {
+            FullSpaceSessionController.focusPanelFromRemoteOs(
+                hostKey = hostKey,
+                targetUriStr = StreamWindowRegistry.buildUri(hostKey, "window", w.id).toString(),
+            )
+        }
     }
-    refreshToggleStates()
+    if (hostKey == currentHostKey()) {
+        refreshToggleStates()
+    }
 }
 
 internal fun LauncherActivity.closeAppWindowFromGrid(window: WindowItem) {
@@ -1142,7 +1246,20 @@ internal fun LauncherActivity.closeAppWindowFromGrid(window: WindowItem) {
     }
 }
 
+internal fun LauncherActivity.toggleAppSpatialAudioFromGrid(entry: AppWindowIconGridView.AppGroupEntry) {
+    val hKey = currentHostKey()
+    if (hKey.isEmpty()) return
+    val appKey = SpatialAudioPrefs.canonicalAppKeyForEntry(this, hKey, entry)
+    if (appKey.isEmpty()) return
+    val next = !SpatialAudioPrefs.isAppSpatialAudioEnabled(this, hKey, appKey)
+    FullSpaceSessionController.setAppSpatialAudioEnabled(hKey, appKey, next, this)
+}
+
 internal fun LauncherActivity.handleAppGridContextMenuAction(req: AppWindowIconGridView.ContextMenuRequest) {
+    if (req.action == "toggle_spatial_audio") {
+        toggleAppSpatialAudioFromGrid(req.entry)
+        return
+    }
     val h = currentHost ?: return
     val ip = h.ip.ifEmpty { lastConnectedIp }
     val tok = currentToken().orEmpty()
@@ -1341,7 +1458,7 @@ internal fun LauncherActivity.applyAppWorkspacePreset(
             if (currentHostKey() != hostKey) return@launch
             lastSources = fresh
             lastMonitors = fresh.monitors
-            seedKnownAppWindowsBaseline(hostKey, fresh.windows)
+            seedKnownAppWindowsBaseline(hostKey, fresh.windows, fresh.foregroundWindowId)
             renderSources(ip, fresh)
 
             val wantWinIds = resolvedEntries.map { it.second.id }.toSet()

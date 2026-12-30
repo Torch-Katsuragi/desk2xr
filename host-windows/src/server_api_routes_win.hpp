@@ -14,7 +14,7 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         auto upd = HostUpdater::instance().snapshot();
         auto clip = ClipboardWatcher::instance().snapshot();
         const bool secureActive = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
-                                  is_input_desktop_non_default();
+                                  is_input_desktop_or_lock_cover_active();
         std::ostringstream oss;
         oss << "{\"ok\":true,\"ar_only_mode\":"
             << (m_displayMgr.is_ar_only_mode() ? "true," : "false,")
@@ -321,6 +321,9 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         if (body.find("\"vr_text_mode\"") != std::string::npos) {
             m_vrHost.set_vr_text_mode(extract_json_bool(body, "vr_text_mode", false));
         }
+        if (body.find("\"app_audio_muted\"") != std::string::npos) {
+            m_vrHost.set_app_audio_muted(extract_json_bool(body, "app_audio_muted", false));
+        }
         send_http_json(s, 200, "OK", m_vrHost.status_json());
         return true;
     }
@@ -392,7 +395,7 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         auto wins = enumerate_windows();
         observe_enumerated_windows_for_epoch(wins);
         const bool secureActive = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
-                                  is_input_desktop_non_default();
+                                  is_input_desktop_or_lock_cover_active();
         send_http_json(s, 200, "OK", sources_to_json(mons, wins, build_shell_taskbar_json_fields(mons, wins, secureActive)));
         return true;
     }
@@ -424,7 +427,7 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
                 if (IsWindow(cand)) {
                     DWORD pid = 0;
                     GetWindowThreadProcessId(cand, &pid);
-                    if (pid != 0 && (pid != GetCurrentProcessId() || is_xr_view_preview_hwnd(cand))) return cand;
+                    if (pid != 0 && (pid != GetCurrentProcessId() || is_streamable_self_window_hwnd(cand))) return cand;
                 }
             }
         }

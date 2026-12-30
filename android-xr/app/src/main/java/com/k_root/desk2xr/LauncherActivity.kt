@@ -77,7 +77,10 @@ open class LauncherActivity : AppCompatActivity() {
         internal const val DISCORD_INVITE_URL = "https://discord.gg/ZeGF6suAHf"
         internal val INTERNAL_SUMMON_TOKEN: String = java.util.UUID.randomUUID().toString()
         internal const val EXTRA_INTERNAL_SUMMON_TOKEN = "internal_summon_token"
+        private val crashCodecGuardInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
     }
+
+    private var thermalStatusListener: android.os.PowerManager.OnThermalStatusChangedListener? = null
 
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     internal lateinit var prefs: android.content.SharedPreferences
@@ -88,8 +91,8 @@ open class LauncherActivity : AppCompatActivity() {
     internal lateinit var hostTabsRow: LinearLayout
     internal lateinit var appSettingsBtn: View
     internal lateinit var headerSubtitleView: TextView
-    internal lateinit var controlCenterToggleBtn: View
     internal lateinit var homeBodyContainer: LinearLayout
+    internal lateinit var hostWorkspaceContainer: LinearLayout
     internal lateinit var controlCenterView: LauncherControlCenterView
     internal var isControlCenterMode: Boolean = false
         private set
@@ -109,21 +112,16 @@ open class LauncherActivity : AppCompatActivity() {
     internal lateinit var monitorSettingsOverlay: FrameLayout
     internal lateinit var monitorPreviewImage: ImageView
     internal lateinit var monitorSettingsCtrl: MonitorSettingsPageController
-    internal lateinit var btnAllMons: Button
     internal lateinit var modeBtn: Button
     internal lateinit var modeBtnSpacer: View
-    internal lateinit var fullSpaceBtn: Button
     internal lateinit var addVirtMonBtn: Button
     internal lateinit var addVirtMonBtnSpacer: View
     internal lateinit var blackoutBtn: Button
     internal lateinit var blackoutBtnSpacer: View
-    internal lateinit var lockPcBtn: Button
+    internal lateinit var spatialAudioBtn: Button
+    internal lateinit var spatialAudioBtnSpacer: View
     internal lateinit var presetsBtn: Button
     internal lateinit var xrViewBtn: Button
-    internal lateinit var spkBtn: AudioIconButtonView
-    internal lateinit var micBtn: AudioIconButtonView
-    internal lateinit var pcKbDivider: View
-    internal lateinit var pcKbBtn: Button
     internal lateinit var quickAdjustHud: QuickAdjustHudOverlay
     internal lateinit var initialSetupOverlay: InitialSetupOverlayView
     internal var devModeObserver: ContentObserver? = null
@@ -165,6 +163,12 @@ open class LauncherActivity : AppCompatActivity() {
     internal var selectedCodec = "hevc10"
     internal var lastMonitors: List<MonitorItem> = emptyList()
     internal val knownMonitorsByHost = java.util.concurrent.ConcurrentHashMap<String, List<MonitorItem>>()
+    internal val cachedSourcesByHost = java.util.concurrent.ConcurrentHashMap<String, SourcesResult>()
+    internal val cachedDisplayStateByHost = java.util.concurrent.ConcurrentHashMap<String, DisplayState>()
+    internal val cachedThumbnailsByHost = java.util.concurrent.ConcurrentHashMap<String, HashMap<String, Bitmap>>()
+    internal lateinit var stageLoadingOverlay: LinearLayout
+    internal lateinit var stageLoadingText: TextView
+    internal var isStageLoading: Boolean = false
     internal var lastSources: SourcesResult? = null
     internal var currentHost: DiscoveredHost? = null
     internal var discoveredHosts: List<DiscoveredHost> = emptyList()
@@ -189,9 +193,23 @@ open class LauncherActivity : AppCompatActivity() {
     internal var lastRenderedTabsSig: String = ""
     internal var isActivityVisible = false
     internal var isAppSettingsOpen = false
+    internal data class DetectedVrHostInfo(
+        val hostKey: String,
+        val hostName: String,
+        val ip: String,
+        val port: Int,
+        val token: String,
+        val isUsbWired: Boolean,
+        val appName: String,
+    )
+
     private var pcvrAutoDetectJob: Job? = null
     private val dismissedVrPromptHostKeys = HashSet<String>()
     private val activeVrStreamAppByHostKey = java.util.concurrent.ConcurrentHashMap<String, String>()
+    internal val detectedVrHostsByKey = java.util.concurrent.ConcurrentHashMap<String, DetectedVrHostInfo>()
+
+    internal fun primaryDetectedVrHost(): DetectedVrHostInfo? =
+        detectedVrHostsByKey[currentHostKey()] ?: detectedVrHostsByKey.values.firstOrNull()
     internal var suppressStartupAutoOpenFromFullSpaceExit = false
     internal var proxySoftKbEditText: EditText? = null
     internal var proxySoftKbTarget: StreamPanelSession? = null
@@ -249,6 +267,8 @@ open class LauncherActivity : AppCompatActivity() {
     internal val pendingPostUnlockSetupHosts = HashSet<String>()
     internal var postUnlockSetupInFlightHostKey: String = ""
     internal val knownAppWindowStatesByHost = HashMap<String, Map<String, Boolean>>()
+    internal val knownForegroundWindowIdByHost = HashMap<String, String>()
+    internal val bgWindowSyncInFlightHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal var suppressAppsAutoPopDepth: Int = 0
 
     internal val registryListener: () -> Unit = {
@@ -295,10 +315,10 @@ open class LauncherActivity : AppCompatActivity() {
                 rebuildAppSettingsPage(preserveNavigation = true)
             }
             if (becameRunning || gainedPeers) {
-                if (isCurrentHostConnected) {
+                if (isCurrentHostConnected || isControlCenterMode || isManuallyDisconnectedStandby) {
                     refreshOnlineHostsQuietly(
                         includeSubnetSweep = false,
-                        unicastSavedOnly = true
+                        unicastSavedOnly = isCurrentHostConnected
                     )
                 } else {
                     autoDiscoverAndLoad()
@@ -327,8 +347,51 @@ open class LauncherActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (crashCodecGuardInstalled.compareAndSet(false, true)) {
+            val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                runCatching { FullSpaceVrSurfaceController.emergencyReleaseCodec() }
+                runCatching { StreamWindowRegistry.emergencyReleaseAllCodecs() }
+                prevHandler?.uncaughtException(thread, throwable)
+            }
+        }
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (pm != null && thermalStatusListener == null) {
+            val listener = android.os.PowerManager.OnThermalStatusChangedListener { status ->
+                if (status >= android.os.PowerManager.THERMAL_STATUS_EMERGENCY) {
+                    Log.w("Desk2XR", "Thermal EMERGENCY ($status); releasing all video codecs cleanly before OS kill")
+                    runOnUiThread {
+                        performGracefulShutdownForInstallOrThermal("thermal_emergency_$status", finishActivity = false)
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(
+                                this@LauncherActivity,
+                                "Thermal emergency ($status): stopped video streams to cool down",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                } else if (status == android.os.PowerManager.THERMAL_STATUS_CRITICAL) {
+                    Log.w("Desk2XR", "Thermal CRITICAL ($status)")
+                }
+            }
+            thermalStatusListener = listener
+            runCatching { pm.addThermalStatusListener(mainExecutor, listener) }
+        }
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         prefs = getSharedPreferences("desk2xr_prefs", MODE_PRIVATE)
+        if (!prefs.getBoolean("speaker_default_on_v2_migrated", false)) {
+            val ed = prefs.edit()
+            ed.remove("speaker_on")
+            for (k in prefs.all.keys) {
+                if (k.startsWith("speaker_on_")) {
+                    val hKey = k.removePrefix("speaker_on_")
+                    if (prefs.getInt("audio_volume_pct_$hKey", -1) != 0) {
+                        ed.remove(k)
+                    }
+                }
+            }
+            ed.putBoolean("speaker_default_on_v2_migrated", true).apply()
+        }
         AppI18n.init(this)
         ClipboardSyncCoordinator.init(this)
         PcKeyboardBridge.init(this)
@@ -349,6 +412,10 @@ open class LauncherActivity : AppCompatActivity() {
         }
         AudioBridge.initAppContext(applicationContext)
         AudioBridge.setVolumePercent(initVolPct)
+        AudioBridge.setMasterVolumePercent(prefs.getInt("audio_master_volume_pct", 100).coerceIn(0, 200), notify = false)
+        AudioBridge.setMasterSpeakerOn(prefs.getBoolean("audio_master_speaker_on", true), notify = false)
+        AudioBridge.setMasterMicGainPercent(prefs.getInt("audio_master_mic_gain_pct", 100).coerceIn(0, 200), notify = false)
+        AudioBridge.setMasterMicOn(prefs.getBoolean("audio_master_mic_on", true), notify = false)
         AudioBridge.setMicGainPercent(prefs.getInt("audio_mic_gain_pct", 100).coerceIn(0, 200))
         AudioBridge.setMutePcPref(prefs.getBoolean("mute_pc_on", true))
         AudioBridge.setAutoNormalizePref(prefs.getBoolean("audio_auto_normalize_on", true))
@@ -411,6 +478,9 @@ open class LauncherActivity : AppCompatActivity() {
             maybeRunDeferredPostUnlockSetup(closedHostKey)
         }
         StreamWindowRegistry.onHostSecureDesktopStateChanged = { changedHostKey, active ->
+            if (active) {
+                FullSpaceSessionController.releaseVrFocusForSecureDesktop(changedHostKey)
+            }
             if (changedHostKey.isNotEmpty() && changedHostKey == currentHostKey()) {
                 lastSources?.let { cur ->
                     if (cur.secureDesktopActive != active) {
@@ -423,12 +493,18 @@ open class LauncherActivity : AppCompatActivity() {
                     }
                 }
             }
+            runOnUiThread { refreshControlCenterUi() }
         }
         StreamWindowRegistry.onRemoteWindowsEpochChanged = { changedHostKey, _ ->
             if (changedHostKey.isNotEmpty() && changedHostKey == currentHostKey() &&
                 isCurrentHostConnected && !isBusyTopology
             ) {
                 syncSourcesQuietly()
+            } else if (changedHostKey.isNotEmpty() && !isBusyTopology &&
+                (resolveStageModeForHost(changedHostKey) == "apps" ||
+                    StreamWindowRegistry.openAppWindowCountForHost(changedHostKey) > 0)
+            ) {
+                syncBackgroundHostWindowsForAutoPop(changedHostKey)
             }
         }
         StreamWindowRegistry.onShellUserLaunchInteraction = { interactedHostKey ->
@@ -511,7 +587,23 @@ open class LauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun performGracefulShutdownForInstallOrThermal(reason: String, finishActivity: Boolean) {
+        runCatching { FullSpaceSessionController.releaseAllCodecsForShutdown() }
+        runCatching { StreamWindowRegistry.closeAll(this) }
+        runCatching { AudioBridge.stopAll() }
+        runCatching { PcKeyboardBridge.stop(restoreKeyboard = true, context = this, silent = true) }
+        runCatching { XrViewShareController.stop(this, silent = true) }
+        Log.i("Desk2XR", "graceful_shutdown completed ($reason)")
+        if (finishActivity && !isFinishing && !isDestroyed) {
+            runCatching { finishAndRemoveTask() }
+        }
+    }
+
     internal fun handleTestControlIntent(ctrlIntent: Intent?) {
+        if (ctrlIntent?.getBooleanExtra("graceful_shutdown", false) == true) {
+            performGracefulShutdownForInstallOrThermal("test_control", finishActivity = true)
+            return
+        }
         if (ctrlIntent?.getBooleanExtra("summon_launcher", false) == true) {
             FullSpaceSessionController.showAndRecenterLauncherPanel()
         }
@@ -807,10 +899,10 @@ open class LauncherActivity : AppCompatActivity() {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN && FullSpaceVrSurfaceController.isActive()) {
-            val onRoutingCapsule = isControlCenterMode &&
+            val onVrStrip = isControlCenterMode &&
                 ::controlCenterView.isInitialized &&
-                controlCenterView.isTouchInsideRoutingCapsule(ev.rawX, ev.rawY)
-            if (!onRoutingCapsule) {
+                controlCenterView.isTouchInsideVrStrip(ev.rawX, ev.rawY)
+            if (!onVrStrip) {
                 FullSpaceSessionController.notifyLauncherExplicitInteraction()
             }
         }
@@ -1069,6 +1161,14 @@ open class LauncherActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        thermalStatusListener?.let { listener ->
+            runCatching {
+                getSystemService(android.os.PowerManager::class.java)?.removeThermalStatusListener(listener)
+            }
+        }
+        thermalStatusListener = null
+        runCatching { FullSpaceVrSurfaceController.emergencyReleaseCodec() }
+        runCatching { StreamWindowRegistry.emergencyReleaseAllCodecs() }
         if (::controlCenterView.isInitialized) {
             controlCenterView.setActive(false)
         }
@@ -1160,53 +1260,6 @@ open class LauncherActivity : AppCompatActivity() {
         val headerSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        controlCenterToggleBtn = object : View(this) {
-            private var hovered = false
-            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = dp(1).toFloat()
-            }
-            override fun onHoverChanged(hovered: Boolean) {
-                super.onHoverChanged(hovered)
-                if (this.hovered != hovered) {
-                    this.hovered = hovered
-                    invalidate()
-                }
-            }
-            override fun onDraw(canvas: Canvas) {
-                super.onDraw(canvas)
-                val cx = width * 0.5f
-                val cy = height * 0.5f
-                val rad = minOf(width, height) * 0.46f
-                if (isControlCenterMode) {
-                    fillPaint.color = Color.parseColor(if (hovered) "#F2F4F8" else MonochromeTokens.ACCENT_LIGHT)
-                    canvas.drawCircle(cx, cy, rad, fillPaint)
-                    val iconR = (minOf(width, height) * 0.22f).coerceAtLeast(dp(6).toFloat())
-                    val fg = Color.parseColor(MonochromeTokens.ON_ACCENT_DARK)
-                    LauncherControlCenterView.drawSlidersGlyph(canvas, cx, cy, iconR, fg, fg)
-                } else {
-                    fillPaint.color = Color.parseColor(if (hovered) "#25272D" else MonochromeTokens.SURFACE_CARD_OPAQUE)
-                    strokePaint.color = Color.parseColor(if (hovered) "#4A4E5A" else MonochromeTokens.BORDER_SUBTLE)
-                    canvas.drawCircle(cx, cy, rad, fillPaint)
-                    canvas.drawCircle(cx, cy, rad, strokePaint)
-                    val iconR = (minOf(width, height) * 0.22f).coerceAtLeast(dp(6).toFloat())
-                    LauncherControlCenterView.drawSlidersGlyph(
-                        canvas, cx, cy, iconR,
-                        Color.parseColor(MonochromeTokens.ACCENT_LIGHT),
-                        Color.parseColor(MonochromeTokens.ACCENT_LIGHT),
-                    )
-                }
-            }
-        }.apply {
-            isClickable = true
-            isFocusable = true
-            contentDescription = s.sidebarControlCenterBtn
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
-                marginEnd = dp(8)
-            }
-            setOnClickListener { setControlCenterMode(!isControlCenterMode) }
-        }
         appSettingsBtn = object : View(this) {
             private var hovered = false
             private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -1243,7 +1296,6 @@ open class LauncherActivity : AppCompatActivity() {
         header.addView(title)
         header.addView(subtitle)
         header.addView(headerSpacer)
-        header.addView(controlCenterToggleBtn)
         header.addView(appSettingsBtn)
         root.addView(header)
 
@@ -1377,6 +1429,23 @@ open class LauncherActivity : AppCompatActivity() {
                 1f
             )
         }
+
+        val deckContentFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        hostWorkspaceContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        deckContentFrame.addView(hostWorkspaceContainer)
+        tabContentDeck.addView(deckContentFrame)
 
         val statusHeaderBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1544,8 +1613,8 @@ open class LauncherActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 0)
         }
         statusHeaderBox.addView(statusText)
-        tabContentDeck.addView(statusHeaderBox)
-        tabContentDeck.addView(View(this).apply {
+        hostWorkspaceContainer.addView(statusHeaderBox)
+        hostWorkspaceContainer.addView(View(this).apply {
             setBackgroundColor(Color.parseColor("#2E323C"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1596,34 +1665,17 @@ open class LauncherActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(1, dp(heightDp))
         }
 
-        fun sidebarDivider(): View = View(this).apply {
-            setBackgroundColor(Color.parseColor("#282B33"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(1)
-            ).apply {
-                topMargin = dp(10)
-                bottomMargin = dp(10)
-            }
-        }
-
         modeBtn = makeSidebarBtn(s.modeQuickNormalBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             toggleDisplayMode()
-        }
-        fullSpaceBtn = makeSidebarBtn(s.sidebarFullSpaceOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
-            FullSpaceSessionController.toggleSpaceMode()
         }
         addVirtMonBtn = makeSidebarBtn(s.sidebarAddVirtBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             addVirtualMonitor()
         }
-        btnAllMons = makeSidebarBtn(s.sidebarOpenAllBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
-            toggleAllMonitors()
-        }
         blackoutBtn = makeSidebarBtn(s.sidebarBlackoutOffBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             togglePhysicalBlackout()
         }
-        lockPcBtn = makeSidebarBtn(s.sidebarLockPcBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
-            lockCurrentHostPc()
+        spatialAudioBtn = makeSidebarBtn(s.sidebarSpatialAudioOnBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
+            toggleHostSpatialAudioFromSidebar()
         }
         presetsBtn = makeSidebarBtn(s.sidebarPresetsBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
             showLayoutPresetsDialog()
@@ -1636,55 +1688,22 @@ open class LauncherActivity : AppCompatActivity() {
                 true
             }
         }
-        pcKbBtn = makeSidebarBtn(s.pcKbShareShortBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), MonochromeTokens.BORDER_SUBTLE) {
-            onPcKbButtonClicked()
-        }
-
-        val audioIconRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        spkBtn = AudioIconButtonView(this, isMic = false, hasActiveVolume = { currentHostVolumePercent() > 0 }).apply {
-            contentDescription = s.pcAudioOn
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-            setOnClickListener { onSpkButtonClicked() }
-        }
-        micBtn = AudioIconButtonView(this, isMic = true, hasActiveVolume = { currentHostMicGainPercent() > 0 }).apply {
-            contentDescription = s.micQuickOn
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-            setOnClickListener { onMicButtonClicked() }
-        }
-        audioIconRow.addView(spkBtn)
-        audioIconRow.addView(spacer(8))
-        audioIconRow.addView(micBtn)
 
         sidebarCol.addView(modeBtn)
         modeBtnSpacer = sidebarVSpace(7)
         sidebarCol.addView(modeBtnSpacer)
-        sidebarCol.addView(fullSpaceBtn)
-        sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(addVirtMonBtn)
         addVirtMonBtnSpacer = sidebarVSpace(7)
         sidebarCol.addView(addVirtMonBtnSpacer)
-        sidebarCol.addView(btnAllMons)
-        sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(blackoutBtn)
         blackoutBtnSpacer = sidebarVSpace(7)
         sidebarCol.addView(blackoutBtnSpacer)
-        sidebarCol.addView(lockPcBtn)
-        sidebarCol.addView(sidebarVSpace(7))
+        sidebarCol.addView(spatialAudioBtn)
+        spatialAudioBtnSpacer = sidebarVSpace(7)
+        sidebarCol.addView(spatialAudioBtnSpacer)
         sidebarCol.addView(presetsBtn)
         sidebarCol.addView(sidebarVSpace(7))
         sidebarCol.addView(xrViewBtn)
-        pcKbDivider = sidebarDivider()
-        sidebarCol.addView(pcKbDivider)
-        sidebarCol.addView(pcKbBtn)
-        sidebarCol.addView(sidebarDivider())
-        sidebarCol.addView(audioIconRow)
         sidebarCol.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
         })
@@ -1868,6 +1887,9 @@ open class LauncherActivity : AppCompatActivity() {
             onContextMenuAction = { req ->
                 handleAppGridContextMenuAction(req)
             }
+            onToggleAppSpatialAudio = { entry ->
+                toggleAppSpatialAudioFromGrid(entry)
+            }
             onHoverWindowChanged = { _ ->
                 appGridHoverInfoView.text = AppI18n.s(this@LauncherActivity).appGridHint
             }
@@ -1932,6 +1954,34 @@ open class LauncherActivity : AppCompatActivity() {
             }
         }
         displayStageFrame.addView(embeddedTaskbarDock)
+
+        stageLoadingOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            setBackgroundColor(Color.parseColor("#14161A"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            addView(android.widget.ProgressBar(this@LauncherActivity).apply {
+                isIndeterminate = true
+                indeterminateTintList = android.content.res.ColorStateList.valueOf(
+                    Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+                )
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            })
+            stageLoadingText = TextView(this@LauncherActivity).apply {
+                textSize = 13.5f
+                setTextColor(Color.parseColor(MonochromeTokens.TEXT_SECONDARY))
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(12), dp(20), 0)
+            }
+            addView(stageLoadingText)
+        }
+        displayStageFrame.addView(stageLoadingOverlay)
 
         onboardingCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2004,7 +2054,7 @@ open class LauncherActivity : AppCompatActivity() {
 
         rightStageCol.addView(displayStageFrame)
         workspaceRow.addView(rightStageCol)
-        tabContentDeck.addView(workspaceRow)
+        hostWorkspaceContainer.addView(workspaceRow)
         homeBodyContainer.addView(tabContentDeck)
         outerFrame.addView(root)
 
@@ -2086,83 +2136,8 @@ open class LauncherActivity : AppCompatActivity() {
         controlCenterView = LauncherControlCenterView(this, quickAdjustHud).apply {
             visibility = if (isControlCenterMode) View.VISIBLE else View.GONE
         }
-        bodyHost.addView(controlCenterView)
-        if (isControlCenterMode) {
-            homeBodyContainer.visibility = View.GONE
-        }
-
-        // Unified hover-instant + horizontal-drag + mouse-wheel quick adjustment HUD:
-        // 1. "KB & Mouse" button: Mouse Pointer Speed (Shift: Scroll Wheel Speed)
-        quickAdjustHud.bindQuickControl(
-            targetView = pcKbBtn,
-            settingKey = { ev ->
-                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) "wheel_speed" else "mouse_speed"
-            },
-            labelProvider = { ev ->
-                val st = AppI18n.s(this)
-                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) st.pcKbWheelSpeedTitle else st.pcKbMouseSpeedTitle
-            },
-            minProvider = { 25 },
-            maxProvider = { ev ->
-                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) 250 else 300
-            },
-            stepProvider = { 5 },
-            refProvider = { 100 },
-            getCurrentValue = { ev ->
-                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) {
-                    PcKeyboardBridge.getWheelSpeedPct(this)
-                } else {
-                    PcKeyboardBridge.getMouseSpeedPct(this)
-                }
-            },
-            onApplyValue = { ev, nextPct, persist ->
-                if (ev != null && (ev.metaState and KeyEvent.META_SHIFT_ON) != 0) {
-                    val curM = PcKeyboardBridge.getMouseSpeedPct(this)
-                    PcKeyboardBridge.setSensitivityPrefs(this, curM, nextPct, persist = persist)
-                } else {
-                    val curW = PcKeyboardBridge.getWheelSpeedPct(this)
-                    PcKeyboardBridge.setSensitivityPrefs(this, nextPct, curW, persist = persist)
-                }
-            }
-        )
-
-        // 2. Speaker button: Speaker Volume (0%..200%, 100% unity notch, live Windows 11-style output waveform bar)
-        quickAdjustHud.bindQuickControl(
-            targetView = spkBtn,
-            settingKey = { "pc_audio_volume" },
-            labelProvider = { AppI18n.s(this).spkVolumeShortTitle },
-            minProvider = { 0 },
-            maxProvider = { 200 },
-            stepProvider = { 5 },
-            refProvider = { 100 },
-            meterProvider = { { AudioBridge.getSpeakerMeterLevel(currentHostKey()) } },
-            formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
-            getCurrentValue = {
-                if (!AudioBridge.isSpeakerOn(currentHostKey())) 0 else currentHostVolumePercent()
-            },
-            onApplyValue = { _, nextPct, persist ->
-                applyHostVolumePercent(nextPct, persist)
-            }
-        )
-
-        // 3. Mic button: Mic Sensitivity (0%..200%, 100% unity notch, live Windows 11-style input waveform bar)
-        quickAdjustHud.bindQuickControl(
-            targetView = micBtn,
-            settingKey = { "pc_mic_sensitivity" },
-            labelProvider = { AppI18n.s(this).micSensitivityTitle },
-            minProvider = { 0 },
-            maxProvider = { 200 },
-            stepProvider = { 5 },
-            refProvider = { 100 },
-            meterProvider = { { AudioBridge.getMicMeterLevel(currentHostKey()) } },
-            formatValue = { v -> if (v <= 0) "OFF" else "${v}%" },
-            getCurrentValue = {
-                if (!AudioBridge.isMicOn(currentHostKey())) 0 else currentHostMicGainPercent()
-            },
-            onApplyValue = { _, nextPct, persist ->
-                applyHostMicGainPercent(nextPct, persist)
-            }
-        )
+        deckContentFrame.addView(controlCenterView)
+        hostWorkspaceContainer.visibility = if (isControlCenterMode) View.GONE else View.VISIBLE
 
         fullSpaceChromeMenuHost = FrameLayout(this).apply {
             visibility = View.GONE
@@ -2182,7 +2157,7 @@ open class LauncherActivity : AppCompatActivity() {
         val hKey = currentHostKey()
         if (hKey.isNotEmpty()) loadedHostVolumes.add(hKey)
         AudioBridge.setVolumePercent(clamped, hKey)
-        spkBtn.invalidate()
+        refreshControlCenterUi()
         if (persist) {
             prefs.edit().apply {
                 if (hKey.isNotEmpty()) putInt("audio_volume_pct_$hKey", clamped)
@@ -2212,7 +2187,7 @@ open class LauncherActivity : AppCompatActivity() {
         }
         if (hKey.isNotEmpty()) loadedHostMicGains.add(hKey)
         AudioBridge.setMicGainPercent(clamped, hKey)
-        micBtn.invalidate()
+        refreshControlCenterUi()
         if (persist) {
             prefs.edit().apply {
                 if (hKey.isNotEmpty()) putInt("audio_mic_gain_pct_$hKey", clamped)
@@ -2321,7 +2296,7 @@ open class LauncherActivity : AppCompatActivity() {
                 return true
             }
             if (isControlCenterMode) {
-                if (event.action == KeyEvent.ACTION_UP) {
+                if (event.action == KeyEvent.ACTION_UP && currentHost != null && isCurrentHostConnected) {
                     setControlCenterMode(false)
                 }
                 return true
@@ -2411,6 +2386,7 @@ open class LauncherActivity : AppCompatActivity() {
             getCurrentHost = { currentHost },
             getLastConnectedIp = { lastConnectedIp },
             isCurrentHostConnected = { isCurrentHostConnected },
+            isHostConnected = { key, ip -> isHostSessionConnected(key, ip) },
             onUpdateHostTabsUi = { updateHostTabsUi() },
             onConnectToHost = { connectToHost(it) },
             onRetrySavedHost = { retrySavedHostFromPicker(it) },
@@ -2596,8 +2572,21 @@ open class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
+    internal fun setStageLoading(loading: Boolean, message: String? = null) {
+        isStageLoading = loading
+        if (::stageLoadingText.isInitialized && message != null) {
+            stageLoadingText.text = message
+        }
+        if (::stageLoadingOverlay.isInitialized) {
+            stageLoadingOverlay.visibility = if (loading && !isOnboardingShown) View.VISIBLE else View.GONE
+        }
+    }
+
     internal fun showOnboardingCard(show: Boolean) {
         isOnboardingShown = show
+        if (show) {
+            setStageLoading(false)
+        }
         if (::onboardingCard.isInitialized) {
             onboardingCard.visibility = if (show) View.VISIBLE else View.GONE
         }
@@ -2800,24 +2789,10 @@ open class LauncherActivity : AppCompatActivity() {
     }
 
     internal fun updateAudioControlUi() {
-        if (!::spkBtn.isInitialized) return
-        val s = AppI18n.s(this)
         val curKey = currentHostKey()
-        val spkOnHere = AudioBridge.isSpeakerOn(curKey)
-        val micOnHere = AudioBridge.isMicOn(curKey)
-        val otherHosts = AudioBridge.otherActiveAudioHostNames(curKey)
-        val anyOtherActive = otherHosts.isNotEmpty()
-        val micElsewhere = AudioBridge.isMicActiveOnOtherHost(curKey)
         currentHostVolumePercent(curKey)
         currentHostMicGainPercent(curKey)
-
-        spkBtn.iconActive = spkOnHere
-        spkBtn.activeOnOtherHost = !spkOnHere && anyOtherActive
-        spkBtn.contentDescription = if (spkOnHere) s.pcAudioOn else s.pcAudioOff
-
-        micBtn.iconActive = micOnHere
-        micBtn.activeOnOtherHost = !micOnHere && micElsewhere
-        micBtn.contentDescription = if (micOnHere) s.micQuickOn else s.micQuickOff
+        refreshControlCenterUi()
     }
 
     internal fun onSpkButtonClicked() {
@@ -2843,29 +2818,7 @@ open class LauncherActivity : AppCompatActivity() {
     }
 
     internal fun updatePcKbControlUi() {
-        if (!::pcKbBtn.isInitialized) return
-        val devEnabled = XrDeveloperModeHelper.isDeveloperOptionsEnabled(this)
-        val showBtn = devEnabled || PcKeyboardBridge.isRunning
-        val vis = if (showBtn) View.VISIBLE else View.GONE
-        if (::pcKbDivider.isInitialized) {
-            pcKbDivider.visibility = vis
-        }
-        pcKbBtn.visibility = vis
-        if (!showBtn) return
-
-        val s = AppI18n.s(this)
-        val curKey = currentHostKey()
-        if (PcKeyboardBridge.isRunning && PcKeyboardBridge.isActiveForOtherHost(curKey)) {
-            val otherName = PcKeyboardBridge.currentHostName.ifEmpty { "PC" }
-            pcKbBtn.text = AppI18n.fmt(s.pcKbOtherShortFmt, otherName)
-            stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.ACCENT_LIGHT)
-        } else if (PcKeyboardBridge.isRunning) {
-            pcKbBtn.text = s.pcKbShareShortBtn
-            stylePillButton(pcKbBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-        } else {
-            pcKbBtn.text = s.pcKbShareShortBtn
-            stylePillButton(pcKbBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
-        }
+        refreshControlCenterUi()
     }
 
     internal fun startPcKbCapture(clipOnly: Boolean, adbPort: Int = 0) {
@@ -3381,13 +3334,33 @@ open class LauncherActivity : AppCompatActivity() {
                     map to actKey
                 }
                 var currentHostVrChanged = false
+                var anyHostVrChanged = false
                 var promptLaunchedThisTick = false
+                val staleKeys = detectedVrHostsByKey.keys.filter { !candidates.containsKey(it) }
+                for (sk in staleKeys) {
+                    if (detectedVrHostsByKey.remove(sk) != null) {
+                        anyHostVrChanged = true
+                    }
+                }
                 for ((hostKey, item) in candidates) {
                     val (host, ip, tok) = item
                     val detect = Desk2XRProtocol.fetchHostVrDetect(ip, host.port, timeoutMs = 1500) ?: continue
                     if (detect.pcvrExperimental && detect.vrStreaming) {
                         val appLabel = detect.vrAppName.ifBlank { "SteamVR" }
                         val prev = activeVrStreamAppByHostKey.put(hostKey, appLabel)
+                        val info = DetectedVrHostInfo(
+                            hostKey = hostKey,
+                            hostName = host.name.ifBlank { ip },
+                            ip = ip,
+                            port = host.port,
+                            token = tok,
+                            isUsbWired = host.isUsbWired || ip == "127.0.0.1",
+                            appName = appLabel,
+                        )
+                        val prevInfo = detectedVrHostsByKey.put(hostKey, info)
+                        if (prevInfo != info) {
+                            anyHostVrChanged = true
+                        }
                         if (prev != appLabel && hostKey == activeKeySnapshot) {
                             currentHostVrChanged = true
                         }
@@ -3423,6 +3396,9 @@ open class LauncherActivity : AppCompatActivity() {
                         }
                     } else {
                         val removed = activeVrStreamAppByHostKey.remove(hostKey)
+                        if (detectedVrHostsByKey.remove(hostKey) != null) {
+                            anyHostVrChanged = true
+                        }
                         if (removed != null && hostKey == activeKeySnapshot) {
                             currentHostVrChanged = true
                         }
@@ -3433,9 +3409,14 @@ open class LauncherActivity : AppCompatActivity() {
                         }
                     }
                 }
-                if (currentHostVrChanged) {
+                if (currentHostVrChanged || anyHostVrChanged) {
                     withContext(Dispatchers.Main) {
-                        refreshVrTileInAppGrid()
+                        if (currentHostVrChanged) {
+                            refreshVrTileInAppGrid()
+                        }
+                        if (anyHostVrChanged) {
+                            refreshControlCenterUi()
+                        }
                     }
                 }
                 delay(2500L)
@@ -3564,6 +3545,10 @@ open class LauncherActivity : AppCompatActivity() {
     }
 
     internal fun updateDisplayControlUi(st: DisplayState) {
+        val hKeyNow = currentHostKey()
+        if (isCurrentHostConnected && hKeyNow.isNotEmpty()) {
+            cachedDisplayStateByHost[hKeyNow] = st
+        }
         val s = AppI18n.s(this)
         if (st.arOnlyMode) {
             modeBtn.text = s.modeQuickArOnlyBtn
@@ -3603,6 +3588,7 @@ open class LauncherActivity : AppCompatActivity() {
             }
         }
         updateLockPcButtonUi()
+        updateSpatialAudioButtonUi()
         if (::presetsBtn.isInitialized) {
             val canPresets = (currentHost != null && isCurrentHostConnected && (stageMode == "apps" || st.vddAvailable))
             presetsBtn.text = s.sidebarPresetsBtn
@@ -4160,7 +4146,52 @@ open class LauncherActivity : AppCompatActivity() {
             .show()
     }
 
+    internal fun toggleHostSpatialAudioFromSidebar() {
+        val hKey = currentHostKey()
+        val s = AppI18n.s(this)
+        if (currentHost == null || !isCurrentHostConnected || hKey.isEmpty()) {
+            Toast.makeText(this, s.connectPcFirstToast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val next = !FullSpaceSessionController.isHostSpatialAudioEnabled(hKey, this)
+        FullSpaceSessionController.setHostSpatialAudioEnabled(hKey, next, this)
+    }
+
+    internal fun updateSpatialAudioButtonUi() {
+        if (!::spatialAudioBtn.isInitialized) return
+        val s = AppI18n.s(this)
+        val hKey = currentHostKey()
+        val connected = currentHost != null && isCurrentHostConnected && hKey.isNotEmpty()
+        val on = connected && FullSpaceSessionController.isHostSpatialAudioEnabled(hKey, this)
+        spatialAudioBtn.text = if (on) s.sidebarSpatialAudioOnBtn else s.sidebarSpatialAudioOffBtn
+        if (on) {
+            stylePillButton(
+                spatialAudioBtn,
+                MonochromeTokens.ACCENT_LIGHT,
+                Color.parseColor(MonochromeTokens.ON_ACCENT_DARK),
+                cornerDp = 10,
+            )
+        } else {
+            stylePillButton(
+                spatialAudioBtn,
+                if (connected) MonochromeTokens.SURFACE_CONTAINER_HIGH else "#16171A",
+                Color.parseColor(if (connected) MonochromeTokens.TEXT_PRIMARY else MonochromeTokens.TEXT_DISABLED),
+                cornerDp = 10,
+                strokeHex = MonochromeTokens.BORDER_SUBTLE,
+            )
+        }
+    }
+
+    internal fun onSpatialAudioPrefsChanged() {
+        updateSpatialAudioButtonUi()
+        val src = lastSources
+        if (src != null && lastConnectedIp.isNotEmpty()) {
+            renderSources(lastConnectedIp, src, isFreshSnapshot = false)
+        }
+    }
+
     internal fun refreshToggleStates() {
+        updateSpatialAudioButtonUi()
         val src = lastSources ?: return
         if (lastConnectedIp.isEmpty()) return
         syncSettingsCoordinatorSnapshot()
@@ -4191,6 +4222,10 @@ open class LauncherActivity : AppCompatActivity() {
 
     internal fun renderSources(ip: String, res: SourcesResult, isFreshSnapshot: Boolean = true) {
         val hostKey = currentHostKey()
+        if (hostKey.isNotEmpty()) {
+            cachedSourcesByHost[hostKey] = res
+        }
+        setStageLoading(false)
         recordHostMonitors(hostKey, res.monitors)
         AudioBridge.updatePrimaryMonitorForHost(
             hostKey,
@@ -4335,27 +4370,7 @@ open class LauncherActivity : AppCompatActivity() {
     }
 
     internal fun updateBulkMonitorButton() {
-        val s = AppI18n.s(this)
-        if (stageMode == "apps") {
-            val openApps = StreamWindowRegistry.openAppWindowCountForHost(currentHostKey())
-            btnAllMons.text = s.sidebarCloseAllBtn
-            btnAllMons.isEnabled = openApps > 0
-            if (openApps > 0) {
-                stylePillButton(btnAllMons, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-            } else {
-                stylePillButton(btnAllMons, "#16171A", Color.parseColor(MonochromeTokens.TEXT_DISABLED), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
-            }
-            return
-        }
-        btnAllMons.isEnabled = true
-        val ip = currentHost?.ip ?: lastConnectedIp
-        if (areAllMonitorsOpen(ip)) {
-            btnAllMons.text = s.sidebarCloseAllBtn
-            stylePillButton(btnAllMons, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-        } else {
-            btnAllMons.text = s.sidebarOpenAllBtn
-            stylePillButton(btnAllMons, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
-        }
+        refreshControlCenterUi()
     }
 
     internal fun toggleAllMonitors() {
@@ -4591,19 +4606,18 @@ open class LauncherActivity : AppCompatActivity() {
         if (::quickAdjustHud.isInitialized) {
             quickAdjustHud.hideImmediately()
         }
-        if (::homeBodyContainer.isInitialized) {
-            homeBodyContainer.visibility = if (enabled) View.GONE else View.VISIBLE
+        if (::hostWorkspaceContainer.isInitialized) {
+            hostWorkspaceContainer.visibility = if (enabled) View.GONE else View.VISIBLE
         }
         if (::controlCenterView.isInitialized) {
             controlCenterView.visibility = if (enabled) View.VISIBLE else View.GONE
             controlCenterView.setActive(enabled && isActivityVisible)
         }
-        if (::headerSubtitleView.isInitialized) {
-            val s = AppI18n.s(this)
-            headerSubtitleView.text = if (enabled) "  ${s.sidebarControlCenterBtn}" else s.appSubtitle
+        if (::hostTabsRow.isInitialized) {
+            updateHostTabsUi()
         }
-        if (::controlCenterToggleBtn.isInitialized) {
-            controlCenterToggleBtn.invalidate()
+        if (enabled && ::hostTabsScroll.isInitialized) {
+            hostTabsScroll.post { hostTabsScroll.smoothScrollTo(0, 0) }
         }
         syncLauncherDefaultFocus()
     }
@@ -4615,16 +4629,7 @@ open class LauncherActivity : AppCompatActivity() {
     }
 
     internal fun updateFullSpaceControlUi() {
-        if (!::fullSpaceBtn.isInitialized) return
-        val s = AppI18n.s(this)
         val inFull = FullSpaceSessionController.isFullSpaceActive
-        if (inFull) {
-            fullSpaceBtn.text = s.sidebarFullSpaceOnBtn
-            stylePillButton(fullSpaceBtn, MonochromeTokens.ACCENT_LIGHT, Color.parseColor(MonochromeTokens.ON_ACCENT_DARK), cornerDp = 10)
-        } else {
-            fullSpaceBtn.text = s.sidebarFullSpaceOffBtn
-            stylePillButton(fullSpaceBtn, MonochromeTokens.SURFACE_CONTAINER_HIGH, Color.parseColor(MonochromeTokens.TEXT_PRIMARY), cornerDp = 10, strokeHex = MonochromeTokens.BORDER_SUBTLE)
-        }
         refreshControlCenterUi()
         window?.setBackgroundDrawable(
             android.graphics.drawable.ColorDrawable(
@@ -4688,6 +4693,12 @@ open class LauncherActivity : AppCompatActivity() {
         lastMonitors = snap.lastMonitors
         lastSources = snap.lastSources
         lastDisplayState = snap.lastDisplayState
+        val snapHostKey = snap.currentHost?.let { it.hostId.ifEmpty { it.ip } }.orEmpty()
+        if (snapHostKey.isNotEmpty()) {
+            snap.lastSources?.let { cachedSourcesByHost[snapHostKey] = it }
+            snap.lastDisplayState?.let { cachedDisplayStateByHost[snapHostKey] = it }
+        }
+        setStageLoading(false)
         showOnboardingCard(false)
         snap.lastDisplayState?.let { updateDisplayControlUi(it) }
         val res = snap.lastSources
@@ -4773,25 +4784,41 @@ open class LauncherActivity : AppCompatActivity() {
         overlayMonitors: List<MonitorItem> = lastMonitors,
         isResizable: Boolean = true,
         codecOverride: String? = null,
+        targetHostOverride: DiscoveredHost? = null,
+        targetTokenOverride: String? = null,
+        sourcesOverride: SourcesResult? = null,
     ) {
-        val effCodec = codecOverride?.takeIf { it.isNotEmpty() } ?: selectedCodec
-        val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
-        val token = currentToken() ?: return
-        val hKey = currentHostKey()
+        val effHost = targetHostOverride ?: currentHost
+        val liveIp = effHost?.ip?.takeIf { it.isNotEmpty() } ?: ip
+        val token = targetTokenOverride?.takeIf { it.isNotEmpty() } ?: currentToken() ?: return
+        val hKey = effHost?.let { it.hostId.ifEmpty { it.ip } }?.takeIf { it.isNotEmpty() } ?: currentHostKey()
+        val effCodec = codecOverride?.takeIf { it.isNotEmpty() }
+            ?: if (targetHostOverride != null) resolveCodecForHost(hKey, targetHostOverride.recommendedCodec) else selectedCodec
+        val srcForAudio = sourcesOverride ?: lastSources
         val uri = StreamWindowRegistry.buildUri(hKey, type, id)
         if (StreamWindowRegistry.isOpen(this, uri)) return
         val alreadyOpenMons = StreamWindowRegistry.openMonitorCountForHost(hKey)
         val resultingMons = batchResultingMonitorCount ?: (if (type == "monitor") alreadyOpenMons + 1 else 0)
         val showPlacementOverlay = (type == "monitor" && resultingMons >= 2 && overlayMonitors.size >= 2)
+        if (type == "window" && hKey.isNotEmpty()) {
+            srcForAudio?.windows?.firstOrNull { it.id == id }?.let { win ->
+                SpatialAudioPrefs.registerWindowFromItem(
+                    this,
+                    hKey,
+                    win,
+                    srcForAudio.shellTaskbar?.items.orEmpty(),
+                )
+            }
+        }
         if (FullSpaceSessionController.isFullSpaceActive) {
             val spec = FullSpaceStreamSpec(
                 uriStr = uri.toString(),
                 hostKey = hKey,
                 ip = liveIp,
-                hostId = currentHost?.hostId ?: "",
-                hostName = currentHost?.name ?: "",
-                isUsbWired = currentHost?.isUsbWired == true || liveIp == "127.0.0.1",
-                port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT,
+                hostId = effHost?.hostId ?: "",
+                hostName = effHost?.name ?: "",
+                isUsbWired = effHost?.isUsbWired == true || liveIp == "127.0.0.1",
+                port = effHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT,
                 token = token,
                 type = type,
                 id = id,
@@ -4817,10 +4844,10 @@ open class LauncherActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("launchSeq", seq)
             putExtra("ip", liveIp)
-            putExtra("hostId", currentHost?.hostId ?: "")
-            putExtra("hostName", currentHost?.name ?: "")
-            putExtra("isUsbWired", currentHost?.isUsbWired == true || liveIp == "127.0.0.1")
-            putExtra("port", currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT)
+            putExtra("hostId", effHost?.hostId ?: "")
+            putExtra("hostName", effHost?.name ?: "")
+            putExtra("isUsbWired", effHost?.isUsbWired == true || liveIp == "127.0.0.1")
+            putExtra("port", effHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT)
             putExtra("token", token)
             putExtra("type", type)
             putExtra("id", id)
@@ -4872,8 +4899,9 @@ open class LauncherActivity : AppCompatActivity() {
     internal fun isAddVirtMonBtnSpacerInitialized(): Boolean = ::addVirtMonBtnSpacer.isInitialized
     internal fun isBlackoutBtnInitialized(): Boolean = ::blackoutBtn.isInitialized
     internal fun isBlackoutBtnSpacerInitialized(): Boolean = ::blackoutBtnSpacer.isInitialized
+    internal fun isSpatialAudioBtnInitialized(): Boolean = ::spatialAudioBtn.isInitialized
+    internal fun isSpatialAudioBtnSpacerInitialized(): Boolean = ::spatialAudioBtnSpacer.isInitialized
     internal fun isPresetsBtnInitialized(): Boolean = ::presetsBtn.isInitialized
-    internal fun isLockPcBtnInitialized(): Boolean = ::lockPcBtn.isInitialized
     internal fun isModeBtnInitialized(): Boolean = ::modeBtn.isInitialized
     internal fun isModeBtnSpacerInitialized(): Boolean = ::modeBtnSpacer.isInitialized
     internal fun isStageHeaderBarInitialized(): Boolean = ::stageHeaderBar.isInitialized

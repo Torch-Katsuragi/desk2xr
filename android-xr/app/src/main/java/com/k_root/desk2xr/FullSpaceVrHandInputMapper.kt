@@ -98,6 +98,7 @@ internal class FullSpaceVrHandInputMapper(
     private val lastSentAngles = REST_ANGLES.copyOf()
     private var restBlend: Float = 0f
     private var wasPoseInvalid: Boolean = false
+    private var middleStickReleaseGraceUntilMs: Long = 0L
 
     private fun clearFingerGesture() {
         activeGesture = FingerGesture.NONE
@@ -133,6 +134,7 @@ internal class FullSpaceVrHandInputMapper(
         System.arraycopy(REST_ANGLES, 0, lastSentAngles, 0, 20)
         restBlend = 0f
         wasPoseInvalid = false
+        middleStickReleaseGraceUntilMs = 0L
     }
 
     private fun computeRestPoseInVr(vrHmdPose: Pose): Pose {
@@ -282,6 +284,70 @@ internal class FullSpaceVrHandInputMapper(
             splay1 = outAngles[17],
             splay2 = outAngles[18],
             splay3 = outAngles[19],
+        )
+        return out.array()
+    }
+
+    /**
+     * Emits a clean POSE_INVALID controller packet with neutral fingers when KB&Mouse
+     * owns VR control so SteamVR/VRChat releases the avatar's hand IK instead of freezing
+     * hands mid-air while moving.
+     */
+    fun encodeSuppressedPose(nowMs: Long, vrHmdPose: Pose): ByteArray {
+        clearFingerGesture()
+        triggerClicked = false
+        smAimBlend = 0f
+        prePinchHoldUntilMs = 0L
+        lastRayOrigin = null
+        lastRayDir = null
+        smInit = false
+        smAnglesInit = false
+        lastTrackedUptimeMs = 0L
+        middleStickReleaseGraceUntilMs = 0L
+        restBlend = 0f
+        System.arraycopy(REST_ANGLES, 0, lastSentAngles, 0, 20)
+        if (!wasPoseInvalid) {
+            wasPoseInvalid = true
+            Log.i(TAG, "hand side=$side kbMouse->POSE_INVALID")
+        }
+        val outPos = lastTrackedVrPos ?: computeRestPoseInVr(vrHmdPose).translation
+        val outQuat = lastTrackedVrQuat ?: computeRestPoseInVr(vrHmdPose).rotation
+        val out = ByteBuffer.allocate(PAYLOAD_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        out.put(side.toByte())
+        out.put(0.toByte()) // valid = false
+        out.putShort((FLAG_RAW_POSE or FLAG_FINGER_ANGLES).toShort())
+        out.putFloat(outPos.x); out.putFloat(outPos.y); out.putFloat(outPos.z)
+        out.putFloat(outQuat.x); out.putFloat(outQuat.y); out.putFloat(outQuat.z); out.putFloat(outQuat.w)
+        out.putFloat(outPos.x); out.putFloat(outPos.y); out.putFloat(outPos.z)
+        out.putFloat(outQuat.x); out.putFloat(outQuat.y); out.putFloat(outQuat.z); out.putFloat(outQuat.w)
+        out.putFloat(0f) // triggerVal
+        out.putFloat(0f) // gripVal
+        out.putFloat(0f) // thumbstick x
+        out.putFloat(0f) // thumbstick y
+        out.putInt(BTN_TOUCH_VALID or BTN_THUMB_TOUCH)
+        out.putFloat(0.0f) // handConfidence
+        writeFingerAngles(
+            out = out,
+            thumbTuckDeg = REST_ANGLES[0],
+            thumbOpposeDeg = REST_ANGLES[1],
+            thumbCurl1Deg = REST_ANGLES[2],
+            thumbCurl2Deg = REST_ANGLES[3],
+            idxMcp = REST_ANGLES[4],
+            idxPip = REST_ANGLES[5],
+            idxDip = REST_ANGLES[6],
+            midMcp = REST_ANGLES[7],
+            midPip = REST_ANGLES[8],
+            midDip = REST_ANGLES[9],
+            rngMcp = REST_ANGLES[10],
+            rngPip = REST_ANGLES[11],
+            rngDip = REST_ANGLES[12],
+            pnkMcp = REST_ANGLES[13],
+            pnkPip = REST_ANGLES[14],
+            pnkDip = REST_ANGLES[15],
+            splay0 = REST_ANGLES[16],
+            splay1 = REST_ANGLES[17],
+            splay2 = REST_ANGLES[18],
+            splay3 = REST_ANGLES[19],
         )
         return out.array()
     }
@@ -509,6 +575,9 @@ internal class FullSpaceVrHandInputMapper(
             }
             isPinching = triggerClicked
         }
+        if (isPinching) {
+            middleStickReleaseGraceUntilMs = 0L
+        }
         // Extract 20 real anatomical joint angles directly from 3D joint positions.
         val distalDir = qRotate(handTouchQuat, Vector3(0f, 0f, -1f))
         val radialDir = qRotate(handTouchQuat, Vector3(0f, 1f, 0f))
@@ -607,6 +676,9 @@ internal class FullSpaceVrHandInputMapper(
                 FingerGesture.NONE -> true
             }
             if (shouldRelease) {
+                if (activeGesture == FingerGesture.MIDDLE_STICK) {
+                    middleStickReleaseGraceUntilMs = nowMs + MIDDLE_STICK_RELEASE_GRACE_MS
+                }
                 Log.i(TAG, "vrGest side=$side $activeGesture->NONE")
                 clearFingerGesture()
             }
@@ -961,6 +1033,57 @@ internal class FullSpaceVrHandInputMapper(
         }
 
         val vrRaw = transformPose(Pose(outRawPos, outRawQuat))
+        val suppressPoseForMiddleStick =
+            (activeGesture == FingerGesture.MIDDLE_STICK) || (nowMs < middleStickReleaseGraceUntilMs && !isPinching)
+        if (suppressPoseForMiddleStick) {
+            // Keep stick/turn axes and stickGuideState active, while marking ONLY this operating hand
+            // POSE_INVALID with neutral fingers so the avatar does not hold a pinched hand mid-air.
+            lastTrackedUptimeMs = 0L
+            restBlend = 0f
+            System.arraycopy(REST_ANGLES, 0, lastSentAngles, 0, 20)
+            if (!wasPoseInvalid) {
+                wasPoseInvalid = true
+                Log.i(TAG, "hand side=$side middleStick->POSE_INVALID")
+            }
+            val out = ByteBuffer.allocate(PAYLOAD_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+            out.put(side.toByte())
+            out.put(0.toByte()) // valid = false for this operating hand only
+            out.putShort((FLAG_RAW_POSE or FLAG_FINGER_ANGLES).toShort())
+            out.putFloat(vrRaw.translation.x); out.putFloat(vrRaw.translation.y); out.putFloat(vrRaw.translation.z)
+            out.putFloat(vrRaw.rotation.x); out.putFloat(vrRaw.rotation.y); out.putFloat(vrRaw.rotation.z); out.putFloat(vrRaw.rotation.w)
+            out.putFloat(vrRaw.translation.x); out.putFloat(vrRaw.translation.y); out.putFloat(vrRaw.translation.z)
+            out.putFloat(vrRaw.rotation.x); out.putFloat(vrRaw.rotation.y); out.putFloat(vrRaw.rotation.z); out.putFloat(vrRaw.rotation.w)
+            out.putFloat(0f) // triggerVal
+            out.putFloat(0f) // gripVal
+            out.putFloat(outStickX)
+            out.putFloat(outStickY)
+            out.putInt(BTN_TOUCH_VALID or BTN_THUMB_TOUCH)
+            out.putFloat(0.0f) // handConfidence
+            writeFingerAngles(
+                out = out,
+                thumbTuckDeg = REST_ANGLES[0],
+                thumbOpposeDeg = REST_ANGLES[1],
+                thumbCurl1Deg = REST_ANGLES[2],
+                thumbCurl2Deg = REST_ANGLES[3],
+                idxMcp = REST_ANGLES[4],
+                idxPip = REST_ANGLES[5],
+                idxDip = REST_ANGLES[6],
+                midMcp = REST_ANGLES[7],
+                midPip = REST_ANGLES[8],
+                midDip = REST_ANGLES[9],
+                rngMcp = REST_ANGLES[10],
+                rngPip = REST_ANGLES[11],
+                rngDip = REST_ANGLES[12],
+                pnkMcp = REST_ANGLES[13],
+                pnkPip = REST_ANGLES[14],
+                pnkDip = REST_ANGLES[15],
+                splay0 = REST_ANGLES[16],
+                splay1 = REST_ANGLES[17],
+                splay2 = REST_ANGLES[18],
+                splay3 = REST_ANGLES[19],
+            )
+            return out.array()
+        }
         val finalPos: Vector3
         val finalQuat: Quaternion
         if (restBlend > 0.001f && vrHmdPose != null) {
@@ -1358,6 +1481,18 @@ internal class FullSpaceVrHandInputMapper(
         private const val FLOATS_PER_JOINT = 7
         private const val MIN_FLOATS = BONE_COUNT * FLOATS_PER_JOINT
 
+        fun readPalmPercPos(state: Hand.State?): Vector3? {
+            if (state == null || state.trackingState != TrackingState.TRACKING) return null
+            val buf = state.handJointsBuffer
+            if (buf.limit() < MIN_FLOATS) return null
+            val base = JOINT_PALM * FLOATS_PER_JOINT
+            val x = buf.get(base + 4)
+            val y = buf.get(base + 5)
+            val z = buf.get(base + 6)
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return null
+            return Vector3(x, y, z)
+        }
+
         private const val BTN_TRIGGER_CLICK = 1 shl 0
         private const val BTN_GRIP_CLICK = 1 shl 1
         private const val BTN_THUMBSTICK_CLICK = 1 shl 2
@@ -1437,6 +1572,7 @@ internal class FullSpaceVrHandInputMapper(
         private const val HAND_LOST_GRACE_MS = 380L
         private const val HAND_LOST_LOWER_MS = 450L
         private const val HAND_LOST_CLICK_CLEAR_MS = 120L
+        private const val MIDDLE_STICK_RELEASE_GRACE_MS = 200L
         private const val REST_RECOVER_STEP = 0.14f
         private val REST_ANGLES = floatArrayOf(
             16f, 14f, 14f, 12f,

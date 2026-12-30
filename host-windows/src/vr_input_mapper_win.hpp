@@ -25,6 +25,7 @@ public:
         m_rightStickX = 0.0f;
         m_mouseTurnX = 0.0f;
         m_mouseTurnExpireMs = 0ULL;
+        m_kbMouseSuppressUntilMs = 0ULL;
         m_leftBPulseUntilMs = 0ULL;
         m_leftBDoubleTapStartMs = 0ULL;
         m_leftBDoubleTapPhase = 0u;
@@ -73,7 +74,17 @@ public:
             ? std::clamp(0.70f * target + 0.30f * m_mouseTurnX, -1.0f, 1.0f)
             : 0.0f;
         m_mouseTurnExpireMs = (std::fabs(m_mouseTurnX) > 1e-4f) ? (nowMs + 65ULL) : 0ULL;
+        if (dx != 0) {
+            m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
+        }
         return true;
+    }
+
+    bool is_kb_mouse_hand_suppressed(uint64_t nowMs) const noexcept {
+        for (uint16_t vk : m_pressedVks) {
+            if (is_hand_suppress_vk(vk)) return true;
+        }
+        return (m_kbMouseSuppressUntilMs != 0ULL && nowMs > 0ULL && nowMs < m_kbMouseSuppressUntilMs);
     }
 
     bool expire_mouse_turn(uint64_t nowMs) noexcept {
@@ -90,6 +101,10 @@ public:
         if (m_mouseTurnExpireMs != 0ULL && nowMs >= m_mouseTurnExpireMs) {
             m_mouseTurnX = 0.0f;
             m_mouseTurnExpireMs = 0ULL;
+            expired = true;
+        }
+        if (m_kbMouseSuppressUntilMs != 0ULL && nowMs >= m_kbMouseSuppressUntilMs) {
+            m_kbMouseSuppressUntilMs = 0ULL;
             expired = true;
         }
         if (m_leftBPulseUntilMs != 0ULL && nowMs >= m_leftBPulseUntilMs) {
@@ -131,6 +146,19 @@ public:
         const uint64_t baseMs = (nowMs > 0ULL) ? nowMs : 1ULL;
         if (down) {
             m_pressedVks.insert(vk);
+            if (is_hand_suppress_vk(vk)) {
+                if (nowMs > 0ULL) {
+                    m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
+                }
+            } else if (vk == 0x1B || vk == 0x09 || vk == 'R') {
+                bool anyHeld = false;
+                for (uint16_t heldVk : m_pressedVks) {
+                    if (is_hand_suppress_vk(heldVk)) { anyHeld = true; break; }
+                }
+                if (!anyHeld) {
+                    m_kbMouseSuppressUntilMs = 0ULL;
+                }
+            }
             if (!wasDown) {
                 if (vk == 0x1B) {
                     // Crisp Quick Menu tap (Left B/Y press)
@@ -165,6 +193,9 @@ public:
             }
         } else {
             m_pressedVks.erase(vk);
+            if (is_hand_suppress_vk(vk) && nowMs > 0ULL) {
+                m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
+            }
         }
         recompute_outputs();
         return true;
@@ -194,6 +225,18 @@ public:
         }
         if (!m_vrFocused) {
             return;
+        }
+        if (is_kb_mouse_hand_suppressed(nowMs)) {
+            for (int i = 0; i < 2; ++i) {
+                ctrls[i].valid = 0u;
+                ctrls[i].handConfidence = 0.0f;
+                ctrls[i].bonesValid &= ~kVrBoneFlagFingerAngles;
+                ctrls[i].triggerVal = 0.0f;
+                ctrls[i].gripVal = 0.0f;
+                ctrls[i].buttonsMask =
+                    (ctrls[i].buttonsMask & (kVrBtnA | kVrBtnB | kVrBtnThumbstickClick | kVrBtnSystem | kVrBtnMenu)) |
+                    kVrBtnTouchValid | kVrBtnThumbTouch;
+            }
         }
         const bool leftActive = (std::fabs(m_leftStickX) > 1e-4f || std::fabs(m_leftStickY) > 1e-4f);
         if (leftActive) {
@@ -237,6 +280,26 @@ public:
     }
 
 private:
+    static constexpr uint64_t kKbMouseSuppressCooldownMs = 350ULL;
+
+    static bool is_hand_suppress_vk(uint16_t vk) noexcept {
+        switch (vk) {
+        case 'W': case 'A': case 'S': case 'D':
+        case 'Q': case 'E':
+        case 'C': case 'Z':
+        case 'M': case 'V':
+        case 0x10: // VK_SHIFT
+        case 0xA0: // VK_LSHIFT
+        case 0xA1: // VK_RSHIFT
+        case 0x20: // VK_SPACE
+        case 0x25: // VK_LEFT
+        case 0x27: // VK_RIGHT
+            return true;
+        default:
+            return false;
+        }
+    }
+
     static bool is_mapped_vk(uint16_t vk) noexcept {
         switch (vk) {
         case 'W': case 'A': case 'S': case 'D':
@@ -302,6 +365,7 @@ private:
     float m_rightStickX = 0.0f;
     mutable float m_mouseTurnX = 0.0f;
     mutable uint64_t m_mouseTurnExpireMs = 0ULL;
+    mutable uint64_t m_kbMouseSuppressUntilMs = 0ULL;
     mutable uint64_t m_leftBPulseUntilMs = 0ULL;
     mutable uint64_t m_leftBDoubleTapStartMs = 0ULL;
     mutable uint8_t m_leftBDoubleTapPhase = 0u;

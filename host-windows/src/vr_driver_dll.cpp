@@ -991,10 +991,11 @@ public:
             inp->UpdateScalarComponent(m_trackpadY, 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_trackpadTouch, thumbTouch, 0.0);
             inp->UpdateScalarComponent(m_trackpadForce, 0.0f, 0.0);
-            inp->UpdateScalarComponent(m_fingerIndex, hasFingerAngles ? fingerCurlNorm(0) : trig, 0.0);
-            inp->UpdateScalarComponent(m_fingerMiddle, hasFingerAngles ? fingerCurlNorm(1) : grip, 0.0);
-            inp->UpdateScalarComponent(m_fingerRing, hasFingerAngles ? fingerCurlNorm(2) : grip, 0.0);
-            inp->UpdateScalarComponent(m_fingerPinky, hasFingerAngles ? fingerCurlNorm(3) : grip, 0.0);
+            const bool liveFingers = (st.valid != 0u && hasFingerAngles);
+            inp->UpdateScalarComponent(m_fingerIndex, liveFingers ? fingerCurlNorm(0) : 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerMiddle, liveFingers ? fingerCurlNorm(1) : 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerRing, liveFingers ? fingerCurlNorm(2) : 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerPinky, liveFingers ? fingerCurlNorm(3) : 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_btnAClick, (bm & kVrBtnA) != 0u, 0.0);
             inp->UpdateBooleanComponent(m_btnATouch, (bm & kVrBtnA) != 0u, 0.0);
             inp->UpdateBooleanComponent(m_btnBClick, (bm & kVrBtnB) != 0u, 0.0);
@@ -1019,7 +1020,7 @@ public:
             }
         }
         if (m_skeletonHandle != vr::k_ulInvalidInputComponentHandle) {
-            const VrHandFingerAngles& useAngles = (!danceLock && hasFingerAngles) ? st.fingerAngles : neutralAngles;
+            const VrHandFingerAngles& useAngles = (!danceLock && st.valid != 0u && hasFingerAngles) ? st.fingerAngles : neutralAngles;
             VrBonePose pose31[kVrOpenVrBoneCount]{};
             vr_build_31_skeleton_from_angles(useAngles, m_isRight, pose31);
             vr::VRBoneTransform_t ovrBones[kVrOpenVrBoneCount]{};
@@ -1116,6 +1117,7 @@ public:
 
     void RunFrame() override {
         sync_from_shm();
+        poll_openvr_events();
         if (m_hmdAdded && !m_shmWatchRunning.load(std::memory_order_acquire)) {
             start_shm_watch_thread();
         }
@@ -1126,6 +1128,32 @@ public:
     void LeaveStandby() override {}
 
 private:
+    void poll_openvr_events() {
+        auto* host = vr::VRServerDriverHost();
+        if (!host) return;
+        vr::VREvent_t ev{};
+        while (host->PollNextEvent(&ev, sizeof(ev))) {
+            if (ev.eventType == vr::VREvent_SceneApplicationChanged) {
+                const uint32_t pid = ev.data.process.pid;
+                if (pid != m_lastScenePid) {
+                    m_lastScenePid = pid;
+                    if (m_ipc) {
+                        VrIpcSceneAppPayload p{ m_lastScenePid, 0u };
+                        m_ipc->send(VrIpcMsgType::SceneAppChanged, &p, sizeof(p));
+                    }
+                }
+            } else if ((ev.eventType == vr::VREvent_ProcessQuit ||
+                        ev.eventType == vr::VREvent_ProcessDisconnected) &&
+                       m_lastScenePid != 0u &&
+                       ev.data.process.pid == m_lastScenePid) {
+                m_lastScenePid = 0u;
+                if (m_ipc) {
+                    VrIpcSceneAppPayload p{ 0u, 0u };
+                    m_ipc->send(VrIpcMsgType::SceneAppChanged, &p, sizeof(p));
+                }
+            }
+        }
+    }
     void start_shm_watch_thread() {
         bool expected = false;
         if (!m_shmWatchRunning.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
@@ -1184,7 +1212,10 @@ private:
                 if (vr::VRServerDriverHost()->TrackedDeviceAdded(
                         kHmdSerial, vr::TrackedDeviceClass_HMD, m_hmd.get())) {
                     m_hmdAdded = true;
-                    if (m_ipc) m_ipc->ensure_connected();
+                    if (m_ipc && m_ipc->ensure_connected() && m_lastScenePid != 0u) {
+                        VrIpcSceneAppPayload p{ m_lastScenePid, 0u };
+                        m_ipc->send(VrIpcMsgType::SceneAppChanged, &p, sizeof(p));
+                    }
                 }
             }
             if (m_hmdAdded && !m_ctrlsAdded && vr::VRServerDriverHost()) {
@@ -1221,6 +1252,7 @@ private:
     std::unique_ptr<Desk2XRControllerDriver> m_ctrlRight;
     bool m_hmdAdded = false;
     bool m_ctrlsAdded = false;
+    uint32_t m_lastScenePid = 0u;
 };
 
 Desk2XRServerProvider g_serverProvider;
