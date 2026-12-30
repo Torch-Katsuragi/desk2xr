@@ -815,7 +815,7 @@ internal fun LauncherActivity.toggleVrSpaceFromAppsTab() {
     val tok = currentToken().orEmpty()
     if (tok.isEmpty()) return
     MonitorControlPrefs.setExperimentalPcvrEnabled(this, true)
-    MonitorControlPrefs.setPcvrMicMuted(this, true)
+    MonitorControlPrefs.setPcvrMicMuted(this, false)
     FullSpaceSessionController.startPcvrSession(
         act = this,
         hostIp = ip,

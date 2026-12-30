@@ -1004,8 +1004,8 @@ public:
             m_driverAutoRegistered = true;
         }
         if (launchVrChat) {
-            // Ensure microphone starts safely muted on launch.
-            set_mic_muted(true);
+            // Default microphone ON when entering VR space (VR app applies its own mic brake).
+            set_mic_muted(false);
         }
         if (launchSteamVr) {
             ShellExecuteW(nullptr, L"open", L"steam://rungameid/250820", nullptr, nullptr, SW_SHOWNORMAL);
@@ -1211,7 +1211,7 @@ public:
         bool expEnabled = false;
         bool sessionActive = false;
         bool vrFocused = true;
-        bool micMuted = true;
+        bool micMuted = false;
         uint64_t vrKeyCount = 0ULL;
         uint16_t lastVrKeyVk = 0u;
         uint32_t leftBtnsMask = 0u;
@@ -1407,7 +1407,7 @@ private:
     uint64_t m_sessionGen = 0ULL;
     VrRuntimeConfig m_runtimeCfg{};
     bool m_vrFocused = true;
-    bool m_micMuted = true;
+    bool m_micMuted = false;
     float m_rawHmdY = 1.55f;
     float m_rawCtrlAimY[2] = { 1.15f, 1.15f };
     float m_rawCtrlGripY[2] = { 1.15f, 1.15f };

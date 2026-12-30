@@ -509,14 +509,6 @@ internal class FullSpaceVrHandInputMapper(
             }
             isPinching = triggerClicked
         }
-
-        // Pre-pinch smooth alignment blend: 0 = 1:1 real hand, 1 = aligned to pointer ray.
-        if (isPinching) {
-            prePinchHoldUntilMs = nowMs + PRE_PINCH_HOLD_MS
-        }
-        if (indexPrePinchDist > PRE_PINCH_RELEASE_WIDE_M) {
-            prePinchHoldUntilMs = 0L
-        }
         // Extract 20 real anatomical joint angles directly from 3D joint positions.
         val distalDir = qRotate(handTouchQuat, Vector3(0f, 0f, -1f))
         val radialDir = qRotate(handTouchQuat, Vector3(0f, 1f, 0f))
@@ -805,6 +797,13 @@ internal class FullSpaceVrHandInputMapper(
             stickGuideState = StickGuideState.INACTIVE
         }
 
+        val prePinchThresh = computePrePinchThresholds(idxMcp + idxPip, avgLower3Curl)
+        if (isPinching) {
+            prePinchHoldUntilMs = nowMs + PRE_PINCH_HOLD_MS
+        }
+        if (indexPrePinchDist > prePinchThresh.releaseM) {
+            prePinchHoldUntilMs = 0L
+        }
         val nonIndexActive = activeGesture != FingerGesture.NONE
         val targetBlend: Float = when {
             blockIndex || nonIndexActive || !useSystemRay -> 0f
@@ -812,8 +811,9 @@ internal class FullSpaceVrHandInputMapper(
             handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY -> 1f
             isPinching || nowMs < prePinchHoldUntilMs -> 1f
             isClenchedFistOrThumb -> 0f
-            indexPrePinchDist < PRE_PINCH_START_M -> {
-                val u = ((PRE_PINCH_START_M - indexPrePinchDist) / (PRE_PINCH_START_M - PRE_PINCH_FULL_M)).coerceIn(0f, 1f)
+            indexPrePinchDist < prePinchThresh.startM -> {
+                val span = (prePinchThresh.startM - prePinchThresh.fullM).coerceAtLeast(0.005f)
+                val u = ((prePinchThresh.startM - indexPrePinchDist) / span).coerceIn(0f, 1f)
                 u * u * (3f - 2f * u)
             }
             else -> 0f
@@ -1008,6 +1008,7 @@ internal class FullSpaceVrHandInputMapper(
                 "hand side=$side mode=$handAimMode gest=$activeGesture sx=${"%.2f".format(outStickX)} sy=${"%.2f".format(outStickY)} " +
                     "turn=${Math.toDegrees(smoothTurnRadPerSec.toDouble()).roundToInt()}dps " +
                     "blend=${"%.2f".format(smAimBlend)} " +
+                    "ease=${"%.2f".format(prePinchThresh.postureEase)} effS=${(prePinchThresh.startM * 1000f).toInt()} " +
                     "useRay=${if (useSystemRay) 1 else 0} sup=${if (suppressClicks) 1 else 0} age=$rayAge$rayInfo " +
                     "itMm=${(indexThumbDist * 1000f).toInt()} " +
                     "m/r/p=${(middleThumbDist * 1000f).toInt()}/${(ringPinchDist * 1000f).toInt()}/${(pinkyPinchDist * 1000f).toInt()} roll=$rollDeg " +
@@ -1445,9 +1446,40 @@ internal class FullSpaceVrHandInputMapper(
             24f, 28f, 18f,
             0f, 0f, 0f, 0f,
         )
-        private const val PRE_PINCH_START_M = 0.068f
-        private const val PRE_PINCH_FULL_M = 0.032f
-        private const val PRE_PINCH_RELEASE_WIDE_M = 0.082f
+        internal data class PrePinchThresholds(
+            val postureEase: Float,
+            val startM: Float,
+            val fullM: Float,
+            val releaseM: Float,
+        )
+
+        internal fun computePrePinchThresholds(idxCurlDeg: Float, avgLower3CurlDeg: Float): PrePinchThresholds {
+            val idxC = idxCurlDeg.coerceIn(0f, 180f)
+            val l3C = avgLower3CurlDeg.coerceIn(0f, 180f)
+            val lower3Norm = (l3C / 160f).coerceIn(0f, 1f)
+            // High when middle-ring-pinky are extended straight (OK-sign pinch) or curled tight (fist pinch);
+            // 0 in neutral mid-curl (mouse / keyboard / holding a ball).
+            val lower3Straight = ((0.30f - lower3Norm) / 0.22f).coerceIn(0f, 1f)
+            val lower3Tucked = ((lower3Norm - 0.65f) / 0.25f).coerceIn(0f, 1f)
+            val extremeFactor = maxOf(lower3Straight, lower3Tucked)
+            // Phase divergence from index finger: 0 when all 4 fingers share the same shape (in-phase:
+            // mouse, typing, ball, flat palm, full fist), 1 when middle-pinky diverge strongly from index.
+            val phaseFactor = ((abs(l3C - idxC) - 16f) / 34f).coerceIn(0f, 1f)
+            val postureEase = (phaseFactor * (0.45f + 0.55f * extremeFactor)).coerceIn(0f, 1f)
+            return PrePinchThresholds(
+                postureEase = postureEase,
+                startM = PRE_PINCH_START_STRICT_M + (PRE_PINCH_START_LOOSE_M - PRE_PINCH_START_STRICT_M) * postureEase,
+                fullM = PRE_PINCH_FULL_STRICT_M + (PRE_PINCH_FULL_LOOSE_M - PRE_PINCH_FULL_STRICT_M) * postureEase,
+                releaseM = PRE_PINCH_RELEASE_STRICT_M + (PRE_PINCH_RELEASE_LOOSE_M - PRE_PINCH_RELEASE_STRICT_M) * postureEase,
+            )
+        }
+
+        private const val PRE_PINCH_START_STRICT_M = 0.034f
+        private const val PRE_PINCH_START_LOOSE_M = 0.082f
+        private const val PRE_PINCH_FULL_STRICT_M = 0.023f
+        private const val PRE_PINCH_FULL_LOOSE_M = 0.040f
+        private const val PRE_PINCH_RELEASE_STRICT_M = 0.044f
+        private const val PRE_PINCH_RELEASE_LOOSE_M = 0.096f
         private const val PRE_PINCH_HOLD_MS = 260L
         private const val AIM_BLEND_ENGAGE_ALPHA = 0.28f
         private const val AIM_BLEND_RELEASE_ALPHA = 0.16f

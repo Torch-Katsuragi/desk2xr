@@ -1017,8 +1017,8 @@ object PcKeyboardBridge {
                             val wSteps = dbb.get().toInt()
                             val hwSteps = dbb.get().toInt()
                             if (vrKeyboardFocused && FullSpaceVrSurfaceController.isActive()) {
-                                if (dx != 0 || dy != 0) {
-                                    FullSpaceVrSurfaceController.sendVrTurnDelta(dx, dy)
+                                if (dx != 0) {
+                                    FullSpaceVrSurfaceController.sendVrTurnDelta(dx, 0)
                                 }
                                 continue
                             }

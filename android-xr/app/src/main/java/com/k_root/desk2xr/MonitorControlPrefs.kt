@@ -441,9 +441,9 @@ object MonitorControlPrefs {
         prefs(context).edit().putBoolean(KEY_PCVR_DANCE_LOCK, enabled).apply()
     }
 
-    // Safe default: PCVR microphone always starts muted until explicitly unmuted.
+    // Default ON when entering VR space (the VR client applies its own mic brake / mute state).
     fun isPcvrMicMuted(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_PCVR_MIC_MUTED, true)
+        prefs(context).getBoolean(KEY_PCVR_MIC_MUTED, false)
 
     fun setPcvrMicMuted(context: Context, muted: Boolean) {
         prefs(context).edit().putBoolean(KEY_PCVR_MIC_MUTED, muted).apply()

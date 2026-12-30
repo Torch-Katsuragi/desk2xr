@@ -228,20 +228,17 @@ internal class FullSpaceVrPoseBridge(
         }
     }
 
-    fun sendVrTurnDelta(dx: Int, dy: Int) {
-        if (!running.get() || (dx == 0 && dy == 0)) return
+    fun sendVrTurnDelta(dx: Int, @Suppress("UNUSED_PARAMETER") dy: Int) {
+        if (!running.get() || dx == 0) return
         val cdx = dx.coerceIn(-FPS_MAX_DELTA_PER_EVENT, FPS_MAX_DELTA_PER_EVENT)
-        val cdy = dy.coerceIn(-FPS_MAX_DELTA_PER_EVENT, FPS_MAX_DELTA_PER_EVENT)
         synchronized(fpsLookLock) {
             var nextYaw = fpsYawRad - cdx * FPS_MOUSE_RAD_PER_COUNT
             val pi = kotlin.math.PI.toFloat()
             val twoPi = pi * 2f
             while (nextYaw > pi) nextYaw -= twoPi
             while (nextYaw < -pi) nextYaw += twoPi
-            val nextPitch = (fpsPitchRad - cdy * FPS_MOUSE_RAD_PER_COUNT)
-                .coerceIn(-MAX_FPS_PITCH_RAD, MAX_FPS_PITCH_RAD)
             fpsYawRad = nextYaw
-            fpsPitchRad = nextPitch
+            fpsPitchRad = 0f
         }
         fpsPoseDirty.set(true)
     }

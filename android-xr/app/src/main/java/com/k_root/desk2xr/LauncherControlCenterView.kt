@@ -814,7 +814,7 @@ internal class LauncherControlCenterView(
                 },
             ).apply {
                 contentDescription = if (isJa) "VR マイク" else "VR Mic"
-                layoutParams = tileLayoutParams(addStartMargin = false)
+                layoutParams = tileLayoutParams(addStartMargin = true)
                 setOnClickListener {
                     val vrEp = FullSpaceSessionController.getVrHostEndpointForControlCenter()
                     val hk = vrEp?.hostKey.orEmpty()
@@ -836,7 +836,7 @@ internal class LauncherControlCenterView(
             }
             val vrVisTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.VISIBILITY).apply {
                 contentDescription = if (isJa) "VR 表示 / 非表示" else "VR Show / Hide"
-                layoutParams = tileLayoutParams(addStartMargin = true)
+                layoutParams = tileLayoutParams(addStartMargin = false)
                 setOnClickListener {
                     val curHidden = FullSpaceSessionController.isVrVisualHiddenForControlCenter()
                     val restoredFull = FullSpaceSessionController.setVrVisualHiddenFromControlCenter(
@@ -850,7 +850,7 @@ internal class LauncherControlCenterView(
             }
             val vrKbModeTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.VR_KB_MODE).apply {
                 contentDescription = if (isJa) "VR キーボードモード" else "VR Keyboard Mode"
-                layoutParams = tileLayoutParams(addStartMargin = false)
+                layoutParams = tileLayoutParams(addStartMargin = true)
                 setOnClickListener {
                     FullSpaceSessionController.toggleVrTextModeFromInput()
                     mainHandler.post { refresh() }
@@ -858,7 +858,7 @@ internal class LauncherControlCenterView(
             }
             val vrExitTile = ControlIconTileView(act, ControlIconTileView.GlyphKind.EXIT_VR).apply {
                 contentDescription = if (isJa) "VR 終了" else "Exit VR"
-                layoutParams = tileLayoutParams(addStartMargin = true)
+                layoutParams = tileLayoutParams(addStartMargin = false)
                 setOnClickListener {
                     FullSpaceSessionController.stopPcvrSession()
                     mainHandler.post { refresh() }
@@ -979,10 +979,10 @@ internal class LauncherControlCenterView(
                 },
             )
 
+            gridRow1.addView(vrExitTile)
             gridRow1.addView(vrMicTile)
-            gridRow1.addView(vrVisTile)
+            gridRow2.addView(vrVisTile)
             gridRow2.addView(vrKbModeTile)
-            gridRow2.addView(vrExitTile)
 
             vrStrip.addView(topRow)
             vrStrip.addView(subLabel)

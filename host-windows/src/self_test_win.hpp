@@ -6063,12 +6063,12 @@ inline int run_self_test() {
                                (std::fabs(ub.pos[0] - in26[3].pos[0]) < 0.002f);
 
         const VrStateSlot defSlot = vr_make_default_state_slot();
-        const bool safeMicDefaultOk = (defSlot.sessionFlags.micMuted == 1u);
+        const bool safeMicDefaultOk = (defSlot.sessionFlags.micMuted == 0u);
 
         // Verify VrHostController mic-mute sink gates XrAudioTapRegistry cleanly across session lifecycle.
         bool micGateOk = false;
         {
-            XrAudioTapRegistry::set_vr_mic_muted(false);
+            XrAudioTapRegistry::set_vr_mic_muted(true);
             VrHostController hostCtrl;
             hostCtrl.configure("", true);
             hostCtrl.set_mic_mute_sink([](bool muted) {
@@ -6076,14 +6076,16 @@ inline int run_self_test() {
             });
             const bool beforeOk = !XrAudioTapRegistry::is_vr_mic_muted();
             const bool started = hostCtrl.start_session(VrQualityTier::Light);
-            const bool onStartOk = started && XrAudioTapRegistry::is_vr_mic_muted();
+            const bool onStartOk = started && !XrAudioTapRegistry::is_vr_mic_muted();
             const bool keyConsumed = hostCtrl.on_pc_key_for_vr('M', true);
-            const bool afterToggleOk = keyConsumed && !XrAudioTapRegistry::is_vr_mic_muted();
+            const bool afterToggleOk = keyConsumed && XrAudioTapRegistry::is_vr_mic_muted();
+            hostCtrl.set_mic_muted(false);
+            const bool unMutedOk = !XrAudioTapRegistry::is_vr_mic_muted();
             hostCtrl.set_mic_muted(true);
             const bool reMutedOk = XrAudioTapRegistry::is_vr_mic_muted();
             hostCtrl.stop_session();
             const bool afterStopOk = !XrAudioTapRegistry::is_vr_mic_muted();
-            micGateOk = beforeOk && onStartOk && afterToggleOk && reMutedOk && afterStopOk;
+            micGateOk = beforeOk && onStartOk && afterToggleOk && unMutedOk && reMutedOk && afterStopOk;
         }
 
         // Verify Touch tip offset/origin math and non-overlapping touch bitmask flags.
@@ -6291,7 +6293,7 @@ inline int run_self_test() {
                 ipcHardeningAndLumOk ? 1 : 0);
             return 125;
         }
-        std::printf("PASS [VrControlsAndLaunch]: WASD norm/focus-reset, hook VK guard, remote key wire (4B), dance-lock, mat34->pose, parent-local 26->31 skeleton, compact wire (396B), default mic-mute, and audio gate verified\n");
+        std::printf("PASS [VrControlsAndLaunch]: WASD norm/focus-reset, hook VK guard, remote key wire (4B), dance-lock, mat34->pose, parent-local 26->31 skeleton, compact wire (396B), default mic-unmuted, and audio gate verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

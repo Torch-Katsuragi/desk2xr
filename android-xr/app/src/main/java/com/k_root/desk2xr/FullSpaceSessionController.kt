@@ -457,6 +457,7 @@ object FullSpaceSessionController {
     private var pcvrLastVrFocusedState: Boolean = true
     private var pcvrVrTextMode: Boolean = false
     private var pcvrVrHostKey: String = ""
+    private var pcvrAutoEnabledHostMicKey: String = ""
     private var pcvrVrHostIp: String = ""
     private var pcvrVrHostPort: Int = 0
     private var pcvrVrAuthToken: String = ""
@@ -2591,13 +2592,15 @@ object FullSpaceSessionController {
 
     fun stopPcvrSession() {
         val prevKey = pcvrVrHostKey
+        val autoMicKey = pcvrAutoEnabledHostMicKey
+        pcvrAutoEnabledHostMicKey = ""
         val prevIp = pcvrVrHostIp
         val prevPort = pcvrVrHostPort
         val prevToken = pcvrVrAuthToken
         val prevName = pcvrVrHostName
         launcherRef?.get()?.let { act ->
             if (prevKey.isNotEmpty() && prevIp.isNotEmpty() && prevPort > 0 && prevToken.isNotEmpty() &&
-                MonitorControlPrefs.isPcvrMicMuted(act) && AudioBridge.isMicOn(prevKey)
+                (autoMicKey == prevKey || MonitorControlPrefs.isPcvrMicMuted(act)) && AudioBridge.isMicOn(prevKey)
             ) {
                 AudioBridge.updateConfig(
                     ip = prevIp,
@@ -2959,9 +2962,9 @@ object FullSpaceSessionController {
         val appLabel = appName.ifBlank { "SteamVR" }
         val titleText = if (isJa) "VR 映像を検知しました" else "VR stream detected"
         val bodyText = if (isJa) {
-            "$hostName ($appLabel)\nFull Space の背景に VR 空間を表示しますか？\n（XR モニタやウィンドウは手前に残ります・マイク初期消音）"
+            "$hostName ($appLabel)\nFull Space の背景に VR 空間を表示しますか？\n（XR モニタやウィンドウは手前に残ります・マイク自動ON）"
         } else {
-            "$hostName ($appLabel)\nShow VR space as your Full Space background?\n(Your XR monitors stay floating in front; mic starts muted)"
+            "$hostName ($appLabel)\nShow VR space as your Full Space background?\n(Your XR monitors stay floating in front; mic starts ON)"
         }
         val acceptText = if (isJa) "VR 空間を表示" else "Show VR Space"
         val declineText = if (isJa) "今はしない" else "Not now"
@@ -2972,7 +2975,7 @@ object FullSpaceSessionController {
         val onAccept = {
             dismissPcvrImmersionPrompt(notifyDismiss = false)
             MonitorControlPrefs.setExperimentalPcvrEnabled(act, true)
-            MonitorControlPrefs.setPcvrMicMuted(act, true)
+            MonitorControlPrefs.setPcvrMicMuted(act, false)
             startPcvrSession(
                 act = act,
                 hostIp = hostIp,
@@ -3130,6 +3133,32 @@ object FullSpaceSessionController {
                     ?.takeIf { it.isNotBlank() }
                     ?: act.currentHost?.takeIf { (hostKey.isNotEmpty() && it.hostId == hostKey) || it.ip == hostIp }?.name
                     ?: hostIp
+                pcvrAutoEnabledHostMicKey = ""
+                if (!testPattern) {
+                    MonitorControlPrefs.setPcvrMicMuted(act, false)
+                    if (hostKey.isNotEmpty() && hostIp.isNotEmpty() && hostPort > 0 && authToken.isNotEmpty() &&
+                        act.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        if (AudioBridge.getMicGainPercent(hostKey) == 0) {
+                            AudioBridge.setMicGainPercent(100, hostKey, notify = true)
+                            act.prefs.edit().putInt("audio_mic_gain_pct_$hostKey", 100).apply()
+                        }
+                        if (!AudioBridge.isMicOn(hostKey)) {
+                            AudioBridge.updateConfig(
+                                ip = hostIp,
+                                port = hostPort,
+                                token = authToken,
+                                spk = AudioBridge.isSpeakerOn(hostKey),
+                                mic = true,
+                                mutePc = AudioBridge.mutePcOn,
+                                context = act,
+                                hostId = hostKey,
+                                hostName = pcvrVrHostName,
+                            )
+                            pcvrAutoEnabledHostMicKey = hostKey
+                        }
+                    }
+                }
                 FullSpaceVrSurfaceController.start(
                     session = session,
                     arDeviceProvider = { arDevice },

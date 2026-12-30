@@ -364,7 +364,7 @@ struct VrSessionFlags {
     uint32_t eyeWidth;
     uint32_t eyeHeight;
     uint32_t vrFocused;  // 1 when PCVR space has input focus (0 resets WASD immediately)
-    uint32_t micMuted;   // 1 by default for safe startup
+    uint32_t micMuted;   // 0 by default (VR app applies its own mic brake)
 };
 
 struct VrStateSlot {
@@ -420,7 +420,7 @@ inline VrStateSlot vr_make_default_state_slot(VrQualityTier tier = VrQualityTier
     s.sessionFlags.eyeWidth = spec.eyeWidth;
     s.sessionFlags.eyeHeight = spec.eyeHeight;
     s.sessionFlags.vrFocused = 1u;
-    s.sessionFlags.micMuted = 1u;
+    s.sessionFlags.micMuted = 0u;
     return s;
 }
 

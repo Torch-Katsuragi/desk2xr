@@ -122,7 +122,7 @@ internal object FullSpaceVrSurfaceController {
         val testPattern: Boolean = false,
         val danceLock: Boolean = false,
         val vrFocused: Boolean = true,
-        val micMuted: Boolean = true, // safe default
+        val micMuted: Boolean = false, // default ON (VR app applies its own mic brake)
         val seatedMode: Boolean = true, // seated default
         val vrTextMode: Boolean = false,
         val handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
@@ -227,7 +227,7 @@ internal object FullSpaceVrSurfaceController {
         cutoutMode: Int,
         testPattern: Boolean = false,
         danceLock: Boolean = false,
-        micMuted: Boolean = true,
+        micMuted: Boolean = false,
         seatedMode: Boolean = true,
         handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
         codec: String = "hevc",
