@@ -19,6 +19,9 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 5. **Clean-Room & Dual-License Hygiene (`GPL-3.0-or-later` AND `Apache-2.0`)**:
    - Reference and incorporate external headers or specifications strictly from official OS/SDK documentation and permissive-licensed sources (`Apache-2.0`, `MIT`, `BSD`).
    - **Never** copy, translate-port, or link code from third-party copyleft (`GPL`, `AGPL`, `LGPL`) repositories, and never include third-party copyleft-only code in contributions.
+6. **English-Only by Default (Minimum 10 Languages When Localizing)**:
+   - Keep all repository files, documentation, code comments, commit messages, and GitHub Issues/PRs in **English only** — never append a single second language (such as EN + JA bilingual blocks).
+   - Whenever multi-language support is intentionally provided (e.g., localized docs under `docs/readme/`, app/host UI strings, or installer translations), cover **at least 10 languages** (and all 35 languages when adding to existing 35-language tables such as `AppI18n*`, `i18n_win.hpp`, and `desk2xr-host.iss`).
 
 ## 2. Repository Map
 
@@ -100,5 +103,5 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1 -I
 ## 4. Coding Conventions
 
 - Keep changes minimal, localized, and easy to review; avoid speculative refactors unrelated to your PR.
-- Preserve existing multi-language i18n keys (`AppI18n.kt` / `i18n_win.hpp`) when adding UI strings (provide at least English + Japanese and safe fallback).
+- Preserve existing multi-language i18n keys (`AppI18n.kt` / `i18n_win.hpp` / `desk2xr-host.iss`) when adding UI or installer strings: never ship English + 1 language only; localize at least 10 languages (all 35 languages for existing 35-language tables) with safe English fallback.
 - Mention verified commands and observed outputs briefly in your PR summary.
