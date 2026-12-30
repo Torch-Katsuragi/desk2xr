@@ -85,6 +85,8 @@ internal object FullSpaceVrSurfaceController {
     @Volatile
     private var onVrVSyncTickCallback: (() -> Unit)? = null
     @Volatile
+    private var onVrMicGestureTriggeredCallback: (() -> Unit)? = null
+    @Volatile
     private var vrEscapeHeld: Boolean = false
     @Volatile
     private var vrVisualHidden: Boolean = false
@@ -243,6 +245,7 @@ internal object FullSpaceVrSurfaceController {
         onVrSurfaceHoverChanged: ((Boolean) -> Unit)? = null,
         onVrEscapePressed: (() -> Unit)? = null,
         onVrVSyncTick: (() -> Unit)? = null,
+        onVrMicGestureTriggered: (() -> Unit)? = null,
         onStatusChanged: ((String) -> Unit)? = null,
         onStopped: (() -> Unit)? = null,
     ) {
@@ -251,6 +254,7 @@ internal object FullSpaceVrSurfaceController {
         onStoppedCallback = onStopped
         onVrEscapePressedCallback = onVrEscapePressed
         onVrVSyncTickCallback = onVrVSyncTick
+        onVrMicGestureTriggeredCallback = onVrMicGestureTriggered
         vrEscapeHeld = false
         vrVisualHidden = false
         currentConfig = RuntimeVrCfg(
@@ -622,6 +626,7 @@ internal object FullSpaceVrSurfaceController {
         val wasActive = active.getAndSet(false)
         onVrEscapePressedCallback = null
         onVrVSyncTickCallback = null
+        onVrMicGestureTriggeredCallback = null
         vrEscapeHeld = false
         vrVisualHidden = false
         AudioBridge.pcvrMicMutedGate = false
@@ -896,6 +901,7 @@ internal object FullSpaceVrSurfaceController {
                     rightTurnMode = cfg.rightTurnMode,
                     activeVrAppName = cfg.activeVrAppName,
                 ),
+                onLeftRingToggleFired = { onVrMicGestureTriggeredCallback?.invoke() },
             )
             poseBridge = bridge
             bridge.start()

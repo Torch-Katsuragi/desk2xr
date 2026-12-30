@@ -302,7 +302,7 @@ public:
     }
 
 private:
-    static constexpr uint64_t kKbMouseSuppressCooldownMs = 350ULL;
+    static constexpr uint64_t kKbMouseSuppressCooldownMs = 120ULL;
 
     static bool is_hand_suppress_vk_for_profile(uint16_t vk, bool generic) noexcept {
         switch (vk) {

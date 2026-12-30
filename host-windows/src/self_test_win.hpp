@@ -3655,6 +3655,152 @@ inline int run_self_test() {
                     secSupported ? 1 : 0);
     }
 
+    // Regression: Steam-style unowned fixed-size WS_POPUP + WS_EX_APPWINDOW modal dialog embedded inside same-PID parent
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"Desk2XRSelfTestEmbeddedDlg";
+        RegisterClassW(&wc);
+
+        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 100;
+        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 100;
+        const DWORD exApp = WS_EX_APPWINDOW | WS_EX_LAYERED;
+
+        HWND parentWin = CreateWindowExW(
+            exApp, wc.lpszClassName, L"EmbeddedParentApp",
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX,
+            ox, oy, 520, 420, nullptr, nullptr, wc.hInstance, nullptr
+        );
+        HWND unrelatedWin = CreateWindowExW(
+            exApp, wc.lpszClassName, L"EmbeddedUnrelatedApp",
+            WS_OVERLAPPEDWINDOW,
+            ox + 20, oy + 20, 520, 420, nullptr, nullptr, wc.hInstance, nullptr
+        );
+        HWND modalDlg = CreateWindowExW(
+            exApp, wc.lpszClassName, L"EmbeddedLaunchOptionsModal",
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            ox + 120, oy + 100, 280, 220, nullptr, nullptr, wc.hInstance, nullptr
+        );
+        HWND resizableSubWin = CreateWindowExW(
+            exApp, wc.lpszClassName, L"EmbeddedResizableSub",
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX,
+            ox + 100, oy + 80, 300, 260, nullptr, nullptr, wc.hInstance, nullptr
+        );
+
+        const bool secSupported = is_wgc_include_secondary_windows_supported();
+        bool modalMergedOk = false;
+        bool modalEnumOk = false;
+        bool modalBelongsOk = false;
+        bool modalUnownedListOk = false;
+        bool resizableKeptOk = false;
+        bool outsideGuardOk = false;
+        bool interveningGuardOk = false;
+        bool minimizedParentGuardOk = false;
+
+        if (parentWin && unrelatedWin && modalDlg && resizableSubWin) {
+            HWND allHwnds[] = { unrelatedWin, parentWin, modalDlg, resizableSubWin };
+            for (HWND h : allHwnds) {
+                SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA);
+            }
+            ShowWindow(unrelatedWin, SW_SHOWNOACTIVATE);
+            ShowWindow(parentWin, SW_SHOWNOACTIVATE);
+            ShowWindow(modalDlg, SW_SHOWNOACTIVATE);
+            ShowWindow(resizableSubWin, SW_SHOWNOACTIVATE);
+
+            // Deterministic Z-order (top-to-bottom): resizableSubWin -> modalDlg -> parentWin -> unrelatedWin
+            SetWindowPos(resizableSubWin, HWND_TOP, ox + 100, oy + 80, 300, 260, SWP_NOACTIVATE);
+            SetWindowPos(modalDlg, resizableSubWin, ox + 120, oy + 100, 280, 220, SWP_NOACTIVATE);
+            SetWindowPos(parentWin, modalDlg, ox, oy, 520, 420, SWP_NOACTIVATE);
+            SetWindowPos(unrelatedWin, parentWin, ox + 20, oy + 20, 520, 420, SWP_NOACTIVATE);
+
+            const LONG_PTR modalSt = GetWindowLongPtrW(modalDlg, GWL_STYLE);
+            const LONG_PTR modalEx = GetWindowLongPtrW(modalDlg, GWL_EXSTYLE);
+            const LONG_PTR resSt = GetWindowLongPtrW(resizableSubWin, GWL_STYLE);
+            const LONG_PTR resEx = GetWindowLongPtrW(resizableSubWin, GWL_EXSTYLE);
+
+            // 1. Fixed-size unowned WS_POPUP + WS_EX_APPWINDOW modal centered inside parent
+            HWND foundOwner = find_embedded_same_pid_secondary_dialog_owner(modalDlg, modalSt, modalEx);
+            modalMergedOk =
+                (foundOwner == parentWin) &&
+                should_merge_owned_secondary_window_into_owner(modalDlg, false, modalSt, modalEx, 280, 220, true) &&
+                !should_merge_owned_secondary_window_into_owner(modalDlg, false, modalSt, modalEx, 280, 220, false);
+
+            if (secSupported) {
+                auto wins = enumerate_windows(0);
+                bool hasParent = false;
+                bool hasModal = false;
+                bool hasResizable = false;
+                for (const auto& w : wins) {
+                    if (w.hwnd == parentWin) hasParent = true;
+                    if (w.hwnd == modalDlg) hasModal = true;
+                    if (w.hwnd == resizableSubWin) hasResizable = true;
+                }
+                modalEnumOk = hasParent && !hasModal;
+                resizableKeptOk =
+                    !should_merge_owned_secondary_window_into_owner(resizableSubWin, false, resSt, resEx, 300, 260, true) &&
+                    hasResizable &&
+                    !is_hwnd_belonging_to_target_window(resizableSubWin, parentWin);
+                modalBelongsOk =
+                    is_hwnd_belonging_to_target_window(modalDlg, parentWin) &&
+                    !is_hwnd_belonging_to_target_window(modalDlg, unrelatedWin);
+                std::vector<HWND> unownedPopups;
+                collect_visible_unowned_secondary_popups_above_target(parentWin, unownedPopups);
+                modalUnownedListOk =
+                    std::find(unownedPopups.begin(), unownedPopups.end(), modalDlg) != unownedPopups.end();
+            } else {
+                modalEnumOk = true;
+                modalBelongsOk = true;
+                modalUnownedListOk = true;
+                resizableKeptOk =
+                    !should_merge_owned_secondary_window_into_owner(resizableSubWin, false, resSt, resEx, 300, 260, true) &&
+                    !is_hwnd_belonging_to_target_window(resizableSubWin, parentWin);
+            }
+
+            // 3. Outside-bounds guard (0% overlap)
+            SetWindowPos(modalDlg, nullptr, ox + 700, oy + 500, 280, 220, SWP_NOZORDER | SWP_NOACTIVATE);
+            outsideGuardOk =
+                (find_embedded_same_pid_secondary_dialog_owner(modalDlg, modalSt, modalEx) == nullptr) &&
+                !should_merge_owned_secondary_window_into_owner(modalDlg, false, modalSt, modalEx, 280, 220, true);
+
+            // 4. Intervening WS_OVERLAPPEDWINDOW guard (smaller than modalDlg so it cannot adopt modalDlg,
+            //    proving the Z-walk breaks at non-secondary windows instead of falling through to parentWin)
+            SetWindowPos(modalDlg, nullptr, ox + 120, oy + 100, 280, 220, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(unrelatedWin, HWND_TOP, ox + 160, oy + 60, 180, 320, SWP_NOACTIVATE);
+            SetWindowPos(modalDlg, HWND_TOP, ox + 120, oy + 100, 280, 220, SWP_NOACTIVATE);
+            SetWindowPos(parentWin, unrelatedWin, ox, oy, 520, 420, SWP_NOACTIVATE);
+            interveningGuardOk =
+                (find_embedded_same_pid_secondary_dialog_owner(modalDlg, modalSt, modalEx) == nullptr) &&
+                !should_merge_owned_secondary_window_into_owner(modalDlg, false, modalSt, modalEx, 280, 220, true);
+
+            // 5. Minimized parent guard (move unrelatedWin away so only minimized parentWin sits underneath)
+            SetWindowPos(unrelatedWin, parentWin, ox + 700, oy + 20, 520, 420, SWP_NOACTIVATE);
+            ShowWindow(parentWin, SW_MINIMIZE);
+            minimizedParentGuardOk =
+                (find_embedded_same_pid_secondary_dialog_owner(modalDlg, modalSt, modalEx) == nullptr) &&
+                !should_merge_owned_secondary_window_into_owner(modalDlg, false, modalSt, modalEx, 280, 220, true);
+            ShowWindow(parentWin, SW_RESTORE);
+        }
+
+        if (resizableSubWin) DestroyWindow(resizableSubWin);
+        if (modalDlg) DestroyWindow(modalDlg);
+        if (unrelatedWin) DestroyWindow(unrelatedWin);
+        if (parentWin) DestroyWindow(parentWin);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (!modalMergedOk || !modalEnumOk || !modalBelongsOk || !modalUnownedListOk ||
+            !resizableKeptOk || !outsideGuardOk || !interveningGuardOk || !minimizedParentGuardOk) {
+            std::fprintf(stderr,
+                         "FAIL [EmbeddedSamePidSecondaryDialogMerge]: sec=%d merge=%d enum=%d belongs=%d unowned=%d resizable=%d outside=%d intervening=%d minimized=%d\n",
+                         secSupported ? 1 : 0, modalMergedOk ? 1 : 0, modalEnumOk ? 1 : 0,
+                         modalBelongsOk ? 1 : 0, modalUnownedListOk ? 1 : 0, resizableKeptOk ? 1 : 0,
+                         outsideGuardOk ? 1 : 0, interveningGuardOk ? 1 : 0, minimizedParentGuardOk ? 1 : 0);
+            return 102;
+        }
+        std::printf("PASS [EmbeddedSamePidSecondaryDialogMerge]: sec=%d unowned fixed-size WS_POPUP+WS_EX_APPWINDOW modal merged, resizable kept, & outside/Z-order/minimized guards verified\n",
+                    secSupported ? 1 : 0);
+    }
+
     // Regression: Live-session Electron/#32768 layered menu & Chromium TYPE_MENU popup GPU overlay + overflow clamp
     {
         WNDPROC colorWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
@@ -6227,7 +6373,7 @@ inline int run_self_test() {
                                       ((ecs[0].buttonsMask & kVrBtnTriggerClick) == 0u);
 
             // KB&Mouse hand-pose suppression: locomotion/turn suppress both hands while keeping WASD/turn active;
-            // short 350ms active-input debounce releases cleanly so Android XR's motion wake-up is never blocked;
+            // short 120ms active-input debounce releases cleanly so Android XR's motion wake-up is never blocked;
             // Esc with no locomotion keys held keeps hands tracked.
             VrWasdController sw;
             sw.set_vr_focused(true);
@@ -6242,27 +6388,35 @@ inline int run_self_test() {
                                         ((scs[0].bonesValid & kVrBoneFlagFingerAngles) == 0u);
             sw.on_key_event('W', false, nullptr, t0 + 100ULL);
             scs[0].valid = 1u; scs[1].valid = 1u;
-            sw.apply_to_controllers(scs, false, t0 + 250ULL);
+            sw.apply_to_controllers(scs, false, t0 + 160ULL);
             const bool coolHeld = (scs[0].valid == 0u) && (scs[1].valid == 0u);
             scs[0].valid = 1u; scs[1].valid = 1u;
-            sw.apply_to_controllers(scs, false, t0 + 500ULL);
+            sw.apply_to_controllers(scs, false, t0 + 260ULL);
             const bool coolExpired = (scs[0].valid == 1u) && (scs[1].valid == 1u);
             sw.on_mouse_turn_delta(20, t0 + 4000ULL);
             scs[0].valid = 1u; scs[1].valid = 1u;
-            sw.apply_to_controllers(scs, false, t0 + 4150ULL);
+            sw.apply_to_controllers(scs, false, t0 + 4060ULL);
             const bool turnSuppressed = (scs[0].valid == 0u) && (scs[1].valid == 0u);
             scs[0].valid = 1u; scs[1].valid = 1u;
-            sw.apply_to_controllers(scs, false, t0 + 4450ULL);
+            sw.apply_to_controllers(scs, false, t0 + 4160ULL);
             const bool turnExpired = (scs[0].valid == 1u) && (scs[1].valid == 1u);
             sw.on_key_event(VK_ESCAPE, true, nullptr, t0 + 8000ULL);
             sw.on_key_event(VK_ESCAPE, false, nullptr, t0 + 8010ULL);
             scs[0].valid = 1u; scs[1].valid = 1u;
             sw.apply_to_controllers(scs, false, t0 + 8020ULL);
             const bool escNotSuppressed = (scs[0].valid == 1u) && (scs[1].valid == 1u);
-            if (!holdSuppressed || !coolHeld || !coolExpired || !turnSuppressed || !turnExpired || !escNotSuppressed) {
-                std::fprintf(stderr, "FAIL [VrControlsAndLaunch]: kbMouseSuppress=%d%d%d%d%d%d\n",
+            const auto vrPolFgWifi = compute_vr_coexist_2d_policy(true, true, false, 72u, 50000000u);
+            const auto vrPolBgWifi = compute_vr_coexist_2d_policy(true, false, false, 72u, 50000000u);
+            const auto vrPolOff = compute_vr_coexist_2d_policy(false, true, false, 72u, 50000000u);
+            const bool vrCoexistPolOk =
+                (vrPolFgWifi.maxFps == 30u && vrPolFgWifi.maxBitrateBps == 20000000u && vrPolFgWifi.wgcMinIntervalMs == 28u) &&
+                (vrPolBgWifi.maxFps == 20u && vrPolBgWifi.maxBitrateBps == 10000000u && vrPolBgWifi.wgcMinIntervalMs == 45u) &&
+                (vrPolOff.maxFps == 72u && vrPolOff.maxBitrateBps == 50000000u);
+            if (!holdSuppressed || !coolHeld || !coolExpired || !turnSuppressed || !turnExpired || !escNotSuppressed || !vrCoexistPolOk) {
+                std::fprintf(stderr, "FAIL [VrControlsAndLaunch]: kbMouseSuppress=%d%d%d%d%d%d vrCoexist=%d\n",
                              holdSuppressed ? 1 : 0, coolHeld ? 1 : 0, coolExpired ? 1 : 0,
-                             turnSuppressed ? 1 : 0, turnExpired ? 1 : 0, escNotSuppressed ? 1 : 0);
+                             turnSuppressed ? 1 : 0, turnExpired ? 1 : 0, escNotSuppressed ? 1 : 0,
+                             vrCoexistPolOk ? 1 : 0);
                 return 101;
             }
 

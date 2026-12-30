@@ -45,6 +45,7 @@ internal class FullSpaceVrPoseBridge(
     initialSeatedMode: Boolean = true,
     initialHandAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
     initialRightTurnUseStickX: Boolean = false,
+    private val onLeftRingToggleFired: (() -> Unit)? = null,
 ) {
     internal data class CalibrationEpoch(
         val epochId: Int,
@@ -148,7 +149,7 @@ internal class FullSpaceVrPoseBridge(
         val epoch: CalibrationEpoch?,
     )
 
-    private val leftHandMapper = FullSpaceVrHandInputMapper(side = 0)
+    private val leftHandMapper = FullSpaceVrHandInputMapper(side = 0, onLeftRingToggleFired = onLeftRingToggleFired)
     private val rightHandMapper = FullSpaceVrHandInputMapper(side = 1)
     private val keySendExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Desk2XR-VrKeySend").apply { isDaemon = true }
@@ -989,12 +990,12 @@ internal class FullSpaceVrPoseBridge(
         private const val FPS_MAX_DELTA_PER_EVENT = 400
         private const val HEARTBEAT_INTERVAL_NS = 25_000_000L
         private const val HAND_INTERVAL_MS = 16L
-        private const val KB_MOUSE_ACTIVE_DEBOUNCE_MS = 350L
-        private const val KB_MOUSE_WAKE_DISP_M = 0.085f
-        private const val KB_MOUSE_WAKE_LIFT_Y_M = 0.055f
-        private const val KB_MOUSE_WAKE_REAPPEAR_ABSENT_MS = 150L
-        private const val KB_MOUSE_WAKE_REAPPEAR_DISP_M = 0.035f
-        private const val KB_MOUSE_WAKE_REAPPEAR_RAISED_REL_Y_M = -0.38f
+        private const val KB_MOUSE_ACTIVE_DEBOUNCE_MS = 120L
+        private const val KB_MOUSE_WAKE_DISP_M = 0.030f
+        private const val KB_MOUSE_WAKE_LIFT_Y_M = 0.020f
+        private const val KB_MOUSE_WAKE_REAPPEAR_ABSENT_MS = 120L
+        private const val KB_MOUSE_WAKE_REAPPEAR_DISP_M = 0.018f
+        private const val KB_MOUSE_WAKE_REAPPEAR_RAISED_REL_Y_M = -0.46f
         private const val KB_MOUSE_WAKE_MAX_GLITCH_M = 1.20f
         private const val KB_MOUSE_WAKE_CONFIRM_FRAMES = 2
         private const val RING_SIZE = 64

@@ -427,6 +427,113 @@ inline bool is_valid_merge_owner_app_window(HWND cand, RECT& outRc) {
     return (outRc.right - outRc.left) >= 120 && (outRc.bottom - outRc.top) >= 80;
 }
 
+inline bool is_embedded_same_pid_secondary_dialog_candidate_style(LONG_PTR style, LONG_PTR exStyle) {
+    if (((style & WS_POPUP) == 0) && ((exStyle & WS_EX_TOOLWINDOW) == 0)) return false;
+    if ((exStyle & WS_EX_TOPMOST) != 0) return false;
+    if ((style & WS_THICKFRAME) != 0) return false;
+    if ((style & WS_MAXIMIZEBOX) != 0) return false;
+    return true;
+}
+
+inline HWND find_embedded_same_pid_secondary_dialog_owner(
+    HWND hwnd,
+    LONG_PTR style,
+    LONG_PTR exStyle,
+    const RECT* optDialogVisRc = nullptr,
+    RECT* outOwnerRc = nullptr
+) {
+    if (outOwnerRc) *outOwnerRc = RECT{};
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd)) {
+        return nullptr;
+    }
+    if (!is_embedded_same_pid_secondary_dialog_candidate_style(style, exStyle)) {
+        return nullptr;
+    }
+
+    DWORD dlgPid = 0;
+    GetWindowThreadProcessId(hwnd, &dlgPid);
+    if (dlgPid == 0) return nullptr;
+
+    RECT dlgRc{};
+    if (optDialogVisRc && (optDialogVisRc->right > optDialogVisRc->left) && (optDialogVisRc->bottom > optDialogVisRc->top)) {
+        dlgRc = *optDialogVisRc;
+    } else if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &dlgRc, sizeof(dlgRc)))) {
+        if (!GetWindowRect(hwnd, &dlgRc)) return nullptr;
+    }
+    const int dw = dlgRc.right - dlgRc.left;
+    const int dh = dlgRc.bottom - dlgRc.top;
+    if (dw <= 0 || dh <= 0) return nullptr;
+    const int64_t dlgArea = static_cast<int64_t>(dw) * static_cast<int64_t>(dh);
+
+    HWND explicitOwner = nullptr;
+    HWND walk = hwnd;
+    for (int d = 0; d < 8 && walk; ++d) {
+        HWND owner = GetWindow(walk, GW_OWNER);
+        if (!owner) break;
+        HWND ownerRoot = GetAncestor(owner, GA_ROOT);
+        if (!ownerRoot) ownerRoot = owner;
+        if (ownerRoot == hwnd) break;
+        RECT tmpRc{};
+        if (is_valid_merge_owner_app_window(ownerRoot, tmpRc)) {
+            explicitOwner = ownerRoot;
+        }
+        walk = ownerRoot;
+    }
+
+    HWND cur = GetWindow(hwnd, GW_HWNDNEXT);
+    for (int z = 0; z < 96 && cur; ++z, cur = GetWindow(cur, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
+        const LONG_PTR cEx = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if ((cEx & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
+            continue;
+        }
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            continue;
+        }
+
+        const LONG_PTR cSt = GetWindowLongPtrW(cur, GWL_STYLE);
+        DWORD cPid = 0;
+        GetWindowThreadProcessId(cur, &cPid);
+
+        RECT candRc{};
+        if ((cPid == dlgPid || (explicitOwner && cur == explicitOwner)) &&
+            is_valid_merge_owner_app_window(cur, candRc)) {
+            const bool candLooksLikeParentApp =
+                ((cSt & WS_THICKFRAME) != 0) ||
+                ((cSt & WS_MAXIMIZEBOX) != 0) ||
+                ((cSt & WS_POPUP) == 0) ||
+                (explicitOwner && cur == explicitOwner);
+            const int ow = candRc.right - candRc.left;
+            const int oh = candRc.bottom - candRc.top;
+            if (candLooksLikeParentApp && dw < ow && dh < oh) {
+                RECT inter{};
+                if (IntersectRect(&inter, &dlgRc, &candRc)) {
+                    const int64_t iw = inter.right - inter.left;
+                    const int64_t ih = inter.bottom - inter.top;
+                    const int64_t interArea = iw * ih;
+                    if (interArea * 100 >= dlgArea * 85) {
+                        if (outOwnerRc) *outOwnerRc = candRc;
+                        return cur;
+                    }
+                }
+            }
+        }
+
+        if (((cSt & WS_POPUP) == 0) && ((cEx & WS_EX_TOOLWINDOW) == 0)) {
+            RECT blkRc{};
+            if (FAILED(DwmGetWindowAttribute(cur, DWMWA_EXTENDED_FRAME_BOUNDS, &blkRc, sizeof(blkRc)))) {
+                GetWindowRect(cur, &blkRc);
+            }
+            if ((blkRc.right - blkRc.left) >= 16 && (blkRc.bottom - blkRc.top) >= 16) {
+                break;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 inline bool should_merge_owned_secondary_window_into_owner(
     HWND hwnd,
     bool iconic,
@@ -437,31 +544,43 @@ inline bool should_merge_owned_secondary_window_into_owner(
     bool includeSecondarySupported
 ) {
     if (!includeSecondarySupported || !hwnd || iconic) return false;
-    if ((exStyle & WS_EX_APPWINDOW) != 0) return false;
     if ((style & WS_POPUP) == 0 && (exStyle & WS_EX_TOOLWINDOW) == 0) return false;
 
-    HWND bestOwner = nullptr;
-    RECT bestOwnerRc{};
-    HWND cur = hwnd;
-    for (int d = 0; d < 8 && cur; ++d) {
-        HWND owner = GetWindow(cur, GW_OWNER);
-        if (!owner) break;
-        HWND ownerRoot = GetAncestor(owner, GA_ROOT);
-        if (!ownerRoot) ownerRoot = owner;
-        if (ownerRoot == hwnd) break;
-        RECT candRc{};
-        if (is_valid_merge_owner_app_window(ownerRoot, candRc)) {
-            bestOwner = ownerRoot;
-            bestOwnerRc = candRc;
+    if ((exStyle & WS_EX_APPWINDOW) == 0) {
+        HWND bestOwner = nullptr;
+        RECT bestOwnerRc{};
+        HWND cur = hwnd;
+        for (int d = 0; d < 8 && cur; ++d) {
+            HWND owner = GetWindow(cur, GW_OWNER);
+            if (!owner) break;
+            HWND ownerRoot = GetAncestor(owner, GA_ROOT);
+            if (!ownerRoot) ownerRoot = owner;
+            if (ownerRoot == hwnd) break;
+            RECT candRc{};
+            if (is_valid_merge_owner_app_window(ownerRoot, candRc)) {
+                bestOwner = ownerRoot;
+                bestOwnerRc = candRc;
+            }
+            cur = ownerRoot;
         }
-        cur = ownerRoot;
+        if (bestOwner && bestOwner != hwnd) {
+            const int ownerW = bestOwnerRc.right - bestOwnerRc.left;
+            const int ownerH = bestOwnerRc.bottom - bestOwnerRc.top;
+            if (w <= ownerW && h <= ownerH) {
+                return true;
+            }
+        }
     }
-    if (!bestOwner || bestOwner == hwnd) return false;
 
-    const int ownerW = bestOwnerRc.right - bestOwnerRc.left;
-    const int ownerH = bestOwnerRc.bottom - bestOwnerRc.top;
-    if (w > ownerW || h > ownerH) return false;
-    return true;
+    RECT embeddedOwnerRc{};
+    if (find_embedded_same_pid_secondary_dialog_owner(hwnd, style, exStyle, nullptr, &embeddedOwnerRc) != nullptr) {
+        const int ownerW = embeddedOwnerRc.right - embeddedOwnerRc.left;
+        const int ownerH = embeddedOwnerRc.bottom - embeddedOwnerRc.top;
+        if (w < ownerW && h < ownerH) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline bool is_xr_view_preview_hwnd(HWND hwnd) {
@@ -745,6 +864,16 @@ inline std::string resolve_foreground_enumerated_window_id(const std::vector<Win
         cur = GetWindow(cur, GW_OWNER);
         id = findByHwnd(cur);
         if (!id.empty()) return id;
+    }
+    if (is_wgc_include_secondary_windows_supported()) {
+        HWND fgRoot = root ? root : fg;
+        const LONG_PTR fgSt = GetWindowLongPtrW(fgRoot, GWL_STYLE);
+        const LONG_PTR fgEx = GetWindowLongPtrW(fgRoot, GWL_EXSTYLE);
+        HWND embeddedOwner = find_embedded_same_pid_secondary_dialog_owner(fgRoot, fgSt, fgEx);
+        if (embeddedOwner) {
+            id = findByHwnd(embeddedOwner);
+            if (!id.empty()) return id;
+        }
     }
     return "";
 }

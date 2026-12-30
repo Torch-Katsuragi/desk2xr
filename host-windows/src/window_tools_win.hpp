@@ -1619,6 +1619,11 @@ inline bool is_hwnd_belonging_to_target_window(HWND cand, HWND targetHwnd) {
     );
     const LONG_PTR style = GetWindowLongPtrW(candRoot, GWL_STYLE);
     const LONG_PTR exStyle = GetWindowLongPtrW(candRoot, GWL_EXSTYLE);
+    if (candPid != 0 && candPid == targetPid &&
+        is_wgc_include_secondary_windows_supported() &&
+        find_embedded_same_pid_secondary_dialog_owner(candRoot, style, exStyle) == targetHwnd) {
+        return true;
+    }
     const bool isTransientStyle =
         ((exStyle & WS_EX_APPWINDOW) == 0) &&
         ((style & WS_CAPTION) != WS_CAPTION) &&
@@ -2327,8 +2332,12 @@ inline void collect_visible_unowned_secondary_popups_above_target(
         if (!IsWindowVisible(cur) || IsIconic(cur)) continue;
         if (GetWindow(cur, GW_OWNER) != nullptr) continue;
         const LONG_PTR ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
-        if ((ex & WS_EX_APPWINDOW) != 0) continue;
         const LONG_PTR st = GetWindowLongPtrW(cur, GWL_STYLE);
+        const bool isEmbeddedSamePidDialog =
+            ((ex & WS_EX_APPWINDOW) != 0) &&
+            is_wgc_include_secondary_windows_supported() &&
+            (find_embedded_same_pid_secondary_dialog_owner(cur, st, ex) == targetHwnd);
+        if ((ex & WS_EX_APPWINDOW) != 0 && !isEmbeddedSamePidDialog) continue;
         if ((st & WS_POPUP) == 0 && (ex & WS_EX_TOOLWINDOW) == 0) continue;
         if (is_windows_shell_surface_window(cur)) continue;
         if (!is_hwnd_belonging_to_target_window(cur, targetHwnd)) continue;
@@ -2520,6 +2529,19 @@ inline bool force_app_window_foreground_and_z_top(
     if ((GetWindowLongPtrW(targetHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
         collect_visible_unowned_secondary_popups_above_target(targetHwnd, openUnownedPopups);
     }
+    auto resolveActiveUnownedEmbeddedDialog = [&]() -> HWND {
+        if (!is_wgc_include_secondary_windows_supported()) return nullptr;
+        for (HWND p : openUnownedPopups) {
+            if (!p || !IsWindow(p) || !IsWindowVisible(p) || IsIconic(p) || !IsWindowEnabled(p)) continue;
+            const LONG_PTR st = GetWindowLongPtrW(p, GWL_STYLE);
+            const LONG_PTR ex = GetWindowLongPtrW(p, GWL_EXSTYLE);
+            if ((ex & WS_EX_NOACTIVATE) != 0) continue;
+            if (find_embedded_same_pid_secondary_dialog_owner(p, st, ex) == targetHwnd) {
+                return p;
+            }
+        }
+        return nullptr;
+    };
     auto restoreOpenUnownedPopups = [&]() {
         for (auto it = openUnownedPopups.rbegin(); it != openUnownedPopups.rend(); ++it) {
             if (IsWindow(*it) && IsWindowVisible(*it)) {
@@ -2530,7 +2552,8 @@ inline bool force_app_window_foreground_and_z_top(
 
     // Step A: Local Win32 promotion (fast path when ForegroundLock / UIPI allows it)
     HWND activePopup = resolveActiveOwnedPopup();
-    HWND focusHwnd = activePopup ? activePopup : targetHwnd;
+    HWND unownedEmbeddedDlg = activePopup ? nullptr : resolveActiveUnownedEmbeddedDialog();
+    HWND focusHwnd = activePopup ? activePopup : (unownedEmbeddedDlg ? unownedEmbeddedDlg : targetHwnd);
     BringWindowToTop(targetHwnd);
     SetWindowPos(targetHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     if (activePopup) {
@@ -2539,6 +2562,7 @@ inline bool force_app_window_foreground_and_z_top(
     }
     restoreOpenUnownedPopups();
     SetForegroundWindow(focusHwnd);
+    restoreOpenUnownedPopups();
     if (!checkTopAndFg(fgOk, zOk, hitRoot)) {
         HWND fg = GetForegroundWindow();
         const DWORD curTid = GetCurrentThreadId();
@@ -2556,6 +2580,7 @@ inline bool force_app_window_foreground_and_z_top(
         restoreOpenUnownedPopups();
         SetForegroundWindow(focusHwnd);
         SetActiveWindow(focusHwnd);
+        restoreOpenUnownedPopups();
         if (attTarget) AttachThreadInput(curTid, targetTid, FALSE);
         if (attFg) AttachThreadInput(curTid, fgTid, FALSE);
     }
@@ -2563,7 +2588,8 @@ inline bool force_app_window_foreground_and_z_top(
     // Step B: SysBridge Session-1 SYSTEM fallback for ANY window (elevated or non-elevated)
     if (!checkTopAndFg(fgOk, zOk, hitRoot) && sysBridgeFocusFn) {
         activePopup = resolveActiveOwnedPopup();
-        focusHwnd = activePopup ? activePopup : targetHwnd;
+        unownedEmbeddedDlg = activePopup ? nullptr : resolveActiveUnownedEmbeddedDialog();
+        focusHwnd = activePopup ? activePopup : (unownedEmbeddedDlg ? unownedEmbeddedDlg : targetHwnd);
         sysBridgeFocusFn(focusHwnd);
         restoreOpenUnownedPopups();
     }
@@ -2579,7 +2605,8 @@ inline bool force_app_window_foreground_and_z_top(
             SetWindowPos(hitRoot, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetWindowPos(targetHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             activePopup = resolveActiveOwnedPopup();
-            focusHwnd = activePopup ? activePopup : targetHwnd;
+            unownedEmbeddedDlg = activePopup ? nullptr : resolveActiveUnownedEmbeddedDialog();
+            focusHwnd = activePopup ? activePopup : (unownedEmbeddedDlg ? unownedEmbeddedDlg : targetHwnd);
             if (activePopup) {
                 SetWindowPos(activePopup, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             }
@@ -2587,7 +2614,8 @@ inline bool force_app_window_foreground_and_z_top(
         }
         if (!checkTopAndFg(fgOk, zOk, hitRoot) && sysBridgeFocusFn) {
             activePopup = resolveActiveOwnedPopup();
-            focusHwnd = activePopup ? activePopup : targetHwnd;
+            unownedEmbeddedDlg = activePopup ? nullptr : resolveActiveUnownedEmbeddedDialog();
+            focusHwnd = activePopup ? activePopup : (unownedEmbeddedDlg ? unownedEmbeddedDlg : targetHwnd);
             sysBridgeFocusFn(focusHwnd);
             restoreOpenUnownedPopups();
         }

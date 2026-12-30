@@ -60,6 +60,39 @@
 
 namespace desk2xr {
 
+struct VrCoexist2dPolicy {
+    uint32_t maxFps = 60u;
+    int64_t  minIntervalUs = 15466;
+    uint32_t maxBitrateBps = 50000000u;
+    uint32_t wgcMinIntervalMs = 1u;
+};
+
+inline VrCoexist2dPolicy compute_vr_coexist_2d_policy(
+    bool vrCoexist,
+    bool isFg,
+    bool isWiredUsb,
+    uint32_t baseFps,
+    uint32_t baseBitrateBps) noexcept {
+    VrCoexist2dPolicy p{};
+    const uint32_t safeBaseFps = std::max<uint32_t>(1u, baseFps);
+    if (!vrCoexist) {
+        p.maxFps = isFg ? safeBaseFps : std::min<uint32_t>(safeBaseFps, 30u);
+        p.minIntervalUs = isFg
+            ? (static_cast<int64_t>(1000000u / safeBaseFps) - 1200)
+            : 33000;
+        p.maxBitrateBps = baseBitrateBps;
+        p.wgcMinIntervalMs = isFg ? 1u : 28u;
+        return p;
+    }
+    p.maxFps = isFg ? std::min<uint32_t>(safeBaseFps, 30u) : std::min<uint32_t>(safeBaseFps, 20u);
+    p.minIntervalUs = static_cast<int64_t>(1000000u / std::max<uint32_t>(1u, p.maxFps)) - 1200;
+    p.maxBitrateBps = isFg
+        ? std::min<uint32_t>(baseBitrateBps, isWiredUsb ? 25000000u : 20000000u)
+        : std::min<uint32_t>(baseBitrateBps, 10000000u);
+    p.wgcMinIntervalMs = isFg ? 28u : 45u;
+    return p;
+}
+
 class Desk2XRHostServer {
 public:
     Desk2XRHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
@@ -2612,6 +2645,7 @@ private:
         auto curMinInterval = minInterval;
         auto curStaticInterval = std::chrono::milliseconds(33);
         bool curIsFg = true;
+        bool curVrCoexistThrottle = false;
 
         auto perfWinStart = tStart;
         uint64_t perfLastSeq = 0;
@@ -3625,7 +3659,19 @@ private:
                         isFg = false;
                     }
                 }
-                if (isFg) {
+                const bool vrCoexist = m_vrHost.is_session_active() && m_vrHost.is_vr_streaming_active();
+                const auto vrPol = compute_vr_coexist_2d_policy(vrCoexist, isFg, isWiredUsb, fps, bitrate);
+                if (vrCoexist != curVrCoexistThrottle) {
+                    DESK2XR_LOG_INFO("[stream] %s:%s vr_coexist_throttle=%d (max_fps=%u cap_mbps=%.1f)",
+                                     type.c_str(), id.c_str(),
+                                     vrCoexist ? 1 : 0,
+                                     vrPol.maxFps,
+                                     static_cast<double>(vrPol.maxBitrateBps) / 1000000.0);
+                }
+                if (vrCoexist) {
+                    curMinInterval = std::chrono::microseconds(std::max<int64_t>(1000, vrPol.minIntervalUs));
+                    curStaticInterval = std::chrono::milliseconds(isFg ? 50 : 66);
+                } else if (isFg) {
                     curMinInterval = minInterval;
                     curStaticInterval = std::chrono::milliseconds(33);
                 } else {
@@ -3639,19 +3685,31 @@ private:
                         static_cast<uint32_t>(static_cast<uint64_t>(pool) * (isFg ? 2ULL : 1ULL) /
                             std::max<size_t>(2, fgStreams * 2 + (videoStreams - fgStreams))),
                         8000000u, bitrate);
+                if (vrCoexist) {
+                    multiStreamCap = std::min<uint32_t>(multiStreamCap, vrPol.maxBitrateBps);
+                }
+                const uint32_t targetEncFps = vrPol.maxFps;
+                const bool modeChanged = (isFg != curIsFg) || (vrCoexist != curVrCoexistThrottle);
                 SocketTcpSnapshot evalTcp = query_socket_tcp_info(s);
                 if (idlePolish.is_deep_idle()) {
                     lastSendMsSample = 0.0;
-                    if (encoderReady && isFg != curIsFg) {
-                        enc.reconfigure_bitrate_fps(abr->current_bitrate(), isFg ? fps : 30u);
+                    if (encoderReady && modeChanged) {
+                        uint32_t applyBr = vrCoexist
+                            ? std::min<uint32_t>(abr->current_bitrate(), vrPol.maxBitrateBps)
+                            : abr->current_bitrate();
+                        enc.reconfigure_bitrate_fps(applyBr, targetEncFps);
+                        effectiveBitrate = applyBr;
                     }
                 } else {
                     uint32_t nextAbrBitrate = effectiveBitrate;
                     bool abrReconf = abr->evaluate_bitrate(now, evalTcp, lastSendMsSample, isFg, multiStreamCap, nextAbrBitrate);
-                    if (encoderReady && (abrReconf || isFg != curIsFg)) {
+                    if (encoderReady && (abrReconf || modeChanged)) {
                         uint32_t prevBr = effectiveBitrate;
                         uint32_t applyBr = abrReconf ? nextAbrBitrate : abr->current_bitrate();
-                        enc.reconfigure_bitrate_fps(applyBr, isFg ? fps : 30u);
+                        if (vrCoexist) {
+                            applyBr = std::min<uint32_t>(applyBr, vrPol.maxBitrateBps);
+                        }
+                        enc.reconfigure_bitrate_fps(applyBr, targetEncFps);
                         effectiveBitrate = applyBr;
                         if (abrReconf && HostLogger::instance().should_log_throttled("abr:" + streamKey, 400)) {
                             DESK2XR_LOG_INFO("[abr] %s:%s tier=%u bitrate=%u -> %u bps (rtt=%uus inFlight=%u)",
@@ -3664,6 +3722,7 @@ private:
                     }
                 }
                 curIsFg = isFg;
+                curVrCoexistThrottle = vrCoexist;
             }
 
             CURSORINFO curCi{};
@@ -3847,7 +3906,7 @@ private:
 
             bool needInitialBurst = (framesSent < 3);
             bool seqAdvanced = (curSeq != lastSeq) || popupOverlayDirty;
-            bool vsyncNativeRate = curIsFg && !isWindow && targetRefreshHz > 0 &&
+            bool vsyncNativeRate = curIsFg && !curVrCoexistThrottle && !isWindow && targetRefreshHz > 0 &&
                                    static_cast<uint32_t>(targetRefreshHz) <= fps;
             const bool wantIdrNow = forceIdrFlag.load(std::memory_order_relaxed);
             const int64_t recentWinInputAgeMs = isWindow
@@ -3873,6 +3932,9 @@ private:
                 desiredWgcIntervalMs = std::clamp<uint32_t>(rawMs > 4u ? (rawMs - 4u) : 1u, 1u, 120u);
             } else if (!curIsFg) {
                 desiredWgcIntervalMs = 28u;
+            }
+            if (curVrCoexistThrottle) {
+                desiredWgcIntervalMs = std::max<uint32_t>(desiredWgcIntervalMs, curIsFg ? 28u : 45u);
             }
             cap.set_min_update_interval_ms(desiredWgcIntervalMs);
             const auto effMinInterval = fpsCappedBelowTarget

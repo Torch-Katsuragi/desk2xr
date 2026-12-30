@@ -345,9 +345,11 @@ public:
 
     void GetRecommendedRenderTargetSize(uint32_t* pnWidth, uint32_t* pnHeight) override {
         const VrQualityTierSpec spec = current_tier_spec();
-        const float os = spec.overscanScale;
-        if (pnWidth) *pnWidth = round_even(static_cast<uint32_t>(std::lround(spec.eyeWidth * os)));
-        if (pnHeight) *pnHeight = round_even(static_cast<uint32_t>(std::lround(spec.eyeHeight * os)));
+        // Advertise the base per-eye encode resolution (1.0x) instead of pre-multiplying
+        // by overscanScale. SteamVR Auto resolution scales this baseline for GPU headroom,
+        // while GetProjectionRaw() retains overscanScale for ATW black-edge protection.
+        if (pnWidth) *pnWidth = round_even(spec.eyeWidth);
+        if (pnHeight) *pnHeight = round_even(spec.eyeHeight);
     }
 
     void GetEyeOutputViewport(vr::EVREye eEye, uint32_t* pnX, uint32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) override {
@@ -555,10 +557,11 @@ public:
     }
 
     void Present(vr::SharedTextureHandle_t syncTexture) override {
+        // Immediately release SteamVR's keyed mutex before copying layer metadata and
+        // performing synchronous named-pipe IPC so vrcompositor never hits WAIT_TIMEOUT.
         ComPtr<IDXGIKeyedMutex> km = acquire_cached_sync_mutex(syncTexture);
-        bool locked = false;
-        if (km) {
-            locked = (km->AcquireSync(0, 100) == S_OK);
+        if (km && km->AcquireSync(0, 100) == S_OK) {
+            km->ReleaseSync(0);
         }
 
         VrIpcPresentPayload msg{};
@@ -600,15 +603,6 @@ public:
             m_ipc->send(VrIpcMsgType::PresentFrame, &msg, sizeof(msg));
         }
 
-        if (km && locked) {
-            {
-                std::lock_guard<std::mutex> lk(m_d3dMtx);
-                if (m_d3dCtx) {
-                    m_d3dCtx->Flush();
-                }
-            }
-            km->ReleaseSync(0);
-        }
         m_lastPresentTime = std::chrono::steady_clock::now();
     }
 
@@ -672,6 +666,9 @@ private:
         HANDLE rawHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(syncTexture));
         HRESULT hr = m_d3dDevice->OpenSharedResource(rawHandle, __uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(km.GetAddressOf()));
         if (SUCCEEDED(hr) && km) {
+            if (m_openedSyncMutexes.size() >= 16u) {
+                m_openedSyncMutexes.clear();
+            }
             m_openedSyncMutexes[syncTexture] = km;
             return km;
         }

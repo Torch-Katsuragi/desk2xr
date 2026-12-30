@@ -3570,6 +3570,9 @@ object FullSpaceSessionController {
                     onVrVSyncTick = {
                         updateVrStickGuideOnVSync(act, session)
                     },
+                    onVrMicGestureTriggered = {
+                        mainHandler.post { soundFeedback.playGrab(null, null) }
+                    },
                     onStatusChanged = onStatusChanged,
                     onStopped = {
                         stopPcvrFocusLoop()
