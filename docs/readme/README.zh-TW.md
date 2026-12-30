@@ -77,6 +77,7 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 - **三系統遠端鎖定、Lock/UAC 磚塊與自動鎖定（`v0.4.4`）**：可由 XR 控制中心鎖定 Windows / macOS / Ubuntu Linux，支援三系統鎖定畫面自動開啟（含 Apps 分頁 Lock/UAC 磚塊、macOS 鎖定喚醒與 ASCII 按鍵輸入）與意外斷線自動鎖定
 - **四平台內建免 VPN Tailscale（`v0.4.5`）**：於 Windows、macOS、Ubuntu Linux 主機與 Android XR 內建使用者空間 Tailscale（`tsnet`, BSD-3-Clause），無需另裝 VPN App 或 `VpnService` 權限；系統 Tailscale 啟用時自動禮讓，二進位檔精簡約 21–23%，並支援 35 種語言介面（[指南](../tailscale-remote-access.md)）
 - **分頁視窗狀態儲存/還原與 App Window 比例保護（`v0.4.6`）**：以 `HWND + PID + 處理程序建立時間` 唯一識別分別儲存並還原 `Monitors`/`Apps` 分頁的視窗位置、大小與最小化狀態（多個瀏覽器視窗不衝突），切回時最小化不在快照內的視窗，僅在 Full Space 精確還原 3D 姿態/大小/縮放（Home Space 不自動開啟），並支援暫存縮放同步、拓撲塌陷修復與小於 256px 等比縮放
+- **實驗功能 Full Space PCVR、3D 自動偵測、控制分頁整合與防過熱強化（`v0.5.0`）**：新增實驗性 Full Space SteamVR 疊加層（`driver_desk2xr.dll`），支援 26 關節手部追蹤、偵測外部 SteamVR 控制器時自動禮讓的虛擬 Index 控制器、VRChat/通用 PCVR 輸入設定檔、右搖桿 X 轉向、頸部樞軸坐姿及結束時依 VR 應用程式靜音；另新增 SBS/上下 3D 自動偵測與一鍵切換、整合主音量/麥克風（0–200%）/複合靜音/依目標空間音訊/鎖定與連線狀態的 Control 分頁、50% 半透明焦點框、35 語言 Windows 主機 UI 與安裝程式、`MediaCodec` 溫度/當機安全釋放及非預設 USB 連接埠支援（感謝 `@NV7150`）
 
 ## 配置範例：多 PC 空間 KVM
 

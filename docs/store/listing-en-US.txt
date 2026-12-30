@@ -13,17 +13,18 @@ Connectivity (Wi-Fi, Tailscale & USB Wired):
 - USB Wired: Automatic adb reverse bridge (ultra-low latency, works even without Wi-Fi) with no separate ADB install required on Windows.
 - Seamless Handover: Plug or unplug USB mid-session without closing your floating windows.
 
-Key Features (v0.4.6):
-- Built-in Zero-VPN Tailscale (4 OSes): Optional embedded tsnet (BSD-3-Clause) on Windows, macOS, Ubuntu & Android XR — no VPN app or VpnService needed, auto-yields to OS Tailscale, zero telemetry.
-- Home Space Coexistence + Optional Full Space Cockpit: Keep PC screens alongside native XR apps, or toggle into Full Space with two-layer presets, customizable palm gesture bar, Spatial Pose v2, hand-tracking auto-recovery, XR preset menu, 6DoF group movement, follow mode, and smoothed head-turn passthrough (12.5% max transparency, 1.0s hold).
-- App Window Mode & 3-OS Launcher: Unified icon grid for Windows taskbar, macOS Dock (popup compositing), and Ubuntu Linux Mutter/GNOME Favorites (Wayland CSD crop) with deduplication, hover thumbnails (x), Jump Lists, GPU overlays, no-VDD Apps default, per-tab state save/restore (Full Space pose only), aspect-safe sub-256px resize, anti-occlusion, notifications, BT grab, IME overlay, rcWork clamp, and AR-Only recovery.
-- Multi-OS Spatial KVM: Steer Windows 11, macOS, Ubuntu Linux, and native XR apps from one keyboard and mouse with two-way text, image, and file copy-paste.
-- AV1 & 10-bit HEVC Low-Latency Streaming: Hardware-accelerated NVENC / Media Foundation / VideoToolbox encoding, 0 Mbps idle keepalive, off-view FPS capping, live codec switching, and pure-black SDR rendering for optical see-through displays.
-- Virtual Displays (MttVDD) & AR-Only Mode: Create up to 4 virtual screens, reshape live aspect ratios (including ultrawide and portrait), and rearrange layouts via drag-and-drop.
-- Bluetooth Gamepad & Spatial Two-Way Audio: Forward Bluetooth controllers as Xbox 360 gamepads (ViGEmBus), stream end-to-end 48kHz float32 PC audio with per-app spatial audio routing (KDA2), and forward your XR mic.
-- AURA View -> PC, Virtual Camera & 3-Ch Audio Mixer: Preview, record lossless MP4 (F9), or send your XR view straight to OBS, Discord, Zoom, or YouTube Studio.
-- 3-OS Remote Lock PC, Lock/UAC Tile & Auto-Lock: Lock workstations from XR, auto-open lock/UAC screens on all 3 OSes (Apps tab tile, macOS wake & ASCII input), and auto-lock on disconnect.
-- 35-Language UI & 3-OS One-Tap Host Updates: Verified SHA-256 self-updates for Windows, macOS, and Ubuntu/Linux. Local-only traffic, zero telemetry, zero accounts.
+Key Features (v0.5.0):
+- Experimental PCVR, Stereo 3D & Control Tab: Full Space SteamVR overlay with 26-joint hand tracking, auto-fallback virtual controllers, VRChat/Generic profiles & right-stick X turn; SBS/TB 3D auto-detect; unified Control tab (master speaker/mic 0-200%, per-target spatial audio, lock/stash); 50% focus frame; thermal-safe codec teardown; 35-language Windows Host.
+- Built-in Zero-VPN Tailscale (4 OSes): Optional tsnet on Windows, macOS, Ubuntu & Android XR — no VPN app/VpnService, auto-yields to OS Tailscale, zero telemetry.
+- Home Space + Optional Full Space Cockpit: Two-layer presets, palm gesture bar, Spatial Pose v2, hand recovery, 6DoF group move, follow mode & head-turn passthrough (12.5%, 1.0s hold).
+- App Window Mode & 3-OS Launcher: Windows taskbar, macOS Dock & Ubuntu GNOME Favorites with deduplication, thumbnails (x), Jump Lists, GPU overlays, per-tab state (Full Space pose only), <256px scaling, anti-occlusion, BT grab, IME overlay & AR-Only recovery.
+- Multi-OS Spatial KVM: Control Windows, macOS, Ubuntu & XR apps with one keyboard/mouse and cross-OS copy-paste.
+- AV1 & 10-bit HEVC Streaming: Hardware encoding, 0 Mbps idle keepalive, off-view FPS cap, live codec switch & pure-black SDR.
+- Virtual Displays (MttVDD) & AR-Only: Up to 4 virtual screens, live aspect reshaping & drag-and-drop layout.
+- Gamepad & Spatial Audio: Xbox 360 passthrough (ViGEmBus), 48kHz float32 audio & XR mic forwarding.
+- AURA View -> PC: Virtual camera, broadcast mic, 3-ch mixer & MP4 recording (F9) for OBS, Discord & Zoom.
+- 3-OS Remote Lock PC & Auto-Lock: Auto-open lock/UAC on 3 OSes (Apps tile, macOS wake/ASCII) & disconnect auto-lock.
+- 35-Language UI & 3-OS Updates: SHA-256 self-updates, local-only traffic, zero telemetry, zero accounts.
 
 Open Source & Support:
 - GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr

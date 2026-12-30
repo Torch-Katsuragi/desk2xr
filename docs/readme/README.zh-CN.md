@@ -76,6 +76,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 - **三系统远程锁屏、Lock/UAC 磁贴与自动锁屏（`v0.4.4`）**：可从 XR 面板锁定 Windows / macOS / Ubuntu Linux，支持三系统锁屏自动打开（含 Apps 页 Lock/UAC 磁贴、macOS 锁屏唤醒与 ASCII 按键输入）及意外断线自动锁屏
 - **四平台内置免 VPN Tailscale（`v0.4.5`）**：在 Windows、macOS、Ubuntu Linux 主机与 Android XR 上内置用户态 Tailscale（`tsnet`, BSD-3-Clause），无需单独安装 VPN 应用或申请 `VpnService` 权限；系统级 Tailscale 运行时自动让路，二进制体积精简约 21–23%，并提供全部 35 种语言 UI（[指南](../tailscale-remote-access.md)）
 - **标签页窗口状态保存/恢复与 App Window 比例保护（`v0.4.6`）**：按 `HWND + PID + 进程创建时间` 唯一标识为 `Monitors`/`Apps` 标签页分别保存并恢复窗口位置、尺寸与最小化状态（多浏览器窗口互不冲突），切回时最小化新增窗口，仅在 Full Space 精确恢复 3D 姿态/尺寸/缩放（Home Space 不自动弹窗），并新增暂存缩放同步、拓扑塌陷修复与低于 256px 等比缩放
+- **实验功能 Full Space PCVR、3D 自动检测、控制页整合与防过热加固（`v0.5.0`）**：新增实验性 Full Space SteamVR 叠加层（`driver_desk2xr.dll`），支持 26 关节手部追踪、检测外部 SteamVR 手柄时自动让出的虚拟 Index 手柄、VRChat/通用 PCVR 输入配置、右摇杆 X 转向、颈部枢轴坐姿及退出时按 VR 应用静音；并新增左右/上下 3D 自动检测与一键切换、集成主音量/麦克风（0–200%）/复合静音/按目标空间音频/锁定与连接状态的 Control 标签页、50% 半透明焦点框、35 语言 Windows 主机 UI 与安装器、`MediaCodec` 温度/崩溃安全释放及非默认 USB 端口支持（感谢 `@NV7150`）
 
 ## 部署示例：多 PC 空间 KVM
 

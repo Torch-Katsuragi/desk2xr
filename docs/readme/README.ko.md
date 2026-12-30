@@ -78,6 +78,7 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 - **3OS 원격 `Lock PC`·Lock/UAC 타일·자동 잠금 (`v0.4.4`)**: XR 허브에서 Windows·macOS·Ubuntu Linux를 즉시 잠그고 3OS 잠금 화면 자동 열기(Apps 탭 Lock/UAC 타일, macOS 화면 깨우기 및 ASCII 입력)와 끊김 시 자동 잠금을 지원합니다
 - **4OS 내장 제로-VPN Tailscale (`v0.4.5`)**: Windows·macOS·Ubuntu Linux 호스트 및 Android XR에 별도 앱이나 `VpnService` 권한이 필요 없는 사용자 공간 내장 Tailscale(`tsnet`, BSD-3-Clause)을 탑재. OS Tailscale 실행 시 자동 양보, 전용 TCP/UDP 릴레이 암호화 입력, 바이너리 약 21~23% 경량화 및 35개 언어 UI 지원 ([가이드](../tailscale-remote-access.md))
 - **탭별 창 작업공간 저장/복원 및 App Window 비율 유지 (`v0.4.6`)**: 고유 `HWND + PID + 프로세스 생성 시각` 기준으로 `Monitors`/`Apps` 탭별 창 위치·크기·최소화 상태를 자동 저장·복원(다중 브라우저 창 충돌 방지), 복귀 시 없던 창 최소화, Full Space 전용 3D 포즈·크기·배율 복원(Home Space 자동 열기 금지), 스테이징 리사이즈 동기화, 토폴로지 붕괴 복구 및 256px 미만 등비 스케일링 추가
+- **실험 기능 Full Space PCVR · 3D 자동 감지 · Control 탭 통합 · 과열 방지 (`v0.5.0`)**: 26관절 핸드 트래킹, 외부 SteamVR 컨트롤러 감지 시 자동 양보하는 가상 Index 컨트롤러, VRChat/범용 PCVR 입력 프로필, 오른쪽 스틱 X 회전, 목 회전축 좌식 모드, 종료 시 VR 앱별 음소거를 지원하는 실험 기능 Full Space SteamVR 오버레이(`driver_desk2xr.dll`)를 추가했습니다. SBS/상하 3D 자동 감지 및 원탭 전환, 마스터 스피커/마이크(0–200%), 복합 퀵 액션 음소거, 대상별 공간 오디오, 잠금/숨김/연결 상태가 통합된 Control 탭, 50% 반투명 포커스 프레임, Windows 호스트 UI·설치 프로그램 35개 언어 지원, `MediaCodec` 안전 해제 및 비기본 USB 포트 대응(`@NV7150` 감사) 포함
 
 ## 구성 예시: 멀티 PC 공간 KVM
 
