@@ -409,6 +409,9 @@ object MonitorControlPrefs {
     private const val KEY_PCVR_MIC_MUTED = "pcvr_mic_muted"
     private const val KEY_PCVR_SEATED_MODE = "pcvr_seated_mode"
     private const val KEY_PCVR_HAND_AIM_MODE = "pcvr_hand_aim_mode"
+    private const val KEY_PCVR_VIRTUAL_CTRL_MODE = "pcvr_virtual_ctrl_mode"
+    private const val KEY_PCVR_INPUT_PROFILE = "pcvr_input_profile"
+    private const val KEY_PCVR_RIGHT_TURN_MODE = "pcvr_right_turn_mode"
 
     const val PCVR_TIER_LIGHT = 0
     const val PCVR_TIER_STANDARD = 1
@@ -422,6 +425,18 @@ object MonitorControlPrefs {
     const val PCVR_HAND_AIM_PRE_PINCH = 0
     const val PCVR_HAND_AIM_REAL_1TO1 = 1
     const val PCVR_HAND_AIM_PINCH_RAY = 2
+
+    const val PCVR_VIRTUAL_CTRL_AUTO = 0
+    const val PCVR_VIRTUAL_CTRL_ALWAYS_ON = 1
+    const val PCVR_VIRTUAL_CTRL_OFF = 2
+
+    const val PCVR_INPUT_PROFILE_AUTO = 0
+    const val PCVR_INPUT_PROFILE_VRCHAT = 1
+    const val PCVR_INPUT_PROFILE_GENERIC = 2
+
+    const val PCVR_RIGHT_TURN_FOLLOW_PROFILE = 0
+    const val PCVR_RIGHT_TURN_STICK_X = 1
+    const val PCVR_RIGHT_TURN_HMD_YAW = 2
 
     fun isExperimentalPcvrEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_EXPERIMENTAL_PCVR_ENABLED, false)
@@ -480,6 +495,43 @@ object MonitorControlPrefs {
 
     fun setPcvrHandAimMode(context: Context, mode: Int) {
         prefs(context).edit().putInt(KEY_PCVR_HAND_AIM_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun getPcvrVirtualCtrlMode(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_VIRTUAL_CTRL_MODE, PCVR_VIRTUAL_CTRL_AUTO).coerceIn(0, 2)
+
+    fun setPcvrVirtualCtrlMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_VIRTUAL_CTRL_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun getPcvrInputProfile(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_INPUT_PROFILE, PCVR_INPUT_PROFILE_AUTO).coerceIn(0, 2)
+
+    fun setPcvrInputProfile(context: Context, profile: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_INPUT_PROFILE, profile.coerceIn(0, 2)).apply()
+    }
+
+    fun getPcvrRightTurnMode(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_RIGHT_TURN_MODE, PCVR_RIGHT_TURN_FOLLOW_PROFILE).coerceIn(0, 2)
+
+    fun setPcvrRightTurnMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_RIGHT_TURN_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun resolvePcvrEffectiveGenericProfile(inputProfile: Int, activeVrAppName: String): Boolean = when (inputProfile) {
+        PCVR_INPUT_PROFILE_VRCHAT -> false
+        PCVR_INPUT_PROFILE_GENERIC -> true
+        else -> activeVrAppName.isNotBlank() && !activeVrAppName.equals("VRChat", ignoreCase = true)
+    }
+
+    fun resolvePcvrRightTurnUsesThumbstickX(
+        inputProfile: Int,
+        rightTurnMode: Int,
+        activeVrAppName: String,
+    ): Boolean = when (rightTurnMode) {
+        PCVR_RIGHT_TURN_STICK_X -> true
+        PCVR_RIGHT_TURN_HMD_YAW -> false
+        else -> resolvePcvrEffectiveGenericProfile(inputProfile, activeVrAppName)
     }
 
     private const val KEY_HOST_PANEL_OPACITY_PREFIX = "host_panel_opacity_"

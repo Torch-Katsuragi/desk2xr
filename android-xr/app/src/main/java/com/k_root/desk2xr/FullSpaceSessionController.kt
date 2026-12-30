@@ -3225,6 +3225,20 @@ object FullSpaceSessionController {
         )
     }
 
+    fun updatePcvrControllerInputConfig(act: LauncherActivity) {
+        FullSpaceVrSurfaceController.updateControllerAndInputConfig(
+            virtualCtrlMode = MonitorControlPrefs.getPcvrVirtualCtrlMode(act),
+            inputProfile = MonitorControlPrefs.getPcvrInputProfile(act),
+            rightTurnMode = MonitorControlPrefs.getPcvrRightTurnMode(act),
+        )
+    }
+
+    fun notifyDetectedVrAppName(hostKey: String, appName: String) {
+        if (isPcvrSessionActive() && hostKey == pcvrVrHostKey) {
+            FullSpaceVrSurfaceController.setActiveVrAppName(appName)
+        }
+    }
+
     fun dismissPcvrImmersionPrompt(notifyDismiss: Boolean = false) {
         val prevKey = pcvrPromptHostKey
         val cb = pcvrPromptOnDismissed
@@ -3493,6 +3507,24 @@ object FullSpaceSessionController {
                         }
                     }
                 }
+                val initVirtualCtrlMode = MonitorControlPrefs.getPcvrVirtualCtrlMode(act)
+                val initInputProfile = MonitorControlPrefs.getPcvrInputProfile(act)
+                val initRightTurnMode = MonitorControlPrefs.getPcvrRightTurnMode(act)
+                val initVrAppName = act.detectedVrHostsByKey[hostKey]?.appName.orEmpty()
+                if (hostIp.isNotEmpty() && hostPort > 0 && authToken.isNotEmpty()) {
+                    Thread({
+                        runCatching {
+                            Desk2XRProtocol.setHostVrConfig(
+                                ip = hostIp,
+                                port = hostPort,
+                                token = authToken,
+                                virtualCtrlMode = initVirtualCtrlMode,
+                                inputProfile = initInputProfile,
+                                rightTurnMode = initRightTurnMode,
+                            )
+                        }
+                    }, "Desk2XR-VrCtrlCfgInit").start()
+                }
                 FullSpaceVrSurfaceController.start(
                     session = session,
                     arDeviceProvider = { arDevice },
@@ -3514,6 +3546,10 @@ object FullSpaceSessionController {
                     micMuted = MonitorControlPrefs.isPcvrMicMuted(act),
                     seatedMode = MonitorControlPrefs.isPcvrSeatedMode(act),
                     handAimMode = MonitorControlPrefs.getPcvrHandAimMode(act),
+                    virtualCtrlMode = initVirtualCtrlMode,
+                    inputProfile = initInputProfile,
+                    rightTurnMode = initRightTurnMode,
+                    activeVrAppName = initVrAppName,
                     onVrBackgroundTapped = {
                         mainHandler.post { focusVrForKeyboard(act) }
                     },

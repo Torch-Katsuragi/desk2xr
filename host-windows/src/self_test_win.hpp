@@ -6598,6 +6598,132 @@ inline int run_self_test() {
         std::printf("PASS [VrAppAudioMute]: VrIpcSceneAppPayload (8B), process-tree BFS, status_json fields, and mute/restore toggle verified\n");
     }
 
+    {
+        static_assert(sizeof(D2xVrSessionConfigPayload) == 12, "D2xVrSessionConfigPayload size");
+        static_assert(sizeof(VrIpcControllerStatusPayload) == 8, "VrIpcControllerStatusPayload size");
+
+        // 1. Auto/AlwaysOn/Off external controller fallback decision matrix
+        const uint64_t tNow = 10000000000ULL;
+        const bool fallbackOk =
+            !vr_should_enable_virtual_controllers(VrVirtualCtrlMode::Off, true, 0u, true, tNow, 0ULL) &&
+            !vr_should_enable_virtual_controllers(VrVirtualCtrlMode::AlwaysOn, false, 0u, true, tNow, 0ULL) &&
+            vr_should_enable_virtual_controllers(VrVirtualCtrlMode::AlwaysOn, true, 2u, true, tNow, tNow) &&
+            !vr_should_enable_virtual_controllers(VrVirtualCtrlMode::Auto, true, 0u, false, tNow, 0ULL) &&
+            vr_should_enable_virtual_controllers(VrVirtualCtrlMode::Auto, true, 0u, true, tNow, 0ULL) &&
+            !vr_should_enable_virtual_controllers(VrVirtualCtrlMode::Auto, true, 1u, true, tNow, tNow) &&
+            !vr_should_enable_virtual_controllers(VrVirtualCtrlMode::Auto, true, 0u, true, tNow, tNow - 500000000ULL) &&
+            vr_should_enable_virtual_controllers(VrVirtualCtrlMode::Auto, true, 0u, true, tNow, tNow - kVrExtCtrlReleaseGraceNs);
+
+        // 2. VrWasdController Generic vs VRChat profile semantics
+        VrWasdController gw;
+        gw.set_vr_focused(true);
+        gw.set_generic_profile(false);
+        const uint64_t t0 = 50000ULL;
+        gw.on_key_event('C', true, nullptr, t0);
+        const bool vrcCrouch = std::fabs(gw.posture_offset_m() + 0.45f) < 0.02f;
+        gw.set_generic_profile(true);
+        const bool clearedOnSwitch = std::fabs(gw.posture_offset_m()) < 1e-4f;
+        const bool genRejectTab = !gw.on_key_event(VK_TAB, true, nullptr, t0 + 10ULL);
+        const bool genRejectR = !gw.on_key_event('R', true, nullptr, t0 + 20ULL);
+        const bool genRejectEnter = !gw.on_key_event(VK_RETURN, true, nullptr, t0 + 30ULL);
+        const bool genRejectC = !gw.on_key_event('C', true, nullptr, t0 + 40ULL) && std::fabs(gw.posture_offset_m()) < 1e-4f;
+        const bool genRejectZ = !gw.on_key_event('Z', true, nullptr, t0 + 50ULL) && std::fabs(gw.posture_offset_m()) < 1e-4f;
+        bool micToggledM = false;
+        const bool genAcceptM = gw.on_key_event('M', true, &micToggledM, t0 + 60ULL);
+        VrControllerState gcs[2]{};
+        gw.apply_to_controllers(gcs, false, t0 + 60ULL);
+        const bool genMicNoLeftA = micToggledM && genAcceptM && ((gcs[0].buttonsMask & kVrBtnA) == 0u);
+        const bool genAcceptWasd = gw.on_key_event('W', true, nullptr, t0 + 70ULL) &&
+                                   gw.on_key_event(VK_ESCAPE, true, nullptr, t0 + 80ULL);
+        gw.apply_to_controllers(gcs, false, t0 + 80ULL);
+        const bool genWalkEsc = (gcs[0].thumbstick[1] > 0.55f) && ((gcs[0].buttonsMask & kVrBtnB) != 0u);
+        const bool wasdProfileOk = vrcCrouch && clearedOnSwitch && genRejectTab && genRejectR &&
+                                   genRejectEnter && genRejectC && genRejectZ && genMicNoLeftA &&
+                                   genAcceptWasd && genWalkEsc;
+
+        // 3. VrHostController reserved0 mode packing, Auto profile detection, and manual overrides
+        VrHostController hc;
+        hc.configure("", true);
+        hc.start_session(VrQualityTier::Light);
+        VrRuntimeConfig rcfg = hc.runtime_config();
+        rcfg.virtualCtrlMode = VrVirtualCtrlMode::Off;
+        rcfg.inputProfile = VrInputProfile::Auto;
+        rcfg.rightTurnMode = VrRightTurnMode::FollowProfile;
+        hc.update_runtime_config(rcfg);
+        const bool modeOffOk = (vr_virtual_ctrl_mode_from_slot(hc.latest_state()) == VrVirtualCtrlMode::Off);
+        rcfg.virtualCtrlMode = VrVirtualCtrlMode::AlwaysOn;
+        hc.update_runtime_config(rcfg);
+        const bool modeAlwaysOk = (vr_virtual_ctrl_mode_from_slot(hc.latest_state()) == VrVirtualCtrlMode::AlwaysOn);
+        rcfg.virtualCtrlMode = VrVirtualCtrlMode::Auto;
+        hc.update_runtime_config(rcfg);
+        const bool modeAutoOk = (vr_virtual_ctrl_mode_from_slot(hc.latest_state()) == VrVirtualCtrlMode::Auto);
+
+        hc.set_detected_vr_app_name("VRChat");
+        const std::string jVrc = hc.status_json();
+        const bool autoVrcOk = (jVrc.find("\"effective_input_profile\":\"vrchat\"") != std::string::npos) &&
+                               (jVrc.find("\"effective_right_turn_stick\":false") != std::string::npos);
+        hc.set_detected_vr_app_name("Half-Life: Alyx");
+        const std::string jAlyx = hc.status_json();
+        const bool autoAlyxOk = (jAlyx.find("\"effective_input_profile\":\"generic\"") != std::string::npos) &&
+                                (jAlyx.find("\"effective_right_turn_stick\":true") != std::string::npos);
+        rcfg.inputProfile = VrInputProfile::VrChat;
+        rcfg.rightTurnMode = VrRightTurnMode::RightStickX;
+        hc.update_runtime_config(rcfg);
+        const std::string jOv = hc.status_json();
+        const bool ovOk = (jOv.find("\"effective_input_profile\":\"vrchat\"") != std::string::npos) &&
+                          (jOv.find("\"effective_right_turn_stick\":true") != std::string::npos);
+        rcfg.inputProfile = VrInputProfile::Generic;
+        rcfg.rightTurnMode = VrRightTurnMode::HmdYaw;
+        hc.update_runtime_config(rcfg);
+        const std::string jOv2 = hc.status_json();
+        const bool ov2Ok = (jOv2.find("\"effective_input_profile\":\"generic\"") != std::string::npos) &&
+                           (jOv2.find("\"effective_right_turn_stick\":false") != std::string::npos);
+        hc.stop_session();
+
+        // 4. VrIpcMsgType::ControllerStatus round-trip over named pipe
+        bool ipcCtrlOk = false;
+        {
+            static constexpr const wchar_t* kTestCtrlPipe = L"\\\\.\\pipe\\Desk2XRVrIpcSelfTestCtrl";
+            VrIpcServer srv;
+            if (srv.start(kTestCtrlPipe)) {
+                HANDLE hCli = INVALID_HANDLE_VALUE;
+                for (int i = 0; i < 20; ++i) {
+                    hCli = CreateFileW(kTestCtrlPipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                    if (hCli != INVALID_HANDLE_VALUE) break;
+                    Sleep(20);
+                }
+                if (hCli != INVALID_HANDLE_VALUE) {
+                    VrIpcControllerStatusPayload p{ 2u, 0u };
+                    VrIpcHeader hdr{ kVrIpcMagic, kVrIpcVersion, static_cast<uint16_t>(VrIpcMsgType::ControllerStatus), sizeof(p), 1u };
+                    DWORD wr = 0;
+                    WriteFile(hCli, &hdr, sizeof(hdr), &wr, nullptr);
+                    WriteFile(hCli, &p, sizeof(p), &wr, nullptr);
+                    for (int i = 0; i < 30; ++i) {
+                        const auto sn = srv.snapshot();
+                        if (sn.externalControllerCount == 2u && !sn.virtualControllersActive) {
+                            ipcCtrlOk = true;
+                            break;
+                        }
+                        Sleep(10);
+                    }
+                    CloseHandle(hCli);
+                }
+                srv.stop();
+            }
+        }
+
+        if (!fallbackOk || !wasdProfileOk || !modeOffOk || !modeAlwaysOk || !modeAutoOk ||
+            !autoVrcOk || !autoAlyxOk || !ovOk || !ov2Ok || !ipcCtrlOk) {
+            std::fprintf(stderr,
+                "FAIL [VrCtrlFallbackAndProfile]: fb=%d wasd=%d mode=%d%d%d auto=%d%d ov=%d%d ipc=%d\n",
+                fallbackOk ? 1 : 0, wasdProfileOk ? 1 : 0,
+                modeOffOk ? 1 : 0, modeAlwaysOk ? 1 : 0, modeAutoOk ? 1 : 0,
+                autoVrcOk ? 1 : 0, autoAlyxOk ? 1 : 0, ovOk ? 1 : 0, ov2Ok ? 1 : 0, ipcCtrlOk ? 1 : 0);
+            return 127;
+        }
+        std::printf("PASS [VrCtrlFallbackAndProfile]: Auto/AlwaysOn/Off fallback matrix, Generic vs VRChat WASD profile, reserved0 packing, app-detect overrides, and IPC ControllerStatus verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

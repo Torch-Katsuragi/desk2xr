@@ -1052,6 +1052,18 @@ private:
                                 nextCfg.testPattern = (vc.test_pattern != 0u);
                                 nextCfg.danceLock = (vc.dance_lock != 0u);
                                 nextCfg.vrLuminance = std::clamp(vc.vr_luminance, 0.05f, 1.00f);
+                                if ((vc.reserved & kVrCfgFlagCtrlModeValid) != 0u) {
+                                    nextCfg.virtualCtrlMode = vr_virtual_ctrl_mode_from_u32(
+                                        (static_cast<uint32_t>(vc.reserved) >> kVrCfgCtrlModeShift) & 0x3u);
+                                }
+                                if ((vc.reserved & kVrCfgFlagInputProfileValid) != 0u) {
+                                    nextCfg.inputProfile = vr_input_profile_from_u32(
+                                        (static_cast<uint32_t>(vc.reserved) >> kVrCfgInputProfileShift) & 0x3u);
+                                }
+                                if ((vc.reserved & kVrCfgFlagRightTurnValid) != 0u) {
+                                    nextCfg.rightTurnMode = vr_right_turn_mode_from_u32(
+                                        (static_cast<uint32_t>(vc.reserved) >> kVrCfgRightTurnShift) & 0x3u);
+                                }
                                 m_vrHost.update_runtime_config(nextCfg);
                                 if ((vc.reserved & kVrCfgFlagFocusedValid) != 0u) {
                                     m_vrHost.set_vr_focused((vc.reserved & kVrCfgFlagFocusedValue) != 0u);

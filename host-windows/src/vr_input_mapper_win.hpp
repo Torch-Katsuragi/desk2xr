@@ -57,6 +57,26 @@ public:
 
     bool is_vr_focused() const noexcept { return m_vrFocused; }
     bool is_dance_locked() const noexcept { return m_danceLock; }
+    bool is_generic_profile() const noexcept { return m_genericProfile; }
+
+    void set_generic_profile(bool generic) noexcept {
+        if (m_genericProfile == generic) return;
+        const bool switchingToGeneric = generic && !m_genericProfile;
+        m_genericProfile = generic;
+        if (switchingToGeneric) {
+            m_postureOffsetM = 0.0f;
+            m_leftBDoubleTapStartMs = 0ULL;
+            m_leftBDoubleTapPhase = 0u;
+            m_leftAPulseUntilMs = 0ULL;
+            m_leftTrigPulseUntilMs = 0ULL;
+            m_pressedVks.erase('R');
+            m_pressedVks.erase('C');
+            m_pressedVks.erase('Z');
+            m_pressedVks.erase(0x09);
+            m_pressedVks.erase(0x0D);
+            recompute_outputs();
+        }
+    }
 
     float left_stick_x() const noexcept { return m_leftStickX; }
     float left_stick_y() const noexcept { return m_leftStickY; }
@@ -82,7 +102,7 @@ public:
 
     bool is_kb_mouse_hand_suppressed(uint64_t nowMs) const noexcept {
         for (uint16_t vk : m_pressedVks) {
-            if (is_hand_suppress_vk(vk)) return true;
+            if (is_hand_suppress_vk_for_profile(vk, m_genericProfile)) return true;
         }
         return (m_kbMouseSuppressUntilMs != 0ULL && nowMs > 0ULL && nowMs < m_kbMouseSuppressUntilMs);
     }
@@ -139,21 +159,21 @@ public:
         if (!m_vrFocused || m_danceLock) {
             return false;
         }
-        if (!is_mapped_vk(vk)) {
+        if (!is_mapped_vk_for_profile(vk, m_genericProfile)) {
             return false;
         }
         const bool wasDown = (m_pressedVks.count(vk) != 0u);
         const uint64_t baseMs = (nowMs > 0ULL) ? nowMs : 1ULL;
         if (down) {
             m_pressedVks.insert(vk);
-            if (is_hand_suppress_vk(vk)) {
+            if (is_hand_suppress_vk_for_profile(vk, m_genericProfile)) {
                 if (nowMs > 0ULL) {
                     m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
                 }
             } else if (vk == 0x1B || vk == 0x09 || vk == 'R') {
                 bool anyHeld = false;
                 for (uint16_t heldVk : m_pressedVks) {
-                    if (is_hand_suppress_vk(heldVk)) { anyHeld = true; break; }
+                    if (is_hand_suppress_vk_for_profile(heldVk, m_genericProfile)) { anyHeld = true; break; }
                 }
                 if (!anyHeld) {
                     m_kbMouseSuppressUntilMs = 0ULL;
@@ -161,30 +181,32 @@ public:
             }
             if (!wasDown) {
                 if (vk == 0x1B) {
-                    // Crisp Quick Menu tap (Left B/Y press)
+                    // Crisp menu tap (Left B/Y press)
                     m_leftBDoubleTapStartMs = 0ULL;
                     m_leftBDoubleTapPhase = 0u;
                     m_leftBPulseUntilMs = baseMs + 120ULL;
-                } else if (vk == 0x09) {
+                } else if (!m_genericProfile && vk == 0x09) {
                     // Direct front-floating Main Menu double-tap (Left B/Y double-tap)
                     m_leftBPulseUntilMs = 0ULL;
                     m_leftBDoubleTapStartMs = baseMs;
                     m_leftBDoubleTapPhase = 1u;
-                } else if (vk == 'R') {
+                } else if (!m_genericProfile && vk == 'R') {
                     // Action Menu long-press (sustained Left B/Y press)
                     m_leftBDoubleTapStartMs = 0ULL;
                     m_leftBDoubleTapPhase = 0u;
                     m_leftBPulseUntilMs = baseMs + 650ULL;
-                } else if (vk == 0x0D) {
+                } else if (!m_genericProfile && vk == 0x0D) {
                     // Action Menu select / confirm (Left Trigger pull + click)
                     m_leftTrigPulseUntilMs = baseMs + 150ULL;
                 } else if (vk == 'M' || vk == 'V') {
-                    // VRChat mic toggle tap (Left A) + host mic mute toggle callback
-                    m_leftAPulseUntilMs = baseMs + 150ULL;
+                    // Host mic mute toggle callback; Left A pulse only in VRChat profile.
+                    if (!m_genericProfile) {
+                        m_leftAPulseUntilMs = baseMs + 150ULL;
+                    }
                     if (outMicMuteToggled) *outMicMuteToggled = true;
-                } else if (vk == 'C') {
+                } else if (!m_genericProfile && vk == 'C') {
                     m_postureOffsetM = (std::fabs(m_postureOffsetM + 0.45f) < 0.05f) ? 0.0f : -0.45f;
-                } else if (vk == 'Z') {
+                } else if (!m_genericProfile && vk == 'Z') {
                     m_postureOffsetM = (std::fabs(m_postureOffsetM + 0.92f) < 0.05f) ? 0.0f : -0.92f;
                 } else if (vk == 0x20) {
                     // Jumping stands up cleanly from crouch/prone.
@@ -193,7 +215,7 @@ public:
             }
         } else {
             m_pressedVks.erase(vk);
-            if (is_hand_suppress_vk(vk) && nowMs > 0ULL) {
+            if (is_hand_suppress_vk_for_profile(vk, m_genericProfile) && nowMs > 0ULL) {
                 m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
             }
         }
@@ -282,11 +304,10 @@ public:
 private:
     static constexpr uint64_t kKbMouseSuppressCooldownMs = 350ULL;
 
-    static bool is_hand_suppress_vk(uint16_t vk) noexcept {
+    static bool is_hand_suppress_vk_for_profile(uint16_t vk, bool generic) noexcept {
         switch (vk) {
         case 'W': case 'A': case 'S': case 'D':
         case 'Q': case 'E':
-        case 'C': case 'Z':
         case 'M': case 'V':
         case 0x10: // VK_SHIFT
         case 0xA0: // VK_LSHIFT
@@ -295,17 +316,17 @@ private:
         case 0x25: // VK_LEFT
         case 0x27: // VK_RIGHT
             return true;
+        case 'C': case 'Z':
+            return !generic;
         default:
             return false;
         }
     }
 
-    static bool is_mapped_vk(uint16_t vk) noexcept {
+    static bool is_mapped_vk_for_profile(uint16_t vk, bool generic) noexcept {
         switch (vk) {
         case 'W': case 'A': case 'S': case 'D':
         case 'Q': case 'E':
-        case 'R':
-        case 'C': case 'Z':
         case 'M': case 'V':
         case 0x10: // VK_SHIFT
         case 0xA0: // VK_LSHIFT
@@ -314,9 +335,12 @@ private:
         case 0x25: // VK_LEFT
         case 0x27: // VK_RIGHT
         case 0x1B: // VK_ESCAPE
+            return true;
+        case 'R':
+        case 'C': case 'Z':
         case 0x09: // VK_TAB
         case 0x0D: // VK_RETURN
-            return true;
+            return !generic;
         default:
             return false;
         }
@@ -350,15 +374,16 @@ private:
 
         uint32_t lb = 0u;
         uint32_t rb = 0u;
-        if (sprinting)                lb |= kVrBtnThumbstickClick; // Shift = sprint (for titles binding L3)
-        if (held('R'))                lb |= kVrBtnB;               // R held = keep Left B held past 650ms pulse
-        if (held(0x20))               rb |= kVrBtnA;               // Space = jump
+        if (sprinting)                    lb |= kVrBtnThumbstickClick; // Shift = sprint (for titles binding L3)
+        if (!m_genericProfile && held('R')) lb |= kVrBtnB;             // R held = keep Left B held past 650ms pulse
+        if (held(0x20))                   rb |= kVrBtnA;               // Space = jump
         m_leftButtons = lb;
         m_rightButtons = rb;
     }
 
     bool m_vrFocused = true;
     bool m_danceLock = false;
+    bool m_genericProfile = false;
     std::unordered_set<uint16_t> m_pressedVks;
     float m_leftStickX = 0.0f;
     float m_leftStickY = 0.0f;

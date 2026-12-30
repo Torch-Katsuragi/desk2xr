@@ -44,6 +44,7 @@ internal class FullSpaceVrPoseBridge(
     private val tcpWriteLock: Any,
     initialSeatedMode: Boolean = true,
     initialHandAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+    initialRightTurnUseStickX: Boolean = false,
 ) {
     internal data class CalibrationEpoch(
         val epochId: Int,
@@ -318,6 +319,9 @@ internal class FullSpaceVrPoseBridge(
     @Volatile
     var handAimMode: Int = initialHandAimMode.coerceIn(0, 2)
 
+    @Volatile
+    var rightTurnUseThumbstickX: Boolean = initialRightTurnUseStickX
+
     fun updateSystemPointerRay(side: Int, percAimPose: Pose, isPinching: Boolean, nowUptimeMs: Long) {
         val ov = FullSpaceVrHandInputMapper.SystemRayOverride(percAimPose, isPinching, nowUptimeMs)
         if (side == 0) leftRayOverride = ov else rightRayOverride = ov
@@ -366,6 +370,20 @@ internal class FullSpaceVrPoseBridge(
         if (!running.get() || dx == 0) return
         engageKbMouseSuppression(SystemClock.uptimeMillis())
         val cdx = dx.coerceIn(-FPS_MAX_DELTA_PER_EVENT, FPS_MAX_DELTA_PER_EVENT)
+        if (rightTurnUseThumbstickX) {
+            val plain = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putShort(TURN_IMPULSE_MAGIC)
+                putShort(cdx.toShort())
+                putShort(0)
+                putShort(0)
+            }.array()
+            keySendExecutor.execute {
+                if (running.get()) {
+                    sendHandInputPacket(plain)
+                }
+            }
+            return
+        }
         synchronized(fpsLookLock) {
             var nextYaw = fpsYawRad - cdx * FPS_MOUSE_RAD_PER_COUNT
             val pi = kotlin.math.PI.toFloat()
@@ -525,6 +543,9 @@ internal class FullSpaceVrPoseBridge(
         vrFocused: Boolean? = null,
         micMuted: Boolean? = null,
         vrTextMode: Boolean? = null,
+        virtualCtrlMode: Int? = null,
+        inputProfile: Int? = null,
+        rightTurnMode: Int? = null,
     ): Boolean {
         val key = ctrlKey ?: return false
         val out = tcpOutputStream ?: return false
@@ -540,6 +561,15 @@ internal class FullSpaceVrPoseBridge(
         if (vrTextMode != null) {
             resFlags = resFlags or CFG_FLAG_TEXT_MODE_VALID
             if (vrTextMode) resFlags = resFlags or CFG_FLAG_TEXT_MODE_VALUE
+        }
+        if (virtualCtrlMode != null) {
+            resFlags = resFlags or CFG_FLAG_CTRL_MODE_VALID or ((virtualCtrlMode.coerceIn(0, 2) and 0x3) shl CFG_CTRL_MODE_SHIFT)
+        }
+        if (inputProfile != null) {
+            resFlags = resFlags or CFG_FLAG_INPUT_PROFILE_VALID or ((inputProfile.coerceIn(0, 2) and 0x3) shl CFG_INPUT_PROFILE_SHIFT)
+        }
+        if (rightTurnMode != null) {
+            resFlags = resFlags or CFG_FLAG_RIGHT_TURN_VALID or ((rightTurnMode.coerceIn(0, 2) and 0x3) shl CFG_RIGHT_TURN_SHIFT)
         }
         val plain = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).apply {
             put(qualityTier.coerceIn(0, 3).toByte())
@@ -794,14 +824,15 @@ internal class FullSpaceVrPoseBridge(
                         ?: (if (!suppressLeftIndex && lRay != null && lRay.isPinching) leftHandMapper.encodeSystemRayOnly(nowUptime, tx, lRay) else null)
                         ?: leftHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose)
                 }
+                val useRightStickX = rightTurnUseThumbstickX
                 val rPkt = if (rightSuppressed) {
                     rightHandMapper.encodeSuppressedPose(nowUptime, curVrHmdPose)
                 } else {
-                    rightHandMapper.encode(rState, nowUptime, tx, suppressRightAll, suppressRightIndex, rRay, aimMode, curVrHmdPose, headPose)
+                    rightHandMapper.encode(rState, nowUptime, tx, suppressRightAll, suppressRightIndex, rRay, aimMode, curVrHmdPose, headPose, useRightStickX)
                         ?: (if (!suppressRightIndex && rRay != null && rRay.isPinching) rightHandMapper.encodeSystemRayOnly(nowUptime, tx, rRay) else null)
                         ?: rightHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose)
                 }
-                if (!rightSuppressed) {
+                if (!rightSuppressed && !useRightStickX) {
                     val handTurnRadS = rightHandMapper.smoothTurnRadPerSec
                     if (abs(handTurnRadS) > 1e-4f) {
                         synchronized(fpsLookLock) {
@@ -983,6 +1014,12 @@ internal class FullSpaceVrPoseBridge(
         private const val CFG_FLAG_MIC_MUTED_VALUE = 1 shl 3
         private const val CFG_FLAG_TEXT_MODE_VALID = 1 shl 4
         private const val CFG_FLAG_TEXT_MODE_VALUE = 1 shl 5
+        private const val CFG_FLAG_CTRL_MODE_VALID = 1 shl 6
+        private const val CFG_CTRL_MODE_SHIFT = 7
+        private const val CFG_FLAG_INPUT_PROFILE_VALID = 1 shl 9
+        private const val CFG_INPUT_PROFILE_SHIFT = 10
+        private const val CFG_FLAG_RIGHT_TURN_VALID = 1 shl 12
+        private const val CFG_RIGHT_TURN_SHIFT = 13
         private const val KEY_FLAG_EXTENDED = 1
 
         private fun qConj(q: Quaternion): Quaternion = Quaternion(-q.x, -q.y, -q.z, q.w)

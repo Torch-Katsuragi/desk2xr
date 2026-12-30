@@ -2129,6 +2129,13 @@ object Desk2XRProtocol {
         val micMuted: Boolean = true,
         val vrStreaming: Boolean = false,
         val vrAppName: String = "",
+        val virtualCtrlMode: Int = 0,
+        val inputProfile: Int = 0,
+        val effectiveInputProfile: String = "vrchat",
+        val rightTurnMode: Int = 0,
+        val effectiveRightTurnStick: Boolean = false,
+        val externalControllerCount: Int = 0,
+        val virtualControllersActive: Boolean = false,
         val error: String = "",
     )
 
@@ -2155,6 +2162,13 @@ object Desk2XRProtocol {
         micMuted = j.optBoolean("mic_muted", true),
         vrStreaming = j.optBoolean("vr_streaming", false),
         vrAppName = j.optString("vr_app_name", ""),
+        virtualCtrlMode = j.optInt("virtual_ctrl_mode", 0).coerceIn(0, 2),
+        inputProfile = j.optInt("input_profile", 0).coerceIn(0, 2),
+        effectiveInputProfile = j.optString("effective_input_profile", "vrchat"),
+        rightTurnMode = j.optInt("right_turn_mode", 0).coerceIn(0, 2),
+        effectiveRightTurnStick = j.optBoolean("effective_right_turn_stick", false),
+        externalControllerCount = j.optInt("external_controller_count", 0).coerceAtLeast(0),
+        virtualControllersActive = j.optBoolean("virtual_controllers_active", false),
         error = j.optString("error", ""),
     )
 
@@ -2227,6 +2241,9 @@ object Desk2XRProtocol {
         vrFocused: Boolean? = null,
         micMuted: Boolean? = null,
         appAudioMuted: Boolean? = null,
+        virtualCtrlMode: Int? = null,
+        inputProfile: Int? = null,
+        rightTurnMode: Int? = null,
     ): HostVrStatus {
         val url = URL("http://$ip:$port/api/vr/config")
         val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
@@ -2249,6 +2266,9 @@ object Desk2XRProtocol {
                 if (vrFocused != null) put("vr_focused", vrFocused)
                 if (micMuted != null) put("mic_muted", micMuted)
                 if (appAudioMuted != null) put("app_audio_muted", appAudioMuted)
+                if (virtualCtrlMode != null) put("virtual_ctrl_mode", virtualCtrlMode.coerceIn(0, 2))
+                if (inputProfile != null) put("input_profile", inputProfile.coerceIn(0, 2))
+                if (rightTurnMode != null) put("right_turn_mode", rightTurnMode.coerceIn(0, 2))
             }.toString().toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode

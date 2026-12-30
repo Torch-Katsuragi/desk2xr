@@ -252,6 +252,8 @@ struct VrIpcStatusSnapshot {
     bool connected = false;
     uint32_t driverPid = 0;
     uint32_t sceneAppPid = 0;
+    uint32_t externalControllerCount = 0;
+    bool virtualControllersActive = false;
     uint32_t swapSetCount = 0;
     uint64_t presentCount = 0;
     VrIpcPresentPayload lastPresent{};
@@ -261,12 +263,18 @@ struct VrIpcStatusSnapshot {
 class VrIpcServer {
 public:
     using PresentCallback = std::function<void(const VrIpcPresentPayload&)>;
+    using SceneAppCallback = std::function<void(uint32_t scenePid)>;
 
     ~VrIpcServer() { stop(); }
 
     void set_present_callback(PresentCallback cb) {
         std::lock_guard<std::mutex> lk(m_mtx);
         m_onPresent = std::move(cb);
+    }
+
+    void set_scene_app_callback(SceneAppCallback cb) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_onSceneApp = std::move(cb);
     }
 
     bool start(const wchar_t* pipeName = kVrIpcPipeName) {
@@ -304,6 +312,8 @@ public:
         snap.connected = m_connected.load(std::memory_order_acquire);
         snap.driverPid = m_driverPid;
         snap.sceneAppPid = m_sceneAppPid;
+        snap.externalControllerCount = m_externalControllerCount;
+        snap.virtualControllersActive = m_virtualControllersActive;
         snap.swapSetCount = static_cast<uint32_t>(m_swapSets.size());
         snap.presentCount = m_presentCount;
         snap.lastPresent = m_lastPresent;
@@ -355,8 +365,11 @@ private:
 
     void handle_message(const VrIpcHeader& hdr, const std::vector<uint8_t>& payload) {
         PresentCallback cbCopy;
+        SceneAppCallback sceneCbCopy;
         VrIpcPresentPayload presentCopy{};
+        uint32_t scenePidCopy = 0u;
         bool invokeCb = false;
+        bool invokeSceneCb = false;
 
         switch (static_cast<VrIpcMsgType>(hdr.type)) {
         case VrIpcMsgType::Hello:
@@ -413,6 +426,20 @@ private:
                 std::memcpy(&sa, payload.data(), sizeof(sa));
                 std::lock_guard<std::mutex> lk(m_mtx);
                 m_sceneAppPid = sa.scenePid;
+                if (m_onSceneApp) {
+                    sceneCbCopy = m_onSceneApp;
+                    scenePidCopy = sa.scenePid;
+                    invokeSceneCb = true;
+                }
+            }
+            break;
+        case VrIpcMsgType::ControllerStatus:
+            if (payload.size() == sizeof(VrIpcControllerStatusPayload)) {
+                VrIpcControllerStatusPayload cs{};
+                std::memcpy(&cs, payload.data(), sizeof(cs));
+                std::lock_guard<std::mutex> lk(m_mtx);
+                m_externalControllerCount = cs.externalControllerCount;
+                m_virtualControllersActive = (cs.virtualControllersActive != 0u);
             }
             break;
         default:
@@ -421,6 +448,9 @@ private:
 
         if (invokeCb && cbCopy) {
             cbCopy(presentCopy);
+        }
+        if (invokeSceneCb && sceneCbCopy) {
+            sceneCbCopy(scenePidCopy);
         }
     }
 
@@ -490,10 +520,15 @@ private:
                     handle_message(hdr, payload);
                 }
                 m_connected.store(false, std::memory_order_release);
+                SceneAppCallback sceneCbCopy;
                 {
                     std::lock_guard<std::mutex> lk(m_mtx);
                     m_sceneAppPid = 0u;
+                    m_externalControllerCount = 0u;
+                    m_virtualControllersActive = false;
+                    sceneCbCopy = m_onSceneApp;
                 }
+                if (sceneCbCopy) sceneCbCopy(0u);
                 DisconnectNamedPipe(pipe);
             }
             CloseHandle(pipe);
@@ -514,10 +549,13 @@ private:
     mutable std::mutex m_mtx;
     uint32_t m_driverPid = 0;
     uint32_t m_sceneAppPid = 0;
+    uint32_t m_externalControllerCount = 0;
+    bool m_virtualControllersActive = false;
     uint64_t m_presentCount = 0;
     VrIpcPresentPayload m_lastPresent{};
     std::vector<VrIpcSwapSetPayload> m_swapSets;
     PresentCallback m_onPresent;
+    SceneAppCallback m_onSceneApp;
 };
 
 struct VrRuntimeConfig {
@@ -527,6 +565,9 @@ struct VrRuntimeConfig {
     bool testPattern = false;
     bool danceLock = false;
     bool vrTextMode = false;
+    VrVirtualCtrlMode virtualCtrlMode = VrVirtualCtrlMode::Auto;
+    VrInputProfile inputProfile = VrInputProfile::Auto;
+    VrRightTurnMode rightTurnMode = VrRightTurnMode::FollowProfile;
 };
 
 class VrHostController {
@@ -540,6 +581,17 @@ public:
             m_latestPresent = p;
             ++m_presentSeq;
             m_presentCv.notify_all();
+        });
+        m_ipcServer.set_scene_app_callback([this](uint32_t scenePid) {
+            if (scenePid == 0u) {
+                set_detected_vr_app_name("");
+                return;
+            }
+            const std::string base = query_process_exe_basename(static_cast<DWORD>(scenePid));
+            const std::string lower = ascii_lower_copy(base);
+            if (!lower.empty() && !is_steamvr_system_exe_lower(lower)) {
+                set_detected_vr_app_name(base);
+            }
         });
     }
 
@@ -636,6 +688,7 @@ public:
                     m_state.sessionFlags.eyeWidth = spec.eyeWidth;
                     m_state.sessionFlags.eyeHeight = spec.eyeHeight;
                     m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+                    pack_ctrl_mode_into_state_locked();
                     m_shmWriter.write_state(m_state);
                 }
             }
@@ -725,6 +778,27 @@ public:
         return m_appAudioMuted;
     }
 
+    static bool is_vrchat_app_name(const std::string& name) {
+        const std::string lower = ascii_lower_copy(name);
+        return lower == "vrchat" || lower == "vrchat.exe";
+    }
+
+    void set_detected_vr_app_name(const std::string& appName) {
+        if (appName.empty()) {
+            m_detectedAppKnown.store(false, std::memory_order_release);
+            m_detectedAppIsVrChat.store(false, std::memory_order_release);
+        } else {
+            m_detectedAppIsVrChat.store(is_vrchat_app_name(appName), std::memory_order_release);
+            m_detectedAppKnown.store(true, std::memory_order_release);
+        }
+        std::lock_guard<std::mutex> lk(m_mtx);
+        sync_wasd_profile_locked();
+        if (m_sessionActive && m_shmWriter.is_open()) {
+            m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock);
+            m_shmWriter.write_state(m_state);
+        }
+    }
+
     std::string detect_active_vr_app_name() const {
         if (!is_vr_streaming_active()) return {};
         const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -758,6 +832,10 @@ public:
             std::lock_guard<std::mutex> clk(m_vrAppCacheMtx);
             m_vrAppCacheName = found;
             m_vrAppCacheMs = nowMs;
+        }
+        if (!found.empty() && found != "SteamVR") {
+            m_detectedAppIsVrChat.store(is_vrchat_app_name(found), std::memory_order_release);
+            m_detectedAppKnown.store(true, std::memory_order_release);
         }
         return found;
     }
@@ -841,8 +919,10 @@ public:
         m_state.sessionFlags.eyeHeight = spec.eyeHeight;
         m_state.sessionFlags.vrFocused = m_vrFocused ? 1u : 0u;
         m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+        pack_ctrl_mode_into_state_locked();
+        sync_wasd_profile_locked();
         m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock);
-        if (m_sessionActive && m_shmWriter.is_open()) {
+        if (m_shmWriter.is_open()) {
             m_shmWriter.write_state(m_state);
         }
     }
@@ -1014,6 +1094,7 @@ public:
                 injectText = true;
             } else {
                 const uint64_t nowMs = (nowMsOverride > 0ULL) ? nowMsOverride : (vr_monotonic_now_ns() / 1000000ULL);
+                sync_wasd_profile_locked();
                 consumed = m_wasd.on_key_event(vk, down, &micToggled, nowMs);
                 if (!consumed) {
                     if (!m_vrFocused || m_runtimeCfg.danceLock) {
@@ -1146,8 +1227,10 @@ public:
             m_state.sessionFlags.eyeHeight = spec.eyeHeight;
             m_state.sessionFlags.vrFocused = m_vrFocused ? 1u : 0u;
             m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+            pack_ctrl_mode_into_state_locked();
             m_wasd.set_vr_focused(m_vrFocused);
             m_wasd.set_dance_lock(m_runtimeCfg.danceLock);
+            sync_wasd_profile_locked();
             m_shmWriter.write_state(m_state);
             if (!m_ipcServer.snapshot().running) {
                 m_ipcServer.start(kVrIpcPipeName);
@@ -1310,6 +1393,8 @@ public:
         uint32_t rightBtnsMask = 0u;
         float postureOffsetM = 0.0f;
         VrRuntimeConfig rcfg{};
+        bool effectiveGeneric = false;
+        bool effectiveRightStick = false;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             exeDirCopy = m_exeDir;
@@ -1323,6 +1408,8 @@ public:
             rightBtnsMask = m_state.controllers[1].buttonsMask;
             postureOffsetM = m_wasd.posture_offset_m();
             rcfg = m_runtimeCfg;
+            effectiveGeneric = effective_is_generic_profile_locked();
+            effectiveRightStick = effective_right_turn_uses_stick_locked();
         }
         const bool driverPresent = !SteamVrPathHelper::resolve_driver_dir(exeDirCopy).empty();
         const bool steamvrDetected = !SteamVrPathHelper::detect_vrpathreg_path().empty();
@@ -1370,7 +1457,14 @@ public:
             << ",\"left_buttons_mask\":" << leftBtnsMask
             << ",\"right_buttons_mask\":" << rightBtnsMask
             << ",\"posture_offset_m\":" << postureOffsetM
-            << ",\"vr_text_mode\":" << (rcfg.vrTextMode ? "true" : "false") << "}";
+            << ",\"vr_text_mode\":" << (rcfg.vrTextMode ? "true" : "false")
+            << ",\"virtual_ctrl_mode\":" << static_cast<uint32_t>(rcfg.virtualCtrlMode)
+            << ",\"input_profile\":" << static_cast<uint32_t>(rcfg.inputProfile)
+            << ",\"effective_input_profile\":\"" << (effectiveGeneric ? "generic" : "vrchat") << "\""
+            << ",\"right_turn_mode\":" << static_cast<uint32_t>(rcfg.rightTurnMode)
+            << ",\"effective_right_turn_stick\":" << (effectiveRightStick ? "true" : "false")
+            << ",\"external_controller_count\":" << ipcSnap.externalControllerCount
+            << ",\"virtual_controllers_active\":" << (ipcSnap.virtualControllersActive ? "true" : "false") << "}";
         return oss.str();
     }
 
@@ -1826,9 +1920,49 @@ private:
     mutable int64_t m_vrAppCacheMs = 0;
     mutable std::string m_vrAppCacheName;
 
+    void pack_ctrl_mode_into_state_locked() noexcept {
+        m_state.reserved0 = (m_state.reserved0 & ~kVrSlotCtrlModeMask) |
+            (static_cast<uint32_t>(m_runtimeCfg.virtualCtrlMode) & kVrSlotCtrlModeMask);
+    }
+
+    bool effective_is_generic_profile_locked() const noexcept {
+        switch (m_runtimeCfg.inputProfile) {
+        case VrInputProfile::VrChat:
+            return false;
+        case VrInputProfile::Generic:
+            return true;
+        case VrInputProfile::Auto:
+        default:
+            return m_detectedAppKnown.load(std::memory_order_acquire) &&
+                   !m_detectedAppIsVrChat.load(std::memory_order_acquire);
+        }
+    }
+
+    bool effective_right_turn_uses_stick_locked() const noexcept {
+        switch (m_runtimeCfg.rightTurnMode) {
+        case VrRightTurnMode::RightStickX:
+            return true;
+        case VrRightTurnMode::HmdYaw:
+            return false;
+        case VrRightTurnMode::FollowProfile:
+        default:
+            return effective_is_generic_profile_locked();
+        }
+    }
+
+    void sync_wasd_profile_locked() noexcept {
+        const float prevPosture = m_wasd.posture_offset_m();
+        m_wasd.set_generic_profile(effective_is_generic_profile_locked());
+        if (std::fabs(m_wasd.posture_offset_m() - prevPosture) > 1e-4f) {
+            apply_posture_offset_to_pose_locked();
+        }
+    }
+
     mutable std::mutex m_appAudioMtx;
     mutable bool m_appAudioMuted = false;
     mutable std::unordered_set<DWORD> m_mutedVrAudioPids;
+    mutable std::atomic<bool> m_detectedAppKnown{ false };
+    mutable std::atomic<bool> m_detectedAppIsVrChat{ false };
 };
 
 } // namespace desk2xr

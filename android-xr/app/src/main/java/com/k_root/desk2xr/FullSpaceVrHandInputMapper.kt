@@ -460,6 +460,7 @@ internal class FullSpaceVrHandInputMapper(
         handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
         vrHmdPose: Pose? = null,
         percHeadPose: Pose? = null,
+        rightHandUseThumbstickX: Boolean = false,
     ): ByteArray? {
         if (state == null || state.trackingState != TrackingState.TRACKING) {
             return null
@@ -794,21 +795,32 @@ internal class FullSpaceVrHandInputMapper(
                     targetY = (dzFwd / r) * curved
                 }
             } else {
-                // Right hand: route horizontal drag directly to smooth fpsYawRad (bypassing VRChat's thumbstick deadzone cliff).
+                // Right hand: output right thumbstick X (Generic / override) or smooth HMD fpsYawRad (VRChat).
                 val absDx = abs(dx)
                 val dy = delta.y
                 val absDy = abs(dy)
-                val targetTurnRadS = if (absDx <= TURN_DEADZONE_M) {
-                    0f
+                if (rightHandUseThumbstickX) {
+                    smoothTurnRadPerSec = 0f
+                    targetX = if (absDx <= TURN_DEADZONE_M) {
+                        0f
+                    } else {
+                        val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
+                        val curved = u.toDouble().pow(STICK_RESPONSE_EXP).toFloat()
+                        if (dx >= 0f) curved else -curved
+                    }
                 } else {
-                    val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
-                    val shaped = 0.18f * u + 0.82f * u.toDouble().pow(1.8).toFloat()
-                    val r = shaped * TURN_MAX_RAD_PER_SEC
-                    if (dx >= 0f) r else -r
+                    val targetTurnRadS = if (absDx <= TURN_DEADZONE_M) {
+                        0f
+                    } else {
+                        val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
+                        val shaped = 0.18f * u + 0.82f * u.toDouble().pow(1.8).toFloat()
+                        val r = shaped * TURN_MAX_RAD_PER_SEC
+                        if (dx >= 0f) r else -r
+                    }
+                    val nextTurn = smoothTurnRadPerSec + TURN_EMA_ALPHA * (targetTurnRadS - smoothTurnRadPerSec)
+                    smoothTurnRadPerSec = if (targetTurnRadS == 0f && abs(nextTurn) < 0.005f) 0f else nextTurn
+                    targetX = 0f
                 }
-                val nextTurn = smoothTurnRadPerSec + TURN_EMA_ALPHA * (targetTurnRadS - smoothTurnRadPerSec)
-                smoothTurnRadPerSec = if (targetTurnRadS == 0f && abs(nextTurn) < 0.005f) 0f else nextTurn
-                targetX = 0f
                 targetY = if (absDy <= STICK_RIGHT_Y_DEADZONE_M || absDx > absDy * RIGHT_Y_SUPPRESS_RATIO) {
                     0f
                 } else {
@@ -840,7 +852,11 @@ internal class FullSpaceVrHandInputMapper(
                         outY = smStickY.coerceIn(-1f, 1f),
                     )
                 } else {
-                    val turnNorm = (smoothTurnRadPerSec / TURN_MAX_RAD_PER_SEC).coerceIn(-1f, 1f)
+                    val turnNorm = if (rightHandUseThumbstickX) {
+                        smStickX.coerceIn(-1f, 1f)
+                    } else {
+                        (smoothTurnRadPerSec / TURN_MAX_RAD_PER_SEC).coerceIn(-1f, 1f)
+                    }
                     val mag = maxOf(abs(turnNorm), abs(smStickY)).coerceIn(0f, 1f)
                     StickGuideState(
                         active = true,

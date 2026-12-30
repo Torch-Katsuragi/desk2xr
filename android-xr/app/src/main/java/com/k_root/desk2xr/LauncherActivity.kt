@@ -3347,6 +3347,7 @@ open class LauncherActivity : AppCompatActivity() {
                     val detect = Desk2XRProtocol.fetchHostVrDetect(ip, host.port, timeoutMs = 1500) ?: continue
                     if (detect.pcvrExperimental && detect.vrStreaming) {
                         val appLabel = detect.vrAppName.ifBlank { "SteamVR" }
+                        FullSpaceSessionController.notifyDetectedVrAppName(hostKey, appLabel)
                         val prev = activeVrStreamAppByHostKey.put(hostKey, appLabel)
                         val info = DetectedVrHostInfo(
                             hostKey = hostKey,

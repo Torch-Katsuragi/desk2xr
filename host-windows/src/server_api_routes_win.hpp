@@ -309,6 +309,21 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
             rcfg.danceLock = extract_json_bool(body, "dance_lock", rcfg.danceLock);
             changed = true;
         }
+        if (body.find("\"virtual_ctrl_mode\"") != std::string::npos) {
+            rcfg.virtualCtrlMode = vr_virtual_ctrl_mode_from_u32(
+                static_cast<uint32_t>(std::clamp(extract_json_int(body, "virtual_ctrl_mode", static_cast<int>(rcfg.virtualCtrlMode)), 0, 2)));
+            changed = true;
+        }
+        if (body.find("\"input_profile\"") != std::string::npos) {
+            rcfg.inputProfile = vr_input_profile_from_u32(
+                static_cast<uint32_t>(std::clamp(extract_json_int(body, "input_profile", static_cast<int>(rcfg.inputProfile)), 0, 2)));
+            changed = true;
+        }
+        if (body.find("\"right_turn_mode\"") != std::string::npos) {
+            rcfg.rightTurnMode = vr_right_turn_mode_from_u32(
+                static_cast<uint32_t>(std::clamp(extract_json_int(body, "right_turn_mode", static_cast<int>(rcfg.rightTurnMode)), 0, 2)));
+            changed = true;
+        }
         if (changed) {
             m_vrHost.update_runtime_config(rcfg);
         }

@@ -474,6 +474,61 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                             rebuildAppSettingsPage(preserveNavigation = true)
                         }
                     }
+                    val pcvrCtrlStr = PcvrCtrlI18n.s(act)
+                    val curVirtualCtrlMode = MonitorControlPrefs.getPcvrVirtualCtrlMode(act)
+                    addInfoRow(title = pcvrCtrlStr.virtualCtrlTitle, value = "")
+                    for ((mode, label) in listOf(
+                        MonitorControlPrefs.PCVR_VIRTUAL_CTRL_AUTO to pcvrCtrlStr.virtualCtrlAuto,
+                        MonitorControlPrefs.PCVR_VIRTUAL_CTRL_ALWAYS_ON to pcvrCtrlStr.virtualCtrlAlways,
+                        MonitorControlPrefs.PCVR_VIRTUAL_CTRL_OFF to pcvrCtrlStr.virtualCtrlOff,
+                    )) {
+                        addRadioRow(title = label, selected = (curVirtualCtrlMode == mode)) {
+                            MonitorControlPrefs.setPcvrVirtualCtrlMode(act, mode)
+                            FullSpaceSessionController.updatePcvrControllerInputConfig(act)
+                            if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                                scope.launch(Dispatchers.IO) {
+                                    Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, virtualCtrlMode = mode)
+                                }
+                            }
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    val curInputProfile = MonitorControlPrefs.getPcvrInputProfile(act)
+                    addInfoRow(title = pcvrCtrlStr.inputProfileTitle, value = "")
+                    for ((profile, label) in listOf(
+                        MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO to pcvrCtrlStr.inputProfileAuto,
+                        MonitorControlPrefs.PCVR_INPUT_PROFILE_VRCHAT to pcvrCtrlStr.inputProfileVrChat,
+                        MonitorControlPrefs.PCVR_INPUT_PROFILE_GENERIC to pcvrCtrlStr.inputProfileGeneric,
+                    )) {
+                        addRadioRow(title = label, selected = (curInputProfile == profile)) {
+                            MonitorControlPrefs.setPcvrInputProfile(act, profile)
+                            FullSpaceSessionController.updatePcvrControllerInputConfig(act)
+                            if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                                scope.launch(Dispatchers.IO) {
+                                    Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, inputProfile = profile)
+                                }
+                            }
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    val curRightTurnMode = MonitorControlPrefs.getPcvrRightTurnMode(act)
+                    addInfoRow(title = pcvrCtrlStr.rightTurnTitle, value = "")
+                    for ((mode, label) in listOf(
+                        MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE to pcvrCtrlStr.rightTurnFollow,
+                        MonitorControlPrefs.PCVR_RIGHT_TURN_STICK_X to pcvrCtrlStr.rightTurnStick,
+                        MonitorControlPrefs.PCVR_RIGHT_TURN_HMD_YAW to pcvrCtrlStr.rightTurnYaw,
+                    )) {
+                        addRadioRow(title = label, selected = (curRightTurnMode == mode)) {
+                            MonitorControlPrefs.setPcvrRightTurnMode(act, mode)
+                            FullSpaceSessionController.updatePcvrControllerInputConfig(act)
+                            if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                                scope.launch(Dispatchers.IO) {
+                                    Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, rightTurnMode = mode)
+                                }
+                            }
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
                     addSwitchRow(
                         title = pcvrStr.testPatternTitle,
                         summary = pcvrStr.testPatternSummary,

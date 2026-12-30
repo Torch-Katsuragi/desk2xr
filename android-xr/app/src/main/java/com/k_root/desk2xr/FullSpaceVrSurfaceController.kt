@@ -126,6 +126,10 @@ internal object FullSpaceVrSurfaceController {
         val seatedMode: Boolean = true, // seated default
         val vrTextMode: Boolean = false,
         val handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+        val virtualCtrlMode: Int = MonitorControlPrefs.PCVR_VIRTUAL_CTRL_AUTO,
+        val inputProfile: Int = MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO,
+        val rightTurnMode: Int = MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE,
+        val activeVrAppName: String = "",
     )
 
     private data class FrameRenderMeta(
@@ -230,6 +234,10 @@ internal object FullSpaceVrSurfaceController {
         micMuted: Boolean = false,
         seatedMode: Boolean = true,
         handAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+        virtualCtrlMode: Int = MonitorControlPrefs.PCVR_VIRTUAL_CTRL_AUTO,
+        inputProfile: Int = MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO,
+        rightTurnMode: Int = MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE,
+        activeVrAppName: String = "",
         codec: String = "hevc",
         onVrBackgroundTapped: (() -> Unit)? = null,
         onVrSurfaceHoverChanged: ((Boolean) -> Unit)? = null,
@@ -255,6 +263,10 @@ internal object FullSpaceVrSurfaceController {
             micMuted = micMuted,
             seatedMode = seatedMode,
             handAimMode = handAimMode.coerceIn(0, 2),
+            virtualCtrlMode = virtualCtrlMode.coerceIn(0, 2),
+            inputProfile = inputProfile.coerceIn(0, 2),
+            rightTurnMode = rightTurnMode.coerceIn(0, 2),
+            activeVrAppName = activeVrAppName,
         )
         AudioBridge.pcvrMicMutedGate = micMuted
         notifyStatus("connecting", onStatusChanged)
@@ -441,6 +453,43 @@ internal object FullSpaceVrSurfaceController {
         poseBridge?.handAimMode = clamped
     }
 
+    fun updateControllerAndInputConfig(
+        virtualCtrlMode: Int,
+        inputProfile: Int,
+        rightTurnMode: Int,
+    ) {
+        val prev = currentConfig
+        val next = prev.copy(
+            virtualCtrlMode = virtualCtrlMode.coerceIn(0, 2),
+            inputProfile = inputProfile.coerceIn(0, 2),
+            rightTurnMode = rightTurnMode.coerceIn(0, 2),
+        )
+        currentConfig = next
+        poseBridge?.rightTurnUseThumbstickX = MonitorControlPrefs.resolvePcvrRightTurnUsesThumbstickX(
+            inputProfile = next.inputProfile,
+            rightTurnMode = next.rightTurnMode,
+            activeVrAppName = next.activeVrAppName,
+        )
+        if (prev.virtualCtrlMode != next.virtualCtrlMode ||
+            prev.inputProfile != next.inputProfile ||
+            prev.rightTurnMode != next.rightTurnMode
+        ) {
+            sendConfigAsync(next)
+        }
+    }
+
+    fun setActiveVrAppName(appName: String) {
+        val prev = currentConfig
+        if (prev.activeVrAppName == appName) return
+        val next = prev.copy(activeVrAppName = appName)
+        currentConfig = next
+        poseBridge?.rightTurnUseThumbstickX = MonitorControlPrefs.resolvePcvrRightTurnUsesThumbstickX(
+            inputProfile = next.inputProfile,
+            rightTurnMode = next.rightTurnMode,
+            activeVrAppName = next.activeVrAppName,
+        )
+    }
+
     fun setSuppressHandClicks(suppress: Boolean) {
         poseBridge?.suppressVrHandClicks = suppress
     }
@@ -520,6 +569,9 @@ internal object FullSpaceVrSurfaceController {
                 vrFocused = cfg.vrFocused,
                 micMuted = cfg.micMuted,
                 vrTextMode = cfg.vrTextMode,
+                virtualCtrlMode = cfg.virtualCtrlMode,
+                inputProfile = cfg.inputProfile,
+                rightTurnMode = cfg.rightTurnMode,
             )
         }, "Desk2XR-VrCfgSend").start()
     }
@@ -839,6 +891,11 @@ internal object FullSpaceVrSurfaceController {
                 tcpWriteLock = tcpWriteLock,
                 initialSeatedMode = cfg.seatedMode,
                 initialHandAimMode = cfg.handAimMode,
+                initialRightTurnUseStickX = MonitorControlPrefs.resolvePcvrRightTurnUsesThumbstickX(
+                    inputProfile = cfg.inputProfile,
+                    rightTurnMode = cfg.rightTurnMode,
+                    activeVrAppName = cfg.activeVrAppName,
+                ),
             )
             poseBridge = bridge
             bridge.start()
@@ -851,6 +908,9 @@ internal object FullSpaceVrSurfaceController {
                 vrFocused = cfg.vrFocused,
                 micMuted = cfg.micMuted,
                 vrTextMode = cfg.vrTextMode,
+                virtualCtrlMode = cfg.virtualCtrlMode,
+                inputProfile = cfg.inputProfile,
+                rightTurnMode = cfg.rightTurnMode,
             )
             notifyStatus("streaming", onStatusChanged)
 

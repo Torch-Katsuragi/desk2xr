@@ -81,8 +81,75 @@ static constexpr uint16_t kVrCfgFlagFocusedValid  = 1u << 0;
 static constexpr uint16_t kVrCfgFlagFocusedValue  = 1u << 1;
 static constexpr uint16_t kVrCfgFlagMicMutedValid = 1u << 2;
 static constexpr uint16_t kVrCfgFlagMicMutedValue = 1u << 3;
-static constexpr uint16_t kVrCfgFlagTextModeValid = 1u << 4;
-static constexpr uint16_t kVrCfgFlagTextModeValue = 1u << 5;
+static constexpr uint16_t kVrCfgFlagTextModeValid     = 1u << 4;
+static constexpr uint16_t kVrCfgFlagTextModeValue     = 1u << 5;
+static constexpr uint16_t kVrCfgFlagCtrlModeValid     = 1u << 6;
+static constexpr uint16_t kVrCfgCtrlModeShift         = 7u;  // bits 7..8 (0=Auto, 1=AlwaysOn, 2=Off)
+static constexpr uint16_t kVrCfgFlagInputProfileValid = 1u << 9;
+static constexpr uint16_t kVrCfgInputProfileShift     = 10u; // bits 10..11 (0=Auto, 1=VrChat, 2=Generic)
+static constexpr uint16_t kVrCfgFlagRightTurnValid    = 1u << 12;
+static constexpr uint16_t kVrCfgRightTurnShift        = 13u; // bits 13..14 (0=FollowProfile, 1=RightStickX, 2=HmdYaw)
+
+// Bitmask packed into VrStateSlot::reserved0 (preserves exact SHM layout).
+static constexpr uint32_t kVrSlotCtrlModeMask      = 0x3u;
+static constexpr uint64_t kVrExtCtrlReleaseGraceNs = 1500000000ULL;
+
+enum class VrVirtualCtrlMode : uint8_t {
+    Auto     = 0,
+    AlwaysOn = 1,
+    Off      = 2,
+};
+
+enum class VrInputProfile : uint8_t {
+    Auto    = 0,
+    VrChat  = 1,
+    Generic = 2,
+};
+
+enum class VrRightTurnMode : uint8_t {
+    FollowProfile = 0,
+    RightStickX   = 1,
+    HmdYaw        = 2,
+};
+
+inline constexpr VrVirtualCtrlMode vr_virtual_ctrl_mode_from_u32(uint32_t v) noexcept {
+    if (v <= 2u) return static_cast<VrVirtualCtrlMode>(v);
+    return VrVirtualCtrlMode::Auto;
+}
+
+inline constexpr VrInputProfile vr_input_profile_from_u32(uint32_t v) noexcept {
+    if (v <= 2u) return static_cast<VrInputProfile>(v);
+    return VrInputProfile::Auto;
+}
+
+inline constexpr VrRightTurnMode vr_right_turn_mode_from_u32(uint32_t v) noexcept {
+    if (v <= 2u) return static_cast<VrRightTurnMode>(v);
+    return VrRightTurnMode::FollowProfile;
+}
+
+inline constexpr bool vr_should_enable_virtual_controllers(
+    VrVirtualCtrlMode mode,
+    bool hmdConnected,
+    uint32_t externalCtrlCount,
+    bool initialScanDone,
+    uint64_t nowNs,
+    uint64_t lastExternalSeenNs) noexcept {
+    if (!hmdConnected || mode == VrVirtualCtrlMode::Off) {
+        return false;
+    }
+    if (mode == VrVirtualCtrlMode::AlwaysOn) {
+        return true;
+    }
+    // Auto: yield strictly when any external controller is present or during post-disconnect grace.
+    if (!initialScanDone || externalCtrlCount > 0u) {
+        return false;
+    }
+    if (lastExternalSeenNs != 0ULL && nowNs >= lastExternalSeenNs &&
+        (nowNs - lastExternalSeenNs) < kVrExtCtrlReleaseGraceNs) {
+        return false;
+    }
+    return true;
+}
 
 static constexpr uint8_t kVrKeyFlagExtended = 1u << 0;
 
@@ -370,12 +437,16 @@ struct VrSessionFlags {
 struct VrStateSlot {
     uint64_t          hostMonotonicNs;
     uint32_t          poseSeq;
-    uint32_t          reserved0;
+    uint32_t          reserved0; // low 2 bits = VrVirtualCtrlMode
     float             hmdPose[13]; // pos3 + quat4(x, y, z, w) + angVel3 + linVel3
     VrControllerState controllers[2];
     VrTrackerState    trackers[kVrMaxTrackers];
     VrSessionFlags    sessionFlags;
 };
+
+inline constexpr VrVirtualCtrlMode vr_virtual_ctrl_mode_from_slot(const VrStateSlot& s) noexcept {
+    return vr_virtual_ctrl_mode_from_u32(s.reserved0 & kVrSlotCtrlModeMask);
+}
 
 struct Desk2XRVrStateShmHeader {
     uint32_t             magic;
@@ -945,6 +1016,7 @@ enum class VrIpcMsgType : uint16_t {
     Ack              = 6,
     Shutdown         = 7,
     SceneAppChanged  = 8,
+    ControllerStatus = 9,
 };
 
 struct VrIpcHeader {
@@ -986,6 +1058,12 @@ struct VrIpcSceneAppPayload {
     uint32_t reserved;
 };
 static_assert(sizeof(VrIpcSceneAppPayload) == 8, "VrIpcSceneAppPayload must be 8 bytes");
+
+struct VrIpcControllerStatusPayload {
+    uint32_t externalControllerCount;
+    uint32_t virtualControllersActive; // 1 = active, 0 = yielded/disabled
+};
+static_assert(sizeof(VrIpcControllerStatusPayload) == 8, "VrIpcControllerStatusPayload must be 8 bytes");
 
 struct VrIpcLayerPair {
     uint64_t leftHandle;

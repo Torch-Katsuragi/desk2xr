@@ -755,6 +755,22 @@ public:
         return m_activated.load(std::memory_order_acquire);
     }
 
+    uint32_t object_id() const noexcept {
+        return m_objectId;
+    }
+
+    void set_role_hint(bool optOut) {
+        if (!m_activated.load(std::memory_order_acquire) || m_propContainer == vr::k_ulInvalidPropertyContainer) {
+            return;
+        }
+        const int32_t target = optOut
+            ? static_cast<int32_t>(vr::TrackedControllerRole_OptOut)
+            : static_cast<int32_t>(m_isRight ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+        if (target == m_lastRoleHint) return;
+        m_lastRoleHint = target;
+        vr::VRProperties()->SetInt32Property(m_propContainer, vr::Prop_ControllerRoleHint_Int32, target);
+    }
+
     vr::EVRInitError Activate(uint32_t unObjectId) override {
         m_objectId = unObjectId;
         m_propContainer = vr::VRProperties()->TrackedDeviceToPropertyContainer(m_objectId);
@@ -821,12 +837,16 @@ public:
             &m_skeletonHandle);
 
         m_lastLoggedBtnMask = 0u;
+        m_lastRoleHint = static_cast<int32_t>(m_isRight ? vr::TrackedControllerRole_RightHand : vr::TrackedControllerRole_LeftHand);
+        m_lastConnected.store(true, std::memory_order_release);
         m_activated.store(true, std::memory_order_release);
         return vr::VRInitError_None;
     }
 
     void Deactivate() override {
         m_activated.store(false, std::memory_order_release);
+        m_lastConnected.store(false, std::memory_order_release);
+        m_lastRoleHint = static_cast<int32_t>(vr::TrackedControllerRole_Invalid);
         m_objectId = vr::k_unTrackedDeviceIndexInvalid;
         m_propContainer = vr::k_ulInvalidPropertyContainer;
         m_triggerValue = vr::k_ulInvalidInputComponentHandle;
@@ -877,16 +897,19 @@ public:
         pose.qWorldFromDriverRotation = { 1.0, 0.0, 0.0, 0.0 };
         pose.qDriverFromHeadRotation = { 1.0, 0.0, 0.0, 0.0 };
         pose.qRotation = { 1.0, 0.0, 0.0, 0.0 };
-        pose.result = vr::TrackingResult_Running_OK;
-        pose.poseIsValid = true;
-        pose.deviceIsConnected = m_activated.load(std::memory_order_acquire);
+        const bool conn = m_activated.load(std::memory_order_acquire) && m_lastConnected.load(std::memory_order_acquire);
+        pose.result = conn ? vr::TrackingResult_Running_OK : vr::TrackingResult_Uninitialized;
+        pose.poseIsValid = conn;
+        pose.deviceIsConnected = conn;
         return pose;
     }
 
-    void update_from_shm(const VrControllerState& st, bool hmdConnected, bool danceLock) {
+    void update_from_shm(const VrControllerState& st, bool ctrlConnected, bool danceLock) {
         if (!m_activated.load(std::memory_order_acquire) || m_objectId == vr::k_unTrackedDeviceIndexInvalid) {
             return;
         }
+        m_lastConnected.store(ctrlConnected, std::memory_order_release);
+        const bool effectiveLock = danceLock || !ctrlConnected;
         const bool isRawPose = (st.bonesValid & kVrBoneFlagRawPose) != 0u;
         const VrQuat inQuat = vr_quat_normalize({
             st.aimPose[3], st.aimPose[4], st.aimPose[5], st.aimPose[6]
@@ -919,15 +942,17 @@ public:
         pose.vecPosition[1] = static_cast<double>(rawPos[1]);
         pose.vecPosition[2] = static_cast<double>(rawPos[2]);
         pose.qRotation = shm_quat_to_openvr(rawQuatArr);
-        pose.result = (st.valid != 0u) ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange;
-        pose.poseIsValid = (st.valid != 0u);
-        pose.deviceIsConnected = hmdConnected;
+        pose.result = !ctrlConnected
+            ? vr::TrackingResult_Uninitialized
+            : ((st.valid != 0u) ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange);
+        pose.poseIsValid = ctrlConnected && (st.valid != 0u);
+        pose.deviceIsConnected = ctrlConnected;
         vr::VRServerDriverHost()->TrackedDevicePoseUpdated(m_objectId, pose, sizeof(pose));
 
         auto* inp = vr::VRDriverInput();
         const bool hasFingerAngles = (st.bonesValid & kVrBoneFlagFingerAngles) != 0u;
         const VrHandFingerAngles neutralAngles = vr_make_neutral_finger_angles();
-        if (danceLock) {
+        if (effectiveLock) {
             inp->UpdateScalarComponent(m_triggerValue, 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_triggerClick, false, 0.0);
             inp->UpdateBooleanComponent(m_triggerTouch, false, 0.0);
@@ -1020,7 +1045,7 @@ public:
             }
         }
         if (m_skeletonHandle != vr::k_ulInvalidInputComponentHandle) {
-            const VrHandFingerAngles& useAngles = (!danceLock && st.valid != 0u && hasFingerAngles) ? st.fingerAngles : neutralAngles;
+            const VrHandFingerAngles& useAngles = (!effectiveLock && st.valid != 0u && hasFingerAngles) ? st.fingerAngles : neutralAngles;
             VrBonePose pose31[kVrOpenVrBoneCount]{};
             vr_build_31_skeleton_from_angles(useAngles, m_isRight, pose31);
             vr::VRBoneTransform_t ovrBones[kVrOpenVrBoneCount]{};
@@ -1037,6 +1062,8 @@ private:
     bool m_isRight = false;
     const char* m_serial = nullptr;
     std::atomic<bool> m_activated{ false };
+    std::atomic<bool> m_lastConnected{ false };
+    int32_t m_lastRoleHint = static_cast<int32_t>(vr::TrackedControllerRole_Invalid);
     uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t m_propContainer = vr::k_ulInvalidPropertyContainer;
 
@@ -1075,6 +1102,14 @@ public:
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
         m_hmdAdded = false;
         m_ctrlsAdded = false;
+        m_virtualCtrlsActive.store(false, std::memory_order_release);
+        m_initialExtScanDone = false;
+        m_forceExtCtrlScan = true;
+        m_lastExtScanNs = 0ULL;
+        m_lastExternalCtrlSeenNs = 0ULL;
+        m_lastExternalCtrlCount = 0u;
+        m_lastReportedExtCount = 0xFFFFFFFFu;
+        m_lastReportedVirtualActive = 0xFFFFFFFFu;
         m_ipc = std::make_unique<VrDriverIpcClient>();
         m_hmd = std::make_unique<Desk2XRHmdDriver>(m_ipc.get());
         m_ctrlLeft = std::make_unique<Desk2XRControllerDriver>(false);
@@ -1082,7 +1117,8 @@ public:
         // Stay dormant when SHM is absent or hmdConnected == 0; if the host already
         // published hmdConnected == 1 before SteamVR started, register immediately
         // during Init() so vrserver does not report Error 108 before the first RunFrame.
-        sync_from_shm();
+        // External controller scan is deferred to RunFrame().
+        sync_from_shm(false);
         return vr::VRInitError_None;
     }
 
@@ -1108,6 +1144,14 @@ public:
         m_shmReader.close();
         m_hmdAdded = false;
         m_ctrlsAdded = false;
+        m_virtualCtrlsActive.store(false, std::memory_order_release);
+        m_initialExtScanDone = false;
+        m_forceExtCtrlScan = true;
+        m_lastExtScanNs = 0ULL;
+        m_lastExternalCtrlSeenNs = 0ULL;
+        m_lastExternalCtrlCount = 0u;
+        m_lastReportedExtCount = 0xFFFFFFFFu;
+        m_lastReportedVirtualActive = 0xFFFFFFFFu;
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -1116,8 +1160,8 @@ public:
     }
 
     void RunFrame() override {
-        sync_from_shm();
         poll_openvr_events();
+        sync_from_shm(true);
         if (m_hmdAdded && !m_shmWatchRunning.load(std::memory_order_acquire)) {
             start_shm_watch_thread();
         }
@@ -1151,8 +1195,47 @@ private:
                     VrIpcSceneAppPayload p{ 0u, 0u };
                     m_ipc->send(VrIpcMsgType::SceneAppChanged, &p, sizeof(p));
                 }
+            } else if (ev.eventType == vr::VREvent_TrackedDeviceActivated ||
+                       ev.eventType == vr::VREvent_TrackedDeviceDeactivated ||
+                       ev.eventType == vr::VREvent_TrackedDeviceRoleChanged) {
+                m_forceExtCtrlScan = true;
             }
         }
+    }
+
+    uint32_t count_external_connected_controllers() const {
+        auto* host = vr::VRServerDriverHost();
+        auto* props = vr::VRProperties();
+        if (!host || !props) return 0u;
+        vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
+        host->GetRawTrackedDevicePoses(0.0f, poses, vr::k_unMaxTrackedDeviceCount);
+        const uint32_t ownLeftId = m_ctrlLeft ? m_ctrlLeft->object_id() : vr::k_unTrackedDeviceIndexInvalid;
+        const uint32_t ownRightId = m_ctrlRight ? m_ctrlRight->object_id() : vr::k_unTrackedDeviceIndexInvalid;
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < vr::k_unMaxTrackedDeviceCount; ++i) {
+            if (i == ownLeftId || i == ownRightId) continue;
+            if (!poses[i].bDeviceIsConnected) continue;
+            const vr::PropertyContainerHandle_t pc = props->TrackedDeviceToPropertyContainer(i);
+            if (pc == vr::k_ulInvalidPropertyContainer) continue;
+            vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+            const int32_t devClass = props->GetInt32Property(pc, vr::Prop_DeviceClass_Int32, &err);
+            if (err != vr::TrackedProp_Success || devClass != static_cast<int32_t>(vr::TrackedDeviceClass_Controller)) {
+                continue;
+            }
+            vr::ETrackedPropertyError serErr = vr::TrackedProp_Success;
+            const std::string serial = props->GetStringProperty(pc, vr::Prop_SerialNumber_String, &serErr);
+            if (serErr == vr::TrackedProp_Success &&
+                (serial == kCtrlLeftSerial || serial == kCtrlRightSerial)) {
+                continue;
+            }
+            vr::ETrackedPropertyError roleErr = vr::TrackedProp_Success;
+            const int32_t roleHint = props->GetInt32Property(pc, vr::Prop_ControllerRoleHint_Int32, &roleErr);
+            if (roleErr == vr::TrackedProp_Success && roleHint == static_cast<int32_t>(vr::TrackedControllerRole_OptOut)) {
+                continue;
+            }
+            ++count;
+        }
+        return count;
     }
     void start_shm_watch_thread() {
         bool expected = false;
@@ -1178,8 +1261,9 @@ private:
                                 m_hmd->update_from_shm(slot);
                             }
                             if (m_ctrlsAdded) {
-                                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], connected, danceLock || !connected);
-                                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], connected, danceLock || !connected);
+                                const bool ctrlActive = connected && m_virtualCtrlsActive.load(std::memory_order_acquire);
+                                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], ctrlActive, danceLock || !ctrlActive);
+                                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], ctrlActive, danceLock || !ctrlActive);
                             }
                         }
                     }
@@ -1198,27 +1282,46 @@ private:
         m_shmWatchRunning.store(false, std::memory_order_release);
     }
 
-    void sync_from_shm() {
+    void sync_from_shm(bool allowExternalScan) {
         std::lock_guard<std::mutex> lk(m_syncMtx);
         VrStateSlot slot{};
         if (!m_shmReader.read_latest(slot)) {
             return;
         }
+        const uint64_t nowNs = vr_monotonic_now_ns();
+        if (allowExternalScan && (m_forceExtCtrlScan || !m_initialExtScanDone || (nowNs - m_lastExtScanNs) >= 250000000ULL)) {
+            m_lastExternalCtrlCount = count_external_connected_controllers();
+            m_lastExtScanNs = nowNs;
+            m_initialExtScanDone = true;
+            m_forceExtCtrlScan = false;
+            if (m_lastExternalCtrlCount > 0u) {
+                m_lastExternalCtrlSeenNs = nowNs;
+            }
+        }
         const bool connected = (slot.sessionFlags.hmdConnected != 0u);
         const bool danceLock = (slot.sessionFlags.danceLockActive != 0u);
+        const VrVirtualCtrlMode ctrlMode = vr_virtual_ctrl_mode_from_slot(slot);
+        const bool wantVirtualCtrls = vr_should_enable_virtual_controllers(
+            ctrlMode, connected, m_lastExternalCtrlCount, m_initialExtScanDone, nowNs, m_lastExternalCtrlSeenNs);
+        const bool prevVirtualCtrls = m_virtualCtrlsActive.exchange(wantVirtualCtrls, std::memory_order_acq_rel);
+
         if (connected) {
             if (!m_hmdAdded && m_hmd && vr::VRServerDriverHost()) {
                 m_hmd->apply_tier_from_shm(slot);
                 if (vr::VRServerDriverHost()->TrackedDeviceAdded(
                         kHmdSerial, vr::TrackedDeviceClass_HMD, m_hmd.get())) {
                     m_hmdAdded = true;
-                    if (m_ipc && m_ipc->ensure_connected() && m_lastScenePid != 0u) {
-                        VrIpcSceneAppPayload p{ m_lastScenePid, 0u };
-                        m_ipc->send(VrIpcMsgType::SceneAppChanged, &p, sizeof(p));
+                    if (m_ipc && m_ipc->ensure_connected()) {
+                        if (m_lastScenePid != 0u) {
+                            VrIpcSceneAppPayload p{ m_lastScenePid, 0u };
+                            m_ipc->send(VrIpcMsgType::SceneAppChanged, &p, sizeof(p));
+                        }
+                        m_lastReportedExtCount = 0xFFFFFFFFu;
+                        m_lastReportedVirtualActive = 0xFFFFFFFFu;
                     }
                 }
             }
-            if (m_hmdAdded && !m_ctrlsAdded && vr::VRServerDriverHost()) {
+            if (m_hmdAdded && !m_ctrlsAdded && wantVirtualCtrls && vr::VRServerDriverHost()) {
                 const bool lOk = m_ctrlLeft && vr::VRServerDriverHost()->TrackedDeviceAdded(
                     kCtrlLeftSerial, vr::TrackedDeviceClass_Controller, m_ctrlLeft.get());
                 const bool rOk = m_ctrlRight && vr::VRServerDriverHost()->TrackedDeviceAdded(
@@ -1229,14 +1332,51 @@ private:
                 m_hmd->update_from_shm(slot);
             }
             if (m_ctrlsAdded) {
-                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], true, danceLock);
-                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], true, danceLock);
+                if (m_ctrlLeft) {
+                    m_ctrlLeft->set_role_hint(!wantVirtualCtrls);
+                    m_ctrlLeft->update_from_shm(slot.controllers[0], wantVirtualCtrls, danceLock || !wantVirtualCtrls);
+                }
+                if (m_ctrlRight) {
+                    m_ctrlRight->set_role_hint(!wantVirtualCtrls);
+                    m_ctrlRight->update_from_shm(slot.controllers[1], wantVirtualCtrls, danceLock || !wantVirtualCtrls);
+                }
             }
         } else if (m_hmdAdded && m_hmd && m_hmd->is_activated()) {
             m_hmd->update_from_shm(slot);
             if (m_ctrlsAdded) {
-                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], false, true);
-                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], false, true);
+                if (m_ctrlLeft) {
+                    m_ctrlLeft->set_role_hint(true);
+                    m_ctrlLeft->update_from_shm(slot.controllers[0], false, true);
+                }
+                if (m_ctrlRight) {
+                    m_ctrlRight->set_role_hint(true);
+                    m_ctrlRight->update_from_shm(slot.controllers[1], false, true);
+                }
+            }
+        }
+
+        const uint32_t virtActiveU32 = wantVirtualCtrls ? 1u : 0u;
+        if (m_initialExtScanDone &&
+            (prevVirtualCtrls != wantVirtualCtrls ||
+             m_lastReportedExtCount != m_lastExternalCtrlCount ||
+             m_lastReportedVirtualActive != virtActiveU32)) {
+            if (vr::VRDriverLog() && (prevVirtualCtrls != wantVirtualCtrls || m_lastReportedExtCount != m_lastExternalCtrlCount)) {
+                char msg[160]{};
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "[desk2xr] ctrl fallback mode=%u extCount=%u virtualActive=%u ctrlsAdded=%u\n",
+                    static_cast<unsigned>(ctrlMode),
+                    m_lastExternalCtrlCount,
+                    virtActiveU32,
+                    m_ctrlsAdded ? 1u : 0u);
+                vr::VRDriverLog()->Log(msg);
+            }
+            if (m_ipc && m_ipc->ensure_connected()) {
+                VrIpcControllerStatusPayload cs{ m_lastExternalCtrlCount, virtActiveU32 };
+                if (m_ipc->send(VrIpcMsgType::ControllerStatus, &cs, sizeof(cs))) {
+                    m_lastReportedExtCount = m_lastExternalCtrlCount;
+                    m_lastReportedVirtualActive = virtActiveU32;
+                }
             }
         }
     }
@@ -1252,6 +1392,14 @@ private:
     std::unique_ptr<Desk2XRControllerDriver> m_ctrlRight;
     bool m_hmdAdded = false;
     bool m_ctrlsAdded = false;
+    std::atomic<bool> m_virtualCtrlsActive{ false };
+    bool m_initialExtScanDone = false;
+    bool m_forceExtCtrlScan = true;
+    uint64_t m_lastExtScanNs = 0ULL;
+    uint64_t m_lastExternalCtrlSeenNs = 0ULL;
+    uint32_t m_lastExternalCtrlCount = 0u;
+    uint32_t m_lastReportedExtCount = 0xFFFFFFFFu;
+    uint32_t m_lastReportedVirtualActive = 0xFFFFFFFFu;
     uint32_t m_lastScenePid = 0u;
 };
 
