@@ -963,27 +963,27 @@ internal class FullSpaceVrHandInputMapper(
             outRawQuat = qSlerp(rawQuat1to1, rawPinchQuat, smAimBlend)
         }
 
-        val ptrBlend = if (!blockIndex && !nonIndexActive) smAimBlend else 0f
-        val outThumbTuck = lerpF(thumbTuckDeg, POINT_THUMB_TUCK_DEG, ptrBlend)
-        val outThumbOppose = lerpF(thumbOpposeDeg, POINT_THUMB_OPPOSE_DEG, ptrBlend)
-        val outThumbCurl1 = lerpF(thumbCurl1Deg, POINT_THUMB_CURL1_DEG, ptrBlend)
-        val outThumbCurl2 = lerpF(thumbCurl2Deg, POINT_THUMB_CURL2_DEG, ptrBlend)
-        val outIdxMcp = lerpF(idxMcp, 0f, ptrBlend)
-        val outIdxPip = lerpF(idxPip, 0f, ptrBlend)
-        val outIdxDip = lerpF(idxDip, 0f, ptrBlend)
-        val outMidMcp = lerpF(midMcp, maxOf(midMcp, POINT_MID_MCP_DEG), ptrBlend)
-        val outMidPip = lerpF(midPip, maxOf(midPip, POINT_MID_PIP_DEG), ptrBlend)
-        val outMidDip = lerpF(midDip, maxOf(midDip, POINT_MID_DIP_DEG), ptrBlend)
-        val outRngMcp = lerpF(rngMcp, maxOf(rngMcp, POINT_RNG_MCP_DEG), ptrBlend)
-        val outRngPip = lerpF(rngPip, maxOf(rngPip, POINT_RNG_PIP_DEG), ptrBlend)
-        val outRngDip = lerpF(rngDip, maxOf(rngDip, POINT_RNG_DIP_DEG), ptrBlend)
-        val outPnkMcp = lerpF(pnkMcp, maxOf(pnkMcp, POINT_PNK_MCP_DEG), ptrBlend)
-        val outPnkPip = lerpF(pnkPip, maxOf(pnkPip, POINT_PNK_PIP_DEG), ptrBlend)
-        val outPnkDip = lerpF(pnkDip, maxOf(pnkDip, POINT_PNK_DIP_DEG), ptrBlend)
-        val outSplay0 = lerpF(smAngles[16], POINT_INDEX_SPLAY_DEG, ptrBlend)
-        val outSplay1 = lerpF(smAngles[17], 0f, ptrBlend)
-        val outSplay2 = lerpF(smAngles[18], 0f, ptrBlend)
-        val outSplay3 = lerpF(smAngles[19], 0f, ptrBlend)
+        val aimSuppressBlend = if (!blockIndex && !nonIndexActive) smAimBlend else 0f
+        val outThumbTuck = thumbTuckDeg
+        val outThumbOppose = thumbOpposeDeg
+        val outThumbCurl1 = thumbCurl1Deg
+        val outThumbCurl2 = thumbCurl2Deg
+        val outIdxMcp = idxMcp
+        val outIdxPip = idxPip
+        val outIdxDip = idxDip
+        val outMidMcp = midMcp
+        val outMidPip = midPip
+        val outMidDip = midDip
+        val outRngMcp = rngMcp
+        val outRngPip = rngPip
+        val outRngDip = rngDip
+        val outPnkMcp = pnkMcp
+        val outPnkPip = pnkPip
+        val outPnkDip = pnkDip
+        val outSplay0 = smAngles[16]
+        val outSplay1 = smAngles[17]
+        val outSplay2 = smAngles[18]
+        val outSplay3 = smAngles[19]
 
         // Clean controller triggers/grips driven by pinch and real finger curl (suppress accidental grabs while pointing or using non-index gestures).
         val triggerVal: Float
@@ -1024,13 +1024,13 @@ internal class FullSpaceVrHandInputMapper(
             outStickX = 0f
             outStickY = 0f
             val rawTriggerVal = if (isPinching) 1.0f else ((idxMcp + idxPip - 55f) / 110f).coerceIn(0f, 0.65f)
-            triggerVal = if (isPinching) 1.0f else lerpF(rawTriggerVal, 0f, ptrBlend)
+            triggerVal = if (isPinching) 1.0f else lerpF(rawTriggerVal, 0f, aimSuppressBlend)
             val rawGripVal = if (avgLower3Curl > 55f) {
                 ((avgLower3Curl - 40f) / 45f).coerceIn(0f, 1f)
             } else {
                 0f
             }
-            gripVal = lerpF(rawGripVal, 0f, ptrBlend)
+            gripVal = lerpF(rawGripVal, 0f, aimSuppressBlend)
             if (!blockIndex) {
                 if (isPinching) {
                     buttonsMask = buttonsMask or BTN_TRIGGER_CLICK or BTN_TRIGGER_TOUCH
