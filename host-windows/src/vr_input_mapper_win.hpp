@@ -25,7 +25,13 @@ public:
         m_rightStickX = 0.0f;
         m_mouseTurnX = 0.0f;
         m_mouseTurnExpireMs = 0ULL;
-        m_kbMouseSuppressUntilMs = 0ULL;
+        m_mouseScrollY = 0.0f;
+        m_mouseScrollExpireMs = 0ULL;
+        m_mouseLeftDown = false;
+        m_mouseRightDown = false;
+        m_mouseGripHeld = false;
+        m_kbMouseSuppressUntilMs[0] = 0ULL;
+        m_kbMouseSuppressUntilMs[1] = 0ULL;
         m_leftBPulseUntilMs = 0ULL;
         m_leftBDoubleTapStartMs = 0ULL;
         m_leftBDoubleTapPhase = 0u;
@@ -69,6 +75,9 @@ public:
             m_leftBDoubleTapPhase = 0u;
             m_leftAPulseUntilMs = 0ULL;
             m_leftTrigPulseUntilMs = 0ULL;
+            m_mouseLeftDown = false;
+            m_mouseRightDown = false;
+            m_mouseGripHeld = false;
             m_pressedVks.erase('R');
             m_pressedVks.erase('C');
             m_pressedVks.erase('Z');
@@ -95,16 +104,55 @@ public:
             : 0.0f;
         m_mouseTurnExpireMs = (std::fabs(m_mouseTurnX) > 1e-4f) ? (nowMs + 65ULL) : 0ULL;
         if (dx != 0) {
-            m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
+            m_kbMouseSuppressUntilMs[1] = nowMs + kKbMouseSuppressCooldownMs;
         }
         return true;
     }
 
-    bool is_kb_mouse_hand_suppressed(uint64_t nowMs) const noexcept {
-        for (uint16_t vk : m_pressedVks) {
-            if (is_hand_suppress_vk_for_profile(vk, m_genericProfile)) return true;
+    bool on_mouse_wheel(int16_t wheelSteps, uint64_t nowMs) noexcept {
+        if (!m_vrFocused || m_danceLock || wheelSteps == 0) {
+            return false;
         }
-        return (m_kbMouseSuppressUntilMs != 0ULL && nowMs > 0ULL && nowMs < m_kbMouseSuppressUntilMs);
+        m_mouseScrollY = std::clamp(static_cast<float>(wheelSteps) * 0.85f, -1.0f, 1.0f);
+        m_mouseScrollExpireMs = nowMs + 110ULL;
+        return true;
+    }
+
+    bool on_mouse_buttons(uint8_t btnMask, uint64_t nowMs) noexcept {
+        (void)nowMs;
+        if (!m_vrFocused || m_danceLock || m_genericProfile) {
+            m_mouseLeftDown = false;
+            m_mouseRightDown = false;
+            m_mouseGripHeld = false;
+            return false;
+        }
+        const bool nextLeft = (btnMask & 0x01u) != 0u;
+        const bool nextRight = (btnMask & 0x02u) != 0u;
+        if (nextRight && !m_mouseRightDown) {
+            m_mouseGripHeld = !m_mouseGripHeld;
+        }
+        m_mouseRightDown = nextRight;
+        m_mouseLeftDown = nextLeft;
+        return true;
+    }
+
+    bool is_mouse_right_hand_active() const noexcept {
+        return m_vrFocused && !m_danceLock && !m_genericProfile && (m_mouseGripHeld || m_mouseLeftDown);
+    }
+
+    bool is_mouse_grip_held() const noexcept { return m_mouseGripHeld; }
+    bool is_mouse_left_down() const noexcept { return m_mouseLeftDown; }
+
+    bool is_kb_mouse_hand_suppressed_side(int side, uint64_t nowMs) const noexcept {
+        if (side != 0 && side != 1) return false;
+        for (uint16_t vk : m_pressedVks) {
+            if (is_hand_suppress_vk_for_side(vk, side, m_genericProfile)) return true;
+        }
+        return (m_kbMouseSuppressUntilMs[side] != 0ULL && nowMs > 0ULL && nowMs < m_kbMouseSuppressUntilMs[side]);
+    }
+
+    bool is_kb_mouse_hand_suppressed(uint64_t nowMs) const noexcept {
+        return is_kb_mouse_hand_suppressed_side(0, nowMs) || is_kb_mouse_hand_suppressed_side(1, nowMs);
     }
 
     bool expire_mouse_turn(uint64_t nowMs) noexcept {
@@ -123,9 +171,16 @@ public:
             m_mouseTurnExpireMs = 0ULL;
             expired = true;
         }
-        if (m_kbMouseSuppressUntilMs != 0ULL && nowMs >= m_kbMouseSuppressUntilMs) {
-            m_kbMouseSuppressUntilMs = 0ULL;
+        if (m_mouseScrollExpireMs != 0ULL && nowMs >= m_mouseScrollExpireMs) {
+            m_mouseScrollY = 0.0f;
+            m_mouseScrollExpireMs = 0ULL;
             expired = true;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (m_kbMouseSuppressUntilMs[s] != 0ULL && nowMs >= m_kbMouseSuppressUntilMs[s]) {
+                m_kbMouseSuppressUntilMs[s] = 0ULL;
+                expired = true;
+            }
         }
         if (m_leftBPulseUntilMs != 0ULL && nowMs >= m_leftBPulseUntilMs) {
             m_leftBPulseUntilMs = 0ULL;
@@ -166,17 +221,18 @@ public:
         const uint64_t baseMs = (nowMs > 0ULL) ? nowMs : 1ULL;
         if (down) {
             m_pressedVks.insert(vk);
-            if (is_hand_suppress_vk_for_profile(vk, m_genericProfile)) {
+            const int supSide = hand_suppress_side_for_profile(vk, m_genericProfile);
+            if (supSide >= 0) {
                 if (nowMs > 0ULL) {
-                    m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
+                    m_kbMouseSuppressUntilMs[supSide] = nowMs + kKbMouseSuppressCooldownMs;
                 }
             } else if (vk == 0x1B || vk == 0x09 || vk == 'R') {
-                bool anyHeld = false;
+                bool anyLeftHeld = false;
                 for (uint16_t heldVk : m_pressedVks) {
-                    if (is_hand_suppress_vk_for_profile(heldVk, m_genericProfile)) { anyHeld = true; break; }
+                    if (is_hand_suppress_vk_for_side(heldVk, 0, m_genericProfile)) { anyLeftHeld = true; break; }
                 }
-                if (!anyHeld) {
-                    m_kbMouseSuppressUntilMs = 0ULL;
+                if (!anyLeftHeld) {
+                    m_kbMouseSuppressUntilMs[0] = 0ULL;
                 }
             }
             if (!wasDown) {
@@ -199,11 +255,13 @@ public:
                     // Action Menu select / confirm (Left Trigger pull + click)
                     m_leftTrigPulseUntilMs = baseMs + 150ULL;
                 } else if (vk == 'M' || vk == 'V') {
-                    // Host mic mute toggle callback; Left A pulse only in VRChat profile.
+                    // VRChat profile: Left A tap only so Desk2XR host mic mute does not phase-invert VRChat's mute state.
+                    // Generic PCVR profile: toggle Desk2XR host VR mic mute callback.
                     if (!m_genericProfile) {
                         m_leftAPulseUntilMs = baseMs + 150ULL;
+                    } else if (outMicMuteToggled) {
+                        *outMicMuteToggled = true;
                     }
-                    if (outMicMuteToggled) *outMicMuteToggled = true;
                 } else if (!m_genericProfile && vk == 'C') {
                     m_postureOffsetM = (std::fabs(m_postureOffsetM + 0.45f) < 0.05f) ? 0.0f : -0.45f;
                 } else if (!m_genericProfile && vk == 'Z') {
@@ -215,8 +273,9 @@ public:
             }
         } else {
             m_pressedVks.erase(vk);
-            if (is_hand_suppress_vk_for_profile(vk, m_genericProfile) && nowMs > 0ULL) {
-                m_kbMouseSuppressUntilMs = nowMs + kKbMouseSuppressCooldownMs;
+            const int supSide = hand_suppress_side_for_profile(vk, m_genericProfile);
+            if (supSide >= 0 && nowMs > 0ULL) {
+                m_kbMouseSuppressUntilMs[supSide] = nowMs + kKbMouseSuppressCooldownMs;
             }
         }
         recompute_outputs();
@@ -225,7 +284,7 @@ public:
 
     // Merges WASD axes/buttons into the controller state array.
     // Under dance lock, zeroes ALL buttons/axes/triggers/grips while preserving poses and 26-joint bones.
-    void apply_to_controllers(VrControllerState ctrls[2], bool danceLock, uint64_t nowMs = 0ULL) const noexcept {
+    void apply_to_controllers(VrControllerState ctrls[2], bool danceLock, uint64_t nowMs = 0ULL, const float* hmdPose7 = nullptr) const noexcept {
         if (!ctrls) return;
         if (nowMs > 0ULL) {
             tick_timers(nowMs);
@@ -240,25 +299,35 @@ public:
             }
             m_appliedLeftStick = false;
             m_appliedRightStick = false;
+            m_appliedRightStickY = false;
             m_appliedLeftButtons = 0u;
             m_appliedRightButtons = 0u;
             m_appliedLeftTrig = false;
+            m_appliedMouseRightTrig = false;
+            m_appliedMouseRightGrip = false;
             return;
         }
         if (!m_vrFocused) {
             return;
         }
-        if (is_kb_mouse_hand_suppressed(nowMs)) {
-            for (int i = 0; i < 2; ++i) {
-                ctrls[i].valid = 0u;
-                ctrls[i].handConfidence = 0.0f;
-                ctrls[i].bonesValid &= ~kVrBoneFlagFingerAngles;
-                ctrls[i].triggerVal = 0.0f;
-                ctrls[i].gripVal = 0.0f;
-                ctrls[i].buttonsMask =
-                    (ctrls[i].buttonsMask & (kVrBtnA | kVrBtnB | kVrBtnThumbstickClick | kVrBtnSystem | kVrBtnMenu)) |
-                    kVrBtnTouchValid | kVrBtnThumbTouch;
+        const bool mouseRightActive = is_mouse_right_hand_active();
+        for (int i = 0; i < 2; ++i) {
+            if (!is_kb_mouse_hand_suppressed_side(i, nowMs)) {
+                continue;
             }
+            const bool handHoldingGrip = (ctrls[i].valid != 0u) &&
+                (((ctrls[i].buttonsMask & kVrBtnGripClick) != 0u) || ctrls[i].gripVal >= 0.75f);
+            if (handHoldingGrip || (i == 1 && mouseRightActive)) {
+                continue;
+            }
+            ctrls[i].valid = 0u;
+            ctrls[i].handConfidence = 0.0f;
+            ctrls[i].bonesValid &= ~kVrBoneFlagFingerAngles;
+            ctrls[i].triggerVal = 0.0f;
+            ctrls[i].gripVal = 0.0f;
+            ctrls[i].buttonsMask =
+                (ctrls[i].buttonsMask & (kVrBtnA | kVrBtnB | kVrBtnThumbstickClick | kVrBtnSystem | kVrBtnMenu)) |
+                kVrBtnTouchValid | kVrBtnThumbTouch;
         }
         const bool leftActive = (std::fabs(m_leftStickX) > 1e-4f || std::fabs(m_leftStickY) > 1e-4f);
         if (leftActive) {
@@ -281,6 +350,14 @@ public:
             m_appliedRightStick = false;
         }
 
+        if (std::fabs(m_mouseScrollY) > 1e-4f) {
+            ctrls[1].thumbstick[1] = std::clamp(m_mouseScrollY, -1.0f, 1.0f);
+            m_appliedRightStickY = true;
+        } else if (m_appliedRightStickY) {
+            ctrls[1].thumbstick[1] = 0.0f;
+            m_appliedRightStickY = false;
+        }
+
         uint32_t effLeftButtons = m_leftButtons;
         if (m_leftBPulseUntilMs != 0ULL || m_leftBDoubleTapPhase == 1u || m_leftBDoubleTapPhase == 3u) {
             effLeftButtons |= kVrBtnB;
@@ -299,12 +376,58 @@ public:
         ctrls[1].buttonsMask = (ctrls[1].buttonsMask & ~m_appliedRightButtons) | m_rightButtons;
         m_appliedLeftButtons = effLeftButtons;
         m_appliedRightButtons = m_rightButtons;
+
+        // VRChat desktop-style mouse Grab/Use/Drop overlay on right controller (after suppression guard).
+        if (!m_genericProfile) {
+            if (m_mouseGripHeld) {
+                ctrls[1].gripVal = std::max(ctrls[1].gripVal, 1.0f);
+                ctrls[1].buttonsMask |= (kVrBtnGripClick | kVrBtnGripTouch | kVrBtnTouchValid);
+                m_appliedMouseRightGrip = true;
+            } else if (m_appliedMouseRightGrip) {
+                if (ctrls[1].valid == 0u) {
+                    ctrls[1].gripVal = 0.0f;
+                    ctrls[1].buttonsMask &= ~(kVrBtnGripClick | kVrBtnGripTouch);
+                }
+                m_appliedMouseRightGrip = false;
+            }
+            if (m_mouseLeftDown) {
+                ctrls[1].triggerVal = std::max(ctrls[1].triggerVal, 1.0f);
+                ctrls[1].buttonsMask |= (kVrBtnTriggerClick | kVrBtnTriggerTouch | kVrBtnTouchValid);
+                m_appliedMouseRightTrig = true;
+            } else if (m_appliedMouseRightTrig) {
+                if (ctrls[1].valid == 0u) {
+                    ctrls[1].triggerVal = 0.0f;
+                    ctrls[1].buttonsMask &= ~(kVrBtnTriggerClick | kVrBtnTriggerTouch);
+                }
+                m_appliedMouseRightTrig = false;
+            }
+            if (mouseRightActive && ctrls[1].valid == 0u && hmdPose7 != nullptr) {
+                const VrVec3 hmdPos{ hmdPose7[0], hmdPose7[1], hmdPose7[2] };
+                const VrQuat hmdQuat = vr_quat_normalize({ hmdPose7[3], hmdPose7[4], hmdPose7[5], hmdPose7[6] });
+                const VrVec3 fwd = vr_quat_rotate(hmdQuat, { 0.0f, 0.0f, -1.0f });
+                const VrVec3 right = vr_quat_rotate(hmdQuat, { 1.0f, 0.0f, 0.0f });
+                const VrVec3 up = vr_quat_rotate(hmdQuat, { 0.0f, 1.0f, 0.0f });
+                const VrVec3 pos{
+                    hmdPos.x + fwd.x * 0.42f + right.x * 0.10f - up.x * 0.14f,
+                    std::max(0.08f, hmdPos.y + fwd.y * 0.42f + right.y * 0.10f - up.y * 0.14f),
+                    hmdPos.z + fwd.z * 0.42f + right.z * 0.10f - up.z * 0.14f
+                };
+                const VrQuat rawQuat = vr_quat_normalize(vr_quat_mul(hmdQuat, vr_quat_conj(vr_touch_tip_offset())));
+                ctrls[1].aimPose[0] = pos.x; ctrls[1].aimPose[1] = pos.y; ctrls[1].aimPose[2] = pos.z;
+                ctrls[1].aimPose[3] = rawQuat.x; ctrls[1].aimPose[4] = rawQuat.y; ctrls[1].aimPose[5] = rawQuat.z; ctrls[1].aimPose[6] = rawQuat.w;
+                ctrls[1].gripPose[0] = pos.x; ctrls[1].gripPose[1] = pos.y; ctrls[1].gripPose[2] = pos.z;
+                ctrls[1].gripPose[3] = rawQuat.x; ctrls[1].gripPose[4] = rawQuat.y; ctrls[1].gripPose[5] = rawQuat.z; ctrls[1].gripPose[6] = rawQuat.w;
+                ctrls[1].valid = 1u;
+                ctrls[1].handConfidence = 0.85f;
+                ctrls[1].bonesValid |= kVrBoneFlagRawPose;
+            }
+        }
     }
 
 private:
     static constexpr uint64_t kKbMouseSuppressCooldownMs = 120ULL;
 
-    static bool is_hand_suppress_vk_for_profile(uint16_t vk, bool generic) noexcept {
+    static int hand_suppress_side_for_profile(uint16_t vk, bool generic) noexcept {
         switch (vk) {
         case 'W': case 'A': case 'S': case 'D':
         case 'Q': case 'E':
@@ -313,14 +436,23 @@ private:
         case 0xA0: // VK_LSHIFT
         case 0xA1: // VK_RSHIFT
         case 0x20: // VK_SPACE
+            return 0;
+        case 'C': case 'Z':
+            return generic ? -1 : 0;
         case 0x25: // VK_LEFT
         case 0x27: // VK_RIGHT
-            return true;
-        case 'C': case 'Z':
-            return !generic;
+            return 1;
         default:
-            return false;
+            return -1;
         }
+    }
+
+    static bool is_hand_suppress_vk_for_side(uint16_t vk, int side, bool generic) noexcept {
+        return hand_suppress_side_for_profile(vk, generic) == side;
+    }
+
+    static bool is_hand_suppress_vk_for_profile(uint16_t vk, bool generic) noexcept {
+        return hand_suppress_side_for_profile(vk, generic) >= 0;
     }
 
     static bool is_mapped_vk_for_profile(uint16_t vk, bool generic) noexcept {
@@ -374,9 +506,10 @@ private:
 
         uint32_t lb = 0u;
         uint32_t rb = 0u;
-        if (sprinting)                    lb |= kVrBtnThumbstickClick; // Shift = sprint (for titles binding L3)
-        if (!m_genericProfile && held('R')) lb |= kVrBtnB;             // R held = keep Left B held past 650ms pulse
-        if (held(0x20))                   rb |= kVrBtnA;               // Space = jump
+        if (sprinting)                                  lb |= kVrBtnThumbstickClick; // Shift = sprint (for titles binding L3)
+        if (!m_genericProfile && held('R'))             lb |= kVrBtnB;               // R held = keep Left B held past 650ms pulse
+        if (!m_genericProfile && (held('V') || held('M'))) lb |= kVrBtnA;            // V/M held = sustained PTT in VRChat profile
+        if (held(0x20))                                 rb |= kVrBtnA;               // Space = jump
         m_leftButtons = lb;
         m_rightButtons = rb;
     }
@@ -390,7 +523,9 @@ private:
     float m_rightStickX = 0.0f;
     mutable float m_mouseTurnX = 0.0f;
     mutable uint64_t m_mouseTurnExpireMs = 0ULL;
-    mutable uint64_t m_kbMouseSuppressUntilMs = 0ULL;
+    mutable float m_mouseScrollY = 0.0f;
+    mutable uint64_t m_mouseScrollExpireMs = 0ULL;
+    mutable uint64_t m_kbMouseSuppressUntilMs[2] = { 0ULL, 0ULL };
     mutable uint64_t m_leftBPulseUntilMs = 0ULL;
     mutable uint64_t m_leftBDoubleTapStartMs = 0ULL;
     mutable uint8_t m_leftBDoubleTapPhase = 0u;
@@ -401,7 +536,13 @@ private:
     uint32_t m_rightButtons = 0u;
     mutable bool m_appliedLeftStick = false;
     mutable bool m_appliedRightStick = false;
+    mutable bool m_appliedRightStickY = false;
     mutable bool m_appliedLeftTrig = false;
+    mutable bool m_appliedMouseRightTrig = false;
+    mutable bool m_appliedMouseRightGrip = false;
+    bool m_mouseLeftDown = false;
+    bool m_mouseRightDown = false;
+    bool m_mouseGripHeld = false;
     mutable uint32_t m_appliedLeftButtons = 0u;
     mutable uint32_t m_appliedRightButtons = 0u;
 };

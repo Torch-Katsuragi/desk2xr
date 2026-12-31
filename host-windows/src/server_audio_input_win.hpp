@@ -145,7 +145,20 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                                         VrTurnImpulseWirePayload tp{};
                                         std::memcpy(&tp, plain.data(), sizeof(tp));
                                         if (tp.magic == kVrTurnImpulseMagic) {
-                                            m_vrHost.on_pc_turn_delta_for_vr(tp.dx, tp.dy);
+                                            if ((tp.flags & kVrMouseFlagHasButtons) != 0u) {
+                                                const uint8_t bm = static_cast<uint8_t>((tp.flags >> 1) & 0x07u);
+                                                m_vrHost.on_pc_mouse_buttons_for_vr(bm);
+                                            }
+                                            if ((tp.flags & kVrMouseFlagHasWheel) != 0u) {
+                                                if (tp.dy != 0) {
+                                                    m_vrHost.on_pc_mouse_wheel_for_vr(tp.dy);
+                                                }
+                                                if (tp.dx != 0) {
+                                                    m_vrHost.on_pc_turn_delta_for_vr(tp.dx, 0);
+                                                }
+                                            } else if (tp.dx != 0 || tp.dy != 0) {
+                                                m_vrHost.on_pc_turn_delta_for_vr(tp.dx, tp.dy);
+                                            }
                                         }
                                     }
                                 }

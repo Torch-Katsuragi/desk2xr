@@ -412,6 +412,14 @@ object MonitorControlPrefs {
     private const val KEY_PCVR_VIRTUAL_CTRL_MODE = "pcvr_virtual_ctrl_mode"
     private const val KEY_PCVR_INPUT_PROFILE = "pcvr_input_profile"
     private const val KEY_PCVR_RIGHT_TURN_MODE = "pcvr_right_turn_mode"
+    private const val KEY_PCVR_FOV_FIT_MODE = "pcvr_fov_fit_mode_v3"
+    private const val KEY_CACHED_OPTICS_FP = "pcvr_cached_optics_fp"
+    private const val KEY_CACHED_OPTICS_TAN_H = "pcvr_cached_optics_tan_h"
+    private const val KEY_CACHED_OPTICS_TAN_U = "pcvr_cached_optics_tan_u"
+    private const val KEY_CACHED_OPTICS_TAN_D = "pcvr_cached_optics_tan_d"
+    private const val KEY_CACHED_OPTICS_IPD = "pcvr_cached_optics_ipd"
+    private const val KEY_CACHED_OPTICS_H_DEG = "pcvr_cached_optics_h_deg"
+    private const val KEY_CACHED_OPTICS_V_DEG = "pcvr_cached_optics_v_deg"
 
     const val PCVR_TIER_LIGHT = 0
     const val PCVR_TIER_STANDARD = 1
@@ -437,6 +445,10 @@ object MonitorControlPrefs {
     const val PCVR_RIGHT_TURN_FOLLOW_PROFILE = 0
     const val PCVR_RIGHT_TURN_STICK_X = 1
     const val PCVR_RIGHT_TURN_HMD_YAW = 2
+
+    const val PCVR_FOV_FIT_PUSH_FRAME = 0
+    const val PCVR_FOV_FIT_DIRECT_100 = 1
+    const val PCVR_FOV_FIT_WIDE_FISHEYE = 2
 
     fun isExperimentalPcvrEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_EXPERIMENTAL_PCVR_ENABLED, false)
@@ -518,6 +530,53 @@ object MonitorControlPrefs {
         prefs(context).edit().putInt(KEY_PCVR_RIGHT_TURN_MODE, mode.coerceIn(0, 2)).apply()
     }
 
+    fun getPcvrFovFitMode(context: Context): Int =
+        prefs(context).getInt(KEY_PCVR_FOV_FIT_MODE, PCVR_FOV_FIT_PUSH_FRAME).coerceIn(0, 2)
+
+    fun setPcvrFovFitMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PCVR_FOV_FIT_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    private fun currentOpticsFingerprint(): String = "${android.os.Build.DEVICE}|${android.os.Build.MODEL}|v2"
+
+    internal fun getCachedDeviceOptics(context: Context): VrDeviceOptics? {
+        val p = prefs(context)
+        if (p.getString(KEY_CACHED_OPTICS_FP, null) != currentOpticsFingerprint()) return null
+        val th = p.getFloat(KEY_CACHED_OPTICS_TAN_H, 0f)
+        val tu = p.getFloat(KEY_CACHED_OPTICS_TAN_U, 0f)
+        val td = p.getFloat(KEY_CACHED_OPTICS_TAN_D, 0f)
+        if (!th.isFinite() || !tu.isFinite() || !td.isFinite() ||
+            th < 0.15f || tu < 0.15f || td < 0.15f
+        ) return null
+        val ipd = p.getFloat(KEY_CACHED_OPTICS_IPD, VrOpticsCalibration.DEFAULT_IPD_M)
+            .takeIf { it.isFinite() && it in 0.045f..0.085f } ?: VrOpticsCalibration.DEFAULT_IPD_M
+        val hDeg = p.getFloat(KEY_CACHED_OPTICS_H_DEG, 0f)
+        val vDeg = p.getFloat(KEY_CACHED_OPTICS_V_DEG, 0f)
+        return VrDeviceOptics(
+            valid = true,
+            tanHalfH = th,
+            tanUp = tu,
+            tanDown = td,
+            ipdMeters = ipd,
+            overscanScale = VrOpticsCalibration.ATW_OVERSCAN_SCALE,
+            horizontalFovDeg = hDeg,
+            verticalFovDeg = vDeg,
+        )
+    }
+
+    internal fun saveCachedDeviceOptics(context: Context, optics: VrDeviceOptics) {
+        if (!optics.valid) return
+        prefs(context).edit()
+            .putString(KEY_CACHED_OPTICS_FP, currentOpticsFingerprint())
+            .putFloat(KEY_CACHED_OPTICS_TAN_H, optics.tanHalfH)
+            .putFloat(KEY_CACHED_OPTICS_TAN_U, optics.tanUp)
+            .putFloat(KEY_CACHED_OPTICS_TAN_D, optics.tanDown)
+            .putFloat(KEY_CACHED_OPTICS_IPD, optics.ipdMeters)
+            .putFloat(KEY_CACHED_OPTICS_H_DEG, optics.horizontalFovDeg)
+            .putFloat(KEY_CACHED_OPTICS_V_DEG, optics.verticalFovDeg)
+            .apply()
+    }
+
     fun resolvePcvrEffectiveGenericProfile(inputProfile: Int, activeVrAppName: String): Boolean = when (inputProfile) {
         PCVR_INPUT_PROFILE_VRCHAT -> false
         PCVR_INPUT_PROFILE_GENERIC -> true
@@ -532,6 +591,15 @@ object MonitorControlPrefs {
         PCVR_RIGHT_TURN_STICK_X -> true
         PCVR_RIGHT_TURN_HMD_YAW -> false
         else -> resolvePcvrEffectiveGenericProfile(inputProfile, activeVrAppName)
+    }
+
+    private const val KEY_PCVR_MOUSE_TURN = "pcvr_mouse_turn"
+
+    fun isPcvrMouseTurnEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PCVR_MOUSE_TURN, true)
+
+    fun setPcvrMouseTurnEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PCVR_MOUSE_TURN, enabled).apply()
     }
 
     private const val KEY_HOST_PANEL_OPACITY_PREFIX = "host_panel_opacity_"

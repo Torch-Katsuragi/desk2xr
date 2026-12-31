@@ -2228,7 +2228,7 @@ object Desk2XRProtocol {
     fun setHostVrExperimental(ip: String, port: Int, token: String, enabled: Boolean): HostVrStatus =
         setHostVrConfig(ip, port, token, enabled = enabled)
 
-    fun setHostVrConfig(
+    internal fun setHostVrConfig(
         ip: String,
         port: Int,
         token: String,
@@ -2244,6 +2244,8 @@ object Desk2XRProtocol {
         virtualCtrlMode: Int? = null,
         inputProfile: Int? = null,
         rightTurnMode: Int? = null,
+        optics: VrDeviceOptics? = null,
+        fovZoom: Float? = null,
     ): HostVrStatus {
         val url = URL("http://$ip:$port/api/vr/config")
         val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
@@ -2269,6 +2271,16 @@ object Desk2XRProtocol {
                 if (virtualCtrlMode != null) put("virtual_ctrl_mode", virtualCtrlMode.coerceIn(0, 2))
                 if (inputProfile != null) put("input_profile", inputProfile.coerceIn(0, 2))
                 if (rightTurnMode != null) put("right_turn_mode", rightTurnMode.coerceIn(0, 2))
+                if (optics != null && optics.valid) {
+                    put("optics_tan_h", optics.tanHalfH.toDouble())
+                    put("optics_tan_u", optics.tanUp.toDouble())
+                    put("optics_tan_d", optics.tanDown.toDouble())
+                    put("optics_ipd", optics.ipdMeters.toDouble())
+                    put("optics_overscan", optics.overscanScale.toDouble())
+                }
+                if (fovZoom != null && fovZoom.isFinite()) {
+                    put("fov_zoom", fovZoom.coerceIn(1.00f, 2.00f).toDouble())
+                }
             }.toString().toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode

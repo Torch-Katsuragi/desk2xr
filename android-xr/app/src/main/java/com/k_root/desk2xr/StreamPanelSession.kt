@@ -1874,6 +1874,8 @@ class StreamPanelSession(
     internal fun shouldAutoSummonNativeSoftKb(): Boolean {
         if (!MonitorControlPrefs.isAutoNativeSoftKbFollowEnabled(hostActivity)) return false
         if (isEmbeddedDockSession || isSettingsOverlayVisible() || isChromeMenuOverlayVisible()) return false
+        if (hasExternalPhysicalAlphabeticKeyboard()) return false
+        if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly) return false
         return true
     }
 

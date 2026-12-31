@@ -324,6 +324,55 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
                 static_cast<uint32_t>(std::clamp(extract_json_int(body, "right_turn_mode", static_cast<int>(rcfg.rightTurnMode)), 0, 2)));
             changed = true;
         }
+        auto parseJsonFloat = [&](const char* key, float& outVal) -> bool {
+            std::string quoted = std::string("\"") + key + "\"";
+            std::string s = extract_json_string(body, key);
+            if (!s.empty()) {
+                char* endp = nullptr;
+                const float v = std::strtof(s.c_str(), &endp);
+                if (endp != s.c_str() && std::isfinite(v)) {
+                    outVal = v;
+                    return true;
+                }
+            }
+            size_t p = body.find(quoted);
+            if (p == std::string::npos) return false;
+            size_t col = body.find(':', p + quoted.size());
+            if (col == std::string::npos) return false;
+            const char* start = body.c_str() + col + 1;
+            while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') ++start;
+            char* endp = nullptr;
+            const float v = std::strtof(start, &endp);
+            if (endp == start || !std::isfinite(v)) return false;
+            outVal = v;
+            return true;
+        };
+        float tanH = 0.0f, tanU = 0.0f, tanD = 0.0f;
+        const bool hasTanH = parseJsonFloat("optics_tan_h", tanH);
+        const bool hasTanU = parseJsonFloat("optics_tan_u", tanU);
+        const bool hasTanD = parseJsonFloat("optics_tan_d", tanD);
+        if (hasTanH && hasTanU && hasTanD && tanH > 0.10f && tanU > 0.10f && tanD > 0.10f) {
+            rcfg.optics.valid = true;
+            rcfg.optics.tanHalfH = tanH;
+            rcfg.optics.tanUp = tanU;
+            rcfg.optics.tanDown = tanD;
+            changed = true;
+        }
+        float optIpd = 0.0f;
+        if (parseJsonFloat("optics_ipd", optIpd)) {
+            rcfg.optics.ipdMeters = optIpd;
+            changed = true;
+        }
+        float optOverscan = 0.0f;
+        if (parseJsonFloat("optics_overscan", optOverscan)) {
+            rcfg.optics.overscanScale = optOverscan;
+            changed = true;
+        }
+        float optFovZoom = 0.0f;
+        if (parseJsonFloat("fov_zoom", optFovZoom)) {
+            rcfg.optics.hudFitScale = optFovZoom;
+            changed = true;
+        }
         if (changed) {
             m_vrHost.update_runtime_config(rcfg);
         }

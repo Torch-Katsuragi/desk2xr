@@ -31,6 +31,7 @@ import kotlin.math.sqrt
 internal class FullSpaceVrHandInputMapper(
     private val side: Int, // 0 = left, 1 = right
     private val onLeftRingToggleFired: (() -> Unit)? = null,
+    private val onLeftPinkyDanceLockToggle: (() -> Unit)? = null,
 ) {
     internal data class SystemRayOverride(
         val percAimPose: Pose,
@@ -40,7 +41,7 @@ internal class FullSpaceVrHandInputMapper(
 
     internal data class StickGuideState(
         val active: Boolean = false,
-        val side: Int = 0, // 0 = left (XZ move), 1 = right (XY turn/vert)
+        val side: Int = 0, // 0 = left (XZ move), 1 = right (XY turn/vert or Action Menu 2D disc)
         val anchorPercPos: Vector3 = Vector3.Zero,
         val anchorRight: Vector3 = Vector3(1f, 0f, 0f),
         val anchorFwd: Vector3 = Vector3(0f, 0f, -1f),
@@ -53,6 +54,7 @@ internal class FullSpaceVrHandInputMapper(
         val intensity: Float = 0f,
         val outX: Float = 0f,
         val outY: Float = 0f,
+        val is2dDisc: Boolean = (side == 0),
     ) {
         companion object {
             val INACTIVE = StickGuideState(active = false)
@@ -75,6 +77,15 @@ internal class FullSpaceVrHandInputMapper(
     @Volatile
     var stickGuideState: StickGuideState = StickGuideState.INACTIVE
         private set
+
+    @Volatile
+    var isGripHeld: Boolean = false
+        private set
+
+    private var gripEngageFrames: Int = 0
+    private var gripLastSeenMs: Long = 0L
+    private var pinkyPressStartMs: Long = 0L
+    private var rightActionMenuUntilMs: Long = 0L
 
     private var smStickX = 0f
     private var smStickY = 0f
@@ -102,8 +113,8 @@ internal class FullSpaceVrHandInputMapper(
     private var middleStickReleaseGraceUntilMs: Long = 0L
     private var leftRingHoldStartMs: Long = 0L
     private var leftRingLastSeenMs: Long = 0L
-    private var leftRingLatchedUntilOpen: Boolean = false
-    private var leftRingPulseUntilMs: Long = 0L
+    private var leftRingActiveLastSeenMs: Long = 0L
+    private val leftPinkyTracker = LeftPinkyDanceLockTracker()
 
     private fun clearFingerGesture() {
         activeGesture = FingerGesture.NONE
@@ -117,13 +128,12 @@ internal class FullSpaceVrHandInputMapper(
         stickGuideState = StickGuideState.INACTIVE
         leftRingHoldStartMs = 0L
         leftRingLastSeenMs = 0L
+        leftRingActiveLastSeenMs = 0L
     }
 
     fun reset() {
         triggerClicked = false
         clearFingerGesture()
-        leftRingLatchedUntilOpen = false
-        leftRingPulseUntilMs = 0L
         smAimBlend = 0f
         prePinchHoldUntilMs = 0L
         lastRayOrigin = null
@@ -144,6 +154,12 @@ internal class FullSpaceVrHandInputMapper(
         restBlend = 0f
         wasPoseInvalid = false
         middleStickReleaseGraceUntilMs = 0L
+        isGripHeld = false
+        gripEngageFrames = 0
+        gripLastSeenMs = 0L
+        pinkyPressStartMs = 0L
+        rightActionMenuUntilMs = 0L
+        leftPinkyTracker.reset()
     }
 
     private fun computeRestPoseInVr(vrHmdPose: Pose): Pose {
@@ -194,21 +210,39 @@ internal class FullSpaceVrHandInputMapper(
      * Holds the last tracked pose briefly during short occlusions, then reports poseIsValid = false
      * (valid = 0) while keeping the virtual controller connected so WASD/Esc/Tab/R keep working.
      */
-    fun encodeUntrackedFallback(nowMs: Long, vrHmdPose: Pose): ByteArray {
-        activeGesture = FingerGesture.NONE
+    fun encodeUntrackedFallback(
+        nowMs: Long,
+        vrHmdPose: Pose,
+        danceLockActive: Boolean = false,
+    ): ByteArray {
+        leftPinkyTracker.onUntracked(nowMs)
+        val keepLeftRingActive = !danceLockActive && (side == 0) &&
+            (activeGesture == FingerGesture.RING_A) &&
+            (nowMs < btnMinHoldUntilMs ||
+                (nowMs - leftRingActiveLastSeenMs) <= LEFT_RING_ACTIVE_OCCLUSION_GRACE_MS)
+        if (!keepLeftRingActive) {
+            activeGesture = FingerGesture.NONE
+            btnMinHoldUntilMs = 0L
+            leftRingActiveLastSeenMs = 0L
+        }
         pendingGesture = FingerGesture.NONE
         pendingGestureFrames = 0
-        btnMinHoldUntilMs = 0L
         stickAnchorRelPos = null
         smoothTurnRadPerSec = 0f
         smStickX = 0f
         smStickY = 0f
         stickGuideState = StickGuideState.INACTIVE
-        if (side == 0 && leftRingHoldStartMs != 0L &&
-            (nowMs - leftRingLastSeenMs) > LEFT_RING_HOLD_OCCLUSION_GRACE_MS
+        if (side == 0 && (danceLockActive || (leftRingHoldStartMs != 0L &&
+                (nowMs - leftRingLastSeenMs) > LEFT_RING_HOLD_OCCLUSION_GRACE_MS))
         ) {
             leftRingHoldStartMs = 0L
             leftRingLastSeenMs = 0L
+        }
+        val keepGripActive = !danceLockActive && isGripHeld && (nowMs - gripLastSeenMs) <= GRIP_OCCLUSION_GRACE_MS
+        if (!keepGripActive && isGripHeld) {
+            isGripHeld = false
+            gripEngageFrames = 0
+            gripLastSeenMs = 0L
         }
         val restPose = computeRestPoseInVr(vrHmdPose)
         val prevPos = lastTrackedVrPos
@@ -278,16 +312,25 @@ internal class FullSpaceVrHandInputMapper(
         out.putFloat(outPos.x); out.putFloat(outPos.y); out.putFloat(outPos.z)
         out.putFloat(outQuat.x); out.putFloat(outQuat.y); out.putFloat(outQuat.z); out.putFloat(outQuat.w)
         out.putFloat(0f) // triggerVal
-        out.putFloat(0f) // gripVal
+        out.putFloat(if (keepGripActive) 1.0f else 0f) // gripVal
         out.putFloat(0f) // thumbstick x
         out.putFloat(0f) // thumbstick y
         // Keep thumb capacitive touch active (with trigger/grip zeroed) so VRChat's Knuckles
         // gesture classifier evaluates Gesture = 0 (Neutral) rather than HandOpen (2) or HandGun (6).
-        // Preserve an in-flight left-ring toggle pulse so a brief occlusion cannot clip it.
-        val fallbackBtns = BTN_TOUCH_VALID or BTN_THUMB_TOUCH or
-            (if (side == 0 && nowMs < leftRingPulseUntilMs) BTN_A else 0)
+        // Preserve an active left-ring BTN_A hold across brief optical occlusions (keeps PTT
+        // uninterrupted mid-sentence and guarantees the minimum toggle press duration).
+        // Also preserve an active grip hold across brief optical occlusions so held objects do not drop.
+        val keepQuickMenuPulse = !danceLockActive && (side == 0) && leftPinkyTracker.isPulseActive(nowMs)
+        val fallbackBtns = if (danceLockActive) {
+            BTN_TOUCH_VALID or BTN_THUMB_TOUCH
+        } else {
+            BTN_TOUCH_VALID or BTN_THUMB_TOUCH or
+                (if (keepLeftRingActive) BTN_A else 0) or
+                (if (keepQuickMenuPulse) BTN_B else 0) or
+                (if (keepGripActive) (BTN_GRIP_CLICK or BTN_GRIP_TOUCH) else 0)
+        }
         out.putInt(fallbackBtns)
-        out.putFloat(confidence) // handConfidence
+        out.putFloat(if (keepGripActive && confidence < 0.5f) 0.5f else confidence) // handConfidence
         writeFingerAngles(
             out = out,
             thumbTuckDeg = outAngles[0],
@@ -321,8 +364,6 @@ internal class FullSpaceVrHandInputMapper(
      */
     fun encodeSuppressedPose(nowMs: Long, vrHmdPose: Pose): ByteArray {
         clearFingerGesture()
-        leftRingLatchedUntilOpen = false
-        leftRingPulseUntilMs = 0L
         triggerClicked = false
         smAimBlend = 0f
         prePinchHoldUntilMs = 0L
@@ -332,6 +373,12 @@ internal class FullSpaceVrHandInputMapper(
         smAnglesInit = false
         lastTrackedUptimeMs = 0L
         middleStickReleaseGraceUntilMs = 0L
+        isGripHeld = false
+        gripEngageFrames = 0
+        gripLastSeenMs = 0L
+        pinkyPressStartMs = 0L
+        rightActionMenuUntilMs = 0L
+        leftPinkyTracker.reset()
         restBlend = 0f
         System.arraycopy(REST_ANGLES, 0, lastSentAngles, 0, 20)
         if (!wasPoseInvalid) {
@@ -489,6 +536,8 @@ internal class FullSpaceVrHandInputMapper(
         vrHmdPose: Pose? = null,
         percHeadPose: Pose? = null,
         rightHandUseThumbstickX: Boolean = false,
+        effectiveGenericProfile: Boolean = false,
+        danceLockActive: Boolean = false,
     ): ByteArray? {
         if (state == null || state.trackingState != TrackingState.TRACKING) {
             return null
@@ -586,7 +635,8 @@ internal class FullSpaceVrHandInputMapper(
         } else {
             indexThumbDist
         }
-        val blockIndex = suppressClicks || suppressIndexOnly
+        val effectiveSuppressClicks = suppressClicks || danceLockActive
+        val blockIndex = effectiveSuppressClicks || suppressIndexOnly
         val useSystemRay = !blockIndex && rayOverride != null && (nowMs - rayOverride.uptimeMs) in 0L..SYSTEM_RAY_MAX_AGE_MS
 
         val isPinching: Boolean
@@ -694,96 +744,232 @@ internal class FullSpaceVrHandInputMapper(
 
         val isClenchedFistOrThumb = (idxMcp + idxPip > 145f) && avgLower3Curl > 125f && !isPinching
 
-        // VRChat hand-tracking-inspired non-index pinch gestures:
-        // - Middle drag: virtual thumbstick (locomotion / turn)
-        // - Left ring: hold ~380ms to emit a single A-button mic toggle pulse (Quest-style)
+        // VRChat hand-tracking-inspired non-index pinch gestures + native hysteresis Grip (Grab):
+        // - Lower 3 fingers curled -> isGripHeld (Grab), keeping 1:1 hand pose and independent index Trigger (Use)
+        // - Middle drag: virtual thumbstick (locomotion / turn, or 2D disc when right Action Menu is armed)
+        // - Left ring: hold ~300ms to engage, then sustain BTN_A while pinched (works for both Toggle Mic and PTT)
+        // - Left pinky (VRChat profile): short press -> Quick Menu BTN_B pulse; long hold >= 550ms -> Dance Lock toggle
+        //   (Dance Lock unlock remains active even while Dance Lock is ON or in Generic profile!)
         // - Right ring: quick pinch for A (jump)
-        // - Pinky: B (menu / action)
-        if (suppressClicks) {
-            clearFingerGesture()
-            leftRingLatchedUntilOpen = false
-            leftRingPulseUntilMs = 0L
-        } else if (activeGesture != FingerGesture.NONE) {
-            val shouldRelease = when (activeGesture) {
-                FingerGesture.MIDDLE_STICK -> middleThumbDist > STICK_RELEASE_M
-                FingerGesture.RING_A -> nowMs >= btnMinHoldUntilMs && ringPinchDist > RING_RELEASE_M
-                FingerGesture.PINKY_B -> nowMs >= btnMinHoldUntilMs && pinkyPinchDist > PINKY_RELEASE_M
-                FingerGesture.NONE -> true
+        // - Right pinky: B (menu / action; long hold >= 380ms arms 2D Action Menu stick)
+        if (effectiveGenericProfile || (side == 1 && rightActionMenuUntilMs != 0L && nowMs >= rightActionMenuUntilMs)) {
+            rightActionMenuUntilMs = 0L
+            if (effectiveGenericProfile) {
+                pinkyPressStartMs = 0L
+                leftRingHoldStartMs = 0L
+                leftRingLastSeenMs = 0L
             }
-            if (shouldRelease) {
-                if (activeGesture == FingerGesture.MIDDLE_STICK) {
-                    middleStickReleaseGraceUntilMs = nowMs + MIDDLE_STICK_RELEASE_GRACE_MS
-                }
-                Log.i(TAG, "vrGest side=$side $activeGesture->NONE")
-                clearFingerGesture()
-            }
-        } else {
-            val entryOk = !isPinching &&
+        }
+        val leftPinkyStep = if (side == 0) {
+            val allowLeftPinkyDetect = !suppressClicks && !isGripHeld &&
+                activeGesture == FingerGesture.NONE && leftRingHoldStartMs == 0L
+            val pinkyOpenCurl = (idxMcp + idxPip) < 48f
+            val pinkyThumbCrossed = (thumbTuckDeg + thumbOpposeDeg)
+            val pinkyEntryOk = allowLeftPinkyDetect &&
+                indexPrePinchDist >= 0.025f &&
                 indexThumbDist >= NON_INDEX_MIN_INDEX_SEP_M &&
                 (idxMcp + idxPip) < NON_INDEX_MAX_INDEX_CURL_DEG &&
                 !isClenchedFistOrThumb
-            val postMiddleGraceOk = nowMs >= middleStickReleaseGraceUntilMs
-            val idxOpenCurl = (idxMcp + idxPip) < 48f
-            val thumbCrossed = (thumbTuckDeg + thumbOpposeDeg)
-            val middleHit = entryOk &&
+            val middleRawHit = pinkyEntryOk &&
                 middleThumbDist <= STICK_ENGAGE_M &&
                 middleThumbDist < indexThumbDist - NON_INDEX_INDEX_MARGIN_M &&
                 middleThumbDist <= ringPinchDist &&
                 middleThumbDist <= pinkyPinchDist
-            val ringDirect = entryOk && postMiddleGraceOk &&
-                ringPinchDist <= RING_ENGAGE_M &&
-                ringPinchDist < middleThumbDist - 0.012f &&
-                ringPinchDist < indexThumbDist - 0.015f &&
-                ringPinchDist <= pinkyPinchDist + 0.004f
-            val ringFallback = entryOk && postMiddleGraceOk &&
-                ringPinchDist <= RING_FALLBACK_M &&
-                (rngMcp + rngPip) >= 62f &&
-                idxOpenCurl &&
-                (midMcp + midPip) < 52f &&
-                thumbCrossed >= 48f &&
-                middleThumbDist >= 0.058f &&
-                indexThumbDist >= 0.070f &&
-                ringPinchDist < pinkyPinchDist
-            val pinkyDirect = entryOk && postMiddleGraceOk &&
+            val pDirect = pinkyEntryOk && !middleRawHit &&
                 pinkyPinchDist <= PINKY_ENGAGE_M &&
                 pinkyPinchDist < ringPinchDist - 0.008f &&
                 pinkyPinchDist < middleThumbDist - 0.018f &&
                 pinkyPinchDist < indexThumbDist - 0.018f
-            val pinkyFallback = entryOk && postMiddleGraceOk &&
+            val pFallback = pinkyEntryOk && !middleRawHit &&
                 pinkyPinchDist <= PINKY_FALLBACK_M &&
                 pnkMcp >= 32f &&
-                idxOpenCurl &&
+                pinkyOpenCurl &&
                 (midMcp + midPip) < 48f &&
-                thumbCrossed >= 42f &&
+                pinkyThumbCrossed >= 42f &&
                 middleThumbDist >= 0.065f &&
                 indexThumbDist >= 0.075f
+            val leftPinkyCand = pDirect || pFallback
+            val leftPinkyStillHeld = leftPinkyCand || (
+                allowLeftPinkyDetect &&
+                    pinkyPinchDist <= PINKY_RELEASE_M &&
+                    !middleRawHit &&
+                    indexPrePinchDist >= 0.025f &&
+                    !isClenchedFistOrThumb
+                )
+            val leftPinkyClearlyOpened =
+                pinkyPinchDist > LEFT_PINKY_FAST_RELEASE_M ||
+                    middleRawHit ||
+                    indexPrePinchDist < 0.021f
+            val step = leftPinkyTracker.step(
+                nowMs = nowMs,
+                pinkyCand = leftPinkyCand,
+                pinkyStillHeld = leftPinkyStillHeld,
+                clearlyOpened = leftPinkyClearlyOpened,
+                suppressAll = suppressClicks,
+                danceLockActive = danceLockActive,
+                effectiveGenericProfile = effectiveGenericProfile,
+            )
+            if (step.danceLockToggled) {
+                Log.i(
+                    TAG,
+                    "vrGest side=0 LEFT_PINKY_HOLD->DANCE_LOCK_TOGGLE " +
+                        "pnkSegMm=${(pinkyPinchDist * 1000f).toInt()} wasLocked=$danceLockActive",
+                )
+                onLeftPinkyDanceLockToggle?.invoke()
+            }
+            step
+        } else {
+            LeftPinkyStepResult()
+        }
+        if (effectiveSuppressClicks) {
+            clearFingerGesture()
+            isGripHeld = false
+            gripEngageFrames = 0
+            gripLastSeenMs = 0L
+            pinkyPressStartMs = 0L
+            rightActionMenuUntilMs = 0L
+        } else {
+            // Update hysteresis grip state only when not executing a non-index pinch gesture.
+            if (activeGesture == FingerGesture.NONE && leftRingHoldStartMs == 0L && !leftPinkyStep.holding) {
+                val gripCond = evaluateGripHysteresis(isGripHeld, midMcp + midPip, rngMcp + rngPip, pnkMcp + pnkPip)
+                if (!isGripHeld) {
+                    if (gripCond) {
+                        gripEngageFrames++
+                        if (gripEngageFrames >= GRIP_ENGAGE_FRAMES) {
+                            isGripHeld = true
+                            gripLastSeenMs = nowMs
+                            gripEngageFrames = 0
+                            pendingGesture = FingerGesture.NONE
+                            pendingGestureFrames = 0
+                            prePinchHoldUntilMs = 0L
+                            rightActionMenuUntilMs = 0L
+                            Log.i(
+                                TAG,
+                                "vrGrip side=$side NONE->HELD mid=${(midMcp + midPip).toInt()} " +
+                                    "rng=${(rngMcp + rngPip).toInt()} pnk=${(pnkMcp + pnkPip).toInt()}",
+                            )
+                        }
+                    } else {
+                        gripEngageFrames = 0
+                    }
+                } else {
+                    if (gripCond) {
+                        gripLastSeenMs = nowMs
+                    } else {
+                        isGripHeld = false
+                        gripEngageFrames = 0
+                        gripLastSeenMs = 0L
+                        Log.i(
+                            TAG,
+                            "vrGrip side=$side HELD->NONE mid=${(midMcp + midPip).toInt()} " +
+                                "rng=${(rngMcp + rngPip).toInt()} pnk=${(pnkMcp + pnkPip).toInt()}",
+                        )
+                    }
+                }
+            }
+            if (activeGesture != FingerGesture.NONE) {
+                if (activeGesture == FingerGesture.PINKY_B && pinkyPressStartMs != 0L &&
+                    shouldArmRightActionMenu(side, effectiveGenericProfile, nowMs - pinkyPressStartMs)
+                ) {
+                    rightActionMenuUntilMs = nowMs + RIGHT_ACTION_MENU_IDLE_TIMEOUT_MS
+                }
+                val shouldRelease = when (activeGesture) {
+                    FingerGesture.MIDDLE_STICK -> middleThumbDist > STICK_RELEASE_M
+                    FingerGesture.RING_A -> if (shouldUseLeftRingHoldDelay(side, effectiveGenericProfile)) {
+                        val stillHeld = !isPinching && ringPinchDist <= LEFT_RING_ACTIVE_RELEASE_M
+                        if (stillHeld) {
+                            leftRingActiveLastSeenMs = nowMs
+                        }
+                        val clearlyOpened = ringPinchDist > LEFT_RING_FAST_RELEASE_M
+                        val releaseGraceExpired = (nowMs - leftRingActiveLastSeenMs) > LEFT_RING_ACTIVE_RELEASE_DEBOUNCE_MS
+                        nowMs >= btnMinHoldUntilMs && (isPinching || clearlyOpened || releaseGraceExpired)
+                    } else {
+                        nowMs >= btnMinHoldUntilMs && ringPinchDist > RING_RELEASE_M
+                    }
+                    FingerGesture.PINKY_B -> nowMs >= btnMinHoldUntilMs && pinkyPinchDist > PINKY_RELEASE_M
+                    FingerGesture.NONE -> true
+                }
+                if (shouldRelease) {
+                    if (activeGesture == FingerGesture.MIDDLE_STICK) {
+                        middleStickReleaseGraceUntilMs = nowMs + MIDDLE_STICK_RELEASE_GRACE_MS
+                    } else if (side == 1 && activeGesture == FingerGesture.PINKY_B) {
+                        val heldMs = if (pinkyPressStartMs != 0L) (nowMs - pinkyPressStartMs) else 0L
+                        if (shouldArmRightActionMenu(side, effectiveGenericProfile, heldMs)) {
+                            rightActionMenuUntilMs = nowMs + RIGHT_ACTION_MENU_IDLE_TIMEOUT_MS
+                            Log.i(TAG, "vrGest side=1 RIGHT_ACTION_MENU->ARMED holdMs=$heldMs")
+                        } else {
+                            rightActionMenuUntilMs = 0L
+                        }
+                        pinkyPressStartMs = 0L
+                    }
+                    Log.i(TAG, "vrGest side=$side $activeGesture->NONE")
+                    clearFingerGesture()
+                }
+            } else if (!isGripHeld) {
+                val entryOk = !isPinching &&
+                    indexThumbDist >= NON_INDEX_MIN_INDEX_SEP_M &&
+                    (idxMcp + idxPip) < NON_INDEX_MAX_INDEX_CURL_DEG &&
+                    !isClenchedFistOrThumb
+                val postMiddleGraceOk = nowMs >= middleStickReleaseGraceUntilMs
+                val idxOpenCurl = (idxMcp + idxPip) < 48f
+                val thumbCrossed = (thumbTuckDeg + thumbOpposeDeg)
+                val middleHit = entryOk &&
+                    middleThumbDist <= STICK_ENGAGE_M &&
+                    middleThumbDist < indexThumbDist - NON_INDEX_INDEX_MARGIN_M &&
+                    middleThumbDist <= ringPinchDist &&
+                    middleThumbDist <= pinkyPinchDist
+                val ringDirect = entryOk && postMiddleGraceOk &&
+                    ringPinchDist <= RING_ENGAGE_M &&
+                    ringPinchDist < middleThumbDist - 0.012f &&
+                    ringPinchDist < indexThumbDist - 0.015f &&
+                    ringPinchDist <= pinkyPinchDist + 0.004f
+                val ringFallback = entryOk && postMiddleGraceOk &&
+                    ringPinchDist <= RING_FALLBACK_M &&
+                    (rngMcp + rngPip) >= 62f &&
+                    idxOpenCurl &&
+                    (midMcp + midPip) < 52f &&
+                    thumbCrossed >= 48f &&
+                    middleThumbDist >= 0.058f &&
+                    indexThumbDist >= 0.070f &&
+                    ringPinchDist < pinkyPinchDist
+                val pinkyDirect = entryOk && postMiddleGraceOk &&
+                    pinkyPinchDist <= PINKY_ENGAGE_M &&
+                    pinkyPinchDist < ringPinchDist - 0.008f &&
+                    pinkyPinchDist < middleThumbDist - 0.018f &&
+                    pinkyPinchDist < indexThumbDist - 0.018f
+                val pinkyFallback = entryOk && postMiddleGraceOk &&
+                    pinkyPinchDist <= PINKY_FALLBACK_M &&
+                    pnkMcp >= 32f &&
+                    idxOpenCurl &&
+                    (midMcp + midPip) < 48f &&
+                    thumbCrossed >= 42f &&
+                    middleThumbDist >= 0.065f &&
+                    indexThumbDist >= 0.075f
 
-            if (side == 0) {
-                val leftRingCand = !middleHit && (ringDirect || ringFallback)
-                if (leftRingCand) {
-                    pendingGesture = FingerGesture.NONE
-                    pendingGestureFrames = 0
-                    if (!leftRingLatchedUntilOpen) {
+                if (shouldUseLeftRingHoldDelay(side, effectiveGenericProfile)) {
+                    val leftRingCand = !middleHit && !leftPinkyStep.holding && (ringDirect || ringFallback)
+                    if (leftRingCand) {
+                        pendingGesture = FingerGesture.NONE
+                        pendingGestureFrames = 0
                         if (leftRingHoldStartMs == 0L) {
                             leftRingHoldStartMs = nowMs
                         }
                         leftRingLastSeenMs = nowMs
                         val heldMs = nowMs - leftRingHoldStartMs
                         if (heldMs >= LEFT_RING_HOLD_MS) {
-                            leftRingPulseUntilMs = nowMs + LEFT_RING_TOGGLE_PULSE_MS
-                            leftRingLatchedUntilOpen = true
+                            activeGesture = FingerGesture.RING_A
+                            btnMinHoldUntilMs = nowMs + LEFT_RING_MIN_ACTIVE_HOLD_MS
+                            leftRingActiveLastSeenMs = nowMs
                             leftRingHoldStartMs = 0L
                             leftRingLastSeenMs = 0L
                             Log.i(
                                 TAG,
-                                "vrGest side=0 LEFT_RING_HOLD_TOGGLE fired holdMs=$heldMs " +
+                                "vrGest side=0 LEFT_RING_HOLD->RING_A holdMs=$heldMs " +
                                     "rngSegMm=${(ringPinchDist * 1000f).toInt()}"
                             )
                             onLeftRingToggleFired?.invoke()
                         }
-                    }
-                } else {
-                    if (leftRingHoldStartMs != 0L) {
+                    } else if (leftRingHoldStartMs != 0L) {
                         val keepOcclusionAlive = ringPinchDist <= RING_RELEASE_M &&
                             (nowMs - leftRingLastSeenMs) <= LEFT_RING_HOLD_OCCLUSION_GRACE_MS &&
                             !isPinching &&
@@ -794,61 +980,77 @@ internal class FullSpaceVrHandInputMapper(
                             leftRingLastSeenMs = 0L
                         }
                     }
-                    if (leftRingLatchedUntilOpen && ringPinchDist > RING_RELEASE_M) {
-                        leftRingLatchedUntilOpen = false
-                    }
                 }
-            }
 
-            val cand = if (entryOk) {
-                when {
-                    middleHit -> FingerGesture.MIDDLE_STICK
-                    side == 1 && (ringDirect || ringFallback) -> FingerGesture.RING_A
-                    (side != 0 || leftRingHoldStartMs == 0L) && (pinkyDirect || pinkyFallback) -> FingerGesture.PINKY_B
-                    else -> FingerGesture.NONE
-                }
-            } else {
-                FingerGesture.NONE
-            }
-            if (cand != FingerGesture.NONE && cand == pendingGesture) {
-                pendingGestureFrames++
-                if (pendingGestureFrames >= GESTURE_DEBOUNCE_FRAMES) {
-                    activeGesture = cand
-                    pendingGesture = FingerGesture.NONE
-                    pendingGestureFrames = 0
-                    if (cand == FingerGesture.RING_A || cand == FingerGesture.PINKY_B) {
-                        btnMinHoldUntilMs = nowMs + MIN_BTN_HOLD_MS
-                    } else if (cand == FingerGesture.MIDDLE_STICK) {
-                        val midPerc = lerpVec3(thumbTip, middleTip, 0.5f)
-                        val refPos = percHeadPose?.translation ?: (vrHmdPose?.translation ?: Vector3.Zero)
-                        val refRot = percHeadPose?.rotation ?: (vrHmdPose?.rotation ?: Quaternion.Identity)
-                        val midSample = if (percHeadPose != null) midPerc else transformPose(Pose(midPerc, Quaternion.Identity)).translation
-                        stickAnchorRelPos = sub(midSample, refPos)
-                        val hmdFwdRaw = qRotate(refRot, Vector3(0f, 0f, -1f))
-                        val fwdFlat = normalizeOrNull(Vector3(hmdFwdRaw.x, 0f, hmdFwdRaw.z)) ?: Vector3(0f, 0f, -1f)
-                        stickAnchorFwd = fwdFlat
-                        // cross(fwdFlat, +Y) -> (-fwdFlat.z, 0, fwdFlat.x)
-                        stickAnchorRight = Vector3(-fwdFlat.z, 0f, fwdFlat.x)
-                        smoothTurnRadPerSec = 0f
-                        smStickX = 0f
-                        smStickY = 0f
+                if (activeGesture == FingerGesture.NONE) {
+                    val cand = if (entryOk) {
+                        when {
+                            middleHit && !leftPinkyStep.holding -> FingerGesture.MIDDLE_STICK
+                            shouldUseDirectRingGesture(side, effectiveGenericProfile) && (ringDirect || ringFallback) -> FingerGesture.RING_A
+                            (side == 1 || effectiveGenericProfile) && (side != 0 || leftRingHoldStartMs == 0L) && (pinkyDirect || pinkyFallback) -> FingerGesture.PINKY_B
+                            else -> FingerGesture.NONE
+                        }
+                    } else {
+                        FingerGesture.NONE
                     }
-                    Log.i(
-                        TAG,
-                        "vrGest side=$side NONE->$activeGesture " +
-                            "midMm=${(middleThumbDist * 1000f).toInt()} " +
-                            "rngSegMm=${(ringPinchDist * 1000f).toInt()} " +
-                            "pnkSegMm=${(pinkyPinchDist * 1000f).toInt()} " +
-                            "idxMm=${(indexThumbDist * 1000f).toInt()}"
-                    )
+                    if (cand != FingerGesture.NONE && cand == pendingGesture) {
+                        pendingGestureFrames++
+                        if (pendingGestureFrames >= GESTURE_DEBOUNCE_FRAMES) {
+                            activeGesture = cand
+                            pendingGesture = FingerGesture.NONE
+                            pendingGestureFrames = 0
+                            if (cand == FingerGesture.RING_A || cand == FingerGesture.PINKY_B) {
+                                btnMinHoldUntilMs = nowMs + MIN_BTN_HOLD_MS
+                                if (side == 1 && !effectiveGenericProfile && cand == FingerGesture.PINKY_B) {
+                                    pinkyPressStartMs = nowMs
+                                }
+                            } else if (cand == FingerGesture.MIDDLE_STICK) {
+                                val midPerc = lerpVec3(thumbTip, middleTip, 0.5f)
+                                val refPos = percHeadPose?.translation ?: (vrHmdPose?.translation ?: Vector3.Zero)
+                                val refRot = percHeadPose?.rotation ?: (vrHmdPose?.rotation ?: Quaternion.Identity)
+                                val midSample = if (percHeadPose != null) midPerc else transformPose(Pose(midPerc, Quaternion.Identity)).translation
+                                stickAnchorRelPos = sub(midSample, refPos)
+                                val hmdFwdRaw = qRotate(refRot, Vector3(0f, 0f, -1f))
+                                val fwdFlat = normalizeOrNull(Vector3(hmdFwdRaw.x, 0f, hmdFwdRaw.z)) ?: Vector3(0f, 0f, -1f)
+                                stickAnchorFwd = fwdFlat
+                                // cross(fwdFlat, +Y) -> (-fwdFlat.z, 0, fwdFlat.x)
+                                stickAnchorRight = Vector3(-fwdFlat.z, 0f, fwdFlat.x)
+                                smoothTurnRadPerSec = 0f
+                                smStickX = 0f
+                                smStickY = 0f
+                            }
+                            Log.i(
+                                TAG,
+                                "vrGest side=$side NONE->$activeGesture " +
+                                    "midMm=${(middleThumbDist * 1000f).toInt()} " +
+                                    "rngSegMm=${(ringPinchDist * 1000f).toInt()} " +
+                                    "pnkSegMm=${(pinkyPinchDist * 1000f).toInt()} " +
+                                    "idxMm=${(indexThumbDist * 1000f).toInt()}"
+                            )
+                        }
+                    } else if (cand != FingerGesture.NONE) {
+                        pendingGesture = cand
+                        pendingGestureFrames = 1
+                    } else {
+                        pendingGesture = FingerGesture.NONE
+                        pendingGestureFrames = 0
+                    }
                 }
-            } else if (cand != FingerGesture.NONE) {
-                pendingGesture = cand
-                pendingGestureFrames = 1
-            } else {
-                pendingGesture = FingerGesture.NONE
-                pendingGestureFrames = 0
             }
+        }
+        val rightActionMenuActive = (side == 1 && !effectiveGenericProfile && rightActionMenuUntilMs != 0L)
+        if (rightActionMenuActive && (activeGesture == FingerGesture.MIDDLE_STICK || isPinching)) {
+            rightActionMenuUntilMs = nowMs + RIGHT_ACTION_MENU_IDLE_TIMEOUT_MS
+        }
+        val effectiveIsPinching = if (isGripHeld && !blockIndex && !useSystemRay) {
+            triggerClicked = when {
+                !triggerClicked && indexPrePinchDist < GRIP_PINCH_ENGAGE_M -> true
+                triggerClicked && indexPrePinchDist > GRIP_PINCH_RELEASE_M -> false
+                else -> triggerClicked
+            }
+            triggerClicked
+        } else {
+            isPinching
         }
 
         // Evaluate virtual thumbstick drag offset relative to physical head-yaw basis captured at pinch start.
@@ -878,38 +1080,53 @@ internal class FullSpaceVrHandInputMapper(
                     targetY = (dzFwd / r) * curved
                 }
             } else {
-                // Right hand: output right thumbstick X (Generic / override) or smooth HMD fpsYawRad (VRChat).
+                // Right hand: isotropic 2D radial stick when Action Menu is armed;
+                // otherwise right thumbstick X (Generic / override) or smooth HMD fpsYawRad (VRChat).
                 val absDx = abs(dx)
                 val dy = delta.y
                 val absDy = abs(dy)
-                if (rightHandUseThumbstickX) {
+                if (rightActionMenuActive) {
                     smoothTurnRadPerSec = 0f
-                    targetX = if (absDx <= TURN_DEADZONE_M) {
-                        0f
+                    val r = sqrt(dx * dx + dy * dy)
+                    if (r <= STICK_LEFT_DEADZONE_M) {
+                        targetX = 0f
+                        targetY = 0f
                     } else {
-                        val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
+                        val u = ((r - STICK_LEFT_DEADZONE_M) / (STICK_LEFT_MAX_M - STICK_LEFT_DEADZONE_M)).coerceIn(0f, 1f)
                         val curved = u.toDouble().pow(STICK_RESPONSE_EXP).toFloat()
-                        if (dx >= 0f) curved else -curved
+                        targetX = (dx / r) * curved
+                        targetY = (dy / r) * curved
                     }
                 } else {
-                    val targetTurnRadS = if (absDx <= TURN_DEADZONE_M) {
+                    if (rightHandUseThumbstickX) {
+                        smoothTurnRadPerSec = 0f
+                        targetX = if (absDx <= TURN_DEADZONE_M) {
+                            0f
+                        } else {
+                            val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
+                            val curved = u.toDouble().pow(STICK_RESPONSE_EXP).toFloat()
+                            if (dx >= 0f) curved else -curved
+                        }
+                    } else {
+                        val targetTurnRadS = if (absDx <= TURN_DEADZONE_M) {
+                            0f
+                        } else {
+                            val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
+                            val shaped = 0.18f * u + 0.82f * u.toDouble().pow(1.8).toFloat()
+                            val r = shaped * TURN_MAX_RAD_PER_SEC
+                            if (dx >= 0f) r else -r
+                        }
+                        val nextTurn = smoothTurnRadPerSec + TURN_EMA_ALPHA * (targetTurnRadS - smoothTurnRadPerSec)
+                        smoothTurnRadPerSec = if (targetTurnRadS == 0f && abs(nextTurn) < 0.005f) 0f else nextTurn
+                        targetX = 0f
+                    }
+                    targetY = if (absDy <= STICK_RIGHT_Y_DEADZONE_M || absDx > absDy * RIGHT_Y_SUPPRESS_RATIO) {
                         0f
                     } else {
-                        val u = ((absDx - TURN_DEADZONE_M) / (TURN_MAX_M - TURN_DEADZONE_M)).coerceIn(0f, 1f)
-                        val shaped = 0.18f * u + 0.82f * u.toDouble().pow(1.8).toFloat()
-                        val r = shaped * TURN_MAX_RAD_PER_SEC
-                        if (dx >= 0f) r else -r
+                        val u = ((absDy - STICK_RIGHT_Y_DEADZONE_M) / (STICK_RIGHT_MAX_M - STICK_RIGHT_Y_DEADZONE_M)).coerceIn(0f, 1f)
+                        val curved = u.toDouble().pow(STICK_RESPONSE_EXP).toFloat()
+                        if (dy >= 0f) curved else -curved
                     }
-                    val nextTurn = smoothTurnRadPerSec + TURN_EMA_ALPHA * (targetTurnRadS - smoothTurnRadPerSec)
-                    smoothTurnRadPerSec = if (targetTurnRadS == 0f && abs(nextTurn) < 0.005f) 0f else nextTurn
-                    targetX = 0f
-                }
-                targetY = if (absDy <= STICK_RIGHT_Y_DEADZONE_M || absDx > absDy * RIGHT_Y_SUPPRESS_RATIO) {
-                    0f
-                } else {
-                    val u = ((absDy - STICK_RIGHT_Y_DEADZONE_M) / (STICK_RIGHT_MAX_M - STICK_RIGHT_Y_DEADZONE_M)).coerceIn(0f, 1f)
-                    val curved = u.toDouble().pow(STICK_RESPONSE_EXP).toFloat()
-                    if (dy >= 0f) curved else -curved
                 }
             }
             smStickX += STICK_EMA_ALPHA * (targetX - smStickX)
@@ -933,6 +1150,26 @@ internal class FullSpaceVrHandInputMapper(
                         intensity = mag,
                         outX = smStickX.coerceIn(-1f, 1f),
                         outY = smStickY.coerceIn(-1f, 1f),
+                        is2dDisc = true,
+                    )
+                } else if (rightActionMenuActive) {
+                    val mag = sqrt(smStickX * smStickX + smStickY * smStickY).coerceIn(0f, 1f)
+                    StickGuideState(
+                        active = true,
+                        side = 1,
+                        anchorPercPos = anchorPercPos,
+                        anchorRight = stickAnchorRight,
+                        anchorFwd = stickAnchorFwd,
+                        rawDxM = dx,
+                        rawDyM = delta.y,
+                        deadzoneXM = STICK_LEFT_DEADZONE_M,
+                        deadzoneYM = STICK_LEFT_DEADZONE_M,
+                        maxRadiusXM = STICK_LEFT_MAX_M,
+                        maxRadiusYM = STICK_LEFT_MAX_M,
+                        intensity = mag,
+                        outX = smStickX.coerceIn(-1f, 1f),
+                        outY = smStickY.coerceIn(-1f, 1f),
+                        is2dDisc = true,
                     )
                 } else {
                     val turnNorm = if (rightHandUseThumbstickX) {
@@ -956,6 +1193,7 @@ internal class FullSpaceVrHandInputMapper(
                         intensity = mag,
                         outX = turnNorm,
                         outY = smStickY.coerceIn(-1f, 1f),
+                        is2dDisc = false,
                     )
                 }
             } else {
@@ -977,10 +1215,10 @@ internal class FullSpaceVrHandInputMapper(
         }
         val nonIndexActive = activeGesture != FingerGesture.NONE
         val targetBlend: Float = when {
-            blockIndex || nonIndexActive || !useSystemRay -> 0f
+            effectiveSuppressClicks || blockIndex || nonIndexActive || leftPinkyStep.holding || leftPinkyStep.quickMenuPulseActive || isGripHeld || !useSystemRay -> 0f
             handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_REAL_1TO1 -> 0f
             handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY -> 1f
-            isPinching || nowMs < prePinchHoldUntilMs -> 1f
+            effectiveIsPinching || nowMs < prePinchHoldUntilMs -> 1f
             isClenchedFistOrThumb -> 0f
             indexPrePinchDist < prePinchThresh.startM -> {
                 val span = (prePinchThresh.startM - prePinchThresh.fullM).coerceAtLeast(0.005f)
@@ -989,10 +1227,14 @@ internal class FullSpaceVrHandInputMapper(
             }
             else -> 0f
         }
-        val blendAlpha = if (targetBlend >= smAimBlend) AIM_BLEND_ENGAGE_ALPHA else AIM_BLEND_RELEASE_ALPHA
-        smAimBlend = (smAimBlend + blendAlpha * (targetBlend - smAimBlend)).coerceIn(0f, 1f)
-        if (targetBlend == 0f && smAimBlend < 0.002f) smAimBlend = 0f
-        if (targetBlend == 1f && smAimBlend > 0.998f) smAimBlend = 1f
+        if (isGripHeld) {
+            smAimBlend = 0f
+        } else {
+            val blendAlpha = if (targetBlend >= smAimBlend) AIM_BLEND_ENGAGE_ALPHA else AIM_BLEND_RELEASE_ALPHA
+            smAimBlend = (smAimBlend + blendAlpha * (targetBlend - smAimBlend)).coerceIn(0f, 1f)
+            if (targetBlend == 0f && smAimBlend < 0.002f) smAimBlend = 0f
+            if (targetBlend == 1f && smAimBlend > 0.998f) smAimBlend = 1f
+        }
 
         var outRawPos = rawPos1to1
         var outRawQuat = rawQuat1to1
@@ -1074,13 +1316,19 @@ internal class FullSpaceVrHandInputMapper(
         val outStickX: Float
         val outStickY: Float
         var buttonsMask = BTN_TOUCH_VALID
-        val leftRingPulseActive = (side == 0) && !suppressClicks && (nowMs < leftRingPulseUntilMs)
-        val leftRingHolding = (side == 0) && !suppressClicks && (leftRingHoldStartMs != 0L)
-        if (suppressClicks) {
+        val leftRingHolding = (side == 0) && !effectiveSuppressClicks && (leftRingHoldStartMs != 0L)
+        if (effectiveSuppressClicks) {
             triggerVal = 0f
             gripVal = 0f
             outStickX = 0f
             outStickY = 0f
+            buttonsMask = BTN_TOUCH_VALID or BTN_THUMB_TOUCH
+        } else if (leftPinkyStep.quickMenuPulseActive) {
+            triggerVal = 0f
+            gripVal = 0f
+            outStickX = 0f
+            outStickY = 0f
+            buttonsMask = buttonsMask or BTN_B or BTN_THUMB_TOUCH
         } else if (nonIndexActive) {
             triggerVal = 0f
             gripVal = 0f
@@ -1105,13 +1353,7 @@ internal class FullSpaceVrHandInputMapper(
                     outStickY = 0f
                 }
             }
-        } else if (leftRingPulseActive) {
-            triggerVal = 0f
-            gripVal = 0f
-            outStickX = 0f
-            outStickY = 0f
-            buttonsMask = buttonsMask or BTN_A or BTN_THUMB_TOUCH
-        } else if (leftRingHolding) {
+        } else if (leftRingHolding || leftPinkyStep.holding) {
             triggerVal = 0f
             gripVal = 0f
             outStickX = 0f
@@ -1120,27 +1362,27 @@ internal class FullSpaceVrHandInputMapper(
         } else {
             outStickX = 0f
             outStickY = 0f
-            val rawTriggerVal = if (isPinching) 1.0f else ((idxMcp + idxPip - 55f) / 110f).coerceIn(0f, 0.65f)
-            triggerVal = if (isPinching) 1.0f else lerpF(rawTriggerVal, 0f, aimSuppressBlend)
-            val rawGripVal = if (avgLower3Curl > 55f) {
-                ((avgLower3Curl - 40f) / 45f).coerceIn(0f, 1f)
+            val rawTriggerVal = if (effectiveIsPinching) 1.0f else ((idxMcp + idxPip - 55f) / 110f).coerceIn(0f, 0.65f)
+            triggerVal = if (effectiveIsPinching) 1.0f else lerpF(rawTriggerVal, 0f, aimSuppressBlend)
+            val rawGripVal = computeAnalogGripVal(isGripHeld, midMcp + midPip, rngMcp + rngPip, pnkMcp + pnkPip)
+            gripVal = if (isGripHeld || handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY) {
+                rawGripVal
             } else {
-                0f
+                lerpF(rawGripVal, 0f, aimSuppressBlend)
             }
-            gripVal = lerpF(rawGripVal, 0f, aimSuppressBlend)
             if (!blockIndex) {
-                if (isPinching) {
+                if (effectiveIsPinching) {
                     buttonsMask = buttonsMask or BTN_TRIGGER_CLICK or BTN_TRIGGER_TOUCH
                 } else if (triggerVal > 0.15f) {
                     buttonsMask = buttonsMask or BTN_TRIGGER_TOUCH
                 }
             }
-            if (gripVal > 0.75f) {
+            if (isGripHeld || gripVal > 0.75f) {
                 buttonsMask = buttonsMask or BTN_GRIP_CLICK or BTN_GRIP_TOUCH
             } else if (gripVal > 0.15f) {
                 buttonsMask = buttonsMask or BTN_GRIP_TOUCH
             }
-            if (outThumbTuck > 18f || isPinching) {
+            if (outThumbTuck > 18f || effectiveIsPinching) {
                 buttonsMask = buttonsMask or BTN_THUMB_TOUCH
             }
         }
@@ -1621,9 +1863,13 @@ internal class FullSpaceVrHandInputMapper(
         private const val RING_ENGAGE_M = 0.028f
         private const val RING_FALLBACK_M = 0.034f
         private const val RING_RELEASE_M = 0.042f
-        private const val LEFT_RING_HOLD_MS = 380L
+        private const val LEFT_RING_HOLD_MS = 300L
         private const val LEFT_RING_HOLD_OCCLUSION_GRACE_MS = 120L
-        private const val LEFT_RING_TOGGLE_PULSE_MS = 140L
+        private const val LEFT_RING_MIN_ACTIVE_HOLD_MS = 140L
+        private const val LEFT_RING_ACTIVE_RELEASE_M = 0.048f
+        private const val LEFT_RING_FAST_RELEASE_M = 0.068f
+        private const val LEFT_RING_ACTIVE_RELEASE_DEBOUNCE_MS = 140L
+        private const val LEFT_RING_ACTIVE_OCCLUSION_GRACE_MS = 280L
         private const val PINKY_ENGAGE_M = 0.038f
         private const val PINKY_FALLBACK_M = 0.048f
         private const val PINKY_RELEASE_M = 0.052f
@@ -1705,19 +1951,178 @@ internal class FullSpaceVrHandInputMapper(
             val releaseM: Float,
         )
 
+        private const val GRIP_ENGAGE_CURL_DEG = 86f
+        private const val GRIP_RELEASE_CURL_DEG = 64f
+        private const val GRIP_RELEASE_MIN_FINGER_DEG = 38f
+        private const val RAW_GRIP_MIN_FINGER_DEG = 45f
+        private const val GRIP_FINGER_MIN_MID_DEG = 72f
+        private const val GRIP_FINGER_MIN_RNG_DEG = 72f
+        private const val GRIP_FINGER_MIN_PNK_DEG = 65f
+        private const val GRIP_ENGAGE_FRAMES = 2
+        private const val GRIP_OCCLUSION_GRACE_MS = 450L
+        private const val GRIP_PINCH_ENGAGE_M = 0.024f
+        private const val GRIP_PINCH_RELEASE_M = 0.032f
+        internal const val LEFT_PINKY_DANCE_LOCK_HOLD_MS = 550L
+        internal const val LEFT_PINKY_OCCLUSION_GRACE_MS = 140L
+        internal const val LEFT_PINKY_QUICK_MENU_PULSE_MS = 130L
+        private const val LEFT_PINKY_FAST_RELEASE_M = 0.068f
+        private const val RIGHT_ACTION_MENU_HOLD_MS = 380L
+        private const val RIGHT_ACTION_MENU_IDLE_TIMEOUT_MS = 8000L
+
+        internal data class LeftPinkyStepResult(
+            val danceLockToggled: Boolean = false,
+            val holding: Boolean = false,
+            val quickMenuPulseActive: Boolean = false,
+        )
+
+        internal class LeftPinkyDanceLockTracker {
+            private var debounceFrames = 0
+            private var pressStartMs = 0L
+            private var lastSeenMs = 0L
+            private var latched = false
+            private var quickMenuPulseUntilMs = 0L
+
+            val isHolding: Boolean get() = pressStartMs != 0L
+
+            fun isPulseActive(nowMs: Long): Boolean = nowMs < quickMenuPulseUntilMs
+
+            fun reset() {
+                debounceFrames = 0
+                pressStartMs = 0L
+                lastSeenMs = 0L
+                latched = false
+                quickMenuPulseUntilMs = 0L
+            }
+
+            fun onUntracked(nowMs: Long) {
+                if (pressStartMs != 0L && (nowMs - lastSeenMs) > LEFT_PINKY_OCCLUSION_GRACE_MS) {
+                    debounceFrames = 0
+                    pressStartMs = 0L
+                    lastSeenMs = 0L
+                    latched = false
+                }
+            }
+
+            fun step(
+                nowMs: Long,
+                pinkyCand: Boolean,
+                pinkyStillHeld: Boolean,
+                clearlyOpened: Boolean,
+                suppressAll: Boolean,
+                danceLockActive: Boolean,
+                effectiveGenericProfile: Boolean,
+            ): LeftPinkyStepResult {
+                if (suppressAll) {
+                    reset()
+                    return LeftPinkyStepResult()
+                }
+                if (danceLockActive) {
+                    quickMenuPulseUntilMs = 0L
+                }
+                if (effectiveGenericProfile && !danceLockActive) {
+                    debounceFrames = 0
+                    pressStartMs = 0L
+                    lastSeenMs = 0L
+                    latched = false
+                    return LeftPinkyStepResult(quickMenuPulseActive = nowMs < quickMenuPulseUntilMs)
+                }
+                var toggled = false
+                if (pressStartMs == 0L) {
+                    if (pinkyCand) {
+                        debounceFrames++
+                        if (debounceFrames >= GESTURE_DEBOUNCE_FRAMES) {
+                            pressStartMs = nowMs
+                            lastSeenMs = nowMs
+                            latched = false
+                        }
+                    } else {
+                        debounceFrames = 0
+                    }
+                } else {
+                    if (pinkyStillHeld) {
+                        lastSeenMs = nowMs
+                        if (!latched && (nowMs - pressStartMs) >= LEFT_PINKY_DANCE_LOCK_HOLD_MS) {
+                            latched = true
+                            toggled = true
+                        }
+                    } else {
+                        val keepAlive = !clearlyOpened && (nowMs - lastSeenMs) <= LEFT_PINKY_OCCLUSION_GRACE_MS
+                        if (!keepAlive) {
+                            if (!latched && !danceLockActive && !effectiveGenericProfile) {
+                                quickMenuPulseUntilMs = nowMs + LEFT_PINKY_QUICK_MENU_PULSE_MS
+                            }
+                            debounceFrames = 0
+                            pressStartMs = 0L
+                            lastSeenMs = 0L
+                            latched = false
+                        }
+                    }
+                }
+                return LeftPinkyStepResult(
+                    danceLockToggled = toggled,
+                    holding = pressStartMs != 0L,
+                    quickMenuPulseActive = !danceLockActive && nowMs < quickMenuPulseUntilMs,
+                )
+            }
+        }
+
+        internal fun shouldUseLeftRingHoldDelay(side: Int, effectiveGenericProfile: Boolean): Boolean =
+            (side == 0) && !effectiveGenericProfile
+
+        internal fun shouldUseDirectRingGesture(side: Int, effectiveGenericProfile: Boolean): Boolean =
+            (side == 1) || effectiveGenericProfile
+
+        internal fun shouldArmRightActionMenu(
+            side: Int,
+            effectiveGenericProfile: Boolean,
+            heldMs: Long,
+        ): Boolean = (side == 1) && !effectiveGenericProfile && heldMs >= RIGHT_ACTION_MENU_HOLD_MS
+
+        internal fun computeAnalogGripVal(
+            isGripHeld: Boolean,
+            midCurlDeg: Float,
+            rngCurlDeg: Float,
+            pnkCurlDeg: Float,
+        ): Float {
+            if (isGripHeld) return 1.0f
+            if (minOf(midCurlDeg, rngCurlDeg, pnkCurlDeg) < RAW_GRIP_MIN_FINGER_DEG) return 0f
+            val avg = (midCurlDeg + rngCurlDeg + pnkCurlDeg) / 3f
+            return if (avg > 55f) {
+                ((avg - 40f) / 45f).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+        }
+
+        internal fun evaluateGripHysteresis(
+            wasHeld: Boolean,
+            midCurlDeg: Float,
+            rngCurlDeg: Float,
+            pnkCurlDeg: Float,
+        ): Boolean {
+            val avg = (midCurlDeg + rngCurlDeg + pnkCurlDeg) / 3f
+            val minFinger = minOf(midCurlDeg, rngCurlDeg, pnkCurlDeg)
+            return if (wasHeld) {
+                avg >= GRIP_RELEASE_CURL_DEG && minFinger >= GRIP_RELEASE_MIN_FINGER_DEG
+            } else {
+                midCurlDeg >= GRIP_FINGER_MIN_MID_DEG &&
+                    rngCurlDeg >= GRIP_FINGER_MIN_RNG_DEG &&
+                    pnkCurlDeg >= GRIP_FINGER_MIN_PNK_DEG &&
+                    avg >= GRIP_ENGAGE_CURL_DEG
+            }
+        }
+
         internal fun computePrePinchThresholds(idxCurlDeg: Float, avgLower3CurlDeg: Float): PrePinchThresholds {
             val idxC = idxCurlDeg.coerceIn(0f, 180f)
             val l3C = avgLower3CurlDeg.coerceIn(0f, 180f)
             val lower3Norm = (l3C / 160f).coerceIn(0f, 1f)
-            // High when middle-ring-pinky are extended straight (OK-sign pinch) or curled tight (fist pinch);
-            // 0 in neutral mid-curl (mouse / keyboard / holding a ball).
+            // High only when middle-ring-pinky are extended straight (OK-sign pointing pinch).
+            // Suppress loosening whenever lower 3 fingers are curled toward a Grip so holding objects
+            // never gets stolen by pre-pinch ray alignment.
             val lower3Straight = ((0.30f - lower3Norm) / 0.22f).coerceIn(0f, 1f)
-            val lower3Tucked = ((lower3Norm - 0.65f) / 0.25f).coerceIn(0f, 1f)
-            val extremeFactor = maxOf(lower3Straight, lower3Tucked)
-            // Phase divergence from index finger: 0 when all 4 fingers share the same shape (in-phase:
-            // mouse, typing, ball, flat palm, full fist), 1 when middle-pinky diverge strongly from index.
+            val gripSuppress = ((82f - l3C) / 18f).coerceIn(0f, 1f)
             val phaseFactor = ((abs(l3C - idxC) - 16f) / 34f).coerceIn(0f, 1f)
-            val postureEase = (phaseFactor * (0.45f + 0.55f * extremeFactor)).coerceIn(0f, 1f)
+            val postureEase = (phaseFactor * (0.45f + 0.55f * lower3Straight) * gripSuppress).coerceIn(0f, 1f)
             return PrePinchThresholds(
                 postureEase = postureEase,
                 startM = PRE_PINCH_START_STRICT_M + (PRE_PINCH_START_LOOSE_M - PRE_PINCH_START_STRICT_M) * postureEase,

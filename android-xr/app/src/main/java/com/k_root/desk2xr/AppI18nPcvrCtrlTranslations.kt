@@ -15,6 +15,8 @@ data class PcvrCtrlUiStrings(
     val rightTurnFollow: String = "Follow Profile",
     val rightTurnStick: String = "Right Stick X",
     val rightTurnYaw: String = "HMD Smooth Yaw",
+    val mouseTurnTitle: String = "VR Mouse Horizontal Turn",
+    val mouseTurnSummary: String = "Use PC mouse left/right for VR turn (turn off to pass mouse straight to VR games; auto-paused in F2 Type Mode)",
 )
 
 internal val enPcvrCtrlUiStrings = PcvrCtrlUiStrings()
@@ -32,6 +34,8 @@ internal val jaPcvrCtrlUiStrings = PcvrCtrlUiStrings(
     rightTurnFollow = "プロファイルに従う",
     rightTurnStick = "右スティック X 軸",
     rightTurnYaw = "HMD 直接スムーズ旋回",
+    mouseTurnTitle = "マウスでVR水平旋回",
+    mouseTurnSummary = "PCマウス左右でVR視点を回転します（他VRゲームでマウスを直接使う場合はオフ／F2文字入力モード中は自動オフ）",
 )
 
 internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
@@ -50,6 +54,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "跟随配置",
         rightTurnStick = "右摇杆 X 轴",
         rightTurnYaw = "头显平滑偏航",
+        mouseTurnTitle = "鼠标水平转向 VR",
+        mouseTurnSummary = "开启时用电脑鼠标左右旋转 VR 视角；关闭则直通给 VR 游戏（F2 输入模式自动暂停）",
     ),
     "zh-TW" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "虛擬控制器",
@@ -64,6 +70,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "跟隨設定檔",
         rightTurnStick = "右搖桿 X 軸",
         rightTurnYaw = "頭顯平滑偏航",
+        mouseTurnTitle = "滑鼠水平轉向 VR",
+        mouseTurnSummary = "開啟時以電腦滑鼠左右旋轉 VR 視角；關閉則直通給 VR 遊戲（F2 輸入模式自動暫停）",
     ),
     "ko" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "가상 컨트롤러",
@@ -78,6 +86,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "프로필 따름",
         rightTurnStick = "오른쪽 스틱 X",
         rightTurnYaw = "HMD 부드러운 회전",
+        mouseTurnTitle = "마우스로 VR 수평 회전",
+        mouseTurnSummary = "PC 마우스 좌우 이동으로 VR 시점 회전 (끄면 VR 게임으로 마우스 직접 전달 / F2 입력 모드 시 자동 꺼짐)",
     ),
     "de" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Virtuelle Controller",
@@ -92,6 +102,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "Profil folgen",
         rightTurnStick = "Rechter Stick X",
         rightTurnYaw = "Sanftes HMD-Gieren",
+        mouseTurnTitle = "VR-Horizontaldrehung per Maus",
+        mouseTurnSummary = "PC-Maus links/rechts dreht VR-Sicht (aus = Maus direkt an VR-Spiel; in F2 pausiert)",
     ),
     "fr" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Contrôleurs virtuels",
@@ -106,6 +118,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "Suivre le profil",
         rightTurnStick = "Stick droit X",
         rightTurnYaw = "Lacet HMD fluide",
+        mouseTurnTitle = "Rotation VR horizontale à la souris",
+        mouseTurnSummary = "La souris PC pivote la vue VR (désactivé = souris directe vers le jeu ; en pause en mode F2)",
     ),
     "es" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Mandos virtuales",
@@ -120,6 +134,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "Seguir perfil",
         rightTurnStick = "Joystick derecho X",
         rightTurnYaw = "Guiñada HMD suave",
+        mouseTurnTitle = "Giro VR horizontal con ratón",
+        mouseTurnSummary = "El ratón gira la vista VR (apagado = ratón directo al juego; en pausa en modo F2)",
     ),
     "it" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Controller virtuali",
@@ -134,6 +150,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "Segui profilo",
         rightTurnStick = "Stick destro X",
         rightTurnYaw = "Imbardata HMD fluida",
+        mouseTurnTitle = "Rotazione VR orizzontale con mouse",
+        mouseTurnSummary = "Il mouse ruota la vista VR (spento = mouse diretto al gioco; in pausa in modalità F2)",
     ),
     "pt" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Controles virtuais",
@@ -148,6 +166,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "Seguir perfil",
         rightTurnStick = "Analógico direito X",
         rightTurnYaw = "Guinada HMD suave",
+        mouseTurnTitle = "Giro VR horizontal com mouse",
+        mouseTurnSummary = "O mouse gira a visão VR (desligado = mouse direto ao jogo; pausado no modo F2)",
     ),
     "nl" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Virtuele controllers",
@@ -176,6 +196,8 @@ internal val pcvrCtrlUiTables: Map<String, PcvrCtrlUiStrings> = mapOf(
         rightTurnFollow = "По профилю",
         rightTurnStick = "Правый стик X",
         rightTurnYaw = "Плавный поворот HMD",
+        mouseTurnTitle = "Горизонтальный поворот VR мышью",
+        mouseTurnSummary = "Мышь ПК поворачивает обзор VR (выкл. = мышь напрямую в игру; пауза в режиме F2)",
     ),
     "uk" to PcvrCtrlUiStrings(
         virtualCtrlTitle = "Віртуальні контролери",

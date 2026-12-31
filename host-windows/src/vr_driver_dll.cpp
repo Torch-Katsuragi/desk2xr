@@ -48,9 +48,7 @@ constexpr const char* kCtrlLeftSerial = "DESK2XR-CTRL-L";
 constexpr const char* kCtrlRightSerial = "DESK2XR-CTRL-R";
 constexpr uint32_t    kSwapTextureCount = 3u;
 constexpr uint32_t    kDefaultKeyedMutexTimeoutMs = 50u;
-constexpr float       kNominalDiagonalFovDeg = 70.0f;
-constexpr float       kDefaultIpdMeters = 0.063f;
-constexpr float       kVrQuadDistanceMeters = 6.0f;
+constexpr float       kDefaultIpdMeters = kVrDefaultIpdMeters;
 
 inline uint32_t round_even(uint32_t v) noexcept {
     if (v < 2u) return 2u;
@@ -179,7 +177,53 @@ public:
         return vr_quality_tier_spec(vr_quality_tier_from_u32(m_tierId.load(std::memory_order_acquire)));
     }
 
-    void apply_tier_from_shm(const VrStateSlot& slot) noexcept {
+    void current_eye_dims(uint32_t& outW, uint32_t& outH) const noexcept {
+        const VrQualityTierSpec spec = current_tier_spec();
+        uint32_t w = spec.eyeWidth;
+        uint32_t h = spec.eyeHeight;
+        {
+            std::lock_guard<std::mutex> lk(m_opticsMtx);
+            if (m_eyeWidth >= 640u && m_eyeWidth <= 1920u &&
+                m_eyeHeight >= 480u && m_eyeHeight <= 1920u) {
+                w = m_eyeWidth;
+                h = m_eyeHeight;
+            }
+        }
+        outW = round_even(w);
+        outH = round_even(h);
+    }
+
+    void compute_current_projection(float outLeft[4], float outRight[4], float& outIpd) const noexcept {
+        VrShmOpticsSnapshot snap{};
+        {
+            std::lock_guard<std::mutex> lk(m_opticsMtx);
+            snap = m_opticsSnap;
+        }
+        if (snap.opticsGen > 0u &&
+            std::isfinite(snap.projTanHalfH) && snap.projTanHalfH > 0.10f &&
+            std::isfinite(snap.projTanUp) && snap.projTanUp > 0.10f &&
+            std::isfinite(snap.projTanDown) && snap.projTanDown > 0.10f) {
+            const float ipd = std::isfinite(snap.ipdMeters) ? std::clamp(snap.ipdMeters, 0.045f, 0.085f) : kDefaultIpdMeters;
+            const float ipdShift = (ipd * 0.5f) / kVrQuadDistanceMeters;
+            // OpenVR ComposeProjection convention: pfTop = -tanDown, pfBottom = +tanUp.
+            outLeft[0] = -snap.projTanHalfH + ipdShift;
+            outLeft[1] =  snap.projTanHalfH + ipdShift;
+            outLeft[2] = -snap.projTanDown;
+            outLeft[3] =  snap.projTanUp;
+            outRight[0] = -snap.projTanHalfH - ipdShift;
+            outRight[1] =  snap.projTanHalfH - ipdShift;
+            outRight[2] = -snap.projTanDown;
+            outRight[3] =  snap.projTanUp;
+            outIpd = ipd;
+            return;
+        }
+        const VrProjectionResult fallback = vr_compute_projection_from_optics(VrOpticsParams{}, current_tier_spec().tier);
+        std::memcpy(outLeft, fallback.leftEye, sizeof(fallback.leftEye));
+        std::memcpy(outRight, fallback.rightEye, sizeof(fallback.rightEye));
+        outIpd = fallback.ipdMeters;
+    }
+
+    void apply_tier_from_shm(const VrStateSlot& slot, const VrShmOpticsSnapshot& optics = VrShmOpticsSnapshot{}) noexcept {
         const VrQualityTierSpec spec = vr_quality_tier_spec(vr_quality_tier_from_u32(slot.sessionFlags.qualityTier));
         m_tierId.store(static_cast<uint32_t>(spec.tier), std::memory_order_release);
         m_targetFps.store(
@@ -187,14 +231,81 @@ public:
                 ? slot.sessionFlags.targetFps
                 : spec.fps,
             std::memory_order_release);
+        std::lock_guard<std::mutex> lk(m_opticsMtx);
+        if (slot.sessionFlags.eyeWidth >= 640u && slot.sessionFlags.eyeWidth <= 1920u &&
+            slot.sessionFlags.eyeHeight >= 480u && slot.sessionFlags.eyeHeight <= 1920u) {
+            m_eyeWidth = round_even(slot.sessionFlags.eyeWidth);
+            m_eyeHeight = round_even(slot.sessionFlags.eyeHeight);
+        } else {
+            m_eyeWidth = round_even(spec.eyeWidth);
+            m_eyeHeight = round_even(spec.eyeHeight);
+        }
+        if (optics.opticsGen > 0u) {
+            m_opticsSnap = optics;
+        }
     }
 
-    void update_from_shm(const VrStateSlot& slot) {
-        apply_tier_from_shm(slot);
+    void update_from_shm(const VrStateSlot& slot, const VrShmOpticsSnapshot& optics = VrShmOpticsSnapshot{}) {
+        apply_tier_from_shm(slot, optics);
         m_lastPoseSeq.store(slot.poseSeq, std::memory_order_release);
 
         if (!m_activated.load(std::memory_order_acquire) || m_objectId == vr::k_unTrackedDeviceIndexInvalid) {
             return;
+        }
+
+        // Push updated per-device projection, IPD, and render size live to SteamVR.
+        uint32_t curEyeW = 0u, curEyeH = 0u;
+        current_eye_dims(curEyeW, curEyeH);
+        uint32_t curOptGen = 0u;
+        {
+            std::lock_guard<std::mutex> lk(m_opticsMtx);
+            curOptGen = m_opticsSnap.opticsGen;
+        }
+        const bool optGenChanged = (curOptGen > 0u && curOptGen != m_appliedOpticsGen);
+        const bool dimsChanged = (curEyeW != m_appliedEyeW || curEyeH != m_appliedEyeH);
+        if (optGenChanged || dimsChanged) {
+            float projL[4]{}, projR[4]{}, ipd = kDefaultIpdMeters;
+            compute_current_projection(projL, projR, ipd);
+            vr::HmdRect2_t rectL{};
+            rectL.vTopLeft.v[0] = projL[0];
+            rectL.vTopLeft.v[1] = projL[2];
+            rectL.vBottomRight.v[0] = projL[1];
+            rectL.vBottomRight.v[1] = projL[3];
+            vr::HmdRect2_t rectR{};
+            rectR.vTopLeft.v[0] = projR[0];
+            rectR.vTopLeft.v[1] = projR[2];
+            rectR.vBottomRight.v[0] = projR[1];
+            rectR.vBottomRight.v[1] = projR[3];
+            vr::HmdMatrix34_t eyeL{};
+            eyeL.m[0][0] = 1.0f; eyeL.m[1][1] = 1.0f; eyeL.m[2][2] = 1.0f;
+            eyeL.m[0][3] = -ipd * 0.5f;
+            vr::HmdMatrix34_t eyeR{};
+            eyeR.m[0][0] = 1.0f; eyeR.m[1][1] = 1.0f; eyeR.m[2][2] = 1.0f;
+            eyeR.m[0][3] =  ipd * 0.5f;
+            if (auto* props = vr::VRProperties()) {
+                props->SetFloatProperty(m_propContainer, vr::Prop_UserIpdMeters_Float, ipd);
+            }
+            if (auto* host = vr::VRServerDriverHost()) {
+                host->SetDisplayEyeToHead(m_objectId, eyeL, eyeR);
+                host->SetDisplayProjectionRaw(m_objectId, rectL, rectR);
+                if (dimsChanged) {
+                    host->SetRecommendedRenderTargetSize(m_objectId, curEyeW, curEyeH);
+                }
+            }
+            if (vr::VRDriverLog()) {
+                constexpr double kRadToDeg = 57.2957795130823208768;
+                const float hDeg = static_cast<float>((std::atan(projL[1] - ((ipd * 0.5f) / kVrQuadDistanceMeters)) +
+                                                       std::atan(-projL[0] + ((ipd * 0.5f) / kVrQuadDistanceMeters))) * kRadToDeg);
+                const float vDeg = static_cast<float>((std::atan(projL[3]) + std::atan(-projL[2])) * kRadToDeg);
+                char msg[192]{};
+                std::snprintf(msg, sizeof(msg),
+                              "[desk2xr] optics updated gen=%u fov=%.1fx%.1fdeg ipd=%.1fmm eye=%ux%u\n",
+                              curOptGen, hDeg, vDeg, ipd * 1000.0f, curEyeW, curEyeH);
+                vr::VRDriverLog()->Log(msg);
+            }
+            m_appliedOpticsGen = curOptGen;
+            m_appliedEyeW = curEyeW;
+            m_appliedEyeH = curEyeH;
         }
 
         const bool connected = (slot.sessionFlags.hmdConnected != 0u);
@@ -261,6 +372,10 @@ public:
             }
         }
 
+        float initProjL[4]{}, initProjR[4]{}, initIpd = kDefaultIpdMeters;
+        compute_current_projection(initProjL, initProjR, initIpd);
+        uint32_t initEyeW = 0u, initEyeH = 0u;
+        current_eye_dims(initEyeW, initEyeH);
         const float fps = static_cast<float>(m_targetFps.load(std::memory_order_acquire));
         auto* props = vr::VRProperties();
         props->SetStringProperty(m_propContainer, vr::Prop_ModelNumber_String, "Desk2XR Virtual HMD");
@@ -269,7 +384,7 @@ public:
         props->SetStringProperty(m_propContainer, vr::Prop_RenderModelName_String, "{desk2xr}desk2xr_hand");
         props->SetFloatProperty(m_propContainer, vr::Prop_DisplayFrequency_Float, fps);
         props->SetFloatProperty(m_propContainer, vr::Prop_SecondsFromVsyncToPhotons_Float, 0.0f);
-        props->SetFloatProperty(m_propContainer, vr::Prop_UserIpdMeters_Float, kDefaultIpdMeters);
+        props->SetFloatProperty(m_propContainer, vr::Prop_UserIpdMeters_Float, initIpd);
         props->SetBoolProperty(m_propContainer, vr::Prop_IsOnDesktop_Bool, false);
         props->SetUint64Property(m_propContainer, vr::Prop_CurrentUniverseId_Uint64, 2);
         props->SetBoolProperty(m_propContainer, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
@@ -277,6 +392,12 @@ public:
         if (adapterLuid != 0ULL) {
             props->SetUint64Property(m_propContainer, vr::Prop_GraphicsAdapterLuid_Uint64, adapterLuid);
         }
+        {
+            std::lock_guard<std::mutex> lk(m_opticsMtx);
+            m_appliedOpticsGen = m_opticsSnap.opticsGen;
+        }
+        m_appliedEyeW = initEyeW;
+        m_appliedEyeH = initEyeH;
 
         m_activated.store(true, std::memory_order_release);
         start_vsync_thread();
@@ -333,49 +454,45 @@ public:
     // ---------------- IVRDisplayComponent ----------------
 
     void GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) override {
-        const VrQualityTierSpec spec = current_tier_spec();
+        uint32_t ew = 0u, eh = 0u;
+        current_eye_dims(ew, eh);
         if (pnX) *pnX = 0;
         if (pnY) *pnY = 0;
-        if (pnWidth) *pnWidth = spec.eyeWidth * 2u;
-        if (pnHeight) *pnHeight = spec.eyeHeight;
+        if (pnWidth) *pnWidth = ew * 2u;
+        if (pnHeight) *pnHeight = eh;
     }
 
     bool IsDisplayOnDesktop() override { return false; }
     bool IsDisplayRealDisplay() override { return false; }
 
     void GetRecommendedRenderTargetSize(uint32_t* pnWidth, uint32_t* pnHeight) override {
-        const VrQualityTierSpec spec = current_tier_spec();
+        uint32_t ew = 0u, eh = 0u;
+        current_eye_dims(ew, eh);
         // Advertise the base per-eye encode resolution (1.0x) instead of pre-multiplying
         // by overscanScale. SteamVR Auto resolution scales this baseline for GPU headroom,
         // while GetProjectionRaw() retains overscanScale for ATW black-edge protection.
-        if (pnWidth) *pnWidth = round_even(spec.eyeWidth);
-        if (pnHeight) *pnHeight = round_even(spec.eyeHeight);
+        if (pnWidth) *pnWidth = ew;
+        if (pnHeight) *pnHeight = eh;
     }
 
     void GetEyeOutputViewport(vr::EVREye eEye, uint32_t* pnX, uint32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) override {
-        const VrQualityTierSpec spec = current_tier_spec();
+        uint32_t ew = 0u, eh = 0u;
+        current_eye_dims(ew, eh);
         if (pnY) *pnY = 0;
-        if (pnWidth) *pnWidth = spec.eyeWidth;
-        if (pnHeight) *pnHeight = spec.eyeHeight;
-        if (pnX) *pnX = (eEye == vr::Eye_Left) ? 0u : spec.eyeWidth;
+        if (pnWidth) *pnWidth = ew;
+        if (pnHeight) *pnHeight = eh;
+        if (pnX) *pnX = (eEye == vr::Eye_Left) ? 0u : ew;
     }
 
     void GetProjectionRaw(vr::EVREye eEye, float* pfLeft, float* pfRight, float* pfTop, float* pfBottom) override {
-        constexpr double kPi = 3.14159265358979323846;
-        const VrQualityTierSpec spec = current_tier_spec();
-        const float aspect = static_cast<float>(spec.eyeWidth) / static_cast<float>(spec.eyeHeight);
-        const float halfDiagRad = static_cast<float>((kNominalDiagonalFovDeg * 0.5) * (kPi / 180.0));
-        const float tanHalfDiag = std::tan(halfDiagRad) * spec.overscanScale;
-        const float denom = std::sqrt(aspect * aspect + 1.0f);
-        const float tanHalfH = tanHalfDiag * (aspect / denom);
-        const float tanHalfV = tanHalfDiag * (1.0f / denom);
-        // Compensate stereo convergence for the finite flat quad distance so infinity stays parallel.
-        const float ipdShift = (kDefaultIpdMeters * 0.5f) / kVrQuadDistanceMeters;
-        const float eyeShift = (eEye == vr::Eye_Left) ? ipdShift : -ipdShift;
-        if (pfLeft) *pfLeft = -tanHalfH + eyeShift;
-        if (pfRight) *pfRight = tanHalfH + eyeShift;
-        if (pfTop) *pfTop = -tanHalfV;
-        if (pfBottom) *pfBottom = tanHalfV;
+        float projL[4]{}, projR[4]{}, ipd = kDefaultIpdMeters;
+        compute_current_projection(projL, projR, ipd);
+        (void)ipd;
+        const float* p = (eEye == vr::Eye_Left) ? projL : projR;
+        if (pfLeft) *pfLeft = p[0];
+        if (pfRight) *pfRight = p[1];
+        if (pfTop) *pfTop = p[2];
+        if (pfBottom) *pfBottom = p[3];
     }
 
     vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye eEye, float fU, float fV) override {
@@ -711,6 +828,13 @@ private:
     VrDriverIpcClient* m_ipc = nullptr;
     std::atomic<uint32_t> m_tierId{ static_cast<uint32_t>(VrQualityTier::Standard) };
     std::atomic<uint32_t> m_targetFps{ 72u };
+    mutable std::mutex m_opticsMtx;
+    VrShmOpticsSnapshot m_opticsSnap{};
+    uint32_t m_eyeWidth = 1600u;
+    uint32_t m_eyeHeight = 1000u;
+    uint32_t m_appliedOpticsGen = 0u;
+    uint32_t m_appliedEyeW = 0u;
+    uint32_t m_appliedEyeH = 0u;
     std::atomic<uint32_t> m_lastPoseSeq{ 0u };
     uint32_t m_lastSubmittedPoseSeq = 0u;
     uint64_t m_lastPoseSubmitNs = 0ULL;
@@ -948,7 +1072,14 @@ public:
 
         auto* inp = vr::VRDriverInput();
         const bool hasFingerAngles = (st.bonesValid & kVrBoneFlagFingerAngles) != 0u;
+        const bool liveFingers = (ctrlConnected && st.valid != 0u && hasFingerAngles);
+        const bool keepNeutralThumbTouch = (danceLock && ctrlConnected && st.valid != 0u);
         const VrHandFingerAngles neutralAngles = vr_make_neutral_finger_angles();
+        const auto fingerCurlNorm = [&](int f) noexcept -> float {
+            if (!hasFingerAngles) return 0.0f;
+            const float sum = st.fingerAngles.curlDeg[f][0] + st.fingerAngles.curlDeg[f][1] + st.fingerAngles.curlDeg[f][2];
+            return std::clamp(sum / 240.0f, 0.0f, 1.0f);
+        };
         if (effectiveLock) {
             inp->UpdateScalarComponent(m_triggerValue, 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_triggerClick, false, 0.0);
@@ -959,15 +1090,15 @@ public:
             inp->UpdateScalarComponent(m_thumbX, 0.0f, 0.0);
             inp->UpdateScalarComponent(m_thumbY, 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_thumbClick, false, 0.0);
-            inp->UpdateBooleanComponent(m_thumbTouch, false, 0.0);
+            inp->UpdateBooleanComponent(m_thumbTouch, keepNeutralThumbTouch, 0.0);
             inp->UpdateScalarComponent(m_trackpadX, 0.0f, 0.0);
             inp->UpdateScalarComponent(m_trackpadY, 0.0f, 0.0);
-            inp->UpdateBooleanComponent(m_trackpadTouch, false, 0.0);
+            inp->UpdateBooleanComponent(m_trackpadTouch, keepNeutralThumbTouch, 0.0);
             inp->UpdateScalarComponent(m_trackpadForce, 0.0f, 0.0);
-            inp->UpdateScalarComponent(m_fingerIndex, 0.0f, 0.0);
-            inp->UpdateScalarComponent(m_fingerMiddle, 0.0f, 0.0);
-            inp->UpdateScalarComponent(m_fingerRing, 0.0f, 0.0);
-            inp->UpdateScalarComponent(m_fingerPinky, 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerIndex, liveFingers ? fingerCurlNorm(0) : 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerMiddle, liveFingers ? fingerCurlNorm(1) : 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerRing, liveFingers ? fingerCurlNorm(2) : 0.0f, 0.0);
+            inp->UpdateScalarComponent(m_fingerPinky, liveFingers ? fingerCurlNorm(3) : 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_btnAClick, false, 0.0);
             inp->UpdateBooleanComponent(m_btnATouch, false, 0.0);
             inp->UpdateBooleanComponent(m_btnBClick, false, 0.0);
@@ -994,11 +1125,6 @@ public:
             const bool thumbTouch = hasExplicitTouch
                 ? (((bm & kVrBtnThumbTouch) != 0u) || stickActive)
                 : stickActive;
-            const auto fingerCurlNorm = [&](int f) noexcept -> float {
-                if (!hasFingerAngles) return 0.0f;
-                const float sum = st.fingerAngles.curlDeg[f][0] + st.fingerAngles.curlDeg[f][1] + st.fingerAngles.curlDeg[f][2];
-                return std::clamp(sum / 240.0f, 0.0f, 1.0f);
-            };
             inp->UpdateScalarComponent(m_triggerValue, trig, 0.0);
             inp->UpdateBooleanComponent(m_triggerClick, trigClick || trig > 0.85f, 0.0);
             inp->UpdateBooleanComponent(m_triggerTouch, trigTouch, 0.0);
@@ -1013,7 +1139,6 @@ public:
             inp->UpdateScalarComponent(m_trackpadY, 0.0f, 0.0);
             inp->UpdateBooleanComponent(m_trackpadTouch, thumbTouch, 0.0);
             inp->UpdateScalarComponent(m_trackpadForce, 0.0f, 0.0);
-            const bool liveFingers = (st.valid != 0u && hasFingerAngles);
             inp->UpdateScalarComponent(m_fingerIndex, liveFingers ? fingerCurlNorm(0) : 0.0f, 0.0);
             inp->UpdateScalarComponent(m_fingerMiddle, liveFingers ? fingerCurlNorm(1) : 0.0f, 0.0);
             inp->UpdateScalarComponent(m_fingerRing, liveFingers ? fingerCurlNorm(2) : 0.0f, 0.0);
@@ -1042,7 +1167,7 @@ public:
             }
         }
         if (m_skeletonHandle != vr::k_ulInvalidInputComponentHandle) {
-            const VrHandFingerAngles& useAngles = (!effectiveLock && st.valid != 0u && hasFingerAngles) ? st.fingerAngles : neutralAngles;
+            const VrHandFingerAngles& useAngles = liveFingers ? st.fingerAngles : neutralAngles;
             VrBonePose pose31[kVrOpenVrBoneCount]{};
             vr_build_31_skeleton_from_angles(useAngles, m_isRight, pose31);
             vr::VRBoneTransform_t ovrBones[kVrOpenVrBoneCount]{};
@@ -1248,14 +1373,15 @@ private:
                 bool readOk = false;
                 {
                     std::lock_guard<std::mutex> lk(m_syncMtx);
-                    if (m_hmdAdded && m_shmReader.read_latest(slot, &shmSeq)) {
+                    VrShmOpticsSnapshot optics{};
+                    if (m_hmdAdded && m_shmReader.read_latest(slot, &shmSeq, kVrStateShmLocalName, &optics)) {
                         if (shmSeq != lastShmSeq) {
                             lastShmSeq = shmSeq;
                             readOk = true;
                             const bool connected = (slot.sessionFlags.hmdConnected != 0u);
                             const bool danceLock = (slot.sessionFlags.danceLockActive != 0u);
                             if (m_hmd && m_hmd->is_activated()) {
-                                m_hmd->update_from_shm(slot);
+                                m_hmd->update_from_shm(slot, optics);
                             }
                             if (m_ctrlsAdded) {
                                 const bool ctrlActive = connected && m_virtualCtrlsActive.load(std::memory_order_acquire);
@@ -1282,7 +1408,8 @@ private:
     void sync_from_shm(bool allowExternalScan) {
         std::lock_guard<std::mutex> lk(m_syncMtx);
         VrStateSlot slot{};
-        if (!m_shmReader.read_latest(slot)) {
+        VrShmOpticsSnapshot optics{};
+        if (!m_shmReader.read_latest(slot, nullptr, kVrStateShmLocalName, &optics)) {
             return;
         }
         const uint64_t nowNs = vr_monotonic_now_ns();
@@ -1304,7 +1431,7 @@ private:
 
         if (connected) {
             if (!m_hmdAdded && m_hmd && vr::VRServerDriverHost()) {
-                m_hmd->apply_tier_from_shm(slot);
+                m_hmd->apply_tier_from_shm(slot, optics);
                 if (vr::VRServerDriverHost()->TrackedDeviceAdded(
                         kHmdSerial, vr::TrackedDeviceClass_HMD, m_hmd.get())) {
                     m_hmdAdded = true;
@@ -1326,7 +1453,7 @@ private:
                 m_ctrlsAdded = (lOk || rOk);
             }
             if (m_hmdAdded && m_hmd) {
-                m_hmd->update_from_shm(slot);
+                m_hmd->update_from_shm(slot, optics);
             }
             if (m_ctrlsAdded) {
                 if (m_ctrlLeft) {
@@ -1339,7 +1466,7 @@ private:
                 }
             }
         } else if (m_hmdAdded && m_hmd && m_hmd->is_activated()) {
-            m_hmd->update_from_shm(slot);
+            m_hmd->update_from_shm(slot, optics);
             if (m_ctrlsAdded) {
                 if (m_ctrlLeft) {
                     m_ctrlLeft->set_role_hint(true);

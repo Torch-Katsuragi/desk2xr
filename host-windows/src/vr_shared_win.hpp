@@ -74,7 +74,12 @@ static constexpr uint32_t kVrBoneFlagSystemRayValid = 1u << 1;
 static constexpr uint32_t kVrBoneFlagRawPose        = 1u << 2;
 static constexpr uint32_t kVrBoneFlagFingerAngles   = 1u << 3;
 
-static constexpr uint16_t kVrTurnImpulseMagic = 0x5452u; // "TR"
+static constexpr uint16_t kVrTurnImpulseMagic    = 0x5452u; // "TR"
+static constexpr uint16_t kVrMouseFlagHasButtons = 1u << 0;
+static constexpr uint16_t kVrMouseFlagLeftDown   = 1u << 1;
+static constexpr uint16_t kVrMouseFlagRightDown  = 1u << 2;
+static constexpr uint16_t kVrMouseFlagMiddleDown = 1u << 3;
+static constexpr uint16_t kVrMouseFlagHasWheel   = 1u << 4;
 
 // Bitflags packed into D2xVrSessionConfigPayload::reserved.
 static constexpr uint16_t kVrCfgFlagFocusedValid  = 1u << 0;
@@ -176,20 +181,157 @@ struct VrQualityTierSpec {
 inline constexpr VrQualityTierSpec vr_quality_tier_spec(VrQualityTier tier) noexcept {
     switch (tier) {
     case VrQualityTier::Light:
-        return { VrQualityTier::Light, 2560u, 800u, 1280u, 800u, 72u, 1.12f };
+        return { VrQualityTier::Light, 2560u, 800u, 1280u, 800u, 72u, 1.08f };
     case VrQualityTier::Native:
-        return { VrQualityTier::Native, 3840u, 1200u, 1920u, 1200u, 72u, 1.12f };
+        return { VrQualityTier::Native, 3840u, 1200u, 1920u, 1200u, 72u, 1.08f };
     case VrQualityTier::Smooth90:
-        return { VrQualityTier::Smooth90, 2560u, 800u, 1280u, 800u, 90u, 1.12f };
+        return { VrQualityTier::Smooth90, 2560u, 800u, 1280u, 800u, 90u, 1.08f };
     case VrQualityTier::Standard:
     default:
-        return { VrQualityTier::Standard, 3200u, 1000u, 1600u, 1000u, 72u, 1.12f };
+        return { VrQualityTier::Standard, 3200u, 1000u, 1600u, 1000u, 72u, 1.08f };
     }
 }
 
 inline constexpr VrQualityTier vr_quality_tier_from_u32(uint32_t v) noexcept {
     if (v <= 3u) return static_cast<VrQualityTier>(v);
     return VrQualityTier::Standard;
+}
+
+static constexpr float kVrDefaultDiagonalFovDeg = 70.0f;
+static constexpr float kVrDefaultEyeAspect = 1.6f;
+static constexpr float kVrDefaultIpdMeters = 0.063f;
+static constexpr float kVrDefaultOverscanScale = 1.08f;
+static constexpr float kVrQuadDistanceMeters = 6.0f;
+static constexpr float kVrNarrowFovVerticalDegThreshold = 55.0f;
+
+struct VrOpticsParams {
+    bool  valid = false;
+    float tanHalfH = 0.0f;
+    float tanUp = 0.0f;
+    float tanDown = 0.0f;
+    float ipdMeters = kVrDefaultIpdMeters;
+    float overscanScale = kVrDefaultOverscanScale;
+    float hudFitScale = 1.0f;
+};
+
+struct VrProjectionResult {
+    float leftEye[4];  // left (<0), right (>0), top (<0), bottom (>0)
+    float rightEye[4]; // left (<0), right (>0), top (<0), bottom (>0)
+    float ipdMeters;
+    float aspect;
+};
+
+struct VrShmOpticsSnapshot {
+    uint32_t opticsGen = 0u;
+    float    projTanHalfH = 0.0f;
+    float    projTanUp = 0.0f;
+    float    projTanDown = 0.0f;
+    float    ipdMeters = kVrDefaultIpdMeters;
+};
+
+inline uint32_t vr_float_to_u32(float f) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+inline float vr_u32_to_float(uint32_t u) noexcept {
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline VrOpticsParams vr_sanitize_optics(const VrOpticsParams& in) noexcept {
+    constexpr double kRadToDeg = 57.2957795130823208768;
+    VrOpticsParams out = in;
+    out.ipdMeters = std::isfinite(in.ipdMeters) ? std::clamp(in.ipdMeters, 0.045f, 0.085f) : kVrDefaultIpdMeters;
+    out.overscanScale = std::isfinite(in.overscanScale) ? std::clamp(in.overscanScale, 1.00f, 1.25f) : kVrDefaultOverscanScale;
+    out.hudFitScale = std::isfinite(in.hudFitScale) ? std::clamp(in.hudFitScale, 1.00f, 2.00f) : 1.0f;
+
+    const bool tansFinite = std::isfinite(in.tanHalfH) && std::isfinite(in.tanUp) && std::isfinite(in.tanDown);
+    if (in.valid && tansFinite &&
+        in.tanHalfH >= 0.15f && in.tanHalfH <= 1.65f &&
+        in.tanUp >= 0.15f && in.tanUp <= 1.65f &&
+        in.tanDown >= 0.15f && in.tanDown <= 1.65f) {
+        out.valid = true;
+        out.tanHalfH = std::clamp(in.tanHalfH, 0.15f, 1.65f);
+        out.tanUp = std::clamp(in.tanUp, 0.15f, 1.65f);
+        out.tanDown = std::clamp(in.tanDown, 0.15f, 1.65f);
+        const float vFovDeg = static_cast<float>((std::atan(out.tanUp) + std::atan(out.tanDown)) * kRadToDeg);
+        if (vFovDeg >= kVrNarrowFovVerticalDegThreshold) {
+            out.hudFitScale = 1.0f;
+        }
+    } else {
+        out.valid = false;
+        out.tanHalfH = 0.0f;
+        out.tanUp = 0.0f;
+        out.tanDown = 0.0f;
+    }
+    return out;
+}
+
+inline VrProjectionResult vr_compute_projection_from_optics(
+    const VrOpticsParams& raw,
+    VrQualityTier tier = VrQualityTier::Standard) noexcept {
+    constexpr double kPi = 3.14159265358979323846;
+    (void)tier;
+    const VrOpticsParams opt = vr_sanitize_optics(raw);
+    const float scale = opt.overscanScale * opt.hudFitScale;
+    float projH = 0.0f;
+    float projU = 0.0f;
+    float projD = 0.0f;
+    if (opt.valid) {
+        projH = std::clamp(opt.tanHalfH * scale, 0.15f, 2.50f);
+        projU = std::clamp(opt.tanUp * scale, 0.15f, 2.50f);
+        projD = std::clamp(opt.tanDown * scale, 0.15f, 2.50f);
+    } else {
+        const float halfDiagRad = static_cast<float>((kVrDefaultDiagonalFovDeg * 0.5) * (kPi / 180.0));
+        const float tanHalfDiag = std::tan(halfDiagRad) * scale;
+        const float denom = std::sqrt(kVrDefaultEyeAspect * kVrDefaultEyeAspect + 1.0f);
+        projH = std::clamp(tanHalfDiag * (kVrDefaultEyeAspect / denom), 0.15f, 2.50f);
+        const float halfV = std::clamp(tanHalfDiag * (1.0f / denom), 0.15f, 2.50f);
+        projU = halfV;
+        projD = halfV;
+    }
+    const float ipd = opt.ipdMeters;
+    const float ipdShift = (ipd * 0.5f) / kVrQuadDistanceMeters;
+    // OpenVR ComposeProjection convention: pfTop maps to y_ndc=-1 (bottom of DX texture)
+    // and pfBottom maps to y_ndc=+1 (top of DX texture), so pfTop = -tanDown and pfBottom = +tanUp.
+    VrProjectionResult res{};
+    res.leftEye[0] = -projH + ipdShift;
+    res.leftEye[1] =  projH + ipdShift;
+    res.leftEye[2] = -projD;
+    res.leftEye[3] =  projU;
+    res.rightEye[0] = -projH - ipdShift;
+    res.rightEye[1] =  projH - ipdShift;
+    res.rightEye[2] = -projD;
+    res.rightEye[3] =  projU;
+    res.ipdMeters = ipd;
+    res.aspect = (2.0f * projH) / std::max(0.05f, projU + projD);
+    return res;
+}
+
+inline void vr_compute_optics_eye_resolution(
+    VrQualityTier tier,
+    const VrOpticsParams& raw,
+    uint32_t& outEyeW,
+    uint32_t& outEyeH) noexcept {
+    const VrQualityTierSpec spec = vr_quality_tier_spec(tier);
+    const VrOpticsParams opt = vr_sanitize_optics(raw);
+    if (!opt.valid) {
+        outEyeW = spec.eyeWidth;
+        outEyeH = spec.eyeHeight;
+        return;
+    }
+    const float aspect = std::clamp((2.0f * opt.tanHalfH) / std::max(0.05f, opt.tanUp + opt.tanDown), 0.75f, 2.15f);
+    const double area = static_cast<double>(spec.eyeWidth) * static_cast<double>(spec.eyeHeight);
+    auto round16 = [](double v, uint32_t lo, uint32_t hi) noexcept -> uint32_t {
+        uint32_t u = static_cast<uint32_t>(std::lround(std::max(0.0, v)));
+        u = ((u + 8u) / 16u) * 16u;
+        return std::clamp(u, lo, hi);
+    };
+    outEyeW = round16(std::sqrt(area * static_cast<double>(aspect)), 640u, 1920u);
+    outEyeH = round16(static_cast<double>(outEyeW) / static_cast<double>(aspect), 480u, 1920u);
 }
 
 // Unified coordinate convention:
@@ -911,7 +1053,7 @@ public:
 
     bool is_open() const noexcept { return m_layout != nullptr; }
 
-    void write_state(const VrStateSlot& state) noexcept {
+    void write_state(const VrStateSlot& state, const VrShmOpticsSnapshot* optSnap = nullptr) noexcept {
         if (!m_layout) return;
         const uint32_t curSlot = m_layout->header.activeSlot.load(std::memory_order_relaxed) & 1u;
         const uint32_t nextSlot = curSlot ^ 1u;
@@ -928,6 +1070,13 @@ public:
 
         std::memcpy(&m_layout->slots[nextSlot], &state, sizeof(VrStateSlot));
         m_layout->slots[nextSlot].hostMonotonicNs = nowNs;
+        if (optSnap != nullptr) {
+            m_layout->header.reserved[0] = optSnap->opticsGen;
+            m_layout->header.reserved[1] = vr_float_to_u32(optSnap->projTanHalfH);
+            m_layout->header.reserved[2] = vr_float_to_u32(optSnap->projTanUp);
+            m_layout->header.reserved[3] = vr_float_to_u32(optSnap->projTanDown);
+            m_layout->header.reserved[4] = vr_float_to_u32(optSnap->ipdMeters);
+        }
         m_layout->header.activeSlot.store(nextSlot, std::memory_order_release);
         m_layout->header.lastWriteNs.store(nowNs, std::memory_order_release);
 
@@ -981,7 +1130,11 @@ public:
 
     bool is_open() const noexcept { return m_layout != nullptr; }
 
-    bool read_latest(VrStateSlot& out, uint32_t* outSeq = nullptr, const wchar_t* name = kVrStateShmLocalName) {
+    bool read_latest(
+        VrStateSlot& out,
+        uint32_t* outSeq = nullptr,
+        const wchar_t* name = kVrStateShmLocalName,
+        VrShmOpticsSnapshot* outOptics = nullptr) {
         if (!m_layout && !open(name)) return false;
         for (int attempt = 0; attempt < 8; ++attempt) {
             const uint32_t s1 = m_layout->header.seq.load(std::memory_order_acquire);
@@ -991,10 +1144,19 @@ public:
             }
             const uint32_t slot = m_layout->header.activeSlot.load(std::memory_order_acquire) & 1u;
             std::memcpy(&out, &m_layout->slots[slot], sizeof(VrStateSlot));
+            VrShmOpticsSnapshot opt{};
+            if (outOptics != nullptr) {
+                opt.opticsGen = m_layout->header.reserved[0];
+                opt.projTanHalfH = vr_u32_to_float(m_layout->header.reserved[1]);
+                opt.projTanUp = vr_u32_to_float(m_layout->header.reserved[2]);
+                opt.projTanDown = vr_u32_to_float(m_layout->header.reserved[3]);
+                opt.ipdMeters = vr_u32_to_float(m_layout->header.reserved[4]);
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t s2 = m_layout->header.seq.load(std::memory_order_acquire);
             if (s1 == s2) {
                 if (outSeq) *outSeq = s2;
+                if (outOptics) *outOptics = opt;
                 return true;
             }
         }

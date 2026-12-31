@@ -66,4 +66,5 @@ dependencies {
     implementation("androidx.xr.runtime:runtime:1.0.0")
     implementation("androidx.xr.scenecore:scenecore:1.0.1")
     implementation("androidx.xr.arcore:arcore:1.0.0")
+    testImplementation("junit:junit:4.13.2")
 }

@@ -568,6 +568,7 @@ struct VrRuntimeConfig {
     VrVirtualCtrlMode virtualCtrlMode = VrVirtualCtrlMode::Auto;
     VrInputProfile inputProfile = VrInputProfile::Auto;
     VrRightTurnMode rightTurnMode = VrRightTurnMode::FollowProfile;
+    VrOpticsParams optics{};
 };
 
 class VrHostController {
@@ -685,11 +686,11 @@ public:
                     m_state.sessionFlags.hmdConnected = 1u;
                     m_state.sessionFlags.qualityTier = static_cast<uint32_t>(spec.tier);
                     m_state.sessionFlags.targetFps = spec.fps;
-                    m_state.sessionFlags.eyeWidth = spec.eyeWidth;
-                    m_state.sessionFlags.eyeHeight = spec.eyeHeight;
                     m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
                     pack_ctrl_mode_into_state_locked();
-                    m_shmWriter.write_state(m_state);
+                    VrShmOpticsSnapshot optSnap{};
+                    sync_optics_into_state_locked(optSnap);
+                    m_shmWriter.write_state(m_state, optSnap.opticsGen > 0u ? &optSnap : nullptr);
                 }
             }
             if (!m_ipcServer.snapshot().running) {
@@ -915,15 +916,15 @@ public:
         m_state.sessionFlags.vrLuminance = m_runtimeCfg.vrLuminance;
         m_state.sessionFlags.cutoutMode = m_runtimeCfg.cutoutMode;
         m_state.sessionFlags.danceLockActive = m_runtimeCfg.danceLock ? 1u : 0u;
-        m_state.sessionFlags.eyeWidth = spec.eyeWidth;
-        m_state.sessionFlags.eyeHeight = spec.eyeHeight;
         m_state.sessionFlags.vrFocused = m_vrFocused ? 1u : 0u;
         m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+        VrShmOpticsSnapshot optSnap{};
+        sync_optics_into_state_locked(optSnap);
         pack_ctrl_mode_into_state_locked();
         sync_wasd_profile_locked();
-        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock);
+        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, 0ULL, m_state.hmdPose);
         if (m_shmWriter.is_open()) {
-            m_shmWriter.write_state(m_state);
+            m_shmWriter.write_state(m_state, optSnap.opticsGen > 0u ? &optSnap : nullptr);
         }
     }
 
@@ -958,6 +959,12 @@ public:
         m_state.sessionFlags.vrFocused = focused ? 1u : 0u;
         if (!focused) {
             m_runtimeCfg.vrTextMode = false;
+            m_gamepadGripApplied[0] = false;
+            m_gamepadGripApplied[1] = false;
+            m_gamepadTrigApplied[0] = false;
+            m_gamepadTrigApplied[1] = false;
+            m_gamepadAppliedBtns[0] = 0u;
+            m_gamepadAppliedBtns[1] = 0u;
             for (int i = 0; i < 2; ++i) {
                 m_state.controllers[i].thumbstick[0] = 0.0f;
                 m_state.controllers[i].thumbstick[1] = 0.0f;
@@ -1029,7 +1036,7 @@ public:
             m_state.controllers[side].aimPose[1] = std::max(0.04f, m_rawCtrlAimY[side] + dy);
             m_state.controllers[side].gripPose[1] = std::max(0.04f, m_rawCtrlGripY[side] + dy);
         }
-        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs);
+        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
         m_shmWriter.write_state(m_state);
     }
 
@@ -1039,7 +1046,29 @@ public:
         if (!m_experimentalEnabled || !m_sessionActive || !m_shmWriter.is_open()) return false;
         const uint64_t nowMs = (nowMsOverride > 0ULL) ? nowMsOverride : (vr_monotonic_now_ns() / 1000000ULL);
         if (!m_wasd.on_mouse_turn_delta(dx, nowMs)) return false;
-        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs);
+        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
+        m_shmWriter.write_state(m_state);
+        return true;
+    }
+
+    bool on_pc_mouse_buttons_for_vr(uint8_t btnMask, uint64_t nowMsOverride = 0ULL) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_experimentalEnabled || !m_sessionActive || !m_shmWriter.is_open() || m_runtimeCfg.vrTextMode) return false;
+        const uint64_t nowMs = (nowMsOverride > 0ULL) ? nowMsOverride : (vr_monotonic_now_ns() / 1000000ULL);
+        sync_wasd_profile_locked();
+        if (!m_wasd.on_mouse_buttons(btnMask, nowMs)) return false;
+        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
+        m_shmWriter.write_state(m_state);
+        return true;
+    }
+
+    bool on_pc_mouse_wheel_for_vr(int16_t wheelSteps, uint64_t nowMsOverride = 0ULL) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (!m_experimentalEnabled || !m_sessionActive || !m_shmWriter.is_open() || m_runtimeCfg.vrTextMode) return false;
+        const uint64_t nowMs = (nowMsOverride > 0ULL) ? nowMsOverride : (vr_monotonic_now_ns() / 1000000ULL);
+        sync_wasd_profile_locked();
+        if (!m_wasd.on_mouse_wheel(wheelSteps, nowMs)) return false;
+        m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
         m_shmWriter.write_state(m_state);
         return true;
     }
@@ -1056,11 +1085,61 @@ public:
         m_state.controllers[0].thumbstick[1] = normAxis(gp.thumb_ly);
         m_state.controllers[1].thumbstick[0] = normAxis(gp.thumb_rx);
         m_state.controllers[1].thumbstick[1] = normAxis(gp.thumb_ry);
-        m_state.controllers[0].triggerVal = std::max(m_state.controllers[0].triggerVal, static_cast<float>(gp.left_trigger) / 255.0f);
-        m_state.controllers[1].triggerVal = std::max(m_state.controllers[1].triggerVal, static_cast<float>(gp.right_trigger) / 255.0f);
-        if (gp.buttons & 0x1000u) m_state.controllers[1].buttonsMask |= kVrBtnA;
-        if (gp.buttons & 0x2000u) m_state.controllers[1].buttonsMask |= kVrBtnB;
-        if (gp.buttons & 0x0010u) m_state.controllers[0].buttonsMask |= kVrBtnB; // Start -> menu
+        const float trigL = static_cast<float>(gp.left_trigger) / 255.0f;
+        const float trigR = static_cast<float>(gp.right_trigger) / 255.0f;
+        if (trigL >= 0.75f) {
+            m_state.controllers[0].triggerVal = std::max(m_state.controllers[0].triggerVal, trigL);
+            m_state.controllers[0].buttonsMask |= (kVrBtnTriggerClick | kVrBtnTriggerTouch | kVrBtnTouchValid);
+            m_gamepadTrigApplied[0] = true;
+        } else if (m_gamepadTrigApplied[0]) {
+            m_state.controllers[0].triggerVal = 0.0f;
+            m_state.controllers[0].buttonsMask &= ~(kVrBtnTriggerClick | kVrBtnTriggerTouch);
+            m_gamepadTrigApplied[0] = false;
+        } else {
+            m_state.controllers[0].triggerVal = std::max(m_state.controllers[0].triggerVal, trigL);
+        }
+        if (trigR >= 0.75f) {
+            m_state.controllers[1].triggerVal = std::max(m_state.controllers[1].triggerVal, trigR);
+            m_state.controllers[1].buttonsMask |= (kVrBtnTriggerClick | kVrBtnTriggerTouch | kVrBtnTouchValid);
+            m_gamepadTrigApplied[1] = true;
+        } else if (m_gamepadTrigApplied[1]) {
+            m_state.controllers[1].triggerVal = 0.0f;
+            m_state.controllers[1].buttonsMask &= ~(kVrBtnTriggerClick | kVrBtnTriggerTouch);
+            m_gamepadTrigApplied[1] = false;
+        } else {
+            m_state.controllers[1].triggerVal = std::max(m_state.controllers[1].triggerVal, trigR);
+        }
+        const bool lbHeld = (gp.buttons & 0x0100u) != 0u;
+        const bool rbHeld = (gp.buttons & 0x0200u) != 0u;
+        if (lbHeld) {
+            m_state.controllers[0].gripVal = 1.0f;
+            m_state.controllers[0].buttonsMask |= (kVrBtnGripClick | kVrBtnGripTouch | kVrBtnTouchValid);
+            m_gamepadGripApplied[0] = true;
+        } else if (m_gamepadGripApplied[0]) {
+            m_state.controllers[0].gripVal = 0.0f;
+            m_state.controllers[0].buttonsMask &= ~(kVrBtnGripClick | kVrBtnGripTouch);
+            m_gamepadGripApplied[0] = false;
+        }
+        if (rbHeld) {
+            m_state.controllers[1].gripVal = 1.0f;
+            m_state.controllers[1].buttonsMask |= (kVrBtnGripClick | kVrBtnGripTouch | kVrBtnTouchValid);
+            m_gamepadGripApplied[1] = true;
+        } else if (m_gamepadGripApplied[1]) {
+            m_state.controllers[1].gripVal = 0.0f;
+            m_state.controllers[1].buttonsMask &= ~(kVrBtnGripClick | kVrBtnGripTouch);
+            m_gamepadGripApplied[1] = false;
+        }
+        uint32_t gpLeftBtns = 0u;
+        uint32_t gpRightBtns = 0u;
+        if (gp.buttons & 0x0010u) gpLeftBtns |= kVrBtnB;               // Start -> Left B (menu)
+        if (gp.buttons & 0x0040u) gpLeftBtns |= kVrBtnThumbstickClick; // L3 -> Left Thumbstick click (sprint)
+        if (gp.buttons & 0x4000u) gpLeftBtns |= kVrBtnA;               // X -> Left A (mute/interact)
+        if (gp.buttons & 0x1000u) gpRightBtns |= kVrBtnA;              // A -> Right A (jump)
+        if (gp.buttons & 0x2000u) gpRightBtns |= kVrBtnB;              // B -> Right B
+        m_state.controllers[0].buttonsMask = (m_state.controllers[0].buttonsMask & ~m_gamepadAppliedBtns[0]) | gpLeftBtns;
+        m_state.controllers[1].buttonsMask = (m_state.controllers[1].buttonsMask & ~m_gamepadAppliedBtns[1]) | gpRightBtns;
+        m_gamepadAppliedBtns[0] = gpLeftBtns;
+        m_gamepadAppliedBtns[1] = gpRightBtns;
         m_shmWriter.write_state(m_state);
     }
 
@@ -1113,7 +1192,7 @@ public:
                         effectiveMuted = (m_sessionActive && m_micMuted);
                     }
                     apply_posture_offset_to_pose_locked();
-                    m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs);
+                    m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
                     m_shmWriter.write_state(m_state);
                     if (down && (vk == VK_ESCAPE || vk == VK_TAB || vk == VK_RETURN || vk == 'R' ||
                                  vk == 'C' || vk == 'Z' || vk == 'M' || vk == 'V' || vk == VK_SPACE ||
@@ -1217,21 +1296,27 @@ public:
             m_rawHmdY = m_state.hmdPose[1];
             m_hasRawCtrl[0] = false;
             m_hasRawCtrl[1] = false;
+            m_gamepadGripApplied[0] = false;
+            m_gamepadGripApplied[1] = false;
+            m_gamepadTrigApplied[0] = false;
+            m_gamepadTrigApplied[1] = false;
+            m_gamepadAppliedBtns[0] = 0u;
+            m_gamepadAppliedBtns[1] = 0u;
             m_wasd.reset_posture();
             m_runtimeCfg.vrTextMode = false;
             m_state.sessionFlags.hmdConnected = 1u;
             m_state.sessionFlags.vrLuminance = m_runtimeCfg.vrLuminance;
             m_state.sessionFlags.cutoutMode = m_runtimeCfg.cutoutMode;
             m_state.sessionFlags.danceLockActive = m_runtimeCfg.danceLock ? 1u : 0u;
-            m_state.sessionFlags.eyeWidth = spec.eyeWidth;
-            m_state.sessionFlags.eyeHeight = spec.eyeHeight;
             m_state.sessionFlags.vrFocused = m_vrFocused ? 1u : 0u;
             m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+            VrShmOpticsSnapshot optSnap{};
+            sync_optics_into_state_locked(optSnap);
             pack_ctrl_mode_into_state_locked();
             m_wasd.set_vr_focused(m_vrFocused);
             m_wasd.set_dance_lock(m_runtimeCfg.danceLock);
             sync_wasd_profile_locked();
-            m_shmWriter.write_state(m_state);
+            m_shmWriter.write_state(m_state, optSnap.opticsGen > 0u ? &optSnap : nullptr);
             if (!m_ipcServer.snapshot().running) {
                 m_ipcServer.start(kVrIpcPipeName);
             }
@@ -1324,7 +1409,7 @@ public:
         }
         const uint64_t nowMs = vr_monotonic_now_ns() / 1000000ULL;
         if (m_wasd.tick_timers(nowMs)) {
-            m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs);
+            m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
         }
         m_state.sessionFlags.hmdConnected = 1u;
         m_shmWriter.write_state(m_state);
@@ -1395,6 +1480,9 @@ public:
         VrRuntimeConfig rcfg{};
         bool effectiveGeneric = false;
         bool effectiveRightStick = false;
+        uint32_t eyeW = 0u;
+        uint32_t eyeH = 0u;
+        VrOpticsParams effOptics{};
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             exeDirCopy = m_exeDir;
@@ -1408,6 +1496,8 @@ public:
             rightBtnsMask = m_state.controllers[1].buttonsMask;
             postureOffsetM = m_wasd.posture_offset_m();
             rcfg = m_runtimeCfg;
+            effOptics = vr_sanitize_optics(m_runtimeCfg.optics);
+            vr_compute_optics_eye_resolution(m_runtimeCfg.qualityTier, effOptics, eyeW, eyeH);
             effectiveGeneric = effective_is_generic_profile_locked();
             effectiveRightStick = effective_right_turn_uses_stick_locked();
         }
@@ -1464,7 +1554,12 @@ public:
             << ",\"right_turn_mode\":" << static_cast<uint32_t>(rcfg.rightTurnMode)
             << ",\"effective_right_turn_stick\":" << (effectiveRightStick ? "true" : "false")
             << ",\"external_controller_count\":" << ipcSnap.externalControllerCount
-            << ",\"virtual_controllers_active\":" << (ipcSnap.virtualControllersActive ? "true" : "false") << "}";
+            << ",\"virtual_controllers_active\":" << (ipcSnap.virtualControllersActive ? "true" : "false")
+            << ",\"optics_valid\":" << (effOptics.valid ? "true" : "false")
+            << ",\"optics_eye_width\":" << eyeW
+            << ",\"optics_eye_height\":" << eyeH
+            << ",\"optics_ipd_mm\":" << (effOptics.ipdMeters * 1000.0f)
+            << ",\"optics_hud_fit_scale\":" << effOptics.hudFitScale << "}";
         return oss.str();
     }
 
@@ -1863,6 +1958,12 @@ private:
         m_runtimeCfg.vrTextMode = false;
         m_hasRawCtrl[0] = false;
         m_hasRawCtrl[1] = false;
+        m_gamepadGripApplied[0] = false;
+        m_gamepadGripApplied[1] = false;
+        m_gamepadTrigApplied[0] = false;
+        m_gamepadTrigApplied[1] = false;
+        m_gamepadAppliedBtns[0] = 0u;
+        m_gamepadAppliedBtns[1] = 0u;
         m_sessionActive = false;
     }
 
@@ -1896,6 +1997,9 @@ private:
     float m_rawCtrlAimY[2] = { 1.15f, 1.15f };
     float m_rawCtrlGripY[2] = { 1.15f, 1.15f };
     bool m_hasRawCtrl[2] = { false, false };
+    bool m_gamepadGripApplied[2] = { false, false };
+    bool m_gamepadTrigApplied[2] = { false, false };
+    uint32_t m_gamepadAppliedBtns[2] = { 0u, 0u };
     uint64_t m_vrKeyEventCount = 0ULL;
     uint16_t m_lastVrKeyVk = 0u;
     std::function<void(bool)> m_micMuteSink;
@@ -1958,11 +2062,49 @@ private:
         }
     }
 
+    void sync_optics_into_state_locked(VrShmOpticsSnapshot& outSnap) noexcept {
+        m_runtimeCfg.optics = vr_sanitize_optics(m_runtimeCfg.optics);
+        uint32_t eyeW = 0u;
+        uint32_t eyeH = 0u;
+        vr_compute_optics_eye_resolution(m_runtimeCfg.qualityTier, m_runtimeCfg.optics, eyeW, eyeH);
+        m_state.sessionFlags.eyeWidth = eyeW;
+        m_state.sessionFlags.eyeHeight = eyeH;
+
+        const VrProjectionResult proj = vr_compute_projection_from_optics(m_runtimeCfg.optics, m_runtimeCfg.qualityTier);
+        const float projH = 0.5f * (proj.leftEye[1] - proj.leftEye[0]);
+        const float projU = proj.leftEye[3];
+        const float projD = -proj.leftEye[2];
+        const float ipd = proj.ipdMeters;
+        const bool shouldPublish = m_runtimeCfg.optics.valid ||
+            (std::fabs(m_runtimeCfg.optics.hudFitScale - 1.0f) > 1e-3f) ||
+            (m_opticsGen > 0u);
+        if (shouldPublish) {
+            const bool changed = (m_opticsGen == 0u) ||
+                (std::fabs(projH - m_lastOpticsSnap.projTanHalfH) > 1e-4f) ||
+                (std::fabs(projU - m_lastOpticsSnap.projTanUp) > 1e-4f) ||
+                (std::fabs(projD - m_lastOpticsSnap.projTanDown) > 1e-4f) ||
+                (std::fabs(ipd - m_lastOpticsSnap.ipdMeters) > 1e-4f);
+            if (changed) {
+                ++m_opticsGen;
+            }
+            outSnap.opticsGen = m_opticsGen;
+            outSnap.projTanHalfH = projH;
+            outSnap.projTanUp = projU;
+            outSnap.projTanDown = projD;
+            outSnap.ipdMeters = ipd;
+            m_lastOpticsSnap = outSnap;
+        } else {
+            outSnap = VrShmOpticsSnapshot{};
+        }
+    }
+
     mutable std::mutex m_appAudioMtx;
     mutable bool m_appAudioMuted = false;
     mutable std::unordered_set<DWORD> m_mutedVrAudioPids;
     mutable std::atomic<bool> m_detectedAppKnown{ false };
     mutable std::atomic<bool> m_detectedAppIsVrChat{ false };
+    uint32_t m_opticsGen = 0u;
+    VrShmOpticsSnapshot m_lastOpticsSnap{};
 };
 
 } // namespace desk2xr

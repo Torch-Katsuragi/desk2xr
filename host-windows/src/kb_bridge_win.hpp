@@ -65,7 +65,8 @@ constexpr uint16_t KDK_EDITOR_FLAG_EXTERNAL_WINDOW      = 0x0002u;
 constexpr uint16_t KDK_EDITOR_FLAG_REMOTE_STREAM        = 0x0004u;
 constexpr uint16_t KDK_EDITOR_FLAG_REMOTE_CURSOR_LOCKED = 0x0008u;
 constexpr uint16_t KDK_EDITOR_FLAG_LAUNCHER_LOCAL_PASS  = 0x0010u;
-constexpr uint16_t KDK_EDITOR_FLAG_LAUNCHER_PARK_SHELL  = 0x0020u;
+constexpr uint16_t KDK_EDITOR_FLAG_LAUNCHER_PARK_SHELL        = 0x0020u;
+constexpr uint16_t KDK_EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH = 0x0040u;
 
 constexpr uint16_t KDK_MOD_SHIFT = 0x0100u;
 constexpr uint16_t KDK_MOD_CTRL  = 0x0200u;
@@ -269,12 +270,12 @@ inline bool test_kdk_protocol_roundtrip() {
     std::string decoded(reinterpret_cast<const char*>(pkt.data() + sizeof(KdkHeader)), hdr.payloadLen);
     if (decoded != sample) return false;
 
-    auto edPkt = serialize_kdk_packet(KDK_CMD_EDITOR_STATE, KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW | KDK_EDITOR_FLAG_REMOTE_STREAM, "");
+    auto edPkt = serialize_kdk_packet(KDK_CMD_EDITOR_STATE, KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW | KDK_EDITOR_FLAG_REMOTE_STREAM | KDK_EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH, "");
     if (edPkt.size() != sizeof(KdkHeader)) return false;
     KdkHeader edHdr{};
     if (!parse_kdk_header(edPkt.data(), edPkt.size(), edHdr)) return false;
     if (edHdr.cmd != KDK_CMD_EDITOR_STATE ||
-        edHdr.arg1 != (KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW | KDK_EDITOR_FLAG_REMOTE_STREAM) ||
+        edHdr.arg1 != (KDK_EDITOR_FLAG_ACTIVE | KDK_EDITOR_FLAG_EXTERNAL_WINDOW | KDK_EDITOR_FLAG_REMOTE_STREAM | KDK_EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH) ||
         edHdr.payloadLen != 0) {
         return false;
     }
@@ -928,6 +929,7 @@ private:
         std::atomic<bool> xrEditorActive{ false };
         std::atomic<bool> xrRemoteStreamFocused{ false };
         std::atomic<bool> xrRemoteCursorLocked{ false };
+        std::atomic<bool> xrVrLocalMousePassthrough{ false };
         std::atomic<bool> xrLauncherLocalPass{ false };
         std::atomic<bool> xrLauncherParkShell{ false };
         bool wasLauncherParkShell = false;
@@ -1017,7 +1019,8 @@ private:
             if (alive.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_SESSION_ACTIVE;
             if (uhid.is_connected()) f |= UIAIH_FLAG_UHID_CONNECTED;
             if ((isStreamFocusedFn && isStreamFocusedFn()) || launcherPass) f |= UIAIH_FLAG_STREAM_FOCUSED;
-            if (isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn()) f |= UIAIH_FLAG_LOCAL_CURSOR_LOCKED;
+            if ((isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn()) ||
+                xrVrLocalMousePassthrough.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_LOCAL_CURSOR_LOCKED;
             if (remoteFocused) f |= UIAIH_FLAG_XR_REMOTE_STREAM_FOCUS;
             if (edActive) f |= UIAIH_FLAG_XR_EDITOR_ACTIVE;
             if (is_global_win_h_intercept_enabled()) f |= UIAIH_FLAG_GLOBAL_WIN_H_ENABLED;
@@ -1198,7 +1201,8 @@ private:
             if (bf & RI_MOUSE_BUTTON_5_UP)        mask &= static_cast<uint8_t>(~0x10);
             mouseButtonsMask = mask;
 
-            bool localLocked = (isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn());
+            bool localLocked = (isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn()) ||
+                               xrVrLocalMousePassthrough.load(std::memory_order_relaxed);
             if (localLocked) {
                 uint8_t keptUhid = static_cast<uint8_t>(uhidSentMouseBtnMask & mask);
                 if (keptUhid != uhidSentMouseBtnMask) {
@@ -1702,7 +1706,8 @@ private:
                 bool isBtnDown = false;
                 bool isBtnUp = false;
                 uint8_t btnBit = ll_mouse_msg_button_bit(wp, ms, isBtnDown, isBtnUp);
-                bool localCursorLocked = (ctx->isLocalStreamCursorLockedFn && ctx->isLocalStreamCursorLockedFn());
+                bool localCursorLocked = (ctx->isLocalStreamCursorLockedFn && ctx->isLocalStreamCursorLockedFn()) ||
+                                         ctx->xrVrLocalMousePassthrough.load(std::memory_order_relaxed);
                 if (localCursorLocked) {
                     if (isBtnUp && btnBit != 0) {
                         ctx->llSwallowedMouseBtnMask.fetch_and(static_cast<uint8_t>(~btnBit), std::memory_order_relaxed);
@@ -2154,6 +2159,7 @@ private:
                         bool externalWin = (hdr.arg1 & KDK_EDITOR_FLAG_EXTERNAL_WINDOW) != 0;
                         bool remoteStream = (hdr.arg1 & KDK_EDITOR_FLAG_REMOTE_STREAM) != 0;
                         bool remoteCurLocked = remoteStream && ((hdr.arg1 & KDK_EDITOR_FLAG_REMOTE_CURSOR_LOCKED) != 0);
+                        bool vrLocalMousePass = remoteStream && ((hdr.arg1 & KDK_EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH) != 0);
                         bool launcherLocalPass = (hdr.arg1 & KDK_EDITOR_FLAG_LAUNCHER_LOCAL_PASS) != 0;
                         bool launcherParkShell = launcherLocalPass && ((hdr.arg1 & KDK_EDITOR_FLAG_LAUNCHER_PARK_SHELL) != 0);
                         if (externalWin && onExternalXrFocusFn) {
@@ -2163,12 +2169,17 @@ private:
                         bool prev = xrEditorActive.exchange(ed);
                         bool prevRemote = xrRemoteStreamFocused.exchange(remoteStream);
                         bool prevRemoteLocked = xrRemoteCursorLocked.exchange(remoteCurLocked);
+                        bool prevVrMousePass = xrVrLocalMousePassthrough.exchange(vrLocalMousePass);
                         bool prevLauncherPass = xrLauncherLocalPass.exchange(launcherLocalPass);
                         bool prevLauncherPark = xrLauncherParkShell.exchange(launcherParkShell);
                         active_launcher_local_focus_flag().store(launcherLocalPass && !ed && !remoteStream, std::memory_order_relaxed);
                         if ((ed != prev || remoteStream != prevRemote || remoteCurLocked != prevRemoteLocked ||
-                             launcherLocalPass != prevLauncherPass || launcherParkShell != prevLauncherPark || externalWin) && hwnd) {
-                            PostMessageW(hwnd, WM_EDITOR_CHANGED, ed ? 1 : 0, 0);
+                             vrLocalMousePass != prevVrMousePass ||
+                             launcherLocalPass != prevLauncherPass || launcherParkShell != prevLauncherPark || externalWin)) {
+                            sync_helper_state();
+                            if (hwnd) {
+                                PostMessageW(hwnd, WM_EDITOR_CHANGED, ed ? 1 : 0, 0);
+                            }
                         }
                     } else if (hdr.cmd == KDK_CMD_SET_SENSITIVITY && payload.size() >= 4) {
                         const uint8_t* p = reinterpret_cast<const uint8_t*>(payload.data());

@@ -54,6 +54,7 @@ object PcKeyboardBridge {
     const val EDITOR_FLAG_REMOTE_CURSOR_LOCKED = 0x0008
     const val EDITOR_FLAG_LAUNCHER_LOCAL_PASS = 0x0010
     const val EDITOR_FLAG_LAUNCHER_PARK_SHELL = 0x0020
+    const val EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH = 0x0040
 
     enum class LauncherDefaultFocusMode {
         NONE,
@@ -121,6 +122,10 @@ object PcKeyboardBridge {
     private var lastRemoteStreamFocused: Boolean = false
     @Volatile
     private var lastRemoteCursorLocked: Boolean = false
+    @Volatile
+    private var lastVrLocalMousePassthrough: Boolean = false
+    @Volatile
+    private var lastVrMouseBtnMask: Int = 0
     @Volatile
     private var lastLauncherLocalPass: Boolean = false
     @Volatile
@@ -194,7 +199,30 @@ object PcKeyboardBridge {
     var vrKeyboardFocused: Boolean = false
         private set
 
+    @Volatile
+    var vrHostKey: String = ""
+        private set
+
     private val activeVrRawKeys = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+
+    private fun isVrMouseTurnActiveNow(): Boolean {
+        val ctx = appCtx
+        val prefOn = ctx == null || MonitorControlPrefs.isPcvrMouseTurnEnabled(ctx)
+        return prefOn && !FullSpaceVrSurfaceController.isVrTextMode()
+    }
+
+    fun setVrHostKey(hostKey: String) {
+        if (vrHostKey == hostKey) return
+        vrHostKey = hostKey
+        refreshRemoteStreamFocusState()
+    }
+
+    private fun releaseVrMouseButtonsIfHeld() {
+        if (lastVrMouseBtnMask != 0) {
+            lastVrMouseBtnMask = 0
+            FullSpaceVrSurfaceController.sendVrMouseButtons(0)
+        }
+    }
 
     private fun releaseAllVrRawKeys() {
         if (activeVrRawKeys.isEmpty()) return
@@ -210,6 +238,7 @@ object PcKeyboardBridge {
         vrKeyboardFocused = focused
         if (!focused) {
             releaseAllVrRawKeys()
+            releaseVrMouseButtonsIfHeld()
         }
         if (prev != focused || focused) {
             refreshRemoteStreamFocusState()
@@ -690,6 +719,7 @@ object PcKeyboardBridge {
     fun refreshRemoteStreamFocusState() {
         val prevRemote = lastRemoteStreamFocused
         val prevRemoteLocked = lastRemoteCursorLocked
+        val prevVrMousePass = lastVrLocalMousePassthrough
         val prevLocalPass = lastLauncherLocalPass
         val prevParkShell = lastLauncherParkShell
         val prevTarget = lastRemoteStreamRef?.get()
@@ -698,11 +728,17 @@ object PcKeyboardBridge {
             lastExternalWindowFocused
         )
         val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !isExternalEditorActiveNow()
+        val vrMouseTurnActive = vrActiveTarget && isVrMouseTurnActiveNow()
+        val vrLocalMousePassthrough = vrActiveTarget && !vrMouseTurnActive && vrHostKey.isNotEmpty() && currentHostId == vrHostKey
+        if (!vrMouseTurnActive) {
+            releaseVrMouseButtonsIfHeld()
+        }
         val remoteFocused = (curTarget != null) || vrActiveTarget
-        val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrActiveTarget
+        val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrMouseTurnActive
         val (localPass, parkShell) = computeLauncherLocalFlags(lastEditorActive, remoteFocused, vrActiveTarget)
         lastRemoteStreamFocused = remoteFocused
         lastRemoteCursorLocked = remoteLocked
+        lastVrLocalMousePassthrough = vrLocalMousePassthrough
         lastLauncherLocalPass = localPass
         lastLauncherParkShell = parkShell
         lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
@@ -713,6 +749,7 @@ object PcKeyboardBridge {
             releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
         if (remoteFocused != prevRemote || remoteLocked != prevRemoteLocked ||
+            vrLocalMousePassthrough != prevVrMousePass ||
             localPass != prevLocalPass || parkShell != prevParkShell
         ) {
             if (!isRunning) return
@@ -731,10 +768,16 @@ object PcKeyboardBridge {
         val prevTarget = lastRemoteStreamRef?.get()
         val (curTarget, fromLauncherDefault) = resolveEffectiveRemoteStreamTarget(active, externalWindowFocused)
         val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !(active && externalWindowFocused)
+        val vrMouseTurnActive = vrActiveTarget && isVrMouseTurnActiveNow()
+        val vrLocalMousePassthrough = vrActiveTarget && !vrMouseTurnActive && vrHostKey.isNotEmpty() && currentHostId == vrHostKey
+        if (!vrMouseTurnActive) {
+            releaseVrMouseButtonsIfHeld()
+        }
         val remoteFocused = (curTarget != null) || vrActiveTarget
-        val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrActiveTarget
+        val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrMouseTurnActive
         lastRemoteStreamFocused = remoteFocused
         lastRemoteCursorLocked = remoteLocked
+        lastVrLocalMousePassthrough = vrLocalMousePassthrough
         lastRemoteStreamRef = curTarget?.let { java.lang.ref.WeakReference(it) }
         if ((prevRemote && !remoteFocused) || (prevTarget != null && prevTarget !== curTarget)) {
             releaseAllForwardedRawKeys()
@@ -751,7 +794,8 @@ object PcKeyboardBridge {
             (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
             (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0) or
             (if (localPass) EDITOR_FLAG_LAUNCHER_LOCAL_PASS else 0) or
-            (if (parkShell) EDITOR_FLAG_LAUNCHER_PARK_SHELL else 0)
+            (if (parkShell) EDITOR_FLAG_LAUNCHER_PARK_SHELL else 0) or
+            (if (vrLocalMousePassthrough) EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH else 0)
         sendQueue.offer(buildPacket(CMD_EDITOR_STATE, flags, ByteArray(0)))
     }
 
@@ -767,10 +811,12 @@ object PcKeyboardBridge {
         capsReceived = false
         lastRemoteStreamFocused = false
         lastRemoteCursorLocked = false
+        lastVrLocalMousePassthrough = false
         lastLauncherLocalPass = false
         lastLauncherParkShell = false
         lastRemoteStreamRef = null
         releaseAllVrRawKeys()
+        releaseVrMouseButtonsIfHeld()
         releaseAllForwardedRawKeys()
         releaseForwardedRelMouseButtons(prevTarget)
         currentHostId = ""
@@ -888,10 +934,13 @@ object PcKeyboardBridge {
                     lastExternalWindowFocused
                 )
                 val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !isExternalEditorActiveNow()
+                val vrMouseTurnActive = vrActiveTarget && isVrMouseTurnActiveNow()
+                val vrLocalMousePassthrough = vrActiveTarget && !vrMouseTurnActive && vrHostKey.isNotEmpty() && currentHostId == vrHostKey
                 val remoteFocused = (initRemoteTarget != null) || vrActiveTarget
-                val remoteLocked = (!initFromDefault && (initRemoteTarget != null) && (initRemoteTarget.isHostCursorLocked == true)) || vrActiveTarget
+                val remoteLocked = (!initFromDefault && (initRemoteTarget != null) && (initRemoteTarget.isHostCursorLocked == true)) || vrMouseTurnActive
                 lastRemoteStreamFocused = remoteFocused
                 lastRemoteCursorLocked = remoteLocked
+                lastVrLocalMousePassthrough = vrLocalMousePassthrough
                 lastRemoteStreamRef = initRemoteTarget?.let { java.lang.ref.WeakReference(it) }
                 val (initLocalPass, initParkShell) = computeLauncherLocalFlags(lastEditorActive, remoteFocused, vrActiveTarget)
                 lastLauncherLocalPass = initLocalPass
@@ -901,7 +950,8 @@ object PcKeyboardBridge {
                     (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
                     (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0) or
                     (if (initLocalPass) EDITOR_FLAG_LAUNCHER_LOCAL_PASS else 0) or
-                    (if (initParkShell) EDITOR_FLAG_LAUNCHER_PARK_SHELL else 0)
+                    (if (initParkShell) EDITOR_FLAG_LAUNCHER_PARK_SHELL else 0) or
+                    (if (vrLocalMousePassthrough) EDITOR_FLAG_VR_LOCAL_MOUSE_PASSTHROUGH else 0)
                 sendQueue.offer(buildPacket(CMD_EDITOR_STATE, initFlags, ByteArray(0)))
 
                 while (!stopFlag.get()) {
@@ -1016,14 +1066,28 @@ object PcKeyboardBridge {
                             val dy = dbb.short.toInt()
                             val wSteps = dbb.get().toInt()
                             val hwSteps = dbb.get().toInt()
+                            val hasBtn = (arg1 and Desk2XRProtocol.REL_MOUSE_HAS_BTN_MASK) != 0
+                            val btnMask = arg1 and Desk2XRProtocol.REL_MOUSE_BTN_MASK
                             if (vrKeyboardFocused && FullSpaceVrSurfaceController.isActive()) {
-                                if (dx != 0) {
-                                    FullSpaceVrSurfaceController.sendVrTurnDelta(dx, 0)
+                                if (isVrMouseTurnActiveNow()) {
+                                    if (dx != 0) {
+                                        FullSpaceVrSurfaceController.sendVrTurnDelta(dx, 0)
+                                    }
+                                    if (wSteps != 0) {
+                                        FullSpaceVrSurfaceController.sendVrMouseWheel(wSteps)
+                                    }
+                                    if (hasBtn) {
+                                        val vrBm = btnMask and 0x07
+                                        if (vrBm != lastVrMouseBtnMask) {
+                                            lastVrMouseBtnMask = vrBm
+                                            FullSpaceVrSurfaceController.sendVrMouseButtons(vrBm)
+                                        }
+                                    }
+                                } else {
+                                    releaseVrMouseButtonsIfHeld()
                                 }
                                 continue
                             }
-                            val hasBtn = (arg1 and Desk2XRProtocol.REL_MOUSE_HAS_BTN_MASK) != 0
-                            val btnMask = arg1 and Desk2XRProtocol.REL_MOUSE_BTN_MASK
                             val isPureRelease = hasBtn && btnMask == 0 && dx == 0 && dy == 0 && wSteps == 0 && hwSteps == 0
                             val cachedTarget = lastRemoteStreamRef?.get()
                             if (isPureRelease) {

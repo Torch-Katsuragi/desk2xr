@@ -869,11 +869,44 @@ private:
         const int brReq = std::atoi(get_query_param(target, "bitrate").c_str());
         const uint32_t bitrate = (brReq >= 4000000 && brReq <= 120000000) ? static_cast<uint32_t>(brReq) : 36000000u;
 
-        VrRuntimeConfig initCfg{};
+        VrRuntimeConfig initCfg = m_vrHost.runtime_config();
         initCfg.qualityTier = vr_quality_tier_from_u32(static_cast<uint32_t>(tierReq));
         initCfg.vrLuminance = lumReq;
         initCfg.cutoutMode = static_cast<uint32_t>(cutoutReq);
         initCfg.testPattern = testPatternReq;
+        {
+            const std::string qTanH = get_query_param(target, "tan_h");
+            const std::string qTanU = get_query_param(target, "tan_u");
+            const std::string qTanD = get_query_param(target, "tan_d");
+            const std::string qIpd = get_query_param(target, "ipd");
+            const std::string qOverscan = get_query_param(target, "overscan");
+            const std::string qFovZoom = get_query_param(target, "fov_zoom");
+            if (!qTanH.empty() && !qTanU.empty() && !qTanD.empty()) {
+                const float th = std::strtof(qTanH.c_str(), nullptr);
+                const float tu = std::strtof(qTanU.c_str(), nullptr);
+                const float td = std::strtof(qTanD.c_str(), nullptr);
+                if (std::isfinite(th) && std::isfinite(tu) && std::isfinite(td) &&
+                    th > 0.10f && tu > 0.10f && td > 0.10f) {
+                    initCfg.optics.valid = true;
+                    initCfg.optics.tanHalfH = th;
+                    initCfg.optics.tanUp = tu;
+                    initCfg.optics.tanDown = td;
+                }
+            }
+            if (!qIpd.empty()) {
+                const float v = std::strtof(qIpd.c_str(), nullptr);
+                if (std::isfinite(v)) initCfg.optics.ipdMeters = v;
+            }
+            if (!qOverscan.empty()) {
+                const float v = std::strtof(qOverscan.c_str(), nullptr);
+                if (std::isfinite(v)) initCfg.optics.overscanScale = v;
+            }
+            if (!qFovZoom.empty()) {
+                const float v = std::strtof(qFovZoom.c_str(), nullptr);
+                if (std::isfinite(v)) initCfg.optics.hudFitScale = v;
+            }
+            initCfg.optics = vr_sanitize_optics(initCfg.optics);
+        }
         m_vrHost.update_runtime_config(initCfg);
         uint64_t vrSessionGen = 0ULL;
         if (!m_vrHost.start_session(initCfg.qualityTier, &vrSessionGen)) {
@@ -1071,7 +1104,20 @@ private:
                                     VrTurnImpulseWirePayload tp{};
                                     std::memcpy(&tp, plain.data(), sizeof(tp));
                                     if (tp.magic == kVrTurnImpulseMagic) {
-                                        m_vrHost.on_pc_turn_delta_for_vr(tp.dx, tp.dy);
+                                        if ((tp.flags & kVrMouseFlagHasButtons) != 0u) {
+                                            const uint8_t bm = static_cast<uint8_t>((tp.flags >> 1) & 0x07u);
+                                            m_vrHost.on_pc_mouse_buttons_for_vr(bm);
+                                        }
+                                        if ((tp.flags & kVrMouseFlagHasWheel) != 0u) {
+                                            if (tp.dy != 0) {
+                                                m_vrHost.on_pc_mouse_wheel_for_vr(tp.dy);
+                                            }
+                                            if (tp.dx != 0) {
+                                                m_vrHost.on_pc_turn_delta_for_vr(tp.dx, 0);
+                                            }
+                                        } else if (tp.dx != 0 || tp.dy != 0) {
+                                            m_vrHost.on_pc_turn_delta_for_vr(tp.dx, tp.dy);
+                                        }
                                     }
                                 }
                             } else if (k2h.chan == D2X_CHAN_CONTROL &&
@@ -1186,8 +1232,20 @@ private:
             return false;
         };
 
+        auto resolveActiveVrSpec = [](const VrRuntimeConfig& cfg) -> VrQualityTierSpec {
+            VrQualityTierSpec s = vr_quality_tier_spec(cfg.qualityTier);
+            uint32_t ew = s.eyeWidth;
+            uint32_t eh = s.eyeHeight;
+            vr_compute_optics_eye_resolution(cfg.qualityTier, cfg.optics, ew, eh);
+            s.eyeWidth = ew;
+            s.eyeHeight = eh;
+            s.sbsWidth = ew * 2u;
+            s.sbsHeight = eh;
+            return s;
+        };
+
         VrRuntimeConfig activeCfg = m_vrHost.runtime_config();
-        VrQualityTierSpec activeSpec = vr_quality_tier_spec(activeCfg.qualityTier);
+        VrQualityTierSpec activeSpec = resolveActiveVrSpec(activeCfg);
         bool pipelineReady = SUCCEEDED(hrD3d) && d3dDev && d3dCtx &&
                              sbsProc.init(d3dDev.get(), d3dCtx.get()) &&
                              initVrEncoder(activeSpec);
@@ -1209,9 +1267,13 @@ private:
         try {
         while (pipelineReady && sessionAlive.load(std::memory_order_acquire) && !m_stop.load(std::memory_order_acquire)) {
             VrRuntimeConfig curCfg = m_vrHost.runtime_config();
-            if (curCfg.qualityTier != activeCfg.qualityTier) {
+            const VrQualityTierSpec nextSpec = resolveActiveVrSpec(curCfg);
+            if (curCfg.qualityTier != activeCfg.qualityTier ||
+                nextSpec.sbsWidth != activeSpec.sbsWidth ||
+                nextSpec.sbsHeight != activeSpec.sbsHeight ||
+                nextSpec.fps != activeSpec.fps) {
                 activeCfg.qualityTier = curCfg.qualityTier;
-                activeSpec = vr_quality_tier_spec(activeCfg.qualityTier);
+                activeSpec = nextSpec;
                 if (!initVrEncoder(activeSpec)) {
                     break;
                 }

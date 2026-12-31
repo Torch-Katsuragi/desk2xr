@@ -316,7 +316,7 @@ internal class FullSpaceVrStickGuideController(
             val dispX: Float
             val dispY: Float
             val maxRefM: Float
-            if (st.side == 0) {
+            if (st.is2dDisc) {
                 maxRefM = st.maxRadiusXM.coerceAtLeast(0.02f)
                 val r = hypot(st.rawDxM, st.rawDyM)
                 if (r > maxRefM && r > 1e-5f) {
@@ -351,7 +351,7 @@ internal class FullSpaceVrStickGuideController(
             val deadPx = st.deadzoneXM * PX_PER_METER
 
             // Layer 1: Reference guides (outer circle/rail + deadzone ring)
-            if (st.side == 0) {
+            if (st.is2dDisc) {
                 val ringAlpha = lerpF(0.24f, 0.43f, intensity)
                 refStrokePaint.strokeWidth = 1.6f
                 refStrokePaint.color = blendArgb(0x00E2E8F0, 0x00E0F2FE, intensity) or ((ringAlpha * 255f).toInt() shl 24)

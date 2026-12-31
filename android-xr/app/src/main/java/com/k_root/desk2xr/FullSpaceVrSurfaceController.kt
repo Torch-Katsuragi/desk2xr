@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.tan
+import java.util.Locale
 
 /**
  * Manages a SceneCore Full Space SIDE_BY_SIDE SurfaceEntity receiving /stream?type=vr
@@ -56,9 +57,6 @@ internal object FullSpaceVrSurfaceController {
     private const val TAG = "Desk2XR-VrSurface"
     private const val HEADER_BYTES = 64
     private const val QUAD_DISTANCE_M = 6.0f
-    private const val OVERSCAN_SCALE = 1.12f
-    private const val EYE_ASPECT = 1.6f // 16:10 optical panel aspect
-    private const val DIAGONAL_FOV_DEG = 70.0
     private const val PTS_RING_SIZE = 64
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -86,6 +84,8 @@ internal object FullSpaceVrSurfaceController {
     private var onVrVSyncTickCallback: (() -> Unit)? = null
     @Volatile
     private var onVrMicGestureTriggeredCallback: (() -> Unit)? = null
+    @Volatile
+    private var onVrDanceLockGestureTriggeredCallback: (() -> Unit)? = null
     @Volatile
     private var vrEscapeHeld: Boolean = false
     @Volatile
@@ -132,6 +132,10 @@ internal object FullSpaceVrSurfaceController {
         val inputProfile: Int = MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO,
         val rightTurnMode: Int = MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE,
         val activeVrAppName: String = "",
+        val deviceOptics: VrDeviceOptics = VrOpticsCalibration.fallbackDefault(),
+        val hudFitScale: Float = 1.0f,
+        val pushFrameMaxYawRad: Float = 0f,
+        val pushFrameMaxPitchRad: Float = 0f,
     )
 
     private data class FrameRenderMeta(
@@ -192,6 +196,14 @@ internal object FullSpaceVrSurfaceController {
         poseBridge?.sendVrTurnDelta(dx, dy)
     }
 
+    fun sendVrMouseButtons(btnMask: Int) {
+        poseBridge?.sendVrMouseButtons(btnMask)
+    }
+
+    fun sendVrMouseWheel(wheelSteps: Int) {
+        poseBridge?.sendVrMouseWheel(wheelSteps)
+    }
+
     fun androidKeyCodeToWinVk(keyCode: Int): Int = when (keyCode) {
         KeyEvent.KEYCODE_W -> 0x57
         KeyEvent.KEYCODE_A -> 0x41
@@ -240,12 +252,17 @@ internal object FullSpaceVrSurfaceController {
         inputProfile: Int = MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO,
         rightTurnMode: Int = MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE,
         activeVrAppName: String = "",
+        viewportPlan: VrViewportPlan = VrOpticsCalibration.resolveViewportPlan(
+            VrOpticsCalibration.fallbackDefault(),
+            MonitorControlPrefs.PCVR_FOV_FIT_PUSH_FRAME,
+        ),
         codec: String = "hevc",
         onVrBackgroundTapped: (() -> Unit)? = null,
         onVrSurfaceHoverChanged: ((Boolean) -> Unit)? = null,
         onVrEscapePressed: (() -> Unit)? = null,
         onVrVSyncTick: (() -> Unit)? = null,
         onVrMicGestureTriggered: (() -> Unit)? = null,
+        onVrDanceLockGestureTriggered: (() -> Unit)? = null,
         onStatusChanged: ((String) -> Unit)? = null,
         onStopped: (() -> Unit)? = null,
     ) {
@@ -255,6 +272,7 @@ internal object FullSpaceVrSurfaceController {
         onVrEscapePressedCallback = onVrEscapePressed
         onVrVSyncTickCallback = onVrVSyncTick
         onVrMicGestureTriggeredCallback = onVrMicGestureTriggered
+        onVrDanceLockGestureTriggeredCallback = onVrDanceLockGestureTriggered
         vrEscapeHeld = false
         vrVisualHidden = false
         currentConfig = RuntimeVrCfg(
@@ -271,16 +289,21 @@ internal object FullSpaceVrSurfaceController {
             inputProfile = inputProfile.coerceIn(0, 2),
             rightTurnMode = rightTurnMode.coerceIn(0, 2),
             activeVrAppName = activeVrAppName,
+            deviceOptics = viewportPlan.renderOptics,
+            hudFitScale = viewportPlan.hudFitScale.coerceIn(1.00f, 2.00f),
+            pushFrameMaxYawRad = viewportPlan.maxYawPlayRad.coerceAtLeast(0f),
+            pushFrameMaxPitchRad = viewportPlan.maxPitchPlayRad.coerceAtLeast(0f),
         )
         AudioBridge.pcvrMicMutedGate = micMuted
         notifyStatus("connecting", onStatusChanged)
 
         val mpu = metersPerUnitProvider().takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
-        val (quadWMeters, quadHMeters) = computeOverscanQuadMeters()
+        val (quadWMeters, quadHMeters, quadOffsetYMeters) = VrOpticsCalibration.computeQuadMeters(viewportPlan.renderOptics, QUAD_DISTANCE_M)
         val quadWUnits = quadWMeters / mpu
         val quadHUnits = quadHMeters / mpu
         val distUnits = QUAD_DISTANCE_M / mpu
-        val initialPose = computeHeadLockedPose(headPoseInActivitySpaceProvider(), distUnits)
+        val offsetYUnits = quadOffsetYMeters / mpu
+        val initialPose = computeHeadLockedPose(headPoseInActivitySpaceProvider(), distUnits, offsetYUnits)
 
         val createdEntity = try {
             SurfaceEntity.create(
@@ -300,7 +323,13 @@ internal object FullSpaceVrSurfaceController {
             notifyStatus("error: ${t.message}", onStatusChanged)
             return
         }
-        Log.i(TAG, "SurfaceEntity created (OPAQUE, ATW-anchored, seated=$seatedMode) mpu=$mpu dist=$distUnits quad=${quadWUnits}x${quadHUnits}")
+        Log.i(
+            TAG,
+            "SurfaceEntity created (OPAQUE, ATW-anchored, seated=$seatedMode) mpu=$mpu dist=$distUnits offY=$offsetYUnits " +
+                "quad=${quadWUnits}x${quadHUnits} optValid=${viewportPlan.renderOptics.valid} " +
+                "hudFit=${viewportPlan.hudFitScale} push=${viewportPlan.pushFrameActive} " +
+                "pushYawDeg=${"%.2f".format(viewportPlan.maxYawPlayDeg)} pushPitchDeg=${"%.2f".format(viewportPlan.maxPitchPlayDeg)}",
+        )
         surfaceEntity = createdEntity
         val leftPinching = BooleanArray(1)
         val rightPinching = BooleanArray(1)
@@ -474,6 +503,10 @@ internal object FullSpaceVrSurfaceController {
             rightTurnMode = next.rightTurnMode,
             activeVrAppName = next.activeVrAppName,
         )
+        poseBridge?.effectiveGenericProfile = MonitorControlPrefs.resolvePcvrEffectiveGenericProfile(
+            inputProfile = next.inputProfile,
+            activeVrAppName = next.activeVrAppName,
+        )
         if (prev.virtualCtrlMode != next.virtualCtrlMode ||
             prev.inputProfile != next.inputProfile ||
             prev.rightTurnMode != next.rightTurnMode
@@ -492,6 +525,44 @@ internal object FullSpaceVrSurfaceController {
             rightTurnMode = next.rightTurnMode,
             activeVrAppName = next.activeVrAppName,
         )
+        poseBridge?.effectiveGenericProfile = MonitorControlPrefs.resolvePcvrEffectiveGenericProfile(
+            inputProfile = next.inputProfile,
+            activeVrAppName = next.activeVrAppName,
+        )
+    }
+
+    fun updateOptics(plan: VrViewportPlan) {
+        val clampedFit = plan.hudFitScale.coerceIn(1.00f, 2.00f)
+        currentConfig = currentConfig.copy(
+            deviceOptics = plan.renderOptics,
+            hudFitScale = clampedFit,
+            pushFrameMaxYawRad = plan.maxYawPlayRad.coerceAtLeast(0f),
+            pushFrameMaxPitchRad = plan.maxPitchPlayRad.coerceAtLeast(0f),
+        )
+        poseBridge?.setPushFrameLimits(plan.maxYawPlayRad, plan.maxPitchPlayRad)
+        val ent = surfaceEntity ?: return
+        val mpu = activeMpuProvider?.invoke()?.takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
+        val (quadWMeters, quadHMeters, offYMeters) = VrOpticsCalibration.computeQuadMeters(plan.renderOptics, QUAD_DISTANCE_M)
+        val newW = quadWMeters / mpu
+        val newH = quadHMeters / mpu
+        val applyShape = Runnable {
+            if (surfaceEntity === ent) {
+                runCatching {
+                    ent.shape = SurfaceEntity.Shape.Quad(FloatSize2d(newW, newH))
+                }
+            }
+        }
+        Log.i(
+            TAG,
+            "Optics updated: valid=${plan.renderOptics.valid} fov=${"%.1f".format(plan.renderOptics.horizontalFovDeg)}x${"%.1f".format(plan.renderOptics.verticalFovDeg)} " +
+                "hudFit=${"%.2f".format(clampedFit)} push=${plan.pushFrameActive} " +
+                "pushYawDeg=${"%.2f".format(plan.maxYawPlayDeg)} pushPitchDeg=${"%.2f".format(plan.maxPitchPlayDeg)} offYM=${"%.3f".format(offYMeters)}",
+        )
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyShape.run()
+        } else {
+            mainHandler.post(applyShape)
+        }
     }
 
     fun setSuppressHandClicks(suppress: Boolean) {
@@ -526,6 +597,7 @@ internal object FullSpaceVrSurfaceController {
     fun setDanceLock(locked: Boolean) {
         val next = currentConfig.copy(danceLock = locked)
         currentConfig = next
+        poseBridge?.setDanceLockActive(locked)
         sendConfigAsync(next)
     }
 
@@ -555,6 +627,7 @@ internal object FullSpaceVrSurfaceController {
             micMuted = micMuted,
         )
         currentConfig = next
+        poseBridge?.setDanceLockActive(danceLock)
         if (active.get()) {
             AudioBridge.pcvrMicMutedGate = micMuted
         }
@@ -627,6 +700,7 @@ internal object FullSpaceVrSurfaceController {
         onVrEscapePressedCallback = null
         onVrVSyncTickCallback = null
         onVrMicGestureTriggeredCallback = null
+        onVrDanceLockGestureTriggeredCallback = null
         vrEscapeHeld = false
         vrVisualHidden = false
         AudioBridge.pcvrMicMutedGate = false
@@ -672,15 +746,6 @@ internal object FullSpaceVrSurfaceController {
         }
     }
 
-    private fun computeOverscanQuadMeters(): Pair<Float, Float> {
-        val halfDiagRad = Math.toRadians(DIAGONAL_FOV_DEG * 0.5)
-        val tanHalfDiag = tan(halfDiagRad).toFloat() * OVERSCAN_SCALE
-        val denom = kotlin.math.sqrt(EYE_ASPECT * EYE_ASPECT + 1f)
-        val halfW = QUAD_DISTANCE_M * tanHalfDiag * (EYE_ASPECT / denom)
-        val halfH = QUAD_DISTANCE_M * tanHalfDiag * (1f / denom)
-        return (halfW * 2f) to (halfH * 2f)
-    }
-
     private fun quatFromForward(fwdRaw: Vector3): Quaternion {
         val len = kotlin.math.sqrt(fwdRaw.x * fwdRaw.x + fwdRaw.y * fwdRaw.y + fwdRaw.z * fwdRaw.z)
         if (!len.isFinite() || len < 1e-5f) return Quaternion.Identity
@@ -695,13 +760,17 @@ internal object FullSpaceVrSurfaceController {
         return Quaternion(cx / norm, cy / norm, cz / norm, qw / norm)
     }
 
-    private fun computeHeadLockedPose(headPoseInActivitySpace: Pose?, distUnits: Float): Pose {
-        val base = headPoseInActivitySpace ?: return Pose(Vector3(0f, 0f, -distUnits), Quaternion.Identity)
-        val forward = base.rotation * Vector3(0f, 0f, -distUnits)
+    private fun computeHeadLockedPose(
+        headPoseInActivitySpace: Pose?,
+        distUnits: Float,
+        offsetYUnits: Float = 0f,
+    ): Pose {
+        val base = headPoseInActivitySpace ?: return Pose(Vector3(0f, offsetYUnits, -distUnits), Quaternion.Identity)
+        val offset = base.rotation * Vector3(0f, offsetYUnits, -distUnits)
         val targetPos = Vector3(
-            base.translation.x + forward.x,
-            base.translation.y + forward.y,
-            base.translation.z + forward.z,
+            base.translation.x + offset.x,
+            base.translation.y + offset.y,
+            base.translation.z + offset.z,
         )
         return Pose(targetPos, base.rotation)
     }
@@ -770,7 +839,8 @@ internal object FullSpaceVrSurfaceController {
                 if (headAct != null) {
                     val liveMpu = runCatching { mpuFn?.invoke() ?: 1f }.getOrDefault(1f)
                         .takeIf { it.isFinite() && it in 0.15f..3.0f } ?: 1f
-                    val quadPose = computeHeadLockedPose(headAct, QUAD_DISTANCE_M / liveMpu)
+                    val (_, _, offYM) = VrOpticsCalibration.computeQuadMeters(currentConfig.deviceOptics, QUAD_DISTANCE_M)
+                    val quadPose = computeHeadLockedPose(headAct, QUAD_DISTANCE_M / liveMpu, offYM / liveMpu)
                     runCatching { entity.setPose(quadPose, Space.ACTIVITY) }
                     poseOkCount.incrementAndGet()
                 } else {
@@ -841,8 +911,21 @@ internal object FullSpaceVrSurfaceController {
 
         try {
             val cfg = currentConfig
-            val path = "/stream?type=vr&tier=${cfg.qualityTier}&luminance=${cfg.vrLuminance}" +
-                "&cutout=${cfg.cutoutMode}&test_pattern=${if (cfg.testPattern) 1 else 0}&codec=$codec"
+            val optQuery = buildString {
+                if (cfg.deviceOptics.valid) {
+                    append(String.format(Locale.US, "&tan_h=%.5f&tan_u=%.5f&tan_d=%.5f&ipd=%.5f&overscan=%.4f",
+                        cfg.deviceOptics.tanHalfH,
+                        cfg.deviceOptics.tanUp,
+                        cfg.deviceOptics.tanDown,
+                        cfg.deviceOptics.ipdMeters,
+                        cfg.deviceOptics.overscanScale))
+                }
+                if (cfg.deviceOptics.valid || abs(cfg.hudFitScale - 1.0f) > 1e-3f) {
+                    append(String.format(Locale.US, "&fov_zoom=%.3f", cfg.hudFitScale))
+                }
+            }
+            val path = "/stream?type=vr&tier=${cfg.qualityTier}&luminance=${String.format(Locale.US, "%.3f", cfg.vrLuminance)}" +
+                "&cutout=${cfg.cutoutMode}&test_pattern=${if (cfg.testPattern) 1 else 0}&codec=$codec$optQuery"
             val sock = Desk2XRNet.connectTcp(hostIp, hostPort, 4000) { s ->
                 currentSocket = s
                 s.tcpNoDelay = true
@@ -901,7 +984,15 @@ internal object FullSpaceVrSurfaceController {
                     rightTurnMode = cfg.rightTurnMode,
                     activeVrAppName = cfg.activeVrAppName,
                 ),
+                initialEffectiveGenericProfile = MonitorControlPrefs.resolvePcvrEffectiveGenericProfile(
+                    inputProfile = cfg.inputProfile,
+                    activeVrAppName = cfg.activeVrAppName,
+                ),
+                initialDanceLockActive = cfg.danceLock,
+                initialPushFrameMaxYawRad = cfg.pushFrameMaxYawRad,
+                initialPushFrameMaxPitchRad = cfg.pushFrameMaxPitchRad,
                 onLeftRingToggleFired = { onVrMicGestureTriggeredCallback?.invoke() },
+                onLeftPinkyDanceLockToggle = { onVrDanceLockGestureTriggeredCallback?.invoke() },
             )
             poseBridge = bridge
             bridge.start()

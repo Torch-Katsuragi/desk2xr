@@ -443,6 +443,8 @@ object FullSpaceSessionController {
 
     @Volatile
     private var arDevice: ArDevice? = null
+    @Volatile
+    private var cachedDeviceOptics: VrDeviceOptics? = null
     private var pcvrPromptEntity: PanelEntity? = null
     private var pcvrHomePromptDialog: AlertDialog? = null
     private var pcvrPromptHostKey: String = ""
@@ -532,6 +534,8 @@ object FullSpaceSessionController {
     private val palmGestureDetector = FullSpacePalmGestureDetector()
     private var palmHudController: FullSpacePalmHudController? = null
     private var vrStickGuideController: FullSpaceVrStickGuideController? = null
+    private var vrStatusToastController: FullSpaceVrStatusToastController? = null
+    private var vrStatusToastTickRunnable: Runnable? = null
     private var focusFrameController: FullSpaceFocusFrameController? = null
     @Volatile
     private var focusFrameAnimatingTargetUri: String = ""
@@ -1110,6 +1114,7 @@ object FullSpaceSessionController {
         FullSpaceVrSurfaceController.stop()
         vrStickGuideController?.dispose()
         vrStickGuideController = null
+        disposeVrStatusToast()
         focusFrameAnimatingTargetUri = ""
         focusFrameController?.dispose()
         focusFrameController = null
@@ -1269,6 +1274,9 @@ object FullSpaceSessionController {
         }
         if (headTrackingConfigured && arDevice == null) {
             arDevice = runCatching { ArDevice.getInstance(session) }.getOrNull()
+        }
+        if (arDevice != null && cachedDeviceOptics == null) {
+            refreshDeviceOptics(act, session)
         }
     }
 
@@ -2914,6 +2922,7 @@ object FullSpaceSessionController {
         FullSpaceVrSurfaceController.stop()
         vrStickGuideController?.dispose()
         vrStickGuideController = null
+        disposeVrStatusToast()
         restorePcvrHiddenDesktopPanels(xrSession)
         refreshControlCenterUi()
         launcherRef?.get()?.let { act ->
@@ -2930,6 +2939,7 @@ object FullSpaceSessionController {
             if (FullSpaceVrSurfaceController.isActive()) {
                 pcvrVrTextMode = !pcvrVrTextMode
                 FullSpaceVrSurfaceController.setVrTextMode(pcvrVrTextMode, force = true)
+                PcKeyboardBridge.refreshRemoteStreamFocusState()
                 refreshControlCenterUi()
                 Log.i(TAG, "VR keyboard mode -> ${if (pcvrVrTextMode) "TYPE" else "MOVE"}")
             }
@@ -3104,11 +3114,69 @@ object FullSpaceSessionController {
         releaseVrKeyboardFocus(launcherRef?.get())
     }
 
+    private fun disposeVrStatusToast() {
+        vrStatusToastTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        vrStatusToastTickRunnable = null
+        vrStatusToastController?.dispose()
+        vrStatusToastController = null
+    }
+
+    private fun startVrStatusToastTicker() {
+        vrStatusToastTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                val ctrl = vrStatusToastController ?: run {
+                    vrStatusToastTickRunnable = null
+                    return
+                }
+                val session = xrSession
+                if (!isFullSpaceActive || session == null) {
+                    ctrl.hide()
+                    vrStatusToastTickRunnable = null
+                    return
+                }
+                val stillActive = ctrl.update(session, queryLiveHeadPoseInActivitySpace(session))
+                if (stillActive) {
+                    mainHandler.postDelayed(this, 16L)
+                } else {
+                    vrStatusToastTickRunnable = null
+                }
+            }
+        }
+        vrStatusToastTickRunnable = r
+        mainHandler.postDelayed(r, 16L)
+    }
+
+    fun showVrBriefStatusToast(
+        text: String,
+        accentOn: Boolean,
+        durationMs: Long = FullSpaceVrStatusToastController.DEFAULT_DURATION_MS,
+    ) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { showVrBriefStatusToast(text, accentOn, durationMs) }
+            return
+        }
+        val session = xrSession
+        val ctx = currentLauncher() ?: appContextRef
+        if (!isFullSpaceActive || session == null || ctx == null) {
+            ctx?.let { Toast.makeText(it, text, Toast.LENGTH_SHORT).show() }
+            return
+        }
+        val ctrl = vrStatusToastController ?: FullSpaceVrStatusToastController(ctx).also {
+            vrStatusToastController = it
+        }
+        ctrl.show(text, accentOn, durationMs)
+        ctrl.update(session, queryLiveHeadPoseInActivitySpace(session))
+        startVrStatusToastTicker()
+    }
+
     private fun updateVrStickGuideOnVSync(act: LauncherActivity, session: Session) {
         if (!isFullSpaceActive || xrSession !== session || !FullSpaceVrSurfaceController.isActive()) {
             vrStickGuideController?.hideAll()
+            vrStatusToastController?.takeIf { it.isActive() }?.update(session, queryLiveHeadPoseInActivitySpace(session))
             return
         }
+        vrStatusToastController?.takeIf { it.isActive() }?.update(session, queryLiveHeadPoseInActivitySpace(session))
         val leftGuide = FullSpaceVrSurfaceController.getStickGuideState(0)
         val rightGuide = FullSpaceVrSurfaceController.getStickGuideState(1)
         if (leftGuide?.active != true && rightGuide?.active != true) {
@@ -3207,6 +3275,22 @@ object FullSpaceSessionController {
         FullSpaceVrSurfaceController.setDanceLock(locked)
     }
 
+    fun togglePcvrDanceLock(act: LauncherActivity? = currentLauncher()): Boolean {
+        val ctx = act ?: appContextRef ?: return false
+        val nextLocked = !MonitorControlPrefs.isPcvrDanceLockEnabled(ctx)
+        MonitorControlPrefs.setPcvrDanceLockEnabled(ctx, nextLocked)
+        FullSpaceVrSurfaceController.setDanceLock(nextLocked)
+        if (nextLocked) {
+            soundFeedback.playGrab(xrSession, null)
+        } else {
+            soundFeedback.playRelease(xrSession, null)
+        }
+        val label = PcvrI18n.s(ctx).danceLockTitle
+        showVrBriefStatusToast("$label: ${if (nextLocked) "ON" else "OFF"}", accentOn = nextLocked, durationMs = 1400L)
+        refreshControlCenterUi()
+        return nextLocked
+    }
+
     fun setPcvrMicMuted(muted: Boolean) {
         FullSpaceVrSurfaceController.setMicMuted(muted)
     }
@@ -3223,6 +3307,59 @@ object FullSpaceSessionController {
             cutoutMode = cutoutMode,
             testPattern = testPattern,
         )
+    }
+
+    internal fun refreshDeviceOptics(context: Context, session: Session? = xrSession): VrDeviceOptics? {
+        if (session != null) {
+            val live = VrOpticsCalibration.readFromSession(session)
+            if (live != null && live.valid) {
+                cachedDeviceOptics = live
+                MonitorControlPrefs.saveCachedDeviceOptics(context, live)
+                return live
+            }
+        }
+        cachedDeviceOptics?.let { if (it.valid) return it }
+        val saved = MonitorControlPrefs.getCachedDeviceOptics(context)
+        if (saved != null && saved.valid) {
+            cachedDeviceOptics = saved
+            return saved
+        }
+        return null
+    }
+
+    internal fun getLatestDeviceOptics(context: Context): VrDeviceOptics? {
+        cachedDeviceOptics?.let { if (it.valid) return it }
+        val saved = MonitorControlPrefs.getCachedDeviceOptics(context)
+        if (saved != null && saved.valid) {
+            cachedDeviceOptics = saved
+            return saved
+        }
+        return null
+    }
+
+    fun updatePcvrFovFitConfig(act: LauncherActivity, hostIp: String = "", hostPort: Int = 0, authToken: String = "") {
+        val rawOptics = refreshDeviceOptics(act, xrSession) ?: VrOpticsCalibration.fallbackDefault()
+        val plan = VrOpticsCalibration.resolveViewportPlan(
+            rawOptics = rawOptics,
+            fovFitMode = MonitorControlPrefs.getPcvrFovFitMode(act),
+        )
+        FullSpaceVrSurfaceController.updateOptics(plan)
+        val ip = hostIp.ifEmpty { pcvrVrHostIp }
+        val port = if (hostPort > 0) hostPort else pcvrVrHostPort
+        val tok = authToken.ifEmpty { pcvrVrAuthToken }
+        if (ip.isNotEmpty() && port > 0 && tok.isNotEmpty()) {
+            Thread({
+                runCatching {
+                    Desk2XRProtocol.setHostVrConfig(
+                        ip = ip,
+                        port = port,
+                        token = tok,
+                        optics = plan.renderOptics.takeIf { it.valid },
+                        fovZoom = plan.hudFitScale,
+                    )
+                }
+            }, "Desk2XR-VrFovCfg").start()
+        }
     }
 
     fun updatePcvrControllerInputConfig(act: LauncherActivity) {
@@ -3511,6 +3648,11 @@ object FullSpaceSessionController {
                 val initInputProfile = MonitorControlPrefs.getPcvrInputProfile(act)
                 val initRightTurnMode = MonitorControlPrefs.getPcvrRightTurnMode(act)
                 val initVrAppName = act.detectedVrHostsByKey[hostKey]?.appName.orEmpty()
+                val initRawOptics = refreshDeviceOptics(act, session) ?: VrOpticsCalibration.fallbackDefault()
+                val initViewportPlan = VrOpticsCalibration.resolveViewportPlan(
+                    rawOptics = initRawOptics,
+                    fovFitMode = MonitorControlPrefs.getPcvrFovFitMode(act),
+                )
                 if (hostIp.isNotEmpty() && hostPort > 0 && authToken.isNotEmpty()) {
                     Thread({
                         runCatching {
@@ -3521,6 +3663,8 @@ object FullSpaceSessionController {
                                 virtualCtrlMode = initVirtualCtrlMode,
                                 inputProfile = initInputProfile,
                                 rightTurnMode = initRightTurnMode,
+                                optics = initViewportPlan.renderOptics.takeIf { it.valid },
+                                fovZoom = initViewportPlan.hudFitScale,
                             )
                         }
                     }, "Desk2XR-VrCtrlCfgInit").start()
@@ -3550,6 +3694,7 @@ object FullSpaceSessionController {
                     inputProfile = initInputProfile,
                     rightTurnMode = initRightTurnMode,
                     activeVrAppName = initVrAppName,
+                    viewportPlan = initViewportPlan,
                     onVrBackgroundTapped = {
                         mainHandler.post { focusVrForKeyboard(act) }
                     },
@@ -3573,12 +3718,17 @@ object FullSpaceSessionController {
                     onVrMicGestureTriggered = {
                         mainHandler.post { soundFeedback.playGrab(null, null) }
                     },
+                    onVrDanceLockGestureTriggered = {
+                        mainHandler.post { togglePcvrDanceLock(currentLauncher()) }
+                    },
                     onStatusChanged = onStatusChanged,
                     onStopped = {
                         stopPcvrFocusLoop()
                         vrStickGuideController?.dispose()
                         vrStickGuideController = null
+                        disposeVrStatusToast()
                         PcKeyboardBridge.setVrKeyboardFocus(false)
+                        PcKeyboardBridge.setVrHostKey("")
                         pcvrSurfaceHovered = false
                         pcvrVrHostKey = ""
                         pcvrVrHostIp = ""
@@ -3594,6 +3744,7 @@ object FullSpaceSessionController {
                     pcvrHiddenPanelUris.clear()
                     pcvrHidLauncherPanel = false
                     pcvrPanelsVisibleInVr = true
+                    PcKeyboardBridge.setVrHostKey(hostKey)
                     mainHandler.post { act.setControlCenterMode(true) }
                     focusVrForKeyboard(act)
                     startPcvrFocusLoop(act, session)
@@ -7059,6 +7210,7 @@ object FullSpaceSessionController {
         palmHudController = null
         vrStickGuideController?.dispose()
         vrStickGuideController = null
+        disposeVrStatusToast()
         focusFrameAnimatingTargetUri = ""
         focusFrameController?.dispose()
         focusFrameController = null

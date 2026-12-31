@@ -240,6 +240,276 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
             }
         },
         buildXrViewSettingsCategory(s),
+        run {
+            val act = this@rebuildAppSettingsPage
+            val pcvrStr = PcvrI18n.s(act)
+            val pcvrFovStr = PcvrFovI18n.s(act)
+            val pcvrCtrlStr = PcvrCtrlI18n.s(act)
+            val isJa = AppI18n.resolvedCode(act).startsWith("ja")
+            val pcvrOn = MonitorControlPrefs.isExperimentalPcvrEnabled(act)
+            val curFovFit = MonitorControlPrefs.getPcvrFovFitMode(act)
+            val curModeShort = when (curFovFit) {
+                MonitorControlPrefs.PCVR_FOV_FIT_DIRECT_100 -> pcvrFovStr.hudFitDirectShort
+                MonitorControlPrefs.PCVR_FOV_FIT_WIDE_FISHEYE -> pcvrFovStr.hudFitWideShort
+                else -> pcvrFovStr.hudFitPushShort
+            }
+            val vrCatSummary = if (pcvrOn) {
+                String.format(java.util.Locale.getDefault(), pcvrFovStr.vrCategorySummaryOnFmt, curModeShort)
+            } else {
+                pcvrFovStr.vrCategorySummaryOff
+            }
+            SettingsTwoPaneView.CategorySpec(
+                id = "vr",
+                icon = SettingsIcon.VR,
+                title = pcvrFovStr.vrCategoryTitle,
+                summary = vrCatSummary,
+            ) { pane ->
+                val host = currentHost
+                val ip = lastConnectedIp
+                val tok = if (host != null) currentToken().orEmpty() else ""
+                val vrActive = FullSpaceSessionController.isPcvrSessionActive()
+                pane.addSection(pcvrStr.secExperimental) {
+                    addSwitchRow(
+                        title = pcvrStr.enableTitle,
+                        summary = if (pcvrOn) pcvrStr.summaryOn else pcvrStr.summaryOff,
+                        checked = pcvrOn,
+                    ) { next ->
+                        MonitorControlPrefs.setExperimentalPcvrEnabled(act, next)
+                        if (!next) {
+                            FullSpaceSessionController.stopPcvrSession()
+                        }
+                        if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                            val rawOpt = FullSpaceSessionController.getLatestDeviceOptics(act)
+                                ?: VrOpticsCalibration.fallbackDefault()
+                            val plan = VrOpticsCalibration.resolveViewportPlan(
+                                rawOpt,
+                                MonitorControlPrefs.getPcvrFovFitMode(act),
+                            )
+                            scope.launch(Dispatchers.IO) {
+                                Desk2XRProtocol.setHostVrConfig(
+                                    ip, host.port, tok,
+                                    enabled = next,
+                                    optics = plan.renderOptics.takeIf { it.valid },
+                                    fovZoom = plan.hudFitScale,
+                                )
+                            }
+                        }
+                        rebuildAppSettingsPage(preserveNavigation = true)
+                    }
+                    if (pcvrOn) {
+                        addInfoRow(
+                            title = if (isJa) "自動検知" else "Auto-detect",
+                            value = if (isJa) "PCでVR起動すると確認表示" else "Prompts when PC VR starts",
+                        )
+                        if (vrActive) {
+                            addActionRow(
+                                title = pcvrStr.stopBtn,
+                                summary = AppI18n.fmt(pcvrStr.statusFmt, FullSpaceSessionController.getPcvrSessionStatus()),
+                            ) {
+                                FullSpaceSessionController.stopPcvrSession()
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                        val curTier = MonitorControlPrefs.getPcvrQualityTier(act)
+                        val testPatternPref = act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
+                            .getBoolean("pcvr_test_pattern", false)
+                        addInfoRow(title = pcvrStr.tierLabel, value = "")
+                        for ((tier, label) in listOf(
+                            MonitorControlPrefs.PCVR_TIER_LIGHT to pcvrStr.tierLight,
+                            MonitorControlPrefs.PCVR_TIER_STANDARD to pcvrStr.tierStandard,
+                            MonitorControlPrefs.PCVR_TIER_NATIVE to pcvrStr.tierNative,
+                            MonitorControlPrefs.PCVR_TIER_SMOOTH_90 to pcvrStr.tierSmooth90,
+                        )) {
+                            addRadioRow(title = label, selected = (curTier == tier)) {
+                                MonitorControlPrefs.setPcvrQualityTier(act, tier)
+                                FullSpaceSessionController.updatePcvrRuntimeConfig(
+                                    qualityTier = tier,
+                                    vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
+                                    cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                                    testPattern = testPatternPref,
+                                )
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                    }
+                }
+                if (pcvrOn) {
+                    val curOptics = FullSpaceSessionController.getLatestDeviceOptics(act)
+                    val plan = VrOpticsCalibration.resolveViewportPlan(
+                        rawOptics = curOptics ?: VrOpticsCalibration.fallbackDefault(),
+                        fovFitMode = curFovFit,
+                    )
+                    pane.addSection(pcvrFovStr.vrSecViewport) {
+                        val fovSummary = if (curOptics != null && curOptics.valid) {
+                            if (plan.pushFrameActive) {
+                                String.format(
+                                    java.util.Locale.getDefault(),
+                                    pcvrFovStr.fovCalibPushFmt,
+                                    curOptics.horizontalFovDeg,
+                                    curOptics.verticalFovDeg,
+                                    curOptics.ipdMeters * 1000f,
+                                    plan.maxPitchPlayDeg,
+                                )
+                            } else {
+                                String.format(
+                                    java.util.Locale.getDefault(),
+                                    pcvrFovStr.fovCalibAutoFmt,
+                                    curOptics.horizontalFovDeg,
+                                    curOptics.verticalFovDeg,
+                                    curOptics.ipdMeters * 1000f,
+                                    plan.hudFitScale,
+                                )
+                            }
+                        } else {
+                            pcvrFovStr.fovCalibPending
+                        }
+                        addInfoRow(title = pcvrFovStr.fovCalibTitle, value = fovSummary)
+                        if (curOptics != null && curOptics.valid && !curOptics.isNarrowFov) {
+                            addInfoRow(title = pcvrFovStr.hudFitTitle, value = pcvrFovStr.hudFitWideLocked)
+                        } else {
+                            addInfoRow(title = pcvrFovStr.hudFitTitle, value = "")
+                            for ((mode, label) in listOf(
+                                MonitorControlPrefs.PCVR_FOV_FIT_PUSH_FRAME to pcvrFovStr.hudFitPushFrame,
+                                MonitorControlPrefs.PCVR_FOV_FIT_DIRECT_100 to pcvrFovStr.hudFitDirect100,
+                                MonitorControlPrefs.PCVR_FOV_FIT_WIDE_FISHEYE to pcvrFovStr.hudFitFullWide,
+                            )) {
+                                addRadioRow(title = label, selected = (curFovFit == mode)) {
+                                    MonitorControlPrefs.setPcvrFovFitMode(act, mode)
+                                    FullSpaceSessionController.updatePcvrFovFitConfig(
+                                        act = act,
+                                        hostIp = ip,
+                                        hostPort = host?.port ?: 0,
+                                        authToken = tok,
+                                    )
+                                    rebuildAppSettingsPage(preserveNavigation = true)
+                                }
+                            }
+                        }
+                    }
+                    pane.addSection(pcvrFovStr.vrSecControllers) {
+                        val curVirtualCtrlMode = MonitorControlPrefs.getPcvrVirtualCtrlMode(act)
+                        addInfoRow(title = pcvrCtrlStr.virtualCtrlTitle, value = "")
+                        for ((mode, label) in listOf(
+                            MonitorControlPrefs.PCVR_VIRTUAL_CTRL_AUTO to pcvrCtrlStr.virtualCtrlAuto,
+                            MonitorControlPrefs.PCVR_VIRTUAL_CTRL_ALWAYS_ON to pcvrCtrlStr.virtualCtrlAlways,
+                            MonitorControlPrefs.PCVR_VIRTUAL_CTRL_OFF to pcvrCtrlStr.virtualCtrlOff,
+                        )) {
+                            addRadioRow(title = label, selected = (curVirtualCtrlMode == mode)) {
+                                MonitorControlPrefs.setPcvrVirtualCtrlMode(act, mode)
+                                FullSpaceSessionController.updatePcvrControllerInputConfig(act)
+                                if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                                    scope.launch(Dispatchers.IO) {
+                                        Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, virtualCtrlMode = mode)
+                                    }
+                                }
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                        val curInputProfile = MonitorControlPrefs.getPcvrInputProfile(act)
+                        addInfoRow(title = pcvrCtrlStr.inputProfileTitle, value = "")
+                        for ((profile, label) in listOf(
+                            MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO to pcvrCtrlStr.inputProfileAuto,
+                            MonitorControlPrefs.PCVR_INPUT_PROFILE_VRCHAT to pcvrCtrlStr.inputProfileVrChat,
+                            MonitorControlPrefs.PCVR_INPUT_PROFILE_GENERIC to pcvrCtrlStr.inputProfileGeneric,
+                        )) {
+                            addRadioRow(title = label, selected = (curInputProfile == profile)) {
+                                MonitorControlPrefs.setPcvrInputProfile(act, profile)
+                                FullSpaceSessionController.updatePcvrControllerInputConfig(act)
+                                if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                                    scope.launch(Dispatchers.IO) {
+                                        Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, inputProfile = profile)
+                                    }
+                                }
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                        val curRightTurnMode = MonitorControlPrefs.getPcvrRightTurnMode(act)
+                        addInfoRow(title = pcvrCtrlStr.rightTurnTitle, value = "")
+                        for ((mode, label) in listOf(
+                            MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE to pcvrCtrlStr.rightTurnFollow,
+                            MonitorControlPrefs.PCVR_RIGHT_TURN_STICK_X to pcvrCtrlStr.rightTurnStick,
+                            MonitorControlPrefs.PCVR_RIGHT_TURN_HMD_YAW to pcvrCtrlStr.rightTurnYaw,
+                        )) {
+                            addRadioRow(title = label, selected = (curRightTurnMode == mode)) {
+                                MonitorControlPrefs.setPcvrRightTurnMode(act, mode)
+                                FullSpaceSessionController.updatePcvrControllerInputConfig(act)
+                                if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                                    scope.launch(Dispatchers.IO) {
+                                        Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, rightTurnMode = mode)
+                                    }
+                                }
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                        addSwitchRow(
+                            title = pcvrCtrlStr.mouseTurnTitle,
+                            summary = pcvrCtrlStr.mouseTurnSummary,
+                            checked = MonitorControlPrefs.isPcvrMouseTurnEnabled(act),
+                        ) { next ->
+                            MonitorControlPrefs.setPcvrMouseTurnEnabled(act, next)
+                            PcKeyboardBridge.refreshRemoteStreamFocusState()
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    val testPatternPref = act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
+                        .getBoolean("pcvr_test_pattern", false)
+                    pane.addSection(pcvrFovStr.vrSecDiagnostics) {
+                        addSwitchRow(
+                            title = pcvrStr.testPatternTitle,
+                            summary = pcvrStr.testPatternSummary,
+                            checked = testPatternPref,
+                        ) { next ->
+                            act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
+                                .edit().putBoolean("pcvr_test_pattern", next).apply()
+                            FullSpaceSessionController.updatePcvrRuntimeConfig(
+                                qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
+                                vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
+                                cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
+                                testPattern = next,
+                            )
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                        if (testPatternPref && !vrActive && host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
+                            addActionRow(
+                                title = if (isJa) "テストパターンを開始" else "Start Test Pattern",
+                                summary = AppI18n.fmt(pcvrStr.statusFmt, FullSpaceSessionController.getPcvrSessionStatus()),
+                            ) {
+                                scope.launch(Dispatchers.IO) {
+                                    val rawOpt = FullSpaceSessionController.getLatestDeviceOptics(act)
+                                        ?: VrOpticsCalibration.fallbackDefault()
+                                    val initPlan = VrOpticsCalibration.resolveViewportPlan(
+                                        rawOpt,
+                                        MonitorControlPrefs.getPcvrFovFitMode(act),
+                                    )
+                                    Desk2XRProtocol.setHostVrConfig(
+                                        ip, host.port, tok,
+                                        enabled = true,
+                                        testPattern = true,
+                                        optics = initPlan.renderOptics.takeIf { it.valid },
+                                        fovZoom = initPlan.hudFitScale,
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        FullSpaceSessionController.startPcvrSession(
+                                            act = act,
+                                            hostIp = ip,
+                                            hostPort = host.port,
+                                            authToken = tok,
+                                            isUsbWired = host.isUsbWired || ip == "127.0.0.1",
+                                            testPattern = true,
+                                        ) {
+                                            if (isAppSettingsOpen) {
+                                                rebuildAppSettingsPage(preserveNavigation = true)
+                                            }
+                                        }
+                                        rebuildAppSettingsPage(preserveNavigation = true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         SettingsTwoPaneView.CategorySpec(
             id = "audio_input",
             icon = SettingsIcon.AUDIO,
@@ -407,168 +677,6 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                 ) { next ->
                     MonitorControlPrefs.setFullSpaceOffViewFpsThrottleEnabled(this@rebuildAppSettingsPage, next)
                     rebuildAppSettingsPage(preserveNavigation = true)
-                }
-            }
-            val pcvrStr = PcvrI18n.s(this@rebuildAppSettingsPage)
-            pane.addSection(pcvrStr.secExperimental) {
-                val act = this@rebuildAppSettingsPage
-                val isJa = AppI18n.resolvedCode(act).startsWith("ja")
-                val pcvrOn = MonitorControlPrefs.isExperimentalPcvrEnabled(act)
-                addSwitchRow(
-                    title = pcvrStr.enableTitle,
-                    summary = if (pcvrOn) pcvrStr.summaryOn else pcvrStr.summaryOff,
-                    checked = pcvrOn,
-                ) { next ->
-                    MonitorControlPrefs.setExperimentalPcvrEnabled(act, next)
-                    if (!next) {
-                        FullSpaceSessionController.stopPcvrSession()
-                    }
-                    val host = currentHost
-                    val ip = lastConnectedIp
-                    if (host != null && ip.isNotEmpty()) {
-                        val tok = currentToken().orEmpty()
-                        if (tok.isNotEmpty()) {
-                            scope.launch(Dispatchers.IO) {
-                                Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, enabled = next)
-                            }
-                        }
-                    }
-                    rebuildAppSettingsPage(preserveNavigation = true)
-                }
-                if (pcvrOn) {
-                    val host = currentHost
-                    val ip = lastConnectedIp
-                    val tok = if (host != null) currentToken().orEmpty() else ""
-                    val vrActive = FullSpaceSessionController.isPcvrSessionActive()
-                    addInfoRow(
-                        title = if (isJa) "自動検知" else "Auto-detect",
-                        value = if (isJa) "PCでVR起動すると確認表示" else "Prompts when PC VR starts",
-                    )
-                    if (vrActive) {
-                        addActionRow(
-                            title = pcvrStr.stopBtn,
-                            summary = AppI18n.fmt(pcvrStr.statusFmt, FullSpaceSessionController.getPcvrSessionStatus()),
-                        ) {
-                            FullSpaceSessionController.stopPcvrSession()
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                    val curTier = MonitorControlPrefs.getPcvrQualityTier(act)
-                    val testPatternPref = act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
-                        .getBoolean("pcvr_test_pattern", false)
-                    addInfoRow(title = pcvrStr.tierLabel, value = "")
-                    for ((tier, label) in listOf(
-                        MonitorControlPrefs.PCVR_TIER_LIGHT to pcvrStr.tierLight,
-                        MonitorControlPrefs.PCVR_TIER_STANDARD to pcvrStr.tierStandard,
-                        MonitorControlPrefs.PCVR_TIER_NATIVE to pcvrStr.tierNative,
-                        MonitorControlPrefs.PCVR_TIER_SMOOTH_90 to pcvrStr.tierSmooth90,
-                    )) {
-                        addRadioRow(title = label, selected = (curTier == tier)) {
-                            MonitorControlPrefs.setPcvrQualityTier(act, tier)
-                            FullSpaceSessionController.updatePcvrRuntimeConfig(
-                                qualityTier = tier,
-                                vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
-                                cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
-                                testPattern = testPatternPref,
-                            )
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                    val pcvrCtrlStr = PcvrCtrlI18n.s(act)
-                    val curVirtualCtrlMode = MonitorControlPrefs.getPcvrVirtualCtrlMode(act)
-                    addInfoRow(title = pcvrCtrlStr.virtualCtrlTitle, value = "")
-                    for ((mode, label) in listOf(
-                        MonitorControlPrefs.PCVR_VIRTUAL_CTRL_AUTO to pcvrCtrlStr.virtualCtrlAuto,
-                        MonitorControlPrefs.PCVR_VIRTUAL_CTRL_ALWAYS_ON to pcvrCtrlStr.virtualCtrlAlways,
-                        MonitorControlPrefs.PCVR_VIRTUAL_CTRL_OFF to pcvrCtrlStr.virtualCtrlOff,
-                    )) {
-                        addRadioRow(title = label, selected = (curVirtualCtrlMode == mode)) {
-                            MonitorControlPrefs.setPcvrVirtualCtrlMode(act, mode)
-                            FullSpaceSessionController.updatePcvrControllerInputConfig(act)
-                            if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
-                                scope.launch(Dispatchers.IO) {
-                                    Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, virtualCtrlMode = mode)
-                                }
-                            }
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                    val curInputProfile = MonitorControlPrefs.getPcvrInputProfile(act)
-                    addInfoRow(title = pcvrCtrlStr.inputProfileTitle, value = "")
-                    for ((profile, label) in listOf(
-                        MonitorControlPrefs.PCVR_INPUT_PROFILE_AUTO to pcvrCtrlStr.inputProfileAuto,
-                        MonitorControlPrefs.PCVR_INPUT_PROFILE_VRCHAT to pcvrCtrlStr.inputProfileVrChat,
-                        MonitorControlPrefs.PCVR_INPUT_PROFILE_GENERIC to pcvrCtrlStr.inputProfileGeneric,
-                    )) {
-                        addRadioRow(title = label, selected = (curInputProfile == profile)) {
-                            MonitorControlPrefs.setPcvrInputProfile(act, profile)
-                            FullSpaceSessionController.updatePcvrControllerInputConfig(act)
-                            if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
-                                scope.launch(Dispatchers.IO) {
-                                    Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, inputProfile = profile)
-                                }
-                            }
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                    val curRightTurnMode = MonitorControlPrefs.getPcvrRightTurnMode(act)
-                    addInfoRow(title = pcvrCtrlStr.rightTurnTitle, value = "")
-                    for ((mode, label) in listOf(
-                        MonitorControlPrefs.PCVR_RIGHT_TURN_FOLLOW_PROFILE to pcvrCtrlStr.rightTurnFollow,
-                        MonitorControlPrefs.PCVR_RIGHT_TURN_STICK_X to pcvrCtrlStr.rightTurnStick,
-                        MonitorControlPrefs.PCVR_RIGHT_TURN_HMD_YAW to pcvrCtrlStr.rightTurnYaw,
-                    )) {
-                        addRadioRow(title = label, selected = (curRightTurnMode == mode)) {
-                            MonitorControlPrefs.setPcvrRightTurnMode(act, mode)
-                            FullSpaceSessionController.updatePcvrControllerInputConfig(act)
-                            if (host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
-                                scope.launch(Dispatchers.IO) {
-                                    Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, rightTurnMode = mode)
-                                }
-                            }
-                            rebuildAppSettingsPage(preserveNavigation = true)
-                        }
-                    }
-                    addSwitchRow(
-                        title = pcvrStr.testPatternTitle,
-                        summary = pcvrStr.testPatternSummary,
-                        checked = testPatternPref,
-                    ) { next ->
-                        act.getSharedPreferences(MonitorControlPrefs.PREF_NAME, android.content.Context.MODE_PRIVATE)
-                            .edit().putBoolean("pcvr_test_pattern", next).apply()
-                        FullSpaceSessionController.updatePcvrRuntimeConfig(
-                            qualityTier = MonitorControlPrefs.getPcvrQualityTier(act),
-                            vrLuminance = MonitorControlPrefs.getPcvrLuminance(act),
-                            cutoutMode = MonitorControlPrefs.getPcvrCutoutMode(act),
-                            testPattern = next,
-                        )
-                        rebuildAppSettingsPage(preserveNavigation = true)
-                    }
-                    if (testPatternPref && !vrActive && host != null && ip.isNotEmpty() && tok.isNotEmpty()) {
-                        addActionRow(
-                            title = if (isJa) "テストパターンを開始" else "Start Test Pattern",
-                            summary = AppI18n.fmt(pcvrStr.statusFmt, FullSpaceSessionController.getPcvrSessionStatus()),
-                        ) {
-                            scope.launch(Dispatchers.IO) {
-                                Desk2XRProtocol.setHostVrConfig(ip, host.port, tok, enabled = true, testPattern = true)
-                                withContext(Dispatchers.Main) {
-                                    FullSpaceSessionController.startPcvrSession(
-                                        act = act,
-                                        hostIp = ip,
-                                        hostPort = host.port,
-                                        authToken = tok,
-                                        isUsbWired = host.isUsbWired || ip == "127.0.0.1",
-                                        testPattern = true,
-                                    ) {
-                                        if (isAppSettingsOpen) {
-                                            rebuildAppSettingsPage(preserveNavigation = true)
-                                        }
-                                    }
-                                    rebuildAppSettingsPage(preserveNavigation = true)
-                                }
-                            }
-                        }
-                    }
                 }
             }
             pane.addSection(s.appSettingsSecKeyboard) {

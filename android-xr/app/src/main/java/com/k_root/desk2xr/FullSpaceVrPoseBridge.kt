@@ -17,9 +17,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongArray
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -45,7 +47,12 @@ internal class FullSpaceVrPoseBridge(
     initialSeatedMode: Boolean = true,
     initialHandAimMode: Int = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
     initialRightTurnUseStickX: Boolean = false,
+    initialEffectiveGenericProfile: Boolean = false,
+    initialDanceLockActive: Boolean = false,
+    initialPushFrameMaxYawRad: Float = 0f,
+    initialPushFrameMaxPitchRad: Float = 0f,
     private val onLeftRingToggleFired: (() -> Unit)? = null,
+    private val onLeftPinkyDanceLockToggle: (() -> Unit)? = null,
 ) {
     internal data class CalibrationEpoch(
         val epochId: Int,
@@ -149,7 +156,11 @@ internal class FullSpaceVrPoseBridge(
         val epoch: CalibrationEpoch?,
     )
 
-    private val leftHandMapper = FullSpaceVrHandInputMapper(side = 0, onLeftRingToggleFired = onLeftRingToggleFired)
+    private val leftHandMapper = FullSpaceVrHandInputMapper(
+        side = 0,
+        onLeftRingToggleFired = onLeftRingToggleFired,
+        onLeftPinkyDanceLockToggle = onLeftPinkyDanceLockToggle,
+    )
     private val rightHandMapper = FullSpaceVrHandInputMapper(side = 1)
     private val keySendExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Desk2XR-VrKeySend").apply { isDaemon = true }
@@ -166,44 +177,53 @@ internal class FullSpaceVrPoseBridge(
     @Volatile
     private var rightRayOverride: FullSpaceVrHandInputMapper.SystemRayOverride? = null
 
-    private val activeVrKbKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private val activeVrKbKeys = arrayOf(
+        java.util.concurrent.ConcurrentHashMap.newKeySet<Int>(),
+        java.util.concurrent.ConcurrentHashMap.newKeySet<Int>(),
+    )
 
     private val kbMouseHandSuppressed = arrayOf(AtomicBoolean(false), AtomicBoolean(false))
-
-    @Volatile
-    private var kbMouseActiveDebounceUntilMs: Long = 0L
-
-    private val kbAnchorResetGen = AtomicInteger(0)
+    private val kbMouseActiveDebounceUntilMs = AtomicLongArray(2)
+    private val kbAnchorResetGen = arrayOf(AtomicInteger(0), AtomicInteger(0))
     private val kbAnchorPercPos = arrayOfNulls<Vector3>(2)
     private val kbAbsentSinceMs = LongArray(2)
     private val kbWasAbsentLong = BooleanArray(2)
     private val kbWakeHitFrames = IntArray(2)
 
-    private fun isKbMouseHandSuppressVk(vk: Int): Boolean = when (vk) {
+    private fun kbMouseSuppressSide(vk: Int): Int = when (vk) {
         0x57, 0x41, 0x53, 0x44, // W, A, S, D
         0x51, 0x45,             // Q, E
         0x10, 0xA0, 0xA1,       // Shift
         0x20,                   // Space
-        0x25, 0x27,             // Left, Right
         0x43, 0x5A,             // C, Z
         0x4D, 0x56,             // M, V
-        -> true
-        else -> false
+        -> 0
+        0x25, 0x27,             // Left, Right arrows
+        -> 1
+        else -> -1
     }
 
-    private fun engageKbMouseSuppression(nowUptime: Long) {
-        kbMouseHandSuppressed[0].set(true)
-        kbMouseHandSuppressed[1].set(true)
-        kbMouseActiveDebounceUntilMs = nowUptime + KB_MOUSE_ACTIVE_DEBOUNCE_MS
-        kbAnchorResetGen.incrementAndGet()
+    private fun engageKbMouseSuppression(side: Int, nowUptime: Long) {
+        if (side != 0 && side != 1) return
+        val holdingGrip = if (side == 0) leftHandMapper.isGripHeld else rightHandMapper.isGripHeld
+        if (!holdingGrip) {
+            kbMouseHandSuppressed[side].set(true)
+        }
+        kbMouseActiveDebounceUntilMs.set(side, nowUptime + KB_MOUSE_ACTIVE_DEBOUNCE_MS)
+        kbAnchorResetGen[side].incrementAndGet()
+    }
+
+    private fun clearKbMouseHandSuppressionSide(side: Int) {
+        if (side != 0 && side != 1) return
+        activeVrKbKeys[side].clear()
+        kbMouseHandSuppressed[side].set(false)
+        kbMouseActiveDebounceUntilMs.set(side, 0L)
+        kbAnchorResetGen[side].incrementAndGet()
     }
 
     fun clearKbMouseHandSuppression() {
-        activeVrKbKeys.clear()
-        kbMouseHandSuppressed[0].set(false)
-        kbMouseHandSuppressed[1].set(false)
-        kbMouseActiveDebounceUntilMs = 0L
-        kbAnchorResetGen.incrementAndGet()
+        clearKbMouseHandSuppressionSide(0)
+        clearKbMouseHandSuppressionSide(1)
     }
 
     private fun evaluateSideSuppressed(
@@ -297,6 +317,15 @@ internal class FullSpaceVrPoseBridge(
     private val fpsPoseDirty = AtomicBoolean(false)
     @Volatile
     private var latestVrQuat: Quaternion = Quaternion.Identity
+    @Volatile
+    private var latestSentPercPose: Pose = Pose(Vector3(0f, TARGET_EYE_HEIGHT_M, 0f), Quaternion.Identity)
+    @Volatile
+    private var latestSentVrHmdPose: Pose = Pose(Vector3(0f, TARGET_EYE_HEIGHT_M, 0f), Quaternion.Identity)
+    @Volatile
+    private var pushFrameMaxYawRad: Float = initialPushFrameMaxYawRad.coerceAtLeast(0f)
+    @Volatile
+    private var pushFrameMaxPitchRad: Float = initialPushFrameMaxPitchRad.coerceAtLeast(0f)
+    private val pushFrameResetDirty = AtomicBoolean(false)
     private var lastPhysicalHeadYawRad: Float = 0f
 
     @Volatile
@@ -323,6 +352,19 @@ internal class FullSpaceVrPoseBridge(
     @Volatile
     var rightTurnUseThumbstickX: Boolean = initialRightTurnUseStickX
 
+    @Volatile
+    var effectiveGenericProfile: Boolean = initialEffectiveGenericProfile
+
+    @Volatile
+    private var danceLockActive: Boolean = initialDanceLockActive
+
+    fun setDanceLockActive(locked: Boolean) {
+        danceLockActive = locked
+        if (locked) {
+            clearKbMouseHandSuppression()
+        }
+    }
+
     fun updateSystemPointerRay(side: Int, percAimPose: Pose, isPinching: Boolean, nowUptimeMs: Long) {
         val ov = FullSpaceVrHandInputMapper.SystemRayOverride(percAimPose, isPinching, nowUptimeMs)
         if (side == 0) leftRayOverride = ov else rightRayOverride = ov
@@ -338,16 +380,17 @@ internal class FullSpaceVrPoseBridge(
     fun sendVrKeyEvent(vk: Int, down: Boolean, isExt: Boolean = false) {
         if (!running.get() || vk <= 0) return
         val nowUptime = SystemClock.uptimeMillis()
-        if (isKbMouseHandSuppressVk(vk)) {
+        val supSide = kbMouseSuppressSide(vk)
+        if (!danceLockActive && supSide >= 0) {
             if (down) {
-                activeVrKbKeys.add(vk)
+                activeVrKbKeys[supSide].add(vk)
             } else {
-                activeVrKbKeys.remove(vk)
+                activeVrKbKeys[supSide].remove(vk)
             }
-            engageKbMouseSuppression(nowUptime)
-        } else if (down && (vk == 0x1B || vk == 0x09 || vk == 0x52)) {
-            if (activeVrKbKeys.isEmpty()) {
-                clearKbMouseHandSuppression()
+            engageKbMouseSuppression(supSide, nowUptime)
+        } else if (!danceLockActive && down && (vk == 0x1B || vk == 0x09 || vk == 0x52)) {
+            if (activeVrKbKeys[0].isEmpty()) {
+                clearKbMouseHandSuppressionSide(0)
             }
         }
         if (down && (vk == 0x1B || vk == 0x09 || vk == 0x52 || vk == 0x43 || vk == 0x5A ||
@@ -368,8 +411,8 @@ internal class FullSpaceVrPoseBridge(
     }
 
     fun sendVrTurnDelta(dx: Int, @Suppress("UNUSED_PARAMETER") dy: Int) {
-        if (!running.get() || dx == 0) return
-        engageKbMouseSuppression(SystemClock.uptimeMillis())
+        if (!running.get() || dx == 0 || danceLockActive) return
+        engageKbMouseSuppression(1, SystemClock.uptimeMillis())
         val cdx = dx.coerceIn(-FPS_MAX_DELTA_PER_EVENT, FPS_MAX_DELTA_PER_EVENT)
         if (rightTurnUseThumbstickX) {
             val plain = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -397,16 +440,56 @@ internal class FullSpaceVrPoseBridge(
         fpsPoseDirty.set(true)
     }
 
+    fun sendVrMouseButtons(btnMask: Int) {
+        if (!running.get() || danceLockActive) return
+        val flags = MOUSE_FLAG_HAS_BUTTONS or ((btnMask and 0x07) shl 1)
+        val plain = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(TURN_IMPULSE_MAGIC)
+            putShort(0)
+            putShort(0)
+            putShort(flags.toShort())
+        }.array()
+        keySendExecutor.execute {
+            if (running.get()) {
+                sendReliableInputPacket(plain)
+            }
+        }
+    }
+
+    fun sendVrMouseWheel(wheelSteps: Int) {
+        if (!running.get() || wheelSteps == 0 || danceLockActive) return
+        val clamped = wheelSteps.coerceIn(-32, 32).toShort()
+        val plain = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(TURN_IMPULSE_MAGIC)
+            putShort(0)
+            putShort(clamped)
+            putShort(MOUSE_FLAG_HAS_WHEEL.toShort())
+        }.array()
+        keySendExecutor.execute {
+            if (running.get()) {
+                sendReliableInputPacket(plain)
+            }
+        }
+    }
+
     @Volatile
     private var latestPose: Pose = Pose(Vector3(0f, TARGET_EYE_HEIGHT_M, 0f), Quaternion.Identity)
 
     fun getLatestPose(): Pose = latestPose
+
+    fun setPushFrameLimits(maxYawRad: Float, maxPitchRad: Float) {
+        pushFrameMaxYawRad = maxYawRad.coerceAtLeast(0f)
+        pushFrameMaxPitchRad = maxPitchRad.coerceAtLeast(0f)
+        pushFrameResetDirty.set(true)
+        fpsPoseDirty.set(true)
+    }
 
     fun recenter() {
         synchronized(fpsLookLock) {
             fpsYawRad = 0f
             fpsPitchRad = 0f
         }
+        pushFrameResetDirty.set(true)
         fpsPoseDirty.set(true)
         pendingRecenter = true
     }
@@ -417,6 +500,7 @@ internal class FullSpaceVrPoseBridge(
             fpsYawRad = 0f
             fpsPitchRad = 0f
         }
+        pushFrameResetDirty.set(true)
         fpsPoseDirty.set(true)
         pendingRecenter = true
     }
@@ -483,7 +567,7 @@ internal class FullSpaceVrPoseBridge(
             )
         }
         val deltaVr = qNormalize(qMul(qConj(latestVrQuat), vrQuat))
-        val outQuat = qNormalize(qMul(latestPose.rotation, deltaVr))
+        val outQuat = qNormalize(qMul(latestSentPercPose.rotation, deltaVr))
         return Pose(liveHeadPos, outQuat)
     }
 
@@ -637,10 +721,13 @@ internal class FullSpaceVrPoseBridge(
         var prevChangedNs = 0L
         var lastSendNs = 0L
         var lastHandSendMs = 0L
-        var seenKbResetGen = kbAnchorResetGen.get()
+        var seenKbResetGen = intArrayOf(kbAnchorResetGen[0].get(), kbAnchorResetGen[1].get())
 
         var filtVx = 0f; var filtVy = 0f; var filtVz = 0f
         var filtWx = 0f; var filtWy = 0f; var filtWz = 0f
+        var pushFrameInitialized = false
+        var pushBigYawRad = 0f
+        var pushBigPitchRad = 0f
 
         val payloadBuf = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -671,6 +758,7 @@ internal class FullSpaceVrPoseBridge(
                 }
                 val calib = activeCalib!!
                 val fpsChanged = fpsPoseDirty.getAndSet(false)
+                val pushReset = pushFrameResetDirty.getAndSet(false)
 
                 val pp = prevRawPos
                 val pq = prevRawQuat
@@ -692,7 +780,7 @@ internal class FullSpaceVrPoseBridge(
                 }
                 val heartbeatDue = lastSendNs == 0L || (nowNs - lastSendNs) >= HEARTBEAT_INTERVAL_NS
 
-                if (poseChanged || fpsChanged || heartbeatDue || needRecalib) {
+                if (poseChanged || fpsChanged || heartbeatDue || needRecalib || pushReset) {
                     if (poseChanged && pp != null && pq != null && prevChangedNs > 0L && !needRecalib) {
                         val dtSec = ((nowNs - prevChangedNs).toDouble() / 1e9).toFloat().coerceIn(0.004f, 0.12f)
                         val rawVelPerc = Vector3(
@@ -738,12 +826,58 @@ internal class FullSpaceVrPoseBridge(
                     }
 
                     val curHeadRel = qNormalize(qMul(calib.invYawQuat, curPose.rotation))
-                    lastPhysicalHeadYawRad = extractYawRad(curHeadRel, lastPhysicalHeadYawRad)
-                    val vrPose = calib.perceptionToVrHmd(curPose, fpsYawRad, fpsPitchRad, lastPhysicalHeadYawRad)
+                    val headYaw = extractYawRad(curHeadRel, lastPhysicalHeadYawRad)
+                    lastPhysicalHeadYawRad = headYaw
+                    val maxYaw = pushFrameMaxYawRad
+                    val maxPitch = pushFrameMaxPitchRad
+                    val bigFramePercPose: Pose
+                    val sentFallbackYaw: Float
+                    if (maxYaw <= 1e-4f && maxPitch <= 1e-4f) {
+                        pushFrameInitialized = false
+                        bigFramePercPose = curPose
+                        sentFallbackYaw = headYaw
+                    } else {
+                        val fwd = qRotate(curHeadRel, Vector3(0f, 0f, -1f))
+                        val headPitch = asin(fwd.y.coerceIn(-1f, 1f))
+                        val qNoYawPitch = qNormalize(
+                            qMul(qConj(quatPitch(headPitch)), qMul(qConj(quatYaw(headYaw)), curHeadRel)),
+                        )
+                        val up = qRotate(qNoYawPitch, Vector3(0f, 1f, 0f))
+                        val headRoll = atan2(-up.x, up.y)
+                        if (!pushFrameInitialized || needRecalib || pushReset) {
+                            pushBigYawRad = headYaw
+                            pushBigPitchRad = headPitch.coerceIn(-1.535f, 1.535f)
+                            pushFrameInitialized = true
+                        } else {
+                            val cosPitch = cos(headPitch).coerceIn(0f, 1f)
+                            val poleFade = ((cosPitch - 0.08f) / 0.12f).coerceIn(0f, 1f)
+                            val effYawPlay = maxYaw * cosPitch * poleFade
+                            val dYaw = wrapPi(headYaw - pushBigYawRad)
+                            if (dYaw > effYawPlay) {
+                                pushBigYawRad = wrapPi(headYaw - effYawPlay)
+                            } else if (dYaw < -effYawPlay) {
+                                pushBigYawRad = wrapPi(headYaw + effYawPlay)
+                            }
+                            val dPitch = headPitch - pushBigPitchRad
+                            if (dPitch > maxPitch) {
+                                pushBigPitchRad = (headPitch - maxPitch).coerceIn(-1.535f, 1.535f)
+                            } else if (dPitch < -maxPitch) {
+                                pushBigPitchRad = (headPitch + maxPitch).coerceIn(-1.535f, 1.535f)
+                            }
+                        }
+                        val qBigRel = qNormalize(
+                            qMul(quatYaw(pushBigYawRad), qMul(quatPitch(pushBigPitchRad), quatRoll(headRoll))),
+                        )
+                        bigFramePercPose = Pose(curPose.translation, qNormalize(qMul(calib.yawQuat, qBigRel)))
+                        sentFallbackYaw = pushBigYawRad
+                    }
+                    val vrPose = calib.perceptionToVrHmd(bigFramePercPose, fpsYawRad, fpsPitchRad, sentFallbackYaw)
                     latestVrQuat = vrPose.rotation
+                    latestSentPercPose = bigFramePercPose
+                    latestSentVrHmdPose = vrPose
                     val pSeq = poseSeq.incrementAndGet()
                     synchronized(ringLock) {
-                        historyRing[ringWriteIdx] = RingEntry(pSeq, curPose, vrPose.rotation, calib)
+                        historyRing[ringWriteIdx] = RingEntry(pSeq, bigFramePercPose, vrPose.rotation, calib)
                         ringWriteIdx = (ringWriteIdx + 1) % RING_SIZE
                     }
 
@@ -781,14 +915,16 @@ internal class FullSpaceVrPoseBridge(
                 lastHandSendMs = nowUptime
                 val calib = activeCalib
                 val headPose = curPose ?: latestPose
-                val curVrHmdPose = if (calib != null) {
+                val physVrHmdPose = if (calib != null) {
                     calib.perceptionToVrHmd(headPose, fpsYawRad, fpsPitchRad, lastPhysicalHeadYawRad)
                 } else {
                     Pose(Vector3(0f, TARGET_EYE_HEIGHT_M, 0f), latestVrQuat)
                 }
-                val qViewFromPerc = qNormalize(qMul(curVrHmdPose.rotation, qConj(headPose.rotation)))
+                val camVrHmdPos = if (calib != null) latestSentVrHmdPose.translation else physVrHmdPose.translation
+                val curVrHmdPose = Pose(camVrHmdPos, physVrHmdPose.rotation)
+                val qViewFromPerc = qNormalize(qMul(physVrHmdPose.rotation, qConj(headPose.rotation)))
                 val tx: (Pose) -> Pose = if (calib != null) {
-                    { p -> calib.perceptionToVrHandWithView(p, headPose.translation, curVrHmdPose.translation, qViewFromPerc) }
+                    { p -> calib.perceptionToVrHandWithView(p, headPose.translation, camVrHmdPos, qViewFromPerc) }
                 } else {
                     { p -> p }
                 }
@@ -804,36 +940,60 @@ internal class FullSpaceVrPoseBridge(
                 val rRay = rightRayOverride
                 val lState = leftHandProvider()
                 val rState = rightHandProvider()
-                val curResetGen = kbAnchorResetGen.get()
-                if (curResetGen != seenKbResetGen) {
-                    seenKbResetGen = curResetGen
-                    for (sIdx in 0..1) {
+                for (sIdx in 0..1) {
+                    val curResetGen = kbAnchorResetGen[sIdx].get()
+                    if (curResetGen != seenKbResetGen[sIdx]) {
+                        seenKbResetGen[sIdx] = curResetGen
                         kbAnchorPercPos[sIdx] = null
                         kbAbsentSinceMs[sIdx] = 0L
                         kbWasAbsentLong[sIdx] = false
                         kbWakeHitFrames[sIdx] = 0
                     }
                 }
-                val kbActivelyOperating =
-                    activeVrKbKeys.isNotEmpty() || (nowUptime < kbMouseActiveDebounceUntilMs)
-                val leftSuppressed = evaluateSideSuppressed(0, lState, headPose.translation, nowUptime, kbActivelyOperating)
-                val rightSuppressed = evaluateSideSuppressed(1, rState, headPose.translation, nowUptime, kbActivelyOperating)
+                val genProf = effectiveGenericProfile
+                val dLock = danceLockActive
+                val leftKbActive =
+                    !dLock && (activeVrKbKeys[0].isNotEmpty() || (nowUptime < kbMouseActiveDebounceUntilMs.get(0)))
+                val rightKbActive =
+                    !dLock && (activeVrKbKeys[1].isNotEmpty() || (nowUptime < kbMouseActiveDebounceUntilMs.get(1)))
+                val leftSuppressed = if (dLock || leftHandMapper.isGripHeld) {
+                    kbMouseHandSuppressed[0].set(false)
+                    false
+                } else {
+                    evaluateSideSuppressed(0, lState, headPose.translation, nowUptime, leftKbActive)
+                }
+                val rightSuppressed = if (dLock || rightHandMapper.isGripHeld) {
+                    kbMouseHandSuppressed[1].set(false)
+                    false
+                } else {
+                    evaluateSideSuppressed(1, rState, headPose.translation, nowUptime, rightKbActive)
+                }
                 val lPkt = if (leftSuppressed) {
                     leftHandMapper.encodeSuppressedPose(nowUptime, curVrHmdPose)
                 } else {
-                    leftHandMapper.encode(lState, nowUptime, tx, suppressLeftAll, suppressLeftIndex, lRay, aimMode, curVrHmdPose, headPose)
-                        ?: (if (!suppressLeftIndex && lRay != null && lRay.isPinching) leftHandMapper.encodeSystemRayOnly(nowUptime, tx, lRay) else null)
-                        ?: leftHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose)
+                    leftHandMapper.encode(
+                        lState, nowUptime, tx, suppressLeftAll, suppressLeftIndex, lRay, aimMode,
+                        curVrHmdPose, headPose,
+                        effectiveGenericProfile = genProf,
+                        danceLockActive = dLock,
+                    )
+                        ?: (if (!dLock && !suppressLeftIndex && lRay != null && lRay.isPinching) leftHandMapper.encodeSystemRayOnly(nowUptime, tx, lRay) else null)
+                        ?: leftHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose, danceLockActive = dLock)
                 }
                 val useRightStickX = rightTurnUseThumbstickX
                 val rPkt = if (rightSuppressed) {
                     rightHandMapper.encodeSuppressedPose(nowUptime, curVrHmdPose)
                 } else {
-                    rightHandMapper.encode(rState, nowUptime, tx, suppressRightAll, suppressRightIndex, rRay, aimMode, curVrHmdPose, headPose, useRightStickX)
-                        ?: (if (!suppressRightIndex && rRay != null && rRay.isPinching) rightHandMapper.encodeSystemRayOnly(nowUptime, tx, rRay) else null)
-                        ?: rightHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose)
+                    rightHandMapper.encode(
+                        rState, nowUptime, tx, suppressRightAll, suppressRightIndex, rRay, aimMode,
+                        curVrHmdPose, headPose, useRightStickX,
+                        effectiveGenericProfile = genProf,
+                        danceLockActive = dLock,
+                    )
+                        ?: (if (!dLock && !suppressRightIndex && rRay != null && rRay.isPinching) rightHandMapper.encodeSystemRayOnly(nowUptime, tx, rRay) else null)
+                        ?: rightHandMapper.encodeUntrackedFallback(nowUptime, curVrHmdPose, danceLockActive = dLock)
                 }
-                if (!rightSuppressed && !useRightStickX) {
+                if (!dLock && !rightSuppressed && !useRightStickX) {
                     val handTurnRadS = rightHandMapper.smoothTurnRadPerSec
                     if (abs(handTurnRadS) > 1e-4f) {
                         synchronized(fpsLookLock) {
@@ -985,6 +1145,8 @@ internal class FullSpaceVrPoseBridge(
         private const val TAG = "Desk2XR-VrPose"
         private const val POSE_POLL_MS = 4L
         private const val TURN_IMPULSE_MAGIC: Short = 0x5452.toShort()
+        private const val MOUSE_FLAG_HAS_BUTTONS = 1 shl 0
+        private const val MOUSE_FLAG_HAS_WHEEL = 1 shl 4
         private const val FPS_MOUSE_RAD_PER_COUNT = 0.0020f
         private const val MAX_FPS_PITCH_RAD = 1.134464f // 65 deg
         private const val FPS_MAX_DELTA_PER_EVENT = 400
@@ -1028,6 +1190,17 @@ internal class FullSpaceVrPoseBridge(
         private fun quatYaw(rad: Float): Quaternion = Quaternion(0f, sin(rad * 0.5f), 0f, cos(rad * 0.5f))
 
         private fun quatPitch(rad: Float): Quaternion = Quaternion(sin(rad * 0.5f), 0f, 0f, cos(rad * 0.5f))
+
+        private fun quatRoll(rad: Float): Quaternion = Quaternion(0f, 0f, sin(rad * 0.5f), cos(rad * 0.5f))
+
+        private fun wrapPi(rad: Float): Float {
+            val pi = kotlin.math.PI.toFloat()
+            val twoPi = pi * 2f
+            var r = rad
+            while (r > pi) r -= twoPi
+            while (r < -pi) r += twoPi
+            return r
+        }
 
         private fun extractYawRad(q: Quaternion, fallbackRad: Float): Float {
             val fwd = qRotate(q, Vector3(0f, 0f, -1f))

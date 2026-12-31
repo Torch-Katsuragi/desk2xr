@@ -183,6 +183,7 @@ object VirtualResolutionMatrix {
 enum class SettingsIcon {
     DISPLAY,
     XR_VIEW,
+    VR,
     AUDIO,
     INPUT,
     CONNECTION,
@@ -278,6 +279,35 @@ class SettingsIconView(
                 rectF.set(cx + s * 0.36f - mw, cy + s * 0.04f, cx + s * 0.36f, cy + s * 0.04f + mh)
                 canvas.drawRoundRect(rectF, s * 0.06f, s * 0.06f, strokePaint)
                 canvas.drawLine(cx + s * 0.04f, cy + s * 0.38f, cx + s * 0.26f, cy + s * 0.38f, strokePaint)
+            }
+
+            SettingsIcon.VR -> {
+                // Rounded VR headset goggles with bottom nose-bridge notch and dual lens rings
+                val left = cx - s * 0.38f
+                val right = cx + s * 0.38f
+                val top = cy - s * 0.22f
+                val bottom = cy + s * 0.22f
+                val r = s * 0.10f
+                val bridgeW = s * 0.10f
+                val bridgeH = s * 0.09f
+                path.reset()
+                path.moveTo(left + r, top)
+                path.lineTo(right - r, top)
+                path.quadTo(right, top, right, top + r)
+                path.lineTo(right, bottom - r)
+                path.quadTo(right, bottom, right - r, bottom)
+                path.lineTo(cx + bridgeW, bottom)
+                path.lineTo(cx, bottom - bridgeH)
+                path.lineTo(cx - bridgeW, bottom)
+                path.lineTo(left + r, bottom)
+                path.quadTo(left, bottom, left, bottom - r)
+                path.lineTo(left, top + r)
+                path.quadTo(left, top, left + r, top)
+                path.close()
+                canvas.drawPath(path, strokePaint)
+                val lensR = s * 0.095f
+                canvas.drawCircle(cx - s * 0.18f, cy - s * 0.01f, lensR, strokePaint)
+                canvas.drawCircle(cx + s * 0.18f, cy - s * 0.01f, lensR, strokePaint)
             }
 
             SettingsIcon.AUDIO -> {

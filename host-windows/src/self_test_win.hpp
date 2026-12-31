@@ -6102,7 +6102,10 @@ inline int run_self_test() {
         bool cSpace = wasd.on_key_event(0x20, true); // Space -> Right A
         bool cQ = wasd.on_key_event('Q', true);      // Q -> Right stick -1
         bool cM = wasd.on_key_event('M', true, &micToggled);
-        const bool keysOk = cSpace && cQ && cM && micToggled &&
+        VrControllerState keyCs[2]{};
+        wasd.apply_to_controllers(keyCs, false, 1ULL);
+        const bool keysOk = cSpace && cQ && cM && !micToggled &&
+                            (keyCs[0].buttonsMask & kVrBtnA) != 0u &&
                             (wasd.right_buttons() & kVrBtnA) != 0u &&
                             wasd.right_stick_x() < -0.99f;
 
@@ -6372,7 +6375,8 @@ inline int run_self_test() {
             const bool enterCleared = (std::fabs(ecs[0].triggerVal) < 1e-4f) &&
                                       ((ecs[0].buttonsMask & kVrBtnTriggerClick) == 0u);
 
-            // KB&Mouse hand-pose suppression: locomotion/turn suppress both hands while keeping WASD/turn active;
+            // KB&Mouse hand-pose suppression is independent per side:
+            // WASD/left keys suppress left hand (0) only; mouse turn/arrow keys suppress right hand (1) only;
             // short 120ms active-input debounce releases cleanly so Android XR's motion wake-up is never blocked;
             // Esc with no locomotion keys held keeps hands tracked.
             VrWasdController sw;
@@ -6383,20 +6387,20 @@ inline int run_self_test() {
             scs[0].bonesValid = kVrBoneFlagFingerAngles; scs[1].bonesValid = kVrBoneFlagFingerAngles;
             sw.on_key_event('W', true, nullptr, t0);
             sw.apply_to_controllers(scs, false, t0);
-            const bool holdSuppressed = (scs[0].valid == 0u) && (scs[1].valid == 0u) &&
+            const bool holdSuppressed = (scs[0].valid == 0u) && (scs[1].valid == 1u) &&
                                         (scs[0].thumbstick[1] > 0.5f) &&
                                         ((scs[0].bonesValid & kVrBoneFlagFingerAngles) == 0u);
             sw.on_key_event('W', false, nullptr, t0 + 100ULL);
             scs[0].valid = 1u; scs[1].valid = 1u;
             sw.apply_to_controllers(scs, false, t0 + 160ULL);
-            const bool coolHeld = (scs[0].valid == 0u) && (scs[1].valid == 0u);
+            const bool coolHeld = (scs[0].valid == 0u) && (scs[1].valid == 1u);
             scs[0].valid = 1u; scs[1].valid = 1u;
             sw.apply_to_controllers(scs, false, t0 + 260ULL);
             const bool coolExpired = (scs[0].valid == 1u) && (scs[1].valid == 1u);
             sw.on_mouse_turn_delta(20, t0 + 4000ULL);
             scs[0].valid = 1u; scs[1].valid = 1u;
             sw.apply_to_controllers(scs, false, t0 + 4060ULL);
-            const bool turnSuppressed = (scs[0].valid == 0u) && (scs[1].valid == 0u);
+            const bool turnSuppressed = (scs[0].valid == 1u) && (scs[1].valid == 0u);
             scs[0].valid = 1u; scs[1].valid = 1u;
             sw.apply_to_controllers(scs, false, t0 + 4160ULL);
             const bool turnExpired = (scs[0].valid == 1u) && (scs[1].valid == 1u);
@@ -6511,8 +6515,15 @@ inline int run_self_test() {
             const bool beforeOk = !XrAudioTapRegistry::is_vr_mic_muted();
             const bool started = hostCtrl.start_session(VrQualityTier::Light);
             const bool onStartOk = started && !XrAudioTapRegistry::is_vr_mic_muted();
-            const bool keyConsumed = hostCtrl.on_pc_key_for_vr('M', true);
-            const bool afterToggleOk = keyConsumed && XrAudioTapRegistry::is_vr_mic_muted();
+            const bool keyConsumedVrc = hostCtrl.on_pc_key_for_vr('M', true);
+            const bool vrcMicNoHostMute = keyConsumedVrc && !XrAudioTapRegistry::is_vr_mic_muted() &&
+                                          ((hostCtrl.latest_state().controllers[0].buttonsMask & kVrBtnA) != 0u);
+            hostCtrl.on_pc_key_for_vr('M', false);
+            VrRuntimeConfig genCfg = hostCtrl.runtime_config();
+            genCfg.inputProfile = VrInputProfile::Generic;
+            hostCtrl.update_runtime_config(genCfg);
+            const bool keyConsumedGen = hostCtrl.on_pc_key_for_vr('M', true);
+            const bool afterToggleOk = vrcMicNoHostMute && keyConsumedGen && XrAudioTapRegistry::is_vr_mic_muted();
             hostCtrl.set_mic_muted(false);
             const bool unMutedOk = !XrAudioTapRegistry::is_vr_mic_muted();
             hostCtrl.set_mic_muted(true);
@@ -6520,6 +6531,150 @@ inline int run_self_test() {
             hostCtrl.stop_session();
             const bool afterStopOk = !XrAudioTapRegistry::is_vr_mic_muted();
             micGateOk = beforeOk && onStartOk && afterToggleOk && unMutedOk && reMutedOk && afterStopOk;
+        }
+
+        // Verify per-hand KB/Mouse grip exemption, gamepad LB/RB grip, and VRChat mouse Grab/Use/Drop.
+        bool grabUseDropOk = false;
+        {
+            // 1) Per-hand KB/Mouse suppression exemption
+            VrWasdController gw;
+            gw.set_vr_focused(true);
+            gw.set_dance_lock(false);
+            gw.set_generic_profile(false);
+            VrControllerState cs[2]{};
+            cs[0].valid = 1u; cs[0].handConfidence = 1.0f; cs[0].bonesValid = kVrBoneFlagFingerAngles;
+            cs[1].valid = 1u; cs[1].handConfidence = 1.0f; cs[1].bonesValid = kVrBoneFlagFingerAngles;
+            cs[1].gripVal = 1.0f; cs[1].buttonsMask = kVrBtnGripClick | kVrBtnGripTouch;
+            gw.on_key_event('W', true, nullptr, 50000ULL);
+            gw.apply_to_controllers(cs, false, 50000ULL);
+            const bool perHandExemptOk =
+                (cs[0].valid == 0u) && (cs[0].gripVal == 0.0f) &&
+                (cs[1].valid == 1u) && (cs[1].gripVal >= 0.99f) &&
+                ((cs[1].buttonsMask & kVrBtnGripClick) != 0u);
+
+            // 2) VRChat mouse right-click toggle Grab + gaze-anchored pose + left-click Use + drop
+            VrWasdController mw;
+            mw.set_vr_focused(true);
+            mw.set_dance_lock(false);
+            mw.set_generic_profile(false);
+            const float hmd7[7] = { 0.0f, 1.55f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+            VrControllerState ms[2]{};
+            const bool rDown = mw.on_mouse_buttons(0x02u, 51000ULL);
+            mw.apply_to_controllers(ms, false, 51000ULL, hmd7);
+            const bool grabOk = rDown && ms[1].valid == 1u && ms[1].gripVal >= 0.99f &&
+                                ((ms[1].buttonsMask & kVrBtnGripClick) != 0u) &&
+                                ms[1].aimPose[2] < -0.25f;
+            mw.on_mouse_buttons(0x00u, 51050ULL);
+            mw.apply_to_controllers(ms, false, 51050ULL, hmd7);
+            const bool grabStaysAfterUp = ms[1].gripVal >= 0.99f && ((ms[1].buttonsMask & kVrBtnGripClick) != 0u);
+            mw.on_mouse_buttons(0x01u, 51100ULL);
+            mw.apply_to_controllers(ms, false, 51100ULL, hmd7);
+            const bool useWhileGrabOk = ms[1].gripVal >= 0.99f && ms[1].triggerVal >= 0.99f &&
+                                        ((ms[1].buttonsMask & kVrBtnTriggerClick) != 0u);
+            mw.on_mouse_buttons(0x02u, 51200ULL);
+            ms[1].valid = 0u;
+            mw.apply_to_controllers(ms, false, 51200ULL, hmd7);
+            const bool dropOk = ms[1].gripVal < 0.01f && ((ms[1].buttonsMask & kVrBtnGripClick) == 0u);
+            mw.set_generic_profile(true);
+            const bool genericRejectsMouse = !mw.on_mouse_buttons(0x02u, 51300ULL);
+
+            // 3) Gamepad LB/RB Grip + X/L3/A/B/Start press & release clearing
+            VrHostController gpCtrl;
+            gpCtrl.configure("", true);
+            const bool gpStarted = gpCtrl.start_session(VrQualityTier::Light);
+            gpCtrl.set_vr_focused(true);
+            D2xGamepadPayload gp{};
+            gp.active = 1u;
+            gp.buttons = 0x0300u | 0x4000u | 0x0040u | 0x1000u | 0x2000u | 0x0010u; // LB|RB|X|L3|A|B|Start
+            gpCtrl.apply_gamepad_to_vr(gp);
+            const auto gpOn = gpCtrl.latest_state();
+            const bool gpGripOnOk =
+                gpOn.controllers[0].gripVal >= 0.99f && ((gpOn.controllers[0].buttonsMask & kVrBtnGripClick) != 0u) &&
+                gpOn.controllers[1].gripVal >= 0.99f && ((gpOn.controllers[1].buttonsMask & kVrBtnGripClick) != 0u);
+            const bool gpBtnsOnOk =
+                ((gpOn.controllers[0].buttonsMask & kVrBtnA) != 0u) &&
+                ((gpOn.controllers[0].buttonsMask & kVrBtnThumbstickClick) != 0u) &&
+                ((gpOn.controllers[0].buttonsMask & kVrBtnB) != 0u) &&
+                ((gpOn.controllers[1].buttonsMask & kVrBtnA) != 0u) &&
+                ((gpOn.controllers[1].buttonsMask & kVrBtnB) != 0u);
+            gp.buttons = 0u;
+            gpCtrl.apply_gamepad_to_vr(gp);
+            const auto gpOff = gpCtrl.latest_state();
+            const bool gpGripOffOk =
+                gpOff.controllers[0].gripVal < 0.01f && ((gpOff.controllers[0].buttonsMask & kVrBtnGripClick) == 0u) &&
+                gpOff.controllers[1].gripVal < 0.01f && ((gpOff.controllers[1].buttonsMask & kVrBtnGripClick) == 0u);
+            const bool gpBtnsOffOk =
+                ((gpOff.controllers[0].buttonsMask & (kVrBtnA | kVrBtnThumbstickClick | kVrBtnB)) == 0u) &&
+                ((gpOff.controllers[1].buttonsMask & (kVrBtnA | kVrBtnB)) == 0u);
+            gpCtrl.stop_session();
+
+            // 4) Sustained KB 'V' PTT hold (+500ms & release) in VRChat profile
+            VrWasdController ptt;
+            ptt.set_vr_focused(true);
+            ptt.set_dance_lock(false);
+            ptt.set_generic_profile(false);
+            VrControllerState ps[2]{};
+            ptt.on_key_event('V', true, nullptr, 60000ULL);
+            ptt.apply_to_controllers(ps, false, 60500ULL);
+            const bool vHeldOk = ((ps[0].buttonsMask & kVrBtnA) != 0u);
+            ptt.on_key_event('V', false, nullptr, 60600ULL);
+            ptt.apply_to_controllers(ps, false, 60600ULL);
+            const bool vReleasedOk = ((ps[0].buttonsMask & kVrBtnA) == 0u);
+
+            // 5) Mouse wheel -> Right Stick Y UI scroll without suppressing hands + expiry
+            VrWasdController wh;
+            wh.set_vr_focused(true);
+            wh.set_dance_lock(false);
+            wh.set_generic_profile(false);
+            VrControllerState ws[2]{};
+            ws[0].valid = 1u; ws[1].valid = 1u;
+            const bool whConsumed = wh.on_mouse_wheel(1, 70000ULL);
+            const bool whNoSuppress = !wh.is_kb_mouse_hand_suppressed(70000ULL);
+            wh.apply_to_controllers(ws, false, 70000ULL);
+            const bool whActiveOk = whConsumed && whNoSuppress && ws[1].thumbstick[1] > 0.5f && ws[0].valid == 1u;
+            wh.apply_to_controllers(ws, false, 70150ULL);
+            const bool whExpiredOk = std::fabs(ws[1].thumbstick[1]) < 1e-4f;
+
+            // 6) Independent left/right KB & mouse hand suppression
+            VrWasdController lr;
+            lr.set_vr_focused(true);
+            lr.set_dance_lock(false);
+            lr.set_generic_profile(false);
+            // WASD only -> suppresses left (0) only, right (1) stays valid
+            VrControllerState ls1[2]{};
+            ls1[0].valid = 1u; ls1[1].valid = 1u;
+            lr.on_key_event('W', true, nullptr, 80000ULL);
+            lr.apply_to_controllers(ls1, false, 80000ULL);
+            const bool wasdLeftOnlyOk = (ls1[0].valid == 0u) && (ls1[1].valid == 1u);
+            lr.on_key_event('W', false, nullptr, 80050ULL);
+            // Mouse turn only (after cooldown) -> suppresses right (1) only, left (0) stays valid
+            VrControllerState ls2[2]{};
+            ls2[0].valid = 1u; ls2[1].valid = 1u;
+            lr.on_mouse_turn_delta(12, 81000ULL);
+            lr.apply_to_controllers(ls2, false, 81000ULL);
+            const bool mouseRightOnlyOk = (ls2[0].valid == 1u) && (ls2[1].valid == 0u);
+            // Arrow key only (after cooldown) -> suppresses right (1) only, left (0) stays valid
+            VrControllerState ls3[2]{};
+            ls3[0].valid = 1u; ls3[1].valid = 1u;
+            lr.on_key_event(0x27, true, nullptr, 82000ULL);
+            lr.apply_to_controllers(ls3, false, 82000ULL);
+            const bool arrowRightOnlyOk = (ls3[0].valid == 1u) && (ls3[1].valid == 0u);
+            // Both WASD + Arrow -> suppresses both hands
+            VrControllerState ls4[2]{};
+            ls4[0].valid = 1u; ls4[1].valid = 1u;
+            lr.on_key_event('W', true, nullptr, 82020ULL);
+            lr.apply_to_controllers(ls4, false, 82020ULL);
+            const bool bothSuppressedOk = (ls4[0].valid == 0u) && (ls4[1].valid == 0u);
+            const bool sideSplitOk = wasdLeftOnlyOk && mouseRightOnlyOk && arrowRightOnlyOk && bothSuppressedOk;
+
+            grabUseDropOk = perHandExemptOk && grabOk && grabStaysAfterUp && useWhileGrabOk &&
+                            dropOk && genericRejectsMouse && gpStarted && gpGripOnOk && gpGripOffOk &&
+                            gpBtnsOnOk && gpBtnsOffOk && vHeldOk && vReleasedOk && whActiveOk && whExpiredOk &&
+                            sideSplitOk;
+        }
+        if (!grabUseDropOk) {
+            std::fprintf(stderr, "FAIL [VrControlsAndLaunch]: grabUseDrop failed\n");
+            return 126;
         }
 
         // Verify Touch tip offset/origin math and non-overlapping touch bitmask flags.
@@ -6588,7 +6743,7 @@ inline int run_self_test() {
             const bool tap2 = (tcs[0].buttonsMask & kVrBtnB) != 0u;
             tw.apply_to_controllers(tcs, false, t0 + 270ULL);
             const bool done = (tcs[0].buttonsMask & kVrBtnB) == 0u;
-            const bool overscanOk = (std::fabs(vr_quality_tier_spec(VrQualityTier::Standard).overscanScale - 1.12f) < 1e-4f);
+            const bool overscanOk = (std::fabs(vr_quality_tier_spec(VrQualityTier::Standard).overscanScale - 1.08f) < 1e-4f);
             const bool rawPoseFlagOk = ((kVrBoneFlagRawPose & (kVrBoneFlagBonesValid | kVrBoneFlagSystemRayValid)) == 0u);
             tabDoubleTapOk = tap1 && gap && tap2 && done && overscanOk && rawPoseFlagOk;
         }
@@ -6876,6 +7031,111 @@ inline int run_self_test() {
             return 127;
         }
         std::printf("PASS [VrCtrlFallbackAndProfile]: Auto/AlwaysOn/Off fallback matrix, Generic vs VRChat WASD profile, reserved0 packing, app-detect overrides, and IPC ControllerStatus verified\n");
+    }
+
+    // [VrOpticsCalibration] Per-device optics projection (OpenVR pfTop=-tanDown/pfBottom=+tanUp), HUD Fit wide-FOV gate, square-pixel sizing, and ABI-preserving SHM snapshot
+    {
+        VrOpticsParams aura{};
+        aura.valid = true;
+        aura.tanHalfH = 0.55863f;
+        aura.tanUp = 0.34f;
+        aura.tanDown = 0.30f;
+        aura.ipdMeters = 0.063f;
+        aura.overscanScale = 1.08f;
+        aura.hudFitScale = 1.0f;
+
+        const auto p100 = vr_compute_projection_from_optics(aura, VrQualityTier::Standard);
+        aura.hudFitScale = 1.48f;
+        const auto p148 = vr_compute_projection_from_optics(aura, VrQualityTier::Standard);
+        aura.hudFitScale = 1.82f;
+        const auto p182 = vr_compute_projection_from_optics(aura, VrQualityTier::Standard);
+        const float h100 = 0.5f * (p100.leftEye[1] - p100.leftEye[0]);
+        const float h148 = 0.5f * (p148.leftEye[1] - p148.leftEye[0]);
+        const float h182 = 0.5f * (p182.leftEye[1] - p182.leftEye[0]);
+        const bool scaleOk =
+            (std::fabs(h100 - 0.55863f * 1.08f) < 1e-3f) &&
+            (std::fabs(h148 - 0.55863f * 1.08f * 1.48f) < 1e-3f) &&
+            (std::fabs(h182 - 0.55863f * 1.08f * 1.82f) < 1e-3f) &&
+            // OpenVR ComposeProjection: pfTop = -tanDown, pfBottom = +tanUp
+            (std::fabs((-p100.leftEye[2]) - 0.30f * 1.08f) < 1e-3f) &&
+            (std::fabs(p100.leftEye[3] - 0.34f * 1.08f) < 1e-3f);
+
+        uint32_t stdW = 0, stdH = 0, natW = 0, natH = 0, lgtW = 0, lgtH = 0;
+        vr_compute_optics_eye_resolution(VrQualityTier::Standard, aura, stdW, stdH);
+        vr_compute_optics_eye_resolution(VrQualityTier::Native, aura, natW, natH);
+        vr_compute_optics_eye_resolution(VrQualityTier::Light, aura, lgtW, lgtH);
+        const bool resOk =
+            (stdW >= 1648u && stdW <= 1728u && stdH >= 928u && stdH <= 976u) &&
+            (natW == 1920u && natH >= 1056u && natH <= 1120u) &&
+            (lgtW >= 1312u && lgtW <= 1376u && lgtH >= 736u && lgtH <= 784u) &&
+            ((stdW % 16u) == 0u && (stdH % 16u) == 0u);
+
+        VrOpticsParams vst{};
+        vst.valid = true;
+        vst.tanHalfH = 1.402f;
+        vst.tanUp = 1.307f;
+        vst.tanDown = 1.307f;
+        vst.ipdMeters = 0.064f;
+        vst.overscanScale = 1.08f;
+        vst.hudFitScale = 1.82f;
+        const VrOpticsParams vstSan = vr_sanitize_optics(vst);
+        uint32_t vstW = 0, vstH = 0;
+        vr_compute_optics_eye_resolution(VrQualityTier::Native, vst, vstW, vstH);
+        const bool wideGateOk = (std::fabs(vstSan.hudFitScale - 1.0f) < 1e-4f) && (vstW * 2u <= 3840u);
+
+        bool shmOptOk = false;
+        {
+            const wchar_t* testName = L"Local\\Desk2XRVrOpticsSelfTest";
+            VrShmWriter w;
+            VrShmReader r;
+            if (w.open(testName)) {
+                VrStateSlot ws = vr_make_default_state_slot(VrQualityTier::Standard);
+                VrShmOpticsSnapshot snap{ 7u, 0.5866f, 0.3285f, 0.3285f, 0.0625f };
+                w.write_state(ws, &snap);
+                VrStateSlot rs{};
+                VrShmOpticsSnapshot rsnap{};
+                if (r.read_latest(rs, nullptr, testName, &rsnap)) {
+                    shmOptOk = (rsnap.opticsGen == 7u) &&
+                        (std::fabs(rsnap.projTanHalfH - 0.5866f) < 1e-4f) &&
+                        (std::fabs(rsnap.projTanUp - 0.3285f) < 1e-4f) &&
+                        (std::fabs(rsnap.projTanDown - 0.3285f) < 1e-4f) &&
+                        (std::fabs(rsnap.ipdMeters - 0.0625f) < 1e-4f);
+                }
+                r.close();
+                w.close();
+            }
+        }
+
+        // Push-Frame Big Frame (74x56deg @ exact 1.00x scale, overscan=1.00)
+        VrOpticsParams pushFrame{};
+        pushFrame.valid = true;
+        pushFrame.tanHalfH = 0.75355f;
+        pushFrame.tanUp = 0.53653f;
+        pushFrame.tanDown = 0.52690f;
+        pushFrame.ipdMeters = 0.06759f;
+        pushFrame.overscanScale = 1.00f;
+        pushFrame.hudFitScale = 1.00f;
+        const auto pPush = vr_compute_projection_from_optics(pushFrame, VrQualityTier::Standard);
+        const float phPush = 0.5f * (pPush.leftEye[1] - pPush.leftEye[0]);
+        uint32_t pfStdW = 0, pfStdH = 0, pfNatW = 0, pfNatH = 0;
+        vr_compute_optics_eye_resolution(VrQualityTier::Standard, pushFrame, pfStdW, pfStdH);
+        vr_compute_optics_eye_resolution(VrQualityTier::Native, pushFrame, pfNatW, pfNatH);
+        const bool pushFrameOk =
+            (std::fabs(phPush - 0.75355f) < 1e-3f) &&
+            (std::fabs((-pPush.leftEye[2]) - 0.52690f) < 1e-3f) &&
+            (std::fabs(pPush.leftEye[3] - 0.53653f) < 1e-3f) &&
+            (pfStdW == 1504u && pfStdH == 1056u) &&
+            (pfNatW == 1808u && pfNatH == 1280u);
+
+        if (!scaleOk || !resOk || !wideGateOk || !shmOptOk || !pushFrameOk) {
+            std::fprintf(stderr,
+                "FAIL [VrOpticsCalibration]: scale=%d res=%d(%ux%u,%ux%u,%ux%u) wideGate=%d shmOpt=%d push=%d(%ux%u,%ux%u)\n",
+                scaleOk ? 1 : 0, resOk ? 1 : 0, stdW, stdH, natW, natH, lgtW, lgtH,
+                wideGateOk ? 1 : 0, shmOptOk ? 1 : 0, pushFrameOk ? 1 : 0, pfStdW, pfStdH, pfNatW, pfNatH);
+            return 128;
+        }
+        std::printf("PASS [VrOpticsCalibration]: aura=%ux%u/%ux%u/%ux%u, pushFrame=%ux%u/%ux%u, OpenVR pfTop/pfBottom swap, HUD Fit 1.00/1.48/1.82x, wide-FOV gate, and SHM optics round-trip verified\n",
+                    lgtW, lgtH, stdW, stdH, natW, natH, pfStdW, pfStdH, pfNatW, pfNatH);
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");
