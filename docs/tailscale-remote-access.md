@@ -19,7 +19,7 @@ Desk2XR includes optional, zero-VPN built-in Tailscale (`tsnet`, BSD-3-Clause) s
 
 - All hosts (Windows, macOS, Linux) and Android XR automatically detect if OS-level Tailscale is already active (an UP interface carrying a `100.64.0.0/10` CGNAT address).
 - When OS Tailscale is running, Desk2XR yields immediately to the OS route (`mode: "os_tailscale"` / `OS_ACTIVE`) for zero double-encapsulation overhead.
-- When OS Tailscale is absent or stopped, Desk2XR uses its built-in `tsnet` node seamlessly.
+- When OS Tailscale is absent or stopped, Desk2XR uses its built-in `tsnet` node automatically.
 
 ### One-Time Sign-In & Persistence
 
