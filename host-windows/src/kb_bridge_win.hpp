@@ -2010,6 +2010,10 @@ private:
                         }
                         if (wp == 'Y') { self->send_packet(KDK_CMD_KEY_ACTION, KDK_ACT_REDO | mods); return 0; }
                     }
+                    if (wp == VK_F2 && !ctrl && !alt && !shift) {
+                        self->send_packet(KDK_CMD_RAW_KEY, static_cast<uint16_t>(VK_F2) | 0x0100u);
+                        return 0;
+                    }
                     if (uint16_t act = map_nav_vk(wp)) {
                         self->send_packet(KDK_CMD_KEY_ACTION, act | mods);
                         return 0;

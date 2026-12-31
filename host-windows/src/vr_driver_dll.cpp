@@ -880,6 +880,10 @@ public:
         return m_objectId;
     }
 
+    bool has_active_throw_assist() const noexcept {
+        return m_velEstimator.has_active_assist();
+    }
+
     void set_role_hint(bool optOut) {
         if (!m_activated.load(std::memory_order_acquire) || m_propContainer == vr::k_ulInvalidPropertyContainer) {
             return;
@@ -1025,7 +1029,7 @@ public:
         return pose;
     }
 
-    void update_from_shm(const VrControllerState& st, bool ctrlConnected, bool danceLock) {
+    void update_from_shm(const VrControllerState& st, bool ctrlConnected, bool danceLock, uint64_t sampleTsNs = 0ULL) {
         if (!m_activated.load(std::memory_order_acquire) || m_objectId == vr::k_unTrackedDeviceIndexInvalid) {
             return;
         }
@@ -1059,10 +1063,46 @@ public:
         pose.poseTimeOffset = 0.0;
         pose.qWorldFromDriverRotation = { 1.0, 0.0, 0.0, 0.0 };
         pose.qDriverFromHeadRotation = { 1.0, 0.0, 0.0, 0.0 };
-        pose.vecPosition[0] = static_cast<double>(rawPos[0]);
-        pose.vecPosition[1] = static_cast<double>(rawPos[1]);
-        pose.vecPosition[2] = static_cast<double>(rawPos[2]);
         pose.qRotation = shm_quat_to_openvr(rawQuatArr);
+        const bool rawGripHeld =
+            ((st.buttonsMask & kVrBtnGripClick) != 0u) ||
+            (st.gripVal >= 0.65f);
+        VrControllerVelocityEstimator::ThrowAssistOutput throwOut{};
+        throwOut.outPos[0] = rawPos[0];
+        throwOut.outPos[1] = rawPos[1];
+        throwOut.outPos[2] = rawPos[2];
+        if (ctrlConnected && st.valid != 0u && !effectiveLock) {
+            const uint64_t clockNs = vr_monotonic_now_ns();
+            const uint64_t tsNs = (sampleTsNs != 0ULL) ? sampleTsNs : clockNs;
+            m_velEstimator.step_with_throw_assist(tsNs, clockNs, rawPos, rawQuat, rawGripHeld, throwOut);
+            pose.vecPosition[0] = static_cast<double>(throwOut.outPos[0]);
+            pose.vecPosition[1] = static_cast<double>(throwOut.outPos[1]);
+            pose.vecPosition[2] = static_cast<double>(throwOut.outPos[2]);
+            pose.vecVelocity[0] = static_cast<double>(throwOut.outLinVel[0]);
+            pose.vecVelocity[1] = static_cast<double>(throwOut.outLinVel[1]);
+            pose.vecVelocity[2] = static_cast<double>(throwOut.outLinVel[2]);
+            pose.vecAngularVelocity[0] = static_cast<double>(throwOut.outAngVel[0]);
+            pose.vecAngularVelocity[1] = static_cast<double>(throwOut.outAngVel[1]);
+            pose.vecAngularVelocity[2] = static_cast<double>(throwOut.outAngVel[2]);
+            if (throwOut.justTriggeredRelease && vr::VRDriverLog()) {
+                char msg[192]{};
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "[desk2xr] ctrl %s throw-release cur=%.2f peak=%.2f peakAge=%ums out=%.2f follow=%ums\n",
+                    m_isRight ? "R" : "L",
+                    throwOut.diagCurSpeed,
+                    throwOut.diagPeakSpeed,
+                    throwOut.diagPeakAgeMs,
+                    throwOut.diagOutSpeed,
+                    throwOut.diagFollowMs);
+                vr::VRDriverLog()->Log(msg);
+            }
+        } else {
+            m_velEstimator.reset();
+            pose.vecPosition[0] = static_cast<double>(rawPos[0]);
+            pose.vecPosition[1] = static_cast<double>(rawPos[1]);
+            pose.vecPosition[2] = static_cast<double>(rawPos[2]);
+        }
         pose.result = !ctrlConnected
             ? vr::TrackingResult_Uninitialized
             : ((st.valid != 0u) ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange);
@@ -1110,8 +1150,9 @@ public:
             const uint32_t bm = st.buttonsMask;
             const bool trigClick = (bm & kVrBtnTriggerClick) != 0u;
             const float trig = std::clamp(trigClick ? std::max(st.triggerVal, 1.0f) : st.triggerVal, 0.0f, 1.0f);
-            const bool gripClick = (bm & kVrBtnGripClick) != 0u;
-            const float grip = std::clamp(gripClick ? std::max(st.gripVal, 1.0f) : st.gripVal, 0.0f, 1.0f);
+            bool gripClick = (bm & kVrBtnGripClick) != 0u;
+            float grip = std::clamp(gripClick ? std::max(st.gripVal, 1.0f) : st.gripVal, 0.0f, 1.0f);
+            float gripForce = gripClick ? 1.0f : std::clamp((grip - 0.6f) * 2.5f, 0.0f, 1.0f);
             const float tx = std::clamp(st.thumbstick[0], -1.0f, 1.0f);
             const float ty = std::clamp(st.thumbstick[1], -1.0f, 1.0f);
             const bool stickActive = (std::fabs(tx) > 0.02f || std::fabs(ty) > 0.02f || (bm & kVrBtnThumbstickClick) != 0u);
@@ -1119,9 +1160,20 @@ public:
             const bool trigTouch = hasExplicitTouch
                 ? (((bm & kVrBtnTriggerTouch) != 0u) || trig > 0.50f)
                 : (trig > 0.05f || trigClick);
-            const bool gripTouch = hasExplicitTouch
+            bool gripTouch = hasExplicitTouch
                 ? (((bm & kVrBtnGripTouch) != 0u) || grip > 0.50f)
                 : (grip > 0.05f || gripClick);
+            if (throwOut.holdGripDuringFollowThrough) {
+                gripClick = true;
+                grip = 1.0f;
+                gripForce = 1.0f;
+                gripTouch = true;
+            } else if (throwOut.assistActive && !rawGripHeld) {
+                gripClick = false;
+                grip = 0.0f;
+                gripForce = 0.0f;
+                gripTouch = false;
+            }
             const bool thumbTouch = hasExplicitTouch
                 ? (((bm & kVrBtnThumbTouch) != 0u) || stickActive)
                 : stickActive;
@@ -1129,7 +1181,7 @@ public:
             inp->UpdateBooleanComponent(m_triggerClick, trigClick || trig > 0.85f, 0.0);
             inp->UpdateBooleanComponent(m_triggerTouch, trigTouch, 0.0);
             inp->UpdateScalarComponent(m_gripValue, grip, 0.0);
-            inp->UpdateScalarComponent(m_gripForce, gripClick ? 1.0f : std::clamp((grip - 0.6f) * 2.5f, 0.0f, 1.0f), 0.0);
+            inp->UpdateScalarComponent(m_gripForce, gripForce, 0.0);
             inp->UpdateBooleanComponent(m_gripTouch, gripTouch, 0.0);
             inp->UpdateScalarComponent(m_thumbX, tx, 0.0);
             inp->UpdateScalarComponent(m_thumbY, ty, 0.0);
@@ -1216,6 +1268,7 @@ private:
     vr::VRInputComponentHandle_t m_hapticHandle = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t m_skeletonHandle = vr::k_ulInvalidInputComponentHandle;
     uint32_t m_lastLoggedBtnMask = 0u;
+    VrControllerVelocityEstimator m_velEstimator;
 };
 
 class Desk2XRServerProvider final : public vr::IServerTrackedDeviceProvider {
@@ -1367,6 +1420,7 @@ private:
         m_shmWatchStop.store(false, std::memory_order_release);
         m_shmWatchThread = std::thread([this]() {
             uint32_t lastShmSeq = 0u;
+            uint64_t lastAssistTickNs = 0ULL;
             while (!m_shmWatchStop.load(std::memory_order_acquire)) {
                 VrStateSlot slot{};
                 uint32_t shmSeq = 0u;
@@ -1375,18 +1429,31 @@ private:
                     std::lock_guard<std::mutex> lk(m_syncMtx);
                     VrShmOpticsSnapshot optics{};
                     if (m_hmdAdded && m_shmReader.read_latest(slot, &shmSeq, kVrStateShmLocalName, &optics)) {
+                        const bool connected = (slot.sessionFlags.hmdConnected != 0u);
+                        const bool danceLock = (slot.sessionFlags.danceLockActive != 0u);
+                        const bool ctrlActive = connected && m_virtualCtrlsActive.load(std::memory_order_acquire);
                         if (shmSeq != lastShmSeq) {
                             lastShmSeq = shmSeq;
                             readOk = true;
-                            const bool connected = (slot.sessionFlags.hmdConnected != 0u);
-                            const bool danceLock = (slot.sessionFlags.danceLockActive != 0u);
                             if (m_hmd && m_hmd->is_activated()) {
                                 m_hmd->update_from_shm(slot, optics);
                             }
                             if (m_ctrlsAdded) {
-                                const bool ctrlActive = connected && m_virtualCtrlsActive.load(std::memory_order_acquire);
-                                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], ctrlActive, danceLock || !ctrlActive);
-                                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], ctrlActive, danceLock || !ctrlActive);
+                                if (m_ctrlLeft) m_ctrlLeft->update_from_shm(slot.controllers[0], ctrlActive, danceLock || !ctrlActive, slot.hostMonotonicNs);
+                                if (m_ctrlRight) m_ctrlRight->update_from_shm(slot.controllers[1], ctrlActive, danceLock || !ctrlActive, slot.hostMonotonicNs);
+                                lastAssistTickNs = vr_monotonic_now_ns();
+                            }
+                        } else if (m_ctrlsAdded && ctrlActive && !danceLock) {
+                            const bool lAssist = m_ctrlLeft && m_ctrlLeft->has_active_throw_assist();
+                            const bool rAssist = m_ctrlRight && m_ctrlRight->has_active_throw_assist();
+                            if (lAssist || rAssist) {
+                                const uint64_t nowNs = vr_monotonic_now_ns();
+                                if ((nowNs - lastAssistTickNs) >= 4000000ULL) {
+                                    readOk = true;
+                                    lastAssistTickNs = nowNs;
+                                    if (lAssist) m_ctrlLeft->update_from_shm(slot.controllers[0], ctrlActive, false, slot.hostMonotonicNs);
+                                    if (rAssist) m_ctrlRight->update_from_shm(slot.controllers[1], ctrlActive, false, slot.hostMonotonicNs);
+                                }
                             }
                         }
                     }
@@ -1458,11 +1525,11 @@ private:
             if (m_ctrlsAdded) {
                 if (m_ctrlLeft) {
                     m_ctrlLeft->set_role_hint(!wantVirtualCtrls);
-                    m_ctrlLeft->update_from_shm(slot.controllers[0], wantVirtualCtrls, danceLock || !wantVirtualCtrls);
+                    m_ctrlLeft->update_from_shm(slot.controllers[0], wantVirtualCtrls, danceLock || !wantVirtualCtrls, slot.hostMonotonicNs);
                 }
                 if (m_ctrlRight) {
                     m_ctrlRight->set_role_hint(!wantVirtualCtrls);
-                    m_ctrlRight->update_from_shm(slot.controllers[1], wantVirtualCtrls, danceLock || !wantVirtualCtrls);
+                    m_ctrlRight->update_from_shm(slot.controllers[1], wantVirtualCtrls, danceLock || !wantVirtualCtrls, slot.hostMonotonicNs);
                 }
             }
         } else if (m_hmdAdded && m_hmd && m_hmd->is_activated()) {
@@ -1470,11 +1537,11 @@ private:
             if (m_ctrlsAdded) {
                 if (m_ctrlLeft) {
                     m_ctrlLeft->set_role_hint(true);
-                    m_ctrlLeft->update_from_shm(slot.controllers[0], false, true);
+                    m_ctrlLeft->update_from_shm(slot.controllers[0], false, true, slot.hostMonotonicNs);
                 }
                 if (m_ctrlRight) {
                     m_ctrlRight->set_role_hint(true);
-                    m_ctrlRight->update_from_shm(slot.controllers[1], false, true);
+                    m_ctrlRight->update_from_shm(slot.controllers[1], false, true, slot.hostMonotonicNs);
                 }
             }
         }

@@ -406,6 +406,32 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         return true;
     }
 
+    if (method == "POST" && path == "/api/vr/chatbox") {
+        if (body.find("\"text\"") != std::string::npos || body.find("\"typing\"") == std::string::npos) {
+            const std::string text = extract_json_string(body, "text");
+            const bool immediate = extract_json_bool(body, "immediate", true);
+            const bool notify = extract_json_bool(body, "notify", true);
+            const bool ok = m_vrHost.send_vr_chatbox_osc(text, immediate, notify);
+            send_http_json(s, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                           ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"osc_send_failed\"}");
+        } else {
+            const bool typing = extract_json_bool(body, "typing", false);
+            const bool ok = m_vrHost.set_vr_chatbox_typing_osc(typing);
+            send_http_json(s, ok ? 200 : 500, ok ? "OK" : "Internal Server Error",
+                           ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"osc_send_failed\"}");
+        }
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/vr/type_text") {
+        const std::string text = extract_json_string(body, "text");
+        const bool pressEnter = extract_json_bool(body, "press_enter", false);
+        const bool ok = m_vrHost.inject_vr_app_unicode_text(text, pressEnter);
+        send_http_json(s, ok ? 200 : 400, ok ? "OK" : "Bad Request",
+                       ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"no_vr_window\"}");
+        return true;
+    }
+
     if (method == "GET" && path == "/api/host/logs") {
         int maxLines = std::atoi(get_query_param(target, "lines").c_str());
         if (maxLines <= 0) maxLines = 200;

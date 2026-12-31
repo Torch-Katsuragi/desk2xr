@@ -35,6 +35,25 @@
 
 namespace desk2xr {
 
+inline bool vr_send_osc_udp_localhost(const std::vector<uint8_t>& pkt, uint16_t port = 9000u) {
+    if (pkt.empty() || port == 0u) return false;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int sent = sendto(
+        s,
+        reinterpret_cast<const char*>(pkt.data()),
+        static_cast<int>(pkt.size()),
+        0,
+        reinterpret_cast<const sockaddr*>(&dst),
+        sizeof(dst));
+    closesocket(s);
+    return sent == static_cast<int>(pkt.size());
+}
+
 struct SteamVrPathHelper {
     static std::string quote_arg(const std::string& arg) {
         std::string out;
@@ -959,6 +978,10 @@ public:
         m_state.sessionFlags.vrFocused = focused ? 1u : 0u;
         if (!focused) {
             m_runtimeCfg.vrTextMode = false;
+            m_remoteCtrlDown = false;
+            m_remoteLShiftDown = false;
+            m_remoteRShiftDown = false;
+            m_remoteAltDown = false;
             m_gamepadGripApplied[0] = false;
             m_gamepadGripApplied[1] = false;
             m_gamepadTrigApplied[0] = false;
@@ -1055,8 +1078,10 @@ public:
         std::lock_guard<std::mutex> lk(m_mtx);
         if (!m_experimentalEnabled || !m_sessionActive || !m_shmWriter.is_open() || m_runtimeCfg.vrTextMode) return false;
         const uint64_t nowMs = (nowMsOverride > 0ULL) ? nowMsOverride : (vr_monotonic_now_ns() / 1000000ULL);
+        const bool shiftHeld = m_remoteLShiftDown || m_remoteRShiftDown ||
+                               ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
         sync_wasd_profile_locked();
-        if (!m_wasd.on_mouse_buttons(btnMask, nowMs)) return false;
+        if (!m_wasd.on_mouse_buttons(btnMask, nowMs, shiftHeld)) return false;
         m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
         m_shmWriter.write_state(m_state);
         return true;
@@ -1143,11 +1168,82 @@ public:
         m_shmWriter.write_state(m_state);
     }
 
-    bool on_pc_key_for_vr(uint16_t vk, bool down, uint64_t nowMsOverride = 0ULL, bool isExt = false) {
+    bool send_vr_chatbox_osc(const std::string& text, bool immediate, bool notifySound = true, uint16_t port = 9000u) const {
+        const auto pkt = vr_build_osc_chatbox_input_packet(text, immediate, notifySound);
+        const bool ok = vr_send_osc_udp_localhost(pkt, port);
+        DESK2XR_LOG_INFO("[vr] osc chatbox immediate=%d notify=%d bytes=%zu ok=%d",
+                         immediate ? 1 : 0, notifySound ? 1 : 0, pkt.size(), ok ? 1 : 0);
+        return ok;
+    }
+
+    bool set_vr_chatbox_typing_osc(bool typing, uint16_t port = 9000u) const {
+        const auto pkt = vr_build_osc_chatbox_typing_packet(typing);
+        return vr_send_osc_udp_localhost(pkt, port);
+    }
+
+    bool inject_vr_app_unicode_text(const std::string& utf8, bool pressEnter = false) const {
+        HWND target = find_active_vr_app_hwnd();
+        if (!target) return false;
+        if (IsIconic(target)) {
+            ShowWindow(target, SW_SHOWNOACTIVATE);
+        }
+        if (GetForegroundWindow() != target) {
+            SetForegroundWindow(target);
+        }
+        const std::wstring wide = utf8_to_wide(utf8);
+        std::vector<INPUT> inputs;
+        inputs.reserve((wide.size() + (pressEnter ? 1u : 0u)) * 2u);
+        auto appendVk = [&](WORD vk) {
+            INPUT d{};
+            d.type = INPUT_KEYBOARD;
+            d.ki.wVk = vk;
+            d.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+            INPUT u = d;
+            u.ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs.push_back(d);
+            inputs.push_back(u);
+        };
+        for (wchar_t ch : wide) {
+            if (ch == L'\r') continue;
+            if (ch == L'\n') {
+                appendVk(VK_RETURN);
+                continue;
+            }
+            INPUT d{};
+            d.type = INPUT_KEYBOARD;
+            d.ki.wScan = static_cast<WORD>(ch);
+            d.ki.dwFlags = KEYEVENTF_UNICODE;
+            INPUT u = d;
+            u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inputs.push_back(d);
+            inputs.push_back(u);
+        }
+        if (pressEnter) {
+            appendVk(VK_RETURN);
+        }
+        if (inputs.empty()) return true;
+        const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+        DESK2XR_LOG_INFO("[vr] unicode-text len=%zu events=%u/%zu enter=%d",
+                         wide.size(), sent, inputs.size(), pressEnter ? 1 : 0);
+        return sent == static_cast<UINT>(inputs.size());
+    }
+
+    bool on_pc_key_for_vr(
+        uint16_t vk,
+        bool down,
+        uint64_t nowMsOverride = 0ULL,
+        bool isExt = false,
+        bool fromLocalHook = false) {
+        const auto ipcSnap = m_ipcServer.snapshot();
         bool consumed = false;
         bool micToggled = false;
         bool effectiveMuted = false;
         bool injectText = false;
+        bool injectCombo = false;
+        bool comboCtrl = false;
+        bool comboShift = false;
+        bool comboAlt = false;
+        bool sendOscChatboxOpen = false;
         bool logKey = false;
         bool logDrop = false;
         bool dropFocused = false;
@@ -1162,6 +1258,35 @@ public:
         std::function<void(bool)> cbCopy;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
+            if (!fromLocalHook) {
+                if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) {
+                    m_remoteCtrlDown = down;
+                } else if (vk == VK_LSHIFT) {
+                    m_remoteLShiftDown = down;
+                } else if (vk == VK_RSHIFT) {
+                    m_remoteRShiftDown = down;
+                } else if (vk == VK_SHIFT) {
+                    m_remoteLShiftDown = down;
+                    m_remoteRShiftDown = down;
+                } else if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) {
+                    m_remoteAltDown = down;
+                }
+            }
+            const bool ctrlHeld = fromLocalHook
+                ? ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
+                : m_remoteCtrlDown;
+            const bool lShiftHeld = fromLocalHook
+                ? ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0)
+                : m_remoteLShiftDown;
+            const bool rShiftHeld = fromLocalHook
+                ? ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0)
+                : m_remoteRShiftDown;
+            const bool shiftHeld = lShiftHeld || rShiftHeld ||
+                (fromLocalHook && ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0));
+            const bool altHeld = fromLocalHook
+                ? ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+                : m_remoteAltDown;
+
             if (!m_experimentalEnabled || !m_sessionActive || !m_shmWriter.is_open()) {
                 logDrop = true;
                 dropFocused = m_vrFocused;
@@ -1171,42 +1296,124 @@ public:
                 m_vrKeyEventCount += 1ULL;
                 m_lastVrKeyVk = vk;
                 injectText = true;
-            } else {
+            } else if (m_vrFocused && !m_runtimeCfg.danceLock) {
                 const uint64_t nowMs = (nowMsOverride > 0ULL) ? nowMsOverride : (vr_monotonic_now_ns() / 1000000ULL);
                 sync_wasd_profile_locked();
-                consumed = m_wasd.on_key_event(vk, down, &micToggled, nowMs);
-                if (!consumed) {
-                    if (!m_vrFocused || m_runtimeCfg.danceLock) {
-                        logDrop = true;
-                        dropFocused = m_vrFocused;
-                        dropDanceLock = m_runtimeCfg.danceLock;
-                        dropActive = m_sessionActive;
+                const bool effectiveGeneric = effective_is_generic_profile_locked();
+                if (!effectiveGeneric) {
+                    // VRChat 2D keybinds inside VR mode
+                    if (vk == 'Y' && !ctrlHeld && !altHeld && !shiftHeld) {
+                        consumed = true;
+                        m_vrKeyEventCount += 1ULL;
+                        m_lastVrKeyVk = vk;
+                        if (down) {
+                            sendOscChatboxOpen = true;
+                        }
+                    } else if (shiftHeld && !ctrlHeld && !altHeld && vk >= VK_F1 && vk <= VK_F8) {
+                        consumed = true;
+                        m_vrKeyEventCount += 1ULL;
+                        m_lastVrKeyVk = vk;
+                        if (down) {
+                            const int side = (lShiftHeld && !rShiftHeld) ? 0 : 1;
+                            if (vk == VK_F1) {
+                                m_wasd.set_kb_gesture(side, VrChatHandGesture::None);
+                            } else {
+                                m_wasd.toggle_kb_gesture(side, VrWasdController::vrchat_gesture_for_fk(vk));
+                            }
+                            apply_posture_offset_to_pose_locked();
+                            m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
+                            m_shmWriter.write_state(m_state);
+                        }
+                    } else if (!fromLocalHook && VrWasdController::is_vrchat_system_hotkey(vk, ctrlHeld, shiftHeld, altHeld)) {
+                        consumed = true;
+                        m_vrKeyEventCount += 1ULL;
+                        m_lastVrKeyVk = vk;
+                        if (down) {
+                            injectCombo = true;
+                            comboCtrl = ctrlHeld;
+                            comboShift = shiftHeld;
+                            comboAlt = altHeld;
+                        }
+                    } else {
+                        consumed = m_wasd.on_key_event(vk, down, &micToggled, nowMs);
+                        if (consumed) {
+                            m_vrKeyEventCount += 1ULL;
+                            m_lastVrKeyVk = vk;
+                            if (micToggled) {
+                                m_micMuted = !m_micMuted;
+                                m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+                                cbCopy = m_micMuteSink;
+                                effectiveMuted = (m_sessionActive && m_micMuted);
+                            }
+                            apply_posture_offset_to_pose_locked();
+                            m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
+                            m_shmWriter.write_state(m_state);
+                            if (down && (vk == VK_ESCAPE || vk == VK_TAB || vk == VK_RETURN || vk == 'R' ||
+                                         vk == 'C' || vk == 'Z' || vk == 'M' || vk == 'V' || vk == VK_SPACE ||
+                                         vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)) {
+                                logKey = true;
+                                logLBtn = m_state.controllers[0].buttonsMask;
+                                logRBtn = m_state.controllers[1].buttonsMask;
+                                logLTrig = m_state.controllers[0].triggerVal;
+                                logLx = m_state.controllers[0].thumbstick[0];
+                                logLy = m_state.controllers[0].thumbstick[1];
+                                logPosture = m_wasd.posture_offset_m();
+                            }
+                        }
                     }
                 } else {
-                    m_vrKeyEventCount += 1ULL;
-                    m_lastVrKeyVk = vk;
-                    if (micToggled) {
-                        m_micMuted = !m_micMuted;
-                        m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
-                        cbCopy = m_micMuteSink;
-                        effectiveMuted = (m_sessionActive && m_micMuted);
-                    }
-                    apply_posture_offset_to_pose_locked();
-                    m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
-                    m_shmWriter.write_state(m_state);
-                    if (down && (vk == VK_ESCAPE || vk == VK_TAB || vk == VK_RETURN || vk == 'R' ||
-                                 vk == 'C' || vk == 'Z' || vk == 'M' || vk == 'V' || vk == VK_SPACE ||
-                                 vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)) {
-                        logKey = true;
-                        logLBtn = m_state.controllers[0].buttonsMask;
-                        logRBtn = m_state.controllers[1].buttonsMask;
-                        logLTrig = m_state.controllers[0].triggerVal;
-                        logLx = m_state.controllers[0].thumbstick[0];
-                        logLy = m_state.controllers[0].thumbstick[1];
-                        logPosture = m_wasd.posture_offset_m();
+                    // Generic VR app profile: pass through raw keys when virtual controllers are OFF
+                    // or when a key is not mapped by VrWasdController.
+                    const bool virtualCtrlsOn =
+                        (m_runtimeCfg.virtualCtrlMode != VrVirtualCtrlMode::Off) &&
+                        (!ipcSnap.connected || ipcSnap.virtualControllersActive);
+                    if (!virtualCtrlsOn) {
+                        if (!fromLocalHook) {
+                            consumed = true;
+                            m_vrKeyEventCount += 1ULL;
+                            m_lastVrKeyVk = vk;
+                            injectText = true;
+                        } else {
+                            consumed = false;
+                        }
+                    } else {
+                        consumed = m_wasd.on_key_event(vk, down, &micToggled, nowMs);
+                        if (!consumed) {
+                            if (!fromLocalHook) {
+                                consumed = true;
+                                m_vrKeyEventCount += 1ULL;
+                                m_lastVrKeyVk = vk;
+                                injectText = true;
+                            }
+                        } else {
+                            m_vrKeyEventCount += 1ULL;
+                            m_lastVrKeyVk = vk;
+                            if (micToggled) {
+                                m_micMuted = !m_micMuted;
+                                m_state.sessionFlags.micMuted = m_micMuted ? 1u : 0u;
+                                cbCopy = m_micMuteSink;
+                                effectiveMuted = (m_sessionActive && m_micMuted);
+                            }
+                            apply_posture_offset_to_pose_locked();
+                            m_wasd.apply_to_controllers(m_state.controllers, m_runtimeCfg.danceLock, nowMs, m_state.hmdPose);
+                            m_shmWriter.write_state(m_state);
+                        }
                     }
                 }
+            } else {
+                logDrop = true;
+                dropFocused = m_vrFocused;
+                dropDanceLock = m_runtimeCfg.danceLock;
+                dropActive = m_sessionActive;
             }
+        }
+        if (sendOscChatboxOpen) {
+            send_vr_chatbox_osc("", false, false);
+            return true;
+        }
+        if (injectCombo) {
+            inject_vr_app_key_combo(vk, comboCtrl, comboShift, comboAlt, isExt);
+            return true;
         }
         if (injectText) {
             const bool injOk = inject_vr_app_key(vk, down, isExt);
@@ -1447,6 +1654,9 @@ public:
         case 'R':
         case 'C': case 'Z':
         case 'M': case 'V':
+        case 'Y':
+        case VK_F1: case VK_F2: case VK_F3: case VK_F4:
+        case VK_F5: case VK_F6: case VK_F7: case VK_F8:
         case VK_SPACE:
         case VK_LEFT:
         case VK_RIGHT:
@@ -1585,7 +1795,7 @@ private:
                             (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
                         if (!hasMod) {
                             if (VrHostController* owner = kb_hook_owner().load(std::memory_order_acquire)) {
-                                if (owner->on_pc_key_for_vr(vk, isDown) && should_consume_hook_vk(vk)) {
+                                if (owner->on_pc_key_for_vr(vk, isDown, 0ULL, false, true) && should_consume_hook_vk(vk)) {
                                     return 1;
                                 }
                             }
@@ -1946,6 +2156,37 @@ private:
         return SendInput(1, &inp, sizeof(INPUT)) == 1u;
     }
 
+    bool inject_vr_app_key_combo(uint16_t vk, bool ctrl, bool shift, bool alt, bool isExt = false) const {
+        HWND target = find_active_vr_app_hwnd();
+        if (!target) return false;
+        if (IsIconic(target)) {
+            ShowWindow(target, SW_SHOWNOACTIVATE);
+        }
+        if (GetForegroundWindow() != target) {
+            SetForegroundWindow(target);
+        }
+        std::vector<INPUT> inputs;
+        inputs.reserve(8u);
+        auto pushKey = [&](WORD k, bool up, bool ext) {
+            INPUT inp{};
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.wVk = k;
+            inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(k, MAPVK_VK_TO_VSC));
+            inp.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0u) | (ext ? KEYEVENTF_EXTENDEDKEY : 0u);
+            inputs.push_back(inp);
+        };
+        if (ctrl) pushKey(VK_CONTROL, false, false);
+        if (shift) pushKey(VK_SHIFT, false, false);
+        if (alt) pushKey(VK_MENU, false, false);
+        pushKey(vk, false, isExt);
+        pushKey(vk, true, isExt);
+        if (alt) pushKey(VK_MENU, true, false);
+        if (shift) pushKey(VK_SHIFT, true, false);
+        if (ctrl) pushKey(VK_CONTROL, true, false);
+        return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) ==
+               static_cast<UINT>(inputs.size());
+    }
+
     void stop_session_locked(bool fullTeardown) {
         if (fullTeardown) {
             if (m_shmWriter.is_open()) {
@@ -1956,6 +2197,10 @@ private:
             m_ipcServer.stop();
         }
         m_runtimeCfg.vrTextMode = false;
+        m_remoteCtrlDown = false;
+        m_remoteLShiftDown = false;
+        m_remoteRShiftDown = false;
+        m_remoteAltDown = false;
         m_hasRawCtrl[0] = false;
         m_hasRawCtrl[1] = false;
         m_gamepadGripApplied[0] = false;
@@ -1993,6 +2238,10 @@ private:
     VrRuntimeConfig m_runtimeCfg{};
     bool m_vrFocused = true;
     bool m_micMuted = false;
+    bool m_remoteCtrlDown = false;
+    bool m_remoteLShiftDown = false;
+    bool m_remoteRShiftDown = false;
+    bool m_remoteAltDown = false;
     float m_rawHmdY = 1.55f;
     float m_rawCtrlAimY[2] = { 1.15f, 1.15f };
     float m_rawCtrlGripY[2] = { 1.15f, 1.15f };

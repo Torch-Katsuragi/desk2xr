@@ -172,7 +172,7 @@ object FullSpaceSessionController {
     private const val MAIN_RESIZE_THROTTLE_MS = 90L
     private const val GROUP_TAP_SLOP_M = 0.022f
     private const val GROUP_TAP_MAX_MS = 550L
-    private const val ENTRY_WATCHDOG_MS = 3000L
+    private const val ENTRY_WATCHDOG_MS = 4500L
     private const val POSE_WAIT_FALLBACK_MS = 220L
     private const val EXIT_WATCHDOG_MS = 1200L
     private const val RECYCLE_POLL_MS = 35L
@@ -454,12 +454,32 @@ object FullSpaceSessionController {
     private val zeroedOpacityHostKeys = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var vrOpacityZeroedBySlider: Boolean = false
+    @Volatile
     private var pcvrPendingStartRunnable: Runnable? = null
     private var pcvrFocusLoopRunnable: Runnable? = null
     private var pcvrLast2dActiveUptimeMs: Long = 0L
     private var pcvrLastVrFocusedState: Boolean = true
     private var pcvrVrTextMode: Boolean = false
+    private var vrTextInputPanelEntity: PanelEntity? = null
+    @Volatile
+    private var vrTextInputActiveFocus: Boolean = false
+    private var vrTextInputEditRef: WeakReference<android.widget.EditText>? = null
+    private var vrTextInputStatusRef: WeakReference<TextView>? = null
+    @Volatile
+    private var vrTextHudActive: Boolean = false
+    private val vrTextHudBuffer = VrTextHudBuffer(maxChars = 512)
+    private var vrTextHudController: FullSpaceVrTextHudController? = null
+    private var vrTextHudTickRunnable: Runnable? = null
+    private val vrTextSendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Desk2XR-VrTextSend").apply { isDaemon = true }
+    }
     private var pcvrVrHostKey: String = ""
+
+    internal fun isVrTextModeOverlayOpen(): Boolean = (vrTextInputPanelEntity != null || vrTextHudActive)
+    internal fun isVrTextHudActive(): Boolean =
+        (FullSpaceVrSurfaceController.isActive() && pcvrVrTextMode && vrTextHudActive)
+    internal fun isVrTextInputFocused(): Boolean =
+        (vrTextInputPanelEntity != null && vrTextInputActiveFocus && (vrTextInputEditRef?.get()?.hasFocus() == true))
     private var pcvrAutoEnabledHostMicKey: String = ""
     private var pcvrAppAudioMutedEndpoint: ControlCenterHostItem? = null
 
@@ -639,12 +659,25 @@ object FullSpaceSessionController {
             Log.w(TAG, "Full Space entry timed out after ${ENTRY_WATCHDOG_MS}ms; restoring Home Space")
             pendingFullSpaceEntryRequest = false
             pendingFullSpaceInitialBatch = false
+            val hadPendingVr = (pcvrPendingStartRunnable != null)
+            pcvrPendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+            pcvrPendingStartRunnable = null
             val toRestore = pendingMoveToFullSpaceSpecs
             pendingMoveToFullSpaceSpecs = emptyList()
             pendingMoveToFullSpaceTopology = emptyMap()
             teardownSessionOnly()
             restoreHomeSpaceStreamsIfAny(toRestore)
             notifySpaceListeners(false)
+            if (hadPendingVr) {
+                launcherRef?.get()?.let { act ->
+                    val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                    Toast.makeText(
+                        act,
+                        if (ja) "Full Space への切り替えがタイムアウトしました。もう一度お試しください。" else "Full Space switch timed out. Please try again.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
         }
     }
 
@@ -1102,6 +1135,7 @@ object FullSpaceSessionController {
         pcvrPendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
         pcvrPendingStartRunnable = null
         pcvrVrTextMode = false
+        dismissVrTextModeInputBar(resumeVrFocus = false)
         pcvrVrHostPort = 0
         pcvrVrAuthToken = ""
         pcvrVrHostName = ""
@@ -1115,6 +1149,7 @@ object FullSpaceSessionController {
         vrStickGuideController?.dispose()
         vrStickGuideController = null
         disposeVrStatusToast()
+        disposeVrTextHud()
         focusFrameAnimatingTargetUri = ""
         focusFrameController?.dispose()
         focusFrameController = null
@@ -2608,6 +2643,10 @@ object FullSpaceSessionController {
                 mainHandler.postDelayed(poseWaitFallbackRunnable, POSE_WAIT_FALLBACK_MS)
             }
             notifySpaceListeners(true)
+            pcvrPendingStartRunnable?.let { pending ->
+                mainHandler.removeCallbacks(pending)
+                mainHandler.post(pending)
+            }
         } else if (!nowFull && wasFull) {
             Log.i(TAG, "Exited Full Space mode -> scheduling clean Home Space task recycle (all monitors closed)")
             mainHandler.removeCallbacks(entryWatchdogRunnable)
@@ -2830,6 +2869,8 @@ object FullSpaceSessionController {
 
     fun isPcvrSessionActive(): Boolean = FullSpaceVrSurfaceController.isActive()
 
+    fun isPcvrStartPending(): Boolean = (pcvrPendingStartRunnable != null)
+
     fun isPcvrSessionActiveForHost(hostKey: String, hostIp: String): Boolean {
         if (!isPcvrSessionActive()) return false
         if (hostKey.isNotEmpty() && pcvrVrHostKey.isNotEmpty() && pcvrVrHostKey == hostKey) return true
@@ -2910,6 +2951,7 @@ object FullSpaceSessionController {
         pcvrPendingStartRunnable = null
         stopPcvrFocusLoop()
         pcvrVrTextMode = false
+        dismissVrTextModeInputBar(resumeVrFocus = false)
         vrOpacityZeroedBySlider = zeroedBySlider
         PcKeyboardBridge.setVrKeyboardFocus(false)
         pcvrSurfaceHovered = false
@@ -2923,6 +2965,7 @@ object FullSpaceSessionController {
         vrStickGuideController?.dispose()
         vrStickGuideController = null
         disposeVrStatusToast()
+        disposeVrTextHud()
         restorePcvrHiddenDesktopPanels(xrSession)
         refreshControlCenterUi()
         launcherRef?.get()?.let { act ->
@@ -2937,17 +2980,534 @@ object FullSpaceSessionController {
         if (!FullSpaceVrSurfaceController.isActive()) return
         val runToggle = {
             if (FullSpaceVrSurfaceController.isActive()) {
-                pcvrVrTextMode = !pcvrVrTextMode
-                FullSpaceVrSurfaceController.setVrTextMode(pcvrVrTextMode, force = true)
-                PcKeyboardBridge.refreshRemoteStreamFocusState()
-                refreshControlCenterUi()
-                Log.i(TAG, "VR keyboard mode -> ${if (pcvrVrTextMode) "TYPE" else "MOVE"}")
+                val nextMode = !pcvrVrTextMode
+                if (nextMode) {
+                    pcvrVrTextMode = true
+                    pcvrLastVrFocusedState = true
+                    FullSpaceVrSurfaceController.setVrFocused(true, force = true)
+                    FullSpaceVrSurfaceController.setVrTextMode(true, force = true)
+                    StreamWindowRegistry.clearInteractedStreamFocus()
+                    // Release raw VR key forwarding so PcKeyboardBridge routes Windows IME into our F2 input target.
+                    PcKeyboardBridge.setVrKeyboardFocus(false)
+                    val ja = (launcherRef?.get() ?: appContextRef)?.let { AppI18n.resolvedCode(it).startsWith("ja") } ?: false
+                    if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly) {
+                        dismissVrTextModeInputBarIfEntityOnly()
+                        vrTextHudBuffer.reset()
+                        vrTextHudActive = true
+                        val session = xrSession
+                        val ctx = currentLauncher() ?: appContextRef
+                        if (session != null && ctx != null) {
+                            val ctrl = vrTextHudController ?: FullSpaceVrTextHudController(ctx).also {
+                                vrTextHudController = it
+                            }
+                            ctrl.show(isJa = ja)
+                            ctrl.updatePose(session, queryLiveHeadPoseInActivitySpace(session))
+                            startVrTextHudTicker()
+                        }
+                        FullSpaceVrSurfaceController.setSuppressHandClicks(isDesk2xrGestureModeActiveInPcvr())
+                        PcKeyboardBridge.refreshRemoteStreamFocusState()
+                        Log.i(TAG, "VR keyboard mode -> TYPE (zero-collision HUD open)")
+                    } else {
+                        launcherRef?.get()?.let { showVrTextModeInputBar(it) }
+                        Log.i(TAG, "VR keyboard mode -> TYPE (fallback EditText bar open)")
+                    }
+                    refreshControlCenterUi()
+                    showVrBriefStatusToast(
+                        text = if (ja) "文字入力モード (F2)" else "Type Mode (F2)",
+                        accentOn = true,
+                    )
+                } else {
+                    dismissVrTextModeInputBar(resumeVrFocus = true, showMoveToast = true)
+                    Log.i(TAG, "VR keyboard mode -> MOVE (VR text input closed)")
+                }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             runToggle()
         } else {
             mainHandler.post(runToggle)
+        }
+    }
+
+    private fun syncVrTextHudContent(statusBadge: String? = null) {
+        val ctrl = vrTextHudController ?: return
+        ctrl.updateContent(
+            committed = vrTextHudBuffer.committedText(),
+            cursor = vrTextHudBuffer.cursor,
+            composing = vrTextHudBuffer.composing,
+            statusBadge = statusBadge,
+        )
+    }
+
+    private fun sendVrTextUnicodeAsync(text: String) {
+        val ipSnap = pcvrVrHostIp
+        val portSnap = pcvrVrHostPort
+        val tokSnap = pcvrVrAuthToken
+        val ja = (launcherRef?.get() ?: appContextRef)?.let { AppI18n.resolvedCode(it).startsWith("ja") } ?: false
+        syncVrTextHudContent(statusBadge = if (ja) "送信中..." else "Sending...")
+        vrTextSendExecutor.execute {
+            val ok = runCatching {
+                Desk2XRProtocol.sendHostVrTypeText(
+                    ip = ipSnap,
+                    port = portSnap,
+                    token = tokSnap,
+                    text = text,
+                    pressEnter = false,
+                )
+            }.getOrDefault(false)
+            mainHandler.post {
+                if (vrTextHudActive) {
+                    val badge = if (ok) {
+                        if (ja) "送信済み ✓" else "Sent ✓"
+                    } else {
+                        if (ja) "送信失敗" else "Send failed"
+                    }
+                    vrTextHudController?.flashStatus(badge)
+                }
+            }
+        }
+    }
+
+    internal fun handleVrTextHudComposingFromPc(text: String): Boolean {
+        if (!isVrTextHudActive()) return false
+        vrTextHudBuffer.setComposing(text)
+        syncVrTextHudContent()
+        return true
+    }
+
+    internal fun handleVrTextHudCommitFromPc(text: String): Boolean {
+        if (!isVrTextHudActive()) return false
+        vrTextHudBuffer.commitText(text)
+        syncVrTextHudContent()
+        return true
+    }
+
+    internal fun handleVrTextHudKeyActionFromPc(arg1: Int, payload: String): Boolean {
+        if (!isVrTextHudActive()) return false
+        val act = arg1 and 0xFF
+        val shift = (arg1 and PcKeyboardBridge.MOD_SHIFT) != 0
+        val ctrl = (arg1 and PcKeyboardBridge.MOD_CTRL) != 0
+        val alt = (arg1 and PcKeyboardBridge.MOD_ALT) != 0
+        val action = vrTextHudBuffer.handleKeyAction(act, shift, ctrl, alt, payload)
+        syncVrTextHudContent()
+        when (action) {
+            is VrTextHudAction.SendUnicodeText -> sendVrTextUnicodeAsync(action.text)
+            is VrTextHudAction.ForwardVrKey -> {
+                val badge = when (action.vk) {
+                    0x08 -> "VR ⌫"
+                    0x0D -> "VR ↵"
+                    0x2E -> "VR ⌦"
+                    0x25 -> "VR ◀"
+                    0x27 -> "VR ▶"
+                    else -> "VR"
+                }
+                sendVrTextControlKeyFromOverlay(action.vk, badge, action.isExt)
+            }
+            VrTextHudAction.ExitMode -> dismissVrTextModeInputBar(resumeVrFocus = true, showMoveToast = true)
+            VrTextHudAction.None -> {}
+        }
+        return true
+    }
+
+    private fun disposeVrTextHud() {
+        vrTextHudActive = false
+        vrTextHudBuffer.reset()
+        vrTextHudTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        vrTextHudTickRunnable = null
+        vrTextHudController?.dispose()
+        vrTextHudController = null
+    }
+
+    private fun startVrTextHudTicker() {
+        vrTextHudTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                val ctrl = vrTextHudController ?: run {
+                    vrTextHudTickRunnable = null
+                    return
+                }
+                val session = xrSession
+                if (!vrTextHudActive || !isFullSpaceActive || session == null) {
+                    ctrl.hide()
+                    vrTextHudTickRunnable = null
+                    return
+                }
+                ctrl.updatePose(session, queryLiveHeadPoseInActivitySpace(session))
+                mainHandler.postDelayed(this, 16L)
+            }
+        }
+        vrTextHudTickRunnable = r
+        mainHandler.postDelayed(r, 16L)
+    }
+
+    private fun sendVrTextControlKeyFromOverlay(vk: Int, statusLabel: String, isExt: Boolean = false) {
+        if (!FullSpaceVrSurfaceController.isActive() || !pcvrVrTextMode) return
+        FullSpaceVrSurfaceController.setVrFocused(true, force = true)
+        FullSpaceVrSurfaceController.setVrTextMode(true, force = true)
+        FullSpaceVrSurfaceController.sendVrKeyEvent(vk, true, isExt)
+        mainHandler.postDelayed({
+            FullSpaceVrSurfaceController.sendVrKeyEvent(vk, false, isExt)
+        }, 16L)
+        val updateStatus = {
+            if (vrTextHudActive) {
+                vrTextHudController?.flashStatus(statusLabel)
+            }
+            if (vrTextInputPanelEntity != null) {
+                vrTextInputStatusRef?.get()?.text = statusLabel
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            updateStatus()
+        } else {
+            mainHandler.post(updateStatus)
+        }
+    }
+
+    internal fun sendVrTextBackspaceFromOverlay() {
+        sendVrTextControlKeyFromOverlay(0x08, "VR ⌫")
+    }
+
+    internal fun sendVrTextEnterFromOverlay() {
+        sendVrTextControlKeyFromOverlay(0x0D, "VR ↵")
+    }
+
+    private fun reclaimInputFocusForVrTextBar(act: LauncherActivity, edit: android.widget.EditText) {
+        if (vrTextInputPanelEntity == null) return
+        val needReclaim = !vrTextInputActiveFocus || PcKeyboardBridge.vrKeyboardFocused || !edit.hasFocus()
+        vrTextInputActiveFocus = true
+        StreamWindowRegistry.clearInteractedStreamFocus()
+        if (PcKeyboardBridge.vrKeyboardFocused) {
+            PcKeyboardBridge.setVrKeyboardFocus(false)
+        }
+        if (FullSpaceVrSurfaceController.isActive()) {
+            FullSpaceVrSurfaceController.setVrFocused(true, force = true)
+            FullSpaceVrSurfaceController.setVrTextMode(true, force = true)
+        }
+        if (needReclaim) {
+            edit.requestFocus()
+            val imm = act.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            if (PcKeyboardBridge.isRunning && !PcKeyboardBridge.clipboardOnly) {
+                runCatching { imm?.restartInput(edit) }
+                PcKeyboardBridge.sendEditorState(true, externalWindowFocused = false)
+            } else {
+                runCatching {
+                    imm?.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
+    }
+
+    private fun dismissVrTextModeInputBar(resumeVrFocus: Boolean, showMoveToast: Boolean = false) {
+        vrTextHudActive = false
+        vrTextHudBuffer.reset()
+        vrTextHudTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        vrTextHudTickRunnable = null
+        vrTextHudController?.hide()
+        vrTextInputActiveFocus = false
+        vrTextInputEditRef = null
+        vrTextInputStatusRef = null
+        val ent = vrTextInputPanelEntity
+        vrTextInputPanelEntity = null
+        if (ent != null) {
+            runCatching { ent.dispose() }
+        }
+        pcvrVrTextMode = false
+        val vrActiveNow = FullSpaceVrSurfaceController.isActive()
+        if (vrActiveNow) {
+            FullSpaceVrSurfaceController.setVrTextMode(false, force = true)
+            if (resumeVrFocus && pcvrLastVrFocusedState) {
+                PcKeyboardBridge.setVrKeyboardFocus(true)
+                FullSpaceVrSurfaceController.setVrFocused(true, force = true)
+                FullSpaceVrSurfaceController.setSuppressHandClicks(isDesk2xrGestureModeActiveInPcvr())
+            }
+        }
+        PcKeyboardBridge.refreshRemoteStreamFocusState()
+        refreshControlCenterUi()
+        if (showMoveToast && vrActiveNow) {
+            val ja = (launcherRef?.get() ?: appContextRef)?.let { AppI18n.resolvedCode(it).startsWith("ja") } ?: false
+            showVrBriefStatusToast(
+                text = if (ja) "操作モード (F2)" else "Move Mode (F2)",
+                accentOn = false,
+            )
+        }
+    }
+
+    private fun showVrTextModeInputBar(act: LauncherActivity) {
+        dismissVrTextModeInputBarIfEntityOnly()
+        val session = xrSession ?: return
+        val mpu = activitySpaceMetersPerUnit(session)
+        val isJa = AppI18n.resolvedCode(act).startsWith("ja")
+
+        fun dp(v: Int): Int = act.dpPx(v)
+
+        val card = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#EA0E131D"))
+                setStroke(dp(1), Color.parseColor("#6638BDF8"))
+            }
+        }
+
+        val header = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        fun makePill(label: String, bgHex: String, fgHex: String): TextView = TextView(act).apply {
+            text = label
+            textSize = 11.5f
+            setTextColor(Color.parseColor(fgHex))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(999).toFloat()
+                setColor(Color.parseColor(bgHex))
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            isClickable = true
+            isFocusable = false
+        }
+
+        val titleView = TextView(act).apply {
+            text = if (isJa) "VR テキスト入力 (F2)" else "VR Text Input (F2)"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E2E8F0"))
+        }
+        val spacer = View(act).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        val closeBtn = makePill("×", "#1E293B", "#E2E8F0")
+
+        val hintText = TextView(act).apply {
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            text = if (isJa) "左端⌫: VR削除 / 空Enter: VR確定" else "Start ⌫: del VR / Empty Enter: VR Enter"
+        }
+        val statusText = TextView(act).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#38BDF8"))
+            text = ""
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(10)
+            }
+        }
+        val edit = android.widget.EditText(act).apply {
+            hint = if (isJa) {
+                "多言語入力 → Enterで送信 / 左端BackspaceでVR側を削除"
+            } else {
+                "Type text → Enter to send / Backspace at start deletes in VR"
+            }
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 14f
+            maxLines = 3
+            minLines = 2
+            gravity = Gravity.TOP or Gravity.START
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+            filters = arrayOf(android.text.InputFilter.LengthFilter(512))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#111827"))
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            }
+        }
+        val sendBtn = makePill(if (isJa) "送信" else "Send", "#38BDF8", "#081018")
+
+        vrTextInputEditRef = WeakReference(edit)
+        vrTextInputStatusRef = WeakReference(statusText)
+        vrTextInputActiveFocus = true
+
+        fun submitCurrentText() {
+            val raw = edit.text?.toString().orEmpty()
+            val trimmed = raw.trimEnd('\r', '\n')
+            if (trimmed.isEmpty()) {
+                sendVrTextEnterFromOverlay()
+                return
+            }
+            val ipSnap = pcvrVrHostIp
+            val portSnap = pcvrVrHostPort
+            val tokSnap = pcvrVrAuthToken
+            edit.setText("")
+            statusText.text = if (isJa) "送信中..." else "Sending..."
+            Thread({
+                val ok = runCatching {
+                    Desk2XRProtocol.sendHostVrTypeText(
+                        ip = ipSnap,
+                        port = portSnap,
+                        token = tokSnap,
+                        text = trimmed,
+                        pressEnter = false,
+                    )
+                }.getOrDefault(false)
+                mainHandler.post {
+                    if (vrTextInputPanelEntity != null) {
+                        statusText.text = if (ok) {
+                            if (isJa) "送信済み ✓" else "Sent ✓"
+                        } else {
+                            if (isJa) "送信失敗" else "Send failed"
+                        }
+                    }
+                }
+            }, "Desk2XR-VrTextSend").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        card.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                reclaimInputFocusForVrTextBar(act, edit)
+            }
+            false
+        }
+        edit.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                reclaimInputFocusForVrTextBar(act, edit)
+            }
+            false
+        }
+        edit.setOnClickListener {
+            reclaimInputFocusForVrTextBar(act, edit)
+        }
+        edit.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) {
+                reclaimInputFocusForVrTextBar(act, edit)
+            } else if (vrTextInputEditRef?.get() === edit) {
+                vrTextInputActiveFocus = false
+            }
+        }
+
+        closeBtn.setOnClickListener {
+            dismissVrTextModeInputBar(resumeVrFocus = true, showMoveToast = true)
+        }
+        sendBtn.setOnClickListener { submitCurrentText() }
+
+        edit.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
+                submitCurrentText()
+                true
+            } else {
+                false
+            }
+        }
+        edit.setOnKeyListener { _, keyCode, event ->
+            if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                if (keyCode == android.view.KeyEvent.KEYCODE_F2 && !event.isShiftPressed) {
+                    dismissVrTextModeInputBar(resumeVrFocus = true, showMoveToast = true)
+                    return@setOnKeyListener true
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) {
+                    dismissVrTextModeInputBar(resumeVrFocus = true, showMoveToast = true)
+                    return@setOnKeyListener true
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_DEL && !event.isCtrlPressed && !event.isAltPressed) {
+                    val composingStart = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(edit.text)
+                    if (composingStart < 0 && edit.selectionStart <= 0 && edit.selectionEnd <= 0) {
+                        sendVrTextBackspaceFromOverlay()
+                        return@setOnKeyListener true
+                    }
+                }
+                if (keyCode == android.view.KeyEvent.KEYCODE_ENTER &&
+                    !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed
+                ) {
+                    submitCurrentText()
+                    return@setOnKeyListener true
+                }
+            }
+            false
+        }
+
+        header.addView(titleView)
+        header.addView(spacer)
+        header.addView(closeBtn)
+
+        val footer = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        footer.addView(hintText)
+        footer.addView(statusText)
+        footer.addView(sendBtn)
+
+        card.addView(header)
+        card.addView(edit)
+        card.addView(footer)
+
+        val headYaw = queryHeadYawPoseInActivitySpace(session)
+        val dist = 1.05f / mpu
+        val drop = 0.10f / mpu
+        val pose = if (headYaw != null) {
+            Pose(headYaw.translation + (headYaw.rotation * Vector3(0f, -drop, -dist)), headYaw.rotation)
+        } else {
+            Pose(Vector3(0f, -drop, -dist), Quaternion.Identity)
+        }
+        try {
+            val ent = PanelEntity.create(
+                session = session,
+                view = card,
+                pixelDimensions = IntSize2d(660, 246),
+                name = "desk2xr_vr_text_input",
+                pose = pose,
+                parent = session.scene.activitySpace,
+            )
+            ent.size = FloatSize2d(0.54f / mpu, 0.201f / mpu)
+            runCatching {
+                val tracker = InteractableComponent.create(
+                    session = session,
+                    executor = act.mainExecutor,
+                    inputEventListener = { xrEv ->
+                        last2dPanelHoverUptimeMs = SystemClock.uptimeMillis()
+                        notifyPointerRay(xrEv.origin, xrEv.direction)
+                        if (xrEv.action == InputEvent.Action.DOWN && vrTextInputPanelEntity != null) {
+                            reclaimInputFocusForVrTextBar(act, edit)
+                        }
+                    },
+                )
+                ent.addComponent(tracker)
+            }
+            vrTextInputPanelEntity = ent
+            mainHandler.post {
+                reclaimInputFocusForVrTextBar(act, edit)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "VR text input PanelEntity failed: ${t.message}")
+        }
+    }
+
+    private fun dismissVrTextModeInputBarIfEntityOnly() {
+        vrTextInputActiveFocus = false
+        vrTextInputEditRef = null
+        vrTextInputStatusRef = null
+        val ent = vrTextInputPanelEntity
+        vrTextInputPanelEntity = null
+        if (ent != null) {
+            runCatching { ent.dispose() }
         }
     }
 
@@ -3010,6 +3570,7 @@ object FullSpaceSessionController {
 
     private fun isDesk2xrGestureModeActiveInPcvr(nowUptimeMs: Long = SystemClock.uptimeMillis()): Boolean {
         if (!FullSpaceVrSurfaceController.isActive()) return true
+        if (vrTextInputPanelEntity != null) return true
         val hovered2d = activeHandHoveredSession?.get()
         val fresh2dHandHover = hovered2d != null && hovered2d.isHandRayHovering &&
             (nowUptimeMs - hovered2d.lastHandHoverUptimeMs <= 450L)
@@ -3073,6 +3634,24 @@ object FullSpaceSessionController {
         pcvrLastVrFocusedState = true
         leftHandDetector.reset()
         rightHandDetector.reset()
+        if (vrTextHudActive && pcvrVrTextMode) {
+            // Keep zero-collision HUD active and Surface IME focus locked so clicking VRChat never drops Japanese input.
+            PcKeyboardBridge.setVrKeyboardFocus(false)
+            FullSpaceVrSurfaceController.setVrFocused(true, force = true)
+            FullSpaceVrSurfaceController.setVrTextMode(true, force = true)
+            FullSpaceVrSurfaceController.setSuppressHandClicks(isDesk2xrGestureModeActiveInPcvr())
+            PcKeyboardBridge.refreshRemoteStreamFocusState()
+            focusFrameAnimatingTargetUri = ""
+            focusFrameController?.hide()
+            refreshAllPanelFocusBorders()
+            refreshControlCenterUi()
+            Log.i(TAG, "VR click during F2 HUD -> kept IME focus on zero-collision HUD")
+            return
+        }
+        if (vrTextInputPanelEntity != null) {
+            vrTextInputActiveFocus = false
+            vrTextInputEditRef?.get()?.clearFocus()
+        }
         PcKeyboardBridge.setVrKeyboardFocus(true)
         FullSpaceVrSurfaceController.setVrFocused(true, force = true)
         FullSpaceVrSurfaceController.setSuppressHandClicks(isDesk2xrGestureModeActiveInPcvr())
@@ -3089,6 +3668,7 @@ object FullSpaceSessionController {
         pcvrLast2dActiveUptimeMs = now
         pcvrLastVrFocusedState = false
         pcvrVrTextMode = false
+        dismissVrTextModeInputBar(resumeVrFocus = false)
         vrOpacityZeroedBySlider = false
         PcKeyboardBridge.setVrKeyboardFocus(false)
         FullSpaceVrSurfaceController.setVrFocused(false, force = true)
@@ -3177,6 +3757,7 @@ object FullSpaceSessionController {
             return
         }
         vrStatusToastController?.takeIf { it.isActive() }?.update(session, queryLiveHeadPoseInActivitySpace(session))
+        vrTextHudController?.takeIf { it.isVisible() }?.updatePose(session, queryLiveHeadPoseInActivitySpace(session))
         val leftGuide = FullSpaceVrSurfaceController.getStickGuideState(0)
         val rightGuide = FullSpaceVrSurfaceController.getStickGuideState(1)
         if (leftGuide?.active != true && rightGuide?.active != true) {
@@ -3408,7 +3989,7 @@ object FullSpaceSessionController {
         onDismissed: (String) -> Unit,
     ) {
         if (act.isFinishing || act.isDestroyed) return
-        if (isPcvrSessionActive()) return
+        if (isPcvrSessionActive() || isPcvrStartPending()) return
         if (isPcvrPromptShowing() && pcvrPromptHostKey == hostKey) return
         dismissPcvrImmersionPrompt(notifyDismiss = false)
 
@@ -3566,7 +4147,7 @@ object FullSpaceSessionController {
             override fun run() {
                 val session = xrSession
                 if (session == null || !isFullSpaceActive) {
-                    if (waitedMs < 3000L && !act.isFinishing && !act.isDestroyed) {
+                    if (waitedMs < 4500L && !act.isFinishing && !act.isDestroyed) {
                         waitedMs += 120L
                         mainHandler.postDelayed(this, 120L)
                     } else {
@@ -3576,6 +4157,7 @@ object FullSpaceSessionController {
                     return
                 }
                 pcvrPendingStartRunnable = null
+                dismissPcvrImmersionPrompt(notifyDismiss = false)
                 ensureHeadTrackingConfiguredIfPermitted(act, session)
                 pcvrVrHostKey = hostKey
                 pcvrVrHostIp = hostIp
@@ -3727,6 +4309,7 @@ object FullSpaceSessionController {
                         vrStickGuideController?.dispose()
                         vrStickGuideController = null
                         disposeVrStatusToast()
+        disposeVrTextHud()
                         PcKeyboardBridge.setVrKeyboardFocus(false)
                         PcKeyboardBridge.setVrHostKey("")
                         pcvrSurfaceHovered = false
@@ -3741,6 +4324,9 @@ object FullSpaceSessionController {
                     },
                 )
                 if (FullSpaceVrSurfaceController.isActive()) {
+                    if (hostKey.isNotEmpty()) {
+                        act.markVrPromptDismissedForHost(hostKey)
+                    }
                     pcvrHiddenPanelUris.clear()
                     pcvrHidLauncherPanel = false
                     pcvrPanelsVisibleInVr = true
@@ -3795,8 +4381,11 @@ object FullSpaceSessionController {
         pendingMoveToFullSpaceTopology = initialTopoMap
         pendingFullSpaceInitialBatch = true
         launcherInitialPlacementDone = false
-        if (specs.isNotEmpty()) {
+        val homeCloseUptimeMs = if (specs.isNotEmpty()) {
             StreamWindowRegistry.closeAll(act)
+            SystemClock.uptimeMillis()
+        } else {
+            0L
         }
 
         savedCustomLayouts.clear()
@@ -3829,11 +4418,20 @@ object FullSpaceSessionController {
 
         val existingSession = xrSession
         if (existingSession != null) {
-            try {
-                existingSession.scene.requestFullSpace()
-            } catch (t: Throwable) {
-                Log.w(TAG, "requestFullSpace failed on existing session: ${t.message}")
-                entryWatchdogRunnable.run()
+            val doRequest = {
+                if (!isFullSpaceActive && pendingFullSpaceEntryRequest && xrSession === existingSession) {
+                    try {
+                        existingSession.scene.requestFullSpace()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "requestFullSpace failed on existing session: ${t.message}")
+                        entryWatchdogRunnable.run()
+                    }
+                }
+            }
+            if (specs.isNotEmpty()) {
+                mainHandler.postDelayed(doRequest, 250L)
+            } else {
+                doRequest()
             }
             return
         }
@@ -3865,6 +4463,13 @@ object FullSpaceSessionController {
                         }
                     }
                     pendingMoveToFullSpaceTopology = merged
+                }
+
+                if (homeCloseUptimeMs > 0L) {
+                    val remainingMs = 250L - (SystemClock.uptimeMillis() - homeCloseUptimeMs)
+                    if (remainingMs > 0L) {
+                        kotlinx.coroutines.delay(remainingMs)
+                    }
                 }
 
                 val result = Session.create(
@@ -7211,6 +7816,7 @@ object FullSpaceSessionController {
         vrStickGuideController?.dispose()
         vrStickGuideController = null
         disposeVrStatusToast()
+        disposeVrTextHud()
         focusFrameAnimatingTargetUri = ""
         focusFrameController?.dispose()
         focusFrameController = null

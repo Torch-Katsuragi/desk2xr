@@ -7171,6 +7171,225 @@ inline int run_self_test() {
         std::printf("PASS [TransientGhostWindowFilter]: 5 style cases, 3 #32768 taskbar-proximity cases, and 5 other-PID host cases verified\n");
     }
 
+    {
+        // 1) VrControllerVelocityEstimator: linear velocity, grip-release peak hold, angular velocity, teleport reset, speed clamp
+        VrControllerVelocityEstimator est;
+        float lin[3]{}, ang[3]{};
+        const VrQuat idQ{ 0.0f, 0.0f, 0.0f, 1.0f };
+        const uint64_t t0 = 1000000000ULL;
+        const float p0[3]{ 0.0f, 1.0f, 0.0f };
+        const float p1[3]{ 0.05f, 1.0f, 0.0f };
+        const float p2[3]{ 0.10f, 1.0f, 0.0f };
+        const float p3[3]{ 0.105f, 1.0f, 0.0f }; // deceleration right before release
+        est.push_and_estimate(t0 + 0ULL, p0, idQ, true, lin, ang);
+        est.push_and_estimate(t0 + 20000000ULL, p1, idQ, true, lin, ang);
+        est.push_and_estimate(t0 + 40000000ULL, p2, idQ, true, lin, ang);
+        const bool linOk = (lin[0] > 2.2f && lin[0] < 2.8f && std::fabs(lin[1]) < 0.05f);
+        // Release while decelerated: should hold boosted peak velocity (~2.5 * 2.10 = 5.25 m/s) during follow-through
+        est.push_and_estimate(t0 + 60000000ULL, p3, idQ, false, lin, ang);
+        const bool peakHoldOk = (lin[0] > 4.5f && lin[0] < 6.0f);
+        // Duplicate pose filtering (HMD/other-hand SHM updates must not dilute velocity)
+        VrControllerVelocityEstimator dupEst;
+        for (int k = 0; k < 4; ++k) {
+            const float px = static_cast<float>(k) * 0.099f; // 3.0 m/s over 33 ms
+            const float dp[3]{ px, 1.0f, 0.0f };
+            const uint64_t baseT = t0 + static_cast<uint64_t>(k) * 33000000ULL;
+            dupEst.push_and_estimate(baseT, dp, idQ, true, lin, ang);
+            if (k < 3) {
+                dupEst.push_and_estimate(baseT + 8000000ULL, dp, idQ, true, lin, ang);
+                dupEst.push_and_estimate(baseT + 16000000ULL, dp, idQ, true, lin, ang);
+                dupEst.push_and_estimate(baseT + 24000000ULL, dp, idQ, true, lin, ang);
+            }
+        }
+        const bool dupImmuneOk = (lin[0] > 2.6f && lin[0] < 3.4f);
+        // Late bare-hand release recovery (114 ms after swing peak)
+        VrControllerVelocityEstimator lateEst;
+        const float lp0[3]{ 0.0f, 1.0f, 0.0f };
+        const float lp1[3]{ 0.099f, 1.0f, 0.0f };
+        const float lp2[3]{ 0.198f, 1.0f, 0.0f }; // 3.0 m/s at t=66ms
+        const float lp3[3]{ 0.200f, 1.0f, 0.0f }; // decelerated through t=180ms
+        lateEst.push_and_estimate(t0 + 0ULL, lp0, idQ, true, lin, ang);
+        lateEst.push_and_estimate(t0 + 33000000ULL, lp1, idQ, true, lin, ang);
+        lateEst.push_and_estimate(t0 + 66000000ULL, lp2, idQ, true, lin, ang);
+        lateEst.push_and_estimate(t0 + 110000000ULL, lp3, idQ, true, lin, ang);
+        lateEst.push_and_estimate(t0 + 150000000ULL, lp3, idQ, true, lin, ang);
+        lateEst.push_and_estimate(t0 + 180000000ULL, lp3, idQ, false, lin, ang);
+        const bool lateReleaseOk = (lin[0] > 3.5f);
+        // Stationary drop past peak freshness window must not trigger a ghost throw
+        VrControllerVelocityEstimator dropEst;
+        dropEst.push_and_estimate(t0 + 0ULL, lp0, idQ, true, lin, ang);
+        dropEst.push_and_estimate(t0 + 33000000ULL, lp1, idQ, true, lin, ang);
+        dropEst.push_and_estimate(t0 + 300000000ULL, lp1, idQ, true, lin, ang);
+        dropEst.push_and_estimate(t0 + 330000000ULL, lp1, idQ, false, lin, ang);
+        const bool staticDropOk = (std::fabs(lin[0]) < 0.05f && std::fabs(lin[1]) < 0.05f && std::fabs(lin[2]) < 0.05f);
+        // Angular velocity check
+        VrControllerVelocityEstimator angEst;
+        const VrQuat qRot = vr_quat_from_axis_angle_deg(0.0f, 1.0f, 0.0f, 90.0f);
+        angEst.push_and_estimate(t0 + 0ULL, p0, idQ, false, lin, ang);
+        angEst.push_and_estimate(t0 + 50000000ULL, p0, qRot, false, lin, ang);
+        const bool angOk = (ang[1] > 24.0f || (ang[1] > 2.0f && ang[1] <= 25.01f));
+        // Teleport reset (> 0.60m)
+        const float pJump[3]{ 2.0f, 1.0f, 0.0f };
+        est.push_and_estimate(t0 + 80000000ULL, pJump, idQ, false, lin, ang);
+        const bool teleportOk = (std::fabs(lin[0]) < 1e-4f && std::fabs(lin[1]) < 1e-4f && std::fabs(lin[2]) < 1e-4f);
+        // Speed clamp (<= 12.0 m/s)
+        VrControllerVelocityEstimator clampEst;
+        const float pFast[3]{ 0.50f, 1.0f, 0.0f };
+        clampEst.push_and_estimate(t0 + 0ULL, p0, idQ, false, lin, ang);
+        clampEst.push_and_estimate(t0 + 30000000ULL, pFast, idQ, false, lin, ang);
+        const float speedClamped = std::sqrt(lin[0] * lin[0] + lin[1] * lin[1] + lin[2] * lin[2]);
+        const bool clampOk = (speedClamped <= 12.01f && speedClamped >= 11.9f);
+
+        // 1b) step_with_throw_assist: pre-release follow-through, drop+vel hold, recovery blend, re-grab cancel, gentle drop, stale sample clock tick
+        VrControllerVelocityEstimator ftEst;
+        VrControllerVelocityEstimator::ThrowAssistOutput ftOut{};
+        const float ft0[3]{ 0.0f, 1.0f, 0.0f };
+        const float ft1[3]{ 0.06f, 1.0f, 0.0f };  // 2.0 m/s over 30 ms
+        const float ft2[3]{ 0.12f, 1.0f, 0.0f };  // 2.0 m/s
+        const float ft3[3]{ 0.125f, 1.0f, 0.0f }; // decelerated release
+        ftEst.step_with_throw_assist(t0 + 0ULL, t0 + 0ULL, ft0, idQ, true, ftOut);
+        ftEst.step_with_throw_assist(t0 + 30000000ULL, t0 + 30000000ULL, ft1, idQ, true, ftOut);
+        ftEst.step_with_throw_assist(t0 + 60000000ULL, t0 + 60000000ULL, ft2, idQ, true, ftOut);
+        // Trigger release at t=90ms (2.0 * 2.10 = 4.2 m/s)
+        ftEst.step_with_throw_assist(t0 + 90000000ULL, t0 + 90000000ULL, ft3, idQ, false, ftOut);
+        const bool ftTriggerOk = ftOut.justTriggeredRelease && ftOut.holdGripDuringFollowThrough && ftOut.assistActive &&
+                                 (ftOut.diagOutSpeed > 4.0f && ftOut.diagOutSpeed < 4.4f);
+        // Advance clock ONLY (same sampleTsNs) to t=90+26ms: outPos should advance ~0.109m smoothly
+        ftEst.step_with_throw_assist(t0 + 90000000ULL, t0 + 116000000ULL, ft3, idQ, false, ftOut);
+        const bool ftStaleTickOk = ftOut.holdGripDuringFollowThrough && ftOut.assistActive &&
+                                   (ftOut.outPos[0] > 0.22f && ftOut.outPos[0] < 0.25f) &&
+                                   (ftOut.outLinVel[0] > 4.0f && ftOut.outLinVel[0] < 4.4f);
+        // At t=90+52ms: drop grip, keep outLinVel boosted, start recovery at 0.125 + 4.2*0.052 = 0.3434
+        ftEst.step_with_throw_assist(t0 + 90000000ULL, t0 + 142000000ULL, ft3, idQ, false, ftOut);
+        const bool ftDropOk = !ftOut.holdGripDuringFollowThrough && ftOut.assistActive &&
+                              (ftOut.outPos[0] > 0.33f && ftOut.outPos[0] < 0.36f) &&
+                              (ftOut.outLinVel[0] > 4.0f && ftOut.outLinVel[0] < 4.4f);
+        // Recovery midpoint at t=90+52+55ms
+        ftEst.step_with_throw_assist(t0 + 150000000ULL, t0 + 197000000ULL, ft3, idQ, false, ftOut);
+        const bool ftMidRecoverOk = !ftOut.holdGripDuringFollowThrough && ftOut.assistActive &&
+                                    (ftOut.outPos[0] > 0.21f && ftOut.outPos[0] < 0.26f);
+        // Recovery finished at t=90+52+115ms -> back exactly to rawPos
+        ftEst.step_with_throw_assist(t0 + 180000000ULL, t0 + 257000000ULL, ft3, idQ, false, ftOut);
+        const bool ftEndRecoverOk = !ftOut.assistActive && !ftEst.has_active_assist() &&
+                                    (std::fabs(ftOut.outPos[0] - ft3[0]) < 1e-4f);
+        // Re-grab mid-follow-through cancels immediately
+        VrControllerVelocityEstimator rgEst;
+        rgEst.step_with_throw_assist(t0 + 0ULL, t0 + 0ULL, ft0, idQ, true, ftOut);
+        rgEst.step_with_throw_assist(t0 + 30000000ULL, t0 + 30000000ULL, ft1, idQ, true, ftOut);
+        rgEst.step_with_throw_assist(t0 + 60000000ULL, t0 + 60000000ULL, ft2, idQ, false, ftOut);
+        rgEst.step_with_throw_assist(t0 + 75000000ULL, t0 + 75000000ULL, ft2, idQ, true, ftOut);
+        const bool ftRegrabOk = !ftOut.holdGripDuringFollowThrough && !ftOut.assistActive &&
+                                !rgEst.has_active_assist() && (std::fabs(ftOut.outPos[0] - ft2[0]) < 1e-4f);
+        // Gentle drop (< 0.70 m/s) has zero follow-through and zero offset
+        VrControllerVelocityEstimator gEst;
+        const float gp1[3]{ 0.009f, 1.0f, 0.0f }; // 0.30 m/s over 30ms
+        gEst.step_with_throw_assist(t0 + 0ULL, t0 + 0ULL, ft0, idQ, true, ftOut);
+        gEst.step_with_throw_assist(t0 + 30000000ULL, t0 + 30000000ULL, gp1, idQ, true, ftOut);
+        gEst.step_with_throw_assist(t0 + 60000000ULL, t0 + 60000000ULL, gp1, idQ, false, ftOut);
+        const bool ftGentleOk = ftOut.justTriggeredRelease && !ftOut.holdGripDuringFollowThrough &&
+                                !ftOut.assistActive && (std::fabs(ftOut.outPos[0] - gp1[0]) < 1e-4f);
+
+        // 2) OSC Chatbox UTF-8 truncation & packet framing (4-byte alignment)
+        std::string longJa;
+        for (int i = 0; i < 160; ++i) longJa += "\xE3\x81\x82"; // 'あ' x 160 in UTF-8
+        const std::string truncJa = vr_utf8_truncate_chatbox(longJa, 144u, 9u);
+        const bool truncCharOk = (truncJa.size() == 144u * 3u);
+        const std::string lines12 = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12";
+        const std::string truncLines = vr_utf8_truncate_chatbox(lines12, 144u, 9u);
+        size_t nlCount = 0u;
+        for (char c : truncLines) if (c == '\n') ++nlCount;
+        const bool truncLineOk = (nlCount == 8u);
+        const auto oscInImm = vr_build_osc_chatbox_input_packet("\xE3\x81\x82\xE3\x81\x84", true, true);
+        const auto oscInKb = vr_build_osc_chatbox_input_packet("", false, false);
+        const auto oscTypT = vr_build_osc_chatbox_typing_packet(true);
+        const auto oscTypF = vr_build_osc_chatbox_typing_packet(false);
+        const bool oscAlignOk =
+            ((oscInImm.size() & 3u) == 0u) && ((oscInKb.size() & 3u) == 0u) &&
+            ((oscTypT.size() & 3u) == 0u) && ((oscTypF.size() & 3u) == 0u) &&
+            (std::string(reinterpret_cast<const char*>(oscInImm.data())) == "/chatbox/input") &&
+            (std::string(reinterpret_cast<const char*>(oscInImm.data() + 16)) == ",sTT") &&
+            (std::string(reinterpret_cast<const char*>(oscInKb.data() + 16)) == ",sFF") &&
+            (std::string(reinterpret_cast<const char*>(oscTypT.data())) == "/chatbox/typing") &&
+            (std::string(reinterpret_cast<const char*>(oscTypT.data() + 16)) == ",T") &&
+            (std::string(reinterpret_cast<const char*>(oscTypF.data() + 16)) == ",F");
+
+        // 3) Shift+F1..F8 gestures, toggle, F1 clear, Shift+RMB throw, system hotkeys
+        VrWasdController wc;
+        wc.set_generic_profile(false);
+        wc.set_vr_focused(true);
+        wc.toggle_kb_gesture(0, VrWasdController::vrchat_gesture_for_fk(0x71)); // F2 Fist
+        VrControllerState cs[2]{};
+        wc.apply_to_controllers(cs, false, 1000ULL);
+        const bool gestSetOk =
+            (wc.kb_gesture(0) == VrChatHandGesture::Fist) &&
+            ((cs[0].bonesValid & kVrBoneFlagFingerAngles) != 0u) &&
+            (cs[0].fingerAngles.curlDeg[0][0] > 70.0f);
+        wc.toggle_kb_gesture(0, VrChatHandGesture::Fist); // same key toggles off
+        const bool gestToggleOk = (wc.kb_gesture(0) == VrChatHandGesture::None);
+        wc.set_kb_gesture(1, VrChatHandGesture::Victory);
+        wc.set_kb_gesture(1, VrWasdController::vrchat_gesture_for_fk(0x70)); // F1 clears
+        const bool gestClearOk = (wc.kb_gesture(1) == VrChatHandGesture::None);
+
+        const float hmd7[7]{ 0.0f, 1.55f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+        wc.on_mouse_buttons(0x02u, 2000ULL, false); // RMB grab toggle ON
+        wc.on_mouse_buttons(0x00u, 2010ULL, false);
+        wc.on_mouse_buttons(0x02u, 2020ULL, true);  // Shift+RMB starts throw
+        const bool throwArmOk = wc.is_mouse_throwing() && wc.is_mouse_grip_held();
+        VrControllerState ts0[2]{}, ts1[2]{};
+        wc.apply_to_controllers(ts0, false, 2020ULL, hmd7);
+        wc.apply_to_controllers(ts1, false, 2050ULL, hmd7);
+        const bool throwMoveOk = (ts1[1].aimPose[2] < ts0[1].aimPose[2] - 0.12f);
+        wc.tick_timers(2060ULL); // >= 36ms releases grip
+        const bool throwRelOk = !wc.is_mouse_grip_held();
+        wc.tick_timers(2180ULL); // >= 150ms clears throw
+        const bool throwEndOk = !wc.is_mouse_throwing();
+
+        const bool sysHkOk =
+            VrWasdController::is_vrchat_system_hotkey(0x23, false, false, false) && // End
+            VrWasdController::is_vrchat_system_hotkey(0x7B, false, false, false) && // F12
+            VrWasdController::is_vrchat_system_hotkey(0x7B, true, false, false) &&  // Ctrl+F12
+            VrWasdController::is_vrchat_system_hotkey('H', true, false, false) &&   // Ctrl+H
+            VrWasdController::is_vrchat_system_hotkey('N', true, false, false) &&   // Ctrl+N
+            VrWasdController::is_vrchat_system_hotkey(0xDC, true, false, false) &&  // Ctrl+backslash
+            VrWasdController::is_vrchat_system_hotkey(0x7A, false, true, false) &&  // Shift+F11
+            !VrWasdController::is_vrchat_system_hotkey('H', false, false, false) &&
+            !VrWasdController::is_vrchat_system_hotkey('W', false, false, false);
+
+        // 4) Generic profile local hook does not swallow keys when virtualCtrlMode == Off
+        VrHostController vh;
+        vh.configure("", true);
+        VrRuntimeConfig gcfg = vh.runtime_config();
+        gcfg.inputProfile = VrInputProfile::Generic;
+        gcfg.virtualCtrlMode = VrVirtualCtrlMode::Off;
+        vh.update_runtime_config(gcfg);
+        vh.start_session(VrQualityTier::Light);
+        const bool genOffLocalPassthrough = !vh.on_pc_key_for_vr('W', true, 3000ULL, false, true);
+        gcfg.virtualCtrlMode = VrVirtualCtrlMode::AlwaysOn;
+        vh.update_runtime_config(gcfg);
+        const bool genOnConsumesW = vh.on_pc_key_for_vr('W', true, 3010ULL, false, true);
+        vh.stop_session();
+
+        if (!linOk || !peakHoldOk || !dupImmuneOk || !lateReleaseOk || !staticDropOk || !angOk || !teleportOk || !clampOk ||
+            !ftTriggerOk || !ftStaleTickOk || !ftDropOk || !ftMidRecoverOk || !ftEndRecoverOk || !ftRegrabOk || !ftGentleOk ||
+            !truncCharOk || !truncLineOk || !oscAlignOk ||
+            !gestSetOk || !gestToggleOk || !gestClearOk ||
+            !throwArmOk || !throwMoveOk || !throwRelOk || !throwEndOk ||
+            !sysHkOk || !genOffLocalPassthrough || !genOnConsumesW) {
+            std::fprintf(stderr,
+                "FAIL [VrThrowingOscAndKeybinds]: vel=%d,%d,%d,%d,%d,%d,%d,%d ft=%d,%d,%d,%d,%d,%d,%d osc=%d,%d,%d gest=%d,%d,%d throw=%d,%d,%d,%d hk=%d gen=%d,%d\n",
+                linOk ? 1 : 0, peakHoldOk ? 1 : 0, dupImmuneOk ? 1 : 0, lateReleaseOk ? 1 : 0, staticDropOk ? 1 : 0,
+                angOk ? 1 : 0, teleportOk ? 1 : 0, clampOk ? 1 : 0,
+                ftTriggerOk ? 1 : 0, ftStaleTickOk ? 1 : 0, ftDropOk ? 1 : 0, ftMidRecoverOk ? 1 : 0,
+                ftEndRecoverOk ? 1 : 0, ftRegrabOk ? 1 : 0, ftGentleOk ? 1 : 0,
+                truncCharOk ? 1 : 0, truncLineOk ? 1 : 0, oscAlignOk ? 1 : 0,
+                gestSetOk ? 1 : 0, gestToggleOk ? 1 : 0, gestClearOk ? 1 : 0,
+                throwArmOk ? 1 : 0, throwMoveOk ? 1 : 0, throwRelOk ? 1 : 0, throwEndOk ? 1 : 0,
+                sysHkOk ? 1 : 0, genOffLocalPassthrough ? 1 : 0, genOnConsumesW ? 1 : 0);
+            return 130;
+        }
+        std::printf("PASS [VrThrowingOscAndKeybinds]: vel estimator/follow-through/recovery/clamp, OSC UTF-8 144c/9L framing, Shift+F1..F8 gestures, Shift+RMB throw, system hotkeys, and Generic passthrough verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

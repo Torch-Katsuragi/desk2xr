@@ -2268,13 +2268,22 @@ open class LauncherActivity : AppCompatActivity() {
         if (GamepadRouter.handleKeyEvent(this, event)) {
             return true
         }
-        if (FullSpaceVrSurfaceController.isVrFocused()) {
+        if (FullSpaceVrSurfaceController.isVrFocused() || FullSpaceSessionController.isVrTextModeOverlayOpen()) {
             val vrVk = FullSpaceVrSurfaceController.androidKeyCodeToWinVk(event.keyCode)
             if (vrVk != 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
-                if ((event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) || event.action == KeyEvent.ACTION_UP) {
-                    FullSpaceVrSurfaceController.sendVrKeyEvent(vrVk, event.action == KeyEvent.ACTION_DOWN)
+                val shiftHeld = event.isShiftPressed
+                if (vrVk == 0x71 && !shiftHeld) {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        FullSpaceSessionController.toggleVrTextModeFromInput()
+                    }
+                    return true
                 }
-                return true
+                if (FullSpaceVrSurfaceController.isVrFocused()) {
+                    if ((event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) || event.action == KeyEvent.ACTION_UP) {
+                        FullSpaceVrSurfaceController.sendVrKeyEvent(vrVk, event.action == KeyEvent.ACTION_DOWN)
+                    }
+                    return true
+                }
             }
         }
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
@@ -3376,12 +3385,14 @@ open class LauncherActivity : AppCompatActivity() {
                         if (!suppressed &&
                             !promptLaunchedThisTick &&
                             !FullSpaceSessionController.isPcvrSessionActive() &&
+                            !FullSpaceSessionController.isPcvrStartPending() &&
                             !FullSpaceSessionController.isPcvrPromptShowing()
                         ) {
                             promptLaunchedThisTick = true
                             withContext(Dispatchers.Main) {
                                 if (isActivityVisible &&
                                     !FullSpaceSessionController.isPcvrSessionActive() &&
+                                    !FullSpaceSessionController.isPcvrStartPending() &&
                                     !FullSpaceSessionController.isPcvrPromptShowing()
                                 ) {
                                     FullSpaceSessionController.showPcvrImmersionPrompt(

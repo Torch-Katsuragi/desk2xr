@@ -289,6 +289,13 @@ class PcKeyboardImeService : InputMethodService() {
                 if (meta == 0) {
                     val sel = ic.getSelectedText(0)
                     if (sel.isNullOrEmpty()) {
+                        if (!hasActiveComposing &&
+                            FullSpaceSessionController.isVrTextInputFocused() &&
+                            ic.getTextBeforeCursor(1, 0).isNullOrEmpty()
+                        ) {
+                            FullSpaceSessionController.sendVrTextBackspaceFromOverlay()
+                            return true
+                        }
                         ic.deleteSurroundingText(1, 0)
                     } else {
                         ic.commitText("", 1)

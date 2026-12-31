@@ -51,6 +51,52 @@ class FullSpaceVrHandInputMapperTest {
     }
 
     @Test
+    fun evaluateGripHysteresis_fastThrowReleasesEarlyWithoutDroppingClenchedOrSlowHold() {
+        // Fast swing opening from 110 deg peak to 74 deg avg releases immediately before EMA falls below 64 deg
+        assertFalse(
+            FullSpaceVrHandInputMapper.evaluateGripHysteresis(
+                wasHeld = true,
+                midCurlDeg = 92f,
+                rngCurlDeg = 90f,
+                pnkCurlDeg = 88f,
+                rawMidCurlDeg = 74f,
+                rawRngCurlDeg = 74f,
+                rawPnkCurlDeg = 74f,
+                handSpeedMps = 1.5f,
+                peakHoldAvgCurlDeg = 110f,
+            ),
+        )
+        // Clenched fist swung fast (rawAvg=110 deg at 3.0 m/s) stays held
+        assertTrue(
+            FullSpaceVrHandInputMapper.evaluateGripHysteresis(
+                wasHeld = true,
+                midCurlDeg = 110f,
+                rngCurlDeg = 110f,
+                pnkCurlDeg = 110f,
+                rawMidCurlDeg = 110f,
+                rawRngCurlDeg = 110f,
+                rawPnkCurlDeg = 110f,
+                handSpeedMps = 3.0f,
+                peakHoldAvgCurlDeg = 110f,
+            ),
+        )
+        // Slow hand (0.2 m/s) at 74 deg stays held under normal hysteresis
+        assertTrue(
+            FullSpaceVrHandInputMapper.evaluateGripHysteresis(
+                wasHeld = true,
+                midCurlDeg = 92f,
+                rngCurlDeg = 90f,
+                pnkCurlDeg = 88f,
+                rawMidCurlDeg = 74f,
+                rawRngCurlDeg = 74f,
+                rawPnkCurlDeg = 74f,
+                handSpeedMps = 0.2f,
+                peakHoldAvgCurlDeg = 110f,
+            ),
+        )
+    }
+
+    @Test
     fun leftPinkyDanceLockTracker_shortPressEmitsQuickMenuPulseOnRelease() {
         val t = FullSpaceVrHandInputMapper.Companion.LeftPinkyDanceLockTracker()
         // 2-frame debounce starts hold at t=1016

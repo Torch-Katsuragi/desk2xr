@@ -116,6 +116,9 @@ object PcKeyboardBridge {
     private var lastEditorActive: Boolean = false
 
     @Volatile
+    private var lastEffectiveEditorActive: Boolean = false
+
+    @Volatile
     private var lastExternalWindowFocused: Boolean = false
 
     @Volatile
@@ -229,6 +232,7 @@ object PcKeyboardBridge {
         val keys = ArrayList<Int>(activeVrRawKeys.keys)
         for (k in keys) {
             val vk = activeVrRawKeys.remove(k) ?: continue
+            if (vk <= 0) continue
             FullSpaceVrSurfaceController.sendVrKeyEvent(vk, false)
         }
     }
@@ -717,17 +721,21 @@ object PcKeyboardBridge {
     }
 
     fun refreshRemoteStreamFocusState() {
+        val prevEffectiveEditor = lastEffectiveEditorActive
         val prevRemote = lastRemoteStreamFocused
         val prevRemoteLocked = lastRemoteCursorLocked
         val prevVrMousePass = lastVrLocalMousePassthrough
         val prevLocalPass = lastLauncherLocalPass
         val prevParkShell = lastLauncherParkShell
         val prevTarget = lastRemoteStreamRef?.get()
+        val vrTextHud = FullSpaceSessionController.isVrTextHudActive()
+        val effectiveEditorActive = lastEditorActive || vrTextHud
         val (curTarget, fromLauncherDefault) = resolveEffectiveRemoteStreamTarget(
-            lastEditorActive,
+            effectiveEditorActive,
             lastExternalWindowFocused
         )
-        val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !isExternalEditorActiveNow()
+        val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() &&
+            !isExternalEditorActiveNow() && !vrTextHud && !FullSpaceSessionController.isVrTextInputFocused()
         val vrMouseTurnActive = vrActiveTarget && isVrMouseTurnActiveNow()
         val vrLocalMousePassthrough = vrActiveTarget && !vrMouseTurnActive && vrHostKey.isNotEmpty() && currentHostId == vrHostKey
         if (!vrMouseTurnActive) {
@@ -735,7 +743,8 @@ object PcKeyboardBridge {
         }
         val remoteFocused = (curTarget != null) || vrActiveTarget
         val remoteLocked = (!fromLauncherDefault && (curTarget != null) && (curTarget.isHostCursorLocked == true)) || vrMouseTurnActive
-        val (localPass, parkShell) = computeLauncherLocalFlags(lastEditorActive, remoteFocused, vrActiveTarget)
+        val (localPass, parkShell) = computeLauncherLocalFlags(effectiveEditorActive, remoteFocused, vrActiveTarget)
+        lastEffectiveEditorActive = effectiveEditorActive
         lastRemoteStreamFocused = remoteFocused
         lastRemoteCursorLocked = remoteLocked
         lastVrLocalMousePassthrough = vrLocalMousePassthrough
@@ -748,7 +757,8 @@ object PcKeyboardBridge {
         } else if (prevRemoteLocked && !remoteLocked) {
             releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
-        if (remoteFocused != prevRemote || remoteLocked != prevRemoteLocked ||
+        if (effectiveEditorActive != prevEffectiveEditor ||
+            remoteFocused != prevRemote || remoteLocked != prevRemoteLocked ||
             vrLocalMousePassthrough != prevVrMousePass ||
             localPass != prevLocalPass || parkShell != prevParkShell
         ) {
@@ -766,8 +776,12 @@ object PcKeyboardBridge {
         val prevRemote = lastRemoteStreamFocused
         val prevRemoteLocked = lastRemoteCursorLocked
         val prevTarget = lastRemoteStreamRef?.get()
-        val (curTarget, fromLauncherDefault) = resolveEffectiveRemoteStreamTarget(active, externalWindowFocused)
-        val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !(active && externalWindowFocused)
+        val vrTextHud = FullSpaceSessionController.isVrTextHudActive()
+        val effectiveEditorActive = active || vrTextHud
+        lastEffectiveEditorActive = effectiveEditorActive
+        val (curTarget, fromLauncherDefault) = resolveEffectiveRemoteStreamTarget(effectiveEditorActive, externalWindowFocused)
+        val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() &&
+            !(effectiveEditorActive && externalWindowFocused) && !vrTextHud && !FullSpaceSessionController.isVrTextInputFocused()
         val vrMouseTurnActive = vrActiveTarget && isVrMouseTurnActiveNow()
         val vrLocalMousePassthrough = vrActiveTarget && !vrMouseTurnActive && vrHostKey.isNotEmpty() && currentHostId == vrHostKey
         if (!vrMouseTurnActive) {
@@ -786,10 +800,10 @@ object PcKeyboardBridge {
             releaseForwardedRelMouseButtons(curTarget ?: prevTarget)
         }
         if (!isRunning) return
-        val (localPass, parkShell) = computeLauncherLocalFlags(active, remoteFocused, vrActiveTarget)
+        val (localPass, parkShell) = computeLauncherLocalFlags(effectiveEditorActive, remoteFocused, vrActiveTarget)
         lastLauncherLocalPass = localPass
         lastLauncherParkShell = parkShell
-        val flags = (if (active) EDITOR_FLAG_ACTIVE else 0) or
+        val flags = (if (effectiveEditorActive) EDITOR_FLAG_ACTIVE else 0) or
             (if (externalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
             (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
             (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0) or
@@ -809,6 +823,7 @@ object PcKeyboardBridge {
         isRunning = false
         mouseActive = false
         capsReceived = false
+        lastEffectiveEditorActive = false
         lastRemoteStreamFocused = false
         lastRemoteCursorLocked = false
         lastVrLocalMousePassthrough = false
@@ -929,11 +944,15 @@ object PcKeyboardBridge {
                     } catch (_: Exception) {}
                 }.apply { isDaemon = true; start() }
 
+                val initVrTextHud = FullSpaceSessionController.isVrTextHudActive()
+                val initEffectiveEditorActive = lastEditorActive || initVrTextHud
+                lastEffectiveEditorActive = initEffectiveEditorActive
                 val (initRemoteTarget, initFromDefault) = resolveEffectiveRemoteStreamTarget(
-                    lastEditorActive,
+                    initEffectiveEditorActive,
                     lastExternalWindowFocused
                 )
-                val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() && !isExternalEditorActiveNow()
+                val vrActiveTarget = vrKeyboardFocused && FullSpaceVrSurfaceController.isActive() &&
+                    !isExternalEditorActiveNow() && !initVrTextHud && !FullSpaceSessionController.isVrTextInputFocused()
                 val vrMouseTurnActive = vrActiveTarget && isVrMouseTurnActiveNow()
                 val vrLocalMousePassthrough = vrActiveTarget && !vrMouseTurnActive && vrHostKey.isNotEmpty() && currentHostId == vrHostKey
                 val remoteFocused = (initRemoteTarget != null) || vrActiveTarget
@@ -942,10 +961,10 @@ object PcKeyboardBridge {
                 lastRemoteCursorLocked = remoteLocked
                 lastVrLocalMousePassthrough = vrLocalMousePassthrough
                 lastRemoteStreamRef = initRemoteTarget?.let { java.lang.ref.WeakReference(it) }
-                val (initLocalPass, initParkShell) = computeLauncherLocalFlags(lastEditorActive, remoteFocused, vrActiveTarget)
+                val (initLocalPass, initParkShell) = computeLauncherLocalFlags(initEffectiveEditorActive, remoteFocused, vrActiveTarget)
                 lastLauncherLocalPass = initLocalPass
                 lastLauncherParkShell = initParkShell
-                val initFlags = (if (lastEditorActive) EDITOR_FLAG_ACTIVE else 0) or
+                val initFlags = (if (initEffectiveEditorActive) EDITOR_FLAG_ACTIVE else 0) or
                     (if (lastExternalWindowFocused) EDITOR_FLAG_EXTERNAL_WINDOW else 0) or
                     (if (remoteFocused) EDITOR_FLAG_REMOTE_STREAM else 0) or
                     (if (remoteLocked) EDITOR_FLAG_REMOTE_CURSOR_LOCKED else 0) or
@@ -1012,26 +1031,34 @@ object PcKeyboardBridge {
                             0
                         }
                         val slot = rawKeyTrackSlot(vk, scanCode, isExt)
-                        if (vrKeyboardFocused && FullSpaceVrSurfaceController.isActive()) {
-                            if (vk == 0x71) { // VK_F2: toggle KB: Move / KB: Type in VR
-                                if (isDown) {
-                                    if (!activeVrRawKeys.containsKey(slot)) {
-                                        activeVrRawKeys[slot] = vk
-                                        FullSpaceSessionController.toggleVrTextModeFromInput()
-                                    }
-                                } else {
-                                    activeVrRawKeys.remove(slot)
+                        if ((vrKeyboardFocused || FullSpaceSessionController.isVrTextModeOverlayOpen()) &&
+                            FullSpaceVrSurfaceController.isActive()
+                        ) {
+                            val shiftHeld = activeVrRawKeys.values.any { it == 0x10 || it == 0xA0 || it == 0xA1 }
+                            if (isDown && vk == 0x71 && !shiftHeld) { // VK_F2 (without Shift): toggle KB: Move / KB: Type (+ input bar)
+                                if (!activeVrRawKeys.containsKey(slot)) {
+                                    activeVrRawKeys[slot] = -vk
+                                    FullSpaceSessionController.toggleVrTextModeFromInput()
                                 }
                                 continue
                             }
-                            if (isDown) {
-                                activeVrRawKeys[slot] = vk
-                                FullSpaceVrSurfaceController.sendVrKeyEvent(vk, true, isExt)
-                            } else {
-                                val trackedVk = activeVrRawKeys.remove(slot) ?: vk
-                                FullSpaceVrSurfaceController.sendVrKeyEvent(trackedVk, false, isExt)
+                            if (!isDown && (activeVrRawKeys[slot] ?: 0) < 0) {
+                                activeVrRawKeys.remove(slot)
+                                continue
                             }
-                            continue
+                            if (vrKeyboardFocused && !FullSpaceSessionController.isVrTextHudActive() && !FullSpaceSessionController.isVrTextInputFocused()) {
+                                if (isDown) {
+                                    if ((activeVrRawKeys[slot] ?: 0) < 0) continue
+                                    activeVrRawKeys[slot] = vk
+                                    FullSpaceVrSurfaceController.sendVrKeyEvent(vk, true, isExt)
+                                } else {
+                                    val trackedVk = activeVrRawKeys.remove(slot) ?: vk
+                                    if (trackedVk > 0) {
+                                        FullSpaceVrSurfaceController.sendVrKeyEvent(trackedVk, false, isExt)
+                                    }
+                                }
+                                continue
+                            }
                         }
                         if (isDown) {
                             val (target, fromDefault) = resolveEffectiveRemoteStreamTarget(
@@ -1228,6 +1255,9 @@ object PcKeyboardBridge {
         when (cmd) {
             CMD_COMMIT_TEXT -> {
                 mainHandler.post {
+                    if (!clipboardOnly && FullSpaceSessionController.handleVrTextHudCommitFromPc(text)) {
+                        return@post
+                    }
                     val ime = PcKeyboardImeService.activeInstance
                     if (!clipboardOnly && ime != null && ime.commitFromPc(text)) {
                         return@post
@@ -1238,12 +1268,18 @@ object PcKeyboardBridge {
             CMD_COMPOSING_TEXT -> {
                 if (!clipboardOnly) {
                     mainHandler.post {
+                        if (FullSpaceSessionController.handleVrTextHudComposingFromPc(text)) {
+                            return@post
+                        }
                         PcKeyboardImeService.activeInstance?.setComposingFromPc(text)
                     }
                 }
             }
             CMD_KEY_ACTION -> {
                 mainHandler.post {
+                    if (!clipboardOnly && FullSpaceSessionController.handleVrTextHudKeyActionFromPc(arg1, text)) {
+                        return@post
+                    }
                     val ime = PcKeyboardImeService.activeInstance
                     if (!clipboardOnly && ime != null) {
                         ime.handleKeyActionFromPc(arg1, text)

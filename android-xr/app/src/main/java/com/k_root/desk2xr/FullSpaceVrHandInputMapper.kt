@@ -84,6 +84,11 @@ internal class FullSpaceVrHandInputMapper(
 
     private var gripEngageFrames: Int = 0
     private var gripLastSeenMs: Long = 0L
+    private var gripReleaseCooldownUntilMs: Long = 0L
+    private var gripPeakAvgCurlDeg: Float = 0f
+    private var lastHandSpeedMps: Float = 0f
+    private var speedPrevPalmPos: Vector3? = null
+    private var speedPrevMs: Long = 0L
     private var pinkyPressStartMs: Long = 0L
     private var rightActionMenuUntilMs: Long = 0L
 
@@ -157,6 +162,11 @@ internal class FullSpaceVrHandInputMapper(
         isGripHeld = false
         gripEngageFrames = 0
         gripLastSeenMs = 0L
+        gripReleaseCooldownUntilMs = 0L
+        gripPeakAvgCurlDeg = 0f
+        lastHandSpeedMps = 0f
+        speedPrevPalmPos = null
+        speedPrevMs = 0L
         pinkyPressStartMs = 0L
         rightActionMenuUntilMs = 0L
         leftPinkyTracker.reset()
@@ -243,6 +253,8 @@ internal class FullSpaceVrHandInputMapper(
             isGripHeld = false
             gripEngageFrames = 0
             gripLastSeenMs = 0L
+            gripReleaseCooldownUntilMs = nowMs + GRIP_RELEASE_COOLDOWN_MS
+            gripPeakAvgCurlDeg = 0f
         }
         val restPose = computeRestPoseInVr(vrHmdPose)
         val prevPos = lastTrackedVrPos
@@ -376,6 +388,11 @@ internal class FullSpaceVrHandInputMapper(
         isGripHeld = false
         gripEngageFrames = 0
         gripLastSeenMs = 0L
+        gripReleaseCooldownUntilMs = 0L
+        gripPeakAvgCurlDeg = 0f
+        lastHandSpeedMps = 0f
+        speedPrevPalmPos = null
+        speedPrevMs = 0L
         pinkyPressStartMs = 0L
         rightActionMenuUntilMs = 0L
         leftPinkyTracker.reset()
@@ -741,6 +758,21 @@ internal class FullSpaceVrHandInputMapper(
         val rngMcp = smAngles[10]; val rngPip = smAngles[11]; val rngDip = smAngles[12]
         val pnkMcp = smAngles[13]; val pnkPip = smAngles[14]; val pnkDip = smAngles[15]
         val avgLower3Curl = ((midMcp + midPip) + (rngMcp + rngPip) + (pnkMcp + pnkPip)) / 3f
+        val rawMidCurl = rawAngles[7] + rawAngles[8]
+        val rawRngCurl = rawAngles[10] + rawAngles[11]
+        val rawPnkCurl = rawAngles[13] + rawAngles[14]
+        val rawLower3Avg = (rawMidCurl + rawRngCurl + rawPnkCurl) / 3f
+        val prevPalmForSpeed = speedPrevPalmPos
+        val dtSpeedMs = nowMs - speedPrevMs
+        if (prevPalmForSpeed == null || dtSpeedMs > 120L || dtSpeedMs < 0L) {
+            lastHandSpeedMps = 0f
+            speedPrevPalmPos = palmPos
+            speedPrevMs = nowMs
+        } else if (dtSpeedMs in 12L..100L) {
+            lastHandSpeedMps = (dist(palmPos, prevPalmForSpeed) / (dtSpeedMs / 1000f)).coerceIn(0f, 15f)
+            speedPrevPalmPos = palmPos
+            speedPrevMs = nowMs
+        }
 
         val isClenchedFistOrThumb = (idxMcp + idxPip > 145f) && avgLower3Curl > 125f && !isPinching
 
@@ -831,7 +863,17 @@ internal class FullSpaceVrHandInputMapper(
         } else {
             // Update hysteresis grip state only when not executing a non-index pinch gesture.
             if (activeGesture == FingerGesture.NONE && leftRingHoldStartMs == 0L && !leftPinkyStep.holding) {
-                val gripCond = evaluateGripHysteresis(isGripHeld, midMcp + midPip, rngMcp + rngPip, pnkMcp + pnkPip)
+                val gripCond = evaluateGripHysteresis(
+                    wasHeld = isGripHeld,
+                    midCurlDeg = midMcp + midPip,
+                    rngCurlDeg = rngMcp + rngPip,
+                    pnkCurlDeg = pnkMcp + pnkPip,
+                    rawMidCurlDeg = rawMidCurl,
+                    rawRngCurlDeg = rawRngCurl,
+                    rawPnkCurlDeg = rawPnkCurl,
+                    handSpeedMps = lastHandSpeedMps,
+                    peakHoldAvgCurlDeg = gripPeakAvgCurlDeg,
+                )
                 if (!isGripHeld) {
                     if (gripCond) {
                         gripEngageFrames++
@@ -839,6 +881,8 @@ internal class FullSpaceVrHandInputMapper(
                             isGripHeld = true
                             gripLastSeenMs = nowMs
                             gripEngageFrames = 0
+                            gripReleaseCooldownUntilMs = 0L
+                            gripPeakAvgCurlDeg = maxOf(avgLower3Curl, rawLower3Avg)
                             pendingGesture = FingerGesture.NONE
                             pendingGestureFrames = 0
                             prePinchHoldUntilMs = 0L
@@ -855,14 +899,18 @@ internal class FullSpaceVrHandInputMapper(
                 } else {
                     if (gripCond) {
                         gripLastSeenMs = nowMs
+                        gripPeakAvgCurlDeg = maxOf(gripPeakAvgCurlDeg, rawLower3Avg)
                     } else {
                         isGripHeld = false
                         gripEngageFrames = 0
                         gripLastSeenMs = 0L
+                        gripReleaseCooldownUntilMs = nowMs + GRIP_RELEASE_COOLDOWN_MS
+                        gripPeakAvgCurlDeg = 0f
                         Log.i(
                             TAG,
                             "vrGrip side=$side HELD->NONE mid=${(midMcp + midPip).toInt()} " +
-                                "rng=${(rngMcp + rngPip).toInt()} pnk=${(pnkMcp + pnkPip).toInt()}",
+                                "rng=${(rngMcp + rngPip).toInt()} pnk=${(pnkMcp + pnkPip).toInt()} " +
+                                "spd=${"%.2f".format(lastHandSpeedMps)}",
                         )
                     }
                 }
@@ -1364,7 +1412,11 @@ internal class FullSpaceVrHandInputMapper(
             outStickY = 0f
             val rawTriggerVal = if (effectiveIsPinching) 1.0f else ((idxMcp + idxPip - 55f) / 110f).coerceIn(0f, 0.65f)
             triggerVal = if (effectiveIsPinching) 1.0f else lerpF(rawTriggerVal, 0f, aimSuppressBlend)
-            val rawGripVal = computeAnalogGripVal(isGripHeld, midMcp + midPip, rngMcp + rngPip, pnkMcp + pnkPip)
+            val rawGripVal = if (!isGripHeld && nowMs < gripReleaseCooldownUntilMs) {
+                0f
+            } else {
+                computeAnalogGripVal(isGripHeld, midMcp + midPip, rngMcp + rngPip, pnkMcp + pnkPip)
+            }
             gripVal = if (isGripHeld || handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY) {
                 rawGripVal
             } else {
@@ -1954,6 +2006,11 @@ internal class FullSpaceVrHandInputMapper(
         private const val GRIP_ENGAGE_CURL_DEG = 86f
         private const val GRIP_RELEASE_CURL_DEG = 64f
         private const val GRIP_RELEASE_MIN_FINGER_DEG = 38f
+        private const val GRIP_THROW_FAST_SPEED_MPS = 0.85f
+        private const val GRIP_THROW_RELEASE_CURL_DEG = 78f
+        private const val GRIP_THROW_OPEN_DELTA_DEG = 18f
+        private const val GRIP_THROW_RELEASE_MIN_FINGER_DEG = 48f
+        private const val GRIP_RELEASE_COOLDOWN_MS = 140L
         private const val RAW_GRIP_MIN_FINGER_DEG = 45f
         private const val GRIP_FINGER_MIN_MID_DEG = 72f
         private const val GRIP_FINGER_MIN_RNG_DEG = 72f
@@ -2099,17 +2156,31 @@ internal class FullSpaceVrHandInputMapper(
             midCurlDeg: Float,
             rngCurlDeg: Float,
             pnkCurlDeg: Float,
+            rawMidCurlDeg: Float = midCurlDeg,
+            rawRngCurlDeg: Float = rngCurlDeg,
+            rawPnkCurlDeg: Float = pnkCurlDeg,
+            handSpeedMps: Float = 0f,
+            peakHoldAvgCurlDeg: Float = 0f,
         ): Boolean {
             val avg = (midCurlDeg + rngCurlDeg + pnkCurlDeg) / 3f
             val minFinger = minOf(midCurlDeg, rngCurlDeg, pnkCurlDeg)
-            return if (wasHeld) {
-                avg >= GRIP_RELEASE_CURL_DEG && minFinger >= GRIP_RELEASE_MIN_FINGER_DEG
-            } else {
-                midCurlDeg >= GRIP_FINGER_MIN_MID_DEG &&
-                    rngCurlDeg >= GRIP_FINGER_MIN_RNG_DEG &&
-                    pnkCurlDeg >= GRIP_FINGER_MIN_PNK_DEG &&
-                    avg >= GRIP_ENGAGE_CURL_DEG
+            if (wasHeld) {
+                val baseHeld = avg >= GRIP_RELEASE_CURL_DEG && minFinger >= GRIP_RELEASE_MIN_FINGER_DEG
+                if (!baseHeld) return false
+                if (handSpeedMps >= GRIP_THROW_FAST_SPEED_MPS) {
+                    val rawAvg = (rawMidCurlDeg + rawRngCurlDeg + rawPnkCurlDeg) / 3f
+                    val rawMin = minOf(rawMidCurlDeg, rawRngCurlDeg, rawPnkCurlDeg)
+                    val fastAvgOpen = rawAvg < GRIP_THROW_RELEASE_CURL_DEG &&
+                        (peakHoldAvgCurlDeg <= 0f || (peakHoldAvgCurlDeg - rawAvg) >= GRIP_THROW_OPEN_DELTA_DEG)
+                    val fastFingerOpen = rawMin < GRIP_THROW_RELEASE_MIN_FINGER_DEG
+                    if (fastAvgOpen || fastFingerOpen) return false
+                }
+                return true
             }
+            return midCurlDeg >= GRIP_FINGER_MIN_MID_DEG &&
+                rngCurlDeg >= GRIP_FINGER_MIN_RNG_DEG &&
+                pnkCurlDeg >= GRIP_FINGER_MIN_PNK_DEG &&
+                avg >= GRIP_ENGAGE_CURL_DEG
         }
 
         internal fun computePrePinchThresholds(idxCurlDeg: Float, avgLower3CurlDeg: Float): PrePinchThresholds {

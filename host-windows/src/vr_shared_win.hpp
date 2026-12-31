@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace desk2xr {
 
@@ -997,6 +999,577 @@ inline void vr_build_31_skeleton_from_angles(
         const uint32_t d = kAuxDipIdx[f];
         setBone(26u + f, wPos[d].x, wPos[d].y, wPos[d].z, wQuat[d]);
     }
+}
+
+// Trailing-window linear/angular velocity estimator with duplicate-pose filtering,
+// optical bare-hand grab-release peak hold, and pre-release inertial follow-through.
+class VrControllerVelocityEstimator {
+public:
+    static constexpr size_t kCapacity = 32u;
+    static constexpr uint64_t kMinWindowNs = 16000000ULL;       // 16 ms
+    static constexpr uint64_t kMaxWindowNs = 48000000ULL;       // 48 ms
+    static constexpr uint64_t kMinFallbackNs = 4000000ULL;      // 4 ms
+    static constexpr uint64_t kStaticDecayStartNs = 55000000ULL;// 55 ms
+    static constexpr uint64_t kStaticZeroNs = 120000000ULL;     // 120 ms
+    static constexpr uint64_t kResetGapNs = 260000000ULL;       // 260 ms
+    static constexpr uint64_t kPeakFreshNs = 240000000ULL;      // 240 ms (optical hand-release latency)
+    static constexpr uint64_t kFollowThroughNs = 52000000ULL;   // 52 ms (~3.7 frames @ 72Hz)
+    static constexpr uint64_t kReleaseHoldNs = 75000000ULL;     // 75 ms post-drop velocity hold
+    static constexpr uint64_t kRecoverBlendNs = 110000000ULL;   // 110 ms smoothstep return to live rawPos
+    static constexpr float kPosMoveEps = 1e-4f;                 // 0.1 mm
+    static constexpr float kQuatDotEps = 0.999995f;
+    static constexpr float kTeleportDistM = 0.60f;
+    static constexpr float kThrowMinSpeed = 0.70f;
+    static constexpr float kThrowRampFullSpeed = 1.35f;
+    static constexpr float kReleaseBoostMin = 1.25f;
+    static constexpr float kReleaseBoostMax = 2.10f;
+    static constexpr float kMaxThrowSpeed = 11.0f;
+    static constexpr float kMaxLinearSpeed = 12.0f;
+    static constexpr float kMaxAngularSpeed = 25.0f;
+
+    struct ThrowAssistOutput {
+        float    outPos[3]{ 0.0f, 0.0f, 0.0f };
+        float    outLinVel[3]{ 0.0f, 0.0f, 0.0f };
+        float    outAngVel[3]{ 0.0f, 0.0f, 0.0f };
+        bool     holdGripDuringFollowThrough = false;
+        bool     assistActive = false;
+        bool     justTriggeredRelease = false;
+        float    diagCurSpeed = 0.0f;
+        float    diagPeakSpeed = 0.0f;
+        uint32_t diagPeakAgeMs = 0u;
+        float    diagOutSpeed = 0.0f;
+        uint32_t diagFollowMs = 0u;
+    };
+
+    void reset() noexcept {
+        m_count = 0u;
+        m_head = 0u;
+        m_lastMovedNs = 0ULL;
+        m_lastClockNs = 0ULL;
+        m_prevGripHeld = false;
+        m_releaseHoldUntilNs = 0ULL;
+        m_followActive = false;
+        m_followStartNs = 0ULL;
+        m_followEndNs = 0ULL;
+        m_recoverActive = false;
+        m_recoverStartNs = 0ULL;
+        m_recoverEndNs = 0ULL;
+        for (int i = 0; i < 3; ++i) {
+            m_followAnchorPos[i] = 0.0f;
+            m_recoverStartPos[i] = 0.0f;
+            m_releaseVel[i] = 0.0f;
+            m_lastLinVel[i] = 0.0f;
+            m_lastAngVel[i] = 0.0f;
+        }
+    }
+
+    bool has_active_assist() const noexcept {
+        return m_followActive || m_recoverActive || m_releaseHoldUntilNs != 0ULL;
+    }
+
+    void step_with_throw_assist(
+        uint64_t sampleTsNs,
+        uint64_t clockNs,
+        const float rawPos[3],
+        const VrQuat& rawQuat,
+        bool gripHeld,
+        ThrowAssistOutput& out) noexcept {
+        out = ThrowAssistOutput{};
+        if (rawPos) {
+            out.outPos[0] = rawPos[0];
+            out.outPos[1] = rawPos[1];
+            out.outPos[2] = rawPos[2];
+        }
+        if (!rawPos ||
+            !std::isfinite(rawPos[0]) || !std::isfinite(rawPos[1]) || !std::isfinite(rawPos[2]) ||
+            !std::isfinite(rawQuat.x) || !std::isfinite(rawQuat.y) || !std::isfinite(rawQuat.z) || !std::isfinite(rawQuat.w)) {
+            reset();
+            return;
+        }
+
+        const uint64_t rawClock = (clockNs != 0ULL) ? clockNs : sampleTsNs;
+        const uint64_t nowNs = std::max(rawClock, m_lastClockNs);
+        m_lastClockNs = nowNs;
+
+        const VrQuat normQ = vr_quat_normalize(rawQuat);
+        bool poseChanged = true;
+        bool tsRewound = false;
+        float posDelta = 0.0f;
+        if (m_count > 0u) {
+            const Sample& prev = m_samples[(m_head + kCapacity - 1u) % kCapacity];
+            if (sampleTsNs <= prev.tsNs) {
+                tsRewound = true;
+                poseChanged = false;
+            } else {
+                const float dx = rawPos[0] - prev.pos[0];
+                const float dy = rawPos[1] - prev.pos[1];
+                const float dz = rawPos[2] - prev.pos[2];
+                posDelta = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float rotDot = std::fabs(
+                    normQ.x * prev.quat.x +
+                    normQ.y * prev.quat.y +
+                    normQ.z * prev.quat.z +
+                    normQ.w * prev.quat.w);
+                poseChanged = (posDelta >= kPosMoveEps) || (rotDot < kQuatDotEps);
+                if (poseChanged && ((sampleTsNs - prev.tsNs) > kResetGapNs || posDelta > kTeleportDistM)) {
+                    reset();
+                    m_lastClockNs = nowNs;
+                }
+            }
+        }
+
+        float linVel[3]{ 0.0f, 0.0f, 0.0f };
+        float angVel[3]{ 0.0f, 0.0f, 0.0f };
+        if (poseChanged) {
+            const size_t newIdx = m_head;
+            m_samples[newIdx].tsNs = sampleTsNs;
+            m_samples[newIdx].pos[0] = rawPos[0];
+            m_samples[newIdx].pos[1] = rawPos[1];
+            m_samples[newIdx].pos[2] = rawPos[2];
+            m_samples[newIdx].quat = normQ;
+            m_samples[newIdx].gripHeld = gripHeld;
+            m_samples[newIdx].linVel[0] = 0.0f;
+            m_samples[newIdx].linVel[1] = 0.0f;
+            m_samples[newIdx].linVel[2] = 0.0f;
+            m_samples[newIdx].speed = 0.0f;
+            m_head = (m_head + 1u) % kCapacity;
+            if (m_count < kCapacity) {
+                ++m_count;
+            }
+            m_lastMovedNs = sampleTsNs;
+
+            if (m_count >= 2u) {
+                const Sample* ref = nullptr;
+                const Sample* fallbackRef = nullptr;
+                // Walk from oldest to newest so the first match in [16ms..48ms] is the longest smooth span.
+                for (size_t off = 0; off + 1u < m_count; ++off) {
+                    const size_t idx = (m_head + kCapacity - m_count + off) % kCapacity;
+                    const Sample& s = m_samples[idx];
+                    if (sampleTsNs <= s.tsNs) continue;
+                    const uint64_t dtNs = sampleTsNs - s.tsNs;
+                    if (dtNs <= kMaxWindowNs && dtNs >= kMinWindowNs) {
+                        ref = &s;
+                        break;
+                    }
+                    if (!fallbackRef && dtNs >= kMinFallbackNs && dtNs <= kResetGapNs) {
+                        fallbackRef = &s;
+                    }
+                }
+                if (!ref) {
+                    ref = fallbackRef;
+                }
+                if (ref && sampleTsNs > ref->tsNs) {
+                    const float dtSec = static_cast<float>(sampleTsNs - ref->tsNs) * 1e-9f;
+                    if (dtSec > 1e-4f) {
+                        linVel[0] = (rawPos[0] - ref->pos[0]) / dtSec;
+                        linVel[1] = (rawPos[1] - ref->pos[1]) / dtSec;
+                        linVel[2] = (rawPos[2] - ref->pos[2]) / dtSec;
+
+                        VrQuat dq = vr_quat_normalize(vr_quat_mul(normQ, vr_quat_conj(ref->quat)));
+                        if (dq.w < 0.0f) {
+                            dq.x = -dq.x; dq.y = -dq.y; dq.z = -dq.z; dq.w = -dq.w;
+                        }
+                        const float sinHalf = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+                        if (sinHalf > 1e-5f) {
+                            const float angle = 2.0f * std::atan2(sinHalf, dq.w);
+                            const float scale = (angle / dtSec) / sinHalf;
+                            angVel[0] = dq.x * scale;
+                            angVel[1] = dq.y * scale;
+                            angVel[2] = dq.z * scale;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < 3; ++i) {
+                m_samples[newIdx].linVel[i] = linVel[i];
+            }
+            m_samples[newIdx].speed = vec3_len(linVel);
+            for (int i = 0; i < 3; ++i) {
+                m_lastLinVel[i] = linVel[i];
+                m_lastAngVel[i] = angVel[i];
+            }
+        } else {
+            // Duplicate controller pose (HMD/other-hand SHM update or assist timer tick):
+            // do not push into ring buffer; reuse or linearly decay raw velocity.
+            const uint64_t staleNs = (!tsRewound && sampleTsNs > m_lastMovedNs) ? (sampleTsNs - m_lastMovedNs) : 0ULL;
+            if (staleNs <= kStaticDecayStartNs) {
+                for (int i = 0; i < 3; ++i) {
+                    linVel[i] = m_lastLinVel[i];
+                    angVel[i] = m_lastAngVel[i];
+                }
+            } else if (staleNs < kStaticZeroNs) {
+                const float frac = 1.0f - (static_cast<float>(staleNs - kStaticDecayStartNs) /
+                                           static_cast<float>(kStaticZeroNs - kStaticDecayStartNs));
+                for (int i = 0; i < 3; ++i) {
+                    linVel[i] = m_lastLinVel[i] * frac;
+                    angVel[i] = m_lastAngVel[i] * frac;
+                }
+            }
+        }
+
+        const float curSpeed = vec3_len(linVel);
+        if (gripHeld) {
+            m_followActive = false;
+            m_recoverActive = false;
+            m_releaseHoldUntilNs = 0ULL;
+        } else if (m_prevGripHeld && !gripHeld) {
+            out.justTriggeredRelease = true;
+            float bestSpeed = curSpeed;
+            float bestVel[3]{ linVel[0], linVel[1], linVel[2] };
+            uint64_t bestAgeNs = 0ULL;
+            for (size_t off = 0; off < m_count; ++off) {
+                const size_t idx = (m_head + kCapacity - m_count + off) % kCapacity;
+                const Sample& s = m_samples[idx];
+                if (!s.gripHeld) continue;
+                if (sampleTsNs < s.tsNs) continue;
+                const uint64_t ageNs = sampleTsNs - s.tsNs;
+                if (ageNs > kPeakFreshNs) continue;
+                if (s.speed > bestSpeed) {
+                    bestSpeed = s.speed;
+                    bestAgeNs = ageNs;
+                    for (int i = 0; i < 3; ++i) bestVel[i] = s.linVel[i];
+                }
+            }
+            out.diagCurSpeed = curSpeed;
+            out.diagPeakSpeed = bestSpeed;
+            out.diagPeakAgeMs = static_cast<uint32_t>(bestAgeNs / 1000000ULL);
+            if (bestSpeed >= kThrowMinSpeed) {
+                const float ramp = std::clamp(
+                    (bestSpeed - kThrowMinSpeed) / (kThrowRampFullSpeed - kThrowMinSpeed),
+                    0.0f, 1.0f);
+                const float boost = kReleaseBoostMin + (kReleaseBoostMax - kReleaseBoostMin) * ramp;
+                for (int i = 0; i < 3; ++i) m_releaseVel[i] = bestVel[i] * boost;
+                clamp_vec3(m_releaseVel, kMaxThrowSpeed);
+                m_followActive = true;
+                m_followStartNs = nowNs;
+                m_followEndNs = nowNs + kFollowThroughNs;
+                for (int i = 0; i < 3; ++i) m_followAnchorPos[i] = rawPos[i];
+                m_recoverActive = false;
+                m_releaseHoldUntilNs = m_followEndNs + kReleaseHoldNs;
+                out.diagOutSpeed = vec3_len(m_releaseVel);
+                out.diagFollowMs = static_cast<uint32_t>(kFollowThroughNs / 1000000ULL);
+            } else {
+                for (int i = 0; i < 3; ++i) m_releaseVel[i] = 0.0f;
+                m_followActive = false;
+                m_recoverActive = false;
+                m_releaseHoldUntilNs = 0ULL;
+                out.diagOutSpeed = curSpeed;
+                out.diagFollowMs = 0u;
+            }
+        }
+        m_prevGripHeld = gripHeld;
+
+        if (m_followActive) {
+            if (nowNs < m_followEndNs) {
+                const float elapsedSec = static_cast<float>(nowNs - m_followStartNs) * 1e-9f;
+                for (int i = 0; i < 3; ++i) {
+                    out.outPos[i] = m_followAnchorPos[i] + m_releaseVel[i] * elapsedSec;
+                    linVel[i] = m_releaseVel[i];
+                }
+                out.holdGripDuringFollowThrough = true;
+                out.assistActive = true;
+            } else {
+                const float fullFollowSec = static_cast<float>(kFollowThroughNs) * 1e-9f;
+                for (int i = 0; i < 3; ++i) {
+                    m_recoverStartPos[i] = m_followAnchorPos[i] + m_releaseVel[i] * fullFollowSec;
+                }
+                m_followActive = false;
+                m_recoverActive = true;
+                m_recoverStartNs = m_followEndNs;
+                m_recoverEndNs = m_followEndNs + kRecoverBlendNs;
+                out.holdGripDuringFollowThrough = false;
+            }
+        }
+
+        if (m_recoverActive) {
+            if (nowNs < m_recoverEndNs) {
+                const float u = std::clamp(
+                    static_cast<float>(nowNs - m_recoverStartNs) / static_cast<float>(kRecoverBlendNs),
+                    0.0f, 1.0f);
+                const float s = u * u * (3.0f - 2.0f * u);
+                for (int i = 0; i < 3; ++i) {
+                    out.outPos[i] = m_recoverStartPos[i] + (rawPos[i] - m_recoverStartPos[i]) * s;
+                }
+                out.assistActive = true;
+            } else {
+                m_recoverActive = false;
+            }
+        }
+
+        if (!gripHeld && !m_followActive && m_releaseHoldUntilNs != 0ULL) {
+            if (nowNs <= m_releaseHoldUntilNs) {
+                if (vec3_len(m_releaseVel) > vec3_len(linVel)) {
+                    for (int i = 0; i < 3; ++i) linVel[i] = m_releaseVel[i];
+                }
+                out.assistActive = true;
+            } else {
+                m_releaseHoldUntilNs = 0ULL;
+            }
+        }
+
+        clamp_vec3(linVel, kMaxLinearSpeed);
+        clamp_vec3(angVel, kMaxAngularSpeed);
+        for (int i = 0; i < 3; ++i) {
+            out.outLinVel[i] = linVel[i];
+            out.outAngVel[i] = angVel[i];
+        }
+    }
+
+    void push_and_estimate(
+        uint64_t tsNs,
+        const float pos[3],
+        const VrQuat& quat,
+        bool gripHeld,
+        float outLinVel[3],
+        float outAngVel[3]) noexcept {
+        ThrowAssistOutput out{};
+        step_with_throw_assist(tsNs, tsNs, pos, quat, gripHeld, out);
+        for (int i = 0; i < 3; ++i) {
+            outLinVel[i] = out.outLinVel[i];
+            outAngVel[i] = out.outAngVel[i];
+        }
+    }
+
+private:
+    struct Sample {
+        uint64_t tsNs = 0ULL;
+        float    pos[3]{ 0.0f, 0.0f, 0.0f };
+        VrQuat   quat{ 0.0f, 0.0f, 0.0f, 1.0f };
+        bool     gripHeld = false;
+        float    linVel[3]{ 0.0f, 0.0f, 0.0f };
+        float    speed = 0.0f;
+    };
+
+    static float vec3_len(const float v[3]) noexcept {
+        return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    }
+
+    static void clamp_vec3(float v[3], float maxMag) noexcept {
+        const float m = vec3_len(v);
+        if (!std::isfinite(m)) {
+            v[0] = v[1] = v[2] = 0.0f;
+            return;
+        }
+        if (m > maxMag && m > 1e-6f) {
+            const float s = maxMag / m;
+            v[0] *= s; v[1] *= s; v[2] *= s;
+        }
+    }
+
+    Sample   m_samples[kCapacity]{};
+    size_t   m_count = 0u;
+    size_t   m_head = 0u;
+    uint64_t m_lastMovedNs = 0ULL;
+    uint64_t m_lastClockNs = 0ULL;
+    bool     m_prevGripHeld = false;
+    uint64_t m_releaseHoldUntilNs = 0ULL;
+    bool     m_followActive = false;
+    uint64_t m_followStartNs = 0ULL;
+    uint64_t m_followEndNs = 0ULL;
+    float    m_followAnchorPos[3]{ 0.0f, 0.0f, 0.0f };
+    bool     m_recoverActive = false;
+    uint64_t m_recoverStartNs = 0ULL;
+    uint64_t m_recoverEndNs = 0ULL;
+    float    m_recoverStartPos[3]{ 0.0f, 0.0f, 0.0f };
+    float    m_releaseVel[3]{ 0.0f, 0.0f, 0.0f };
+    float    m_lastLinVel[3]{ 0.0f, 0.0f, 0.0f };
+    float    m_lastAngVel[3]{ 0.0f, 0.0f, 0.0f };
+};
+
+enum class VrChatHandGesture : uint8_t {
+    None = 0,
+    Fist = 1,
+    OpenHand = 2,
+    Point = 3,
+    Victory = 4,
+    RockNRoll = 5,
+    Handgun = 6,
+    ThumbsUp = 7,
+};
+
+inline VrHandFingerAngles vr_make_chat_gesture_finger_angles(VrChatHandGesture g) noexcept {
+    VrHandFingerAngles a = vr_make_neutral_finger_angles();
+    auto setFinger = [&](int f, float c0, float c1, float c2, float sp = 0.0f) noexcept {
+        a.curlDeg[f][0] = c0;
+        a.curlDeg[f][1] = c1;
+        a.curlDeg[f][2] = c2;
+        a.splayDeg[f] = sp;
+    };
+    auto curlClosed = [&](int f) noexcept { setFinger(f, 82.0f, 92.0f, 68.0f, 0.0f); };
+    auto extendOpen = [&](int f, float sp = 0.0f) noexcept { setFinger(f, 0.0f, 2.0f, 2.0f, sp); };
+    auto curlThumbClosed = [&]() noexcept {
+        a.thumbTuckDeg = 32.0f;
+        a.thumbOpposeDeg = 34.0f;
+        a.thumbCurl1Deg = 42.0f;
+        a.thumbCurl2Deg = 48.0f;
+    };
+    auto extendThumbOpen = [&]() noexcept {
+        a.thumbTuckDeg = -8.0f;
+        a.thumbOpposeDeg = -5.0f;
+        a.thumbCurl1Deg = 0.0f;
+        a.thumbCurl2Deg = 0.0f;
+    };
+
+    switch (g) {
+    case VrChatHandGesture::Fist:
+        curlThumbClosed();
+        for (int f = 0; f < 4; ++f) curlClosed(f);
+        break;
+    case VrChatHandGesture::OpenHand:
+        extendThumbOpen();
+        extendOpen(0, 10.0f);
+        extendOpen(1, 3.0f);
+        extendOpen(2, -3.0f);
+        extendOpen(3, -10.0f);
+        break;
+    case VrChatHandGesture::Point:
+        curlThumbClosed();
+        extendOpen(0);
+        curlClosed(1);
+        curlClosed(2);
+        curlClosed(3);
+        break;
+    case VrChatHandGesture::Victory:
+        curlThumbClosed();
+        extendOpen(0, 12.0f);
+        extendOpen(1, -10.0f);
+        curlClosed(2);
+        curlClosed(3);
+        break;
+    case VrChatHandGesture::RockNRoll:
+        curlThumbClosed();
+        extendOpen(0, 6.0f);
+        curlClosed(1);
+        curlClosed(2);
+        extendOpen(3, -6.0f);
+        break;
+    case VrChatHandGesture::Handgun:
+        extendThumbOpen();
+        extendOpen(0);
+        curlClosed(1);
+        curlClosed(2);
+        curlClosed(3);
+        break;
+    case VrChatHandGesture::ThumbsUp:
+        extendThumbOpen();
+        for (int f = 0; f < 4; ++f) curlClosed(f);
+        break;
+    case VrChatHandGesture::None:
+    default:
+        break;
+    }
+    return a;
+}
+
+inline void vr_apply_chat_gesture_to_controller(VrControllerState& ctrl, VrChatHandGesture g) noexcept {
+    if (g == VrChatHandGesture::None) return;
+    ctrl.fingerAngles = vr_make_chat_gesture_finger_angles(g);
+    ctrl.bonesValid |= kVrBoneFlagFingerAngles;
+    ctrl.buttonsMask |= kVrBtnTouchValid;
+    // Capacitive touch + light analog curl hints (never force Click bits so pickups/menus are not hijacked).
+    switch (g) {
+    case VrChatHandGesture::Fist:
+        ctrl.buttonsMask |= (kVrBtnThumbTouch | kVrBtnTriggerTouch | kVrBtnGripTouch);
+        ctrl.triggerVal = std::max(ctrl.triggerVal, 0.78f);
+        ctrl.gripVal = std::max(ctrl.gripVal, 0.65f);
+        break;
+    case VrChatHandGesture::OpenHand:
+        ctrl.buttonsMask &= ~(kVrBtnThumbTouch | kVrBtnTriggerTouch | kVrBtnGripTouch);
+        break;
+    case VrChatHandGesture::Point:
+        ctrl.buttonsMask |= (kVrBtnThumbTouch | kVrBtnGripTouch);
+        ctrl.buttonsMask &= ~kVrBtnTriggerTouch;
+        ctrl.gripVal = std::max(ctrl.gripVal, 0.62f);
+        break;
+    case VrChatHandGesture::Victory:
+        ctrl.buttonsMask |= kVrBtnThumbTouch;
+        ctrl.buttonsMask &= ~(kVrBtnTriggerTouch | kVrBtnGripTouch);
+        break;
+    case VrChatHandGesture::RockNRoll:
+        ctrl.buttonsMask |= (kVrBtnThumbTouch | kVrBtnGripTouch);
+        ctrl.buttonsMask &= ~kVrBtnTriggerTouch;
+        ctrl.gripVal = std::max(ctrl.gripVal, 0.45f);
+        break;
+    case VrChatHandGesture::Handgun:
+        ctrl.buttonsMask |= kVrBtnGripTouch;
+        ctrl.buttonsMask &= ~(kVrBtnThumbTouch | kVrBtnTriggerTouch);
+        ctrl.gripVal = std::max(ctrl.gripVal, 0.62f);
+        break;
+    case VrChatHandGesture::ThumbsUp:
+        ctrl.buttonsMask |= (kVrBtnTriggerTouch | kVrBtnGripTouch);
+        ctrl.buttonsMask &= ~kVrBtnThumbTouch;
+        ctrl.triggerVal = std::max(ctrl.triggerVal, 0.65f);
+        ctrl.gripVal = std::max(ctrl.gripVal, 0.62f);
+        break;
+    case VrChatHandGesture::None:
+    default:
+        break;
+    }
+}
+
+inline std::string vr_utf8_truncate_chatbox(
+    const std::string& utf8,
+    size_t maxChars = 144u,
+    size_t maxLines = 9u) {
+    if (utf8.empty() || maxChars == 0u || maxLines == 0u) return {};
+    std::string out;
+    out.reserve(std::min(utf8.size(), maxChars * 4u));
+    size_t chars = 0u;
+    size_t lines = 1u;
+    size_t i = 0u;
+    while (i < utf8.size() && chars < maxChars) {
+        const unsigned char b = static_cast<unsigned char>(utf8[i]);
+        size_t cpLen = 1u;
+        if ((b & 0x80u) == 0x00u) cpLen = 1u;
+        else if ((b & 0xE0u) == 0xC0u) cpLen = 2u;
+        else if ((b & 0xF0u) == 0xE0u) cpLen = 3u;
+        else if ((b & 0xF8u) == 0xF0u) cpLen = 4u;
+        if (i + cpLen > utf8.size()) break;
+        if (b == '\r') {
+            ++i;
+            continue;
+        }
+        if (b == '\n') {
+            if (lines >= maxLines) break;
+            ++lines;
+        }
+        out.append(utf8, i, cpLen);
+        i += cpLen;
+        ++chars;
+    }
+    return out;
+}
+
+inline void vr_osc_append_padded_string(std::vector<uint8_t>& buf, const std::string& s) {
+    buf.insert(buf.end(), s.begin(), s.end());
+    buf.push_back(0u);
+    while ((buf.size() & 3u) != 0u) {
+        buf.push_back(0u);
+    }
+}
+
+inline std::vector<uint8_t> vr_build_osc_chatbox_input_packet(
+    const std::string& text,
+    bool immediate,
+    bool notifySound = true) {
+    const std::string safeText = vr_utf8_truncate_chatbox(text, 144u, 9u);
+    std::vector<uint8_t> pkt;
+    pkt.reserve(32u + safeText.size());
+    vr_osc_append_padded_string(pkt, "/chatbox/input");
+    std::string tags = ",s";
+    tags.push_back(immediate ? 'T' : 'F');
+    tags.push_back(notifySound ? 'T' : 'F');
+    vr_osc_append_padded_string(pkt, tags);
+    vr_osc_append_padded_string(pkt, safeText);
+    return pkt;
+}
+
+inline std::vector<uint8_t> vr_build_osc_chatbox_typing_packet(bool typing) {
+    std::vector<uint8_t> pkt;
+    pkt.reserve(24u);
+    vr_osc_append_padded_string(pkt, "/chatbox/typing");
+    vr_osc_append_padded_string(pkt, typing ? ",T" : ",F");
+    return pkt;
 }
 
 class VrShmWriter {

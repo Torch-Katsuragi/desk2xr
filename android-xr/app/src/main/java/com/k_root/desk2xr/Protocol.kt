@@ -2295,6 +2295,102 @@ object Desk2XRProtocol {
         }
     }
 
+    fun sendHostVrChatbox(
+        ip: String,
+        port: Int,
+        token: String,
+        text: String,
+        immediate: Boolean = true,
+        notify: Boolean = true,
+    ): Boolean {
+        if (ip.isEmpty() || port <= 0 || token.isEmpty()) return false
+        val url = URL("http://$ip:$port/api/vr/chatbox")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 3000
+            readTimeout = 4000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("text", text)
+                put("immediate", immediate)
+                put("notify", notify)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun setHostVrChatboxTyping(
+        ip: String,
+        port: Int,
+        token: String,
+        typing: Boolean,
+    ): Boolean {
+        if (ip.isEmpty() || port <= 0 || token.isEmpty()) return false
+        val url = URL("http://$ip:$port/api/vr/chatbox")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 2000
+            readTimeout = 3000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("typing", typing)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun sendHostVrTypeText(
+        ip: String,
+        port: Int,
+        token: String,
+        text: String,
+        pressEnter: Boolean = false,
+    ): Boolean {
+        if (ip.isEmpty() || port <= 0 || token.isEmpty() || text.isEmpty()) return false
+        val url = URL("http://$ip:$port/api/vr/type_text")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 3000
+            readTimeout = 4000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("text", text)
+                put("press_enter", pressEnter)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     fun launchHostVr(
         ip: String,
         port: Int,

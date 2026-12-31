@@ -1355,9 +1355,9 @@ internal class LauncherControlCenterView(
                     if (!FullSpaceSessionController.isPcvrSessionActive()) {
                         if (ja) "VR停止中" else "VR stopped"
                     } else if (FullSpaceSessionController.isVrTextModeForControlCenter()) {
-                        if (ja) "文字入力モード — タップで操作モードへ" else "Type mode — tap for Move mode"
+                        if (ja) "文字入力モード — タップ/F2で閉じる" else "Type mode — tap/F2 to close"
                     } else {
-                        if (ja) "操作モード — タップで文字入力モードへ" else "Move mode — tap for Type mode"
+                        if (ja) "操作モード — タップ/F2で多言語入力欄" else "Move mode — tap/F2 for text input bar"
                     }
                 },
             )

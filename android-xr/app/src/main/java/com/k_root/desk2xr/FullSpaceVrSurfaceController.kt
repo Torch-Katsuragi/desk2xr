@@ -204,28 +204,7 @@ internal object FullSpaceVrSurfaceController {
         poseBridge?.sendVrMouseWheel(wheelSteps)
     }
 
-    fun androidKeyCodeToWinVk(keyCode: Int): Int = when (keyCode) {
-        KeyEvent.KEYCODE_W -> 0x57
-        KeyEvent.KEYCODE_A -> 0x41
-        KeyEvent.KEYCODE_S -> 0x53
-        KeyEvent.KEYCODE_D -> 0x44
-        KeyEvent.KEYCODE_Q -> 0x51
-        KeyEvent.KEYCODE_E -> 0x45
-        KeyEvent.KEYCODE_R -> 0x52
-        KeyEvent.KEYCODE_C -> 0x43
-        KeyEvent.KEYCODE_Z -> 0x5A
-        KeyEvent.KEYCODE_M -> 0x4D
-        KeyEvent.KEYCODE_V -> 0x56
-        KeyEvent.KEYCODE_SPACE -> 0x20
-        KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
-        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1
-        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
-        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
-        KeyEvent.KEYCODE_ESCAPE -> 0x1B
-        KeyEvent.KEYCODE_TAB -> 0x09
-        KeyEvent.KEYCODE_ENTER -> 0x0D
-        else -> 0
-    }
+    fun androidKeyCodeToWinVk(keyCode: Int): Int = VrKeyMap.androidKeyCodeToWinVk(keyCode)
 
     fun start(
         session: Session,
