@@ -1,13 +1,10 @@
 # Built-in Tailscale Remote Access & Public Wi-Fi Guide
-# 内蔵 Tailscale リモート接続と公衆 Wi-Fi / DERP 挙動ガイド
 
 Desk2XR includes optional, zero-VPN built-in Tailscale (`tsnet`, BSD-3-Clause) support across all four supported platforms (Windows Host, macOS Host, Ubuntu Linux Host, and Android XR client) so you can stream remotely even when neither device has the OS-wide Tailscale app installed.
 
-Desk2XR は Windows・macOS・Ubuntu Linux の各ホストおよび Android XR クライアントの 4 OS すべてに、OS 側 Tailscale アプリ不要・VPN 権限不要の内蔵 Tailscale（`tsnet`, BSD-3-Clause）を備えています。
-
 ---
 
-## 1. Architecture Overview / アーキテクチャ概要
+## 1. Architecture Overview
 
 | Layer | Component | Transport / Notes |
 | --- | --- | --- |
@@ -18,16 +15,13 @@ Desk2XR は Windows・macOS・Ubuntu Linux の各ホストおよび Android XR �
 | Android XR embedded lib | `tsbridge/cmd/android-jni/` + `EmbeddedTailscaleManager.kt` + `Desk2XRNet.kt` | 16 KB page-aligned `libdesk2xr_tsnet.so` (`arm64-v8a`) running completely in userspace (`gVisor netstack`) with zero `VpnService` permission and zero VPN slot conflict; exposes localhost authenticated SOCKS5, HTTP gateway, and UDP relay sockets |
 | Staging scripts | `scripts/Stage-TsBridge.ps1` / `scripts/stage_tsbridge.sh` | Cross-compiles slimmed Go binaries (`-trimpath -ldflags="-s -w"` + expanded `ts_omit_*` tags including `ts_omit_logtail`) and bundles `NOTICE.txt` |
 
-### OS Tailscale Coexistence / OS 側 Tailscale との自動共存
+### OS Tailscale Coexistence
 
 - All hosts (Windows, macOS, Linux) and Android XR automatically detect if OS-level Tailscale is already active (an UP interface carrying a `100.64.0.0/10` CGNAT address).
 - When OS Tailscale is running, Desk2XR yields immediately to the OS route (`mode: "os_tailscale"` / `OS_ACTIVE`) for zero double-encapsulation overhead.
 - When OS Tailscale is absent or stopped, Desk2XR uses its built-in `tsnet` node seamlessly.
 
-- Windows・macOS・Linux ホストおよび Android XR のいずれも、OS 側の Tailscale（`100.64.0.0/10` が UP のインターフェース）が稼働中の場合は自動的に OS 側ルートへ譲り、二重カプセル化を防ぎます。
-- OS 側が未導入・停止している場合のみ、内蔵 `tsnet` ノードで接続します。
-
-### One-Time Sign-In & Persistence / 初回ログインと永続化
+### One-Time Sign-In & Persistence
 
 - Sign in once from Settings (`PC Connection -> Tailscale Remote Access`) on Android XR or from the host tray / menu bar / GTK4 companion UI / API (`/api/tailscale/config`).
 - Node credentials are stored locally:
@@ -39,7 +33,7 @@ Desk2XR は Windows・macOS・Ubuntu Linux の各ホストおよび Android XR �
 - Pairing QR codes include both local LAN (`192.168.x.x`) and Tailscale (`100.x.y.z`) addresses when available.
 - Cold startup note: when reconnecting from persisted state on a new network, `tsnet` typically takes 4–15 seconds (bootstrap DNS + control-plane registration + netmap sync) before peers appear online.
 
-### Binary Size Pruning / バイナリサイズ最適化
+### Binary Size Pruning
 
 `scripts/Stage-TsBridge.ps1` and `scripts/stage_tsbridge.sh` build with an expanded `ts_omit_*` tag set (omitting unused CLI, cloud, SSH, Serve, Taildrop, Drive, WebClient, and `logtail` telemetry packages) while preserving `netstack`, NAT traversal, port mapping, DNS, caching, and Android `netmon` support:
 
@@ -51,28 +45,26 @@ Desk2XR は Windows・macOS・Ubuntu Linux の各ホストおよび Android XR �
 
 ---
 
-## 2. Public Wi-Fi, CGNAT & DERP Relay Limitations / 公衆 Wi-Fi・CGNAT・DERP リレーにおける根本的な制約
+## 2. Public Wi-Fi, CGNAT & DERP Relay Limitations
 
 Real-world testing on public Wi-Fi hotspots (captive-portal / shared AP networks) exposed structural behaviors that affect any remote streaming protocol built on WireGuard/Tailscale:
 
-公衆 Wi-Fi（共有アクセスポイント・キャプティブポータル環境）での実機検証により、以下のネットワーク層に起因する根本的な挙動が確認されています。
-
-### A. Aggressive UDP NAT Expiry & UDP Blocking / UDP NAT タイムアウトと遮断
+### A. Aggressive UDP NAT Expiry & UDP Blocking
 - Many public Wi-Fi gateways expire idle UDP mappings after ~20–30 seconds or block direct peer-to-peer UDP hole punching altogether (symmetric NAT / AP client isolation).
 - Tailscale automatically falls back from direct P2P UDP to a DERP relay over TCP `443`.
 - While functional for desktop work, TCP-443 DERP adds relay latency, jitter, and TCP-over-TCP head-of-line blocking compared to direct WireGuard UDP.
 
-### B. Multi-WAN / Captive Gateway DERP Home-Region Flapping / DERP ホームリージョン切替の揺らぎ
+### B. Multi-WAN / Captive Gateway DERP Home-Region Flapping
 - Observed on real public Wi-Fi: during active streaming, the gateway briefly changed outbound UDP reachability (`udp=true -> false -> true`), causing `tsnet` to re-probe and switch DERP regions (for example `#7 -> #3 -> #5` and reconnecting the primary DERP socket).
 - During that 3–10 second control/relay transition, brand-new TCP dials (`fetchSources`, `pingHost`, or secondary `/input` socket opens) can hit `context deadline exceeded` or `SocketTimeoutException` even though the peer itself is still online on the tailnet.
 - Note that simultaneous USB-wired connections (`adb reverse` over `127.0.0.1`) remain completely unaffected during Wi-Fi/DERP flaps.
 
-### C. Cold-Start Bootstrap DNS Latency / 初回ブートストラップ DNS 遅延
+### C. Cold-Start Bootstrap DNS Latency
 - On networks where public DNS is slow or filtered, `tsnet` falls back to its built-in DERP bootstrap DNS before completing `RegisterReq`, adding several seconds on cold app launch.
 
 ---
 
-## 3. Built-in Mitigations in Desk2XR / Desk2XR 側の緩和策
+## 3. Built-in Mitigations in Desk2XR
 
 - **Tailscale/WAN-aware Adaptive Bitrate (ABR)**: Loopback sidecar headers carry the real `100.x.y.z` peer IP on Windows, macOS, and Linux so hosts properly engage Tailscale direct vs. WAN relay ABR tiers instead of misclassifying remote clients as USB wired.
 - **Deduplicated & USB-First Discovery**: `HostDiscovery` probes USB loopback first so USB-connected hosts never waste DERP dials on themselves, skips dialing Tailscale addresses while the embedded node is still in `NoState`/`STARTING`, skips peers already reported offline in the netmap, and deduplicates `SavedHost` addresses against `EmbeddedTailscaleManager.onlinePeerIps()`.
@@ -86,7 +78,7 @@ Real-world testing on public Wi-Fi hotspots (captive-portal / shared AP networks
 
 ---
 
-## 4. Recommendations for Best Remote Performance / 快適なリモート接続の推奨環境
+## 4. Recommendations for Best Remote Performance
 
 1. **Prefer a 5 GHz mobile hotspot or private Wi-Fi** over shared public Wi-Fi whenever possible — mobile hotspots typically avoid aggressive DERP flapping and shared AP congestion.
 2. **Allow UDP port mapping on the home router** (UPnP / NAT-PMP / standard outbound UDP `41641`) so peers establish direct WireGuard P2P instead of TCP-443 DERP relay.
