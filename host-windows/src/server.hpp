@@ -1624,6 +1624,7 @@ private:
                 }
             }
             if (!targetHwnd) {
+                DESK2XR_LOG_INFO("[stream] 404 window_not_found id=%s (%s)", id.c_str(), clientIp.c_str());
                 send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"window_not_found\"}");
                 return;
             }
@@ -1818,6 +1819,7 @@ private:
                         refreshShellState(shellMonRect, targetHmon);
                     }
                     if (!shellState.hasActiveFlyout) {
+                        DESK2XR_LOG_INFO("[stream] 404 flyout_not_open (%s)", clientIp.c_str());
                         send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"flyout_not_open\"}");
                         return;
                     }

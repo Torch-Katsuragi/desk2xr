@@ -769,6 +769,31 @@ inline bool is_security_or_lock_ui_window(HWND hwnd, const std::string& procName
     return false;
 }
 
+inline bool is_transient_or_invisible_window_style(
+    LONG_PTR exStyle,
+    bool hasLayeredAlpha,
+    BYTE layeredAlpha
+) {
+    if ((exStyle & WS_EX_NOACTIVATE) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) {
+        return true;
+    }
+    if ((exStyle & WS_EX_LAYERED) != 0 && hasLayeredAlpha && layeredAlpha == 0) {
+        return true;
+    }
+    return false;
+}
+
+inline bool is_other_desk2xr_host_process_window(
+    DWORD selfPid,
+    DWORD windowPid,
+    const std::string& procName
+) {
+    if (selfPid == 0 || windowPid == 0 || windowPid == selfPid) {
+        return false;
+    }
+    return ascii_lower_copy(procName) == "desk2xr-host.exe";
+}
+
 inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentProcessId()) {
     std::vector<WindowSource> list;
     struct Ctx {
@@ -788,6 +813,20 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
 
         LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return TRUE;
+
+        bool hasLayeredAlpha = false;
+        BYTE layeredAlpha = 255;
+        if ((exStyle & WS_EX_LAYERED) != 0) {
+            COLORREF lwaKey = 0;
+            DWORD lwaFlags = 0;
+            if (GetLayeredWindowAttributes(hwnd, &lwaKey, &layeredAlpha, &lwaFlags) &&
+                (lwaFlags & LWA_ALPHA) != 0) {
+                hasLayeredAlpha = true;
+            }
+        }
+        if (is_transient_or_invisible_window_style(exStyle, hasLayeredAlpha, layeredAlpha)) {
+            return TRUE;
+        }
 
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
@@ -821,6 +860,9 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
             return TRUE;
         }
         std::string procName = get_process_basename(hwnd);
+        if (is_other_desk2xr_host_process_window(c->selfPid, pid, procName)) {
+            return TRUE;
+        }
         if (is_security_or_lock_ui_window(hwnd, procName)) {
             return TRUE;
         }

@@ -268,6 +268,8 @@ open class LauncherActivity : AppCompatActivity() {
     internal var postUnlockSetupInFlightHostKey: String = ""
     internal val knownAppWindowStatesByHost = HashMap<String, Map<String, Boolean>>()
     internal val knownForegroundWindowIdByHost = HashMap<String, String>()
+    internal val pendingTransientNewWindowFirstSeenByHost = HashMap<String, MutableMap<String, Long>>()
+    internal val pendingTransientAutoPopJobsByHost = HashMap<String, Job>()
     internal val bgWindowSyncInFlightHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal var suppressAppsAutoPopDepth: Int = 0
 
@@ -1176,6 +1178,9 @@ open class LauncherActivity : AppCompatActivity() {
         telemetryRefreshHandler.removeCallbacks(hsmMinSizeClampRunnable)
         shellAutoOpenJob?.cancel()
         shellAutoOpenJob = null
+        pendingTransientAutoPopJobsByHost.values.forEach { it.cancel() }
+        pendingTransientAutoPopJobsByHost.clear()
+        pendingTransientNewWindowFirstSeenByHost.clear()
         if (::embeddedTaskbarDock.isInitialized) {
             embeddedTaskbarDock.stopSession()
         }

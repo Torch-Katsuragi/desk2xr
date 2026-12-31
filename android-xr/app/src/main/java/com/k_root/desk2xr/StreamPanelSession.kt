@@ -2402,16 +2402,17 @@ class StreamPanelSession(
             }
             isClickable = false
             isFocusable = false
-            visibility = if (isEmbeddedDockSession || isEphemeralFlyoutStream) View.GONE else View.VISIBLE
+            visibility = if (isEmbeddedDockSession || isEphemeralFlyoutStream || srcType == "window") View.GONE else View.VISIBLE
         }
         streamWaitBanner = waitBanner
         rootFrame.addView(waitBanner)
-        if (isEphemeralFlyoutStream) {
+        if (isEphemeralFlyoutStream || srcType == "window") {
+            val bannerDelayMs = if (isEphemeralFlyoutStream) 420L else AutoPopFilterPolicy.STREAM_WAIT_BANNER_DELAY_MS
             mainHandler.postDelayed({
                 if (!stopFlag.get() && !isFinishing && !isDestroyed && !hasRenderedFirstFrame.get()) {
                     streamWaitBanner?.visibility = View.VISIBLE
                 }
-            }, 420L)
+            }, bannerDelayMs)
         }
 
         if (placementOverlayActive) {

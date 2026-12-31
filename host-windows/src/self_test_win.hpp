@@ -7138,6 +7138,39 @@ inline int run_self_test() {
                     lgtW, lgtH, stdW, stdH, natW, natH, pfStdW, pfStdH, pfNatW, pfNatH);
     }
 
+    {
+        const bool normalOk = !is_transient_or_invisible_window_style(0, false, 255);
+        const bool noActivateHidden = is_transient_or_invisible_window_style(WS_EX_NOACTIVATE, false, 255);
+        const bool noActivateAppShown = !is_transient_or_invisible_window_style(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, false, 255);
+        const bool layeredZeroHidden = is_transient_or_invisible_window_style(WS_EX_LAYERED, true, 0);
+        const bool updateLayeredKept = !is_transient_or_invisible_window_style(WS_EX_LAYERED, false, 0);
+
+        const RECT trayRc{ 0, 1032, 1920, 1080 };
+        const RECT midRc{ 800, 400, 1000, 600 };
+        const RECT nearTrayRc{ 1700, 820, 1900, 1030 };
+        const bool explorerMidOk = shell_taskbar_detail::is_win32_menu_near_taskbar(midRc, trayRc, "explorer.exe");
+        const bool steamTrayOk = shell_taskbar_detail::is_win32_menu_near_taskbar(nearTrayRc, trayRc, "steam.exe");
+        const bool notepadMidBlocked = !shell_taskbar_detail::is_win32_menu_near_taskbar(midRc, trayRc, "notepad.exe");
+        const bool otherHostOk =
+            is_other_desk2xr_host_process_window(100, 200, "desk2xr-host.exe") &&
+            is_other_desk2xr_host_process_window(100, 200, "Desk2XR-Host.EXE") &&
+            !is_other_desk2xr_host_process_window(100, 100, "desk2xr-host.exe") &&
+            !is_other_desk2xr_host_process_window(0, 200, "desk2xr-host.exe") &&
+            !is_other_desk2xr_host_process_window(100, 200, "chrome.exe");
+
+        if (!normalOk || !noActivateHidden || !noActivateAppShown || !layeredZeroHidden || !updateLayeredKept ||
+            !explorerMidOk || !steamTrayOk || !notepadMidBlocked || !otherHostOk) {
+            std::fprintf(stderr,
+                "FAIL [TransientGhostWindowFilter]: style=%d,%d,%d,%d,%d menu=%d,%d,%d otherHost=%d\n",
+                normalOk ? 1 : 0, noActivateHidden ? 1 : 0, noActivateAppShown ? 1 : 0,
+                layeredZeroHidden ? 1 : 0, updateLayeredKept ? 1 : 0,
+                explorerMidOk ? 1 : 0, steamTrayOk ? 1 : 0, notepadMidBlocked ? 1 : 0,
+                otherHostOk ? 1 : 0);
+            return 129;
+        }
+        std::printf("PASS [TransientGhostWindowFilter]: 5 style cases, 3 #32768 taskbar-proximity cases, and 5 other-PID host cases verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

@@ -140,6 +140,10 @@ inline std::vector<int> parse_semver_parts(const std::string& raw) {
     return parts;
 }
 
+inline std::wstring build_self_update_installer_args() {
+    return L"/SILENT /SUPPRESSMSGBOXES /NORESTART /DESK2XR_SELF_UPDATE=1";
+}
+
 inline int compare_semver_n(const std::string& a, const std::string& b, size_t maxParts = 0) {
     auto va = parse_semver_parts(a);
     auto vb = parse_semver_parts(b);
@@ -1292,7 +1296,7 @@ private:
         // Always perform an admin install so Desk2XRHostService is registered and binary-matched.
         bool userOnly = false;
         write_preserve_topology_flag();
-        std::wstring args = L"/SILENT /NORESTART /DESK2XR_SELF_UPDATE=1";
+        std::wstring args = build_self_update_installer_args();
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -1454,6 +1458,14 @@ inline bool test_updater_self_tests() {
 
     s5.host_arch = "arm64";
     if (s5.to_json_fields().find("\"host_arch\":\"arm64\"") == std::string::npos) {
+        return false;
+    }
+
+    const std::wstring instArgs = build_self_update_installer_args();
+    if (instArgs.find(L"/SILENT") == std::wstring::npos ||
+        instArgs.find(L"/SUPPRESSMSGBOXES") == std::wstring::npos ||
+        instArgs.find(L"/NORESTART") == std::wstring::npos ||
+        instArgs.find(L"/DESK2XR_SELF_UPDATE=1") == std::wstring::npos) {
         return false;
     }
 

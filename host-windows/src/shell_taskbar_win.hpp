@@ -390,6 +390,28 @@ inline bool is_allowed_shell_flyout_window_process(const wchar_t* clsName, const
     return true;
 }
 
+inline bool is_win32_menu_near_taskbar(
+    const RECT& menuRc,
+    const RECT& trayRc,
+    const std::string& lowerProc,
+    LONG marginPx = 220
+) {
+    if (lowerProc == "explorer.exe" || is_allowed_shell_core_process(lowerProc)) {
+        return true;
+    }
+    if (trayRc.right <= trayRc.left || trayRc.bottom <= trayRc.top) {
+        return false;
+    }
+    const RECT expandedTray{
+        trayRc.left - marginPx,
+        trayRc.top - marginPx,
+        trayRc.right + marginPx,
+        trayRc.bottom + marginPx
+    };
+    RECT inter{};
+    return intersect_rect_nonempty(menuRc, expandedTray, inter);
+}
+
 inline bool is_taskbar_aligned_left() {
     DWORD val = 1;
     DWORD cb = sizeof(val);
@@ -1685,7 +1707,7 @@ inline ShellTaskbarRegionState collect_shell_taskbar_regions(
             }
             const LONG iw = clipped.right - clipped.left;
             const LONG ih = clipped.bottom - clipped.top;
-            if (iw < 28 || ih < 20) {
+            if (iw < 64 || ih < 48) {
                 continue;
             }
 
@@ -1735,6 +1757,10 @@ inline ShellTaskbarRegionState collect_shell_taskbar_regions(
                     // Never fall back to raw bounds on unverified transient XAML popups/islands.
                     continue;
                 }
+            }
+
+            if (isWin32Menu && !shell_taskbar_detail::is_win32_menu_near_taskbar(clipped, trayRect, lowerProc)) {
+                continue;
             }
 
             if (isWin32Menu) {

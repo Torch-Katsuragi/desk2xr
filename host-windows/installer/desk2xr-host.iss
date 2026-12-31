@@ -407,10 +407,10 @@ Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; DestName: "desk2xr-host.e
 Source: "..\build\desk2xr-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 #if FileExists("..\build\desk2xr-vcam-arm64.dll")
-Source: "..\build\desk2xr-vcam-arm64.dll"; DestDir: "{app}"; DestName: "desk2xr-vcam.dll"; Flags: ignoreversion; Check: IsArm64
-Source: "..\build\desk2xr-vcam.dll"; DestDir: "{app}"; DestName: "desk2xr-vcam.dll"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\build\desk2xr-vcam-arm64.dll"; DestDir: "{app}"; DestName: "desk2xr-vcam.dll"; Flags: ignoreversion restartreplace; Check: IsArm64 and ShouldInstallVcamDll
+Source: "..\build\desk2xr-vcam.dll"; DestDir: "{app}"; DestName: "desk2xr-vcam.dll"; Flags: ignoreversion restartreplace; Check: (not IsArm64) and ShouldInstallVcamDll
 #else
-Source: "..\build\desk2xr-vcam.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\desk2xr-vcam.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace; Check: ShouldInstallVcamDll
 #endif
 Source: "..\build\adb\adb.exe"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
 Source: "..\build\adb\AdbWinApi.dll"; DestDir: "{app}\adb"; Flags: ignoreversion; Check: ShouldInstallBundledAdb
@@ -428,7 +428,7 @@ Source: "..\build\tsbridge\desk2xr-tsbridge.exe"; DestDir: "{app}\tsbridge"; Fla
 Source: "..\build\tsbridge\NOTICE.txt"; DestDir: "{app}\tsbridge"; Flags: ignoreversion; Check: ShouldInstallBundledTsBridge
 #endif
 #if FileExists("..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll")
-Source: "..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll"; DestDir: "{app}\vrdriver\desk2xr\bin\win64"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll"; DestDir: "{app}\vrdriver\desk2xr\bin\win64"; Flags: ignoreversion restartreplace; Check: (not IsArm64) and ShouldInstallVrDriverDll
 Source: "..\build\vrdriver\desk2xr\driver.vrdrivermanifest"; DestDir: "{app}\vrdriver\desk2xr"; Flags: ignoreversion; Check: not IsArm64
 Source: "..\build\vrdriver\desk2xr\resources\settings\default.vrsettings"; DestDir: "{app}\vrdriver\desk2xr\resources\settings"; Flags: ignoreversion; Check: not IsArm64
 Source: "..\build\vrdriver\desk2xr\resources\rendermodels\desk2xr_hand\desk2xr_hand.obj"; DestDir: "{app}\vrdriver\desk2xr\resources\rendermodels\desk2xr_hand"; Flags: ignoreversion; Check: not IsArm64
@@ -481,12 +481,16 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk
 var
   gUpdateBundledAdb: Boolean;
   gUpdateBundledTsBridge: Boolean;
+  gUpdateVcamDll: Boolean;
+  gUpdateVrDriverDll: Boolean;
   gInstallCompleted: Boolean;
 
 function InitializeSetup(): Boolean;
 begin
   gUpdateBundledAdb := True;
   gUpdateBundledTsBridge := True;
+  gUpdateVcamDll := True;
+  gUpdateVrDriverDll := True;
   gInstallCompleted := False;
   Result := True;
 end;
@@ -512,14 +516,57 @@ begin
   Result := gUpdateBundledTsBridge;
 end;
 
+function ShouldInstallVcamDll(): Boolean;
+begin
+  Result := gUpdateVcamDll;
+end;
+
+function ShouldInstallVrDriverDll(): Boolean;
+begin
+  Result := gUpdateVrDriverDll;
+end;
+
+procedure CleanupStaleOldBackups(const DirPath, Pattern: String);
+var
+  FindRec: TFindRec;
+begin
+  if FindFirst(AddBackslash(DirPath) + Pattern, FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+          DeleteFile(AddBackslash(DirPath) + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure TryRenameAsideLockedFile(const FilePath: String);
+var
+  BackupPath: String;
+begin
+  if FileExists(FilePath) then
+  begin
+    BackupPath := FilePath + '.old.' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+    RenameFile(FilePath, BackupPath);
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
   InstAdbPath: String;
   InstTsPath: String;
+  InstVcamPath: String;
+  InstVrDriverDir: String;
+  InstVrDriverPath: String;
 begin
   gUpdateBundledAdb := True;
   gUpdateBundledTsBridge := True;
+  gUpdateVcamDll := True;
+  gUpdateVrDriverDll := True;
   InstAdbPath := ExpandConstant('{app}\adb\adb.exe');
   if FileExists(InstAdbPath) and
      FileExists(ExpandConstant('{app}\adb\AdbWinApi.dll')) and
@@ -546,6 +593,39 @@ begin
     end;
   end;
 
+  CleanupStaleOldBackups(ExpandConstant('{app}'), 'desk2xr-vcam.dll.old.*');
+  InstVrDriverDir := ExpandConstant('{app}\vrdriver\desk2xr\bin\win64');
+  CleanupStaleOldBackups(InstVrDriverDir, 'driver_desk2xr.dll.old.*');
+
+  InstVcamPath := ExpandConstant('{app}\desk2xr-vcam.dll');
+  if FileExists(InstVcamPath) then
+  begin
+    try
+      ExtractTemporaryFile('desk2xr-vcam.dll');
+      if SameText(GetSHA256OfFile(InstVcamPath), GetSHA256OfFile(ExpandConstant('{tmp}\desk2xr-vcam.dll'))) then
+        gUpdateVcamDll := False;
+    except
+      gUpdateVcamDll := True;
+    end;
+  end;
+
+#if FileExists("..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll")
+  if not IsArm64 then
+  begin
+    InstVrDriverPath := AddBackslash(InstVrDriverDir) + 'driver_desk2xr.dll';
+    if FileExists(InstVrDriverPath) then
+    begin
+      try
+        ExtractTemporaryFile('driver_desk2xr.dll');
+        if SameText(GetSHA256OfFile(InstVrDriverPath), GetSHA256OfFile(ExpandConstant('{tmp}\driver_desk2xr.dll'))) then
+          gUpdateVrDriverDll := False;
+      except
+        gUpdateVrDriverDll := True;
+      end;
+    end;
+  end;
+#endif
+
   if gUpdateBundledAdb and FileExists(InstAdbPath) then
     Exec(InstAdbPath, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM desk2xr-tsbridge.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -556,6 +636,12 @@ begin
   Exec('taskkill.exe', '/IM desk2xr-host.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM Desk2XRHost.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('net.exe', 'stop FrameServer /y', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if gUpdateVcamDll then
+    TryRenameAsideLockedFile(InstVcamPath);
+#if FileExists("..\build\vrdriver\desk2xr\bin\win64\driver_desk2xr.dll")
+  if (not IsArm64) and gUpdateVrDriverDll then
+    TryRenameAsideLockedFile(InstVrDriverPath);
+#endif
   if (not IsSelfUpdateTopologyPreserveActive()) and FileExists(ExpandConstant('{app}\desk2xr-host.exe')) then
   begin
     if not ExecAsOriginalUser(ExpandConstant('{app}\desk2xr-host.exe'), '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
@@ -578,6 +664,13 @@ begin
       DeleteFile(ExpandConstant('{localappdata}\Desk2XRHost\self_update_preserve_topology.flag'));
       if not ExecAsOriginalUser(InstExe, '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
         Exec(InstExe, '--restore-displays', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if IsAdminInstallMode then
+      begin
+        Exec('sc.exe', 'start Desk2XRHostService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        Exec(InstExe, '--launch-user-host --minimized', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end
+      else
+        ExecAsOriginalUser(InstExe, '--minimized', '', SW_HIDE, ewNoWait, ResultCode);
     end;
   end;
 end;

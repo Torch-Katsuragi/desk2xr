@@ -1142,6 +1142,8 @@ internal fun LauncherActivity.handleAppsModeNewWindowsAutoPop(
     knownForegroundWindowIdByHost[hostKey] = fgWindow?.id.orEmpty()
 
     if (prevMap == null || suppressAppsAutoPopDepth > 0 || isBusyTopology) {
+        pendingTransientAutoPopJobsByHost.remove(hostKey)?.cancel()
+        pendingTransientNewWindowFirstSeenByHost.remove(hostKey)
         return
     }
 
@@ -1168,23 +1170,71 @@ internal fun LauncherActivity.handleAppsModeNewWindowsAutoPop(
         }
     }
 
-    if (!hostInAppsMode) return
+    if (!hostInAppsMode) {
+        pendingTransientAutoPopJobsByHost.remove(hostKey)?.cancel()
+        pendingTransientNewWindowFirstSeenByHost.remove(hostKey)
+        return
+    }
 
-    val candidates = res.windows.filter { w ->
-        if (w.minimized) return@filter false
+    val pendingMap = pendingTransientNewWindowFirstSeenByHost.getOrPut(hostKey) { HashMap() }
+    val aliveOpenableIds = HashSet<String>(res.windows.size)
+    for (w in res.windows) {
+        if (!w.minimized && !StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "window", w.id))) {
+            aliveOpenableIds.add(w.id)
+        }
+    }
+    pendingMap.keys.retainAll(aliveOpenableIds)
+
+    val nowUptimeMs = android.os.SystemClock.uptimeMillis()
+    val readyCandidates = ArrayList<WindowItem>()
+    val deferredCandidates = ArrayList<WindowItem>()
+    for (w in res.windows) {
+        if (w.minimized) continue
         val wUri = StreamWindowRegistry.buildUri(hostKey, "window", w.id)
         if (StreamWindowRegistry.isOpen(this, wUri)) {
-            return@filter false
+            continue
         }
-        val isBrandNew = !prevMap.containsKey(w.id)
+        val isBrandNew = !prevMap.containsKey(w.id) || pendingMap.containsKey(w.id)
         val isRestoredToFg = prevMap[w.id] == true && !w.minimized && w.id == res.foregroundWindowId
         val isActivatedExistingFg = intentionalFgActivation && w.id == fgWindow?.id &&
             !StreamWindowRegistry.wasRecentlyClosedByUser(wUri.toString(), 3500L)
-        isBrandNew || isRestoredToFg || isActivatedExistingFg
-    }
-    if (candidates.isEmpty()) return
+        if (!(isBrandNew || isRestoredToFg || isActivatedExistingFg)) continue
 
-    val ordered = candidates.sortedByDescending { it.id == res.foregroundWindowId }
+        if (isBrandNew && !isRestoredToFg && !isActivatedExistingFg) {
+            val isFg = (w.id == res.foregroundWindowId)
+            val firstSeen = pendingMap[w.id] ?: nowUptimeMs
+            val elapsed = (nowUptimeMs - firstSeen).coerceAtLeast(0L)
+            if (AutoPopFilterPolicy.shouldAutoPopNewWindowNow(w.width, w.height, isFg, elapsed)) {
+                pendingMap.remove(w.id)
+                readyCandidates.add(w)
+            } else {
+                pendingMap[w.id] = firstSeen
+                deferredCandidates.add(w)
+            }
+        } else {
+            pendingMap.remove(w.id)
+            readyCandidates.add(w)
+        }
+    }
+    if (pendingMap.isEmpty()) {
+        pendingTransientNewWindowFirstSeenByHost.remove(hostKey)
+    }
+    if (deferredCandidates.isNotEmpty() && pendingTransientAutoPopJobsByHost[hostKey]?.isActive != true) {
+        pendingTransientAutoPopJobsByHost[hostKey] = scope.launch {
+            delay(AutoPopFilterPolicy.AUTO_POP_TRANSIENT_DEBOUNCE_MS + 40L)
+            pendingTransientAutoPopJobsByHost.remove(hostKey)
+            if (!isFinishing && !isDestroyed && !pendingTransientNewWindowFirstSeenByHost[hostKey].isNullOrEmpty()) {
+                if (currentHostKey() == hostKey) {
+                    syncSourcesQuietly()
+                } else {
+                    syncBackgroundHostWindowsForAutoPop(hostKey)
+                }
+            }
+        }
+    }
+    if (readyCandidates.isEmpty()) return
+
+    val ordered = readyCandidates.sortedByDescending { it.id == res.foregroundWindowId }
     val batchCap = if (FullSpaceSessionController.isFullSpaceActive) 4 else 2
     if (hostKey == currentHostKey()) {
         val flyoutUri = StreamWindowRegistry.buildUri(hostKey, "shell", "flyout")

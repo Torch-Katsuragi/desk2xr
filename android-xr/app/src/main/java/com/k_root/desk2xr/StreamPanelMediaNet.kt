@@ -155,7 +155,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                         shouldCloseWindow = true
                     } else if (httpResp.contains("404")) {
                         consecutiveMissingCount++
-                        val closeLimit = if (srcType == "monitor") 3 else 2
+                        val closeLimit = AutoPopFilterPolicy.resolveMissing404CloseLimit(srcType, hasRenderedFirstFrame.get())
                         if (consecutiveMissingCount >= closeLimit) {
                             shouldCloseWindow = true
                         } else {

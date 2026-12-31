@@ -500,14 +500,21 @@ class EmbeddedTaskbarDockView(
                     isFlyoutOpen = open
                     if (open) {
                         val (fw, fh) = resolveFlyoutDimsIfValid()
-                        if (fw > 0 && fh > 0) {
+                        val emitDelayMs = AutoPopFilterPolicy.resolveFlyoutEmitDelayMs(
+                            android.os.SystemClock.uptimeMillis(),
+                            StreamWindowRegistry.lastShellFlyoutTriggerUptimeMs,
+                        )
+                        if (fw > 0 && fh > 0 && emitDelayMs == 0L) {
                             pendingFlyoutOpenEmit = false
                             mainHandler.removeCallbacks(flyoutOpenFallbackRunnable)
                             onFlyoutOpenStateChanged?.invoke(true, fw, fh)
                         } else {
                             pendingFlyoutOpenEmit = true
                             mainHandler.removeCallbacks(flyoutOpenFallbackRunnable)
-                            mainHandler.postDelayed(flyoutOpenFallbackRunnable, 35L)
+                            mainHandler.postDelayed(
+                                flyoutOpenFallbackRunnable,
+                                if (emitDelayMs > 0L) emitDelayMs else 35L,
+                            )
                         }
                     } else {
                         pendingFlyoutOpenEmit = false
@@ -524,9 +531,23 @@ class EmbeddedTaskbarDockView(
                 val fh = vp.flyoutB - vp.flyoutT
                 val vpOpen = fw >= 80 && fh >= 80
                 if (vpOpen && !isPoppedOutState && !StreamWindowRegistry.isFlyoutAutoOpenSuppressed()) {
-                    if (!isFlyoutOpen || pendingFlyoutOpenEmit) {
+                    val emitDelayMs = AutoPopFilterPolicy.resolveFlyoutEmitDelayMs(
+                        android.os.SystemClock.uptimeMillis(),
+                        StreamWindowRegistry.lastShellFlyoutTriggerUptimeMs,
+                    )
+                    if (!isFlyoutOpen) {
                         hideTooltipImmediate()
                         isFlyoutOpen = true
+                        if (emitDelayMs == 0L) {
+                            pendingFlyoutOpenEmit = false
+                            mainHandler.removeCallbacks(flyoutOpenFallbackRunnable)
+                            onFlyoutOpenStateChanged?.invoke(true, fw, fh)
+                        } else {
+                            pendingFlyoutOpenEmit = true
+                            mainHandler.removeCallbacks(flyoutOpenFallbackRunnable)
+                            mainHandler.postDelayed(flyoutOpenFallbackRunnable, emitDelayMs)
+                        }
+                    } else if (pendingFlyoutOpenEmit && emitDelayMs == 0L) {
                         pendingFlyoutOpenEmit = false
                         mainHandler.removeCallbacks(flyoutOpenFallbackRunnable)
                         onFlyoutOpenStateChanged?.invoke(true, fw, fh)
