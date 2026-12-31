@@ -13,8 +13,8 @@ Connectivity (Wi-Fi, Tailscale & USB Wired):
 - USB Wired: Automatic adb reverse bridge (ultra-low latency, works even without Wi-Fi) with no separate ADB install required on Windows.
 - Seamless Handover: Plug or unplug USB mid-session without closing your floating windows.
 
-Key Features (v0.5.0):
-- Experimental PCVR, Stereo 3D & Control Tab: Full Space SteamVR overlay with 26-joint hand tracking, auto-fallback virtual controllers, VRChat/Generic profiles & right-stick X turn; SBS/TB 3D auto-detect; unified Control tab (master speaker/mic 0-200%, per-target spatial audio, lock/stash); 50% focus frame; thermal-safe codec teardown; 35-language Windows Host.
+Key Features (v0.5.1):
+- Experimental PCVR, Stereo 3D & Control Tab: Push-Frame FOV & VR tab, 3-finger Grab/Use/Drop, Dance Lock (live fingers & spatial toast), Action Menu 2D drag, per-side KB/M suppression, F2 native mouse & gamepad LB/RB/X/L3; Full Space SteamVR overlay with 26-joint hand tracking, auto-fallback virtual controllers, VRChat/Generic profiles & right-stick X turn; SBS/TB 3D auto-detect; unified Control tab (master speaker/mic 0-200%, per-target spatial audio, lock/stash); 50% focus frame; thermal-safe codec teardown; 35-language Windows Host.
 - Built-in Zero-VPN Tailscale (4 OSes): Optional tsnet on Windows, macOS, Ubuntu & Android XR — no VPN app/VpnService, auto-yields to OS Tailscale, zero telemetry.
 - Home Space + Optional Full Space Cockpit: Two-layer presets, palm gesture bar, Spatial Pose v2, hand recovery, 6DoF group move, follow mode & head-turn passthrough (12.5%, 1.0s hold).
 - App Window Mode & 3-OS Launcher: Windows taskbar, macOS Dock & Ubuntu GNOME Favorites with deduplication, thumbnails (x), Jump Lists, GPU overlays, per-tab state (Full Space pose only), <256px scaling, anti-occlusion, BT grab, IME overlay & AR-Only recovery.

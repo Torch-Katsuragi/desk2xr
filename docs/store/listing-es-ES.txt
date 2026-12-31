@@ -13,8 +13,8 @@ Conectividad (Wi-Fi, Tailscale y USB):
 - Cable USB: Puente adb reverse automático (latencia ultrabaja, funciona sin Wi-Fi y sin instalar ADB aparte).
 - Cambio fluido: Conecta o desconecta el USB sin cerrar tus ventanas abiertas.
 
-Funciones principales (v0.5.0):
-- PCVR experimental, 3D estéreo y pestaña Control: Capa SteamVR con manos de 26 articulaciones, mandos virtuales automáticos, perfiles VRChat/Genérico y joystick derecho X; autodetección 3D SBS/TB; pestaña Control (audio/micrófono maestro 0–200 %, audio espacial por destino); marco de enfoque al 50 %; host Windows en 35 idiomas y liberación segura de códecs.
+Funciones principales (v0.5.1):
+- PCVR experimental, 3D estéreo y pestaña Control: Push-Frame, Grab/Use/Drop, Dance Lock, menú de acción 2D y supresión por lado; Capa SteamVR con manos de 26 articulaciones, mandos virtuales automáticos, perfiles VRChat/Genérico y joystick derecho X; autodetección 3D SBS/TB; pestaña Control (audio/micrófono maestro 0–200 %, audio espacial por destino); marco de enfoque al 50 %; host Windows en 35 idiomas y liberación segura de códecs.
 - Tailscale integrado sin VPN (4 OS): tsnet opcional sin app VPN ni permiso VpnService; cede al Tailscale del sistema, cero telemetría.
 - Home Space + cabina Full Space opcional: Presets de 2 niveles, movimiento 6DoF en grupo, modo seguimiento y transparencia suavizada al girar la cabeza (máx. 12,5%, espera de 1,0 s).
 - Modo App Window y lanzador 3 OS: Windows, Dock macOS (popups) y Ubuntu Linux Mutter/favoritos GNOME (recorte CSD Wayland) con deduplicación, miniaturas (×), guardado/restauración por pestaña (pose 3D solo en Full Space), escala proporcional <256 px, Jump Lists, Apps por defecto sin VDD, redimensionamiento proporcional en Full Space, overlay GPU, rcWork y recuperación AR-Only/pantalla negra.

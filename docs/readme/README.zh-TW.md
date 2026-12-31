@@ -78,6 +78,7 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 - **四平台內建免 VPN Tailscale（`v0.4.5`）**：於 Windows、macOS、Ubuntu Linux 主機與 Android XR 內建使用者空間 Tailscale（`tsnet`, BSD-3-Clause），無需另裝 VPN App 或 `VpnService` 權限；系統 Tailscale 啟用時自動禮讓，二進位檔精簡約 21–23%，並支援 35 種語言介面（[指南](../tailscale-remote-access.md)）
 - **分頁視窗狀態儲存/還原與 App Window 比例保護（`v0.4.6`）**：以 `HWND + PID + 處理程序建立時間` 唯一識別分別儲存並還原 `Monitors`/`Apps` 分頁的視窗位置、大小與最小化狀態（多個瀏覽器視窗不衝突），切回時最小化不在快照內的視窗，僅在 Full Space 精確還原 3D 姿態/大小/縮放（Home Space 不自動開啟），並支援暫存縮放同步、拓撲塌陷修復與小於 256px 等比縮放
 - **實驗功能 Full Space PCVR、3D 自動偵測、控制分頁整合與防過熱強化（`v0.5.0`）**：新增實驗性 Full Space SteamVR 疊加層（`driver_desk2xr.dll`），支援 26 關節手部追蹤、偵測外部 SteamVR 控制器時自動禮讓的虛擬 Index 控制器、VRChat/通用 PCVR 輸入設定檔、右搖桿 X 轉向、頸部樞軸坐姿及結束時依 VR 應用程式靜音；另新增 SBS/上下 3D 自動偵測與一鍵切換、整合主音量/麥克風（0–200%）/複合靜音/依目標空間音訊/鎖定與連線狀態的 Control 分頁、50% 半透明焦點框、35 語言 Windows 主機 UI 與安裝程式、`MediaCodec` 溫度/當機安全釋放及非預設 USB 連接埠支援（感謝 `@NV7150`）
+- **PCVR Push-Frame 視口、原生抓取/使用/放下、Dance Lock 與教學影片（`v0.5.1`）**：新增獨立 VR 設定分頁、自動光學校正與 3 種視口模式（預設 Push-Frame 無變形兼顧邊緣 UI、Direct 100%、廣角）；支援下三指抓取/使用/放下（含剪刀手/搖滾手防誤抓）、左小指短按 Quick Menu / 長按 Dance Lock（保留 31 骨骼即時手指追蹤與空間 HUD 提示）、右 Action Menu 二維拖曳、VRChat 與通用 PCVR 雙系統手勢完全分離、鍵鼠左右手獨立抑制、`M`/`V` 麥克風相位修復與長按 PTT、滑鼠抓取/使用/滾輪及 `F2` 原生滑鼠直通、手把 `LB`/`RB`/`X`/`L3` 對應與 2D 視窗軟鍵盤焦點修復（[PCVR 完整教學影片（英文 MP4）](https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.1/Desk2XR-PCVR-Complete-Guide-v0.5.1-EN.mp4) · [鍵鼠速查圖](../assets/pcvr-kbm-guide-en.png)）
 
 ## 配置範例：多 PC 空間 KVM
 
