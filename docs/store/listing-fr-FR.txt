@@ -13,8 +13,8 @@ Connexions (Wi-Fi, Tailscale et USB) :
 - Câble USB : Pont adb reverse automatique (latence ultra-faible, fonctionne sans Wi-Fi, sans installer ADB séparément).
 - Bascule fluide : Branchez ou débranchez le câble USB sans fermer vos fenêtres ouvertes.
 
-Fonctionnalités clés (v0.5.1) :
-- PCVR expérimental, 3D stéréo & onglet Contrôle : Push-Frame, Grab/Use/Drop, Dance Lock, menu d'action 2D & suppression par côté ; Overlay SteamVR avec suivi des mains 26 articulations, contrôleurs virtuels auto-effacés, profils VRChat/Générique & stick droit X ; détection 3D SBS/TB ; onglet Contrôle (audio/micro maître 0–200 %, audio spatial par cible) ; cadre de focus 50 % ; hôte Windows en 35 langues & libération codec sécurisée.
+Fonctionnalités clés (v0.5.2) :
+- PCVR expérimental, 3D stéréo & onglet Contrôle : Moniteur AURA, correctif fuite JNI, rayon pré-pinch, ATW, HUD texte VR, pare-feu Win; Push-Frame, Grab/Use/Drop, Dance Lock, menu d'action 2D & suppression par côté ; Overlay SteamVR avec suivi des mains 26 articulations, contrôleurs virtuels auto-effacés, profils VRChat/Générique & stick droit X ; détection 3D SBS/TB ; onglet Contrôle (audio/micro maître 0–200 %, audio spatial par cible) ; cadre de focus 50 % ; hôte Windows en 35 langues & libération codec sécurisée.
 - Tailscale intégré sans VPN (4 OS) : tsnet optionnel sans app VPN ni VpnService ; cède au Tailscale système, zéro télémétrie.
 - Coexistence Home Space + cockpit Full Space optionnel : Préréglages à 2 niveaux, déplacement 6DoF groupé, mode suivi et transparence lissée lors des rotations de tête (max 12,5%, pause 1,0 s).
 - Mode App Window et lanceur 3 OS : Windows, Dock macOS (composition popups) et Ubuntu Linux Mutter/favoris GNOME (rognage CSD Wayland) avec déduplication, miniatures (×), sauvegarde/restauration par onglet (pose 3D Full Space uniquement), mise à l'échelle proportionnelle sous 256 px, Jump Lists, Apps par défaut sans VDD, redimensionnement Full Space proportionnel, overlay GPU, rcWork et reprise AR-Only/écran noir.

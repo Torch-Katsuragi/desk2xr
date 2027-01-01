@@ -13,8 +13,8 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - USB 有线：自动建立 adb reverse 有线桥接（超低延迟、无 Wi-Fi 环境也能用，无需额外安装 ADB）。
 - 无缝切换：使用途中插拔 USB 线不会关闭已打开的空间窗口。
 
-核心功能（v0.5.1）：
-- 实验功能 PCVR、3D 自动检测与控制页整合：Push-Frame 视口与 VR 页、三指抓握使用、Dance Lock 实时手指追踪与空间提示、右 Action Menu 二维拖动、左右手独立抑制、F2 鼠标直通、26 关节手部追踪、自动让出虚拟手柄、VRChat/通用配置与右摇杆 X 转向的 SteamVR 叠加层；左右/上下 3D 自动检测；集成主音量/麦克风（0–200%）、复合静音与按目标空间音频的 Control 页；50% 焦点框；35 语言 Windows 主机与防过热解码器释放。
+核心功能（v0.5.2）：
+- 实验功能 PCVR、3D 自动检测与控制页整合：AURA 性能监视器、JNI 泄漏修复、预捏合射线、ATW/加密优化、VR 文本 HUD、Win 防火墙修复；Push-Frame 视口与 VR 页、三指抓握使用、Dance Lock 实时手指追踪与空间提示、右 Action Menu 二维拖动、左右手独立抑制、F2 鼠标直通、26 关节手部追踪、自动让出虚拟手柄、VRChat/通用配置与右摇杆 X 转向的 SteamVR 叠加层；左右/上下 3D 自动检测；集成主音量/麦克风（0–200%）、复合静音与按目标空间音频的 Control 页；50% 焦点框；35 语言 Windows 主机与防过热解码器释放。
 - 四平台内置免 VPN Tailscale：在 Windows、macOS、Ubuntu Linux 主机与 Android XR 中内置用户态 Tailscale（tsnet），无需单独 VPN 应用或 VpnService 权限，系统级运行时自动让路且零遥测。
 - Home Space 并存与可选 Full Space 座舱：支持双层布局预设、6DoF 整体移动、跟随模式及平滑转头透视（最大 12.5% 透明度，停止后保持 1.0 秒）。
 - App Window 模式与三系统启动器：整合 Windows 任务栏、macOS Dock（弹窗合成）与 Ubuntu Linux Mutter/GNOME 收藏（Wayland CSD 裁剪），支持去重、悬停缩略图（× 关闭）、标签页窗口状态保存/恢复（仅 Full Space 自动恢复 3D 位置）、低于 256px 等比缩放、无 VDD 默认 Apps 页、Full Space 等比缩放、跳转列表、GPU 叠加层、rcWork 限制及重连/解锁后 AR 专属与自动熄屏恢复。

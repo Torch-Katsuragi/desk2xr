@@ -3,7 +3,7 @@ Desk2XR ist eine Open-Source-Streaming-App mit geringer Latenz, die Monitore und
 Arbeiten Sie direkt neben YouTube XR, Browsern und anderen Android XR-Apps, ohne in eine isolierte Umgebung gesperrt zu sein.
 
 Schnellstart (3 Schritte):
-1. Laden Sie die kostenlose Begleit-App Desk2XR Host (Windows .exe / macOS .dmg / Ubuntu .deb) von GitHub Releases herunter:
+1. Laden Sie die Begleit-App Desk2XR Host (Windows .exe / macOS .dmg / Ubuntu .deb) von GitHub Releases herunter:
 https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 2. Scannen Sie den QR-Code auf Ihrem PC mit der Kamera in Desk2XR.
 3. Tippen Sie auf eine Monitor-Vorschau oder ein Icon in der vereinten Taskleiste. Spätere Sitzungen verbinden sich automatisch.
@@ -13,11 +13,11 @@ Verbindungsarten (Wi-Fi, Tailscale & USB-Kabel):
 - USB-Kabel: Automatische adb-reverse-Brücke (extrem geringe Latenz, auch ohne Wi-Fi nutzbar, keine separate ADB-Installation nötig).
 - Nahtloser Wechsel: USB-Kabel im Betrieb ein- oder ausstecken, ohne geöffnete Fenster zu schließen.
 
-Hauptfunktionen (v0.5.1):
-- Experimentelles PCVR, Stereo-3D & Control-Tab: Push-Frame-FOV, Grab/Use/Drop, Dance Lock, 2D-Action-Menu & KB/M-Seitentrennung; SteamVR-Overlay mit 26-Gelenk-Handtracking, automatisch weichenden virtuellen Controllern, VRChat-/Generic-Profilen & rechtem Stick X; SBS-/TB-3D-Autoerkennung; Control-Tab (Master-Audio/Mikrofon 0–200%, Raum-Audio pro Ziel); 50-%-Fokusrahmen; 35-sprachiger Windows-Host & sicherer Codec-Abbau.
+Hauptfunktionen (v0.5.2):
+- Experimentelles PCVR, Stereo-3D & Control-Tab: AURA-Monitor, JNI-Leak-Fix, Pre-Pinch-Strahl, ATW, VR-Text-HUD, FW-Fix; Push-Frame-FOV, Grab/Use/Drop, Dance Lock, 2D-Action-Menu & KB/M-Seitentrennung; SteamVR-Overlay mit 26-Gelenk-Handtracking, automatisch weichenden virtuellen Controllern, VRChat-/Generic-Profilen & rechtem Stick X; SBS-/TB-3D-Autoerkennung; Control-Tab (Master-Audio/Mikrofon 0–200%, Raum-Audio pro Ziel); 50-%-Fokusrahmen; 35-sprachiger Windows-Host & sicherer Codec-Abbau.
 - Integriertes Zero-VPN-Tailscale (4 OS): Optionales Userspace-Tailscale (tsnet) ohne separate VPN-App oder VpnService; weicht System-Tailscale automatisch, keine Telemetrie.
 - Home-Space-Koexistenz & optionales Full-Space-Cockpit: Zweistufige Raum-Presets, 6DoF-Gruppenverschiebung, Follow-Modus und geglättete Kopf-Dreh-Transparenz (max. 12,5%, 1,0 s Haltezeit).
-- App-Window-Modus & 3-OS-Launcher: Vereint Windows-Taskleiste, macOS-Dock (Popup-Compositing) und Ubuntu-Linux Mutter/GNOME-Favoriten (Wayland-CSD-Zuschnitt) mit Duplikaterkennung, Hover-Thumbnails (×), Tab-Fensterstatus speichern/wiederherstellen (3D-Pose nur im Full Space), proportionale Sub-256px-Skalierung, Sprunglisten, Apps-Standard ohne VDD, seitenverhältnistreuem Full-Space-Resize, GPU-Overlay, rcWork und AR-Only-/Blackout-Wiederherstellung.
+- App-Window-Modus & 3-OS-Launcher: Windows-Taskleiste, macOS-Dock & Ubuntu Mutter/GNOME-Favoriten (CSD-Zuschnitt) mit Duplikaterkennung, Hover-Thumbnails (×), Tab-Status (3D-Pose nur im Full Space), Sub-256px-Skalierung, Sprunglisten, Apps-Standard ohne VDD, GPU-Overlay, rcWork & AR-Only-Wiederherstellung.
 - 3-OS-Raum-KVM: Steuern Sie Windows, macOS, Ubuntu Linux und XR-Apps mit einer Tastatur und Maus samt Copy-Paste von Text, Bildern und Dateien.
 - AV1 & 10-bit HEVC Streaming: Hardwarebeschleunigtes Encoding, Live-Codec-Wechsel und tiefschwarzes SDR-Rendering für optische Durchsicht-Displays.
 - Virtuelle Displays (MttVDD) & AR-Only-Modus: Bis zu 4 virtuelle Bildschirme, Live-Seitenverhältnis und Drag-and-Drop-Anordnung.

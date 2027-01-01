@@ -13,8 +13,8 @@ Conectividade (Wi-Fi, Tailscale e USB):
 - Cabo USB: Ponte adb reverse automática (latência ultrabaixa, funciona sem Wi-Fi e sem instalar ADB separadamente).
 - Troca contínua: Conecte ou desconecte o cabo USB sem fechar as janelas abertas.
 
-Principais recursos (v0.5.1):
-- PCVR experimental, 3D estéreo e aba Controle: Push-Frame, Grab/Use/Drop, Dance Lock, menu de ação 2D e supressão por lado; Camada SteamVR com mãos de 26 articulações, controles virtuais automáticos, perfis VRChat/Genérico e analógico direito X; detecção 3D SBS/TB; aba Controle (áudio/microfone mestre 0–200%, áudio espacial por alvo); moldura de foco 50%; host Windows em 35 idiomas e liberação segura de codecs.
+Principais recursos (v0.5.2):
+- PCVR experimental, 3D estéreo e aba Controle: Monitor AURA, correção JNI, feixe pré-pinça, ATW, HUD texto VR, firewall Win; Push-Frame, Grab/Use/Drop, Dance Lock, menu de ação 2D e supressão por lado; Camada SteamVR com mãos de 26 articulações, controles virtuais automáticos, perfis VRChat/Genérico e analógico direito X; detecção 3D SBS/TB; aba Controle (áudio/microfone mestre 0–200%, áudio espacial por alvo); moldura de foco 50%; host Windows em 35 idiomas e liberação segura de codecs.
 - Tailscale integrado sem VPN (4 OS): tsnet opcional sem app VPN nem permissão VpnService; cede ao Tailscale do sistema, zero telemetria.
 - Home Space + cockpit Full Space opcional: Predefinições de 2 camadas, movimento 6DoF em grupo, modo seguir e transparência suavizada ao girar a cabeça (máx. 12,5%, espera de 1,0 s).
 - Modo App Window e inicializador 3 OS: Windows, Dock macOS (popups) e Ubuntu Linux Mutter/favoritos GNOME (recorte CSD Wayland) com deduplicação, miniaturas (×), salvar/restaurar por aba (pose 3D apenas no Full Space), escala proporcional <256 px, Jump Lists, Apps padrão sem VDD, redimensionamento proporcional no Full Space, overlay GPU, rcWork e recuperação AR-Only/tela escura.
