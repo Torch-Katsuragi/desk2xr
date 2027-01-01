@@ -54,7 +54,7 @@ Verify:
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Package-Release.ps1
   ```
 - Keep the 10 READMEs (`README.md` and `docs/readme/README.{ja,ko,zh-CN,zh-TW,de,fr,es,pt,ru}.md`) and 10 store listings (`docs/store/listing-{en-US,ja-JP,ko-KR,zh-CN,zh-TW,de-DE,fr-FR,es-ES,pt-BR,ru-RU}.txt`) aligned when shipping user-facing features.
-- Prepend a new `<section class="release">` entry to `docs/changelog/index.html` (both English and Japanese sections; keep zero direct `.apk` download links on this page).
+- Prepend a new release entry to `docs/changelog/index.html` across all 35 supported languages using plain, user-facing wording without internal developer jargon or direct `.apk` download links.
 
 ## 5. Branching & Release Strategy (Modified Trunk-Based)
 

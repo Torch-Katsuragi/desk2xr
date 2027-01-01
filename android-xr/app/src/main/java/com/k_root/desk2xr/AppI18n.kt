@@ -130,6 +130,9 @@ object AppI18n {
     fun discordFeedbackSettings(context: Context? = null): DiscordFeedbackStrings =
         if (resolvedCode(context) == "ja") jaDiscordFeedbackStrings else enDiscordFeedbackStrings
 
+    fun changelogSettings(context: Context? = null): ChangelogSettingsStrings =
+        changelogSettingsTables[resolvedCode(context)] ?: enChangelogSettingsStrings
+
     fun s(context: Context? = null): AppStrings {
         val code = resolvedCode(context)
         return AppI18nTranslations.tables[code] ?: AppI18nTranslations.enStrings

@@ -95,8 +95,6 @@ class PerAppAudioSettingsStrings(
 class DiscordFeedbackStrings(
     val joinDiscordBtn: String = "Join Discord (Oberg's Workbench)",
     val joinDiscordSummary: String = "Share impressions, ask setup questions, or report bugs on Discord (EN / JA)",
-    val changelogBtn: String = "Release Notes / Changelog",
-    val changelogSummary: String = "Open version history in your browser",
 )
 
 internal val enDiscordFeedbackStrings = DiscordFeedbackStrings()
@@ -104,8 +102,6 @@ internal val enDiscordFeedbackStrings = DiscordFeedbackStrings()
 internal val jaDiscordFeedbackStrings = DiscordFeedbackStrings(
     joinDiscordBtn = "Discord コミュニティに参加 (Oberg's Workbench)",
     joinDiscordSummary = "感想・セットアップ相談・バグ報告をお気軽にどうぞ（日本語・英語OK）",
-    changelogBtn = "更新履歴 (Changelog)",
-    changelogSummary = "ブラウザでバージョンごとの変更内容を確認",
 )
 
 class KeyboardPassthroughSettingsStrings(

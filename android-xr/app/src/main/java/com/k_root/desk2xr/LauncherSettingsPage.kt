@@ -152,7 +152,7 @@ internal fun LauncherActivity.buildFeedbackFormUri(): Uri {
 }
 
 internal fun LauncherActivity.buildChangelogUri(): Uri {
-    val lang = if (AppI18n.resolvedCode(this) == "ja") "ja" else "en"
+    val lang = AppI18n.resolvedCode(this)
     return Uri.parse(CHANGELOG_URL).buildUpon()
         .appendQueryParameter("lang", lang)
         .build()
@@ -1216,10 +1216,10 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
             pane.addSection(s.appSettingsSecAbout) {
                 val (vName, vCode) = getAppVersionPair()
                 addInfoRow(s.versionTitle, "Desk2XR $vName ($vCode)")
-                val ds = AppI18n.discordFeedbackSettings(this@rebuildAppSettingsPage)
+                val cs = AppI18n.changelogSettings(this@rebuildAppSettingsPage)
                 addActionRow(
-                    title = ds.changelogBtn,
-                    summary = ds.changelogSummary
+                    title = cs.changelogBtn,
+                    summary = cs.changelogSummary
                 ) {
                     openExternalBrowserUrl(buildChangelogUri())
                 }
