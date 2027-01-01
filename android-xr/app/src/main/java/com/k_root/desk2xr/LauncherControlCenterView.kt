@@ -60,7 +60,17 @@ internal class LauncherControlCenterView(
     private val lockAllBtn: GlobalActionIconView
     private val masterSpkBtn: AudioIconButtonView
     private val masterMicBtn: AudioIconButtonView
+    private val perfPill: LinearLayout
+    private val perfDot: View
+    private val perfText: TextView
     private val stripsRow: LinearLayout
+
+    private val perfMonitorListener: (AuraPerfSnapshot) -> Unit = { snap ->
+        updatePerfPill(snap)
+    }
+    private val perfWindowStateListener: (Boolean) -> Unit = {
+        mainHandler.post { updatePerfPill(AuraPerfMonitor.latestSnapshot) }
+    }
 
     private var lastHosts: List<ControlCenterHostItem> = emptyList()
     private var vrStripRefs: VrStripRefs? = null
@@ -306,6 +316,82 @@ internal class LauncherControlCenterView(
             }
         })
 
+        // Compact 1-line AURA performance pill (tap to pop out Task Manager-style window)
+        val pillRow = LinearLayout(act).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = act.dpPx(8)
+            }
+        }
+        perfPill = LinearLayout(act).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(act.dpPx(12), act.dpPx(5), act.dpPx(12), act.dpPx(5))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1A1E28"))
+                cornerRadius = act.dpPx(15).toFloat()
+                setStroke(act.dpPx(1), Color.parseColor("#2F3544"))
+            }
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, act.dpPx(30))
+            setOnClickListener {
+                AuraPerfWindowManager.toggle(act)
+                mainHandler.post { updatePerfPill(AuraPerfMonitor.latestSnapshot) }
+            }
+        }
+        perfDot = View(act).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#34D399"))
+            }
+            layoutParams = LayoutParams(act.dpPx(7), act.dpPx(7)).apply {
+                marginEnd = act.dpPx(7)
+            }
+        }
+        val perfLabel = TextView(act).apply {
+            text = "AURA"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#CBD5E1"))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = act.dpPx(8)
+            }
+        }
+        perfText = TextView(act).apply {
+            text = "Heap --/--MB · --fps"
+            textSize = 11f
+            setTextColor(Color.parseColor("#94A3B8"))
+            maxLines = 1
+        }
+        val perfPopIcon = TextView(act).apply {
+            text = "↗"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = act.dpPx(8)
+            }
+        }
+        perfPill.addView(perfDot)
+        perfPill.addView(perfLabel)
+        perfPill.addView(perfText)
+        perfPill.addView(perfPopIcon)
+        pillRow.addView(perfPill)
+        addView(pillRow)
+        quickAdjustHud.bindQuickHint(
+            targetView = perfPill,
+            hintKey = { "cc_aura_perf" },
+            hintProvider = {
+                val ja = AppI18n.resolvedCode(act).startsWith("ja")
+                if (AuraPerfWindowManager.isOpen()) {
+                    if (ja) "AURA パフォーマンスウィンドウを閉じる" else "Close AURA Performance window"
+                } else {
+                    if (ja) "タップで AURA パフォーマンスウィンドウを表示" else "Tap to pop out AURA Performance window"
+                }
+            },
+        )
+
         // Channel-strip stage + open 56dp bottom air space for Home's QuickAdjustHudOverlay
         val stageCol = LinearLayout(act).apply {
             orientation = VERTICAL
@@ -350,14 +436,36 @@ internal class LauncherControlCenterView(
         }
         active = isActive
         if (isActive) {
+            AuraPerfMonitor.addListener(act, perfMonitorListener)
+            AuraPerfWindowManager.addStateListener(perfWindowStateListener)
+            updatePerfPill(AuraPerfMonitor.latestSnapshot)
             refresh()
             mainHandler.removeCallbacks(tickRunnable)
             mainHandler.postDelayed(tickRunnable, REFRESH_INTERVAL_MS)
         } else {
+            AuraPerfMonitor.removeListener(perfMonitorListener)
+            AuraPerfWindowManager.removeStateListener(perfWindowStateListener)
             mainHandler.removeCallbacks(tickRunnable)
             cancelVrLumSync()
             quickAdjustHud.hideImmediately()
         }
+    }
+
+    private fun updatePerfPill(snap: AuraPerfSnapshot) {
+        if (snap.timestampMs > 0L) {
+            perfText.text = AuraPerfLogic.formatCompactPillText(snap)
+        }
+        val dotColor = when (snap.overallSeverity) {
+            PerfSeverity.NORMAL -> Color.parseColor("#34D399")
+            PerfSeverity.WARN -> Color.parseColor("#FBBF24")
+            PerfSeverity.CRITICAL -> Color.parseColor("#F87171")
+        }
+        (perfDot.background as? GradientDrawable)?.setColor(dotColor)
+        val open = AuraPerfWindowManager.isOpen()
+        (perfPill.background as? GradientDrawable)?.setStroke(
+            act.dpPx(1),
+            Color.parseColor(if (open) "#38BDF8" else "#2F3544"),
+        )
     }
 
     fun refresh() {

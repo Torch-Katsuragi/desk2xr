@@ -1178,6 +1178,12 @@ internal fun StreamPanelSession.startStreamLoop() {
                                 String.format("[%s] %s %dx%d | %.0f fps | %.1f Mbps | dec %.1fms", linkTag, codecTag, codecWidth, codecHeight, fpsVal, mbpsVal, avgDecMs)
                             }
                             android.util.Log.i("Desk2XR", "STATS [$srcType:$srcId] $msg")
+                            AuraPerfMonitor.report2dStreamStats(
+                                "$hostId:$srcType:$srcId",
+                                fpsVal.toFloat(),
+                                mbpsVal.toFloat(),
+                                avgDecMs.toFloat(),
+                            )
                             notifyStatsChanged(msg)
                             statBytes = 0
                             statLastMs = nowMs
@@ -1402,6 +1408,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                 break
             }
         }
+        AuraPerfMonitor.clear2dStreamStats("$hostId:$srcType:$srcId")
         netThread = null
     }.apply { isDaemon = true; start() }
 }

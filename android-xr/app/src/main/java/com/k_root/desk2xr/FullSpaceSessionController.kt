@@ -255,7 +255,6 @@ object FullSpaceSessionController {
         var panelScale: Float = DEFAULT_FULL_SPACE_SCALE,
         var hasCustomPose: Boolean = false,
         var presetRestoredSizeAtUptimeMs: Long = 0L,
-        var rayTrackerInteractable: InteractableComponent? = null,
         var offViewSinceMs: Long = 0L,
         var lastFpsCapSent: Int = 0,
         val stereoState: WindowStereoState = WindowStereoState(),
@@ -446,6 +445,8 @@ object FullSpaceSessionController {
     @Volatile
     private var cachedDeviceOptics: VrDeviceOptics? = null
     private var pcvrPromptEntity: PanelEntity? = null
+    private var perfMonitorPanelEntity: PanelEntity? = null
+    private var reopenPerfMonitorOnHomeExit: Boolean = false
     private var pcvrHomePromptDialog: AlertDialog? = null
     private var pcvrPromptHostKey: String = ""
     private var pcvrPromptOnDismissed: ((String) -> Unit)? = null
@@ -624,7 +625,6 @@ object FullSpaceSessionController {
     @Volatile
     private var pendingHomeRestoreAfterRecycle: List<FullSpaceStreamSpec> = emptyList()
 
-    private var launcherRayTracker: InteractableComponent? = null
     private var launcherMovable: MovableComponent? = null
     private var launcherMoveListener: EntityMoveListener? = null
     private var launcherResizable: ResizableComponent? = null
@@ -693,7 +693,14 @@ object FullSpaceSessionController {
             Log.w(TAG, "Home Space transition watchdog fired; finalizing clean task recycle (all monitors closed)")
             pendingReturnToHomeSpecs = emptyList()
             suppressAutoOpenAfterFullSpaceExit = true
+            val shouldReopenPerf = (perfMonitorPanelEntity != null) || reopenPerfMonitorOnHomeExit
             finalizeExitToCleanHomeSpace(emptyList())
+            if (shouldReopenPerf) {
+                reopenPerfMonitorOnHomeExit = false
+                appContextRef?.let { ctx ->
+                    mainHandler.postDelayed({ AuraPerfWindowManager.openInHomeSpace(ctx) }, 450L)
+                }
+            }
         }
     }
 
@@ -1129,7 +1136,88 @@ object FullSpaceSessionController {
         isFullSpaceActive = false
     }
 
+    internal fun isPerfMonitorPanelOpen(): Boolean = perfMonitorPanelEntity != null
+
+    /**
+     * Pops out the AURA Performance Monitor as a movable/resizable floating 3D PanelEntity
+     * inside Full Space. Deliberately does NOT attach InteractableComponent so it adds zero
+     * CPM$InputEvent Binder JNI local-ref leak.
+     */
+    internal fun openPerfMonitorPanel(act: LauncherActivity): Boolean {
+        val session = xrSession ?: return false
+        if (!isFullSpaceActive) return false
+        if (perfMonitorPanelEntity != null) return true
+        AuraPerfWindowManager.closeHomeActivityIfOpen()
+        val mpu = activitySpaceMetersPerUnit(session)
+        val mainPose = runCatching { activeLauncherPanelEntity(session).getPose(Space.ACTIVITY) }.getOrNull()
+        val basePose = mainPose ?: queryHeadYawPoseInActivitySpace(session)
+        val pose = if (basePose != null) {
+            val rightOffset = (if (mainPose != null) 0.56f else 0.44f) / mpu
+            val fwdOffset = (if (mainPose != null) 0.02f else -1.05f) / mpu
+            Pose(
+                basePose.translation + (basePose.rotation * Vector3(rightOffset, 0.0f, fwdOffset)),
+                basePose.rotation,
+            )
+        } else {
+            Pose(Vector3(0.44f / mpu, 0f, -1.05f / mpu), Quaternion.Identity)
+        }
+        val view = AuraPerfWindowView(
+            context = act,
+            onClose = { closePerfMonitorPanel() },
+        )
+        return try {
+            val initW = 0.56f / mpu
+            val initH = 0.373f / mpu
+            val ent = PanelEntity.create(
+                session = session,
+                view = view,
+                pixelDimensions = IntSize2d(720, 480),
+                name = "desk2xr_perf_monitor",
+                pose = pose,
+                parent = session.scene.activitySpace,
+            )
+            ent.size = FloatSize2d(initW, initH)
+            runCatching {
+                val movable = MovableComponent.createSystemMovable(session, scaleInZ = false)
+                ent.addComponent(movable)
+            }
+            runCatching {
+                val resizable = ResizableComponent.create(
+                    session = session,
+                    minimumSize = FloatSize3d(0.36f / mpu, 0.24f / mpu, 0.01f),
+                    maximumSize = FloatSize3d(1.20f / mpu, 0.80f / mpu, 0.01f),
+                    executor = act.mainExecutor,
+                    resizeEventListener = Consumer { ev ->
+                        if (ev.resizeState == ResizeEvent.ResizeState.END) {
+                            val nw = ev.newSize.width.coerceIn(0.36f / mpu, 1.20f / mpu)
+                            val nh = ev.newSize.height.coerceIn(0.24f / mpu, 0.80f / mpu)
+                            runCatching { ent.size = FloatSize2d(nw, nh) }
+                        }
+                    },
+                )
+                ent.addComponent(resizable)
+            }
+            perfMonitorPanelEntity = ent
+            AuraPerfWindowManager.notifyStateChanged()
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "openPerfMonitorPanel failed: ${t.message}")
+            false
+        }
+    }
+
+    internal fun closePerfMonitorPanel() {
+        val ent = perfMonitorPanelEntity
+        perfMonitorPanelEntity = null
+        if (ent != null) {
+            runCatching { ent.dispose() }
+            AuraPerfWindowManager.notifyStateChanged()
+        }
+    }
+
     private fun teardownSessionOnly() {
+        reopenPerfMonitorOnHomeExit = (perfMonitorPanelEntity != null)
+        closePerfMonitorPanel()
         dismissPcvrImmersionPrompt(notifyDismiss = false)
         stopPcvrFocusLoop()
         pcvrPendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1997,6 +2085,7 @@ object FullSpaceSessionController {
                 }
                 if (panels.values.any { it.spec.hostKey == hostKey }) {
                     pcvrPanelsVisibleInVr = true
+                    FullSpaceVrSurfaceController.setPanelsVisibleInVr(true)
                 }
                 xrSession?.let { applySceneAlphaIfNeeded(it) }
             } else if (monitorsStashed && batchStashedHostKeys.isEmpty() && !stashedLauncherWasVisible) {
@@ -2230,6 +2319,7 @@ object FullSpaceSessionController {
         }
         monitorsStashed = true
         pcvrPanelsVisibleInVr = false
+        FullSpaceVrSurfaceController.setPanelsVisibleInVr(false)
         refreshControlCenterUi()
         if (isFullSpaceActive && FullSpaceVrSurfaceController.isActive()) {
             focusVrForKeyboard(currentLauncher())
@@ -2256,6 +2346,7 @@ object FullSpaceSessionController {
         pcvrHiddenPanelUris.clear()
         pcvrHidLauncherPanel = false
         pcvrPanelsVisibleInVr = true
+        FullSpaceVrSurfaceController.setPanelsVisibleInVr(true)
         val ctx = launcherRef?.get()
         for (hk in targets) {
             setHostHidden(
@@ -2643,6 +2734,12 @@ object FullSpaceSessionController {
                 mainHandler.postDelayed(poseWaitFallbackRunnable, POSE_WAIT_FALLBACK_MS)
             }
             notifySpaceListeners(true)
+            if (AuraPerfWindowManager.isHomeActivityOpen()) {
+                val la = launcherRef?.get()
+                if (la != null && !la.isDestroyed) {
+                    mainHandler.post { openPerfMonitorPanel(la) }
+                }
+            }
             pcvrPendingStartRunnable?.let { pending ->
                 mainHandler.removeCallbacks(pending)
                 mainHandler.post(pending)
@@ -2656,7 +2753,14 @@ object FullSpaceSessionController {
             AudioBridge.onFullSpaceRoutingChanged()
             pendingReturnToHomeSpecs = emptyList()
             suppressAutoOpenAfterFullSpaceExit = true
+            val shouldReopenPerf = (perfMonitorPanelEntity != null) || reopenPerfMonitorOnHomeExit
             finalizeExitToCleanHomeSpace(emptyList())
+            if (shouldReopenPerf) {
+                reopenPerfMonitorOnHomeExit = false
+                appContextRef?.let { ctx ->
+                    mainHandler.postDelayed({ AuraPerfWindowManager.openInHomeSpace(ctx) }, 450L)
+                }
+            }
         } else if (nowFull != wasFull) {
             AudioBridge.onFullSpaceRoutingChanged()
             notifySpaceListeners(nowFull)
@@ -2908,6 +3012,7 @@ object FullSpaceSessionController {
             pcvrHiddenPanelUris.clear()
             pcvrHidLauncherPanel = false
             pcvrPanelsVisibleInVr = false
+            FullSpaceVrSurfaceController.setPanelsVisibleInVr(false)
         }
     }
 
@@ -3607,6 +3712,8 @@ object FullSpaceSessionController {
             syncReformBounds(launcherMovable, launcherResizable, mpSize.width, mpSize.height)
             launcherChrome?.updateForParentSize(mpSize.width, mpSize.height)
             updateSpatialOverlapAlpha(session)
+            pcvrPanelsVisibleInVr = true
+            FullSpaceVrSurfaceController.setPanelsVisibleInVr(true)
             Log.i(TAG, "Esc in VR with all 2D panels hidden -> restored Home monitor alongside Quick Menu")
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to summon Home monitor on VR Esc: ${t.message}")
@@ -4330,6 +4437,7 @@ object FullSpaceSessionController {
                     pcvrHiddenPanelUris.clear()
                     pcvrHidLauncherPanel = false
                     pcvrPanelsVisibleInVr = true
+                    FullSpaceVrSurfaceController.setPanelsVisibleInVr(true)
                     PcKeyboardBridge.setVrHostKey(hostKey)
                     mainHandler.post { act.setControlCenterMode(true) }
                     focusVrForKeyboard(act)
@@ -6563,27 +6671,6 @@ object FullSpaceSessionController {
             )
             mainPanel.addComponent(resizable)
             launcherResizable = resizable
-
-            val rayTracker = runCatching {
-                InteractableComponent.create(
-                    session = session,
-                    executor = hostAct.mainExecutor,
-                    inputEventListener = { xrEv ->
-                        notifyPointerRay(xrEv.origin, xrEv.direction)
-                        if (FullSpaceVrSurfaceController.isActive()) {
-                            when (xrEv.action) {
-                                InputEvent.Action.HOVER_ENTER,
-                                InputEvent.Action.HOVER_MOVE,
-                                InputEvent.Action.MOVE -> notifyLauncherPanelHovered()
-                                else -> Unit
-                            }
-                        }
-                    },
-                )
-            }.getOrNull()
-            if (rayTracker != null && runCatching { mainPanel.addComponent(rayTracker) }.getOrDefault(false)) {
-                launcherRayTracker = rayTracker
-            }
             syncReformBounds(movable, resizable, initSizeM.width, initSizeM.height)
 
             val chrome = FullSpaceWindowChrome(
@@ -6801,10 +6888,6 @@ object FullSpaceSessionController {
             try { targetPanel?.removeComponent(r) } catch (_: Throwable) {}
         }
         launcherResizable = null
-        launcherRayTracker?.let { rt ->
-            try { targetPanel?.removeComponent(rt) } catch (_: Throwable) {}
-        }
-        launcherRayTracker = null
         launcherChromeAttached = false
     }
 
@@ -7471,26 +7554,6 @@ object FullSpaceSessionController {
             chrome.updateForParentSize(panelWm, panelHm, initialScale, workspaceScale)
             syncPanelCornerRadius(panelEntity, density, initialScale, streamSession)
 
-            val rayTracker = runCatching {
-                InteractableComponent.create(
-                    session = session,
-                    executor = act.mainExecutor,
-                    inputEventListener = { xrEv ->
-                        notifyPointerRay(xrEv.origin, xrEv.direction)
-                        if (groupPlacements.containsKey(spec.hostKey) &&
-                            (activeGroupShieldGesture == null || activeGroupShieldGesture?.uriStr == spec.uriStr)
-                        ) {
-                            handleGroupShieldInputEvent(spec.hostKey, spec.uriStr, xrEv)
-                        }
-                    },
-                )
-            }.getOrNull()
-            val attachedRayTracker = if (rayTracker != null && runCatching { panelEntity.addComponent(rayTracker) }.getOrDefault(false)) {
-                rayTracker
-            } else {
-                null
-            }
-
             val entry = PanelEntry(
                 spec = spec,
                 entity = panelEntity,
@@ -7503,7 +7566,6 @@ object FullSpaceSessionController {
                 autoArcPose = initialPose,
                 panelScale = initialScale,
                 hasCustomPose = savedCustomLayouts.containsKey(spec.uriStr),
-                rayTrackerInteractable = attachedRayTracker,
             )
             panels[spec.uriStr] = entry
             if (spec.type == "monitor" || spec.type == "window") {
@@ -7780,9 +7842,6 @@ object FullSpaceSessionController {
             try { entry.movable.removeMoveListener(entry.moveListener) } catch (_: Throwable) {}
             try { entry.entity.removeComponent(entry.movable) } catch (_: Throwable) {}
             try { entry.entity.removeComponent(entry.resizable) } catch (_: Throwable) {}
-            entry.rayTrackerInteractable?.let { rt ->
-                try { entry.entity.removeComponent(rt) } catch (_: Throwable) {}
-            }
             try {
                 entry.entity.setEnabled(false)
                 entry.entity.parent = null
@@ -7833,9 +7892,6 @@ object FullSpaceSessionController {
             try { entry.movable.removeMoveListener(entry.moveListener) } catch (_: Throwable) {}
             try { entry.entity.removeComponent(entry.movable) } catch (_: Throwable) {}
             try { entry.entity.removeComponent(entry.resizable) } catch (_: Throwable) {}
-            entry.rayTrackerInteractable?.let { rt ->
-                try { entry.entity.removeComponent(rt) } catch (_: Throwable) {}
-            }
             try {
                 entry.entity.setEnabled(false)
                 entry.entity.parent = null

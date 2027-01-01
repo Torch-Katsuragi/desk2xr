@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk2XR Changelog</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI",Roboto,"Noto Sans JP","Hiragino Sans","Microsoft YaHei","Malgun Gothic",sans-serif;max-width:780px;margin:0 auto;padding:24px 20px 64px;line-height:1.7;color:#1e293b;background:#ffffff}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:1.2em;font-size:.95rem}
+  .navlinks{display:flex;gap:14px;flex-wrap:wrap}
+  .navlinks a{color:#0284c7;text-decoration:none}
+  .navlinks a:hover{text-decoration:underline}
+  .langbox{display:flex;align-items:center;gap:8px;font-size:.9rem;color:#475569}
+  .langbox select{padding:5px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;color:#0f172a;font-size:.9rem}
+  h1{font-size:1.7rem;border-bottom:2px solid #0284c7;padding-bottom:.3em;margin-top:.2em}
+  .lead{color:#475569;margin:.4em 0 1.4em}
+  .release{margin:1.8em 0;padding:1em 1.2em;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc}
+  .release-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:.5em;border-bottom:1px solid #e2e8f0;padding-bottom:.4em}
+  .release h2{font-size:1.2rem;margin:0;color:#0f172a;border-inline-start:4px solid #0284c7;padding-inline-start:.55em}
+  .release-date{font-size:.88rem;color:#64748b;font-variant-numeric:tabular-nums}
+  .release ul{margin:.5em 0 .2em;padding-inline-start:1.35em}
+  .release li{margin:.4em 0;color:#334155}
+  code{background:#e2e8f0;padding:.05em .35em;border-radius:3px;font-size:.9em}
+  a{color:#0284c7}
+  footer{margin-top:3em;padding-top:1em;border-top:1px solid #e2e8f0;font-size:.9rem;color:#64748b}
+  [hidden]{display:none !important}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="navlinks">
+    <a id="nav-beta" href="../beta/">Beta Guide</a>
+    <a id="nav-privacy" href="../privacy/">Privacy Policy</a>
+    <a id="nav-repo" href="https://github.com/Torch-Katsuragi/desk2xr" target="_blank" rel="noopener">GitHub</a>
+  </div>
+  <div class="langbox">
+    <label for="lang-select" id="lang-label">Language</label>
+    <select id="lang-select">
+      <option value="en">English</option>
+      <option value="ja">日本語</option>
+    </select>
+  </div>
+</div>
+
+<main id="content-en">
+  <h1>Desk2XR Changelog</h1>
+  <p class="lead">Release history for the Desk2XR Android XR client and companion PC hosts (Windows, macOS, and Ubuntu Linux).</p>
+
+  <section class="release" id="v0-5-2-en">
+    <div class="release-head">
+      <h2>v0.5.2</h2>
+      <span class="release-date">2027-01-01</span>
+    </div>
+    <ul>
+      <li>PCVR &amp; Android XR stability: eliminated the Binder/InputEvent JNI local-reference memory leak on Android XR by removing continuous hover listeners on 2D panels and switching VR <code>SurfaceEntity</code> input to dynamic pre-pinch auto-attach (0ms engage, 2.2s release hold) so the OS pinch cursor and pinch-position beam continue to work when all monitors are stowed.</li>
+      <li>Streaming &amp; interaction: zero-allocation AES-GCM crypto path, ATW pose and frame-drain pacing improvements, Push-Frame margin fixes, gaze-following VR text HUD, throw follow-through, and VRChat keybinds.</li>
+      <li>Built-in Performance Monitor: added a pop-out Windows-style Performance window (Java Heap, live VR/2D FPS, thermal headroom, PSS <code>J/N/O</code> breakdown, and device Free RAM) accessible from the Control tab in both Home Space and Full Space.</li>
+      <li>Windows Host: permanent Windows Defender Firewall COM registration across Domain/Private/Public (<code>ActiveStore</code>) with safe stale auto-Block cleanup; SteamVR driver and frame-pacer hardening; virtual microphone/speaker lease recovery; self-update locked-DLL hardening and transient ghost window filtering.</li>
+      <li>Settings: added a Release Notes / Changelog link in Settings &rarr; About.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-5-1-en">
+    <div class="release-head">
+      <h2>v0.5.1</h2>
+      <span class="release-date">2026-12-31</span>
+    </div>
+    <ul>
+      <li>Added a dedicated VR Settings tab with automatic optics calibration and three viewport modes (Push-Frame default, Direct 100%, and Wide Fit).</li>
+      <li>Added native 3-finger hand Grab/Use/Drop with peace/rock-on false-grab guard, left-pinky Quick Menu (short pinch) / Dance Lock (long hold with live 31-bone finger tracking and spatial HUD toast), and right-hand Action Menu 2D drag.</li>
+      <li>Separated VRChat vs Generic PCVR gesture profiles, added independent per-side keyboard/mouse hand suppression, fixed <code>M</code>/<code>V</code> mic phase inversion and sustained PTT, added mouse Grab/Use/Drop/Wheel + <code>F2</code> native PC mouse passthrough, gamepad <code>LB</code>/<code>RB</code>/<code>X</code>/<code>L3</code> parity, and 2D panel soft-keyboard focus fix.</li>
+      <li>Published the Complete PCVR Guide video (EN) and Keyboard &amp; Mouse Cheat Sheet.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-5-0-en">
+    <div class="release-head">
+      <h2>v0.5.0</h2>
+      <span class="release-date">2026-12-30</span>
+    </div>
+    <ul>
+      <li>Added experimental Full Space SteamVR / PCVR direct-mode overlay (<code>driver_desk2xr.dll</code>) with 26-joint skeletal hand tracking, auto-yielding virtual Valve Index controllers, VRChat / Generic PCVR input profiles, right-stick X turn mode, neck-pivot seated pose, and per-VR-app speaker mute on exit.</li>
+      <li>Added SBS / Top-Bottom stereo 3D auto-detection with one-tap switching.</li>
+      <li>Added the unified Control tab (master speaker/mic 0&ndash;200%, composite Quick Action mute, per-target spatial audio, lock/stash/connectivity states) and selective 50%-opacity white focus frame.</li>
+      <li>Localized Windows Host UI and Inno Setup installer into 35 languages and hardened thermal/crash-safe <code>MediaCodec</code> teardown.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-6-en">
+    <div class="release-head">
+      <h2>v0.4.6</h2>
+      <span class="release-date">2026-12-28</span>
+    </div>
+    <ul>
+      <li>Added per-tab window workspace save/restore using unique <code>HWND + PID + ProcessCreateTime</code> identity.</li>
+      <li>Restored exact 3D panel pose/size/scale in Full Space only (no unintended auto-open in Home Space) and scaled sub-256px App Windows proportionally.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-5-en">
+    <div class="release-head">
+      <h2>v0.4.5</h2>
+      <span class="release-date">2026-12-28</span>
+    </div>
+    <ul>
+      <li>Added optional built-in zero-VPN Tailscale (<code>tsnet</code>, BSD-3-Clause) across Windows, macOS, Ubuntu Linux, and Android XR with zero telemetry and automatic yield to OS-level Tailscale.</li>
+      <li>Localized Tailscale settings into all 35 UI languages.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-4-en">
+    <div class="release-head">
+      <h2>v0.4.4</h2>
+      <span class="release-date">2026-12-27</span>
+    </div>
+    <ul>
+      <li>Added App Window Mode and unified 3-OS launcher (Windows taskbar, macOS Dock, Ubuntu GNOME Favorites) with icon deduplication, hover thumbnails, and Jump Lists.</li>
+      <li>Added 3-OS remote Lock PC, Lock/UAC status tile, auto-lock on disconnect with hidden physical screens, anti-occlusion for occluded video, and Win11 IME overlay.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-2-en">
+    <div class="release-head">
+      <h2>v0.4.2</h2>
+      <span class="release-date">2026-12-26</span>
+    </div>
+    <ul>
+      <li>Added driverless 48kHz <code>float32</code> two-way audio and on-demand per-app spatial audio (<code>KDA2</code>).</li>
+      <li>Added one-tap 3-OS host self-update, monochrome two-pane Android settings UI across 35 languages, and optional Full Space spatial cockpit with bare-hand right-click gesture.</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-0-en">
+    <div class="release-head">
+      <h2>v0.4.0</h2>
+      <span class="release-date">2026-12-25</span>
+    </div>
+    <ul>
+      <li>Expanded host support to macOS and Ubuntu Linux alongside Windows.</li>
+      <li>Introduced Full Space cockpit preview and Protocol v2 encrypted input (<code>HKDF-SHA256</code> with 1024-bit anti-replay).</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-3-x-en">
+    <div class="release-head">
+      <h2>v0.3.x</h2>
+      <span class="release-date">2026-12</span>
+    </div>
+    <ul>
+      <li>Home Space multi-monitor coexistence, one-scan QR pairing, seamless USB wired / Wi-Fi handover, hardware AV1 / 10-bit HEVC streaming, MttVDD virtual displays, Multi-PC Spatial KVM with shared clipboard, Bluetooth gamepad passthrough, and <code>AURA View &rarr; PC</code> virtual camera with 3-channel live audio mixer.</li>
+    </ul>
+  </section>
+</main>
+
+<main id="content-ja" hidden>
+  <h1>Desk2XR 更新履歴</h1>
+  <p class="lead">Desk2XR（Android XR クライアントおよび Windows / macOS / Ubuntu Linux 版ホスト）のバージョンごとの変更内容です。</p>
+
+  <section class="release" id="v0-5-2-ja">
+    <div class="release-head">
+      <h2>v0.5.2</h2>
+      <span class="release-date">2027-01-01</span>
+    </div>
+    <ul>
+      <li>PCVR・Android XR 安定化: 2D パネル常時ホバー監視を外し、VR 用 <code>SurfaceEntity</code> の入力受付をプリピンチ連動の自動 ON/OFF（検知即座・離して 2.2 秒保持）へ切り替えることで、Android XR 上の Binder/InputEvent JNI ローカル参照メモリリークを根本解消。モニタ全退避時も OS ピンチカーソルとピンチ位置ビームが動作します。</li>
+      <li>配信・操作改善: AES-GCM 暗号化経路のゼロアロケーション化、ATW ポーズ・フレームドレイン制御と Push-Frame 余白の修正、視線追従 VR テキスト HUD、投げのフォロースルー、VRChat キーバインドを追加。</li>
+      <li>内蔵パフォーマンスモニタ: Home Space / Full Space の両方から Control タブ経由でポップアウト表示できる Windows タスクマネージャ風ウィンドウ（Java Heap・VR/2D FPS・サーマル余裕度・PSS <code>J/N/O</code> 内訳・端末空き RAM）を追加。</li>
+      <li>Windows ホスト: Defender ファイアウォール規則を COM API で Domain/Private/Public（<code>ActiveStore</code>）に明示登録し、不要な自動ブロック規則を安全に除去。SteamVR ドライバとフレームペーサの安定化、仮想マイク・スピーカー復帰処理、自己アップデート時のロック DLL 耐性と一時ゴーストウィンドウ除外を追加。</li>
+      <li>設定: 設定 &rarr; アプリ情報に更新履歴ページへのリンクを追加。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-5-1-ja">
+    <div class="release-head">
+      <h2>v0.5.1</h2>
+      <span class="release-date">2026-12-31</span>
+    </div>
+    <ul>
+      <li>光学自動キャリブレーションと 3 種類の視野モード（既定 Push-Frame / Direct 100% / Wide Fit）を備えた専用 VR 設定タブを追加。</li>
+      <li>3 本指の Grab/Use/Drop（ピース・ロックオン誤反応防止）、左小指のクイックメニュー（短押し）/ Dance Lock（長押し・31 ボーン指追従・空間 HUD トースト）、右手の Action Menu 2D ドラッグに対応。</li>
+      <li>VRChat / 汎用 PCVR の 2 系統ジェスチャー分離、左右独立のキーマウ手下げ抑止、<code>M</code>/<code>V</code> マイク位相反転と PTT 持続修正、マウス Grab/Use/Drop/ホイール＋<code>F2</code> ネイティブ直通、ゲームパッド <code>LB</code>/<code>RB</code>/<code>X</code>/<code>L3</code> 対応、2D パネルのソフトキーボードフォーカス修正を反映。</li>
+      <li>PCVR 完全ガイド動画（英語）およびキーボード・マウス操作チートシートを公開。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-5-0-ja">
+    <div class="release-head">
+      <h2>v0.5.0</h2>
+      <span class="release-date">2026-12-30</span>
+    </div>
+    <ul>
+      <li>実験機能として Full Space SteamVR / PCVR ダイレクトモードオーバーレイ（<code>driver_desk2xr.dll</code>）を追加。26 関節ハンドトラッキング、実コントローラ接続時に自動譲歩する仮想 Valve Index コントローラ、VRChat / 汎用プロファイル、右スティック X 旋回、首支点の着座姿勢、終了時のアプリ別ミュートに対応。</li>
+      <li>SBS / 上下（Top-Bottom）立体 3D 自動検知とワンタップ切替を追加。</li>
+      <li>統合 Control タブ（マスター音量・マイク 0&ndash;200%、複合ミュート、対象別空間オーディオ、ロック・退避状態）、選択透過 50% の白フォーカス枠、Windows ホスト UI とインストーラの 35 言語化、熱・クラッシュ安全な <code>MediaCodec</code> 解放を追加。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-6-ja">
+    <div class="release-head">
+      <h2>v0.4.6</h2>
+      <span class="release-date">2026-12-28</span>
+    </div>
+    <ul>
+      <li><code>HWND + PID + ProcessCreateTime</code> を用いたタブ別のウィンドウ状態保存・復元を追加。</li>
+      <li>Full Space 限定の 3D パネル座標・サイズ・倍率復元（Home Space での自動展開なし）および 256px 未満の App Window 等倍スケーリングに対応。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-5-ja">
+    <div class="release-head">
+      <h2>v0.4.5</h2>
+      <span class="release-date">2026-12-28</span>
+    </div>
+    <ul>
+      <li>Windows / macOS / Ubuntu Linux / Android XR の 4 OS に任意のゼロ VPN 内蔵 Tailscale（<code>tsnet</code>, BSD-3-Clause、テレメトリなし、OS 版稼働時は自動譲歩）を追加し、35 言語化に対応。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-4-ja">
+    <div class="release-head">
+      <h2>v0.4.4</h2>
+      <span class="release-date">2026-12-27</span>
+    </div>
+    <ul>
+      <li>App Window モードと 3 OS 統合ランチャー（Windows タスクバー / macOS Dock / Ubuntu GNOME お気に入り）、アイコン重複排除・ホバーサムネイル・ジャンプリストを追加。</li>
+      <li>3 OS リモート Lock PC、Lock/UAC 状態タイル、物理画面消灯時の切断自動ロック、背面動画の再生維持、Win11 IME オーバーレイに対応。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-2-ja">
+    <div class="release-head">
+      <h2>v0.4.2</h2>
+      <span class="release-date">2026-12-26</span>
+    </div>
+    <ul>
+      <li>ドライバレス 48kHz <code>float32</code> 双方向音声とアプリ別空間オーディオ（<code>KDA2</code>）を追加。</li>
+      <li>3 OS ワンタップ自己アップデート、35 言語対応のモノクロ 2 ペイン設定画面、素手右クリックジェスチャー付きの Full Space 空間コックピット（任意）を追加。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-4-0-ja">
+    <div class="release-head">
+      <h2>v0.4.0</h2>
+      <span class="release-date">2026-12-25</span>
+    </div>
+    <ul>
+      <li>Windows に加えて macOS・Ubuntu Linux ホストへ対応を拡大。</li>
+      <li>Full Space コックピットプレビューおよび暗号化入力プロトコル v2（<code>HKDF-SHA256</code>・1024-bit リプレイ防止）を導入。</li>
+    </ul>
+  </section>
+
+  <section class="release" id="v0-3-x-ja">
+    <div class="release-head">
+      <h2>v0.3.x</h2>
+      <span class="release-date">2026-12</span>
+    </div>
+    <ul>
+      <li>Home Space マルチモニター共存、QR コード一発ペアリング、USB 有線・Wi-Fi 自動切替、AV1 / 10-bit HEVC ハードウェア配信、MttVDD 仮想ディスプレイ、複数 PC 横断 KVM・共有クリップボード、Bluetooth ゲームパッド転送、<code>AURA View &rarr; PC</code> 仮想カメラ＆3ch 音声ミキサーを実装。</li>
+    </ul>
+  </section>
+</main>
+
+<footer>Desk2XR Contributors (GPL-3.0-or-later)</footer>
+
+<script>
+const sel = document.getElementById('lang-select');
+const mainEn = document.getElementById('content-en');
+const mainJa = document.getElementById('content-ja');
+const navBeta = document.getElementById('nav-beta');
+const navPrivacy = document.getElementById('nav-privacy');
+const langLabel = document.getElementById('lang-label');
+
+function detectLang() {
+  const qp = new URLSearchParams(location.search).get('lang');
+  if (qp && qp.toLowerCase().startsWith('ja')) return 'ja';
+  if (qp && qp.toLowerCase().startsWith('en')) return 'en';
+  return (navigator.language || 'en').toLowerCase().startsWith('ja') ? 'ja' : 'en';
+}
+
+function applyLang(lang) {
+  const isJa = (lang === 'ja');
+  document.documentElement.lang = isJa ? 'ja' : 'en';
+  document.title = isJa ? 'Desk2XR 更新履歴' : 'Desk2XR Changelog';
+  mainEn.hidden = isJa;
+  mainJa.hidden = !isJa;
+  navBeta.textContent = isJa ? 'ベータ案内' : 'Beta Guide';
+  navPrivacy.textContent = isJa ? 'プライバシーポリシー' : 'Privacy Policy';
+  langLabel.textContent = isJa ? '言語' : 'Language';
+  sel.value = isJa ? 'ja' : 'en';
+}
+
+sel.addEventListener('change', () => applyLang(sel.value));
+applyLang(detectLang());
+</script>
+</body>
+</html>

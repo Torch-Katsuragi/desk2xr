@@ -75,6 +75,7 @@ open class LauncherActivity : AppCompatActivity() {
 
         internal const val GITHUB_ISSUES_URL = "https://github.com/Torch-Katsuragi/desk2xr/issues"
         internal const val DISCORD_INVITE_URL = "https://discord.gg/ZeGF6suAHf"
+        internal const val CHANGELOG_URL = "https://torch-katsuragi.github.io/desk2xr/changelog/"
         internal val INTERNAL_SUMMON_TOKEN: String = java.util.UUID.randomUUID().toString()
         internal const val EXTRA_INTERNAL_SUMMON_TOKEN = "internal_summon_token"
         private val crashCodecGuardInstalled = java.util.concurrent.atomic.AtomicBoolean(false)

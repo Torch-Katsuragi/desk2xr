@@ -69,6 +69,7 @@ import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_EN_ENTRY_VERSION
 import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_EN_ENTRY_DEVICE
 import com.k_root.desk2xr.LauncherActivity.Companion.GITHUB_ISSUES_URL
 import com.k_root.desk2xr.LauncherActivity.Companion.DISCORD_INVITE_URL
+import com.k_root.desk2xr.LauncherActivity.Companion.CHANGELOG_URL
 
 internal fun LauncherActivity.openAppSettings(initialCategoryId: String? = null) {
     closeAllMonitorSettings()
@@ -147,6 +148,13 @@ internal fun LauncherActivity.buildFeedbackFormUri(): Uri {
         .appendQueryParameter("usp", "pp_url")
         .appendQueryParameter(verEntry, getAppVersionFull())
         .appendQueryParameter(devEntry, buildFeedbackDeviceInfo())
+        .build()
+}
+
+internal fun LauncherActivity.buildChangelogUri(): Uri {
+    val lang = if (AppI18n.resolvedCode(this) == "ja") "ja" else "en"
+    return Uri.parse(CHANGELOG_URL).buildUpon()
+        .appendQueryParameter("lang", lang)
         .build()
 }
 
@@ -1208,6 +1216,13 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
             pane.addSection(s.appSettingsSecAbout) {
                 val (vName, vCode) = getAppVersionPair()
                 addInfoRow(s.versionTitle, "Desk2XR $vName ($vCode)")
+                val ds = AppI18n.discordFeedbackSettings(this@rebuildAppSettingsPage)
+                addActionRow(
+                    title = ds.changelogBtn,
+                    summary = ds.changelogSummary
+                ) {
+                    openExternalBrowserUrl(buildChangelogUri())
+                }
                 addInfoRow(s.connectedPcTitle, hostSummary)
                 addActionRow(
                     title = s.openInitialSetupBtn,
