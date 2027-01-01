@@ -14,7 +14,7 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - 無縫切換：使用中插拔 USB 連接線不會關閉現有視窗。
 
 主要功能（v0.5.2）：
-- 實驗功能 PCVR、3D 自動偵測與控制分頁整合：修正長時間 PCVR 卡頓與記憶體增加、隱藏螢幕後的 VR 游標、FPS/記憶體/溫度視窗、視線 VR 輸入、聲音/防火牆修正；Push-Frame 視口與 VR 分頁、三指抓握使用、Dance Lock 即時手指追蹤與空間提示、右 Action Menu 二維拖曳、左右手獨立抑制、F2 滑鼠直通、26 關節手部追蹤、自動禮讓虛擬控制器、VRChat/通用設定檔與右搖桿 X 轉向的 SteamVR 疊加層；SBS/上下 3D 自動偵測；整合主音量/麥克風（0–200%）、複合靜音與依目標空間音訊的 Control 分頁；50% 焦點框；35 語言 Windows 主機與防過熱解碼器釋放。
+- 實驗功能 PCVR、3D 自動偵測與控制分頁整合：FPS/記憶體/溫度視窗、防火牆修正、修正長時間 PCVR 卡頓與記憶體增加、VR 聲音修復、視線 VR 輸入；Push-Frame 視口與 VR 分頁、三指抓握使用、Dance Lock 即時手指追蹤與空間提示、右 Action Menu 二維拖曳、左右手獨立抑制、F2 滑鼠直通、26 關節手部追蹤、自動禮讓虛擬控制器、VRChat/通用設定檔與右搖桿 X 轉向的 SteamVR 疊加層；SBS/上下 3D 自動偵測；整合主音量/麥克風（0–200%）、複合靜音與依目標空間音訊的 Control 分頁；50% 焦點框；35 語言 Windows 主機與防過熱解碼器釋放。
 - 四平台內建免 VPN Tailscale：於 Windows、macOS、Ubuntu Linux 主機與 Android XR 內建使用者空間 Tailscale（tsnet），無需另裝 VPN App 或 VpnService 權限，系統 Tailscale 啟用時自動禮讓且零遙測。
 - Home Space 並存與可選 Full Space 座艙：支援雙層配置預設、6DoF 整體移動、跟隨模式與平滑轉頭透視（最大 12.5% 透明度，停止後保留 1.0 秒）。
 - App Window 模式與 3 OS 啟動器：整合 Windows 工作列、macOS Dock（彈出合成）與 Ubuntu Linux Mutter/GNOME 最愛（Wayland CSD 裁切），支援去重、懸停縮圖（× 關閉）、分頁視窗狀態儲存/還原（僅 Full Space 自動還原 3D 位置）、小於 256px 等比縮放、無 VDD 預設 Apps 分頁、Full Space 等比縮放、跳躍清單、GPU 疊加層、rcWork 限制與重連/解鎖後 AR 專用及自動關閉螢幕復原。

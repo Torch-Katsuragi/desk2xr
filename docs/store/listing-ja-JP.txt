@@ -14,7 +14,7 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - シームレス切替: 作業中に USB を抜き差ししてもウィンドウを閉じずに無線・有線を自動移行。
 
 【主な機能（v0.5.2）】
-- 実験機能 PCVR・3D 自動検知・Control タブ統合: 長時間PCVRの重さとメモリ増加を修正、全画面非表示時のVRピンチカーソル、FPS/メモリ/温度ウィンドウ、視線VR文字入力、音声/ファイアウォール修正・Push-Frame 視界＆VR タブ、3 指 Grab/Use/Drop、Dance Lock（指追跡維持＆空間トースト）、右 Action Menu 2D、左右独立手下げ、F2 マウス直通・ゲームパッド対応、26 関節ハンドトラッキング・自動譲歩仮想コントローラ・VRChat/汎用プロファイル・右スティック X 旋回対応の SteamVR オーバーレイ、SBS/上下 3D 自動検知、マスター音量/マイク（0–200%）・複合ミュート・対象別空間オーディオ・ロック/退避統合 Control タブ、50% フォーカス枠、Windows ホスト 35 言語化、熱暴走防止コーデック解放。
+- 実験機能 PCVR・3D 自動検知・Control タブ統合: FPS/メモリ/温度ウィンドウ、ファイアウォール修正、長時間PCVRの重さとメモリ増加の修正、VR音声途切れ修正、視線VR文字入力・Push-Frame 視界＆VR タブ、3 指 Grab/Use/Drop、Dance Lock（指追跡維持＆空間トースト）、右 Action Menu 2D、左右独立手下げ、F2 マウス直通・ゲームパッド対応、26 関節ハンドトラッキング・自動譲歩仮想コントローラ・VRChat/汎用プロファイル・右スティック X 旋回対応の SteamVR オーバーレイ、SBS/上下 3D 自動検知、マスター音量/マイク（0–200%）・複合ミュート・対象別空間オーディオ・ロック/退避統合 Control タブ、50% フォーカス枠、Windows ホスト 35 言語化、熱暴走防止コーデック解放。
 - 4OS 内蔵ゼロ VPN Tailscale: Windows・macOS・Ubuntu Linux ホストおよび Android XR に別アプリ・VpnService 権限不要のユーザー空間 Tailscale（tsnet）を内蔵。OS 側 Tailscale 稼働時は自動で譲り、テレメトリは無効化。
 - Home Space 共存と任意の Full Space 空間コックピット: 2 層配置プリセット、カスタム可能なパームジェスチャーバー、Spatial Pose v2、ハンドトラッキング自動復旧、XR プリセット操作メニュー、6DoF 一括移動、追従モード、首振り時の平滑化透過（最大 12.5%、停止後 1.0 秒保持）に対応。
 - App Window モード・3OS ランチャー・非表示動画維持: Windows 統合タスクバー・macOS Dock（ポップアップ合成）・Ubuntu Linux Mutter/GNOME お気に入り（Wayland CSD クロップ）を重複排除・ホバーサムネイル（× で閉じる）・ジャンプリスト付きで統合。タブ別ウィンドウ状態保存・復元（HWND+PID 識別・Full Space 限定座標復元）、256px 未満等比スケール、VDD なし時の Apps タブ既定化、Full Space 比率維持リサイズ、背面動画再生維持、通知リレー、BT キーボード奪取、Win11 IME オーバーレイ、rcWork クランプ、再接続/解除時の自動消灯復旧に対応。

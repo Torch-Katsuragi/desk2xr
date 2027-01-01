@@ -14,7 +14,7 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - 무중단 전환: 스트리밍 중 USB를 연결/해제해도 창을 닫지 않고 자동 전환.
 
 주요 기능 (v0.5.2):
-- 실험 기능 PCVR · 3D 자동 감지 · Control 탭 통합: 장시간 PCVR 끊김·메모리 수정, 모니터 숨김 VR 커서, FPS/메모리/온도 창, 시선 VR 입력, 소리/방화벽 수정; Push-Frame 시야·VR 탭, 3손가락 Grab/Use/Drop, Dance Lock(실시간 손가락·공간 토스트), Action Menu 2D, 좌우 독립 손 억제, F2 마우스 패스스루, 26관절 핸드 트래킹, 자동 양보 가상 컨트롤러, VRChat/범용 프로필, 오른쪽 스틱 X 회전, SBS/상하 3D 자동 감지, 마스터 스피커/마이크(0–200%)·복합 음소거·대상별 공간 오디오 Control 탭, 50% 포커스 프레임, Windows 호스트 35개 언어 및 과열 방지 코덱 해제.
+- 실험 기능 PCVR · 3D 자동 감지 · Control 탭 통합: FPS/메모리/온도 창, 방화벽 수정, 장시간 PCVR 끊김·메모리 수정, VR 소리 수정, 시선 VR 입력; Push-Frame 시야·VR 탭, 3손가락 Grab/Use/Drop, Dance Lock(실시간 손가락·공간 토스트), Action Menu 2D, 좌우 독립 손 억제, F2 마우스 패스스루, 26관절 핸드 트래킹, 자동 양보 가상 컨트롤러, VRChat/범용 프로필, 오른쪽 스틱 X 회전, SBS/상하 3D 자동 감지, 마스터 스피커/마이크(0–200%)·복합 음소거·대상별 공간 오디오 Control 탭, 50% 포커스 프레임, Windows 호스트 35개 언어 및 과열 방지 코덱 해제.
 - 4OS 내장 제로-VPN Tailscale: 별도 VPN 앱이나 VpnService 권한 없이 Windows·macOS·Ubuntu Linux·Android XR에 내장 Tailscale(tsnet) 제공(OS Tailscale 실행 시 자동 양보, 텔레메트리 비활성화).
 - Home Space 공존 및 선택형 Full Space 콕핏: 2계층 배치 프리셋, 6DoF 그룹 이동, 추종 모드, 부드러운 고개 돌림 투과(최대 12.5%, 정지 후 1.0초 유지).
 - App Window 모드 및 3OS 런처: Windows 작업 표시줄·macOS Dock(팝업 합성)·Ubuntu Linux Mutter/GNOME 즐겨찾기(Wayland CSD 크롭)를 중복 제거·호버 썸네일(× 닫기)·점프 목록으로 통합. 탭별 창 상태 저장/복원(Full Space 전용 3D 포즈 복원), 256px 미만 등비 스케일, VDD 없는 호스트의 Apps 탭 기본값, 비율 유지 Full Space 리사이즈, GPU 팝업 오버레이, rcWork 제한 및 재연결/해제 시 AR 전용·소등 복구 지원.
