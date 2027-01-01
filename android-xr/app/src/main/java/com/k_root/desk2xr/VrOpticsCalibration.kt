@@ -41,10 +41,10 @@ internal object VrOpticsCalibration {
     const val ATW_OVERSCAN_SCALE = 1.08f
     const val DIRECT_OVERSCAN_SCALE = 1.12f
     const val NARROW_FOV_VERTICAL_THRESHOLD_DEG = 55.0f
-    const val PUSH_FRAME_MIN_H_DEG = 74.0f
-    const val PUSH_FRAME_MIN_V_DEG = 56.0f
-    const val PUSH_FRAME_ATW_H_DEG = 3.5f
-    const val PUSH_FRAME_ATW_V_DEG = 3.2f
+    const val PUSH_FRAME_MIN_H_DEG = 78.0f
+    const val PUSH_FRAME_MIN_V_DEG = 58.0f
+    const val PUSH_FRAME_ATW_H_DEG = 5.5f
+    const val PUSH_FRAME_ATW_V_DEG = 4.5f
     const val FULL_HUD_WIDE_TARGET_V_DEG = 52.0f
     const val DEFAULT_IPD_M = 0.063f
     private const val DEFAULT_DIAGONAL_FOV_DEG = 70.0

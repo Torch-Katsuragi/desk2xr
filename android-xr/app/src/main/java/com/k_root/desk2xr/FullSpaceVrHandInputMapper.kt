@@ -82,6 +82,10 @@ internal class FullSpaceVrHandInputMapper(
     var isGripHeld: Boolean = false
         private set
 
+    @Volatile
+    var wantsSystemPointerRay: Boolean = false
+        private set
+
     private var gripEngageFrames: Int = 0
     private var gripLastSeenMs: Long = 0L
     private var gripReleaseCooldownUntilMs: Long = 0L
@@ -160,6 +164,7 @@ internal class FullSpaceVrHandInputMapper(
         wasPoseInvalid = false
         middleStickReleaseGraceUntilMs = 0L
         isGripHeld = false
+        wantsSystemPointerRay = false
         gripEngageFrames = 0
         gripLastSeenMs = 0L
         gripReleaseCooldownUntilMs = 0L
@@ -225,6 +230,7 @@ internal class FullSpaceVrHandInputMapper(
         vrHmdPose: Pose,
         danceLockActive: Boolean = false,
     ): ByteArray {
+        wantsSystemPointerRay = false
         leftPinkyTracker.onUntracked(nowMs)
         val keepLeftRingActive = !danceLockActive && (side == 0) &&
             (activeGesture == FingerGesture.RING_A) &&
@@ -375,6 +381,7 @@ internal class FullSpaceVrHandInputMapper(
      * hands mid-air while moving.
      */
     fun encodeSuppressedPose(nowMs: Long, vrHmdPose: Pose): ByteArray {
+        wantsSystemPointerRay = false
         clearFingerGesture()
         triggerClicked = false
         smAimBlend = 0f
@@ -453,6 +460,7 @@ internal class FullSpaceVrHandInputMapper(
         transformPose: (Pose) -> Pose,
         rayOverride: SystemRayOverride,
     ): ByteArray? {
+        wantsSystemPointerRay = false
         clearFingerGesture()
         if (!rayOverride.isPinching) {
             return null
@@ -461,6 +469,7 @@ internal class FullSpaceVrHandInputMapper(
             return null
         }
         val rayDir = normalizeOrNull(qRotate(rayOverride.percAimPose.rotation, Vector3(0f, 0f, -1f))) ?: return null
+        wantsSystemPointerRay = true
         val qTipConj = if (side == 0) Q_TIP_CONJ_LEFT else Q_TIP_CONJ_RIGHT
         val rawQuat = qNormalize(qMul(lookRotationWithUp(rayDir), qTipConj))
         val tipLocalInRaw = if (side == 0) TIP_ORIGIN_LEFT else TIP_ORIGIN_RIGHT
@@ -556,6 +565,7 @@ internal class FullSpaceVrHandInputMapper(
         effectiveGenericProfile: Boolean = false,
         danceLockActive: Boolean = false,
     ): ByteArray? {
+        wantsSystemPointerRay = false
         if (state == null || state.trackingState != TrackingState.TRACKING) {
             return null
         }
@@ -1262,6 +1272,17 @@ internal class FullSpaceVrHandInputMapper(
             prePinchHoldUntilMs = 0L
         }
         val nonIndexActive = activeGesture != FingerGesture.NONE
+        val rayBlocked = effectiveSuppressClicks || blockIndex || nonIndexActive ||
+            leftPinkyStep.holding || leftPinkyStep.quickMenuPulseActive || isGripHeld
+        wantsSystemPointerRay = computeWantsSystemPointerRay(
+            handAimMode = handAimMode,
+            indexPrePinchDistM = indexPrePinchDist,
+            prePinchStartM = prePinchThresh.startM,
+            isPinching = effectiveIsPinching,
+            prePinchHoldActive = nowMs < prePinchHoldUntilMs,
+            isClenchedFistOrThumb = isClenchedFistOrThumb,
+            blocked = rayBlocked,
+        )
         val targetBlend: Float = when {
             effectiveSuppressClicks || blockIndex || nonIndexActive || leftPinkyStep.holding || leftPinkyStep.quickMenuPulseActive || isGripHeld || !useSystemRay -> 0f
             handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_REAL_1TO1 -> 0f
@@ -2202,6 +2223,23 @@ internal class FullSpaceVrHandInputMapper(
             )
         }
 
+        internal fun computeWantsSystemPointerRay(
+            handAimMode: Int,
+            indexPrePinchDistM: Float,
+            prePinchStartM: Float,
+            isPinching: Boolean,
+            prePinchHoldActive: Boolean,
+            isClenchedFistOrThumb: Boolean,
+            blocked: Boolean,
+        ): Boolean {
+            if (blocked || handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_REAL_1TO1) return false
+            if (handAimMode == MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY) return true
+            if (isPinching || prePinchHoldActive) return true
+            if (isClenchedFistOrThumb) return false
+            return indexPrePinchDistM.isFinite() && indexPrePinchDistM < (prePinchStartM + SURFACE_RAY_PREARM_EXTRA_M)
+        }
+
+        internal const val SURFACE_RAY_PREARM_EXTRA_M = 0.024f
         private const val PRE_PINCH_START_STRICT_M = 0.034f
         private const val PRE_PINCH_START_LOOSE_M = 0.082f
         private const val PRE_PINCH_FULL_STRICT_M = 0.023f

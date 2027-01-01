@@ -7390,6 +7390,350 @@ inline int run_self_test() {
         std::printf("PASS [VrThrowingOscAndKeybinds]: vel estimator/follow-through/recovery/clamp, OSC UTF-8 144c/9L framing, Shift+F1..F8 gestures, Shift+RMB throw, system hotkeys, and Generic passthrough verified\n");
     }
 
+    // [VrAtwReprojectionAndTiming] Host-side rotational ATW math, D3D11 GPU shader warp, and DirectMode frame timing tracker
+    {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        auto makeYaw = [&](float deg) noexcept -> VrQuat {
+            const float h = deg * 0.5f * kDegToRad;
+            return { 0.0f, std::sin(h), 0.0f, std::cos(h) };
+        };
+        auto makePitch = [&](float deg) noexcept -> VrQuat {
+            const float h = deg * 0.5f * kDegToRad;
+            return { std::sin(h), 0.0f, 0.0f, std::cos(h) };
+        };
+        auto makeRoll = [&](float deg) noexcept -> VrQuat {
+            const float h = deg * 0.5f * kDegToRad;
+            return { 0.0f, 0.0f, std::sin(h), std::cos(h) };
+        };
+
+        VrOpticsParams testOpt{};
+        testOpt.valid = true;
+        testOpt.tanHalfH = 0.75f;
+        testOpt.tanUp = 0.55f;
+        testOpt.tanDown = 0.50f;
+        testOpt.ipdMeters = 0.064f;
+        testOpt.overscanScale = 1.0f;
+        testOpt.hudFitScale = 1.0f;
+        const VrProjectionResult proj = vr_compute_projection_from_optics(testOpt, VrQualityTier::Standard);
+
+        const VrQuat qId{ 0.0f, 0.0f, 0.0f, 1.0f };
+        const VrAtwWarpParams wId = vr_compute_atw_warp(qId, qId, proj);
+        const VrAtwWarpParams wBig = vr_compute_atw_warp(qId, makeYaw(40.0f), proj, 35.0f);
+        const VrQuat qRender = makeYaw(5.0f);
+        const VrQuat qTarget = vr_quat_normalize(vr_quat_mul(makeYaw(-10.0f), vr_quat_mul(makePitch(8.0f), makeRoll(12.0f))));
+        const VrAtwWarpParams wMix = vr_compute_atw_warp(qRender, qTarget, proj, 35.0f);
+        const VrQuat qDeltaRef = vr_quat_normalize(vr_quat_mul(vr_quat_conj(qRender), qTarget));
+        const VrVec3 sampleV{ 0.31f, -0.22f, -0.92f };
+        const VrVec3 vQuat = vr_quat_rotate(qDeltaRef, sampleV);
+        const VrVec3 vMat{
+            wMix.rotMat3x3[0] * sampleV.x + wMix.rotMat3x3[1] * sampleV.y + wMix.rotMat3x3[2] * sampleV.z,
+            wMix.rotMat3x3[3] * sampleV.x + wMix.rotMat3x3[4] * sampleV.y + wMix.rotMat3x3[5] * sampleV.z,
+            wMix.rotMat3x3[6] * sampleV.x + wMix.rotMat3x3[7] * sampleV.y + wMix.rotMat3x3[8] * sampleV.z
+        };
+        const bool matMatchOk =
+            !wId.enabled &&
+            !wBig.enabled &&
+            wMix.enabled &&
+            (std::fabs(vMat.x - vQuat.x) < 1e-4f) &&
+            (std::fabs(vMat.y - vQuat.y) < 1e-4f) &&
+            (std::fabs(vMat.z - vQuat.z) < 1e-4f);
+
+        float uOut = 0.0f, vOut = 0.0f;
+        const bool idUvOk =
+            vr_atw_reproject_eye_uv(0.37f, 0.61f, proj.leftEye, wId.rotMat3x3, uOut, vOut) &&
+            (std::fabs(uOut - 0.37f) < 1e-5f) &&
+            (std::fabs(vOut - 0.61f) < 1e-5f);
+        const VrAtwWarpParams wYawRight = vr_compute_atw_warp(qId, makeYaw(-15.0f), proj, 35.0f);
+        const bool yawRightUvOk =
+            vr_atw_reproject_eye_uv(0.5f, 0.5f, proj.leftEye, wYawRight.rotMat3x3, uOut, vOut) &&
+            (uOut > 0.55f);
+        const VrAtwWarpParams wPitchUp = vr_compute_atw_warp(qId, makePitch(12.0f), proj, 35.0f);
+        const bool pitchUpUvOk =
+            vr_atw_reproject_eye_uv(0.5f, 0.5f, proj.leftEye, wPitchUp.rotMat3x3, uOut, vOut) &&
+            (vOut < 0.45f);
+        const VrAtwWarpParams wAsym = vr_compute_atw_warp(qId, makeYaw(-25.0f), proj, 35.0f);
+        const bool oobRejectOk =
+            !vr_atw_reproject_eye_uv(0.98f, 0.5f, proj.leftEye, wAsym.rotMat3x3, uOut, vOut);
+
+        bool gpuAtwOk = false;
+        {
+            winrt::com_ptr<ID3D11Device> dev;
+            winrt::com_ptr<ID3D11DeviceContext> ctx;
+            D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+            if (SUCCEEDED(D3D11CreateDevice(
+                    nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, dev.put(), &obtained, ctx.put())) && dev && ctx) {
+                constexpr uint32_t kEyeW = 256u;
+                constexpr uint32_t kEyeH = 256u;
+                constexpr uint32_t kSbsW = kEyeW * 2u;
+                constexpr uint32_t kSbsH = kEyeH;
+                std::vector<uint32_t> px(static_cast<size_t>(kEyeW) * kEyeH, 0xFF000000u);
+                for (uint32_t y = 0; y < kEyeH; ++y) {
+                    for (uint32_t x = static_cast<uint32_t>(kEyeW * 0.70f); x < static_cast<uint32_t>(kEyeW * 0.78f); ++x) {
+                        px[static_cast<size_t>(y) * kEyeW + x] = 0xFFFFFFFFu;
+                    }
+                }
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = kEyeW;
+                td.Height = kEyeH;
+                td.MipLevels = 1u;
+                td.ArraySize = 1u;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1u;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA initData{ px.data(), kEyeW * 4u, 0u };
+                winrt::com_ptr<ID3D11Texture2D> eyeTex;
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = kSbsW;
+                sd.Height = kSbsH;
+                sd.MipLevels = 1u;
+                sd.ArraySize = 1u;
+                sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                sd.SampleDesc.Count = 1u;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                winrt::com_ptr<ID3D11Texture2D> staging;
+                VrSbsGpuProcessor proc;
+                if (SUCCEEDED(dev->CreateTexture2D(&td, &initData, eyeTex.put())) &&
+                    SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, staging.put())) &&
+                    proc.init(dev.get(), ctx.get())) {
+                    VrOpticsParams symOpt{};
+                    symOpt.valid = true;
+                    symOpt.tanHalfH = 0.57735f; // 30 deg half H FOV so +15 deg yaw shifts u=0.5 -> ~0.732
+                    symOpt.tanUp = 0.40f;
+                    symOpt.tanDown = 0.40f;
+                    symOpt.ipdMeters = 0.0f;
+                    symOpt.overscanScale = 1.0f;
+                    symOpt.hudFitScale = 1.0f;
+                    const VrProjectionResult symProj = vr_compute_projection_from_optics(symOpt, VrQualityTier::Standard);
+                    const VrAtwWarpParams symWarp = vr_compute_atw_warp(qId, makeYaw(-15.0f), symProj, 35.0f);
+                    VrSbsLayerInput layer{};
+                    layer.leftTex = eyeTex.get();
+                    layer.rightTex = eyeTex.get();
+                    auto readCenterAndEdge = [&](const VrAtwWarpParams* wp, uint32_t& outCenterB, uint32_t& outEdgeSum) -> bool {
+                        ID3D11Texture2D* outTex = proc.compose_sbs_layers(&layer, 1u, kSbsW, kSbsH, 1.0f, 0u, wp);
+                        if (!outTex) return false;
+                        ctx->CopyResource(staging.get(), outTex);
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        if (FAILED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+                        const uint8_t* row = static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(kEyeH / 2u) * map.RowPitch;
+                        const size_t cOff = static_cast<size_t>(kEyeW / 2u) * 4u;
+                        const size_t eOff = static_cast<size_t>(kEyeW - 2u) * 4u;
+                        outCenterB = row[cOff + 0u];
+                        outEdgeSum = static_cast<uint32_t>(row[eOff + 0u]) + row[eOff + 1u] + row[eOff + 2u];
+                        ctx->Unmap(staging.get(), 0);
+                        return true;
+                    };
+                    uint32_t cNoWarp = 255u, eNoWarp = 255u, cWarp = 0u, eWarp = 255u;
+                    if (readCenterAndEdge(nullptr, cNoWarp, eNoWarp) &&
+                        readCenterAndEdge(&symWarp, cWarp, eWarp)) {
+                        gpuAtwOk = (cNoWarp == 0u) && (cWarp >= 240u) && (eWarp == 0u);
+                    }
+                }
+            }
+        }
+
+        VrDirectModeTimingTracker tt;
+        tt.on_present(1000000000ULL, 72u);
+        const bool t0Ok = (tt.num_frame_presents() == 1u && tt.num_dropped_frames() == 0u);
+        tt.on_present(1013890000ULL, 72u); // ~13.89ms
+        const bool t1Ok = (tt.num_frame_presents() == 1u && tt.num_dropped_frames() == 0u);
+        tt.on_present(1041670000ULL, 72u); // ~27.78ms (missed 1)
+        const bool t2Ok = (tt.num_frame_presents() == 2u && tt.num_dropped_frames() == 1u);
+        tt.on_present(1083340000ULL, 72u); // ~41.67ms (missed 2)
+        const bool t3Ok = (tt.num_frame_presents() == 3u && tt.num_dropped_frames() == 2u);
+        const bool timingOk = t0Ok && t1Ok && t2Ok && t3Ok;
+
+        if (!matMatchOk || !idUvOk || !yawRightUvOk || !pitchUpUvOk || !oobRejectOk || !gpuAtwOk || !timingOk) {
+            std::fprintf(stderr,
+                "FAIL [VrAtwReprojectionAndTiming]: mat=%d idUv=%d yawR=%d pitchU=%d oob=%d gpu=%d timing=%d(%d,%d,%d,%d)\n",
+                matMatchOk ? 1 : 0, idUvOk ? 1 : 0, yawRightUvOk ? 1 : 0, pitchUpUvOk ? 1 : 0,
+                oobRejectOk ? 1 : 0, gpuAtwOk ? 1 : 0, timingOk ? 1 : 0,
+                t0Ok ? 1 : 0, t1Ok ? 1 : 0, t2Ok ? 1 : 0, t3Ok ? 1 : 0);
+            return 131;
+        }
+        std::printf("PASS [VrAtwReprojectionAndTiming]: ATW quat/mat3/reproject, D3D11 GPU shader warp/black-edge, and DirectMode timing tracker verified\n");
+    }
+
+    {
+        // Test 132: VrFramePacer fixed-grid 72Hz pacing (no drift, no reproj+Present burst, no catch-up burst)
+        const uint64_t periodNs = 1000000000ULL / 72ULL;
+        const uint64_t encNs = 3000000ULL;
+        // (a) Steady 72fps real Presents -> 0ms hold, 0 reproj
+        VrFramePacer p72;
+        p72.reset(72u, 0ULL);
+        bool steadyOk = true;
+        for (uint64_t i = 0; i < 10; ++i) {
+            const uint64_t arrNs = i * periodNs;
+            if (p72.earliest_present_emit_ns() > arrNs) steadyOk = false;
+            if (i > 0 && p72.next_reproj_deadline_ns(arrNs) <= arrNs) steadyOk = false;
+            p72.on_emit_started(arrNs, false);
+        }
+        // (b) 49fps real Presents (20.4ms period) with 3ms encode -> steady spacing >= 10ms, no burst pairs
+        VrFramePacer p49;
+        p49.reset(72u, 0ULL);
+        const uint64_t gamePeriodNs = 20400000ULL;
+        uint64_t nextGameNs = 0ULL;
+        uint64_t nowNs = 0ULL;
+        uint64_t prevEmitNs = 0ULL;
+        bool hasPrevEmit = false;
+        uint64_t minGapNs = UINT64_MAX;
+        uint32_t emits = 0u;
+        uint32_t reprojEmits = 0u;
+        while (nowNs < 500000000ULL) {
+            const uint64_t reprojDl = p49.next_reproj_deadline_ns(nowNs);
+            if (nextGameNs <= reprojDl) {
+                uint64_t emitNs = std::max(nowNs, nextGameNs);
+                const uint64_t earliest = p49.earliest_present_emit_ns();
+                if (earliest > emitNs) emitNs = earliest;
+                nextGameNs += gamePeriodNs;
+                if (hasPrevEmit) minGapNs = std::min(minGapNs, emitNs - prevEmitNs);
+                prevEmitNs = emitNs;
+                hasPrevEmit = true;
+                p49.on_emit_started(emitNs, false);
+                nowNs = emitNs + encNs;
+                ++emits;
+            } else {
+                const uint64_t emitNs = std::max(nowNs, reprojDl);
+                if (hasPrevEmit) minGapNs = std::min(minGapNs, emitNs - prevEmitNs);
+                prevEmitNs = emitNs;
+                hasPrevEmit = true;
+                p49.on_emit_started(emitNs, true);
+                nowNs = emitNs + encNs;
+                ++emits;
+                ++reprojEmits;
+            }
+        }
+        const bool p49Ok = (minGapNs >= 10000000ULL) && (emits >= 32u && emits <= 40u) && (reprojEmits >= 5u);
+        // (c) Long 200ms stall -> next deadline clamped to [0.5*period, 2*period], zero catch-up burst
+        VrFramePacer pStall;
+        pStall.reset(72u, 0ULL);
+        pStall.on_emit_started(0ULL, false);
+        pStall.on_emit_started(200000000ULL, true);
+        const uint64_t afterStallDl = pStall.next_reproj_deadline_ns(200000000ULL);
+        const bool stallOk = (afterStallDl >= 200000000ULL + periodNs / 2ULL) &&
+                             (afterStallDl <= 200000000ULL + periodNs * 2ULL);
+
+        if (!steadyOk || !p49Ok || !stallOk) {
+            std::fprintf(stderr,
+                "FAIL [VrFramePacer]: steady=%d p49=%d(minGapMs=%.2f emits=%u reproj=%u) stall=%d\n",
+                steadyOk ? 1 : 0, p49Ok ? 1 : 0,
+                static_cast<double>(minGapNs) / 1e6, emits, reprojEmits, stallOk ? 1 : 0);
+            return 132;
+        }
+        std::printf("PASS [VrFramePacer]: steady72=0ms-hold, 49fps minGap=%.2fms emits=%u reproj=%u, stall clamp ok\n",
+                    static_cast<double>(minGapNs) / 1e6, emits, reprojEmits);
+    }
+
+    {
+        // Test 133: VirtualMicLeaseStateMachine bounce resilience and deferred teardown
+        VirtualMicLeaseStateMachine sm;
+        const bool a1 = (sm.acquire() == VirtualMicLeaseStateMachine::AcquireAction::NeedActivate);
+        sm.mark_activated();
+        const bool r1 = sm.release_deferred(1000ULL, 3000ULL);
+        const bool noEarly = !sm.should_restore_now(1315ULL) && !sm.should_restore_now(3999ULL);
+        // Rapid reconnect at +315ms cancels teardown and reuses active virtual mic.
+        const bool a2 = (sm.acquire() == VirtualMicLeaseStateMachine::AcquireAction::ReuseActive);
+        const bool cancelOk = !sm.is_restore_pending() && !sm.should_restore_now(10000ULL);
+        const bool r2 = sm.release_deferred(5000ULL, 3000ULL);
+        const bool expireOk = !sm.should_restore_now(7999ULL) && sm.should_restore_now(8000ULL);
+        sm.mark_restored();
+        const bool afterRestore = !sm.is_held() && !sm.should_restore_now(9000ULL, true);
+        // Forced restore on host shutdown.
+        const bool a3 = (sm.acquire() == VirtualMicLeaseStateMachine::AcquireAction::NeedActivate);
+        sm.mark_activated();
+        const bool forceOk = !sm.should_restore_now(10000ULL, false) && sm.should_restore_now(10000ULL, true);
+        sm.mark_restored();
+        if (!a1 || !r1 || !noEarly || !a2 || !cancelOk || !r2 || !expireOk || !afterRestore || !a3 || !forceOk) {
+            std::fprintf(stderr, "FAIL [VirtualMicLeaseStateMachine]\n");
+            return 133;
+        }
+        std::printf("PASS [VirtualMicLeaseStateMachine]: deferred grace reuse, expiry, and force-flush verified\n");
+    }
+
+    {
+        // Test 134: WindowsFirewallRuleClassification (explicit profiles, path norm, safe stale block cleanup)
+        const bool profileMaskOk =
+            (DESK2XR_FW_PROFILES_ALL_EXPLICIT ==
+             (NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC)) &&
+            (DESK2XR_FW_PROFILES_ALL_EXPLICIT == 7L);
+
+        const bool normOk =
+            (normalize_fw_path_w(L"  \"C:/Program Files//Desk2XR Host\\\\desk2xr-host.exe\"  ") ==
+             L"c:\\program files\\desk2xr host\\desk2xr-host.exe") &&
+            (normalize_fw_path_w(L"C:\\") == L"c:\\") &&
+            (normalize_fw_path_w(L"\\\\server\\share\\desk2xr-host.exe") == L"\\\\server\\share\\desk2xr-host.exe");
+
+        const bool managedOk =
+            is_managed_desk2xr_rule_name(L"desk2xr host tcp") &&
+            is_managed_desk2xr_rule_name(L"Desk2XR Host UDP") &&
+            is_managed_desk2xr_rule_name(L"DESK2XR HOST APP") &&
+            is_managed_desk2xr_rule_name(L"Desk2XR Host ADB") &&
+            is_managed_desk2xr_rule_name(L"Desk2XR Host TSBridge") &&
+            !is_managed_desk2xr_rule_name(L"Desk2XR Host - Android XR Multi-Monitor Streaming Server") &&
+            !is_managed_desk2xr_rule_name(L"Unrelated Rule");
+
+        const std::vector<std::wstring> targets = {
+            L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe",
+            L"C:\\Program Files\\Desk2XR Host\\adb\\adb.exe",
+            L"C:\\Program Files\\Desk2XR Host\\tsbridge\\desk2xr-tsbridge.exe",
+        };
+        const std::vector<FwRuleSnapshot> rules = {
+            // 0: Auto-generated Block with unique name (no non-candidate shares "desk2xr-tsbridge.exe") -> RemoveByName
+            { L"desk2xr-tsbridge.exe",
+              L"c:\\program files\\desk2xr host\\tsbridge\\desk2xr-tsbridge.exe", L"", true, true, true },
+            // 1: Auto-generated Block colliding with dev Allow rule (2) -> DisableRuleOnly
+            { L"desk2xr-host.exe",
+              L"C:/Program Files/Desk2XR Host/desk2xr-host.exe", L"", true, true, true },
+            // 2: Dev build Allow rule sharing name "desk2xr-host.exe" -> Ignore
+            { L"desk2xr-host.exe",
+              L"C:\\dev\\desk2xr-host.exe", L"", true, true, false },
+            // 3: Custom admin Block rule -> Ignore
+            { L"Corp Block Desk2XR",
+              L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe", L"", true, true, true },
+            // 4: Grouped Block rule -> Ignore
+            { L"desk2xr-host.exe",
+              L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe", L"@FirewallAPI.dll,-12345", true, true, true },
+            // 5: Outbound Block rule -> Ignore
+            { L"Desk2XR Host - Android XR Multi-Monitor Streaming Server",
+              L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe", L"", true, false, true },
+            // 6: Already disabled Block rule -> Ignore
+            { L"Desk2XR Host - Android XR Multi-Monitor Streaming Server",
+              L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe", L"", false, true, true },
+            // 7: Block rule for a different binary path -> Ignore
+            { L"Desk2XR Host - Android XR Multi-Monitor Streaming Server",
+              L"C:\\Other\\desk2xr-host.exe", L"", true, true, true },
+            // 8: Allow rule for target binary -> Ignore
+            { L"Desk2XR Host App",
+              L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe", L"", true, true, false },
+            // 9: Auto-generated Block sharing name with non-candidates (5/6/7) -> DisableRuleOnly
+            { L"Desk2XR Host - Android XR Multi-Monitor Streaming Server",
+              L"C:\\Program Files\\Desk2XR Host\\desk2xr-host.exe", L"", true, true, true },
+        };
+        const auto disp = classify_stale_block_rules(rules, targets);
+        const bool dispOk =
+            disp.size() == 10 &&
+            disp[0] == StaleBlockDisposition::RemoveByName &&
+            disp[1] == StaleBlockDisposition::DisableRuleOnly &&
+            disp[2] == StaleBlockDisposition::Ignore &&
+            disp[3] == StaleBlockDisposition::Ignore &&
+            disp[4] == StaleBlockDisposition::Ignore &&
+            disp[5] == StaleBlockDisposition::Ignore &&
+            disp[6] == StaleBlockDisposition::Ignore &&
+            disp[7] == StaleBlockDisposition::Ignore &&
+            disp[8] == StaleBlockDisposition::Ignore &&
+            disp[9] == StaleBlockDisposition::DisableRuleOnly;
+
+        if (!profileMaskOk || !normOk || !managedOk || !dispOk) {
+            std::fprintf(stderr, "FAIL [WindowsFirewallRuleClassification]: prof=%d norm=%d managed=%d disp=%d\n",
+                         profileMaskOk ? 1 : 0, normOk ? 1 : 0, managedOk ? 1 : 0, dispOk ? 1 : 0);
+            return 134;
+        }
+        std::printf("PASS [WindowsFirewallRuleClassification]: explicit profiles=7, norm, collision safeguard, and opt-in safety verified\n");
+    }
+
     std::printf("ALL SELF-TESTS PASSED\n");
     return 0;
 }

@@ -4,15 +4,65 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-// Stateless binary packet builders, per-call AES-GCM/HKDF helpers, and bitstream/semver utilities.
-// Each encryption/decryption call instantiates its own Cipher to remain safe across concurrent stream threads.
+// Stateless binary packet builders, thread-local AES-GCM/HKDF helpers, and bitstream/semver utilities.
+// Each thread reuses its own Cipher and scratch IV/header arrays to avoid per-packet JCA allocations.
 object StreamWireCodec {
+
+    private class AesGcmScratch {
+        val cipher: Cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val iv12 = ByteArray(12)
+        val hdr12 = ByteArray(12)
+        val hdr16 = ByteArray(16)
+        val hdr20 = ByteArray(20)
+        val hdr24 = ByteArray(24)
+    }
+
+    private val aesGcmScratch = object : ThreadLocal<AesGcmScratch>() {
+        override fun initialValue(): AesGcmScratch = AesGcmScratch()
+    }
+
+    private inline fun <T> withAesGcmCipher(block: (AesGcmScratch) -> T): T {
+        val scratch = aesGcmScratch.get() ?: AesGcmScratch().also { aesGcmScratch.set(it) }
+        return try {
+            block(scratch)
+        } catch (e: GeneralSecurityException) {
+            aesGcmScratch.remove()
+            throw e
+        } catch (e: RuntimeException) {
+            aesGcmScratch.remove()
+            throw e
+        }
+    }
+
+    private fun putIntLe(dst: ByteArray, off: Int, value: Int) {
+        dst[off] = (value and 0xFF).toByte()
+        dst[off + 1] = ((value ushr 8) and 0xFF).toByte()
+        dst[off + 2] = ((value ushr 16) and 0xFF).toByte()
+        dst[off + 3] = ((value ushr 24) and 0xFF).toByte()
+    }
+
+    private fun putShortLe(dst: ByteArray, off: Int, value: Int) {
+        dst[off] = (value and 0xFF).toByte()
+        dst[off + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    private fun putLongLe(dst: ByteArray, off: Int, value: Long) {
+        dst[off] = (value and 0xFFL).toByte()
+        dst[off + 1] = ((value ushr 8) and 0xFFL).toByte()
+        dst[off + 2] = ((value ushr 16) and 0xFFL).toByte()
+        dst[off + 3] = ((value ushr 24) and 0xFFL).toByte()
+        dst[off + 4] = ((value ushr 32) and 0xFFL).toByte()
+        dst[off + 5] = ((value ushr 40) and 0xFFL).toByte()
+        dst[off + 6] = ((value ushr 48) and 0xFFL).toByte()
+        dst[off + 7] = ((value ushr 56) and 0xFFL).toByte()
+    }
 
     fun buildKdiPacket(cmd: Short, btnOrDelta: Short, normX: Float, normY: Float): ByteArray {
         val bb = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
@@ -48,26 +98,24 @@ object StreamWireCodec {
         dst40: ByteArray? = null,
     ): ByteArray {
         val out = if (dst40 != null && dst40.size >= 40) dst40 else ByteArray(40)
-        val iv = ByteArray(12)
-        iv[0] = 'T'.code.toByte()
-        iv[1] = 'C'.code.toByte()
-        iv[2] = 'P'.code.toByte()
-        iv[3] = '1'.code.toByte()
-        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
+        withAesGcmCipher { sc ->
+            val iv = sc.iv12
+            iv[0] = 'T'.code.toByte()
+            iv[1] = 'C'.code.toByte()
+            iv[2] = 'P'.code.toByte()
+            iv[3] = '1'.code.toByte()
+            putLongLe(iv, 4, seq)
 
-        val aad = ByteArray(12)
-        ByteBuffer.wrap(aad).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(Desk2XRProtocol.KDE1_MAGIC)
-            putLong(seq)
+            val aad = sc.hdr12
+            putIntLe(aad, 0, Desk2XRProtocol.KDE1_MAGIC)
+            putLongLe(aad, 4, seq)
+
+            val cipher = sc.cipher
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            System.arraycopy(aad, 0, out, 0, 12)
+            cipher.doFinal(kdi16, 4, 12, out, 12) // 12B ciphertext + 16B tag
         }
-
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        cipher.updateAAD(aad)
-        val encAndTag = cipher.doFinal(kdi16, 4, 12) // 12B ciphertext + 16B tag
-
-        System.arraycopy(aad, 0, out, 0, 12)
-        System.arraycopy(encAndTag, 0, out, 12, 28)
         return out
     }
 
@@ -79,30 +127,26 @@ object StreamWireCodec {
         dst44: ByteArray? = null,
     ): ByteArray {
         val out = if (dst44 != null && dst44.size >= 44) dst44 else ByteArray(44)
-        val iv = ByteArray(12)
-        iv[0] = 'U'.code.toByte()
-        iv[1] = 'D'.code.toByte()
-        iv[2] = 'P'.code.toByte()
-        iv[3] = '1'.code.toByte()
-        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt((sessionKey and 0xFFFFFFFFL).toInt())
-            putInt(seq)
+        withAesGcmCipher { sc ->
+            val iv = sc.iv12
+            iv[0] = 'U'.code.toByte()
+            iv[1] = 'D'.code.toByte()
+            iv[2] = 'P'.code.toByte()
+            iv[3] = '1'.code.toByte()
+            putIntLe(iv, 4, (sessionKey and 0xFFFFFFFFL).toInt())
+            putIntLe(iv, 8, seq)
+
+            val aad = sc.hdr16
+            putIntLe(aad, 0, Desk2XRProtocol.KUE1_MAGIC)
+            putLongLe(aad, 4, sessionKey)
+            putIntLe(aad, 12, seq)
+
+            val cipher = sc.cipher
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            System.arraycopy(aad, 0, out, 0, 16)
+            cipher.doFinal(kdi16, 4, 12, out, 16)
         }
-
-        val aad = ByteArray(16)
-        ByteBuffer.wrap(aad).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(Desk2XRProtocol.KUE1_MAGIC)
-            putLong(sessionKey)
-            putInt(seq)
-        }
-
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        cipher.updateAAD(aad)
-        val encAndTag = cipher.doFinal(kdi16, 4, 12)
-
-        System.arraycopy(aad, 0, out, 0, 16)
-        System.arraycopy(encAndTag, 0, out, 16, 28)
         return out
     }
 
@@ -149,31 +193,30 @@ object StreamWireCodec {
         seq: Long,
         plain: ByteArray,
     ): ByteArray {
-        val hdr = ByteArray(20)
-        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(Desk2XRProtocol.KDE2_MAGIC)
-            put(Desk2XRProtocol.PROTO_VER_2.toByte())
-            put(chan.toByte())
-            putShort(type.toShort())
-            putShort(plain.size.toShort())
-            putShort(flags.toShort())
-            putLong(seq)
+        val out = ByteArray(20 + plain.size + 16)
+        withAesGcmCipher { sc ->
+            val hdr = sc.hdr20
+            putIntLe(hdr, 0, Desk2XRProtocol.KDE2_MAGIC)
+            hdr[4] = Desk2XRProtocol.PROTO_VER_2.toByte()
+            hdr[5] = chan.toByte()
+            putShortLe(hdr, 6, type)
+            putShortLe(hdr, 8, plain.size)
+            putShortLe(hdr, 10, flags)
+            putLongLe(hdr, 12, seq)
+
+            val iv = sc.iv12
+            iv[0] = 'K'.code.toByte()
+            iv[1] = '2'.code.toByte()
+            iv[2] = dir.toByte()
+            iv[3] = chan.toByte()
+            putLongLe(iv, 4, seq)
+
+            val cipher = sc.cipher
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(hdr)
+            System.arraycopy(hdr, 0, out, 0, 20)
+            cipher.doFinal(plain, 0, plain.size, out, 20)
         }
-        val iv = ByteArray(12)
-        iv[0] = 'K'.code.toByte()
-        iv[1] = '2'.code.toByte()
-        iv[2] = dir.toByte()
-        iv[3] = chan.toByte()
-        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
-
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        cipher.updateAAD(hdr)
-        val encAndTag = cipher.doFinal(plain)
-
-        val out = ByteArray(20 + encAndTag.size)
-        System.arraycopy(hdr, 0, out, 0, 20)
-        System.arraycopy(encAndTag, 0, out, 20, encAndTag.size)
         return out
     }
 
@@ -187,35 +230,32 @@ object StreamWireCodec {
         seq: Int,
         plain: ByteArray,
     ): ByteArray {
-        val hdr = ByteArray(24)
-        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(Desk2XRProtocol.KUE2_MAGIC)
-            putLong(sessionKey)
-            put(Desk2XRProtocol.PROTO_VER_2.toByte())
-            put(chan.toByte())
-            putShort(type.toShort())
-            putShort(plain.size.toShort())
-            putShort(flags.toShort())
-            putInt(seq)
-        }
-        val iv = ByteArray(12)
-        iv[0] = 'U'.code.toByte()
-        iv[1] = '2'.code.toByte()
-        iv[2] = dir.toByte()
-        iv[3] = chan.toByte()
-        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt((sessionKey and 0xFFFFFFFFL).toInt())
-            putInt(seq)
-        }
+        val out = ByteArray(24 + plain.size + 16)
+        withAesGcmCipher { sc ->
+            val hdr = sc.hdr24
+            putIntLe(hdr, 0, Desk2XRProtocol.KUE2_MAGIC)
+            putLongLe(hdr, 4, sessionKey)
+            hdr[12] = Desk2XRProtocol.PROTO_VER_2.toByte()
+            hdr[13] = chan.toByte()
+            putShortLe(hdr, 14, type)
+            putShortLe(hdr, 16, plain.size)
+            putShortLe(hdr, 18, flags)
+            putIntLe(hdr, 20, seq)
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        cipher.updateAAD(hdr)
-        val encAndTag = cipher.doFinal(plain)
+            val iv = sc.iv12
+            iv[0] = 'U'.code.toByte()
+            iv[1] = '2'.code.toByte()
+            iv[2] = dir.toByte()
+            iv[3] = chan.toByte()
+            putIntLe(iv, 4, (sessionKey and 0xFFFFFFFFL).toInt())
+            putIntLe(iv, 8, seq)
 
-        val out = ByteArray(24 + encAndTag.size)
-        System.arraycopy(hdr, 0, out, 0, 24)
-        System.arraycopy(encAndTag, 0, out, 24, encAndTag.size)
+            val cipher = sc.cipher
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(hdr)
+            System.arraycopy(hdr, 0, out, 0, 24)
+            cipher.doFinal(plain, 0, plain.size, out, 24)
+        }
         return out
     }
 
@@ -298,22 +338,24 @@ object StreamWireCodec {
         ctAndTag: ByteArray,
     ): ByteArray? {
         if (hdrAfterMagic16.size != 16 || ctAndTag.size < 16 || seq <= 0L) return null
-        val hdr20 = ByteArray(20)
-        ByteBuffer.wrap(hdr20, 0, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(Desk2XRProtocol.KDE2_MAGIC)
-        System.arraycopy(hdrAfterMagic16, 0, hdr20, 4, 16)
-
-        val iv = ByteArray(12)
-        iv[0] = 'K'.code.toByte()
-        iv[1] = '2'.code.toByte()
-        iv[2] = dir.toByte()
-        iv[3] = expectedChan.toByte()
-        ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq)
-
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            cipher.updateAAD(hdr20)
-            cipher.doFinal(ctAndTag)
+            withAesGcmCipher { sc ->
+                val hdr20 = sc.hdr20
+                putIntLe(hdr20, 0, Desk2XRProtocol.KDE2_MAGIC)
+                System.arraycopy(hdrAfterMagic16, 0, hdr20, 4, 16)
+
+                val iv = sc.iv12
+                iv[0] = 'K'.code.toByte()
+                iv[1] = '2'.code.toByte()
+                iv[2] = dir.toByte()
+                iv[3] = expectedChan.toByte()
+                putLongLe(iv, 4, seq)
+
+                val cipher = sc.cipher
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                cipher.updateAAD(hdr20)
+                cipher.doFinal(ctAndTag)
+            }
         } catch (_: Exception) {
             null
         }

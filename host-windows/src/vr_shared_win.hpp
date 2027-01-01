@@ -530,6 +530,214 @@ inline uint64_t vr_monotonic_now_ns() noexcept {
     return static_cast<uint64_t>(static_cast<double>(cnt.QuadPart) * s_nsPerTick);
 }
 
+inline float vr_quat_angle_rad(VrQuat a, VrQuat b) noexcept {
+    const VrQuat na = vr_quat_normalize(a);
+    const VrQuat nb = vr_quat_normalize(b);
+    const float dot = std::clamp(std::fabs(na.x * nb.x + na.y * nb.y + na.z * nb.z + na.w * nb.w), 0.0f, 1.0f);
+    return 2.0f * std::acos(dot);
+}
+
+inline void vr_quat_to_mat3(VrQuat q, float outMat3x3[9]) noexcept {
+    const VrQuat n = vr_quat_normalize(q);
+    const float x = n.x, y = n.y, z = n.z, w = n.w;
+    outMat3x3[0] = 1.0f - 2.0f * (y * y + z * z);
+    outMat3x3[1] = 2.0f * (x * y - w * z);
+    outMat3x3[2] = 2.0f * (x * z + w * y);
+    outMat3x3[3] = 2.0f * (x * y + w * z);
+    outMat3x3[4] = 1.0f - 2.0f * (x * x + z * z);
+    outMat3x3[5] = 2.0f * (y * z - w * x);
+    outMat3x3[6] = 2.0f * (x * z - w * y);
+    outMat3x3[7] = 2.0f * (y * z + w * x);
+    outMat3x3[8] = 1.0f - 2.0f * (x * x + y * y);
+}
+
+struct VrAtwWarpParams {
+    bool  enabled = false;
+    float rotMat3x3[9] = { 1.0f, 0.0f, 0.0f,
+                           0.0f, 1.0f, 0.0f,
+                           0.0f, 0.0f, 1.0f };
+    float leftProj[4] = { -1.0f, 1.0f, -1.0f, 1.0f };  // left, right, -tanDown, +tanUp
+    float rightProj[4] = { -1.0f, 1.0f, -1.0f, 1.0f }; // left, right, -tanDown, +tanUp
+    float deltaAngleDeg = 0.0f;
+};
+
+inline VrAtwWarpParams vr_compute_atw_warp(
+    VrQuat renderQuat,
+    VrQuat targetQuat,
+    const VrProjectionResult& proj,
+    float maxWarpDeg = 35.0f) noexcept {
+    constexpr float kRadToDeg = 57.2957795130823208768f;
+    VrAtwWarpParams out{};
+    std::memcpy(out.leftProj, proj.leftEye, sizeof(out.leftProj));
+    std::memcpy(out.rightProj, proj.rightEye, sizeof(out.rightProj));
+
+    const bool renderFinite = std::isfinite(renderQuat.x) && std::isfinite(renderQuat.y) &&
+                              std::isfinite(renderQuat.z) && std::isfinite(renderQuat.w);
+    const bool targetFinite = std::isfinite(targetQuat.x) && std::isfinite(targetQuat.y) &&
+                              std::isfinite(targetQuat.z) && std::isfinite(targetQuat.w);
+    const bool projFinite = std::isfinite(proj.leftEye[0]) && std::isfinite(proj.leftEye[1]) &&
+                            std::isfinite(proj.leftEye[2]) && std::isfinite(proj.leftEye[3]) &&
+                            std::isfinite(proj.rightEye[0]) && std::isfinite(proj.rightEye[1]) &&
+                            std::isfinite(proj.rightEye[2]) && std::isfinite(proj.rightEye[3]) &&
+                            (proj.leftEye[1] > proj.leftEye[0] + 1e-3f) &&
+                            ((proj.leftEye[3] - proj.leftEye[2]) > 1e-3f) &&
+                            (proj.rightEye[1] > proj.rightEye[0] + 1e-3f) &&
+                            ((proj.rightEye[3] - proj.rightEye[2]) > 1e-3f);
+    if (!renderFinite || !targetFinite || !projFinite) {
+        return out;
+    }
+
+    const VrQuat nr = vr_quat_normalize(renderQuat);
+    const VrQuat nt = vr_quat_normalize(targetQuat);
+    const float deltaDeg = vr_quat_angle_rad(nr, nt) * kRadToDeg;
+    out.deltaAngleDeg = std::isfinite(deltaDeg) ? deltaDeg : 0.0f;
+    if (!std::isfinite(deltaDeg) || deltaDeg < 0.01f || deltaDeg > maxWarpDeg) {
+        return out;
+    }
+
+    // Rotate target-camera ray into render-camera local space: qDelta = conj(qRender) * qTarget.
+    const VrQuat qDelta = vr_quat_normalize(vr_quat_mul(vr_quat_conj(nr), nt));
+    vr_quat_to_mat3(qDelta, out.rotMat3x3);
+    out.enabled = true;
+    return out;
+}
+
+inline bool vr_atw_reproject_eye_uv(
+    float u,
+    float v,
+    const float proj[4],
+    const float rotMat3x3[9],
+    float& outU,
+    float& outV) noexcept {
+    if (!proj || !rotMat3x3) return false;
+    const float L = proj[0];
+    const float R = proj[1];
+    const float tanDown = -proj[2];
+    const float tanUp = proj[3];
+    const float spanX = R - L;
+    const float spanY = tanUp + tanDown;
+    if (!(spanX > 1e-4f) || !(spanY > 1e-4f)) return false;
+    const float dx = L + u * spanX;
+    const float dy = tanUp - v * spanY;
+    const float dz = -1.0f;
+    const float rx = rotMat3x3[0] * dx + rotMat3x3[1] * dy + rotMat3x3[2] * dz;
+    const float ry = rotMat3x3[3] * dx + rotMat3x3[4] * dy + rotMat3x3[5] * dz;
+    const float rz = rotMat3x3[6] * dx + rotMat3x3[7] * dy + rotMat3x3[8] * dz;
+    if (rz >= -1e-4f) {
+        outU = 0.0f;
+        outV = 0.0f;
+        return false;
+    }
+    const float invNegZ = 1.0f / (-rz);
+    const float px = rx * invNegZ;
+    const float py = ry * invNegZ;
+    outU = (px - L) / spanX;
+    outV = (tanUp - py) / spanY;
+    return std::isfinite(outU) && std::isfinite(outV) &&
+           outU >= 0.0f && outU <= 1.0f && outV >= 0.0f && outV <= 1.0f;
+}
+
+class VrDirectModeTimingTracker {
+public:
+    void on_present(uint64_t nowNs, uint32_t targetFps) noexcept {
+        const uint32_t clampedFps = std::clamp<uint32_t>(targetFps, 30u, 120u);
+        const uint64_t periodNs = 1000000000ULL / clampedFps;
+        if (m_lastPresentNs == 0ULL || nowNs <= m_lastPresentNs) {
+            m_lastNumPresents = 1u;
+            m_lastDroppedFrames = 0u;
+        } else {
+            const uint64_t dtNs = nowNs - m_lastPresentNs;
+            const uint64_t rawIntervals = (dtNs + (periodNs / 2ULL)) / periodNs;
+            const uint32_t intervals = static_cast<uint32_t>(std::clamp<uint64_t>(rawIntervals, 1ULL, 8ULL));
+            m_lastNumPresents = intervals;
+            m_lastDroppedFrames = (intervals > 1u) ? (intervals - 1u) : 0u;
+        }
+        m_lastPresentNs = nowNs;
+    }
+
+    uint32_t num_frame_presents() const noexcept { return m_lastNumPresents; }
+    uint32_t num_dropped_frames() const noexcept { return m_lastDroppedFrames; }
+
+    void reset() noexcept {
+        m_lastPresentNs = 0ULL;
+        m_lastNumPresents = 1u;
+        m_lastDroppedFrames = 0u;
+    }
+
+private:
+    uint64_t m_lastPresentNs = 0ULL;
+    uint32_t m_lastNumPresents = 1u;
+    uint32_t m_lastDroppedFrames = 0u;
+};
+
+// Fixed-cadence frame pacer preventing post-encode deadline drift and back-to-back
+// reproj+Present bursts while adding zero latency to steady target-Hz real Presents.
+class VrFramePacer {
+public:
+    void reset(uint32_t targetFps, uint64_t nowNs) noexcept {
+        const uint32_t clampedFps = std::clamp<uint32_t>(targetFps, 30u, 120u);
+        m_periodNs = 1000000000ULL / clampedFps;
+        m_lastEmitStartNs = 0ULL;
+        m_nextGridSlotNs = nowNs + m_periodNs;
+        m_initialized = false;
+        m_lastWasReproj = false;
+    }
+
+    uint64_t period_ns() const noexcept { return m_periodNs; }
+
+    uint64_t next_reproj_deadline_ns(uint64_t nowNs) const noexcept {
+        if (!m_initialized) {
+            return nowNs + m_periodNs;
+        }
+        // Grant a small grace after a real Present so slightly jittery target-Hz frames
+        // do not trigger a premature synthesized reprojection frame.
+        return m_lastWasReproj ? m_nextGridSlotNs : (m_nextGridSlotNs + 2000000ULL);
+    }
+
+    uint64_t earliest_present_emit_ns() const noexcept {
+        if (!m_initialized) {
+            return 0ULL;
+        }
+        if (m_lastWasReproj) {
+            const uint64_t leadNs = std::min<uint64_t>(1500000ULL, m_periodNs / 8ULL);
+            return (m_nextGridSlotNs > leadNs) ? (m_nextGridSlotNs - leadNs) : 0ULL;
+        }
+        return m_lastEmitStartNs + (m_periodNs * 70ULL) / 100ULL;
+    }
+
+    void on_emit_started(uint64_t emitStartNs, bool isReproj) noexcept {
+        m_lastEmitStartNs = emitStartNs;
+        m_lastWasReproj = isReproj;
+        m_initialized = true;
+        if (isReproj) {
+            m_nextGridSlotNs += m_periodNs;
+            const uint64_t minNext = emitStartNs + (m_periodNs / 2ULL);
+            const uint64_t maxNext = emitStartNs + (m_periodNs * 2ULL);
+            if (m_nextGridSlotNs < minNext || m_nextGridSlotNs > maxNext) {
+                m_nextGridSlotNs = emitStartNs + m_periodNs;
+            }
+        } else {
+            m_nextGridSlotNs = emitStartNs + m_periodNs;
+        }
+    }
+
+    void on_idle_skip(uint64_t nowNs) noexcept {
+        m_nextGridSlotNs += m_periodNs;
+        const uint64_t minNext = nowNs + (m_periodNs / 2ULL);
+        const uint64_t maxNext = nowNs + (m_periodNs * 2ULL);
+        if (m_nextGridSlotNs < minNext || m_nextGridSlotNs > maxNext) {
+            m_nextGridSlotNs = nowNs + m_periodNs;
+        }
+    }
+
+private:
+    uint64_t m_periodNs = 1000000000ULL / 72ULL;
+    uint64_t m_lastEmitStartNs = 0ULL;
+    uint64_t m_nextGridSlotNs = 0ULL;
+    bool m_initialized = false;
+    bool m_lastWasReproj = false;
+};
+
 struct VrBonePose {
     float pos[3];  // {x, y, z} in meters
     float quat[4]; // {x, y, z, w}

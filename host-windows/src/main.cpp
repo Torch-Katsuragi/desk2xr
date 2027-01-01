@@ -27,6 +27,7 @@
 #include "crash_recovery_win.hpp"
 #include "qos_win.hpp"
 #include "logger_win.hpp"
+#include "firewall_win.hpp"
 #include "mcp_core.hpp"
 #include "self_test_win.hpp"
 #include "e2e_test_win.hpp"
@@ -171,6 +172,8 @@ int main(int argc, char** argv) {
     bool launchUserHostFlag = false;
     bool openLogFlag = false;
     bool unregisterVrDriverFlag = false;
+    bool registerFirewallFlag = false;
+    bool unregisterFirewallFlag = false;
     std::string pinOverride;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -206,6 +209,10 @@ int main(int argc, char** argv) {
             openLogFlag = true;
         } else if (arg == "--unregister-vr-driver") {
             unregisterVrDriverFlag = true;
+        } else if (arg == "--register-firewall") {
+            registerFirewallFlag = true;
+        } else if (arg == "--unregister-firewall") {
+            unregisterFirewallFlag = true;
         } else if (arg == "--pin" && i + 1 < argc) {
             pinOverride = argv[++i];
         }
@@ -214,7 +221,8 @@ int main(int argc, char** argv) {
     const bool isNormalHostMode = !(
         serviceFlag || systemAgentFlag || installServiceFlag || launchUserHostFlag ||
         stopServiceFlag || uninstallServiceFlag || installFlag || uninstallFlag ||
-        restoreDisplays || openLogFlag || unregisterVrDriverFlag || selfTest || e2eTest
+        restoreDisplays || openLogFlag || unregisterVrDriverFlag ||
+        registerFirewallFlag || unregisterFirewallFlag || selfTest || e2eTest
     );
     HANDLE singletonMutex = nullptr;
     if (isNormalHostMode) {
@@ -308,6 +316,16 @@ int main(int argc, char** argv) {
     } else if (unregisterVrDriverFlag) {
         desk2xr::SteamVrPathHelper::unregister_driver(get_exe_dir());
         rc = 0;
+    } else if (registerFirewallFlag) {
+        desk2xr::HostLogger::instance().init(desk2xr::get_programdata_desk2xr_dir(), L"desk2xr-service");
+        bool ok = desk2xr::register_windows_firewall_rules(desk2xr::utf8_to_wide(get_exe_dir()));
+        std::printf("Register firewall: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
+    } else if (unregisterFirewallFlag) {
+        desk2xr::HostLogger::instance().init(desk2xr::get_programdata_desk2xr_dir(), L"desk2xr-service");
+        bool ok = desk2xr::unregister_windows_firewall_rules();
+        std::printf("Unregister firewall: %s\n", ok ? "OK" : "FAILED");
+        rc = ok ? 0 : 1;
     } else if (e2eTest) {
         rc = desk2xr::run_e2e_test();
     } else if (selfTest) {

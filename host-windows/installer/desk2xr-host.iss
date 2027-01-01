@@ -447,16 +447,7 @@ Name: "{autodesktop}\Desk2XR Host"; Filename: "{app}\desk2xr-host.exe"; Paramete
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Desk2XRHost"; ValueData: """{app}\desk2xr-host.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host App"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host ADB"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TSBridge"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host TCP"" dir=in action=allow protocol=TCP localport=49152"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host UDP"" dir=in action=allow protocol=UDP localport=49153"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host App"" dir=in action=allow program=""{app}\desk2xr-host.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host ADB"" dir=in action=allow program=""{app}\adb\adb.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""Desk2XR Host TSBridge"" dir=in action=allow program=""{app}\tsbridge\desk2xr-tsbridge.exe"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--register-firewall"; Flags: runhidden waituntilterminated; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Update-VirtualDisplayDriver.ps1"""; Tasks: installvdd; StatusMsg: "{cm:StatusInstallVdd}"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Install-ViGEmBusDriver.ps1"""; Tasks: installvigem; StatusMsg: "{cm:StatusInstallVigem}"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
@@ -472,10 +463,7 @@ Filename: "taskkill.exe"; Parameters: "/IM desk2xr-host.exe /F"; Flags: runhidde
 Filename: "taskkill.exe"; Parameters: "/IM Desk2XRHost.exe /F"; Flags: runhidden; RunOnceId: "KillDesk2XRHostLegacy"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--unregister-vr-driver"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterVrDriver"
 Filename: "{app}\desk2xr-host.exe"; Parameters: "--restore-displays"; Flags: runhidden; RunOnceId: "RestoreDisplays"
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host TCP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwTcp"
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host UDP"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwUdp"
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host App"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwApp"
-Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Desk2XR Host ADB"""; Flags: runhidden; Check: IsAdminInstallMode; RunOnceId: "DelFwAdb"
+Filename: "{app}\desk2xr-host.exe"; Parameters: "--unregister-firewall"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "UnregFwDesk2XR"
 
 [Code]
 var

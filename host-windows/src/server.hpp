@@ -404,6 +404,7 @@ public:
         if (!has_lingering_client_threads()) {
             m_thumbMgr.stop();
         }
+        DeferredVirtualMicLease::instance().flush_restore_now();
         m_workspaceMgr.stop();
         m_displayMgr.stop();
         WindowStagingManager::instance().restore_all();
@@ -1259,8 +1260,17 @@ private:
         uint64_t lastPresentSeq = 0;
         bool pendingResChanged = true;
         bool loggedFirstSteamVrFrame = false;
+        VrIpcPresentPayload lastValidPresent{};
+        bool hasValidPresent = false;
+        std::chrono::steady_clock::time_point lastValidPresentAt{};
+        bool hasLastSentQuat = false;
+        VrQuat lastSentQuat{ 0.0f, 0.0f, 0.0f, 1.0f };
+        VrFramePacer framePacer;
+        framePacer.reset(std::clamp<uint32_t>(activeSpec.fps, 30u, 120u), vr_monotonic_now_ns());
         auto lastPerfLogAt = std::chrono::steady_clock::now();
         uint32_t perfFrames = 0;
+        uint32_t perfReprojFrames = 0;
+        float perfMaxAtwDeg = 0.0f;
         uint64_t perfBytes = 0;
         uint32_t lastComposedLayers = 0;
         const std::string codecLogName = codecReq.empty() ? "hevc10" : codecReq;
@@ -1277,25 +1287,89 @@ private:
                 if (!initVrEncoder(activeSpec)) {
                     break;
                 }
+                framePacer.reset(std::clamp<uint32_t>(activeSpec.fps, 30u, 120u), vr_monotonic_now_ns());
                 pendingResChanged = true;
                 forceIdr.store(true, std::memory_order_release);
             }
             activeCfg = curCfg;
 
-            const uint32_t frameBudgetMs = std::max<uint32_t>(8u, 1000u / std::max<uint32_t>(30u, activeSpec.fps));
+            const uint32_t targetFps = std::clamp<uint32_t>(activeSpec.fps, 30u, 120u);
+            const uint32_t frameBudgetMs = std::max<uint32_t>(8u, 1000u / targetFps);
+            const auto nowBeforeWait = std::chrono::steady_clock::now();
+            const uint64_t nowBeforeWaitNs = vr_monotonic_now_ns();
+            const bool canReproj = !activeCfg.testPattern &&
+                                   hasValidPresent &&
+                                   ((nowBeforeWait - lastValidPresentAt) <= std::chrono::milliseconds(250));
+            auto nsToSteadyDeadline = [](uint64_t targetNs, uint64_t baseNowNs) {
+                const uint64_t deltaNs = (targetNs > baseNowNs) ? (targetNs - baseNowNs) : 0ULL;
+                return std::chrono::steady_clock::now() + std::chrono::nanoseconds(deltaNs);
+            };
             VrIpcPresentPayload present{};
             uint64_t newPresentSeq = lastPresentSeq;
-            const bool gotPresent = !activeCfg.testPattern &&
-                                    m_vrHost.wait_for_present(lastPresentSeq, 100u, present, newPresentSeq);
+            bool gotPresent = false;
+            if (!activeCfg.testPattern) {
+                if (canReproj) {
+                    const uint64_t reprojDeadlineNs = framePacer.next_reproj_deadline_ns(nowBeforeWaitNs);
+                    gotPresent = m_vrHost.wait_for_present_until(
+                        lastPresentSeq, nsToSteadyDeadline(reprojDeadlineNs, nowBeforeWaitNs), present, newPresentSeq);
+                } else {
+                    gotPresent = m_vrHost.wait_for_present(lastPresentSeq, 100u, present, newPresentSeq);
+                }
+            }
             if (gotPresent) {
                 lastPresentSeq = newPresentSeq;
+                if (present.layerCount > 0u || (present.leftHandle != 0 && present.rightHandle != 0)) {
+                    lastValidPresent = present;
+                    hasValidPresent = true;
+                    lastValidPresentAt = std::chrono::steady_clock::now();
+                    // Pace early real Presents (e.g., arriving right after a synthesized reproj)
+                    // into the next display slot while picking up any even fresher Present.
+                    const uint64_t earliestEmitNs = framePacer.earliest_present_emit_ns();
+                    uint64_t paceNowNs = vr_monotonic_now_ns();
+                    if (earliestEmitNs > paceNowNs) {
+                        VrIpcPresentPayload newerPresent{};
+                        uint64_t newerSeq = lastPresentSeq;
+                        if (m_vrHost.wait_for_present_until(
+                                lastPresentSeq, nsToSteadyDeadline(earliestEmitNs, paceNowNs), newerPresent, newerSeq)) {
+                            lastPresentSeq = newerSeq;
+                            if (newerPresent.layerCount > 0u || (newerPresent.leftHandle != 0 && newerPresent.rightHandle != 0)) {
+                                present = newerPresent;
+                                lastValidPresent = newerPresent;
+                                lastValidPresentAt = std::chrono::steady_clock::now();
+                            }
+                        }
+                    }
+                }
             }
 
             const VrStateSlot st = m_vrHost.latest_state();
+            const VrQuat targetQuat = vr_quat_normalize({ st.hmdPose[3], st.hmdPose[4], st.hmdPose[5], st.hmdPose[6] });
+            VrIpcPresentPayload usePresent{};
+            bool haveUsePresent = false;
+            bool isSynthesizedReproj = false;
+            if (gotPresent && (present.layerCount > 0u || (present.leftHandle != 0 && present.rightHandle != 0))) {
+                usePresent = present;
+                haveUsePresent = true;
+            } else if (canReproj) {
+                const bool poseMoved = !hasLastSentQuat || (vr_quat_angle_rad(lastSentQuat, targetQuat) >= 0.0005f);
+                if (!poseMoved) {
+                    framePacer.on_idle_skip(vr_monotonic_now_ns());
+                    continue;
+                }
+                usePresent = lastValidPresent;
+                haveUsePresent = true;
+                isSynthesizedReproj = true;
+            }
+            const uint64_t emitStartNs = vr_monotonic_now_ns();
+
             ID3D11Texture2D* sbsTex = nullptr;
             bool usedTestPattern = false;
             uint32_t composeLayerCount = 0;
             ID3D11Texture2D* firstLayerSrcTex = nullptr;
+            bool hasRenderedPose = false;
+            float renderedPos[3]{};
+            float renderedQuatArr[4]{};
+            VrAtwWarpParams atwWarp{};
 
             if (activeCfg.testPattern) {
                 usedTestPattern = true;
@@ -1305,13 +1379,13 @@ private:
                     activeCfg.vrLuminance, activeCfg.cutoutMode,
                     &st.hmdPose[3], frameId);
                 std::this_thread::sleep_for(std::chrono::milliseconds(frameBudgetMs));
-            } else if (gotPresent && (present.layerCount > 0u || (present.leftHandle != 0 && present.rightHandle != 0))) {
+            } else if (haveUsePresent) {
                 // Swap textures are D3D11_RESOURCE_MISC_SHARED (no keyed mutex); vr_driver_dll.cpp owns syncTexture synchronization.
                 VrSbsLayerInput layerInputs[kVrMaxSubmitLayers]{};
-                if (present.layerCount > 0u) {
-                    const uint32_t n = std::min<uint32_t>(present.layerCount, kVrMaxSubmitLayers);
+                if (usePresent.layerCount > 0u) {
+                    const uint32_t n = std::min<uint32_t>(usePresent.layerCount, kVrMaxSubmitLayers);
                     for (uint32_t i = 0; i < n; ++i) {
-                        const auto& lp = present.layers[i];
+                        const auto& lp = usePresent.layers[i];
                         if (lp.leftHandle == 0 || lp.rightHandle == 0) continue;
                         SharedTexEntry* le = openCachedShared(lp.leftHandle);
                         SharedTexEntry* re = openCachedShared(lp.rightHandle);
@@ -1324,20 +1398,34 @@ private:
                         }
                     }
                 } else {
-                    SharedTexEntry* le = openCachedShared(present.leftHandle);
-                    SharedTexEntry* re = openCachedShared(present.rightHandle);
+                    SharedTexEntry* le = openCachedShared(usePresent.leftHandle);
+                    SharedTexEntry* re = openCachedShared(usePresent.rightHandle);
                     if (le && re && le->tex && re->tex) {
                         auto& dst = layerInputs[composeLayerCount++];
                         dst.leftTex = le->tex.get();
                         dst.rightTex = re->tex.get();
                     }
                 }
+                if (composeLayerCount == 0u && isSynthesizedReproj) {
+                    hasValidPresent = false;
+                    continue;
+                }
                 if (composeLayerCount > 0u) {
+                    hasRenderedPose = vr_mat34_to_pose(usePresent.hmdPoseMat34, renderedPos, renderedQuatArr);
+                    if (hasRenderedPose) {
+                        const VrProjectionResult proj = vr_compute_projection_from_optics(activeCfg.optics, activeSpec.tier);
+                        atwWarp = vr_compute_atw_warp(
+                            { renderedQuatArr[0], renderedQuatArr[1], renderedQuatArr[2], renderedQuatArr[3] },
+                            targetQuat,
+                            proj,
+                            35.0f);
+                    }
                     firstLayerSrcTex = layerInputs[0].leftTex;
                     sbsTex = sbsProc.compose_sbs_layers(
                         layerInputs, composeLayerCount,
                         activeSpec.sbsWidth, activeSpec.sbsHeight,
-                        activeCfg.vrLuminance, activeCfg.cutoutMode);
+                        activeCfg.vrLuminance, activeCfg.cutoutMode,
+                        &atwWarp);
                     lastComposedLayers = composeLayerCount;
                     if (sbsTex && !loggedFirstSteamVrFrame) {
                         loggedFirstSteamVrFrame = true;
@@ -1399,6 +1487,7 @@ private:
                     sessionAlive.store(false, std::memory_order_release);
                     break;
                 }
+                framePacer.reset(targetFps, vr_monotonic_now_ns());
                 continue;
             }
 
@@ -1435,18 +1524,31 @@ private:
                     hdr.codec_id = codecId;
                     hdr.quality_tier = static_cast<uint8_t>(activeSpec.tier);
                     hdr.frame_id = ++frameId;
-                    hdr.pose_seq = gotPresent ? present.poseSeq : st.poseSeq;
-                    float renderedPos[3]{};
-                    float renderedQuat[4]{};
-                    if (gotPresent && vr_mat34_to_pose(present.hmdPoseMat34, renderedPos, renderedQuat)) {
+                    if (atwWarp.enabled) {
+                        hdr.pose_seq = st.poseSeq;
+                        hdr.hmd_pos[0] = st.hmdPose[0];
+                        hdr.hmd_pos[1] = st.hmdPose[1];
+                        hdr.hmd_pos[2] = st.hmdPose[2];
+                        hdr.hmd_quat[0] = targetQuat.x;
+                        hdr.hmd_quat[1] = targetQuat.y;
+                        hdr.hmd_quat[2] = targetQuat.z;
+                        hdr.hmd_quat[3] = targetQuat.w;
+                        lastSentQuat = targetQuat;
+                        hasLastSentQuat = true;
+                        perfMaxAtwDeg = std::max(perfMaxAtwDeg, atwWarp.deltaAngleDeg);
+                    } else if (hasRenderedPose) {
+                        hdr.pose_seq = usePresent.poseSeq;
                         hdr.hmd_pos[0] = renderedPos[0];
                         hdr.hmd_pos[1] = renderedPos[1];
                         hdr.hmd_pos[2] = renderedPos[2];
-                        hdr.hmd_quat[0] = renderedQuat[0];
-                        hdr.hmd_quat[1] = renderedQuat[1];
-                        hdr.hmd_quat[2] = renderedQuat[2];
-                        hdr.hmd_quat[3] = renderedQuat[3];
+                        hdr.hmd_quat[0] = renderedQuatArr[0];
+                        hdr.hmd_quat[1] = renderedQuatArr[1];
+                        hdr.hmd_quat[2] = renderedQuatArr[2];
+                        hdr.hmd_quat[3] = renderedQuatArr[3];
+                        lastSentQuat = { renderedQuatArr[0], renderedQuatArr[1], renderedQuatArr[2], renderedQuatArr[3] };
+                        hasLastSentQuat = true;
                     } else {
+                        hdr.pose_seq = haveUsePresent ? usePresent.poseSeq : st.poseSeq;
                         hdr.hmd_quat[0] = st.hmdPose[3];
                         hdr.hmd_quat[1] = st.hmdPose[4];
                         hdr.hmd_quat[2] = st.hmdPose[5];
@@ -1454,6 +1556,8 @@ private:
                         hdr.hmd_pos[0] = st.hmdPose[0];
                         hdr.hmd_pos[1] = st.hmdPose[1];
                         hdr.hmd_pos[2] = st.hmdPose[2];
+                        lastSentQuat = targetQuat;
+                        hasLastSentQuat = true;
                     }
                     hdr.pts_us = ptsUs;
                     hdr.payload_len = static_cast<uint32_t>(ef.data.size());
@@ -1462,18 +1566,27 @@ private:
                         sessionAlive.store(false, std::memory_order_release);
                         break;
                     }
+                    if (!usedTestPattern) {
+                        framePacer.on_emit_started(emitStartNs, isSynthesizedReproj);
+                    }
                     ++perfFrames;
+                    if (isSynthesizedReproj) {
+                        ++perfReprojFrames;
+                    }
                     perfBytes += sizeof(hdr) + ef.data.size();
                     const auto nowPerf = std::chrono::steady_clock::now();
                     const double elapsedSec = std::chrono::duration<double>(nowPerf - lastPerfLogAt).count();
                     if (elapsedSec >= 5.0) {
                         const double fps = static_cast<double>(perfFrames) / elapsedSec;
+                        const double reprojFps = static_cast<double>(perfReprojFrames) / elapsedSec;
                         const double mbps = (static_cast<double>(perfBytes) * 8.0) / (elapsedSec * 1000000.0);
-                        DESK2XR_LOG_INFO("[vr] perf fps=%.1f mbps=%.2f layers=%u test_pattern=%u",
-                                         fps, mbps, static_cast<unsigned>(lastComposedLayers),
+                        DESK2XR_LOG_INFO("[vr] perf fps=%.1f reproj=%.1f max_atw_deg=%.2f mbps=%.2f layers=%u test_pattern=%u",
+                                         fps, reprojFps, perfMaxAtwDeg, mbps, static_cast<unsigned>(lastComposedLayers),
                                          usedTestPattern ? 1u : 0u);
                         lastPerfLogAt = nowPerf;
                         perfFrames = 0;
+                        perfReprojFrames = 0;
+                        perfMaxAtwDeg = 0.0f;
                         perfBytes = 0;
                     }
                 }

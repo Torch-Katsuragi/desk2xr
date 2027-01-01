@@ -193,4 +193,82 @@ class FullSpaceVrHandInputMapperTest {
         assertTrue("Expected 0 < fadeOut < 1, got $fadeOut", fadeOut > 0f && fadeOut < 1f)
         assertEquals(0f, FullSpaceVrStatusToastController.computeToastAlpha(1400L, 1400L), 1e-4f)
     }
+
+    @Test
+    fun computeWantsSystemPointerRay_preArmsAheadOfStartAndRejectsRelaxedGripFistAndReal1to1() {
+        val startM = 0.055f
+        val extraM = FullSpaceVrHandInputMapper.SURFACE_RAY_PREARM_EXTRA_M
+        // Relaxed open hand beyond startM + extraM stays false
+        assertFalse(
+            FullSpaceVrHandInputMapper.computeWantsSystemPointerRay(
+                handAimMode = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+                indexPrePinchDistM = startM + extraM + 0.005f,
+                prePinchStartM = startM,
+                isPinching = false,
+                prePinchHoldActive = false,
+                isClenchedFistOrThumb = false,
+                blocked = false,
+            ),
+        )
+        // OK-sign pre-arm inside startM + extraM triggers true ahead of actual pre-pinch blend
+        assertTrue(
+            FullSpaceVrHandInputMapper.computeWantsSystemPointerRay(
+                handAimMode = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+                indexPrePinchDistM = startM + extraM - 0.005f,
+                prePinchStartM = startM,
+                isPinching = false,
+                prePinchHoldActive = false,
+                isClenchedFistOrThumb = false,
+                blocked = false,
+            ),
+        )
+        // Clenched fist / grip posture stays false unless already pinching or in hold window
+        assertFalse(
+            FullSpaceVrHandInputMapper.computeWantsSystemPointerRay(
+                handAimMode = MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH,
+                indexPrePinchDistM = 0.020f,
+                prePinchStartM = startM,
+                isPinching = false,
+                prePinchHoldActive = false,
+                isClenchedFistOrThumb = true,
+                blocked = false,
+            ),
+        )
+        // REAL_1TO1 always false even when pinching
+        assertFalse(
+            FullSpaceVrHandInputMapper.computeWantsSystemPointerRay(
+                handAimMode = MonitorControlPrefs.PCVR_HAND_AIM_REAL_1TO1,
+                indexPrePinchDistM = 0.010f,
+                prePinchStartM = startM,
+                isPinching = true,
+                prePinchHoldActive = true,
+                isClenchedFistOrThumb = false,
+                blocked = false,
+            ),
+        )
+        // Blocked stays false even in PINCH_RAY mode
+        assertFalse(
+            FullSpaceVrHandInputMapper.computeWantsSystemPointerRay(
+                handAimMode = MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY,
+                indexPrePinchDistM = 0.010f,
+                prePinchStartM = startM,
+                isPinching = true,
+                prePinchHoldActive = true,
+                isClenchedFistOrThumb = false,
+                blocked = true,
+            ),
+        )
+        // PINCH_RAY returns true when unblocked
+        assertTrue(
+            FullSpaceVrHandInputMapper.computeWantsSystemPointerRay(
+                handAimMode = MonitorControlPrefs.PCVR_HAND_AIM_PINCH_RAY,
+                indexPrePinchDistM = 0.150f,
+                prePinchStartM = startM,
+                isPinching = false,
+                prePinchHoldActive = false,
+                isClenchedFistOrThumb = true,
+                blocked = false,
+            ),
+        )
+    }
 }

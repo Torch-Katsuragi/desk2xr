@@ -53,6 +53,7 @@ internal class FullSpaceVrPoseBridge(
     initialPushFrameMaxPitchRad: Float = 0f,
     private val onLeftRingToggleFired: (() -> Unit)? = null,
     private val onLeftPinkyDanceLockToggle: (() -> Unit)? = null,
+    private val onSurfaceRayDemandChanged: ((Boolean) -> Unit)? = null,
 ) {
     internal data class CalibrationEpoch(
         val epochId: Int,
@@ -149,7 +150,7 @@ internal class FullSpaceVrPoseBridge(
         }
     }
 
-    private data class RingEntry(
+    internal data class PoseHistorySample(
         val poseSeq: Int,
         val percPose: Pose,
         val vrQuat: Quaternion,
@@ -162,6 +163,7 @@ internal class FullSpaceVrPoseBridge(
         onLeftPinkyDanceLockToggle = onLeftPinkyDanceLockToggle,
     )
     private val rightHandMapper = FullSpaceVrHandInputMapper(side = 1)
+    private val surfaceRayDemandTracker = SurfaceRayDemandTracker()
     private val keySendExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Desk2XR-VrKeySend").apply { isDaemon = true }
     }
@@ -306,7 +308,7 @@ internal class FullSpaceVrPoseBridge(
     private val epochSeq = AtomicInteger(0)
 
     private val ringLock = Any()
-    private val historyRing = arrayOfNulls<RingEntry>(RING_SIZE)
+    private val historyRing = arrayOfNulls<PoseHistorySample>(RING_SIZE)
     private var ringWriteIdx = 0
 
     private val fpsLookLock = Any()
@@ -532,43 +534,18 @@ internal class FullSpaceVrPoseBridge(
     }
 
     fun vrPoseToPerceptionPose(vrPos: Vector3, vrQuat: Quaternion, targetSeq: Int): Pose? {
-        val qLen = sqrt(vrQuat.x * vrQuat.x + vrQuat.y * vrQuat.y + vrQuat.z * vrQuat.z + vrQuat.w * vrQuat.w)
-        if (!qLen.isFinite() || qLen < 0.5f ||
-            !vrPos.x.isFinite() || !vrPos.y.isFinite() || !vrPos.z.isFinite()
-        ) {
-            return null
-        }
-        var matched: RingEntry? = null
-        if (targetSeq > 0) {
-            synchronized(ringLock) {
-                for (i in 0 until RING_SIZE) {
-                    val e = historyRing[i]
-                    if (e != null && e.poseSeq == targetSeq) {
-                        matched = e
-                        break
-                    }
-                }
-            }
-        }
         val liveHeadPos = readArDevicePose()?.translation ?: latestPose.translation
-        val m = matched
-        if (m != null) {
-            val deltaVr = qNormalize(qMul(qConj(m.vrQuat), vrQuat))
-            val outQuat = qNormalize(qMul(m.percPose.rotation, deltaVr))
-            val ep = m.epoch
-            if (ep == null || ep.seatedMode) {
-                return Pose(liveHeadPos, outQuat)
-            }
-            val unshifted = Vector3(vrPos.x, vrPos.y - ep.targetEyeHeightM, vrPos.z)
-            val percOff = qRotate(ep.yawQuat, unshifted)
-            return Pose(
-                Vector3(ep.anchorPos.x + percOff.x, ep.anchorPos.y + percOff.y, ep.anchorPos.z + percOff.z),
-                outQuat,
+        return synchronized(ringLock) {
+            resolvePerceptionPoseFromHistory(
+                vrPos = vrPos,
+                vrQuat = vrQuat,
+                targetSeq = targetSeq,
+                history = historyRing,
+                latestSentPercPose = latestSentPercPose,
+                latestVrQuat = latestVrQuat,
+                liveHeadPos = liveHeadPos,
             )
         }
-        val deltaVr = qNormalize(qMul(qConj(latestVrQuat), vrQuat))
-        val outQuat = qNormalize(qMul(latestSentPercPose.rotation, deltaVr))
-        return Pose(liveHeadPos, outQuat)
     }
 
     fun start() {
@@ -615,6 +592,9 @@ internal class FullSpaceVrPoseBridge(
         clearKbMouseHandSuppression()
         leftHandMapper.reset()
         rightHandMapper.reset()
+        if (surfaceRayDemandTracker.reset()) {
+            onSurfaceRayDemandChanged?.invoke(false)
+        }
         runCatching { keySendExecutor.shutdownNow() }
     }
 
@@ -877,7 +857,7 @@ internal class FullSpaceVrPoseBridge(
                     latestSentVrHmdPose = vrPose
                     val pSeq = poseSeq.incrementAndGet()
                     synchronized(ringLock) {
-                        historyRing[ringWriteIdx] = RingEntry(pSeq, bigFramePercPose, vrPose.rotation, calib)
+                        historyRing[ringWriteIdx] = PoseHistorySample(pSeq, bigFramePercPose, vrPose.rotation, calib)
                         ringWriteIdx = (ringWriteIdx + 1) % RING_SIZE
                     }
 
@@ -1006,6 +986,14 @@ internal class FullSpaceVrPoseBridge(
                         }
                         fpsPoseDirty.set(true)
                     }
+                }
+                val leftWantsRay = !leftSuppressed && leftHandMapper.wantsSystemPointerRay
+                val rightWantsRay = !rightSuppressed && rightHandMapper.wantsSystemPointerRay
+                val immediateDropRay = dLock ||
+                    (leftSuppressed && rightSuppressed) ||
+                    aimMode != MonitorControlPrefs.PCVR_HAND_AIM_PRE_PINCH
+                if (surfaceRayDemandTracker.step(nowUptime, leftWantsRay || rightWantsRay, immediateDropRay)) {
+                    onSurfaceRayDemandChanged?.invoke(surfaceRayDemandTracker.active)
                 }
                 sendHandInputPacket(lPkt)
                 sendHandInputPacket(rPkt)
@@ -1160,7 +1148,107 @@ internal class FullSpaceVrPoseBridge(
         private const val KB_MOUSE_WAKE_REAPPEAR_RAISED_REL_Y_M = -0.46f
         private const val KB_MOUSE_WAKE_MAX_GLITCH_M = 1.20f
         private const val KB_MOUSE_WAKE_CONFIRM_FRAMES = 2
-        private const val RING_SIZE = 64
+        private const val RING_SIZE = 128
+
+        internal fun resolvePerceptionPoseFromHistory(
+            vrPos: Vector3,
+            vrQuat: Quaternion,
+            targetSeq: Int,
+            history: Array<PoseHistorySample?>,
+            latestSentPercPose: Pose,
+            latestVrQuat: Quaternion,
+            liveHeadPos: Vector3,
+        ): Pose? {
+            val qLen = sqrt(vrQuat.x * vrQuat.x + vrQuat.y * vrQuat.y + vrQuat.z * vrQuat.z + vrQuat.w * vrQuat.w)
+            if (!qLen.isFinite() || qLen < 0.5f ||
+                !vrPos.x.isFinite() || !vrPos.y.isFinite() || !vrPos.z.isFinite()
+            ) {
+                return null
+            }
+            val normVrQuat = qNormalize(vrQuat)
+            var seqMatch: PoseHistorySample? = null
+            var bestQuatMatch: PoseHistorySample? = null
+            var bestQuatDot = -1f
+            for (i in history.indices) {
+                val e = history[i] ?: continue
+                if (targetSeq > 0 && e.poseSeq == targetSeq) {
+                    seqMatch = e
+                }
+                val dot = abs(
+                    e.vrQuat.x * normVrQuat.x +
+                        e.vrQuat.y * normVrQuat.y +
+                        e.vrQuat.z * normVrQuat.z +
+                        e.vrQuat.w * normVrQuat.w,
+                )
+                if (dot.isFinite() && dot > bestQuatDot) {
+                    bestQuatDot = dot
+                    bestQuatMatch = e
+                }
+            }
+            val selected: PoseHistorySample? = when {
+                seqMatch != null && run {
+                    val sd = abs(
+                        seqMatch.vrQuat.x * normVrQuat.x +
+                            seqMatch.vrQuat.y * normVrQuat.y +
+                            seqMatch.vrQuat.z * normVrQuat.z +
+                            seqMatch.vrQuat.w * normVrQuat.w,
+                    )
+                    sd >= 0.99999f
+                } -> seqMatch
+                bestQuatMatch != null && bestQuatDot >= 0.985f -> bestQuatMatch
+                seqMatch != null -> seqMatch
+                else -> null
+            }
+            if (selected != null) {
+                val deltaVr = qNormalize(qMul(qConj(selected.vrQuat), normVrQuat))
+                val outQuat = qNormalize(qMul(selected.percPose.rotation, deltaVr))
+                val ep = selected.epoch
+                if (ep == null || ep.seatedMode) {
+                    return Pose(liveHeadPos, outQuat)
+                }
+                val unshifted = Vector3(vrPos.x, vrPos.y - ep.targetEyeHeightM, vrPos.z)
+                val percOff = qRotate(ep.yawQuat, unshifted)
+                return Pose(
+                    Vector3(ep.anchorPos.x + percOff.x, ep.anchorPos.y + percOff.y, ep.anchorPos.z + percOff.z),
+                    outQuat,
+                )
+            }
+            val deltaVr = qNormalize(qMul(qConj(latestVrQuat), normVrQuat))
+            val outQuat = qNormalize(qMul(latestSentPercPose.rotation, deltaVr))
+            return Pose(liveHeadPos, outQuat)
+        }
+        internal const val SURFACE_RAY_RELEASE_HOLD_MS = 2200L
+
+        internal class SurfaceRayDemandTracker(
+            private val releaseHoldMs: Long = SURFACE_RAY_RELEASE_HOLD_MS,
+        ) {
+            var active: Boolean = false
+                private set
+            private var releaseDeadlineMs: Long = 0L
+
+            fun reset(): Boolean {
+                val wasActive = active
+                active = false
+                releaseDeadlineMs = 0L
+                return wasActive
+            }
+
+            fun step(nowMs: Long, rawDemand: Boolean, immediateDrop: Boolean): Boolean {
+                val prev = active
+                if (immediateDrop) {
+                    active = false
+                    releaseDeadlineMs = 0L
+                } else if (rawDemand) {
+                    active = true
+                    releaseDeadlineMs = nowMs + releaseHoldMs
+                } else if (active && nowMs >= releaseDeadlineMs) {
+                    active = false
+                    releaseDeadlineMs = 0L
+                }
+                return active != prev
+            }
+        }
+
         private const val TARGET_EYE_HEIGHT_M = 1.58f
         private const val NECK_TO_EYE_UP_M = 0.080f
         private const val NECK_TO_EYE_FWD_M = 0.085f

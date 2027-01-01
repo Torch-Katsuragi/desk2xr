@@ -487,8 +487,8 @@ private:
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 1,
-                4096,
-                4096,
+                65536,
+                65536,
                 0,
                 pipeSec.valid ? &pipeSec.sa : nullptr);
             if (pipe == INVALID_HANDLE_VALUE && pipeSec.valid) {
@@ -497,8 +497,8 @@ private:
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    4096,
-                    4096,
+                    65536,
+                    65536,
                     0,
                     nullptr);
             }
@@ -1627,14 +1627,14 @@ public:
         return m_state;
     }
 
-    bool wait_for_present(
+    bool wait_for_present_until(
         uint64_t lastSeenSeq,
-        uint32_t timeoutMs,
+        std::chrono::steady_clock::time_point deadline,
         VrIpcPresentPayload& outPresent,
         uint64_t& outNewSeq) {
         std::unique_lock<std::mutex> lk(m_presentMtx);
         if (m_presentSeq == lastSeenSeq) {
-            m_presentCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&]() {
+            m_presentCv.wait_until(lk, deadline, [&]() {
                 return m_presentSeq != lastSeenSeq;
             });
         }
@@ -1645,6 +1645,18 @@ public:
         }
         outNewSeq = lastSeenSeq;
         return false;
+    }
+
+    bool wait_for_present(
+        uint64_t lastSeenSeq,
+        uint32_t timeoutMs,
+        VrIpcPresentPayload& outPresent,
+        uint64_t& outNewSeq) {
+        return wait_for_present_until(
+            lastSeenSeq,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs),
+            outPresent,
+            outNewSeq);
     }
 
     static bool is_vr_hook_vk(uint16_t vk) noexcept {

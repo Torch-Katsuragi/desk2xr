@@ -12,6 +12,8 @@
 #include <d3dcommon.h>
 #include <wrl/client.h>
 
+#include "vr_shared_win.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -132,7 +134,8 @@ public:
         uint32_t outW,
         uint32_t outH,
         float vrLuminance,
-        uint32_t cutoutMode) {
+        uint32_t cutoutMode,
+        const VrAtwWarpParams* atwWarp = nullptr) {
         if (!m_initialized || !layers || layerCount == 0u || outW < 4u || outH < 2u) return nullptr;
         if (!ensure_output_target(outW, outH)) return nullptr;
 
@@ -162,6 +165,7 @@ public:
             sanitizeBounds(layers[i].leftBounds, cb.leftBounds);
             sanitizeBounds(layers[i].rightBounds, cb.rightBounds);
             cb.applySrgbEncode = (leftNeedsSrgb || rightNeedsSrgb) ? 1u : 0u;
+            fill_atw_constants(cb, atwWarp);
             if (!upload_constants(cb)) continue;
 
             if (!drewBase) {
@@ -189,11 +193,12 @@ public:
         uint32_t outW,
         uint32_t outH,
         float vrLuminance,
-        uint32_t cutoutMode) {
+        uint32_t cutoutMode,
+        const VrAtwWarpParams* atwWarp = nullptr) {
         VrSbsLayerInput layer{};
         layer.leftTex = leftTex;
         layer.rightTex = rightTex;
-        return compose_sbs_layers(&layer, 1u, outW, outH, vrLuminance, cutoutMode);
+        return compose_sbs_layers(&layer, 1u, outW, outH, vrLuminance, cutoutMode, atwWarp);
     }
 
     ID3D11Texture2D* render_test_pattern_sbs(
@@ -220,6 +225,7 @@ public:
         cb.pitchRad = pitch;
         cb.rollRad = roll;
         cb.frameIdx = frameIdx;
+        fill_atw_constants(cb, nullptr);
         if (!upload_constants(cb)) return nullptr;
 
         bind_common_pipeline(outW, outH, m_psTestPattern.Get());
@@ -246,7 +252,38 @@ private:
         uint32_t pad0;
         uint32_t pad1;
         uint32_t pad2;
+        float    atwRow0[4];
+        float    atwRow1[4];
+        float    atwRow2[4];
+        float    leftProj[4];
+        float    rightProj[4];
     };
+    static_assert(sizeof(VrSbsConstants) % 16 == 0, "VrSbsConstants must be 16-byte aligned");
+
+    static void fill_atw_constants(VrSbsConstants& cb, const VrAtwWarpParams* atwWarp) noexcept {
+        if (atwWarp && atwWarp->enabled) {
+            cb.atwRow0[0] = atwWarp->rotMat3x3[0];
+            cb.atwRow0[1] = atwWarp->rotMat3x3[1];
+            cb.atwRow0[2] = atwWarp->rotMat3x3[2];
+            cb.atwRow0[3] = 1.0f;
+            cb.atwRow1[0] = atwWarp->rotMat3x3[3];
+            cb.atwRow1[1] = atwWarp->rotMat3x3[4];
+            cb.atwRow1[2] = atwWarp->rotMat3x3[5];
+            cb.atwRow1[3] = 0.0f;
+            cb.atwRow2[0] = atwWarp->rotMat3x3[6];
+            cb.atwRow2[1] = atwWarp->rotMat3x3[7];
+            cb.atwRow2[2] = atwWarp->rotMat3x3[8];
+            cb.atwRow2[3] = 0.0f;
+            std::memcpy(cb.leftProj, atwWarp->leftProj, sizeof(cb.leftProj));
+            std::memcpy(cb.rightProj, atwWarp->rightProj, sizeof(cb.rightProj));
+        } else {
+            cb.atwRow0[0] = 1.0f; cb.atwRow0[1] = 0.0f; cb.atwRow0[2] = 0.0f; cb.atwRow0[3] = 0.0f;
+            cb.atwRow1[0] = 0.0f; cb.atwRow1[1] = 1.0f; cb.atwRow1[2] = 0.0f; cb.atwRow1[3] = 0.0f;
+            cb.atwRow2[0] = 0.0f; cb.atwRow2[1] = 0.0f; cb.atwRow2[2] = 1.0f; cb.atwRow2[3] = 0.0f;
+            cb.leftProj[0] = -1.0f; cb.leftProj[1] = 1.0f; cb.leftProj[2] = -1.0f; cb.leftProj[3] = 1.0f;
+            cb.rightProj[0] = -1.0f; cb.rightProj[1] = 1.0f; cb.rightProj[2] = -1.0f; cb.rightProj[3] = 1.0f;
+        }
+    }
 
     typedef HRESULT(WINAPI* PFN_D3DCompile)(
         LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
@@ -310,6 +347,11 @@ cbuffer VrParams : register(b0) {
     uint   gPad0;
     uint   gPad1;
     uint   gPad2;
+    float4 gAtwRow0;
+    float4 gAtwRow1;
+    float4 gAtwRow2;
+    float4 gLeftProj;
+    float4 gRightProj;
 };
 
 Texture2D<float4> gLeftTex  : register(t0);
@@ -327,6 +369,30 @@ VSOut VS_Main(uint id : SV_VertexID) {
     o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
     o.uv = uv;
     return o;
+}
+
+bool ReprojectEyeUv(float2 eyeUv, float4 proj, out float2 outUv) {
+    if (gAtwRow0.w < 0.5f) {
+        outUv = eyeUv;
+        return true;
+    }
+    float L = proj.x;
+    float R = proj.y;
+    float tanDown = -proj.z;
+    float tanUp = proj.w;
+    float spanX = max(R - L, 1e-4f);
+    float spanY = max(tanUp + tanDown, 1e-4f);
+    float3 dT = float3(L + eyeUv.x * spanX, tanUp - eyeUv.y * spanY, -1.0f);
+    float3 dR = float3(dot(gAtwRow0.xyz, dT), dot(gAtwRow1.xyz, dT), dot(gAtwRow2.xyz, dT));
+    if (dR.z >= -1e-4f) {
+        outUv = float2(0.0f, 0.0f);
+        return false;
+    }
+    float invNegZ = 1.0f / (-dR.z);
+    float px = dR.x * invNegZ;
+    float py = dR.y * invNegZ;
+    outUv = float2((px - L) / spanX, (tanUp - py) / spanY);
+    return (outUv.x >= 0.0f && outUv.x <= 1.0f && outUv.y >= 0.0f && outUv.y <= 1.0f);
 }
 
 float ComputeCutoutMask(float2 eyeUv, uint mode) {
@@ -347,8 +413,12 @@ float ComputeCutoutMask(float2 eyeUv, uint mode) {
 float4 PS_ComposeSbs(VSOut inp) : SV_Target {
     bool isRight = (inp.uv.x >= 0.5f);
     float2 eyeUv = float2(isRight ? (inp.uv.x - 0.5f) * 2.0f : inp.uv.x * 2.0f, inp.uv.y);
+    float2 warpedUv;
+    if (!ReprojectEyeUv(eyeUv, isRight ? gRightProj : gLeftProj, warpedUv)) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
     float4 b = isRight ? gRightBounds : gLeftBounds;
-    float2 sampleUv = float2(lerp(b.x, b.y, eyeUv.x), lerp(b.z, b.w, eyeUv.y));
+    float2 sampleUv = float2(lerp(b.x, b.y, warpedUv.x), lerp(b.z, b.w, warpedUv.y));
     float4 src = isRight
         ? gRightTex.Sample(gLinear, sampleUv)
         : gLeftTex.Sample(gLinear, sampleUv);
@@ -361,8 +431,12 @@ float4 PS_ComposeSbs(VSOut inp) : SV_Target {
 float4 PS_ComposeSbsOverlay(VSOut inp) : SV_Target {
     bool isRight = (inp.uv.x >= 0.5f);
     float2 eyeUv = float2(isRight ? (inp.uv.x - 0.5f) * 2.0f : inp.uv.x * 2.0f, inp.uv.y);
+    float2 warpedUv;
+    if (!ReprojectEyeUv(eyeUv, isRight ? gRightProj : gLeftProj, warpedUv)) {
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     float4 b = isRight ? gRightBounds : gLeftBounds;
-    float2 sampleUv = float2(lerp(b.x, b.y, eyeUv.x), lerp(b.z, b.w, eyeUv.y));
+    float2 sampleUv = float2(lerp(b.x, b.y, warpedUv.x), lerp(b.z, b.w, warpedUv.y));
     float4 src = isRight
         ? gRightTex.Sample(gLinear, sampleUv)
         : gLeftTex.Sample(gLinear, sampleUv);
