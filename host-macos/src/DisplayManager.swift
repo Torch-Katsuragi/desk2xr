@@ -870,6 +870,21 @@ final class DisplayManager: @unchecked Sendable {
         return (true, nil)
     }
 
+    /// Local Ctrl+Alt+Shift+B toggle (main thread). Follows what is actually on screen, so a covered
+    /// physical screen is always uncovered, even in AR-Only mode or without any client.
+    func toggleBlackoutFromHotKey() {
+        let enable = blackoutWindows.isEmpty
+        HostLogger.shared.warn("[blackout] Hotkey Ctrl+Alt+Shift+B -> \(enable ? "ON" : "OFF")")
+        if enable {
+            _ = setBlackout(true)
+        } else {
+            lock.lock()
+            blackoutEnabled = false
+            lock.unlock()
+            updateBlackoutOverlays(show: false)
+        }
+    }
+
     func setArOnlyMode(_ arOnly: Bool, virtualCount: Int, width: Int, height: Int, hz: Int, dpi: Int) -> (ok: Bool, error: String?) {
         if arOnly {
             guard isVddAvailable else { return (false, "vdd_unavailable") }

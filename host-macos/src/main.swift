@@ -1,3 +1,4 @@
+import Carbon
 import Foundation
 import AppKit
 import CoreGraphics
@@ -32,6 +33,12 @@ func runSelfTest() -> Int32 {
           let mSp = InputInjector.lookupAsciiKey(0x20), mSp.keyCode == 0x31 && !mSp.shift,
           (UInt16(0x20)...UInt16(0x7E)).allSatisfy({ InputInjector.lookupAsciiKey($0) != nil }) else {
         fputs("FAIL [input]: ASCII key mapping check failed\n", stderr)
+        return 1
+    }
+    guard BlackoutHotKey.matches(keyCode: 11, flags: [.maskControl, .maskAlternate, .maskShift]),
+          !BlackoutHotKey.matches(keyCode: 11, flags: [.maskControl, .maskAlternate, .maskShift, .maskCommand]),
+          !BlackoutHotKey.matches(keyCode: 11, flags: [.maskControl, .maskShift]) else {
+        fputs("FAIL: blackout hotkey match\n", stderr)
         return 1
     }
     print("PASS [input] Windows VK & ASCII -> macOS CGKeyCode mapping")
@@ -458,7 +465,46 @@ func generateQrImage(from text: String, size: CGFloat) -> NSImage? {
     return nsImg
 }
 
+/// Global Ctrl+Alt(Option)+Shift+B hotkey that toggles the physical screen blackout, same as the Windows host.
+/// Carbon hotkeys need no Accessibility permission, so this also works before permissions are granted.
+final class BlackoutHotKey {
+    private var hotKeyRef: EventHotKeyRef?
+    private var handlerRef: EventHandlerRef?
+
+    static func matches(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        let mods = flags.intersection([.maskControl, .maskAlternate, .maskShift, .maskCommand])
+        return keyCode == UInt16(kVK_ANSI_B) && mods == [.maskControl, .maskAlternate, .maskShift]
+    }
+
+    func register() {
+        guard hotKeyRef == nil else { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var status = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+            DisplayManager.shared.toggleBlackoutFromHotKey()
+            NSSound.beep()
+            return noErr
+        }, 1, &spec, nil, &handlerRef)
+        if status == noErr {
+            let id = EventHotKeyID(signature: OSType(0x4432_5842), id: 1) // 'D2XB'
+            status = RegisterEventHotKey(
+                UInt32(kVK_ANSI_B),
+                UInt32(controlKey | optionKey | shiftKey),
+                id,
+                GetApplicationEventTarget(),
+                0,
+                &hotKeyRef
+            )
+        }
+        if status == noErr {
+            HostLogger.shared.info("[blackout] Emergency hotkey registered: Ctrl+Alt+Shift+B")
+        } else {
+            HostLogger.shared.warn("[blackout] Emergency hotkey registration failed (status=\(status))")
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let blackoutHotKey = BlackoutHotKey()
     private let server = Desk2XRHttpServer()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
@@ -476,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        blackoutHotKey.register()
         guard server.start(preferredPort: portOverride) else {
             NSApp.terminate(nil)
             return

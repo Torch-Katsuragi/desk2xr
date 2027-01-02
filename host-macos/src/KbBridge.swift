@@ -267,6 +267,11 @@ final class KbBridgeSession: @unchecked Sendable {
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
 
+        // Leave the blackout hotkey to the system so it works while keys are captured
+        if BlackoutHotKey.matches(keyCode: keyCode, flags: flags) {
+            return Unmanaged.passUnretained(event)
+        }
+
         // Emergency escape: Cmd+Shift+Esc releases capture immediately
         if keyCode == 53 && flags.contains(.maskCommand) && flags.contains(.maskShift) {
             stateLock.lock()
