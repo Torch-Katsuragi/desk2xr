@@ -240,6 +240,10 @@ func runSelfTest() -> Int32 {
         fputs("FAIL [XrMediaHub]: AVAssetWriter 2-track fMP4 self-test failed\n", stderr)
         return 1
     }
+    guard XrMediaHubMac.runLivePreviewSampleSelfTest() else {
+        fputs("FAIL [XrMediaHub]: live preview sample must display immediately without changing the recorded sample\n", stderr)
+        return 1
+    }
     let testHub = XrMediaHubMac.shared
     guard testHub.startMediaHttpServer(preferredPort: 0, allowFallback: false) || testHub.boundPort > 0 else {
         fputs("FAIL [XrMediaHub]: loopback HTTP start failed\n", stderr)

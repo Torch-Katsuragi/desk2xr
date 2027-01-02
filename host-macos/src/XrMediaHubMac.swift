@@ -1435,6 +1435,24 @@ final class XrMediaHubMac: @unchecked Sendable {
     }
 
     // MARK: - Self-Test Helper (2-track AVAssetWriter fMP4 + AVURLAsset verify)
+    /// The preview copy must be shown on arrival, and the sample shared with the recorder must stay unchanged.
+    static func runLivePreviewSampleSelfTest() -> Bool {
+        let sps = Data([0x67, 0x42, 0x00, 0x1E, 0x95, 0xA8, 0x28, 0x0F, 0x64])
+        let pps = Data([0x68, 0xCE, 0x3C, 0x80])
+        let idr = Data([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00])
+        guard let fmt = makeH264FormatDesc(sps: sps, pps: pps),
+              let src = buildAvccSampleBuffer(annexB: idr, fmtDesc: fmt, ptsUs: 5_000_000, isKey: false),
+              let live = XrViewWindowController.makeLivePreviewSample(src) else { return false }
+        func flag(_ sb: CMSampleBuffer, _ key: CFString) -> Bool {
+            let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+            return (arr?.first?[key] as? Bool) ?? false
+        }
+        return flag(live, kCMSampleAttachmentKey_DisplayImmediately)
+            && !flag(src, kCMSampleAttachmentKey_DisplayImmediately)
+            && flag(live, kCMSampleAttachmentKey_NotSync) == flag(src, kCMSampleAttachmentKey_NotSync)
+            && CMSampleBufferGetPresentationTimeStamp(live) == CMSampleBufferGetPresentationTimeStamp(src)
+    }
+
     static func runAvAssetWriterSelfTest() -> Bool {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("desk2xr_mac_av_selftest_\(getpid()).mp4")
         defer { try? FileManager.default.removeItem(at: tmp) }

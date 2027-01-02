@@ -101,7 +101,26 @@ final class XrViewWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    func enqueueSampleBuffer(_ sb: CMSampleBuffer) {
+    /// Copy for the live preview that is shown on arrival. PTS comes from steady_clock, which keeps counting
+    /// during system sleep, while AVSampleBufferDisplayLayer schedules on host time, which does not. After a
+    /// sleep every PTS is in the future and the preview would freeze. The original (used for recording) is untouched.
+    static func makeLivePreviewSample(_ sb: CMSampleBuffer) -> CMSampleBuffer? {
+        var copy: CMSampleBuffer?
+        guard CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: sb, sampleBufferOut: &copy) == noErr,
+              let out = copy,
+              let arr = CMSampleBufferGetSampleAttachmentsArray(out, createIfNecessary: true),
+              CFArrayGetCount(arr) > 0 else { return nil }
+        let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
+        CFDictionarySetValue(
+            dict,
+            Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+            Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+        )
+        return out
+    }
+
+    func enqueueSampleBuffer(_ sample: CMSampleBuffer) {
+        guard let sb = Self.makeLivePreviewSample(sample) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let win = self.window, win.isVisible else { return }
             if self.videoLayer.status == .failed {
